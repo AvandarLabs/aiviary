@@ -14,7 +14,7 @@ export type PiTheme = {
 };
 
 /**
- * pi's built-in dark theme (pi 1.5.0), with every role that carries the
+ * pi's built-in dark theme (pi 1.8.0), with every role that carries the
  * product's identity pointed at two variables a bird fills in: `birdAccent`
  * (borders, highlights, bullets) and `birdSecondary` (code spans, types).
  */
