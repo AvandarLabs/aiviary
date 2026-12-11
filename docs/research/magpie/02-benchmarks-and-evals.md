@@ -78,7 +78,7 @@ instances).
 
 End-to-end results with no oracle help (resolved rate, mean of 3 runs):
 
-| Model | Free-form agent | Harness-owned, model does every stage | Harness-owned, localization and reproduction delegated to Qwen 3.5 9B or 27B |
+| Model | Free-form agent | Harness-owned, model does every stage | Harness-owned, localization to Qwen 3.5 9B for solvers below 9B and 27B for others; reproduction always to Qwen 3.5 27B |
 | --- | --- | --- | --- |
 | Qwen 3.5 0.8B | 0.7% | 3.7% | 14.8% |
 | Qwen 3.5 2B | 16.1% | 8.9% | 23.0% |
@@ -127,9 +127,9 @@ MBPP with 1B to 3B models on a laptop:
 - Refinement fixed many runtime errors but "rarely fixes logic errors".
 - "Early stopping is essential - without it, every iteration is
   net-negative."
-- Preliminary text-only pipeline experiments without execution feedback "did
-  not show gains at this scale" (the paper notes they were not evaluated as
-  systematically), and an evolutionary search over pipeline shapes mostly
+- Preliminary text-only pipeline experiments without execution feedback did
+  not show gains at this scale; the paper calls those experiments preliminary.
+  An evolutionary search over pipeline shapes mostly
   rediscovered the simple generate, execute, refine loop.
 
 These are function-level tasks with very small models, so the transfer to
@@ -164,27 +164,31 @@ reviewer models. Its findings, which the author calls tentative:
   from same-model review in a fresh session.
 - The two found partly different errors (Jaccard overlap 41.2%), and one
   fresh-session same-model review plus one cross-model review matched more
-  planted errors than two same-model reviews (56.7% against 42.7%).
+  planted errors than two same-model reviews (56.7% against 42.7%). This was
+  not significantly more than two reviews by the top-tier cross-model
+  reviewer, so model difference and reviewer capability are not separated.
 - "lightweight cross-model reviewers offered no advantage over same-model
   review".
 - An earlier report by the same author found review in a fresh session ahead
   of review in the original conversation. In this paper's data the gap was
-  small and not significant (F1 28.6% against 27.1%).
-- The F1 scores themselves are low, roughly 27 to 42% across conditions:
-  model review of any kind missed most planted errors.
+  small and not significant (F1 28.6% against 27.1%). The comparison also
+  changes whether the request is visible.
+- F1 ranges from about 17 to 42% by condition. These scores are low, but F1
+  alone does not establish that most planted errors were missed.
 
 "Groundability, Not Scale Alone: When Weak Reviewers Can Audit Strong Coding
-Agents" studied 411 execution-labeled traces. Findings:
+Agents" studied 411 execution-labeled traces. On 154 GPT-5.4 traces,
+"structured but unchecked evidence raises both defect catch and
+over-rejection." Findings:
 
-- "structured but unchecked evidence raises both defect catch and
-  over-rejection": organizing evidence makes a weak reviewer reject more of
-  everything, good patches included.
+- Organizing evidence makes a weak reviewer reject more of everything, good
+  patches included.
 - Shown only the patch, "an 8B reviewer accepts all nine target omissions":
   a diff alone hides what was left out.
 - Given official execution evidence, five of six reviewers improved both
   catch and over-rejection.
-- Its automated cascade uses a generated test "only if it first fails on the
-  unpatched repository".
+- Its automated cascade uses generated tests that first fail on the
+  unpatched repository.
 
 Together: a second reviewer that is no stronger than the author is not a
 reliable gain; a fresh context is cheap but its benefit is unproven; review by
@@ -197,9 +201,11 @@ something that was executed.
 Source: "The Harness Problem" (Can Bölük, 2026-02-12). Changing only the edit
 tool, across 16 models and 180 tasks with 3 runs each:
 
-- Line-hash anchored edits ("hashline") beat the patch format in 14 of 16
-  models, with the weakest models gaining most (one model went from 6.7% to
-  68.3%).
+- The caption says line-hash anchored edits ("hashline") beat the patch format
+  in 14 of 16 models. The printed patch deltas are positive for 15 of 16. The
+  article also describes one model as going from 6.7% to 68.3%, but that
+  anecdote does not match the printed table and is not a +64.6-point table
+  delta.
 - Against plain string replacement, which is what pi's `edit` does, the
   differences were smaller: positive for 11 of the 16 models, about +3.4
   points on average, and ranging from -8.3 to +11.3 depending on the model.
@@ -222,10 +228,12 @@ the trainer learns from the exact tokens the harness produced.
 | pi | Terminal-Bench 2.1 | 40.0% | 56.5% | -56% |
 
 (Thinking off, one attempt per task, temperature 0.8, on the tasks every run
-graded: 50 to 51 on SWE-bench Pro and 82 to 85 on Terminal-Bench 2.1. On the
-full sets the post reports 39.2% to 64.7% and a 16.3-point gain. Across the
-three harnesses it reports 56 to 72% fewer tool calls on SWE-bench Pro and 53
-to 70% fewer on Terminal-Bench 2.1, on tasks both models solve.)
+graded: 50 to 51 on SWE-bench Pro and 82 to 85 on Terminal-Bench 2.1. For the
+full sets, the post reports SWE-bench Pro increasing from 39.2% to 64.7% and
+Terminal-Bench 2.1 gaining 16.3 points. Across the three harnesses it reports
+56 to 72% fewer tool calls on SWE-bench Pro and 53 to 70% fewer on
+Terminal-Bench 2.1. These table figures are not restricted to tasks both
+models solve.)
 
 Findings that matter for harness design:
 
@@ -269,9 +277,10 @@ Terminal-Bench rows are three attempts per task; SWE-bench Pro is one.
 - The card adds: "It does not make the model more capable when time is
   unlimited." The 1-hour gain is concentrated on the 55 medium tasks (+14.5 ±
   8.3); on hard tasks it is +6.7 ± 9.6, within noise.
-- Work per solved task: 22% (Terminal-Bench 2.1, the 33 tasks both models
-  solved in all three attempts) and 33% (SWE-bench Pro, 13 tasks) fewer tool
-  calls, and 38% and 40% fewer output tokens.
+- Work per solved task in the 4-hour evaluations: 22% fewer tool calls and
+  38% fewer output tokens on Terminal-Bench 2.1 (the 33 tasks both models
+  solved in all three attempts), and 33% fewer tool calls and 40% fewer output
+  tokens on SWE-bench Pro (13 tasks).
 - Under the 1-hour limit, agent timeouts dropped from 124 to 67 of 267
   attempts.
 - The separate GGUF card states: "These GGUF files have not been re-evaluated

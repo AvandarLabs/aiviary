@@ -32,7 +32,7 @@ model builds magpie will use.
 | Arm B (candidate) | The adapter merged into the base and quantized to `Q8_0` (27.82 GB), same context window |
 | Arm C (stretch) | The unadapted base at `Q8_0`, to separate the adapter's effect from the quantization difference between A and B |
 | Harness | Bare pi 1.5.0 as Harbor's built-in pi agent, inside each task's container, reaching the model server on the host. Default tools and prompt, no extensions |
-| Request settings | pi's `openai-completions` API with a 32,768-token output limit. pi sent no reasoning effort and no sampling parameters, so the model ran at its defaults (effort `high`) |
+| Request settings | pi's `openai-completions` API with a 32,768-token output limit. Harbor did not pass `--thinking` or sampling parameters. Session logs recorded `thinkingLevel` as `off`, although the server produced thinking text; `high` was the server default because no reasoning parameter was supplied, not a level pi set |
 | Tasks | 18 tasks from Terminal-Bench 2.1. How they were selected will be recorded in the final version |
 | Time limits | Each task's own agent time limit from the benchmark (for example 750 or 900 seconds), which was set for much faster hardware |
 | Attempts | One per task per arm planned |
@@ -52,7 +52,7 @@ tokens, input and cached tokens, and tool or format errors.
 | Prompt processing | 515 tokens per second (one 4,123-token prompt) |
 | Generation | 60.6 tokens per second (1,500 tokens) |
 | Memory reported by the server just after load | 22 GB |
-| Memory reported during the benchmark | Rose in steps, reaching 46 to 48 GB as tasks ran (read from the server's process list at different times) |
+| Memory reported during the benchmark | 22 GB just after load; the server later reported about 46 GB during tasks |
 
 What these imply for a local agent:
 
@@ -64,18 +64,30 @@ What these imply for a local agent:
 - One model with a 131k window can hold well over twice its file size in
   memory over a long working session.
 
-### Task results for arm A (first tasks only)
+### Early task results for arm A
 
 | Task | Verifier | Agent time | Tool calls | Output tokens | Input tokens (cached) | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | `fix-git` | Pass | 102 s | 14 | 4,259 | 96,527 (75,325) | Finished well inside its limit |
-| `overfull-hbox` | Pass | 750 s (timed out) | 21 | 17,490 | 272,334 (219,136) | The agent hit the task's time limit, but the work it had done already satisfied the verifier. 4 tool errors, 1 format error |
+| `overfull-hbox` | Pass | 750 s (timed out) | 21 | 17,490 | 272,334 (219,136) | The agent hit the task's time limit, but the work it had done already satisfied the verifier. Four commands failed, including `python3: command not found`; no malformed tool call occurred |
 
-Two tasks say nothing about pass rates. They do show two things. Bare pi with
-the base model works end to end on this stack, with native tool calls and
-thinking. And about four fifths of input tokens were served from the server's
-cache in an ordinary session, which is the property the architecture is
-designed to protect.
+Other arm A attempts in the interim snapshot:
+
+| Task | Verifier | Agent time | Status |
+| --- | --- | --- | --- |
+| `cobol-modernization` | Fail | 900 s (timed out) | Score 0 |
+| `log-summary-date-ranges` | Pass | About 78 s | Complete |
+| `regex-log` | Pass | Not reconciled | Complete |
+| `sqlite-db-truncate` | Fail | Timed out | Score 0 |
+| `git-multibranch` | Pending | In progress | Not scored yet |
+
+This is not the benchmark's complete task status. At this snapshot, the
+results file still contains only the first two tasks even though later attempts
+have results or are running. Do not infer the final pass rate from it. The
+initial rows show that bare pi with the base model works end to end on this
+stack, with native tool calls and thinking. About four fifths of input tokens
+were served from the server's cache in an ordinary session, which is the
+property the architecture is designed to protect.
 
 ### Arm B
 

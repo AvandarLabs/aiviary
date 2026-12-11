@@ -24,7 +24,7 @@ Source: the `thinkingmachines/Inkling-2-Mini` model card.
 | Context window | Up to 1M tokens. Attention is "a hybrid of local and global layers" |
 | Checkpoint | About 20 GB, mixed NVFP4 and MXFP8 precision |
 | Stated hardware | Apple silicon with 32 GB or more memory, an NVIDIA DGX Spark, or other GPUs with 32 GB or more VRAM recommended |
-| Reasoning | Effort levels from `none` to `max`; the chat template's default is `high` |
+| Reasoning | Effort levels from `none` to `max`; the adapter card gives `high` as its chat-template default, and `ollama show` reports `high` for the installed base model |
 
 ### The model's documented limits, and what each asks of a harness
 
@@ -129,9 +129,9 @@ What is installed on the development machine (observed directly on
 - Thinking levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
   (and plain `true` or `false`), default `high`.
 - Loaded with a 131,072-token context it ran on Ollama's `mlx` runner, fully
-  on the GPU. `ollama ps` reported 22 GB just after loading and rose in steps
-  to between 46 and 48 GB over a series of long agent runs: the reported size grows with the
-  conversations being cached.
+  on the GPU. `ollama ps` reported 22 GB just after loading and about 46 GB
+  during later tasks; the reported size grows with the conversations being
+  cached.
 
 What Ollama's documentation says about lifecycle and concurrency:
 
@@ -205,8 +205,8 @@ unloading handled intelligently. That is feasible. The limits are physical.
 ### What a second model costs
 
 1. **Memory.** Weights plus the cached conversation. Observed: the base model
-   with a 131k context window went from 22 GB to between 46 and 48 GB over
-   a series of long runs. A second large model would need a similar amount again, and the
+   with a 131k context window went from 22 GB just after load to about 46 GB
+   during later tasks. A second large model would need a similar amount again, and the
    `Q8_0` build starts about 8 GB higher. Small helpers should be much
    cheaper, but their size has to be read from the actual model files; none
    was measured here.

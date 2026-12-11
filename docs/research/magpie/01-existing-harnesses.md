@@ -94,7 +94,7 @@ on every shipped model entry.
 | Skill injection | Per turn, picks tool usage cards by error recovery, then recency, then intent. Budget 300 tokens | The paper says cards are roughly 80 to 150 tokens; some current cards declare more (up to 210) |
 | Knowledge injection | Scores algorithm cheat sheets against the prompt and injects matches. Budget 200 tokens | Aimed at exercise-style problems |
 | Thinking budget | Estimates thinking tokens (characters divided by 3.5); past the budget it turns thinking off, queues a "commit to an implementation" nudge, and aborts the turn | Default 4096 tokens; 3000 on Terminal-Bench |
-| Output parser | Detects tool calls emitted as fenced blocks, `<tool_call>` tags, or bare JSON, and tells the model to reissue them natively | Fired 0 times on Terminal-Bench with Qwen3.6-35B-A3B, which used native tool calling |
+| Output parser | Nudges the model to reissue tool calls emitted as fenced blocks, `<tool_call>` tags, or bare JSON; parses `<|tool_call_start|>...` directly into native calls | Fired 0 times on Terminal-Bench with Qwen3.6-35B-A3B, which used native tool calling |
 | Quality monitor | Detects empty, hallucinated, or looping responses and sends a correction | See "What its own data says" below |
 | Turn cap | Hard limit on turns per task (40 on Terminal-Bench) | |
 | Context watchdog | Triggers pi's compaction mid-run at 80% of the window, and pauses if compaction frees too little. It also estimates tokens locally, because Ollama reports its input count after truncation | Written for the pi version little-coder pins. pi 1.8.0 itself checks the threshold "after tools finish" during a multi-turn run |
@@ -244,10 +244,11 @@ maintained package is the scoped one.
 1. Pick the cut: everything before the kept tail is summarized.
 2. Normalize messages into uniform blocks and drop noise.
 3. Extract four sections (files and changes, commits, tracked commands, user
-   messages) plus a brief transcript of about 120 recent lines, each tool
-   call shortened to one line with a `(#N)` reference. Tracked commands are
-   empty unless configured. (The README's comparison table says "up to 6
-   sections"; the code at this commit builds these four.)
+   messages) plus a ranked brief with a 1,100-token floor and a 2,000-token
+   ceiling, with each tool call shortened to one line and a `(#N)` reference.
+   The old builder used a fixed 120-line cap. Tracked commands are empty
+   unless configured. (The README's comparison table says "up to 6 sections";
+   the code at this commit builds these four.)
 4. Merge into the previous summary on repeated compactions, with caps.
 
 ### Evidence
