@@ -1,0 +1,171 @@
+# Magpie Offline Harness Roadmap
+
+- **Repository:** `aiviary` (base branch: `docs/magpie-harness-roadmap`)
+- **Goal:** Build Magpie into a thorough, offline-only coding agent around pi, with a prescribed local model and measured workflow controls. Preserve a frozen thin-wrapper baseline so each later capability can be evaluated against bare pi and the original Magpie configuration.
+- **Non-Goals:** Hosted inference, user-selectable models, a fork of pi, model training, parallel inference on one machine without evidence, and implementation details for any milestone before its just-in-time spec.
+- **Planning Rule:** Milestones define outcomes, boundaries, dependencies, and acceptance criteria only. Write specs and implementation plans just-in-time against live `HEAD` when each milestone starts.
+
+## Milestone Overview
+
+| ID | Milestone | Source Issues | Depends On | Parallelizable With | Status |
+| --- | --- | --- | --- | --- | --- |
+| M1 | Offline MVP | - | None | - | Pending |
+| M2 | Freeze the baseline and establish evaluations | - | M1 | - | Pending |
+| M3 | Single-model runtime | - | M2 | M4 | Pending |
+| M4 | Guards and budgets | - | M2 | M3 | Pending |
+| M5 | Evidence gate and ledger | - | M3, M4 | - | Pending |
+| M6 | Planning workflow | - | M5 | - | Pending |
+| M7 | Delivery workflow | - | M6 | - | Pending |
+| M8 | Serial read-only scouts | - | M3, M6 | - | Pending |
+| M9 | Evidence-gated multi-model runtime | - | M3, M8 | - | Pending |
+
+## Dependency Flow
+
+```text
+M1 -> M2
+M2 -> M3 and M4 (parallel)
+M3 + M4 -> M5 -> M6 -> M7
+M3 + M6 -> M8
+M3 + M8 -> M9
+```
+
+## Cross-Cutting Constraints and External Contracts
+
+- Magpie runs local models only. It must not fall back to hosted inference or download models automatically.
+- The initial model contract is an Ollama model named `inkling-2-mini-128k` with a 131072-token context window. Magpie prescribes the model; people cannot select another one.
+- Keep each bird's configuration, model settings, sessions, and installed resources in that bird's own home. Shared behavior belongs in `@avandar/aiviary-core` and each bird opts into it.
+- Preserve pi's prompt and declared tools unless a later milestone's measured evaluation approves a change.
+- One model generates at a time by default. Later model roles must pass their own evidence gate before becoming defaults, and Magpie must not unload models it does not manage.
+- A milestone may be implemented only in this repository. External systems are expressed as contracts, not as milestones owned elsewhere.
+- The local adapter benchmark is still in progress. Until it gives a verdict, the initial model remains the base `inkling-2-mini-128k` contract above.
+
+## M1: Offline MVP
+
+- **Outcome:** Magpie is usable as a thin offline wrapper around bare pi with the prescribed local model and the selected failure-path extensions.
+- **Dependencies:** None.
+- **In scope:** The base model, a model lock, the loop-abort and read-directory guards from `pi-small-model-addons`, and pinned `@sting8k/pi-vcc`.
+- **Out of scope:** Magpie's proposed workflow architecture, the write-versus-edit guard, additional model roles, and evaluation infrastructure.
+- **Acceptance criteria:**
+  - Magpie launches against the local prescribed model and cannot be switched to another model through its normal model-selection paths.
+  - A missing model or unavailable local server produces an actionable error that names the fix.
+  - The selected extensions run with pi's existing prompt and tools.
+  - A live coding check exercises a tool call and a file edit successfully.
+- **Readiness & verification:** The local Ollama model contract is available, and the repository's standard checks pass.
+- **Deferred to milestone spec:** Launcher integration, package declarations, extension pin representation, and focused automated test design.
+
+## M2: Freeze the Baseline and Establish Evaluations
+
+- **Outcome:** The M1 configuration is preserved as `magpie-legacy`, and a repeatable evaluation baseline can compare it with bare pi using the same prescribed model.
+- **Dependencies:** M1.
+- **In scope:** Freeze the thin-wrapper behavior; use `smevals` for the inner evaluation and a fixed Terminal-Bench 2.1 subset as an external yardstick; capture task success and efficiency measures.
+- **Out of scope:** New Magpie workflow features, custom evaluation infrastructure where `smevals` suffices, and changing the frozen baseline to improve its results.
+- **Acceptance criteria:**
+  - `magpie-legacy` remains runnable as the unchanged M1 baseline.
+  - Bare pi and `magpie-legacy` run the same fixed tasks under documented budgets.
+  - Results include pass rate under a time limit and, on jointly solved tasks, wall-clock time, tool calls, and output tokens.
+  - Evaluation results can be reproduced from versioned task and configuration inputs.
+- **Readiness & verification:** M1 is available, the local model is stable, and the selected `smevals` workflow and Terminal-Bench subset can run on the target machine.
+- **Deferred to milestone spec:** Exact task selection, harness commands, result format, and repeat policy.
+
+## M3: Single-Model Runtime
+
+- **Outcome:** Magpie checks and manages its prescribed local model before and during a session without silently accepting an unavailable, misconfigured, or truncated runtime.
+- **Dependencies:** M2.
+- **In scope:** A single-model runtime boundary, model configuration and lock, preflight checks, context-integrity checks, session pinning, and runtime status.
+- **Out of scope:** Loading multiple models, automatic downloads, model routing, and changing the model prompt or tool set.
+- **Acceptance criteria:**
+  - Startup verifies server health, model identity, effective context, and required runtime availability before work begins.
+  - A failed check stops with an actionable diagnostic rather than continuing with a misleading configuration.
+  - Magpie detects a material gap between locally estimated input and the server-reported input and reports possible truncation.
+  - A session keeps its selected model available, and status reports model and context information.
+  - Magpie manages only models it names and does not unload models owned by other tools.
+- **Readiness & verification:** M2 provides a frozen baseline; tests can exercise the local model server and controlled failure responses.
+- **Deferred to milestone spec:** Runtime interface, server-specific operations, preflight thresholds, and status presentation.
+
+## M4: Guards and Budgets
+
+- **Outcome:** Failure-triggered safeguards and explicit work budgets bound damaging or unproductive runs without altering pi's prompt or declared tools.
+- **Dependencies:** M2.
+- **In scope:** Loop and repetition aborts, destructive-action protections, checkpoints, read-directory repair, shell timeouts, deterministic output caps, and wall-clock, turn, and no-progress budgets.
+- **Out of scope:** Replacing pi's edit tool, model-authored summaries, thinking caps, and promoting the write-versus-edit guard beyond shadow observation.
+- **Acceptance criteria:**
+  - Repeated unproductive calls and verbatim response loops stop according to bounded rules.
+  - Destructive actions are refused or require confirmation according to the agreed safety boundary.
+  - Long-running commands and output are bounded while preserving access to complete output.
+  - Budget exhaustion returns a useful hand-back with verified state and the reason for stopping.
+  - The write-versus-edit guard remains observational, and read-before-edit remains log-only.
+- **Readiness & verification:** The M1 baseline and representative failure cases are available for focused tests.
+- **Deferred to milestone spec:** Guard thresholds, protected-path policy, checkpoint behavior, and output truncation details.
+
+## M5: Evidence Gate and Ledger
+
+- **Outcome:** Work is reported as complete only when the declared checks pass against the current workspace state, with a durable record of what was verified.
+- **Dependencies:** M3, M4.
+- **In scope:** Check declarations, baseline results, completion-time verification, a ledger tied to the workspace tree, bounded failure hand-back, and explicit unverified outcomes.
+- **Out of scope:** Planning and review workflows, automatic acceptance of model claims, and broad evaluation redesign.
+- **Acceptance criteria:**
+  - Checks run at baseline and at task completion, with exit status and evidence tied to the current tree.
+  - A failing check returns its output to the work session within a bounded retry policy.
+  - A result without meaningful checks is labeled unverified and is never represented as a verified success.
+  - Earlier passing evidence cannot certify a changed workspace.
+- **Readiness & verification:** M3 supplies trustworthy runtime state, and M4 supplies checkpoints and bounded failure handling.
+- **Deferred to milestone spec:** Ledger persistence, check declaration format, retry limits, and output excerpts.
+
+## M6: Planning Workflow
+
+- **Outcome:** A person can choose the work depth, review grounded exploration, answer bounded clarification questions, and approve a spec and plan before implementation begins.
+- **Dependencies:** M5.
+- **In scope:** Read-only exploration, approach brainstorming in the thorough path, user questions, assumptions, acceptance criteria, implementation planning, and a single approval point.
+- **Out of scope:** Executing implementation tasks, automated review, pull-request creation, and sub-agents that write to the workspace.
+- **Acceptance criteria:**
+  - Planning can explore and ask questions without making workspace changes.
+  - Questions present bounded choices and a recommended default; dismissed questions are recorded as assumptions.
+  - Specs state acceptance criteria and exclusions, and plans link every criterion to one or more tasks and verification methods.
+  - The user approves the plan before any build work starts.
+  - The chosen depth corresponds to a clear, documented workflow boundary.
+- **Readiness & verification:** M5 can provide baseline check results and evidence records; the interaction can be exercised in an interactive terminal.
+- **Deferred to milestone spec:** Session transitions, structured artifact schemas, depth options, and non-interactive behavior.
+
+## M7: Delivery Workflow
+
+- **Outcome:** An approved plan can be implemented, verified, reviewed, corrected within bounded stop rules, and presented for explicit pull-request approval.
+- **Dependencies:** M6.
+- **In scope:** Foreground implementation sessions, task checkpoints, completion-gate integration, review from unmet criteria and evidence, reproducible findings, bounded fixes, and a confirmed pull-request hand-off.
+- **Out of scope:** Unapproved publishing or merging, automatic fixes for unreproduced findings, and unattended actions that cross the user's approval boundary.
+- **Acceptance criteria:**
+  - Build tasks follow the approved plan and are checked by the evidence gate.
+  - Review findings include reproducible evidence; unverified findings are shown to the person and are not fixed automatically.
+  - Fixes stop or roll back when they fail their reproduction or worsen the checkpointed suite.
+  - Review and fix rounds stop at the defined limit and produce a hand-back.
+  - Opening a pull request requires explicit confirmation, and its summary distinguishes verified from unverified work.
+- **Readiness & verification:** M6 produces approved plans and criteria; M5 supplies the completion ledger.
+- **Deferred to milestone spec:** Task execution boundaries, finding schema, fix-loop policy, and pull-request integration.
+
+## M8: Serial Read-Only Scouts
+
+- **Outcome:** Magpie can delegate bounded read-only exploration to a child process without compromising workspace safety or the one-generation-at-a-time policy.
+- **Dependencies:** M3, M6.
+- **In scope:** Read-only scout jobs with explicit tool allowlists, bounded time and output, citations, and parent-owned interpretation.
+- **Out of scope:** Write-capable children, nested delegation, concurrent model generation, and making scouts mandatory before evaluation.
+- **Acceptance criteria:**
+  - A scout cannot write to the workspace or launch further children.
+  - Scout results are bounded, cite relevant paths, and return control to the parent session.
+  - Only one model generates at a time on the machine.
+  - Evaluation determines whether scouts improve exploration enough to justify their latency and context costs before they become a default.
+- **Readiness & verification:** M3 provides runtime controls, and M6 provides a planning workflow where read-only exploration can be measured.
+- **Deferred to milestone spec:** Process lifecycle, tool allowlist, result size, cancellation, and evaluation thresholds.
+
+## M9: Evidence-Gated Multi-Model Runtime
+
+- **Outcome:** Magpie can load, release, and schedule additional local models under an explicit resource policy, adding a role only when evaluation shows a net benefit.
+- **Dependencies:** M3, M8.
+- **In scope:** Model manifests, reported memory budgets, helper load and release policy, serialized request scheduling, status for loaded and waiting models, and per-role evaluation gates.
+- **Out of scope:** Hosted models, unmeasured parallel generation, evicting the active coder for a helper, and enabling a role without evidence.
+- **Acceptance criteria:**
+  - Additional models remain local and are loaded only when their role requires them.
+  - The active coder is not evicted to load a helper, and memory policy leaves capacity for project work.
+  - Requests serialize by default; any concurrent generation requires measured evidence that it is faster without degrading outcomes.
+  - Each candidate role is enabled only after it meets its stated evaluation gate, including its resource and latency costs.
+  - Magpie never unloads a model it does not manage.
+- **Readiness & verification:** M3 provides the single-model runtime contract, and M8 establishes bounded child execution.
+- **Deferred to milestone spec:** Resource budgets, load/unload policy, candidate-role order, and per-role evaluation design.
