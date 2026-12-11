@@ -75,7 +75,7 @@ What these imply for a local agent:
 | Task | Verifier | Agent time | Tool calls | Output tokens | Input tokens (cached) | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | `fix-git` | Pass | 102 s | 14 | 4,259 | 96,527 (75,325) | Finished well inside its limit |
-| `overfull-hbox` | Pass | 750 s (timed out) | 21 | 17,490 | 272,334 (219,136) | The agent hit the task's time limit, but the work it had done already satisfied the verifier. Four commands failed, including `python3: command not found`; no malformed tool call occurred |
+| `overfull-hbox` | Pass | 750 s (timed out) | 21 | 17,490 | 272,334 (219,136) | The agent hit the task's time limit, but the work it had done already satisfied the verifier. Four commands failed; the single reported format-error hit was `python3: command not found`, not a malformed tool call |
 
 Other arm A attempts in the interim snapshot:
 
@@ -97,11 +97,12 @@ property the architecture is designed to protect.
 
 ### Arm B
 
-The merged `Q8_0` model was still downloading when this was written; the
-interim snapshot had about 6.0 GB of the 27.82 GB file. Whether Ollama can
-serve that GGUF with working tool calls and thinking is not yet confirmed. If
-it cannot, the fallback is to serve it with llama.cpp, which the adapter's
-card documents.
+The benchmark's local merged `Q8_0` GGUF copy had about 6.0 GB of its 27.82 GB
+file. Separately, the Ollama pull for
+`hf.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF:Q8_0` had stopped at about
+18 GB of 27 GB and was resumed. Whether Ollama can serve that model with
+working tool calls and thinking is not yet confirmed. If it cannot, the
+fallback is to serve it with llama.cpp, which the adapter's card documents.
 
 ## What a result can and cannot show
 
