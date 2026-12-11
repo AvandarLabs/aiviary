@@ -173,8 +173,9 @@ reviewer models. Its findings, which the author calls tentative:
   of review in the original conversation. In this paper's data the gap was
   small and not significant (F1 28.6% against 27.1%). The comparison also
   changes whether the request is visible.
-- F1 ranges from about 17 to 42% by condition. These scores are low, but F1
-  alone does not establish that most planted errors were missed.
+- F1 ranges from 21.7 to 32.3% across the conditions in Table 2. These scores
+  are low, but F1 alone does not establish how many planted errors were
+  missed.
 
 "Groundability, Not Scale Alone: When Weak Reviewers Can Audit Strong Coding
 Agents" studied 411 execution-labeled traces. On 154 GPT-5.4 traces,
@@ -277,10 +278,10 @@ Terminal-Bench rows are three attempts per task; SWE-bench Pro is one.
 - The card adds: "It does not make the model more capable when time is
   unlimited." The 1-hour gain is concentrated on the 55 medium tasks (+14.5 ±
   8.3); on hard tasks it is +6.7 ± 9.6, within noise.
-- Work per solved task in the 4-hour evaluations: 22% fewer tool calls and
-  38% fewer output tokens on Terminal-Bench 2.1 (the 33 tasks both models
-  solved in all three attempts), and 33% fewer tool calls and 40% fewer output
-  tokens on SWE-bench Pro (13 tasks).
+- In the 4-hour Terminal-Bench 2.1 evaluations, the 33 tasks both models
+  solved in all three attempts used 22% fewer tool calls and 38% fewer output
+  tokens. On the 13 SWE-bench Pro tasks both models solved, the adapted model
+  used 33% fewer tool calls and 40% fewer output tokens.
 - Under the 1-hour limit, agent timeouts dropped from 124 to 67 of 267
   attempts.
 - The separate GGUF card states: "These GGUF files have not been re-evaluated

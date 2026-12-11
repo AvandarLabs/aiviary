@@ -42,6 +42,12 @@ Per attempt the run records: pass or fail from the task's own verifier,
 whether the agent timed out, wall-clock, tool calls, assistant turns, output
 tokens, input and cached tokens, and tool or format errors.
 
+Local measurements in this interim report come from the run's Harbor task
+configurations, session and result records, the saved speed capture, and
+Ollama CLI observations collected on 2026-12-11. Those machine-specific
+records are not included in this public repository, so the snapshot is not a
+replayable result bundle.
+
 ## What has been measured so far
 
 ### Speed and memory of the base model (arm A)
@@ -91,10 +97,11 @@ property the architecture is designed to protect.
 
 ### Arm B
 
-The merged `Q8_0` model was still downloading when this was written. Whether
-Ollama can serve that GGUF with working tool calls and thinking is not yet
-confirmed. If it cannot, the fallback is to serve it with llama.cpp, which
-the adapter's card documents.
+The merged `Q8_0` model was still downloading when this was written; the
+interim snapshot had about 6.0 GB of the 27.82 GB file. Whether Ollama can
+serve that GGUF with working tool calls and thinking is not yet confirmed. If
+it cannot, the fallback is to serve it with llama.cpp, which the adapter's
+card documents.
 
 ## What a result can and cannot show
 
