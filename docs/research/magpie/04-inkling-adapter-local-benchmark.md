@@ -52,7 +52,7 @@ tokens, input and cached tokens, and tool or format errors.
 | Prompt processing | 515 tokens per second (one 4,123-token prompt) |
 | Generation | 60.6 tokens per second (1,500 tokens) |
 | Memory reported by the server just after load | 22 GB |
-| Memory reported during the benchmark | Rose in steps to 48 GB as tasks ran |
+| Memory reported during the benchmark | Rose in steps, reaching 46 to 48 GB as tasks ran (read from the server's process list at different times) |
 
 What these imply for a local agent:
 

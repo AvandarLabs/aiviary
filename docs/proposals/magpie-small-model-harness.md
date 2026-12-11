@@ -32,41 +32,54 @@ loop.**
 
 Each point links to the research document that supports it.
 
-1. **Bare pi is the only measured configuration for this model, and no
-   existing plugin has been shown to beat bare pi on any model.** The author
-   of the most developed harness says that comparison "isn't published".
+1. **Stock pi is the only pi configuration measured with this model, and none
+   of the surveyed plugins has a published comparison against bare pi.** The
+   author of the most developed harness says that comparison "isn't
+   published". (The model card also reports the model under other harnesses,
+   such as mini-swe-agent and bash-only loops.)
    ([01](../research/magpie/01-existing-harnesses.md),
    [02](../research/magpie/02-benchmarks-and-evals.md))
-2. **The fine-tuned pi adapter buys efficiency, not capability,** and it was
-   trained inside bare pi. Changing pi's prompt or tools moves the adapted
-   model off what it learned, by an unknown amount.
-   ([03](../research/magpie/03-model-and-runtime.md))
-3. **Heavy harness-owned staging lost to a free-form agent at this size.** In
-   the one matched study, staged pipelines scored 3.5 to 8.5 points below a
-   free-form agent at 27B and 31B, while using several times fewer tokens. A
-   process whose phases are harness-owned but whose steps are free-form has
-   not been tested by anyone.
+2. **The fine-tuned pi adapter makes the model do less work per task.** With a
+   generous time budget its accuracy is unchanged ("It does not make the
+   model more capable when time is unlimited"); under a 1-hour limit the
+   saved work becomes a significant accuracy gain. It was trained inside pi,
+   so the effect of any change to pi's prompt or tools on the adapted model
+   is unmeasured. ([03](../research/magpie/03-model-and-runtime.md))
+3. **Removing the free-form loop cost accuracy on large dense models.** In the
+   one matched study, pipelines in which the harness chose every step scored
+   3.5 to 8.5 points below a free-form agent with dense 27B and 31B models on
+   easy repository tasks, while using several times fewer tokens. Inkling 2
+   Mini is a different kind of model (5.4B effective active parameters), and
+   that study did not test a process whose phases are harness-owned but
+   whose steps are free-form. We found no study that does.
    ([02](../research/magpie/02-benchmarks-and-evals.md))
-4. **Nudges do not rescue long tasks; executed feedback does.** Tasks that hit
-   a cap mostly fail, and corrections without new evidence did not save them.
+4. **Interventions that add no new information have a poor record on long
+   tasks; executed feedback has a good one.** In one harness's Terminal-Bench
+   run, all 11 tasks that hit its thinking cap failed and its ten
+   most-corrected tasks failed (the author notes this does not prove the
+   interventions caused the failures, and that corrections do help on short
+   exercises). Most tasks that reach a turn cap fail.
    ([01](../research/magpie/01-existing-harnesses.md),
    [02](../research/magpie/02-benchmarks-and-evals.md))
-5. **Review by a model is weak, and weaker when ungrounded.** Model reviewers
-   missed most planted errors; a reviewer that is no stronger than the author
-   adds little; structured but unexecuted evidence raises false rejections
-   along with catches. ([02](../research/magpie/02-benchmarks-and-evals.md))
+5. **Review by a model is weak, and worse when ungrounded.** Model reviewers
+   missed most planted errors. A second model was not shown to beat one
+   fresh-session review by the same model, although the two together caught
+   more than two same-model reviews. Structured but unexecuted evidence
+   raised false rejections along with catches.
+   ([02](../research/magpie/02-benchmarks-and-evals.md))
 6. **The model's own card lists its limits:** reasoning loops, weak adherence
    to detailed instructions and conventions, destructive actions without
    confirmation, inaccurate reports of its own work, and decline over long
    conversations. ([03](../research/magpie/03-model-and-runtime.md))
 7. **Local physics.** On the development machine the base model processed a
-   prompt at about 515 tokens per second and generated at about 61. A cold
-   100k-token prompt therefore costs over three minutes before the first new
-   token, and one maximum-length turn about nine minutes. Memory for one
-   model grew from 22 to 48 GB over a series of long runs. Ollama truncates an
-   over-long prompt silently. For a custom endpoint, pi folds any
-   mid-session prompt or tool change into the start of the conversation,
-   which discards the server's cached prefix.
+   4,123-token prompt at about 515 tokens per second and generated at about
+   61. If those rates hold, an uncached 100k-token prompt costs over three
+   minutes before the first new token, and a turn that uses the full 32k
+   output allowance about nine minutes of generation. The server reported 22
+   GB for the model just after loading and 46 to 48 GB during long runs.
+   Ollama truncates an over-long prompt silently. For a custom endpoint, pi
+   folds any mid-session prompt or tool change into the start of the
+   conversation, which discards the server's cached prefix.
    ([03](../research/magpie/03-model-and-runtime.md),
    [04](../research/magpie/04-inkling-adapter-local-benchmark.md))
 8. **A local evaluation cannot resolve small accuracy differences.** The
@@ -229,10 +242,13 @@ set.
 5. **Pull request.** A templated description, a confirmation from the
    person, and then the request is opened.
 
-Whether a fresh build session really beats continuing in the plan session is
-the first thing the workflow evaluation must settle. The engine supports
-both. Per-task sessions are an option for large plans, to be justified by
-measurement.
+The three-session split is a hypothesis, not a settled default. The argument
+for a fresh build session is the model card's warning about long
+conversations; the argument against is that the only nearby evidence
+disfavors breaking work into stages. The engine supports both a fresh build
+session and continuing in the plan session, and the first workflow
+experiment decides which becomes the default. Per-task sessions are an
+option for large plans, to be justified by measurement.
 
 **The engine is command-driven.** pi allows a session to be replaced only
 from a command handler, so the engine advances through commands (start, next,
@@ -326,8 +342,9 @@ Configurations: bare pi with the base model; bare pi with the adapted model;
 **magpie-legacy** (the first milestone, frozen); **magpie**; optionally
 little-coder on the same model.
 
-What is measured: pass rate; wall-clock, tool calls, and output tokens on
-jointly solved tasks; how often each guard would have fired; edit failures;
+What is measured: pass rate under a fixed time budget that matches real use
+(the setting in which efficiency turns into accuracy); wall-clock, tool
+calls, and output tokens on jointly solved tasks; how often each guard would have fired; edit failures;
 compactions; and process checks (a question asked when a fact was missing,
 criteria with passing ledger entries, files changed outside the plan,
 reproduced findings over all findings, hand-backs by reason).
@@ -348,9 +365,9 @@ Which plugins, given that none is proven on this model:
 | --- | --- |
 | Two failure-path guards from pi-small-model-addons (repetition loop and read-directory), pinned to a commit | They act only when the model misbehaves, target limits the model card names, keep no state outside the session, and use only documented hooks |
 | Not that package's write-versus-edit guard | It blocks whole-file rewrites that pi's own prompt permits, and its hint names parameters (`old_string`, `new_string`) that pi 1.8.0's `edit` does not have. It returns later, in shadow mode |
-| pi-vcc (`@sting8k/pi-vcc`), pinned | Compaction without a model call, which on a local model saves minutes of the only GPU |
-| Not little-coder | It replaces pi's prompt, disables project context files, patches pi at launch, pins an older pi range, and is tuned for a 32k context with 4k outputs. It has never been compared with bare pi. It is better used as a comparison point in the evaluation |
-| Not pi-minimal-subagents | A clean design with no evidence and no history. Sub-agents arrive with the architecture, behind a gate |
+| pi-vcc (`@sting8k/pi-vcc`), pinned | Compaction without a model call (about 1 ms by its own measurement), where pi's default spends a model call on the only GPU |
+| Not little-coder | It replaces pi's prompt, stops pi from loading project context files (injecting the nearest `AGENTS.md` once, capped, instead), patches pi at launch, pins an older pi range, and is tuned for a 32k context with 4k outputs. No comparison of it with bare pi is published. It is better used as a comparison point in the evaluation |
+| Not pi-minimal-subagents | A clean design with no published task results and a single day of commits. Sub-agents arrive with the architecture, behind a gate |
 | Not pi-llama | Obsolete: pi ships that support |
 
 That frozen configuration becomes **magpie-legacy** in the second milestone.
@@ -387,10 +404,13 @@ Every later change to magpie is judged against it and against bare pi.
 
 - Offline models only, a forced model, a thorough gated workflow, sub-agents,
   and multi-model support with load and unload policy are all feasible.
-- Hosted-agent speed is not. A full run will take tens of minutes to hours.
+- Hosted-agent speed is not. Single benchmark tasks already take 2 to 12
+  minutes on the development machine; a full run is estimated at tens of
+  minutes to hours.
 - Parallel sub-agents will not make it faster on one GPU. They isolate
   context.
-- The model will not solve the hardest tasks. The harness's job there is to
+- The model will fail most of the hardest tasks (it scores 5.6% on the
+  hardest published terminal benchmark). The harness's job there is to
   notice and hand back.
 - Self-review will miss defects. The design limits the damage a wrong finding
   can do; it does not make review reliable.

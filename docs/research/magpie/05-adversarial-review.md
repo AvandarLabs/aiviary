@@ -80,16 +80,16 @@ Skeptics and proponents converged far more than they disagreed.
 | --- | --- | --- | --- | --- |
 | 1 | Stage decomposition lost to a free-form agent at 27B and 31B in the only matched study. Ten phases with a session each repeats that shape | Evidence skeptic | Accepted in part. That study removed the free-form loop entirely, so it does not test harness-owned phases with a free-form loop inside. But it is the only evidence at this size and it points the wrong way | The process shrinks to three sessions by default (plan, build, review). Whether a fresh build session beats continuing in the plan session becomes the first workflow experiment, and the engine supports both |
 | 2 | A hash-anchored edit tool replaces a tool the adapted model was trained on and changes what every `read` returns. Its large gains were against a patch format, not against string replacement | Both skeptics, conceded by the reliability proponent | Accepted | Keep pi's `edit`. Log edit failures in evaluation |
-| 3 | A thinking budget has a negative signal (all 11 capped tasks failed) and fights an adapter evaluated with 32k output tokens per turn | Evidence skeptic, conceded by the reliability proponent | Accepted | Cut. Keep the abort on verbatim repetition, and turn and time budgets |
-| 4 | Five roles and up to four models contradict the research's own ordering, cannot fit together when one model's memory grows past 40 GB, and on Ollama a second adapter is a second full copy of the weights | Both skeptics | Accepted | One resident model. Multi-model support is a later runtime capability with an evidence gate per role |
+| 3 | A thinking budget has a negative signal (all 11 capped tasks failed, though the write-up notes that this does not prove the cap caused it) and fights an adapter evaluated with 32k output tokens per turn | Evidence skeptic, conceded by the reliability proponent | Accepted | Cut. Keep the abort on verbatim repetition, and turn and time budgets |
+| 4 | Five roles and up to four models contradict the research's own ordering, cannot fit together when one model's memory grows past 40 GB, and on Ollama, which documents no way to attach an adapter per request, a second adapter probably means a second full copy of the weights | Both skeptics | Accepted | One resident model. Multi-model support is a later runtime capability with an evidence gate per role |
 | 5 | A virtual model, per-phase tool changes, and per-turn cards all invalidate the server's cached prefix. For a custom endpoint pi folds later system messages into the head by default | Systems skeptic | Accepted | Freeze the prompt and tool set per session. No virtual model. Restrict a session by blocking calls, not by changing the declared tools mid-session |
 | 6 | A switch per mechanism cannot be evaluated: the adapter's publisher needed 89 tasks with three attempts for intervals of about 5 to 6 points | Evidence skeptic | Accepted | Mechanisms start in shadow mode (log when they would fire). They are judged on firing rate, efficiency, process checks, and not being worse, and ship in a few bundles |
 | 7 | Skill cards, helper-model summaries of tool output, and `AGENTS.md` moved to the tail each rewrite what the adapted model reads. A small model summarizing test output violates "evidence over assertion" | Evidence skeptic, conceded by the reliability proponent | Accepted | Cut all three. Truncate long output deterministically and keep the full text on disk. Use pi's native context files |
-| 8 | Compaction replacement, a recall tool, and a semantic index solve problems of a 32k window. On the adapter card a 256k window scored no higher than 131k | Evidence skeptic | Accepted in part. The reliability proponent's counterpoint stands: when compaction does fire, pi's default is a slow model call on the only GPU | Defer the index. Log how often compaction fires first. Decide the compactor by a forced-compaction comparison |
+| 8 | Compaction replacement, a recall tool, and a semantic index solve problems of a 32k window. On the adapter card a run with a 256k window (and 64k output tokens per turn) scored no higher than the 131k run | Evidence skeptic | Accepted in part. The reliability proponent's counterpoint stands: when compaction does fire, pi's default is a slow model call on the only GPU | Defer the index. Log how often compaction fires first. Decide the compactor by a forced-compaction comparison |
 | 9 | Triage by a model adds a failure point, and pi's classifier support for chat models needs the llama.cpp router, not Ollama | Workflow proponent, systems skeptic | Accepted | The person picks the depth: quick, standard, or full |
 | 10 | Approvals scattered through a long run are worse than useless on a slow model: an idle gate past Ollama's five-minute keep-alive unloads the model | Systems skeptic, workflow proponent | Accepted | Front-load the person into one sitting (questions, then one approval), then run unattended until the pull request confirmation. Pin the model for the session |
-| 11 | No failure handling. A memory shortage shows up as queueing, not an error. A single 32k-token turn can take nine minutes, so turn caps do not bound time | Systems skeptic | Accepted | Preflight checks, wall-clock budgets with process-group kill, resumable run state, no automatic model downloads |
-| 12 | Shared Ollama state strains the rule that each bird is independent: context size needs derived models in the shared store, and keep-alive and limits are server-wide | Systems skeptic | Accepted | Magpie manages only the models it names, never unloads another tool's model, and keeps its run state, ledgers, and indexes in its own home or in the project |
+| 11 | No failure handling. A model that does not fit is queued while idle models unload; it is not reported as an error. A single 32k-token turn would take about nine minutes at the measured generation speed, so turn caps do not bound time | Systems skeptic | Accepted | Preflight checks, wall-clock budgets with process-group kill, resumable run state, no automatic model downloads |
+| 12 | Shared Ollama state strains the rule that each bird is independent: through pi's OpenAI-compatible path the context size comes from a derived model or a server setting in the shared store, and the default keep-alive and the queue limit are server-wide | Systems skeptic | Accepted | Magpie manages only the models it names, never unloads another tool's model, and keeps its run state, ledgers, and indexes in its own home or in the project |
 | 13 | pi moved from 1.5.0 to 1.8.0 in about a month with breaking changes in most releases. Third-party extensions lag | Systems skeptic | Accepted | Own the guards in the long run. Depend only on documented hooks. Run contract tests on each pi upgrade |
 | 14 | Two parallel scouts contradict "one GPU" | Both skeptics | Accepted | Serial, read-only scouts only, introduced behind an evidence gate |
 | 15 | Headless implementer and fixer children cannot ask for confirmations | Workflow proponent | Accepted | Write phases run as foreground sessions. Children are for read-only scouting |
@@ -135,9 +135,9 @@ that mattered:
 | 02 | Qwen3.8-27B's 73.0% was labeled as a pi result. The model card names pi only for Inkling 2 Mini in that row | Relabeled |
 | 02 | A quotation about GGUF files was attributed to the wrong model card | Attributed to the GGUF card, quoted exactly |
 | 02 | "Published runs use data-center GPUs" ignored little-coder's laptop runs | Narrowed to the pi and Inkling comparisons |
-| 02 | The first write-up of the cross-model review study overstated the benefit of a fresh review context | Corrected: in that study's data the fresh-context gap was not significant |
+| 02 | The first write-up of the cross-model review study overstated the benefit of a fresh review context | Corrected: in that study's data the fresh-context gap was not significant (F1 28.6% against 27.1%, in a comparison that also changes whether the request is visible) |
 | 03 | The adapter was said to be trained on full-precision weights | It was trained on the base model's released weights; the merged file was made from the BF16 base |
-| 03 | Memory at a 131k context was given as 24 to 30 GB | Observed range is 22 to 48 GB, growing with the conversations being cached |
+| 03 | Memory at a 131k context was given as 24 to 30 GB | Observed readings run from 22 GB after load to between 46 and 48 GB during long runs |
 | 03 | "Use effort levels before adding models" ignored that the adapter card says not to run it at effort `none`, and that a merged file cannot drop the adapter | Reworded to "start with one model" and marked as needing measurement |
 | 03 | Several memory estimates and runtime statements were written as facts | Marked as estimates or inferences |
 | 01 | pi-llama's license, pi-vcc's section count, and several descriptions of little-coder mechanisms were imprecise | Corrected |
@@ -151,6 +151,21 @@ Three findings were new information, not corrections, and changed the design:
 2. pi-small-model-addons' write guard tells the model to use `old_string` and
    `new_string`, which are not the parameter names of pi 1.8.0's `edit`.
 3. Ollama truncates an over-long prompt silently.
+
+## Second verification pass
+
+A second verifier checked this document and the proposal after they were
+written: 93 claims, 64 verified, 4 wrong, 21 imprecise, 3 unsupported, and 1
+that could not be checked. The wrong and unsupported ones were overstatements
+in the proposal's summary of the evidence: "bare pi is the only measured
+configuration" (other harnesses are on the model card), the adapter described
+as buying no capability at all (it gains accuracy under a time limit), the
+staging result applied to Inkling 2 Mini without qualification, and a memory
+figure the verifier could not find in a saved file. All were reworded. Two
+consequences were taken into the design: pass rate under a realistic time
+limit is a primary outcome of the evaluation, and the three-session split is
+stated as a hypothesis that the first workflow experiment decides, not as a
+default the evidence supports.
 
 ## Did verification change the conclusions
 

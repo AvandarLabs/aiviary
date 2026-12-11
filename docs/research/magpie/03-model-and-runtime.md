@@ -130,7 +130,7 @@ What is installed on the development machine (observed directly on
   (and plain `true` or `false`), default `high`.
 - Loaded with a 131,072-token context it ran on Ollama's `mlx` runner, fully
   on the GPU. `ollama ps` reported 22 GB just after loading and rose in steps
-  to 48 GB over a series of long agent runs: the reported size grows with the
+  to between 46 and 48 GB over a series of long agent runs: the reported size grows with the
   conversations being cached.
 
 What Ollama's documentation says about lifecycle and concurrency:
@@ -205,8 +205,8 @@ unloading handled intelligently. That is feasible. The limits are physical.
 ### What a second model costs
 
 1. **Memory.** Weights plus the cached conversation. Observed: the base model
-   with a 131k context window went from 22 GB to as much as 48 GB over a
-   series of long runs. A second large model would need a similar amount again, and the
+   with a 131k context window went from 22 GB to between 46 and 48 GB over
+   a series of long runs. A second large model would need a similar amount again, and the
    `Q8_0` build starts about 8 GB higher. Small helpers should be much
    cheaper, but their size has to be read from the actual model files; none
    was measured here.
