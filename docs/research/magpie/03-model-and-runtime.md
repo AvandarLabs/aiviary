@@ -183,7 +183,7 @@ much newer binary.
 | | Ollama | llama.cpp router |
 | --- | --- | --- |
 | Already the owner's model install path | Yes | No |
-| Inkling 2 Mini support confirmed on the development machine | Yes for the base build, natively, on the MLX runner. The adapted GGUF under Ollama is being tested in [document 04](04-inkling-adapter-local-benchmark.md) | Not checked. The model card lists llama.cpp as supported; the locally installed `llama-server` build is older than the model |
+| Inkling 2 Mini support confirmed on the development machine | Yes for the base build, natively, on the MLX runner. The adapted `Q8_0` GGUF works once given Ollama's `inkling2` renderer and parser, but runs on the llama.cpp runner at about 2 generated tokens per second, too slow to use ([document 04](04-inkling-adapter-local-benchmark.md)) | Not checked. The model card lists llama.cpp as supported; the locally installed `llama-server` build is older than the model |
 | Integration with pi | Generic OpenAI-compatible endpoint | Built in, with `/llama` model management and classifier support |
 | Load and unload control | Keep-alive, `ollama stop`, automatic eviction of idle models | Explicit endpoints, model-count and memory-margin limits, idle sleep |
 | One base, several adapters | No documented per-request LoRA | Yes |
@@ -292,7 +292,7 @@ be made per machine class by measurement.
 | --- | --- | --- |
 | Work only with offline models | Feasible | The model server and every model call stay on the machine. Network use by tools (fetching dependencies, opening a pull request) is separate and should stay under the person's control |
 | Force the model choice | Feasible, with a caveat | The launcher can set the model, restrict the selectable set, and an extension can revert any change. pi's documentation describes no way to remove the `/model` screen itself, and this repository avoids patching pi on purpose |
-| Use the adapted model only if it benchmarks better | Feasible, with an honest limit | Its publisher reports equal accuracy and better efficiency. A local benchmark of a few hours can confirm or contradict the efficiency claim, but cannot resolve accuracy differences of a few points. See document 04 |
+| Use the adapted model only if it benchmarks better | Feasible, with an honest limit | Its publisher reports equal accuracy and better efficiency. A local benchmark of a few hours can confirm or contradict the efficiency claim, but cannot resolve accuracy differences of a few points. On the development machine the adapted build could only be served at about 2 tokens per second, so magpie keeps the base model. See document 04 |
 | Several models at once with smart loading | Feasible | Bounded by memory and one shared GPU. Expect isolation, not speed-up, from parallel work |
 | Sub-agents | Feasible | Serial by default on one GPU. Each child pays its own prompt-processing cost |
 | A thorough workflow: explore, brainstorm, ask, specify, plan, implement, review, fix, open a pull request | Feasible as a harness-owned process | The model can do each step. What it cannot be trusted to do is follow the whole process from instructions alone, or judge its own work without evidence. Review must rest on executed checks |

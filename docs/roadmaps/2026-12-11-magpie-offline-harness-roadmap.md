@@ -37,7 +37,7 @@ M3 + M8 -> M9
 - Preserve pi's prompt and declared tools unless a later milestone's measured evaluation approves a change.
 - One model generates at a time by default. Later model roles must pass their own evidence gate before becoming defaults, and Magpie must not unload models it does not manage.
 - A milestone may be implemented only in this repository. External systems are expressed as contracts, not as milestones owned elsewhere.
-- The local adapter benchmark is still in progress. Until it gives a verdict, the initial model remains the base `inkling-2-mini-128k` contract above.
+- The local adapter benchmark kept the base model: on the development machine the adapted build runs only on Ollama's llama.cpp runner, at about 2 generated tokens per second. The initial model remains the base `inkling-2-mini-128k` contract above.
 
 ## M1: Offline MVP
 
