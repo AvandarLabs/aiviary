@@ -26,19 +26,19 @@ model builds magpie will use.
 
 ## Setup
 
-| Item | Value |
-| --- | --- |
-| Machine | Apple M4 Max, 128 GB memory |
-| Model server | Ollama 0.40.21, MLX runner, fully on the GPU |
-| Arm A (baseline) | The installed base model (NVFP4 quantization, about 20 GB) with a 131,072-token context window |
-| Arm B (candidate) | The adapter merged into the base and quantized to `Q8_0` (27.82 GB), same context window. Stopped after its smoke test (see below) |
-| Arm C (stretch) | The unadapted base at `Q8_0`, to separate the adapter's effect from the quantization difference between A and B |
-| Harness | Bare pi 1.5.0 as Harbor's built-in pi agent, inside each task's container, reaching the model server on the host. Default tools and prompt, no extensions |
-| Request settings | pi's `openai-completions` API with a 32,768-token output limit. Harbor did not pass `--thinking` or sampling parameters. Session logs recorded `thinkingLevel` as `off`, although the server produced thinking text; `high` was the server default because no reasoning parameter was supplied, not a level pi set |
-| Tasks | 18 tasks from Terminal-Bench 2.1. The run was instructed to prefer easy and medium tasks a 26B model could plausibly solve within the limits; its exact selection method was not recorded |
-| Time limits | Each task's own agent time limit from the benchmark (for example 750 or 900 seconds), which was set for much faster hardware |
-| Attempts | One per task. Only Arm A ran the tasks |
-| Isolation | One model loaded at a time; one task at a time |
+| Item              | Value                                                                                                                                                                                                                                                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Machine           | Apple M4 Max, 128 GB memory                                                                                                                                                                                                                                                                                        |
+| Model server      | Ollama 0.40.21, MLX runner, fully on the GPU                                                                                                                                                                                                                                                                       |
+| Arm A (baseline)  | The installed base model (NVFP4 quantization, about 20 GB) with a 131,072-token context window                                                                                                                                                                                                                     |
+| Arm B (candidate) | The adapter merged into the base and quantized to `Q8_0` (27.82 GB), same context window. Stopped after its smoke test (see below)                                                                                                                                                                                 |
+| Arm C (stretch)   | The unadapted base at `Q8_0`, to separate the adapter's effect from the quantization difference between A and B                                                                                                                                                                                                    |
+| Harness           | Bare pi 1.5.0 as Harbor's built-in pi agent, inside each task's container, reaching the model server on the host. Default tools and prompt, no extensions                                                                                                                                                          |
+| Request settings  | pi's `openai-completions` API with a 32,768-token output limit. Harbor did not pass `--thinking` or sampling parameters. Session logs recorded `thinkingLevel` as `off`, although the server produced thinking text; `high` was the server default because no reasoning parameter was supplied, not a level pi set |
+| Tasks             | 18 tasks from Terminal-Bench 2.1. The run was instructed to prefer easy and medium tasks a 26B model could plausibly solve within the limits; its exact selection method was not recorded                                                                                                                          |
+| Time limits       | Each task's own agent time limit from the benchmark (for example 750 or 900 seconds), which was set for much faster hardware                                                                                                                                                                                       |
+| Attempts          | One per task. Only Arm A ran the tasks                                                                                                                                                                                                                                                                             |
+| Isolation         | One model loaded at a time; one task at a time                                                                                                                                                                                                                                                                     |
 
 Per attempt the run records: pass or fail from the task's own verifier,
 whether the agent timed out, wall-clock, tool calls, assistant turns, output
@@ -54,13 +54,13 @@ is not a replayable result bundle.
 
 ### Speed and memory
 
-| Measure | Value |
-| --- | --- |
-| Cold load to ready | 8.0 seconds |
-| Prompt processing | 515 tokens per second (one 4,123-token prompt) |
-| Generation | 60.6 tokens per second (1,500 tokens) |
-| Memory reported by the server just after load | 22 GB |
-| Memory reported during the benchmark | 22 GB just after load; the server later reported about 46 GB during tasks |
+| Measure                                       | Value                                                                     |
+| --------------------------------------------- | ------------------------------------------------------------------------- |
+| Cold load to ready                            | 8.0 seconds                                                               |
+| Prompt processing                             | 515 tokens per second (one 4,123-token prompt)                            |
+| Generation                                    | 60.6 tokens per second (1,500 tokens)                                     |
+| Memory reported by the server just after load | 22 GB                                                                     |
+| Memory reported during the benchmark          | 22 GB just after load; the server later reported about 46 GB during tasks |
 
 What these imply for a local agent:
 
@@ -83,26 +83,26 @@ Arm A passed 12 of 18 tasks (66.7%). Nine attempts timed out, including three
 that had already passed the task verifier. Across all attempts, 4,877,850 of
 5,599,858 input tokens were cached (87.1%).
 
-| Task | Verifier | Agent time | Tool calls | Output tokens | Input tokens (cached) |
-| --- | --- | --- | --- | --- | --- |
-| `build-cython-ext` | Pass (timed out) | 900 s | 58 | 14,117 | 1,464,578 (1,361,885) |
-| `cobol-modernization` | Fail (timed out) | 900 s | 32 | 20,308 | 470,880 (413,696) |
-| `constraints-scheduling` | Pass | 127.2 s | 4 | 6,142 | 27,880 (14,336) |
-| `db-wal-recovery` | Fail (timed out) | 900 s | 10 | 2,063 | 38,372 (24,576) |
-| `extract-elf` | Fail (timed out) | 900 s | 20 | 24,701 | 323,174 (258,048) |
-| `fix-git` | Pass | 102.4 s | 14 | 4,259 | 96,527 (75,325) |
-| `git-leak-recovery` | Pass | 125.2 s | 16 | 3,370 | 84,750 (57,344) |
-| `git-multibranch` | Fail (timed out) | 900 s | 28 | 16,318 | 356,532 (303,104) |
-| `log-summary-date-ranges` | Pass | 78.5 s | 6 | 2,112 | 33,610 (20,480) |
-| `multi-source-data-merger` | Pass | 83.3 s | 6 | 4,317 | 30,394 (18,432) |
-| `nginx-request-logging` | Pass | 226.1 s | 16 | 6,416 | 112,072 (86,016) |
-| `openssl-selfsigned-cert` | Pass | 128.5 s | 15 | 6,495 | 99,706 (77,824) |
-| `overfull-hbox` | Pass (timed out) | 750 s | 21 | 17,490 | 272,334 (219,136) |
-| `polyglot-c-py` | Fail (timed out) | 900 s | 0 | 0 | 0 (0) |
-| `regex-log` | Pass | 775.6 s | 6 | 20,640 | 107,479 (77,824) |
-| `sanitize-git-repo` | Pass (timed out) | 900 s | 29 | 10,976 | 1,648,373 (1,511,424) |
-| `sqlite-db-truncate` | Fail (timed out) | 900 s | 6 | 10,056 | 16,218 (4,096) |
-| `vulnerable-secret` | Pass | 874.4 s | 19 | 31,769 | 416,979 (354,304) |
+| Task                       | Verifier         | Agent time | Tool calls | Output tokens | Input tokens (cached) |
+| -------------------------- | ---------------- | ---------- | ---------- | ------------- | --------------------- |
+| `build-cython-ext`         | Pass (timed out) | 900 s      | 58         | 14,117        | 1,464,578 (1,361,885) |
+| `cobol-modernization`      | Fail (timed out) | 900 s      | 32         | 20,308        | 470,880 (413,696)     |
+| `constraints-scheduling`   | Pass             | 127.2 s    | 4          | 6,142         | 27,880 (14,336)       |
+| `db-wal-recovery`          | Fail (timed out) | 900 s      | 10         | 2,063         | 38,372 (24,576)       |
+| `extract-elf`              | Fail (timed out) | 900 s      | 20         | 24,701        | 323,174 (258,048)     |
+| `fix-git`                  | Pass             | 102.4 s    | 14         | 4,259         | 96,527 (75,325)       |
+| `git-leak-recovery`        | Pass             | 125.2 s    | 16         | 3,370         | 84,750 (57,344)       |
+| `git-multibranch`          | Fail (timed out) | 900 s      | 28         | 16,318        | 356,532 (303,104)     |
+| `log-summary-date-ranges`  | Pass             | 78.5 s     | 6          | 2,112         | 33,610 (20,480)       |
+| `multi-source-data-merger` | Pass             | 83.3 s     | 6          | 4,317         | 30,394 (18,432)       |
+| `nginx-request-logging`    | Pass             | 226.1 s    | 16         | 6,416         | 112,072 (86,016)      |
+| `openssl-selfsigned-cert`  | Pass             | 128.5 s    | 15         | 6,495         | 99,706 (77,824)       |
+| `overfull-hbox`            | Pass (timed out) | 750 s      | 21         | 17,490        | 272,334 (219,136)     |
+| `polyglot-c-py`            | Fail (timed out) | 900 s      | 0          | 0             | 0 (0)                 |
+| `regex-log`                | Pass             | 775.6 s    | 6          | 20,640        | 107,479 (77,824)      |
+| `sanitize-git-repo`        | Pass (timed out) | 900 s      | 29         | 10,976        | 1,648,373 (1,511,424) |
+| `sqlite-db-truncate`       | Fail (timed out) | 900 s      | 6          | 10,056        | 16,218 (4,096)        |
+| `vulnerable-secret`        | Pass             | 874.4 s    | 19         | 31,769        | 416,979 (354,304)     |
 
 These are single-attempt observations, not a stable estimate of pass rate.
 The results show that bare pi with the base model can complete tasks
@@ -140,14 +140,14 @@ would have kept the base's runner and quantization, is not possible: Ollama
 The same one-shot task used for Arm A (fix a buggy `add` in a one-file Python
 project), with bare pi 1.5.0 in JSON mode and an isolated pi home.
 
-| Measure | Arm A | Arm B |
-| --- | --- | --- |
-| Outcome | Fixed, verified | Fixed, verified |
-| Assistant turns | 4 | 4 |
-| Tool calls | 3 | 3 |
-| Turns with thinking | 3 of 4 | 4 of 4 |
-| Output tokens | 439 | 280 |
-| Wall-clock | Not recorded | 475 s |
+| Measure             | Arm A           | Arm B           |
+| ------------------- | --------------- | --------------- |
+| Outcome             | Fixed, verified | Fixed, verified |
+| Assistant turns     | 4               | 4               |
+| Tool calls          | 3               | 3               |
+| Turns with thinking | 3 of 4          | 4 of 4          |
+| Output tokens       | 439             | 280             |
+| Wall-clock          | Not recorded    | 475 s           |
 
 Thinking, native tool calls, and file edits all work for the adapted model.
 
@@ -156,11 +156,11 @@ Thinking, native tool calls, and file edits all work for the adapted model.
 Ollama serves the GGUF on its llama.cpp runner, not the MLX runner the base
 model uses.
 
-| Measure | Arm A (MLX runner) | Arm B (llama.cpp runner) |
-| --- | --- | --- |
-| Cold load to ready | 8.0 s | 11.1 s (llama-server start, from the server log) |
-| Prompt processing | 515 tokens per second | 26 to 36 tokens per second (a 6,119-token prompt) |
-| Generation | 60.6 tokens per second | 1.3 to 2.4 tokens per second (three requests) |
+| Measure            | Arm A (MLX runner)     | Arm B (llama.cpp runner)                          |
+| ------------------ | ---------------------- | ------------------------------------------------- |
+| Cold load to ready | 8.0 s                  | 11.1 s (llama-server start, from the server log)  |
+| Prompt processing  | 515 tokens per second  | 26 to 36 tokens per second (a 6,119-token prompt) |
+| Generation         | 60.6 tokens per second | 1.3 to 2.4 tokens per second (three requests)     |
 
 The server log shows all 49 layers offloaded to the GPU, but 98 graph splits
 (two per layer) and a 2.1 GB compute buffer on the CPU against 660 MB on the
@@ -212,18 +212,24 @@ than the base model, the adapted build cannot do useful work within any
 reasonable time budget on this machine. Magpie keeps the base
 `inkling-2-mini-128k` model.
 
-## What would reopen the question
+## Decision and planned re-test
 
-- An adapted build that runs on Ollama's MLX runner, for example the adapter
-  merged into the full-precision base and imported as NVFP4 with
-  `ollama create --quantize nvfp4`. That would also match Arm A's
-  quantization, largely removing the need for Arm C.
-- An Ollama release whose llama.cpp runner keeps this architecture fully on
-  the GPU, or a separately served, newer llama.cpp. The second would change
-  magpie's runtime contract.
+Magpie keeps the base `inkling-2-mini-128k` model for now. After the harness is
+fully built out, the roadmap's M10 will re-test the adapter through the
+planned MLX route: merge the pi adapter into the full-precision Inkling 2 Mini
+base, then import it with `ollama create --quantize nvfp4`. This matches Arm A's
+quantization and avoids the llama.cpp runner that made the current adapted
+build too slow.
 
-Either would need the paired task comparison above, preferably as part of the
-evaluation milestone on the pinned pi version.
+M10 will run the paired evaluation above against the base model on the pinned
+pi version. The adapted model replaces the prescribed base only if it meets
+the decision rule in this document; otherwise Magpie continues using the
+base.
+
+An Ollama release whose llama.cpp runner keeps this architecture fully on the
+GPU, or a separately served, newer llama.cpp, remains an alternative route to
+reopen the question. That route would change Magpie's runtime contract and
+would still need the paired evaluation and decision rule.
 
 ## Reproduction
 

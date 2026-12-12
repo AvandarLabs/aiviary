@@ -14,33 +14,33 @@ Companion documents: [01: existing harnesses](01-existing-harnesses.md),
 
 Source: the `thinkingmachines/Inkling-2-Mini` model card.
 
-| Property | Value |
-| --- | --- |
-| Provider and license | Thinking Machines Lab, Inc., Apache 2.0 |
-| Released | 2026-11-20 |
-| Parameters | 26.4B total, 3.4B active; 5.4B "effective active parameters per token", because each of the two extra passes through the looped layers adds about 1.0B |
-| Architecture | 24-layer decoder with sparse mixture-of-experts feed-forward layers (8 of 128 experts per token); the middle 12 layers are looped three times with shared weights |
-| Modalities | Text and image in, text out |
-| Context window | Up to 1M tokens. Attention is "a hybrid of local and global layers" |
-| Checkpoint | About 20 GB, mixed NVFP4 and MXFP8 precision |
-| Stated hardware | Apple silicon with 32 GB or more memory, an NVIDIA DGX Spark, or other GPUs with 32 GB or more VRAM recommended |
-| Reasoning | Effort levels from `none` to `max`; the adapter card gives `high` as its chat-template default, and `ollama show` reports `high` for the installed base model |
+| Property             | Value                                                                                                                                                             |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Provider and license | Thinking Machines Lab, Inc., Apache 2.0                                                                                                                           |
+| Released             | 2026-11-20                                                                                                                                                        |
+| Parameters           | 26.4B total, 3.4B active; 5.4B "effective active parameters per token", because each of the two extra passes through the looped layers adds about 1.0B            |
+| Architecture         | 24-layer decoder with sparse mixture-of-experts feed-forward layers (8 of 128 experts per token); the middle 12 layers are looped three times with shared weights |
+| Modalities           | Text and image in, text out                                                                                                                                       |
+| Context window       | Up to 1M tokens. Attention is "a hybrid of local and global layers"                                                                                               |
+| Checkpoint           | About 20 GB, mixed NVFP4 and MXFP8 precision                                                                                                                      |
+| Stated hardware      | Apple silicon with 32 GB or more memory, an NVIDIA DGX Spark, or other GPUs with 32 GB or more VRAM recommended                                                   |
+| Reasoning            | Effort levels from `none` to `max`; the adapter card gives `high` as its chat-template default, and `ollama show` reports `high` for the installed base model     |
 
 ### The model's documented limits, and what each asks of a harness
 
 The card's "limitations specific to it" section reads like a requirements list
 for a harness.
 
-| The card says | What a harness should do about it |
-| --- | --- |
-| "Repetitive reasoning": it "sometimes became stuck in long reasoning loops, or repeatedly re-checked its own work without making progress, particularly when debugging code". The card recommends "limits on output tokens and agent turns" | Budgets per phase, loop detection, and a stop-and-report path instead of unbounded retries |
-| "Agentic reliability": "less reliable than larger models at following detailed instructions and project conventions" | Put the process in code, not in a long prompt. Check conventions with tools (lint, tests, formatters), not with reminders |
-| It "may take destructive actions, such as deleting or overwriting files, without confirmation" | Guards on destructive tool calls, checkpoints before edits, confirmation for irreversible actions |
-| It "may not report the outcome of its work accurately" | Never accept "done" on the model's word. The harness runs the checks and reads the exit codes |
-| "Knowledge and factual accuracy": "more likely than larger models to state incorrect information with confidence" | Require evidence for claims in reviews; prefer reading the code or docs over recall |
-| "degraded performance in long multi-turn conversations" | Short, fresh contexts per phase, with state kept in files |
-| "Setting reasoning effort to its minimum does not fully disable reasoning" | Do not assume `none` is free. Measure it |
-| "Support for looped models in local runtimes is new, and speed varies by runtime and hardware" | Measure speed on the actual machine; keep the runtime replaceable |
+| The card says                                                                                                                                                                                                                               | What a harness should do about it                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| "Repetitive reasoning": it "sometimes became stuck in long reasoning loops, or repeatedly re-checked its own work without making progress, particularly when debugging code". The card recommends "limits on output tokens and agent turns" | Budgets per phase, loop detection, and a stop-and-report path instead of unbounded retries                                |
+| "Agentic reliability": "less reliable than larger models at following detailed instructions and project conventions"                                                                                                                        | Put the process in code, not in a long prompt. Check conventions with tools (lint, tests, formatters), not with reminders |
+| It "may take destructive actions, such as deleting or overwriting files, without confirmation"                                                                                                                                              | Guards on destructive tool calls, checkpoints before edits, confirmation for irreversible actions                         |
+| It "may not report the outcome of its work accurately"                                                                                                                                                                                      | Never accept "done" on the model's word. The harness runs the checks and reads the exit codes                             |
+| "Knowledge and factual accuracy": "more likely than larger models to state incorrect information with confidence"                                                                                                                           | Require evidence for claims in reviews; prefer reading the code or docs over recall                                       |
+| "degraded performance in long multi-turn conversations"                                                                                                                                                                                     | Short, fresh contexts per phase, with state kept in files                                                                 |
+| "Setting reasoning effort to its minimum does not fully disable reasoning"                                                                                                                                                                  | Do not assume `none` is free. Measure it                                                                                  |
+| "Support for looped models in local runtimes is new, and speed varies by runtime and hardware"                                                                                                                                              | Measure speed on the actual machine; keep the runtime replaceable                                                         |
 
 The card also recommends that deployers "run agentic workloads in a sandbox,
 and require confirmation before destructive or irreversible actions".
@@ -52,15 +52,15 @@ reinforcement learning inside pi. The method, as its blog post describes it
 for an earlier model: "the harness runs exactly as it ships, and the trainer
 learns from the exact tokens it produced".
 
-| | `Inkling-2-Mini-pi-adapted` | `Inkling-2-Mini-pi-adapted-preview` |
-| --- | --- | --- |
-| Reasoning effort trained and evaluated | `high` (the default) | `none` |
-| Published | 2026-11-30 | 2026-11-27 |
-| Training tasks | 531 agentic coding tasks and 900 cybersecurity tasks from UltraTerminal, 100 steps | 1,050 Harbor tasks (bug fixing and terminal tasks), 200 steps |
-| LoRA | Rank 32 on the attention projections | Rank 32 on the attention projections |
-| Reward | Verifier result, plus a tool-efficiency bonus and a length penalty on solved rollouts | Not detailed on the card |
-| GGUF repository | Merged `Q8_0` file (27.82 GB) and the adapter alone as F16 (about 27 MB) | The adapter alone as F16 |
-| Headline | Same accuracy with a generous budget; 22 to 33% fewer tool calls and about 40% fewer output tokens; +12.7 points on Terminal-Bench 2.1 under a 1-hour limit | Accuracy changes within noise; 27% and 39% fewer tool calls |
+|                                        | `Inkling-2-Mini-pi-adapted`                                                                                                                                 | `Inkling-2-Mini-pi-adapted-preview`                           |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Reasoning effort trained and evaluated | `high` (the default)                                                                                                                                        | `none`                                                        |
+| Published                              | 2026-11-30                                                                                                                                                  | 2026-11-27                                                    |
+| Training tasks                         | 531 agentic coding tasks and 900 cybersecurity tasks from UltraTerminal, 100 steps                                                                          | 1,050 Harbor tasks (bug fixing and terminal tasks), 200 steps |
+| LoRA                                   | Rank 32 on the attention projections                                                                                                                        | Rank 32 on the attention projections                          |
+| Reward                                 | Verifier result, plus a tool-efficiency bonus and a length penalty on solved rollouts                                                                       | Not detailed on the card                                      |
+| GGUF repository                        | Merged `Q8_0` file (27.82 GB) and the adapter alone as F16 (about 27 MB)                                                                                    | The adapter alone as F16                                      |
+| Headline                               | Same accuracy with a generous budget; 22 to 33% fewer tool calls and about 40% fewer output tokens; +12.7 points on Terminal-Bench 2.1 under a 1-hour limit | Accuracy changes within noise; 27% and 39% fewer tool calls   |
 
 The numbers are in [document 02](02-benchmarks-and-evals.md).
 
@@ -135,18 +135,18 @@ What is installed on the development machine (observed directly on
 
 What Ollama's documentation says about lifecycle and concurrency:
 
-| Topic | Behavior |
-| --- | --- |
-| Default context | The FAQ gives a server default of 4,096 tokens, changed with `OLLAMA_CONTEXT_LENGTH` or `num_ctx` (the Modelfile reference lists the `num_ctx` parameter default as 2,048). Either way a coding agent must set it |
-| Over-long prompts | Not in the documentation, but measured by a little-coder contributor: Ollama truncates silently and reports the input token count after truncation (see [document 01](01-existing-harnesses.md)) |
-| Keep-alive | A model stays loaded 5 minutes after its last request by default. `keep_alive` on a request, or `OLLAMA_KEEP_ALIVE` on the server, changes that: a duration, `-1` to keep it loaded, `0` to unload right after the response |
-| Explicit control | `ollama stop <model>` unloads; an empty request preloads; `ollama ps` shows what is loaded, its memory, and when it expires |
-| Several models at once | Allowed when they fit in memory. `OLLAMA_MAX_LOADED_MODELS` defaults to 3 per GPU. With GPU inference, "new models must be able to completely fit in VRAM to allow concurrent model loads" |
-| When a new model does not fit | New requests queue; "as prior models become idle, one or more will be unloaded to make room" |
-| Parallel requests to one model | `OLLAMA_NUM_PARALLEL`; on MLX with Metal the default is chosen conservatively from available memory. Parallel requests multiply the context memory |
-| Conversation cache on MLX | Conversation state is cached "to make returning to long conversations faster, including after switching models or restarting Ollama"; `OLLAMA_KV_CACHE_POLICY` is `balanced`, `lean`, or `warm` |
-| Speculative decoding | The Modelfile parameter `draft_num_predict` sets draft tokens per step. Separate draft models default to 4; "embedded MTP tensors require setting this parameter" |
-| Derived models | A Modelfile with `FROM <model>` and `PARAMETER` lines creates a named variant, for example one with a larger `num_ctx` |
+| Topic                          | Behavior                                                                                                                                                                                                                    |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Default context                | The FAQ gives a server default of 4,096 tokens, changed with `OLLAMA_CONTEXT_LENGTH` or `num_ctx` (the Modelfile reference lists the `num_ctx` parameter default as 2,048). Either way a coding agent must set it           |
+| Over-long prompts              | Not in the documentation, but measured by a little-coder contributor: Ollama truncates silently and reports the input token count after truncation (see [document 01](01-existing-harnesses.md))                            |
+| Keep-alive                     | A model stays loaded 5 minutes after its last request by default. `keep_alive` on a request, or `OLLAMA_KEEP_ALIVE` on the server, changes that: a duration, `-1` to keep it loaded, `0` to unload right after the response |
+| Explicit control               | `ollama stop <model>` unloads; an empty request preloads; `ollama ps` shows what is loaded, its memory, and when it expires                                                                                                 |
+| Several models at once         | Allowed when they fit in memory. `OLLAMA_MAX_LOADED_MODELS` defaults to 3 per GPU. With GPU inference, "new models must be able to completely fit in VRAM to allow concurrent model loads"                                  |
+| When a new model does not fit  | New requests queue; "as prior models become idle, one or more will be unloaded to make room"                                                                                                                                |
+| Parallel requests to one model | `OLLAMA_NUM_PARALLEL`; on MLX with Metal the default is chosen conservatively from available memory. Parallel requests multiply the context memory                                                                          |
+| Conversation cache on MLX      | Conversation state is cached "to make returning to long conversations faster, including after switching models or restarting Ollama"; `OLLAMA_KV_CACHE_POLICY` is `balanced`, `lean`, or `warm`                             |
+| Speculative decoding           | The Modelfile parameter `draft_num_predict` sets draft tokens per step. Separate draft models default to 4; "embedded MTP tensors require setting this parameter"                                                           |
+| Derived models                 | A Modelfile with `FROM <model>` and `PARAMETER` lines creates a named variant, for example one with a larger `num_ctx`                                                                                                      |
 
 pi reaches Ollama through `models.json` as an OpenAI-compatible endpoint
 (`http://localhost:11434/v1`, `"api": "openai-completions"`).
@@ -157,15 +157,15 @@ pi has first-class support for the llama.cpp router (`llama serve` started
 without a model): `/llama` loads, unloads, and downloads models, and `/model`
 selects among them. From the llama.cpp server documentation:
 
-| Topic | Behavior |
-| --- | --- |
-| Router limits | `--models-max` (default 4) caps loaded models, least recently used first. `--models-memory-margin` (off by default) makes the router track device memory and unload idle models until the new one fits; if it still does not fit, it is loaded anyway. A model that is serving requests is never unloaded |
-| Explicit control | `POST /models/load` and `POST /models/unload`; `--no-models-autoload` turns automatic loading off |
-| Idle sleep | `--sleep-idle-seconds` (off by default) unloads the model and its cache after inactivity and reloads on the next request |
-| LoRA at request time | Adapters loaded with `--lora` can be scaled per request through a `lora` field. Requests with different LoRA settings are not batched together |
-| Speculative decoding | Off by default. `--spec-type` selects a method, with a separate draft model or a model's built-in multi-token-prediction head |
-| Embeddings and reranking | The same binary can serve them when started for that purpose with a suitable model. Both are off by default |
-| Classification | pi can use chat models on the router as classifiers, reading answers from next-token probabilities |
+| Topic                    | Behavior                                                                                                                                                                                                                                                                                                  |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Router limits            | `--models-max` (default 4) caps loaded models, least recently used first. `--models-memory-margin` (off by default) makes the router track device memory and unload idle models until the new one fits; if it still does not fit, it is loaded anyway. A model that is serving requests is never unloaded |
+| Explicit control         | `POST /models/load` and `POST /models/unload`; `--no-models-autoload` turns automatic loading off                                                                                                                                                                                                         |
+| Idle sleep               | `--sleep-idle-seconds` (off by default) unloads the model and its cache after inactivity and reloads on the next request                                                                                                                                                                                  |
+| LoRA at request time     | Adapters loaded with `--lora` can be scaled per request through a `lora` field. Requests with different LoRA settings are not batched together                                                                                                                                                            |
+| Speculative decoding     | Off by default. `--spec-type` selects a method, with a separate draft model or a model's built-in multi-token-prediction head                                                                                                                                                                             |
+| Embeddings and reranking | The same binary can serve them when started for that purpose with a suitable model. Both are off by default                                                                                                                                                                                               |
+| Classification           | pi can use chat models on the router as classifiers, reading answers from next-token probabilities                                                                                                                                                                                                        |
 
 The per-request LoRA scaling is the notable capability: with the adapter
 loaded as a separate file (not merged), one copy of the base weights could
@@ -180,14 +180,14 @@ much newer binary.
 
 ### Comparison
 
-| | Ollama | llama.cpp router |
-| --- | --- | --- |
-| Already the owner's model install path | Yes | No |
+|                                                             | Ollama                                                                                                                                                                                                                                                                                 | llama.cpp router                                                                                                             |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Already the owner's model install path                      | Yes                                                                                                                                                                                                                                                                                    | No                                                                                                                           |
 | Inkling 2 Mini support confirmed on the development machine | Yes for the base build, natively, on the MLX runner. The adapted `Q8_0` GGUF works once given Ollama's `inkling2` renderer and parser, but runs on the llama.cpp runner at about 2 generated tokens per second, too slow to use ([document 04](04-inkling-adapter-local-benchmark.md)) | Not checked. The model card lists llama.cpp as supported; the locally installed `llama-server` build is older than the model |
-| Integration with pi | Generic OpenAI-compatible endpoint | Built in, with `/llama` model management and classifier support |
-| Load and unload control | Keep-alive, `ollama stop`, automatic eviction of idle models | Explicit endpoints, model-count and memory-margin limits, idle sleep |
-| One base, several adapters | No documented per-request LoRA | Yes |
-| Tool-call and reasoning parsing for Inkling | Ollama's own renderer and parser | The chat template in the GGUF |
+| Integration with pi                                         | Generic OpenAI-compatible endpoint                                                                                                                                                                                                                                                     | Built in, with `/llama` model management and classifier support                                                              |
+| Load and unload control                                     | Keep-alive, `ollama stop`, automatic eviction of idle models                                                                                                                                                                                                                           | Explicit endpoints, model-count and memory-margin limits, idle sleep                                                         |
+| One base, several adapters                                  | No documented per-request LoRA                                                                                                                                                                                                                                                         | Yes                                                                                                                          |
+| Tool-call and reasoning parsing for Inkling                 | Ollama's own renderer and parser                                                                                                                                                                                                                                                       | The chat template in the GGUF                                                                                                |
 
 Recommendation: start on Ollama, because it is the installed, working path and
 the one the model manifest on the target machines already uses. Keep every
@@ -229,13 +229,13 @@ unloading handled intelligently. That is feasible. The limits are physical.
 
 ### Roles a second model could fill
 
-| Role | Candidate | Why it might earn its memory | Status |
-| --- | --- | --- | --- |
-| Main coder | Inkling 2 Mini at effort `high`: the adapted build if the local benchmark supports it, the base build otherwise | The model magpie is built around | Required |
-| Cheap structured calls (titles, commit messages, short summaries) | The same model in a separate short request, possibly at a lower effort | No extra memory and no swap. Whether a side request disturbs the main conversation's cache, and how the adapted model behaves below effort `high`, are both unmeasured | Measure first |
-| Embeddings for code search | A small embedding model | Tiny; lets the agent find code before it knows a symbol name | Only if retrieval proves useful in evaluation |
-| A gate or classifier | A 2B to 4B model | "SWE-Verifier" shows a small trained gate that triggers extra verification on fewer than 4% of steps can add about 1.7 points. pi's classifier support for chat models is specific to the llama.cpp router | Research option |
-| Second reviewer | A second coding model of similar size | A cross-model review finds partly different errors, but "lightweight cross-model reviewers offered no advantage over same-model review" (see [document 02](02-benchmarks-and-evals.md)) | Weak case. Costs a full swap on machines that cannot hold both |
+| Role                                                              | Candidate                                                                                                       | Why it might earn its memory                                                                                                                                                                               | Status                                                         |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Main coder                                                        | Inkling 2 Mini at effort `high`: the adapted build if the local benchmark supports it, the base build otherwise | The model magpie is built around                                                                                                                                                                           | Required                                                       |
+| Cheap structured calls (titles, commit messages, short summaries) | The same model in a separate short request, possibly at a lower effort                                          | No extra memory and no swap. Whether a side request disturbs the main conversation's cache, and how the adapted model behaves below effort `high`, are both unmeasured                                     | Measure first                                                  |
+| Embeddings for code search                                        | A small embedding model                                                                                         | Tiny; lets the agent find code before it knows a symbol name                                                                                                                                               | Only if retrieval proves useful in evaluation                  |
+| A gate or classifier                                              | A 2B to 4B model                                                                                                | "SWE-Verifier" shows a small trained gate that triggers extra verification on fewer than 4% of steps can add about 1.7 points. pi's classifier support for chat models is specific to the llama.cpp router | Research option                                                |
+| Second reviewer                                                   | A second coding model of similar size                                                                           | A cross-model review finds partly different errors, but "lightweight cross-model reviewers offered no advantage over same-model review" (see [document 02](02-benchmarks-and-evals.md))                    | Weak case. Costs a full swap on machines that cannot hold both |
 
 The ordering principle: **start with one model, and add a second only when an
 evaluation shows it beats the same call made with the main model.** The study
@@ -265,11 +265,11 @@ for single, structured answers, never run as a free-form agent.
 These are estimates from the one measurement above and the file sizes, not
 measured fits.
 
-| Machine | Memory | Estimate |
-| --- | --- | --- |
-| Large laptop or workstation | 128 GB | One large model with a long context comfortably. A second large model probably fits only while both conversations are short, since each can grow past 40 GB, and the machine also needs memory for builds, tests, and containers |
-| Minimum per the model card | 32 GB | The card says the 20 GB checkpoint runs here. The adapted `Q8_0` file alone is 27.82 GB before any context, so it probably does not |
-| In between | 48 to 64 GB | One large model. A long conversation may need a smaller context window than 131k. Two large models only by swapping |
+| Machine                     | Memory      | Estimate                                                                                                                                                                                                                         |
+| --------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Large laptop or workstation | 128 GB      | One large model with a long context comfortably. A second large model probably fits only while both conversations are short, since each can grow past 40 GB, and the machine also needs memory for builds, tests, and containers |
+| Minimum per the model card  | 32 GB       | The card says the 20 GB checkpoint runs here. The adapted `Q8_0` file alone is 27.82 GB before any context, so it probably does not                                                                                              |
+| In between                  | 48 to 64 GB | One large model. A long conversation may need a smaller context window than 131k. Two large models only by swapping                                                                                                              |
 
 A machine that cannot hold the `Q8_0` merged model needs either the base model
 or the adapter applied to a smaller quantization of the base, which the
@@ -278,26 +278,26 @@ be made per machine class by measurement.
 
 ## Speed levers worth measuring
 
-| Lever | Evidence | Where it would be set |
-| --- | --- | --- |
-| The pi adapter | About 40% fewer output tokens and 22 to 33% fewer tool calls per solved task (model card) | Model choice |
-| Speculative decoding | The adapter card reports 2.1 times faster single-request generation with a separate DSpark drafter model under vLLM, keeping 97% of the base model's acceptance length. Separately, the base repository ships a multi-token-prediction head (`mtp.safetensors`); no speed-up from it is reported | Runtime configuration. Whether either is usable in the local runtime is unverified |
-| Prompt-cache discipline | little-coder's cache regression; pi's incremental prompt patching | Harness design: never rewrite the start of the conversation |
-| Shorter contexts | Fewer tokens to re-read after any cache miss | Fresh sessions per phase, compaction that does not need a model call |
-| Lower effort for cheap calls | The model card warns `none` still reasons somewhat | Per-call thinking level |
+| Lever                        | Evidence                                                                                                                                                                                                                                                                                         | Where it would be set                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| The pi adapter               | About 40% fewer output tokens and 22 to 33% fewer tool calls per solved task (model card)                                                                                                                                                                                                        | Model choice                                                                       |
+| Speculative decoding         | The adapter card reports 2.1 times faster single-request generation with a separate DSpark drafter model under vLLM, keeping 97% of the base model's acceptance length. Separately, the base repository ships a multi-token-prediction head (`mtp.safetensors`); no speed-up from it is reported | Runtime configuration. Whether either is usable in the local runtime is unverified |
+| Prompt-cache discipline      | little-coder's cache regression; pi's incremental prompt patching                                                                                                                                                                                                                                | Harness design: never rewrite the start of the conversation                        |
+| Shorter contexts             | Fewer tokens to re-read after any cache miss                                                                                                                                                                                                                                                     | Fresh sessions per phase, compaction that does not need a model call               |
+| Lower effort for cheap calls | The model card warns `none` still reasons somewhat                                                                                                                                                                                                                                               | Per-call thinking level                                                            |
 
 ## Feasibility of what was asked
 
-| Request | Verdict | Notes |
-| --- | --- | --- |
-| Work only with offline models | Feasible | The model server and every model call stay on the machine. Network use by tools (fetching dependencies, opening a pull request) is separate and should stay under the person's control |
-| Force the model choice | Feasible, with a caveat | The launcher can set the model, restrict the selectable set, and an extension can revert any change. pi's documentation describes no way to remove the `/model` screen itself, and this repository avoids patching pi on purpose |
-| Use the adapted model only if it benchmarks better | Feasible, with an honest limit | Its publisher reports equal accuracy and better efficiency. A local benchmark of a few hours can confirm or contradict the efficiency claim, but cannot resolve accuracy differences of a few points. On the development machine the adapted build could only be served at about 2 tokens per second, so magpie keeps the base model. See document 04 |
-| Several models at once with smart loading | Feasible | Bounded by memory and one shared GPU. Expect isolation, not speed-up, from parallel work |
-| Sub-agents | Feasible | Serial by default on one GPU. Each child pays its own prompt-processing cost |
-| A thorough workflow: explore, brainstorm, ask, specify, plan, implement, review, fix, open a pull request | Feasible as a harness-owned process | The model can do each step. What it cannot be trusted to do is follow the whole process from instructions alone, or judge its own work without evidence. Review must rest on executed checks |
-| Speed comparable to hosted agents | Not feasible | On server GPUs the adapter card reports a median time to solve of 8 minutes per Terminal-Bench 2.1 task for the adapter and 12 for the base model, with a generous budget. A full workflow on local hardware will take tens of minutes to hours per feature |
-| Solving the hardest tasks | Not feasible today | The base model scores 5.6% on Terminal Bench v4.0 under mini-swe-agent, and base and adapter both score 10% on a 10-task Terminal-Bench 4.1 subset under pi with 2 hours per task. The harness should detect a stuck task and hand it back, not grind |
+| Request                                                                                                   | Verdict                             | Notes                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------------------------------------------------------------------------------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Work only with offline models                                                                             | Feasible                            | The model server and every model call stay on the machine. Network use by tools (fetching dependencies, opening a pull request) is separate and should stay under the person's control                                                                                                                                                                |
+| Force the model choice                                                                                    | Feasible, with a caveat             | The launcher can set the model, restrict the selectable set, and an extension can revert any change. pi's documentation describes no way to remove the `/model` screen itself, and this repository avoids patching pi on purpose                                                                                                                      |
+| Use the adapted model only if it benchmarks better                                                        | Feasible, with an honest limit      | Its publisher reports equal accuracy and better efficiency. A local benchmark of a few hours can confirm or contradict the efficiency claim, but cannot resolve accuracy differences of a few points. On the development machine the adapted build could only be served at about 2 tokens per second, so magpie keeps the base model. See document 04 |
+| Several models at once with smart loading                                                                 | Feasible                            | Bounded by memory and one shared GPU. Expect isolation, not speed-up, from parallel work                                                                                                                                                                                                                                                              |
+| Sub-agents                                                                                                | Feasible                            | Serial by default on one GPU. Each child pays its own prompt-processing cost                                                                                                                                                                                                                                                                          |
+| A thorough workflow: explore, brainstorm, ask, specify, plan, implement, review, fix, open a pull request | Feasible as a harness-owned process | The model can do each step. What it cannot be trusted to do is follow the whole process from instructions alone, or judge its own work without evidence. Review must rest on executed checks                                                                                                                                                          |
+| Speed comparable to hosted agents                                                                         | Not feasible                        | On server GPUs the adapter card reports a median time to solve of 8 minutes per Terminal-Bench 2.1 task for the adapter and 12 for the base model, with a generous budget. A full workflow on local hardware will take tens of minutes to hours per feature                                                                                           |
+| Solving the hardest tasks                                                                                 | Not feasible today                  | The base model scores 5.6% on Terminal Bench v4.0 under mini-swe-agent, and base and adapter both score 10% on a 10-task Terminal-Bench 4.1 subset under pi with 2 hours per task. The harness should detect a stuck task and hand it back, not grind                                                                                                 |
 
 ## Sources
 

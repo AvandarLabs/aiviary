@@ -72,8 +72,7 @@ Each point links to the research document that supports it.
    confirmation, inaccurate reports of its own work, and decline over long
    conversations. ([03](../research/magpie/03-model-and-runtime.md))
 7. **Local physics.** On the development machine the base model processed a
-   4,123-token prompt at about 515 tokens per second and generated at about
-   61. If those rates hold, an uncached 100k-token prompt costs over three
+   4,123-token prompt at about 515 tokens per second and generated at about 61. If those rates hold, an uncached 100k-token prompt costs over three
    minutes before the first new token, and a turn that uses the full 32k
    output allowance about nine minutes of generation. The server reported 22
    GB for the model just after loading and 46 to 48 GB during long runs.
@@ -169,16 +168,16 @@ Each point links to the research document that supports it.
 Everything in this layer is a `tool_call`, `tool_result`, or turn-boundary
 hook. None of it changes the prompt or the declared tools.
 
-| Mechanism | What it does | Starts as |
-| --- | --- | --- |
-| Loop abort | Blocks a call repeated without any workspace change in between; ends the run after repeated blocks. Aborts a response that degenerates into verbatim repetition | Enforced |
-| Destructive-action confirmation | Asks before recursive deletes, hard resets, force pushes, and writes outside the workspace. Protected paths are refused | Enforced |
-| Checkpoint | A git snapshot before each build task, so a bad task can be rolled back | Enforced |
-| Read-directory repair | Returns the listing when the model reads a directory | Enforced |
-| Shell timeout | Supplies a default when the model gives none (pi's shell tool has no default) | Enforced |
-| Output caps | Long output is cut deterministically (the tail of a command, the failing lines of a test run) with the full text saved to a file the model can read | Enforced |
-| Write-on-existing guard | Refuses `write` on a file that exists and points to `edit` | Shadow: pi's own prompt says to use `write` "for new files or complete rewrites", so a rewrite is legitimate behavior the adapter was trained with |
-| Read-before-edit | Notes an edit to a file the model has not read | Log only |
+| Mechanism                       | What it does                                                                                                                                                    | Starts as                                                                                                                                          |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Loop abort                      | Blocks a call repeated without any workspace change in between; ends the run after repeated blocks. Aborts a response that degenerates into verbatim repetition | Enforced                                                                                                                                           |
+| Destructive-action confirmation | Asks before recursive deletes, hard resets, force pushes, and writes outside the workspace. Protected paths are refused                                         | Enforced                                                                                                                                           |
+| Checkpoint                      | A git snapshot before each build task, so a bad task can be rolled back                                                                                         | Enforced                                                                                                                                           |
+| Read-directory repair           | Returns the listing when the model reads a directory                                                                                                            | Enforced                                                                                                                                           |
+| Shell timeout                   | Supplies a default when the model gives none (pi's shell tool has no default)                                                                                   | Enforced                                                                                                                                           |
+| Output caps                     | Long output is cut deterministically (the tail of a command, the failing lines of a test run) with the full text saved to a file the model can read             | Enforced                                                                                                                                           |
+| Write-on-existing guard         | Refuses `write` on a file that exists and points to `edit`                                                                                                      | Shadow: pi's own prompt says to use `write` "for new files or complete rewrites", so a rewrite is legitimate behavior the adapter was trained with |
+| Read-before-edit                | Notes an edit to a file the model has not read                                                                                                                  | Log only                                                                                                                                           |
 
 **Budgets** come in three currencies, checked in this order: wall-clock,
 turns, and turns without a workspace change. When one runs out, the run stops
@@ -214,11 +213,11 @@ of its work accurately", and it needs no new tool.
 
 **Depth** is chosen by the person:
 
-| Depth | Sessions | Use |
-| --- | --- | --- |
-| `quick` | One: build, with the completion gate | A small, clear change |
-| `standard` | Plan, build, review | Ordinary work |
-| `full` (default) | Standard, plus proposed approaches, a separate spec approval, and a pull request | The thorough path |
+| Depth            | Sessions                                                                         | Use                   |
+| ---------------- | -------------------------------------------------------------------------------- | --------------------- |
+| `quick`          | One: build, with the completion gate                                             | A small, clear change |
+| `standard`       | Plan, build, review                                                              | Ordinary work         |
+| `full` (default) | Standard, plus proposed approaches, a separate spec approval, and a pull request | The thorough path     |
 
 Individual steps can also be switched off (for example review, or opening the
 pull request).
@@ -264,16 +263,16 @@ stops before building unless told to continue.
 **The artifact contract.** Each session hands the next one a small artifact,
 and the harness checks what can be checked.
 
-| Step | Artifact | What the schema forces or the harness checks |
-| --- | --- | --- |
-| Explore | A context note, kept short | Every quoted `path:line` exists. Check commands are run once as the baseline |
-| Clarify | Decisions | Options, a recommended default, and what would change the answer. A dismissed question becomes a recorded assumption |
-| Spec | Acceptance criteria and what is out of scope | Each criterion has an id, a statement, and how it is checked: a command, a test, or "manual" |
-| Plan | Tasks | Each task names its files, the criteria it serves, and its verify command. Every criterion is covered by a task |
-| Build task | A commit | The harness-run verify command exits 0 |
-| Verify | A ledger entry | Command, exit code, tree hash, excerpt |
-| Review | A finding | A quotation that exists in the code, a reproduction command, expected and observed results |
-| Pull request | A description | A table of criteria against ledger entries, the assumptions, unverified findings, and files changed outside the plan |
+| Step         | Artifact                                     | What the schema forces or the harness checks                                                                         |
+| ------------ | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Explore      | A context note, kept short                   | Every quoted `path:line` exists. Check commands are run once as the baseline                                         |
+| Clarify      | Decisions                                    | Options, a recommended default, and what would change the answer. A dismissed question becomes a recorded assumption |
+| Spec         | Acceptance criteria and what is out of scope | Each criterion has an id, a statement, and how it is checked: a command, a test, or "manual"                         |
+| Plan         | Tasks                                        | Each task names its files, the criteria it serves, and its verify command. Every criterion is covered by a task      |
+| Build task   | A commit                                     | The harness-run verify command exits 0                                                                               |
+| Verify       | A ledger entry                               | Command, exit code, tree hash, excerpt                                                                               |
+| Review       | A finding                                    | A quotation that exists in the code, a reproduction command, expected and observed results                           |
+| Pull request | A description                                | A table of criteria against ledger entries, the assumptions, unverified findings, and files changed outside the plan |
 
 ### 5. Review and fixing that can be trusted
 
@@ -321,22 +320,22 @@ policy, not a redesign. The policy:
 Candidates, in the order they would be tried, each with the result it must
 show to become a default:
 
-| Role | Gate |
-| --- | --- |
-| Embedding model for code search | Finds the right file more often than plain text search on the evaluation's localization tasks |
-| A second reviewer loaded only for review | Better precision on seeded bugs than a fresh-context review by the main model, net of swap time |
-| The preview adapter or a lower effort for cheap calls | Faster at equal quality on those calls, without disturbing the main conversation's cache |
-| A small gate model, or per-request adapters on a llama.cpp router | A measured gain that pays for the second runtime |
+| Role                                                              | Gate                                                                                            |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Embedding model for code search                                   | Finds the right file more often than plain text search on the evaluation's localization tasks   |
+| A second reviewer loaded only for review                          | Better precision on seeded bugs than a fresh-context review by the main model, net of swap time |
+| The preview adapter or a lower effort for cheap calls             | Faster at equal quality on those calls, without disturbing the main conversation's cache        |
+| A small gate model, or per-request adapters on a llama.cpp router | A measured gain that pays for the second runtime                                                |
 
 ### 8. Evaluation
 
 Two tiers, one set of configurations
 ([details](../research/magpie/02-benchmarks-and-evals.md)).
 
-| Tier | Tool | Purpose |
-| --- | --- | --- |
-| Inner loop | smevals, with a small task suite we own: repository tasks with hidden tests, and workflow tasks that score process | Decide whether a change ships |
-| Outer yardstick | Harbor, on a fixed subset of Terminal-Bench 2.1 | Check gains against an external benchmark |
+| Tier            | Tool                                                                                                               | Purpose                                   |
+| --------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------- |
+| Inner loop      | smevals, with a small task suite we own: repository tasks with hidden tests, and workflow tasks that score process | Decide whether a change ships             |
+| Outer yardstick | Harbor, on a fixed subset of Terminal-Bench 2.1                                                                    | Check gains against an external benchmark |
 
 Configurations: bare pi with the base model; bare pi with the adapted model;
 **magpie-legacy** (the first milestone, frozen); **magpie**; optionally
@@ -361,31 +360,31 @@ that the architecture has an honest baseline to beat.
 
 Which plugins, given that none is proven on this model:
 
-| Choice | Why |
-| --- | --- |
-| Two failure-path guards from pi-small-model-addons (repetition loop and read-directory), pinned to a commit | They act only when the model misbehaves, target limits the model card names, keep no state outside the session, and use only documented hooks |
-| Not that package's write-versus-edit guard | It blocks whole-file rewrites that pi's own prompt permits, and its hint names parameters (`old_string`, `new_string`) that pi 1.8.0's `edit` does not have. It returns later, in shadow mode |
-| pi-vcc (`@sting8k/pi-vcc`), pinned | Compaction without a model call (about 1 ms by its own measurement), where pi's default spends a model call on the only GPU |
-| Not little-coder | It replaces pi's prompt, stops pi from loading project context files (injecting the nearest `AGENTS.md` once, capped, instead), patches pi at launch, pins an older pi range, and is tuned for a 32k context with 4k outputs. No comparison of it with bare pi is published. It is better used as a comparison point in the evaluation |
-| Not pi-minimal-subagents | A clean design with no published task results and a single day of commits. Sub-agents arrive with the architecture, behind a gate |
-| Not pi-llama | Obsolete: pi ships that support |
+| Choice                                                                                                      | Why                                                                                                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Two failure-path guards from pi-small-model-addons (repetition loop and read-directory), pinned to a commit | They act only when the model misbehaves, target limits the model card names, keep no state outside the session, and use only documented hooks                                                                                                                                                                                          |
+| Not that package's write-versus-edit guard                                                                  | It blocks whole-file rewrites that pi's own prompt permits, and its hint names parameters (`old_string`, `new_string`) that pi 1.8.0's `edit` does not have. It returns later, in shadow mode                                                                                                                                          |
+| pi-vcc (`@sting8k/pi-vcc`), pinned                                                                          | Compaction without a model call (about 1 ms by its own measurement), where pi's default spends a model call on the only GPU                                                                                                                                                                                                            |
+| Not little-coder                                                                                            | It replaces pi's prompt, stops pi from loading project context files (injecting the nearest `AGENTS.md` once, capped, instead), patches pi at launch, pins an older pi range, and is tuned for a 32k context with 4k outputs. No comparison of it with bare pi is published. It is better used as a comparison point in the evaluation |
+| Not pi-minimal-subagents                                                                                    | A clean design with no published task results and a single day of commits. Sub-agents arrive with the architecture, behind a gate                                                                                                                                                                                                      |
+| Not pi-llama                                                                                                | Obsolete: pi ships that support                                                                                                                                                                                                                                                                                                        |
 
 That frozen configuration becomes **magpie-legacy** in the second milestone.
 Every later change to magpie is judged against it and against bare pi.
 
 ## What changed from the first draft
 
-| First draft | Now | Why |
-| --- | --- | --- |
-| Five model roles, up to four models | One resident model; others through a gate | Memory, the shared GPU, cache loss, and no evidence of benefit |
-| Ten phases, a session or sub-agent per phase and task | Three sessions; the single-session variant is tested first | The only matched evidence at this size is against heavy staging |
-| Triage by a small model | The person picks the depth | A model-run gate is one more thing that can be wrong |
-| Hash-anchored edit tool | pi's own `edit`; measure edit failures | It changes what the adapted model was trained on, for a small and uncertain gain |
-| Thinking budget, skill cards, model-written summaries | Removed | Negative or missing evidence; each rewrites the model's context |
-| Review findings with a written refutation | Findings with a reproduction the harness runs | Unexecuted structure raises false rejections |
-| A switch per mechanism | Shadow mode, then a few bundles | A local evaluation cannot resolve many small effects |
-| Approvals along the way | One sitting, then unattended | Idle gates on a slow model waste the person's time and unload the model |
-| A magpie-specific adapter | Not planned | Needs server GPUs and a reward the workflow does not have |
+| First draft                                           | Now                                                        | Why                                                                              |
+| ----------------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Five model roles, up to four models                   | One resident model; others through a gate                  | Memory, the shared GPU, cache loss, and no evidence of benefit                   |
+| Ten phases, a session or sub-agent per phase and task | Three sessions; the single-session variant is tested first | The only matched evidence at this size is against heavy staging                  |
+| Triage by a small model                               | The person picks the depth                                 | A model-run gate is one more thing that can be wrong                             |
+| Hash-anchored edit tool                               | pi's own `edit`; measure edit failures                     | It changes what the adapted model was trained on, for a small and uncertain gain |
+| Thinking budget, skill cards, model-written summaries | Removed                                                    | Negative or missing evidence; each rewrites the model's context                  |
+| Review findings with a written refutation             | Findings with a reproduction the harness runs              | Unexecuted structure raises false rejections                                     |
+| A switch per mechanism                                | Shadow mode, then a few bundles                            | A local evaluation cannot resolve many small effects                             |
+| Approvals along the way                               | One sitting, then unattended                               | Idle gates on a slow model waste the person's time and unload the model          |
+| A magpie-specific adapter                             | Not planned                                                | Needs server GPUs and a reward the workflow does not have                        |
 
 ## What is still unproven
 

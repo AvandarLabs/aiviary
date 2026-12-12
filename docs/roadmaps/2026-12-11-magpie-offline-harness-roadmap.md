@@ -7,17 +7,18 @@
 
 ## Milestone Overview
 
-| ID | Milestone | Source Issues | Depends On | Parallelizable With | Status |
-| --- | --- | --- | --- | --- | --- |
-| M1 | Offline MVP | - | None | - | Pending |
-| M2 | Freeze the baseline and establish evaluations | - | M1 | - | Pending |
-| M3 | Single-model runtime | - | M2 | M4 | Pending |
-| M4 | Guards and budgets | - | M2 | M3 | Pending |
-| M5 | Evidence gate and ledger | - | M3, M4 | - | Pending |
-| M6 | Planning workflow | - | M5 | - | Pending |
-| M7 | Delivery workflow | - | M6 | - | Pending |
-| M8 | Serial read-only scouts | - | M3, M6 | - | Pending |
-| M9 | Evidence-gated multi-model runtime | - | M3, M8 | - | Pending |
+| ID  | Milestone                                     | Source Issues | Depends On | Parallelizable With | Status  |
+| --- | --------------------------------------------- | ------------- | ---------- | ------------------- | ------- |
+| M1  | Offline MVP                                   | -             | None       | -                   | Pending |
+| M2  | Freeze the baseline and establish evaluations | -             | M1         | -                   | Pending |
+| M3  | Single-model runtime                          | -             | M2         | M4                  | Pending |
+| M4  | Guards and budgets                            | -             | M2         | M3                  | Pending |
+| M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Pending |
+| M6  | Planning workflow                             | -             | M5         | -                   | Pending |
+| M7  | Delivery workflow                             | -             | M6         | -                   | Pending |
+| M8  | Serial read-only scouts                       | -             | M3, M6     | -                   | Pending |
+| M9  | Evidence-gated multi-model runtime            | -             | M3, M8     | -                   | Pending |
+| M10 | Re-evaluate the adapted model                 | -             | M9         | -                   | Pending |
 
 ## Dependency Flow
 
@@ -27,6 +28,7 @@ M2 -> M3 and M4 (parallel)
 M3 + M4 -> M5 -> M6 -> M7
 M3 + M6 -> M8
 M3 + M8 -> M9
+M9 -> M10
 ```
 
 ## Cross-Cutting Constraints and External Contracts
@@ -37,7 +39,7 @@ M3 + M8 -> M9
 - Preserve pi's prompt and declared tools unless a later milestone's measured evaluation approves a change.
 - One model generates at a time by default. Later model roles must pass their own evidence gate before becoming defaults, and Magpie must not unload models it does not manage.
 - A milestone may be implemented only in this repository. External systems are expressed as contracts, not as milestones owned elsewhere.
-- The local adapter benchmark kept the base model: on the development machine the adapted build runs only on Ollama's llama.cpp runner, at about 2 generated tokens per second. The initial model remains the base `inkling-2-mini-128k` contract above.
+- The local adapter benchmark kept the base model: on the development machine the adapted build runs only on Ollama's llama.cpp runner, at about 2 generated tokens per second. The base `inkling-2-mini-128k` remains prescribed through M9; M10 re-evaluates the adapter after the harness is built out.
 
 ## M1: Offline MVP
 
@@ -169,3 +171,16 @@ M3 + M8 -> M9
   - Magpie never unloads a model it does not manage.
 - **Readiness & verification:** M3 provides the single-model runtime contract, and M8 establishes bounded child execution.
 - **Deferred to milestone spec:** Resource budgets, load/unload policy, candidate-role order, and per-role evaluation design.
+
+## M10: Re-evaluate the Adapted Model
+
+- **Outcome:** A paired evaluation determines whether the adapted Inkling 2 Mini should replace the base model on the supported MLX runtime.
+- **Dependencies:** M9.
+- **In scope:** Merge the pi adapter into the full-precision Inkling 2 Mini base, import the merged model into Ollama with `ollama create --quantize nvfp4`, and run the paired evaluation from M2 against the base model using the pinned pi version.
+- **Out of scope:** Changing the prescribed model without the decision rule in document 04 supporting the change, or changing the harness outside what the evaluation requires.
+- **Acceptance criteria:**
+  - The adapted model is served on the MLX runner with the same quantization and runtime contract as the base model.
+  - The paired evaluation compares both models on the same tasks, budgets, and pinned pi version.
+  - The prescribed model changes only if the adapted model satisfies document 04's decision rule; otherwise the base remains prescribed.
+- **Readiness & verification:** M9 is complete, the evaluation from M2 is available, and both model builds can be run on the target MLX hardware.
+- **Deferred to milestone spec:** The exact model merge and import commands, evaluation task set, repeat policy, and result format.

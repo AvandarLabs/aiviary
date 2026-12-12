@@ -14,11 +14,11 @@ Companion documents: [01: existing harnesses](01-existing-harnesses.md),
 
 ## Reading guide: three kinds of evidence
 
-| Kind | What it tells you | Examples below |
-| --- | --- | --- |
-| Matched-model harness comparison | The harness's contribution, with the model held fixed | little-coder versus Aider; "Who Should Own the Loop?" |
-| Matched-harness model comparison | The model's or adapter's contribution, with the harness held fixed | Hugging Face harness adapters |
-| Single-configuration score | That one setup reaches a number. It cannot be compared with another source's number | Model-card rows, leaderboard entries |
+| Kind                             | What it tells you                                                                   | Examples below                                        |
+| -------------------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Matched-model harness comparison | The harness's contribution, with the model held fixed                               | little-coder versus Aider; "Who Should Own the Loop?" |
+| Matched-harness model comparison | The model's or adapter's contribution, with the harness held fixed                  | Hugging Face harness adapters                         |
+| Single-configuration score       | That one setup reaches a number. It cannot be compared with another source's number | Model-card rows, leaderboard entries                  |
 
 Most published numbers are the third kind. The section "Why scores from
 different sources cannot be compared" shows how large the gap between sources
@@ -30,10 +30,10 @@ is for the same model and benchmark.
 
 Source: the little-coder paper and `docs/benchmark-baseline-aider.md`.
 
-| System | Model | Aider Polyglot (225 exercises) | Wall time |
-| --- | --- | --- | --- |
-| little-coder | Qwen3.5 9.7B, Q4_K_M, via Ollama | 45.56% mean of two runs (46.22% and 44.89%) | 21.75 h mean |
-| Vanilla Aider 0.86.2 | Same weights, same 32,768-token context | 19.11% (43 of 225) | 15.65 h |
+| System               | Model                                   | Aider Polyglot (225 exercises)              | Wall time    |
+| -------------------- | --------------------------------------- | ------------------------------------------- | ------------ |
+| little-coder         | Qwen3.5 9.7B, Q4_K_M, via Ollama        | 45.56% mean of two runs (46.22% and 44.89%) | 21.75 h mean |
+| Vanilla Aider 0.86.2 | Same weights, same 32,768-token context | 19.11% (43 of 225)                          | 15.65 h      |
 
 - Against little-coder's second run (101 of 225), 32 exercises were solved by
   both, 69 only by little-coder, 11 only by Aider, and 113 by neither.
@@ -47,13 +47,13 @@ Source: the little-coder paper and `docs/benchmark-baseline-aider.md`.
 
 ### little-coder's other published runs (single configuration)
 
-| Benchmark | Model | Result |
-| --- | --- | --- |
-| Aider Polyglot | Qwen3.6-35B-A3B via llama.cpp | 78.67% (177 of 225) |
-| Terminal-Bench-Core v0.1.1 (80 tasks) | Qwen3.6-35B-A3B | 40.0% (32 of 80), 6 h 50 min |
-| Terminal-Bench 2.0 (89 tasks, 5 trials) | Qwen3.6-35B-A3B | 24.6% ± 3.2 |
-| Terminal-Bench 2.0 (89 tasks, 5 trials) | Qwen3.5-9B | 9.2% ± 2.4 |
-| GAIA validation (165 tasks) | Qwen3.6-35B-A3B | 40.00% (66 of 165) |
+| Benchmark                               | Model                         | Result                       |
+| --------------------------------------- | ----------------------------- | ---------------------------- |
+| Aider Polyglot                          | Qwen3.6-35B-A3B via llama.cpp | 78.67% (177 of 225)          |
+| Terminal-Bench-Core v0.1.1 (80 tasks)   | Qwen3.6-35B-A3B               | 40.0% (32 of 80), 6 h 50 min |
+| Terminal-Bench 2.0 (89 tasks, 5 trials) | Qwen3.6-35B-A3B               | 24.6% ± 3.2                  |
+| Terminal-Bench 2.0 (89 tasks, 5 trials) | Qwen3.5-9B                    | 9.2% ± 2.4                   |
+| GAIA validation (165 tasks)             | Qwen3.6-35B-A3B               | 40.00% (66 of 165)           |
 
 All on one laptop (i9-14900HX, 32 GB RAM, RTX 5070 Laptop with 8 GB VRAM).
 
@@ -78,16 +78,16 @@ instances).
 
 End-to-end results with no oracle help (resolved rate, mean of 3 runs):
 
-| Model | Free-form agent | Harness-owned, model does every stage | Harness-owned, localization to Qwen 3.5 9B for solvers below 9B and 27B for others; reproduction always to Qwen 3.5 27B |
-| --- | --- | --- | --- |
-| Qwen 3.5 0.8B | 0.7% | 3.7% | 14.8% |
-| Qwen 3.5 2B | 16.1% | 8.9% | 23.0% |
-| Qwen 3.5 4B | 57.0% | 41.9% | 51.5% |
-| Qwen 3.5 9B | 64.8% | 56.5% | 61.1% |
-| Qwen 3.5 27B | 78.9% | 70.4% | 70.4% (it delegates to itself) |
-| Gemma 4 E2B | 5.0% | 27.4% | 39.8% |
-| Gemma 4 E4B | 14.6% | 45.7% | 53.7% |
-| Gemma 4 31B | 74.6% | 66.9% | 71.1% |
+| Model         | Free-form agent | Harness-owned, model does every stage | Harness-owned, localization to Qwen 3.5 9B for solvers below 9B and 27B for others; reproduction always to Qwen 3.5 27B |
+| ------------- | --------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Qwen 3.5 0.8B | 0.7%            | 3.7%                                  | 14.8%                                                                                                                   |
+| Qwen 3.5 2B   | 16.1%           | 8.9%                                  | 23.0%                                                                                                                   |
+| Qwen 3.5 4B   | 57.0%           | 41.9%                                 | 51.5%                                                                                                                   |
+| Qwen 3.5 9B   | 64.8%           | 56.5%                                 | 61.1%                                                                                                                   |
+| Qwen 3.5 27B  | 78.9%           | 70.4%                                 | 70.4% (it delegates to itself)                                                                                          |
+| Gemma 4 E2B   | 5.0%            | 27.4%                                 | 39.8%                                                                                                                   |
+| Gemma 4 E4B   | 14.6%           | 45.7%                                 | 53.7%                                                                                                                   |
+| Gemma 4 31B   | 74.6%           | 66.9%                                 | 71.1%                                                                                                                   |
 
 What the paper concludes, in its own words:
 
@@ -223,10 +223,10 @@ Source: "Introducing harness adapters" (Hugging Face blog, 2026-11-20). A LoRA
 adapter is trained with reinforcement learning inside the unmodified harness;
 the trainer learns from the exact tokens the harness produced.
 
-| Harness | Benchmark | Base | Harness's own adapter | Efficiency gain shown beside the score |
-| --- | --- | --- | --- | --- |
-| pi | SWE-bench Pro, hard 51 | 40.0% | 64.0% | -60% |
-| pi | Terminal-Bench 2.1 | 40.0% | 56.5% | -56% |
+| Harness | Benchmark              | Base  | Harness's own adapter | Efficiency gain shown beside the score |
+| ------- | ---------------------- | ----- | --------------------- | -------------------------------------- |
+| pi      | SWE-bench Pro, hard 51 | 40.0% | 64.0%                 | -60%                                   |
+| pi      | Terminal-Bench 2.1     | 40.0% | 56.5%                 | -56%                                   |
 
 (Thinking off, one attempt per task, temperature 0.8, on the tasks every run
 graded: 50 to 51 on SWE-bench Pro and 82 to 85 on Terminal-Bench 2.1. For the
@@ -265,13 +265,13 @@ with vLLM. Unless a row says otherwise the context was 131k tokens with up to
 32k output tokens per turn; the 256k row used 64k output tokens per turn.
 Terminal-Bench rows are three attempts per task; SWE-bench Pro is one.
 
-| Benchmark | Budget | Base | Adapted | Difference (95% interval) |
-| --- | --- | --- | --- | --- |
-| Terminal-Bench 2.1, avg@3 | 1 h per task | 44.2% | 56.9% | +12.7 ± 6.4 |
-| Terminal-Bench 2.1, avg@3 | 4 h per task | 58.1% | 61.0% | +3.0 ± 4.7 |
-| Terminal-Bench 2.1, avg@3 | 256k context, 4 h | 57.3% | 56.2% | -1.1 ± 5.5 |
-| SWE-bench Pro, hard 51 | 2 h per task | 66.7% | 70.6% | +3.9 ± 14.5 |
-| Terminal-Bench 4.1, 10-task subset | 2 h per task | 10.0% | 10.0% | 0 |
+| Benchmark                          | Budget            | Base  | Adapted | Difference (95% interval) |
+| ---------------------------------- | ----------------- | ----- | ------- | ------------------------- |
+| Terminal-Bench 2.1, avg@3          | 1 h per task      | 44.2% | 56.9%   | +12.7 ± 6.4               |
+| Terminal-Bench 2.1, avg@3          | 4 h per task      | 58.1% | 61.0%   | +3.0 ± 4.7                |
+| Terminal-Bench 2.1, avg@3          | 256k context, 4 h | 57.3% | 56.2%   | -1.1 ± 5.5                |
+| SWE-bench Pro, hard 51             | 2 h per task      | 66.7% | 70.6%   | +3.9 ± 14.5               |
+| Terminal-Bench 4.1, 10-task subset | 2 h per task      | 10.0% | 10.0%   | 0                         |
 
 - The card's own summary: "Same accuracy, with much less work." Only the
   1-hour Terminal-Bench gains are statistically significant.
@@ -301,13 +301,13 @@ statistically significant accuracy gain.
 
 Source: `thinkingmachines/Inkling-2-Mini`. Selected coding rows:
 
-| Benchmark and harness as labeled on the card | Inkling 2 Mini | Qwen3.8-27B |
-| --- | --- | --- |
-| Terminal Bench v2.1, "Inkling 2 Mini in pi v0.83.0" | 71.6% | 73.0% |
-| SWE-bench Verified, bash only | 79.2% | 77.8% |
-| SWEBench Pro v2 (Hard), mini-swe-agent v2.4.6 | 77.9% | 73.8% |
-| DeepSWE v1.1, mini-swe-agent v2.4.6 | 48.2% | 42.2% |
-| Terminal Bench v4.0, mini-swe-agent v2.4.6 | 5.6% | 5.6% |
+| Benchmark and harness as labeled on the card        | Inkling 2 Mini | Qwen3.8-27B |
+| --------------------------------------------------- | -------------- | ----------- |
+| Terminal Bench v2.1, "Inkling 2 Mini in pi v0.83.0" | 71.6%          | 73.0%       |
+| SWE-bench Verified, bash only                       | 79.2%          | 77.8%       |
+| SWEBench Pro v2 (Hard), mini-swe-agent v2.4.6       | 77.9%          | 73.8%       |
+| DeepSWE v1.1, mini-swe-agent v2.4.6                 | 48.2%          | 42.2%       |
+| Terminal Bench v4.0, mini-swe-agent v2.4.6          | 5.6%           | 5.6%        |
 
 The developer chose bare pi as the harness for Inkling 2 Mini's own
 Terminal-Bench 2.1 score. The row's label names pi only for Inkling 2 Mini; the
@@ -320,13 +320,13 @@ and bash-only loops) on other benchmarks.
 The same model, the same benchmark, and the same harness family give very
 different numbers depending on who ran them:
 
-| Model | Benchmark | Source | Setup notes | Score |
-| --- | --- | --- | --- | --- |
-| Inkling 2 Mini (base) | Terminal-Bench 2.1 under pi | Thinking Machines model card | pi v0.83.0 | 71.6% |
-| Inkling 2 Mini (base) | Terminal-Bench 2.1 under pi | Hugging Face adapter card | pi 1.7.0, 4 h per task, avg@3 | 58.1% |
-| Inkling 2 Mini (base) | Terminal-Bench 2.1 under pi | Hugging Face adapter card | pi 1.7.0, 1 h per task, avg@3 | 44.2% |
-| Qwen3.8-27B (base) | Terminal-Bench 2.1 | Thinking Machines model card | Harness not stated for this column | 73.0% |
-| Qwen3.8-27B (base) | Terminal-Bench 2.1 under pi | Hugging Face blog | Thinking off, 1 h per task, on the 82 to 85 tasks every run graded | 40.0% |
+| Model                 | Benchmark                   | Source                       | Setup notes                                                        | Score |
+| --------------------- | --------------------------- | ---------------------------- | ------------------------------------------------------------------ | ----- |
+| Inkling 2 Mini (base) | Terminal-Bench 2.1 under pi | Thinking Machines model card | pi v0.83.0                                                         | 71.6% |
+| Inkling 2 Mini (base) | Terminal-Bench 2.1 under pi | Hugging Face adapter card    | pi 1.7.0, 4 h per task, avg@3                                      | 58.1% |
+| Inkling 2 Mini (base) | Terminal-Bench 2.1 under pi | Hugging Face adapter card    | pi 1.7.0, 1 h per task, avg@3                                      | 44.2% |
+| Qwen3.8-27B (base)    | Terminal-Bench 2.1          | Thinking Machines model card | Harness not stated for this column                                 | 73.0% |
+| Qwen3.8-27B (base)    | Terminal-Bench 2.1 under pi | Hugging Face blog            | Thinking off, 1 h per task, on the 82 to 85 tasks every run graded | 40.0% |
 
 The adapter card says so directly: "Compare base and adapter only within this
 card." Time budget, pi version, thinking level, serving stack, and sandbox all
@@ -381,14 +381,14 @@ grading the results. Its vocabulary:
 
 Fit for magpie:
 
-| Need | smevals |
-| --- | --- |
-| Compare harness configurations on the same tasks | Yes: one Config per harness, each with its own Runner script |
-| Record extra metrics (tool calls, tokens, wall-clock, process checks) | Yes: Checker `metrics`, aggregated in reports |
-| Repeat runs to estimate variance | Yes: runs are timestamped and aggregated |
-| Provide tasks | No: we bring our own |
-| Isolate a run from the machine | Not built in. Our Runner would have to do it, for example by copying a fixture repository into the run directory or starting a container |
-| Hide tests from the agent | Not built in: a Checker can bring the hidden tests in at grading time |
+| Need                                                                  | smevals                                                                                                                                  |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Compare harness configurations on the same tasks                      | Yes: one Config per harness, each with its own Runner script                                                                             |
+| Record extra metrics (tool calls, tokens, wall-clock, process checks) | Yes: Checker `metrics`, aggregated in reports                                                                                            |
+| Repeat runs to estimate variance                                      | Yes: runs are timestamped and aggregated                                                                                                 |
+| Provide tasks                                                         | No: we bring our own                                                                                                                     |
+| Isolate a run from the machine                                        | Not built in. Our Runner would have to do it, for example by copying a fixture repository into the run directory or starting a container |
+| Hide tests from the agent                                             | Not built in: a Checker can bring the hidden tests in at grading time                                                                    |
 
 ### Harbor and Terminal-Bench
 
@@ -426,10 +426,10 @@ server GPUs.
 
 Use two tiers, both driven from one set of harness configurations.
 
-| Tier | Tool | Tasks | Purpose | Cadence |
-| --- | --- | --- | --- | --- |
-| Inner loop | smevals | A small suite we own: short repository tasks with hidden tests, plus workflow tasks that score process | Decide whether a mechanism ships. Cheap enough to rerun per change | Every architecture change |
-| Outer yardstick | Harbor | A fixed subset of Terminal-Bench 2.1 | Check that inner-loop gains are real on an external benchmark, and stay comparable in kind with published pi numbers | Per milestone |
+| Tier            | Tool    | Tasks                                                                                                  | Purpose                                                                                                              | Cadence                   |
+| --------------- | ------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Inner loop      | smevals | A small suite we own: short repository tasks with hidden tests, plus workflow tasks that score process | Decide whether a mechanism ships. Cheap enough to rerun per change                                                   | Every architecture change |
+| Outer yardstick | Harbor  | A fixed subset of Terminal-Bench 2.1                                                                   | Check that inner-loop gains are real on an external benchmark, and stay comparable in kind with published pi numbers | Per milestone             |
 
 The configurations to compare, at minimum:
 
