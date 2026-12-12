@@ -1,26 +1,5 @@
 // Vendored from alisorcorp/pi-small-model-addons at
 // e251d0bb5b650b30b395b61cd8de901533b3944a; see LICENSE in this directory.
-/**
- * Read-Directory Redirect
- *
- * pi's `read` tool has no directory guard, so calling it on a directory
- * surfaces a raw `EISDIR: illegal operation on a directory, read`. Small
- * models reach for `read` on a directory constantly — it is the natural
- * first move when orienting in an unfamiliar project — and the raw errno
- * teaches them nothing, so they burn a whole turn recovering with `ls` or
- * a `bash ls -la`. On a slow local model that round trip costs minutes.
- *
- * This repairs the result instead of punishing it. When `read` targets a
- * directory, the failed result is replaced with the listing the model was
- * actually after, marked as a success, plus a one-line nudge to call `ls`
- * next time. Zero extra turns.
- *
- * Deliberately not a `tool_call` block: pi turns a blocked call into an
- * error tool result, which is the wrong signal here. Reading a directory
- * is a harmless mistake, not a dangerous one — the model wanted a listing
- * and there is no reason to make it ask twice.
- */
-
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readdirSync, statSync } from "fs";
 import { homedir } from "os";
@@ -31,10 +10,9 @@ const DEFAULT_ENTRY_LIMIT = 200;
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
 /**
- * Mirrors pi's own `resolveToCwd` (tilde expansion, `@` prefix stripping,
- * unicode space normalisation, `file://` URLs). Reimplemented rather than
- * imported because pi does not export its path helpers from the package
- * entry point — only from deep `dist/` paths that are not public API.
+ * Resolves the path forms pi accepts, including `@` prefixes, home-directory
+ * shorthand, Unicode spaces, and `file://` URLs. Pi does not expose this
+ * resolver through its public package entry point, so the extension mirrors it.
  */
 function resolveToCwd(input: string, cwd: string): string {
 	let p = input.replace(UNICODE_SPACES, " ");
@@ -58,7 +36,7 @@ function entryLimit(): number {
 	return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_ENTRY_LIMIT;
 }
 
-/** Alphabetical, dotfiles included, `/` suffix on directories — matches pi's `ls`. */
+/** Lists sorted entries and marks directory names with a trailing slash. */
 function listDirectory(absolute: string, limit: number): { lines: string[]; total: number } {
 	const entries = readdirSync(absolute, { withFileTypes: true });
 
@@ -79,6 +57,10 @@ function listDirectory(absolute: string, limit: number): { lines: string[]; tota
 	return { lines: names.slice(0, limit), total: names.length };
 }
 
+/**
+ * Registers a guard that replaces failed `read` calls on accessible
+ * directories with a listing.
+ */
 export default function (pi: ExtensionAPI) {
 	pi.on("tool_result", async (event, ctx) => {
 		if (event.toolName !== "read") return undefined;
@@ -92,7 +74,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			if (!statSync(absolute).isDirectory()) return undefined;
 		} catch {
-			return undefined; // missing path — leave pi's own error alone
+			return undefined; // Missing paths retain pi's original error.
 		}
 
 		let listing: { lines: string[]; total: number };
@@ -130,7 +112,7 @@ export default function (pi: ExtensionAPI) {
 					type: "text" as const,
 					text:
 						`"${rawPath}" is a directory, not a file, so "read" does not apply to it. ` +
-						`Its contents are listed below — you do not need to call anything else to get this. ` +
+						`Its contents are listed below. No additional call is needed to get this. ` +
 						`Use the "ls" tool directly for directories next time, and "read" only for files.\n\n` +
 						`${body}${truncated}`,
 				},

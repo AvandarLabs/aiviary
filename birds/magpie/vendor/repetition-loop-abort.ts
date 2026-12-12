@@ -1,99 +1,5 @@
 // Vendored from alisorcorp/pi-small-model-addons at
 // e251d0bb5b650b30b395b61cd8de901533b3944a; see LICENSE in this directory.
-/**
- * Repetition-Loop Abort
- *
- * Detects when the model is thrashing — re-issuing tool calls that cannot make
- * progress — and blocks the call, returning a reason that tells it to change
- * tactics.
- *
- * Implements the repetition-loop abort from the little-coder paper
- * (itayinbarr): small models often thrash on a failing hypothesis, re-running
- * the same command expecting a different result. Three attempts is the default
- * threshold — tune with PI_LOOP_THRESHOLD.
- *
- * Streak semantics (v0.1.4):
- *   Counting is per assistant MESSAGE (turn), not per toolCall block. A single
- *   message emitting several identical calls in parallel counts as ONE entry.
- *   Pure text turns are skipped entirely.
- *
- * Why this is a window and not a consecutive streak (v0.2.1):
- *   The original rule counted CONSECUTIVE identical turns, and documented that
- *   "interleaved non-matching tool-call turns reset the streak". A local model
- *   found that reset: blocked on the 3rd identical call, it issued one throwaway
- *   `python3 -c "print('hello')"`, then re-issued the *exact* blocked command,
- *   which sailed through. It then settled into `echo done` / `echo test`
- *   forever — an A/B alternation whose consecutive streak is 1 by construction,
- *   so the guard was structurally blind to it.
- *
- *   So repetition is now counted over a WINDOW of recent turns, and the window
- *   is cleared only by a turn that CHANGES SOMETHING (a mutating tool, or a
- *   bash command that writes). Merely looking — echo, print, cat, grep, ls, a
- *   re-read — does not re-arm a blocked call, because re-running an identical
- *   command after only looking is still thrash. Repetition therefore means
- *   "you have tried this N times without changing anything".
- *
- *   This keeps the legitimate edit -> re-run -> edit -> re-run loop working:
- *   each edit clears the window, so the re-runs never accumulate.
- *
- * Known limit: a model could still re-arm itself with a trivial *mutation*
- * (`echo x > /tmp/f`). That costs it an actual state change and is not a
- * pattern anything has been observed to stumble into; catching it would need
- * result-aware progress detection, which this hook cannot see.
- *
- * Rule 3 — degenerate text, added in v0.3.0:
- *   The rules above are tool-call rules, and a turn that calls no tools is
- *   invisible to them. A local reasoning model asked an open-ended question
- *   about a large file did exactly that: one assistant message, zero tool
- *   calls, the same sentence emitted verbatim until the run was killed by hand
- *   after several minutes.
- *
- *   Two things that look like fixes are not. Turning the model's thinking mode
- *   off only moves the loop from the reasoning channel to the content channel
- *   -- measured, same prompt, an A/B alternation of two sentences instead of
- *   one repeated sentence. And a decode-time repetition penalty cannot be
- *   sized for it: the observed repeating unit was 37 tokens against mlx-lm's
- *   default 20-token penalty window, and widening that window far enough to
- *   see the cycle also starts penalising the newlines, indentation and
- *   identifiers that ordinary code output is made of.
- *
- *   So this rule watches the stream itself. `message_update` carries the
- *   partial message, text and reasoning alike, and `ctx.abort()` ends the
- *   turn -- the same lever a human reaches for, pulled after three repeats
- *   instead of after several minutes.
- *
- * Rule 4 — stop the run when blocks are ignored, added in v0.3.2:
- *   Rules 1 and 2 block the call and tell the model to change approach, which
- *   assumes the model reads the reason. A 2-bit Qwen3.8-27B reviewing a
- *   41-line file did not: it re-issued one identical bash command 73 times
- *   over 25 minutes, every attempt blocked, until an external 30-minute cap
- *   killed the run. The guard was working and could end nothing, because a
- *   block costs the model nothing and can be ignored indefinitely.
- *
- *   So blocks are counted over the same window as the repeats -- since the
- *   last workspace change, at most PI_LOOP_WINDOW turns -- and the Nth block
- *   in it (default 3, i.e. two ignored instructions) also returns `terminate`,
- *   which ends the agent loop after the current tool batch. That is pi's own
- *   lever for this, and unlike ctx.abort() it keeps the reason in the
- *   transcript instead of replacing it with "Operation aborted".
- *
- *   `terminate` only takes effect when every call in the batch sets it, so a
- *   model that pairs the stuck call with a fresh one would slip past it. If a
- *   stop was already requested inside the window and the model is still
- *   calling tools, ctx.abort() is the backstop.
- *
- *   Blocks are read back from the session -- the tool results this extension
- *   wrote -- rather than kept in memory, for the same reason the repeats are:
- *   the branch is the ground truth, and it survives a reload.
- *
- * Counting fixes, v0.4.1 (both found by a local Qwen3.8-27B review run):
- *   The branch pi hands over at tool_call time already holds the message that
- *   issued the call, so every rule counted the call as its own predecessor and
- *   blocked one attempt early. See history(). And the write detector read
- *   `2>/dev/null`, `2>&1` and quoted text as file writes, so ordinary read-only
- *   exploration kept clearing the window. See INERT_SHELL.
- */
-
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 type ToolCallBlock = {
@@ -107,7 +13,7 @@ const DEFAULT_THRESHOLD = 3;
 const WINDOW_MULTIPLIER = 4;
 const MAX_CYCLE_PERIOD = 4;
 
-/** Rule 4: the block, counted within one window, that ends the run. 0 disables. */
+/** Rule 4: blocks before the run ends; 0 disables this stop rule. */
 const DEFAULT_STOP_AFTER = 3;
 
 /**
@@ -225,7 +131,7 @@ function streamedText(message: unknown): string {
 	return out;
 }
 
-/** Collapse whitespace so that indentation and blank lines do not hide a cycle. */
+/** Collapses whitespace so indentation cannot hide a cycle. */
 function normalise(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
@@ -290,6 +196,7 @@ function history<E extends { type: string }>(branch: E[], toolCallId: string | u
 	return branch;
 }
 
+/** Registers guards that block repeated tool calls and abort repeated text. */
 export default function (pi: ExtensionAPI) {
 	const envThreshold = Number.parseInt(process.env.PI_LOOP_THRESHOLD ?? "", 10);
 	const threshold = Number.isFinite(envThreshold) && envThreshold >= 2 ? envThreshold : DEFAULT_THRESHOLD;
@@ -350,7 +257,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		const recent = turns.slice(start);
 
-		// Rule 1 — the same call, repeated, with nothing changed in between.
+		// Rule 1: the same call, repeated, with nothing changed in between.
 		let repeats = 0;
 		for (const t of recent) if (t.hashes.has(incoming)) repeats++;
 
@@ -360,7 +267,7 @@ export default function (pi: ExtensionAPI) {
 				`this is attempt ${repeats + 1} at the identical call to "${event.toolName}" with the same arguments, ` +
 				`and nothing in the workspace has changed between those attempts`;
 		} else {
-			// Rule 2 — a repeating cycle of calls (A,B,A,B... or A,B,C,A,B,C...),
+			// Rule 2: a repeating cycle of calls (A,B,A,B... or A,B,C,A,B,C...),
 			// which never registers as a repeat streak but is equally stuck.
 			const seq = recent.map((t) => t.primary);
 			for (let p = 2; p <= MAX_CYCLE_PERIOD; p++) {
@@ -379,7 +286,7 @@ export default function (pi: ExtensionAPI) {
 
 		if (!reason) return undefined;
 
-		// Rule 4 — the model has already been told to change approach, inside
+		// Rule 4: the model has already been told to change approach, inside
 		// this same window, and kept going.
 		const blocks = recent.filter((t) => t.blocked).length + 1;
 		if (stopAfter > 0 && blocks >= stopAfter) {
@@ -388,7 +295,7 @@ export default function (pi: ExtensionAPI) {
 			if (recent.some((t) => t.stopRequested)) ctx.abort();
 			if (ctx.hasUI) {
 				ctx.ui.notify(
-					`loop-abort: "${event.toolName}" blocked ${blocks} times with nothing changed — stopping the run`,
+					`loop-abort: "${event.toolName}" blocked ${blocks} times with nothing changed: stopping the run`,
 					"warning",
 				);
 			}
@@ -403,14 +310,14 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (ctx.hasUI) {
-			ctx.ui.notify(`loop-abort: "${event.toolName}" is looping without progress — blocking`, "warning");
+			ctx.ui.notify(`loop-abort: "${event.toolName}" is looping without progress: blocking`, "warning");
 		}
 
 		return {
 			block: true,
 			reason:
 				`${BLOCK_PREFIX} ${reason}. Repeating it will not change the result. ` +
-				`Interleaving a throwaway command (echo, print, ls) does not count as changing anything — ` +
+				`Interleaving a throwaway command (echo, print, ls) does not count as changing anything: ` +
 				`it will not unblock this call. ` +
 				`Change your approach: inspect the last tool result carefully, try different arguments, ` +
 				`use a different tool, edit the code, or explain what is blocking you.`,
@@ -460,7 +367,7 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.hasUI) {
 			ctx.ui.notify(
 				`loop-abort: the model repeated the same ${unit.length}-character passage ` +
-					`${textRepeats}x with no tool call — aborting the turn. Repeated: "${preview}"`,
+					`${textRepeats}x with no tool call: aborting the turn. Repeated: "${preview}"`,
 				"warning",
 			);
 		}
