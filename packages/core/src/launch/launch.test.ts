@@ -58,6 +58,21 @@ describe("findBirdResources", () => {
     expect(resources.skillsDir).toBeUndefined();
     expect(resources.promptsDir).toBeUndefined();
   });
+
+  it("adds explicitly supplied package extensions after the bird's own", () => {
+    const packageDir = mkdtempSync(join(tmpdir(), "bird-"));
+    mkdirSync(join(packageDir, "extensions"));
+    writeFileSync(join(packageDir, "extensions", "local.ts"), "");
+
+    const resources = findBirdResources(packageDir, [
+      "/pkg/node_modules/vcc.ts",
+    ]);
+
+    expect(resources.extensionPaths).toEqual([
+      join(packageDir, "extensions", "local.ts"),
+      "/pkg/node_modules/vcc.ts",
+    ]);
+  });
 });
 
 describe("buildPiArgs", () => {
@@ -82,6 +97,29 @@ describe("buildPiArgs", () => {
       "/b/skills",
       "--model",
       "opus",
+      "fix the bug",
+    ]);
+  });
+
+  it("pins and restricts a bird's locked model before the user's prompt", () => {
+    const args = buildPiArgs({
+      resources: {
+        systemPromptPath: undefined,
+        extensionPaths: [],
+        skillsDir: undefined,
+        promptsDir: undefined,
+      },
+      lockedModel: { provider: "ollama", id: "inkling-2-mini-128k" },
+      userArgs: ["fix the bug"],
+    });
+
+    expect(args).toEqual([
+      "--extension",
+      BRANDING_EXTENSION_PATH,
+      "--model",
+      "ollama/inkling-2-mini-128k",
+      "--models",
+      "ollama/inkling-2-mini-128k",
       "fix the bug",
     ]);
   });

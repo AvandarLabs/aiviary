@@ -2,7 +2,7 @@
   "name": "@avandar/magpie",
   "private": true,
   "version": "0.1.0",
-  "description": "A personal agent for prototypes, experiments, and shiny ideas.",
+  "description": "An offline local-model coding agent.",
   "type": "module",
   "bin": {
     "magpie": "src/main.ts"
@@ -19,6 +19,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@avandar/aiviary-core": "workspace:*"
+    "@avandar/aiviary-core": "workspace:*",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@sting8k/pi-vcc": "0.13.1"
   }
 }

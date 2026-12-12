@@ -7,18 +7,18 @@
 
 ## Milestone Overview
 
-| ID  | Milestone                                     | Source Issues | Depends On | Parallelizable With | Status  |
-| --- | --------------------------------------------- | ------------- | ---------- | ------------------- | ------- |
-| M1  | Offline MVP                                   | -             | None       | -                   | Pending |
-| M2  | Freeze the baseline and establish evaluations | -             | M1         | -                   | Pending |
-| M3  | Single-model runtime                          | -             | M2         | M4                  | Pending |
-| M4  | Guards and budgets                            | -             | M2         | M3                  | Pending |
-| M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Pending |
-| M6  | Planning workflow                             | -             | M5         | -                   | Pending |
-| M7  | Delivery workflow                             | -             | M6         | -                   | Pending |
-| M8  | Serial read-only scouts                       | -             | M3, M6     | -                   | Pending |
-| M9  | Evidence-gated multi-model runtime            | -             | M3, M8     | -                   | Pending |
-| M10 | Re-evaluate the adapted model                 | -             | M9         | -                   | Pending |
+| ID  | Milestone                                     | Source Issues | Depends On | Parallelizable With | Status   |
+| --- | --------------------------------------------- | ------------- | ---------- | ------------------- | -------- |
+| M1  | Offline MVP                                   | -             | None       | -                   | Complete |
+| M2  | Freeze the baseline and establish evaluations | -             | M1         | -                   | Pending  |
+| M3  | Single-model runtime                          | -             | M2         | M4                  | Pending  |
+| M4  | Guards and budgets                            | -             | M2         | M3                  | Pending  |
+| M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Pending  |
+| M6  | Planning workflow                             | -             | M5         | -                   | Pending  |
+| M7  | Delivery workflow                             | -             | M6         | -                   | Pending  |
+| M8  | Serial read-only scouts                       | -             | M3, M6     | -                   | Pending  |
+| M9  | Evidence-gated multi-model runtime            | -             | M3, M8     | -                   | Pending  |
+| M10 | Re-evaluate the adapted model                 | -             | M9         | -                   | Pending  |
 
 ## Dependency Flow
 

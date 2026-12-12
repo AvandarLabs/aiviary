@@ -26,6 +26,10 @@ export type BirdDefinition = {
   version: string;
   /** Which skills the bird loads besides its own. Defaults to `everything`. */
   skillPolicy?: BirdSkillPolicy;
+  /** The only model this bird may use, when it has a fixed model. */
+  lockedModel?: { provider: string; id: string };
+  /** Additional extensions outside the bird's auto-discovered directory. */
+  extensionPaths?: readonly string[];
 };
 
 /** The resources a bird ships, found on disk. */
@@ -92,9 +96,13 @@ export function buildHomeEnvVarName(name: string): string {
  * Finds the resources a bird ships in its package directory.
  *
  * @param packageDir The bird's package directory.
+ * @param additionalExtensionPaths Extra extensions outside its `extensions/`.
  * @returns What exists, ready to hand to pi.
  */
-export function findBirdResources(packageDir: string): BirdResources {
+export function findBirdResources(
+  packageDir: string,
+  additionalExtensionPaths: readonly string[] = [],
+): BirdResources {
   const systemPromptPath = join(packageDir, "SYSTEM.md");
   const extensionsDir = join(packageDir, "extensions");
   const skillsDir = join(packageDir, "skills");
@@ -113,7 +121,7 @@ export function findBirdResources(packageDir: string): BirdResources {
     systemPromptPath: existsSync(systemPromptPath)
       ? systemPromptPath
       : undefined,
-    extensionPaths,
+    extensionPaths: [...extensionPaths, ...additionalExtensionPaths],
     skillsDir: existsSync(skillsDir) ? skillsDir : undefined,
     promptsDir: existsSync(promptsDir) ? promptsDir : undefined,
   };
@@ -123,14 +131,16 @@ export function findBirdResources(packageDir: string): BirdResources {
  * The arguments pi is started with: the bird's resources first, then
  * everything the person typed, unchanged.
  *
- * @param options The bird's resources and the person's arguments.
+ * @param options The bird's resources, optional fixed model, and user args.
  * @returns pi's arguments.
  */
 export function buildPiArgs(options: {
   resources: Readonly<BirdResources>;
+  /** The only model this bird may use. */
+  lockedModel?: Readonly<NonNullable<BirdDefinition["lockedModel"]>>;
   userArgs: readonly string[];
 }): string[] {
-  const { resources, userArgs } = options;
+  const { resources, lockedModel, userArgs } = options;
   const args = ["--extension", BRANDING_EXTENSION_PATH];
   resources.extensionPaths.forEach((path) => {
     args.push("--extension", path);
@@ -143,6 +153,10 @@ export function buildPiArgs(options: {
   }
   if (resources.promptsDir !== undefined) {
     args.push("--prompt-template", resources.promptsDir);
+  }
+  if (lockedModel !== undefined) {
+    const modelPattern = `${lockedModel.provider}/${lockedModel.id}`;
+    args.push("--model", modelPattern, "--models", modelPattern);
   }
   return [...args, ...userArgs];
 }

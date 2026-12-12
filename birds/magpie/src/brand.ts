@@ -4,7 +4,7 @@ import type { BirdBrand } from "@avandar/aiviary-core";
 export const MAGPIE_BRAND: BirdBrand = {
   name: "magpie",
   displayName: "Magpie",
-  tagline: "A personal agent for prototypes, experiments, and shiny ideas.",
+  tagline: "An offline local-model coding agent.",
   art: [
     "                                    ▄████▙▖",
     "                                   ▐████▝███▙▄",

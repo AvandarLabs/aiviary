@@ -1,4 +1,8 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "extends": ["./oxlint.typescript.json"]
+  "extends": ["./oxlint.typescript.json"],
+  "ignorePatterns": [
+    "birds/magpie/vendor/read-dir-redirect.ts",
+    "birds/magpie/vendor/repetition-loop-abort.ts"
+  ]
 }

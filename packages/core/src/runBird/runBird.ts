@@ -14,7 +14,21 @@ import type { BirdDefinition } from "../launch/launch.ts";
 import { Output } from "../output/output.ts";
 
 /** What a bird's command line asks for. */
-export type BirdRequest = "help" | "version" | "pi-help" | "launch";
+export type BirdRequest =
+  | "help"
+  | "version"
+  | "pi-help"
+  | "model-flag"
+  | "launch";
+
+/** Whether argv contains a model-selection flag before `--`. */
+function _hasModelSelectionFlag(options: readonly string[]): boolean {
+  return options.some((argument) => {
+    return ["--model", "--models", "--provider"].some((flag) => {
+      return argument === flag || argument.startsWith(`${flag}=`);
+    });
+  });
+}
 
 /**
  * Decides what a bird's arguments ask for. Help wins over everything, and
@@ -23,7 +37,10 @@ export type BirdRequest = "help" | "version" | "pi-help" | "launch";
  * @param argv The arguments after the command name.
  * @returns What to do.
  */
-export function parseBirdRequest(argv: readonly string[]): BirdRequest {
+export function parseBirdRequest(
+  argv: readonly string[],
+  lockedModel?: Readonly<NonNullable<BirdDefinition["lockedModel"]>>,
+): BirdRequest {
   const endOfOptions = argv.indexOf("--");
   const options = endOfOptions === -1 ? argv : argv.slice(0, endOfOptions);
   if (options.includes("-h") || options.includes("--help")) {
@@ -38,6 +55,9 @@ export function parseBirdRequest(argv: readonly string[]): BirdRequest {
   ) {
     return "version";
   }
+  if (lockedModel !== undefined && _hasModelSelectionFlag(options)) {
+    return "model-flag";
+  }
   return "launch";
 }
 
@@ -49,12 +69,19 @@ export function parseBirdRequest(argv: readonly string[]): BirdRequest {
  */
 export function buildBirdHelp(bird: Readonly<BirdDefinition>): string {
   const { name, displayName, tagline } = bird.brand;
+  const modelOptions =
+    bird.lockedModel === undefined
+      ? '  --model <pattern>      The model to use, for example "anthropic/*opus*".'
+      : `  Fixed model: ${bird.lockedModel.provider}/${bird.lockedModel.id}.
+                       Model-selection flags are refused.`;
   return `${displayName}: ${tagline}
 
 Usage:
   ${name} [options] [@files...] [messages...]
 
-${displayName} runs on the pi coding agent and accepts every pi option. The
+${displayName} runs on the pi coding agent and accepts every pi option${
+    bird.lockedModel === undefined ? "." : " except model-selection flags."
+  } The
 common ones are below; \`${name} --pi-help\` lists them all (that help says
 "pi" where it means ${name}).
 
@@ -65,7 +92,7 @@ Options:
   -c, --continue         Continue the most recent session in this directory.
   -r, --resume           Pick a session to resume.
   -p, --print            Answer one prompt and exit, without the terminal UI.
-  --model <pattern>      The model to use, for example "anthropic/*opus*".
+${modelOptions}
   --thinking <level>     off, minimal, low, medium, high, xhigh, or max.
 
 Environment:
@@ -97,10 +124,22 @@ export async function runBird(
   bird: Readonly<BirdDefinition>,
   argv: readonly string[],
 ): Promise<number> {
-  const request = parseBirdRequest(argv);
+  const request = parseBirdRequest(argv, bird.lockedModel);
   if (request === "help") {
     process.stdout.write(buildBirdHelp(bird));
     return 0;
+  }
+  if (request === "model-flag") {
+    const lockedModel = bird.lockedModel;
+    Output.error({
+      command: bird.brand.name,
+      message:
+        lockedModel === undefined
+          ? "model-selection flags are not accepted"
+          : `the model is fixed to ${lockedModel.provider}/${lockedModel.id}`,
+      fix: "Remove --model, --provider, and --models to use the fixed model.",
+    });
+    return 1;
   }
   try {
     if (request === "version") {
@@ -145,7 +184,8 @@ async function _launch(
   }
   return runPi({
     args: buildPiArgs({
-      resources: findBirdResources(bird.packageDir),
+      resources: findBirdResources(bird.packageDir, bird.extensionPaths),
+      lockedModel: bird.lockedModel,
       userArgs,
     }),
     env: buildPiEnv({ bird, birdHome, env: process.env }),

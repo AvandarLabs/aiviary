@@ -66,20 +66,39 @@ crow ──▶ birds/crow/src/main.ts ──▶ runBird (@avandar/aiviary-core)
 
 pi is an ordinary dependency of `@avandar/aiviary-core` (pinned to an exact
 version) and runs as a child process attached to the terminal. The bird exits
-with pi's exit code.
+with pi's exit code. The core also exposes `parseBirdRequest` so an entry point
+can apply the same help, version, and locked-model precedence before doing
+bird-specific setup.
+
+Magpie opts into a fixed model through `BirdDefinition.lockedModel`. Its entry
+point refreshes the Ollama provider entry in `models.json` in Magpie's own agent
+directory on each launch for the `inkling-2-mini-128k` model at a 131072-token
+context window, preserving other provider entries. An unreadable registry is
+left untouched and prevents launch. Magpie then verifies Ollama reports that
+model before a session starts. Magpie keeps the base model prescribed through
+M9; M10 re-evaluates the adapter after the harness is built out. pi receives the
+fixed model and single-model selection set;
+`--model`, `--provider`, and `--models` are refused, and Magpie's
+`model_select` extension reverts in-session changes. The model must already
+exist locally: Magpie never downloads it. Its model-lock extension works
+alongside only the pinned repetition-loop and read-directory guards from
+`alisorcorp/pi-small-model-addons` commit
+`e251d0bb5b650b30b395b61cd8de901533b3944a`, and `@sting8k/pi-vcc` 0.13.1.
+The pinned addon sources live in `birds/magpie/vendor/` and are passed to pi
+explicitly.
 
 ### What makes a bird its own program
 
-| Piece              | Where                              | How                                                                                                                                                                                                                                                                              |
-| ------------------ | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Command name       | `birds/<bird>/package.json` `bin`  | `pnpm birds link <bird>` links it onto the PATH.                                                                                                                                                                                                                                 |
-| Home               | `~/.<bird>/agent`                  | `PI_CODING_AGENT_DIR`. Every piece of configuration lives here and is never shared (see above).                                                                                                                                                                                  |
-| Header             | `core/extensions/branding.ts`      | `ctx.ui.setHeader` draws the bird's picture beside its name in block letters (`src/header/header.ts` lays it out). The picture is drawn in the accent, and the cells its optional `artHighlight` mask marks are drawn in the theme's text color, so a picture can use two tones. |
-| Title and status   | `core/extensions/branding.ts`      | `setTitle` and `setWorkingMessage`. pi rewrites its own title after startup and on a session rename, so the extension sets the bird's again just after.                                                                                                                          |
-| Theme              | `core/src/piTheme/piTheme.ts`      | pi's dark theme with every identity color pointed at the bird's palette, written to `~/.<bird>/agent/themes/<bird>.json` on every launch and selected once on a fresh home.                                                                                                      |
-| Instructions       | `birds/<bird>/SYSTEM.md`           | Appended to pi's system prompt, so pi's tool guidance stays.                                                                                                                                                                                                                     |
-| Behavior           | `birds/<bird>/extensions/*.ts`     | pi extensions. Crow's `git-guard.ts` asks before every push, PR creation or merge, and hard reset.                                                                                                                                                                               |
-| Skills and prompts | `birds/<bird>/skills/`, `prompts/` | Loaded with `--skill` and `--prompt-template` when the directory exists. Which other skills it sees is its skill policy (below).                                                                                                                                                 |
+| Piece              | Where                                                                     | How                                                                                                                                                                                                                                                                              |
+| ------------------ | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Command name       | `birds/<bird>/package.json` `bin`                                         | `pnpm birds link <bird>` links it onto the PATH.                                                                                                                                                                                                                                 |
+| Home               | `~/.<bird>/agent`                                                         | `PI_CODING_AGENT_DIR`. Every piece of configuration lives here and is never shared (see above).                                                                                                                                                                                  |
+| Header             | `core/extensions/branding.ts`                                             | `ctx.ui.setHeader` draws the bird's picture beside its name in block letters (`src/header/header.ts` lays it out). The picture is drawn in the accent, and the cells its optional `artHighlight` mask marks are drawn in the theme's text color, so a picture can use two tones. |
+| Title and status   | `core/extensions/branding.ts`                                             | `setTitle` and `setWorkingMessage`. pi rewrites its own title after startup and on a session rename, so the extension sets the bird's again just after.                                                                                                                          |
+| Theme              | `core/src/piTheme/piTheme.ts`                                             | pi's dark theme with every identity color pointed at the bird's palette, written to `~/.<bird>/agent/themes/<bird>.json` on every launch and selected once on a fresh home.                                                                                                      |
+| Instructions       | `birds/<bird>/SYSTEM.md`                                                  | Appended to pi's system prompt, so pi's tool guidance stays.                                                                                                                                                                                                                     |
+| Behavior           | `birds/<bird>/extensions/*.ts`, plus explicit extension paths when needed | pi extensions. Crow's `git-guard.ts` asks before every push, PR creation or merge, and hard reset. Magpie pins its local model and loads only its approved failure-path guards and compactor.                                                                                    |
+| Skills and prompts | `birds/<bird>/skills/`, `prompts/`                                        | Loaded with `--skill` and `--prompt-template` when the directory exists. Which other skills it sees is its skill policy (below).                                                                                                                                                 |
 
 The branding extension reads `AIVIARY_BRAND`. Without it (pi started any other
 way) it does nothing, so plain pi is never rebranded.
