@@ -182,5 +182,6 @@ M9 -> M10
   - The adapted model is served on the MLX runner with the same quantization and runtime contract as the base model.
   - The paired evaluation compares both models on the same tasks, budgets, and pinned pi version.
   - The prescribed model changes only if the adapted model satisfies document 04's decision rule; otherwise the base remains prescribed.
+  - Once the decision is recorded, the local research models outside the model install manifest are removed: `ollama rm bench-inkling-pi-adapted-q8-128k bench-inkling-base-nvfp4-128k hf.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF:Q8_0`. If M10 is dropped, remove them then.
 - **Readiness & verification:** M9 is complete, the evaluation from M2 is available, and both model builds can be run on the target MLX hardware.
 - **Deferred to milestone spec:** The exact model merge and import commands, evaluation task set, repeat policy, and result format.
