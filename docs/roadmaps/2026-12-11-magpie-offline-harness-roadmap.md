@@ -36,7 +36,9 @@ M9 -> M10
 - Magpie runs local models only. It must not fall back to hosted inference or download models automatically.
 - The initial model contract is an Ollama model named `inkling-2-mini-128k` with a 131072-token context window. Magpie prescribes the model; people cannot select another one.
 - Keep each bird's configuration, model settings, sessions, and installed resources in that bird's own home. Shared behavior belongs in `@avandar/aiviary-core` and each bird opts into it.
-- Preserve pi's prompt and declared tools unless a later milestone's measured evaluation approves a change.
+- Magpie is a deliberately opinionated harness. Its default model-visible instructions, tools, skills, prompts, extensions, MCP servers, and other customization must be chosen by the harness. Personal or project-specific resources require an explicit CLI selection for that run or deliberate integration into the harness. Automatic discovery of ambient resources is excluded from the intended baseline.
+- Account for the prompt, context, and token overhead of each harness-controlled resource. Evaluation configurations must be pinned and reproducible, so results can be attributed to deliberate changes rather than a person's environment.
+- Preserve pi's stock prompt and declared tools unless a later milestone's measured evaluation approves a change. Disable ambient resource discovery independently of these stock behaviors.
 - One model generates at a time by default. Later model roles must pass their own evidence gate before becoming defaults, and Magpie must not unload models it does not manage.
 - A milestone may be implemented only in this repository. External systems are expressed as contracts, not as milestones owned elsewhere.
 - The local adapter benchmark kept the base model: on the development machine the adapted build runs only on Ollama's llama.cpp runner, at about 2 generated tokens per second. The base `inkling-2-mini-128k` remains prescribed through M9; M10 re-evaluates the adapter after the harness is built out.
@@ -45,12 +47,13 @@ M9 -> M10
 
 - **Outcome:** Magpie is usable as a thin offline wrapper around bare pi with the prescribed local model and the selected failure-path extensions.
 - **Dependencies:** None.
-- **In scope:** The base model, a model lock, the loop-abort and read-directory guards from `pi-small-model-addons`, and pinned `@sting8k/pi-vcc`.
+- **In scope:** The base model, a model lock, the loop-abort and read-directory guards from `pi-small-model-addons`, pinned `@sting8k/pi-vcc`, and explicit-only skill loading.
 - **Out of scope:** Magpie's proposed workflow architecture, the write-versus-edit guard, additional model roles, and evaluation infrastructure.
 - **Acceptance criteria:**
   - Magpie launches against the local prescribed model and cannot be switched to another model through its normal model-selection paths.
   - A missing model or unavailable local server produces an actionable error that names the fix.
   - The selected extensions run with pi's existing prompt and tools.
+  - Ordinary Magpie launches disable automatic skill discovery, including machine-wide skills, Magpie home's skills, and every project's skills, even in trusted projects. Harness-owned and explicitly selected CLI skills still work.
   - A live coding check exercises a tool call and a file edit successfully.
 - **Readiness & verification:** The local Ollama model contract is available, and the repository's standard checks pass.
 - **Deferred to milestone spec:** Launcher integration, package declarations, extension pin representation, and focused automated test design.
@@ -59,11 +62,13 @@ M9 -> M10
 
 - **Outcome:** The M1 configuration is preserved as `magpie-legacy`, and a repeatable evaluation baseline can compare it with bare pi using the same prescribed model.
 - **Dependencies:** M1.
-- **In scope:** Freeze the thin-wrapper behavior; use `smevals` for the inner evaluation and a fixed Terminal-Bench 2.1 subset as an external yardstick; capture task success and efficiency measures.
+- **In scope:** Before freezing the thin-wrapper behavior, close remaining ambient resource discovery paths in Magpie and establish a controlled bare-pi evaluation launcher. Use `smevals` for the inner evaluation and a fixed Terminal-Bench 2.1 subset as an external yardstick; capture task success and efficiency measures.
 - **Out of scope:** New Magpie workflow features, custom evaluation infrastructure where `smevals` suffices, and changing the frozen baseline to improve its results.
 - **Acceptance criteria:**
-  - `magpie-legacy` remains runnable as the unchanged M1 baseline.
-  - Bare pi and `magpie-legacy` run the same fixed tasks under documented budgets.
+  - `magpie-legacy` remains runnable as the M1 baseline once its resource discovery is isolated, with that exact configuration frozen before later workflow changes.
+  - Launch bare pi for evaluations through versioned CLI arguments or a dedicated evaluation-only wrapper around the pinned pi version. Invoke that pinned executable directly, without resolving the user’s installed `pi` from `PATH`. Give it an isolated agent home and disable machine-wide, agent-home, and project skill discovery (`--no-skills`). Disable ambient extensions, plugins, MCP servers, prompt templates, and personal or project context overrides as well. Keep the user's installed `pi` command, configuration, plugins, and skills available for ordinary work in other projects.
+  - Use similarly isolated launches for `magpie-legacy`, retaining only its pinned harness resources. Declare any task-specific inputs explicitly for both arms. Record the complete resource set, exact launch arguments, pinned versions, and initial prompt/token overhead in each evaluation configuration.
+  - Bare pi and `magpie-legacy` run the same fixed tasks, with the same prescribed local model and documented budgets.
   - Results include pass rate under a time limit and, on jointly solved tasks, wall-clock time, tool calls, and output tokens.
   - Evaluation results can be reproduced from versioned task and configuration inputs.
 - **Readiness & verification:** M1 is available, the local model is stable, and the selected `smevals` workflow and Terminal-Bench subset can run on the target machine.

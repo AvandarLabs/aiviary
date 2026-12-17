@@ -74,7 +74,8 @@ if (request === "help" || request === "version" || request === "model-flag") {
         console.error(`  ⚠️ ${readiness.fix}`);
         process.exitCode = 1;
       } else {
-        process.exitCode = await runBird(bird, args);
+        // Skills must come from the harness or an explicit --skill argument.
+        process.exitCode = await runBird(bird, ["--no-skills", ...args]);
       }
     }
   }

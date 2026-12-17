@@ -34,8 +34,9 @@ each one explicit:
   parent session) and builds the bird's from its `<BIRD>_*` variables
   (`buildPiEnv` in `packages/core/src/launch/launch.ts`).
 - **The project.** A repository's `AGENTS.md`, `.agents/skills`, and `.pi/`
-  belong to the project and are read by any agent working in it, once that
-  bird trusts the project.
+  belong to the project. Birds can discover these resources according to
+  their own policies. Magpie disables discovery of skills even in trusted
+  projects.
 - **Machine-wide skills** in `~/.agents/skills`. Each bird's skill policy
   decides whether it loads them (see below).
 
@@ -112,13 +113,24 @@ patch of pi, which this design avoids on purpose.
 
 ### Which skills a bird sees
 
-A bird always loads its own skills: its package's `skills/` and its home's
-`agent/skills`. Its `skillPolicy` (in `BirdDefinition`) decides the rest.
+The launcher explicitly passes each bird's packaged `skills/` directory
+when it exists. The bird's `skillPolicy` (in `BirdDefinition`) determines
+which additional skills pi discovers, unless discovery is disabled at launch.
 
-| Policy                 | Also loads                                                             | Birds                                                                                     |
-| ---------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `everything` (default) | The machine-wide `~/.agents/skills` and the project's `.agents/skills` | magpie                                                                                    |
-| `own-and-project`      | Only the project's `.agents/skills`, once the project is trusted       | crow, and brain's pigeon (brain renders its skills into the workspace's `.agents/skills`) |
+| Policy                 | Also loads                                                                  | Birds                                                                                     |
+| ---------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `everything` (default) | The bird's home skills, machine-wide `~/.agents/skills`, and project skills | Birds using pi's default discovery                                                        |
+| `own-and-project`      | The bird's home skills and trusted project skills                           | crow, and brain's pigeon (brain renders its skills into the workspace's `.agents/skills`) |
+| Explicit skills only   | Skills declared by the harness or supplied with `--skill` at launch         | magpie                                                                                    |
+
+Magpie passes `--no-skills` on every session launch, so auto-discovered skills
+from the user's home, Magpie's home, project `.agents/skills`, project
+`.pi/skills`, and installed packages add no skill descriptions to its prompt.
+A person can deliberately load a skill for one session with
+`magpie --skill path/to/SKILL.md`. This keeps default skill overhead predictable
+and the same across machines. The offline harness roadmap extends this principle
+to every model-visible customization; remaining resource discovery paths are
+addressed before the M2 baseline is frozen.
 
 `own-and-project` works through pi's own resource filter: the launcher adds
 one exclusion, `!<home>/.agents/skills/**`, to the bird's `skills` setting on
