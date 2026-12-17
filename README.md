@@ -8,7 +8,7 @@ skills, so running it feels like running its own program, not pi.
 | Bird   | Command  | Purpose                                                                                                                      |
 | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | Crow   | `crow`   | Avandar's agent for production-quality company code. Strict about scope, TDD, review, and never publishing without approval. |
-| Magpie | `magpie` | A personal agent for prototypes and experiments. Moves fast, skips team ceremony, still writes good code.                    |
+| Magpie | `magpie` | An opinionated offline coding agent with a prescribed local model and harness-controlled resources.                          |
 
 A third bird, `pigeon` (brain and knowledge management), lives in the brain
 repository and is built on `@avandar/aiviary-core` from here.
@@ -24,7 +24,10 @@ shared `@avandar/aiviary-core` library and the pi engine underneath are just
 code.
 
 - Change a bird's settings inside it (`/settings`, `/login`, `/mcp`) or in
-  `~/.<bird>/agent`.
+  `~/.<bird>/agent`. Magpie prescribes its model and disables automatic skill
+  discovery. Use `magpie --skill path/to/SKILL.md` for a deliberate skill
+  selection. Its roadmap specifies further resource isolation for predictable
+  token overhead.
 - Move a bird's home with `<BIRD>_HOME`, and set any pi environment setting
   for one bird with `<BIRD>_<SETTING>` (`CROW_OFFLINE=1`). Plain `PI_*`
   variables never reach a bird.
@@ -48,7 +51,10 @@ pnpm birds list         # show which birds are linked
 pnpm check              # format check, lint, type-check, and test
 ```
 
-On first run, use `/login` inside each bird to connect a model provider.
+On first run, use `/login` inside Crow to connect a model provider. Magpie
+requires the local Ollama server and its prescribed `inkling-2-mini-128k`
+model. See the [Magpie roadmap](docs/roadmaps/2026-12-11-magpie-offline-harness-roadmap.md)
+for its model contract and milestones.
 
 Linked commands point at this checkout, so an edit takes effect on the next
 run. See [`docs/architecture.md`](docs/architecture.md) for how a bird is put

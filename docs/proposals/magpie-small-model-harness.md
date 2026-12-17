@@ -2,7 +2,8 @@
 
 Status: proposal, version 2. Date: 2026-12-11. It supersedes a first draft that
 was taken apart in an [adversarial review](../research/magpie/05-adversarial-review.md).
-Nothing here is built yet. The delivery order is in the
+The offline MVP (M1) is implemented. The remaining architecture is proposed;
+implementation status and delivery order are in the
 [roadmap](../roadmaps/2026-12-11-magpie-offline-harness-roadmap.md).
 
 Supporting research:
@@ -98,7 +99,11 @@ Each point links to the research document that supports it.
    count when a command the harness ran says so.
 4. **Freeze each session.** The prompt and the tool set are fixed when a
    session starts. Context is append-only. No model, effort, or tool changes
-   mid-session.
+   mid-session. Magpie deliberately selects its default resources. Personal
+   and project-specific customization must be supplied explicitly via CLI or
+   encoded in the harness. Ambient discovery is outside the intended default
+   resource set. M2 establishes the isolated configurations and accounts for
+   the prompt and token cost of each resource.
 5. **One resident model, one generation at a time.** More models enter only
    through an evidence gate.
 6. **Stop early and hand back.** A stuck task is returned to the person with a
@@ -341,12 +346,18 @@ Configurations: bare pi with the base model; bare pi with the adapted model;
 **magpie-legacy** (the first milestone, frozen); **magpie**; optionally
 little-coder on the same model.
 
-What is measured: pass rate under a fixed time budget that matches real use
-(the setting in which efficiency turns into accuracy); wall-clock, tool
-calls, and output tokens on jointly solved tasks; how often each guard would have fired; edit failures;
-compactions; and process checks (a question asked when a fact was missing,
-criteria with passing ledger entries, files changed outside the plan,
-reproduced findings over all findings, hand-backs by reason).
+M2 will invoke the pinned pi executable in an isolated agent home, with
+automatic user and project skill, extension, MCP, prompt, and context discovery
+disabled. Magpie’s comparison will use its pinned harness resources. The user's everyday pi installation and resources remain
+available. Task-specific inputs are versioned and explicitly supplied in both
+configurations.
+
+Measurements include initial prompt and resource token overhead, pass rate
+under a fixed time budget that matches real use, wall-clock time, tool calls
+and output tokens on jointly solved tasks. Also capture guard firing rates,
+edit failures, compactions and process checks (questions asked when facts were
+missing, criteria with passing ledger entries, files changed outside the plan,
+reproduced findings over all findings, and hand-backs by reason).
 
 Changes are evaluated in a few bundles, not one switch at a time, and judged
 on firing rate, efficiency, process checks, and not being worse on pass rate.
@@ -354,9 +365,9 @@ on firing rate, efficiency, process checks, and not being worse on pass rate.
 ## The first milestone and the legacy baseline
 
 The first milestone is deliberately none of the above. It is magpie as a thin
-wrapper: bare pi, the prescribed local model with a model lock, and the best
-of the existing plugins. It exists so that magpie is usable immediately and so
-that the architecture has an honest baseline to beat.
+wrapper: bare pi, the prescribed local model with a model lock, explicit-only
+skill loading, and the selected existing plugins. It exists so that magpie is
+usable immediately and so that the architecture has an honest baseline to beat.
 
 Which plugins, given that none is proven on this model:
 
@@ -369,8 +380,9 @@ Which plugins, given that none is proven on this model:
 | Not pi-minimal-subagents                                                                                    | A clean design with no published task results and a single day of commits. Sub-agents arrive with the architecture, behind a gate                                                                                                                                                                                                      |
 | Not pi-llama                                                                                                | Obsolete: pi ships that support                                                                                                                                                                                                                                                                                                        |
 
-That frozen configuration becomes **magpie-legacy** in the second milestone.
-Every later change to magpie is judged against it and against bare pi.
+The second milestone closes the remaining ambient resource discovery paths
+before freezing that configuration as **magpie-legacy**. Every later change
+to magpie is judged against it and against isolated bare pi.
 
 ## What changed from the first draft
 
