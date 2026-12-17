@@ -47,6 +47,11 @@ tool changes.
 together they are around 14MB and 600+ files of vendored content, most of it
 impeccable's four copies of itself.
 
+Impeccable's generated Claude Code agents (`.claude/agents/impeccable-*.md`)
+are also gitignored because its installer manages them. Custom project agents
+and shared Claude Code settings can be tracked alongside the project code.
+Personal settings (`.claude/settings.local.json`) are gitignored.
+
 The lock is therefore the manifest of what this project wants, and installing
 is what makes the working tree match it:
 

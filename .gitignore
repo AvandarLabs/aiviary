@@ -31,6 +31,7 @@ dist
 # holds the real skill folders and every other directory here is a per-frontend
 # link or copy.
 .agents/
+.claude/agents/impeccable-*.md
 .claude/skills/
 .claude/settings.local.json
 .codex/
