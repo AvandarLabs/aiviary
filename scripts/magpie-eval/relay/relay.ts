@@ -461,8 +461,13 @@ function _sendJsonError(
   res.end(payload);
 }
 
-/** Rejects disallowed `Host` headers and any proxy or routing override headers. */
-function _assertSafeRequestHeaders(req: IncomingMessage): void {
+/**
+ * Rejects disallowed `Host` headers and any proxy or routing override headers
+ * (`FORBIDDEN_REQUEST_HEADERS`) on incoming relay or forwarder HTTP requests.
+ *
+ * @param req Incoming HTTP request whose headers must be validated.
+ */
+export function assertSafeRequestHeaders(req: IncomingMessage): void {
   const host = req.headers.host;
   if (typeof host !== "string" || !ALLOWED_HOST_HEADER_RE.test(host)) {
     throw new Error("Disallowed Host header.");
@@ -1064,7 +1069,7 @@ async function _handleIncomingRequest(
     return;
   }
   try {
-    _assertSafeRequestHeaders(req);
+    assertSafeRequestHeaders(req);
   } catch {
     _sendJsonError(res, 400, "disallowed_headers");
     return;

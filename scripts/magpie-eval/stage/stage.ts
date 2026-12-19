@@ -25,7 +25,12 @@ import {
   CAMPAIGN_SCHEMA,
   EVIDENCE_SCHEMA_VERSION,
 } from "../evidence/schemas.ts";
-import type { Campaign, ReasonCode } from "../evidence/schemas.ts";
+import type {
+  Campaign,
+  Execution,
+  ObservedCount,
+  ReasonCode,
+} from "../evidence/schemas.ts";
 import {
   hashDirectoryTree,
   loadAllFixtures,
@@ -365,16 +370,17 @@ export function buildOfflineStageUvEnv(
 /**
  * Parses and validates raw `docker image inspect --format '{{json .}}'` JSON
  * against `DOCKER_IMAGE_INSPECT_SCHEMA` (rejecting corrupt JSON or `null`).
+ * Normalizes `digest` to `Id` so `stageInputs` agrees with `prepare.sh`
+ * whether `RepoDigests` is populated or empty after `docker image load`.
  *
  * @param stdout Raw JSON stdout from `docker image inspect`.
  * @returns Validated `DockerImageInfo`.
  */
 export function parseDockerImageInspectJson(stdout: string): DockerImageInfo {
   const parsed = DOCKER_IMAGE_INSPECT_SCHEMA.parse(JSON.parse(stdout));
-  const repoDigest = parsed.RepoDigests?.[0]?.split("@")[1] ?? parsed.Id;
   return {
     imageId: parsed.Id,
-    digest: repoDigest,
+    digest: parsed.Id,
     platform: `${parsed.Os}/${parsed.Architecture}`,
     layers: parsed.RootFS?.Layers ?? [],
   };
@@ -941,15 +947,55 @@ export function createForcedTimeoutClock(timeoutMs: number): MonotonicClock {
 /** Minimal Attempt projection checked by `classifyForcedTimeoutControl`. */
 export type ForcedTimeoutControlRow = {
   valid: boolean;
+  invalidationReasons?: readonly ReasonCode[];
   execution: {
     supervisorTimeout: boolean;
     nativeTimeout: boolean;
+    requests?: ObservedCount;
+    turns?: ObservedCount;
+    counterSource?: Execution["counterSource"];
+    coverage?: Execution["coverage"];
+    terminalReason?: Execution["terminalReason"];
   };
   grade: {
     complete: boolean;
     timedPass: boolean;
   };
 };
+
+/**
+ * Checks whether a forced-timeout control row has acceptable validity: either
+ * fully valid, or invalid solely due to `accounting_incomplete` from the
+ * synthetic detached-writer control issuing 0 LLM requests.
+ */
+function _hasAcceptableControlValidity(
+  row: Readonly<ForcedTimeoutControlRow>,
+): boolean {
+  if (row.valid) {
+    return (row.invalidationReasons?.length ?? 0) === 0;
+  }
+  const onlyNoLlmAccounting =
+    row.invalidationReasons !== undefined &&
+    row.invalidationReasons.length === 1 &&
+    row.invalidationReasons[0] === "accounting_incomplete";
+  const zeroLlmRequests =
+    row.execution.requests?.status === "observed" &&
+    row.execution.requests.value === 0;
+  const cleanPiSignal =
+    row.execution.coverage === "partial" &&
+    (row.execution.turns === undefined ||
+      (row.execution.turns.status === "observed" &&
+        row.execution.turns.value === 0)) &&
+    (row.execution.counterSource === undefined ||
+      row.execution.counterSource === "none");
+  const timeoutTerminal =
+    row.execution.terminalReason === undefined ||
+    row.execution.terminalReason === "supervisor_timeout" ||
+    row.execution.terminalReason === "native_timeout";
+  return (
+    onlyNoLlmAccounting && zeroLlmRequests && cleanPiSignal && timeoutTerminal
+  );
+}
 
 /**
  * Computes the post-stop late-write delta, returning `-1` when `beforeBytes <= 0`
@@ -971,8 +1017,9 @@ export function computeLateWriteDelta(
 
 /**
  * Classifies the L1 forced-timeout detached-writer Harbor control outcome,
- * requiring real timeout, valid attempt, positive initial writes (`beforeBytes > 0`),
- * zero late writes, and complete grade.
+ * requiring real timeout, positive initial writes (`beforeBytes > 0`), zero
+ * late writes, complete grade, `!timedPass`, and either `valid === true` or
+ * the expected 0-LLM-request `accounting_incomplete` state for the control.
  *
  * @param input Attempt outcome, post-stop late-write delta, and optional `beforeBytes`.
  * @returns `{ ok: true }` only when all invariants hold.
@@ -990,7 +1037,7 @@ export function classifyForcedTimeoutControl(
     input.beforeBytes === undefined || input.beforeBytes > 0;
   if (
     !timedOut ||
-    !input.row.valid ||
+    !_hasAcceptableControlValidity(input.row) ||
     !wroteBeforeStop ||
     input.lateWrites !== 0 ||
     !input.row.grade.complete ||

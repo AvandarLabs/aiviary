@@ -61,6 +61,7 @@ const CONTROL_TOKEN_ENV = "MAGPIE_OUTER_CONTROL_TOKEN" as const;
 const INSTRUCTION_SHA_ENV = "MAGPIE_OUTER_INSTRUCTION_SHA256" as const;
 const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const CANARY_LINE_RE = /^(?:<!--.*canary.*-->|#.*canary.*)$/i;
 const PYTEST_SUMMARY_LINE_RE =
   /^=+\s+(.+?)\s+in\s+[0-9.]+s(?:\s+\([^)]*\))?\s*=+$/m;
@@ -1334,12 +1335,44 @@ type CreateSlotOuterControlOptions = {
   expectedStrippedSha256: string;
 };
 
+/**
+ * Resolves a pinned `sha256:...` image digest from `taskImage` (`sha256:...`
+ * or `ref@sha256:...`) for pre-dispatch `assertContainerIsolation` checks.
+ *
+ * @param taskImage Optional digest-pinned task image ID or digest reference.
+ * @returns Normalized `sha256:...` digest, or `undefined` when omitted.
+ */
+export function resolveExpectedImageDigest(
+  taskImage: string | undefined,
+): string | undefined {
+  if (taskImage === undefined) {
+    return undefined;
+  }
+  const trimmed = taskImage.trim();
+  if (IMAGE_DIGEST_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const atIndex = trimmed.lastIndexOf("@");
+  if (atIndex > 0) {
+    const candidate = trimmed.slice(atIndex + 1);
+    if (IMAGE_DIGEST_RE.test(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    "Outer taskImage must be pinned by a sha256 digest (sha256:... or ref@sha256:...).",
+  );
+}
+
 /** Creates the default `runSlot` executor bound to live authenticated TCP relay. */
 function _createDefaultOuterSlotExecutor(
   options: Readonly<CreateSlotOuterControlOptions>,
   relayRef: { active?: Readonly<Relay>; revoked: boolean },
 ): OuterControlOptions["executeSlot"] {
   const slotOpts = options.runOptions.slotOptions;
+  const expectedImageDigest =
+    slotOpts?.expectedImageDigest ??
+    resolveExpectedImageDigest(options.runOptions.taskImage);
   return (ctx) => {
     return runSlot({
       ...slotOpts,
@@ -1348,6 +1381,7 @@ function _createDefaultOuterSlotExecutor(
       input: ctx.input,
       startNs: ctx.startNs,
       repoRoot: options.repoRoot,
+      expectedImageDigest,
       relayListenHost: slotOpts?.relayListenHost ?? "0.0.0.0",
       relayListenPort: slotOpts?.relayListenPort ?? options.relayPort,
       relayAuthToken: slotOpts?.relayAuthToken ?? options.relayToken,

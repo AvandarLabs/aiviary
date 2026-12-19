@@ -963,4 +963,166 @@ describe("Ollama supervisor relay and loopback forwarder", () => {
       await upstream.close();
     }
   });
+
+  it("rejects disallowed Host and forbidden override headers on outer HTTP forwarder and aborts cleanly on mid-response cutoff", async () => {
+    const slotDir = await mkdtemp(join(probeRoot, "slot-fwd-hardening-"));
+    let releaseTail: (() => void) | undefined;
+    let firstChunkSent: (() => void) | undefined;
+    const firstChunkPromise = new Promise<void>((resolvePromise) => {
+      firstChunkSent = resolvePromise;
+    });
+    const upstream = await _startFakeUpstream(async (req, _body, res) => {
+      if (req.url === "/api/tags") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            models: [{ name: "inkling-2-mini-128k:latest" }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"first"}}]}\n\n');
+      firstChunkSent?.();
+      await new Promise<void>((resolvePromise) => {
+        releaseTail = resolvePromise;
+      });
+      res.write(
+        'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\ndata: [DONE]\n\n',
+      );
+      res.end();
+    });
+    const authToken = "e".repeat(48);
+    const relay = await startRelay({
+      upstream: upstream.url,
+      arm: "bare-pi",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      authToken,
+      begin: () => {},
+      observe: () => {},
+    });
+    const directFwd = await startLoopbackForwarder({
+      upstreamUrl: relay.url!.origin,
+      authToken,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+    });
+    const vmSock = join(slotDir, "vm-hardening.sock");
+    const vmBridge = await startLoopbackForwarder({
+      listenSocketPath: vmSock,
+      upstreamUrl: relay.url!.origin,
+      authToken,
+    });
+    const loBridge = await startLoopbackForwarder({
+      socketPath: vmSock,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+    });
+    try {
+      const targetPorts = [directFwd.port, loBridge.port];
+      for (const port of targetPorts) {
+        // 1. Disallowed Host headers must be rejected with 400 (never laundered to 200).
+        const badHosts = [
+          "evil.example",
+          "169.254.169.254",
+          "api.openai.com:443",
+        ];
+        for (const badHost of badHosts) {
+          const rawRes = await _sendRawHttp({
+            port,
+            rawRequest: `GET /api/tags HTTP/1.1\r\nHost: ${badHost}\r\nConnection: close\r\n\r\n`,
+          });
+          expect(rawRes.statusCode).toBe(400);
+          expect(rawRes.body).toContain("disallowed_headers");
+        }
+
+        // 2. FORBIDDEN_REQUEST_HEADERS must be rejected with 400 before forwarding.
+        const forbiddenHeaders = [
+          "X-Upstream: http://evil.example",
+          "X-Ollama-Host: http://evil.example:11434",
+          "X-Forwarded-Host: evil.example",
+          "Proxy-Authorization: Basic dXNlcjpwYXNz",
+          "X-Forwarded-For: 1.2.3.4",
+          "Forwarded: for=1.2.3.4",
+          "Via: 1.1 proxy.evil.example",
+          "X-Host: evil.example",
+        ];
+        for (const headerLine of forbiddenHeaders) {
+          const rawRes = await _sendRawHttp({
+            port,
+            rawRequest: `GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${headerLine}\r\nConnection: close\r\n\r\n`,
+          });
+          expect(rawRes.statusCode).toBe(400);
+          expect(rawRes.body).toContain("disallowed_headers");
+        }
+
+        // POST /v1/chat/completions with forbidden override header also returns 400.
+        const chatBody = JSON.stringify(validBareRequest);
+        const postHostile = await _sendRawHttp({
+          port,
+          rawRequest: `POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(chatBody, "utf8")}\r\nX-Upstream: http://evil.example\r\nConnection: close\r\n\r\n${chatBody}`,
+        });
+        expect(postHostile.statusCode).toBe(400);
+        expect(postHostile.body).toContain("disallowed_headers");
+      }
+      expect(upstream.requests).toHaveLength(0);
+
+      // 3. Mid-response relay.cutDelivery() aborts downstream cleanly without crashing forwarder.
+      const uncaught: unknown[] = [];
+      const onUncaught = (err: unknown): void => {
+        uncaught.push(err);
+      };
+      process.on("uncaughtException", onUncaught);
+      process.on("unhandledRejection", onUncaught);
+      try {
+        const res = await fetch(`${loBridge.url.origin}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(validBareRequest),
+        });
+        expect(res.status).toBe(200);
+        const reader = res.body!.getReader();
+        const decoder = new TextDecoder();
+        await firstChunkPromise;
+        const firstRead = await reader.read();
+        expect(firstRead.done).toBe(false);
+        const firstText = decoder.decode(firstRead.value);
+        expect(firstText).toContain("first");
+
+        // Cut delivery mid-stream; downstream read must terminate without receiving [DONE].
+        relay.cutDelivery();
+        let tailText = "";
+        let sawStreamError = false;
+        try {
+          while (true) {
+            const nextRead = await reader.read();
+            if (nextRead.done) {
+              break;
+            }
+            tailText += decoder.decode(nextRead.value);
+          }
+        } catch {
+          sawStreamError = true;
+        }
+        expect(tailText).not.toContain("[DONE]");
+        expect(sawStreamError).toBe(true);
+
+        // Release upstream so relay drain completes cleanly after cutoff.
+        releaseTail?.();
+        await relay.drain();
+        expect(uncaught).toHaveLength(0);
+      } finally {
+        process.off("uncaughtException", onUncaught);
+        process.off("unhandledRejection", onUncaught);
+      }
+    } finally {
+      releaseTail?.();
+      await loBridge.close();
+      await vmBridge.close();
+      await directFwd.close();
+      await relay.close();
+      await upstream.close();
+    }
+  });
 });

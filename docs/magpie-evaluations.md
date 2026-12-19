@@ -340,7 +340,8 @@ from strictly offline L1 verification:
   archived into deterministic `runtime/workspace.tar.gz` so `stageInputs()`
   verifies the tarball SHA-256 without walking pnpm `node_modules` symlinks),
   inner and supervisor images (recording `raw.Id` consistently across
-  `docker image load`), isolated offline uv tool caches (`smevals@0.2.0`,
+  `docker image load` and normalizing `parseDockerImageInspectJson` to `Id`
+  whether `RepoDigests` is populated or empty), isolated offline uv tool caches (`smevals@0.2.0`,
   `harbor@0.30.0`), and grading-only verifier assets (filtering virtual apt
   packages via `apt-cache` and packaging standalone Python `3.13` via
   `uv python install`) without mounting developer checkouts, personal homes,
@@ -371,8 +372,11 @@ from strictly offline L1 verification:
   and `UV_NO_CONFIG=1`, `test_magpie_harbor.py`, and the short-deadline
   forced-timeout detached-writer Harbor control extracting verified
   `workspace.tar.gz`, writing under UID-10001 `/run/m2/home/`, and asserting
-  `beforeBytes > 0`, `timeout === true`, `valid === true`, `lateWrites === 0`,
-  and `grade.complete === true`) and validates Docker inspect and local Ollama
+  `beforeBytes > 0`, `timeout === true`, `lateWrites === 0`,
+  `grade.complete === true`, `!grade.timedPass`, and either `valid === true` or
+  solely `invalidationReasons: ["accounting_incomplete"]` from the expected
+  0-LLM-request detached writer while keeping scored attempts fail-closed) and
+  validates Docker inspect and local Ollama
   server/client JSON via Zod before marking `gates.L1 = "passed"`.
 - **Recovery commands for missing tasks or images:**
 
@@ -415,10 +419,17 @@ in-container control paths:
   `/run/m2/relay/slot.sock`, while `forwarder` (`user: "10002:10002"`,
   `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges:true`,
   `extra_hosts: ["host.docker.internal:host-gateway"]`) listens on
-  `/run/m2/relay/slot.sock` and forwards HTTP requests to the authenticated
+  `/run/m2/relay/slot.sock`, enforces `assertSafeRequestHeaders()` (rejecting
+  disallowed `Host` or `FORBIDDEN_REQUEST_HEADERS` with `400` before
+  forwarding), forwards HTTP requests to the authenticated
   host TCP relay `http://host.docker.internal:${MAGPIE_RELAY_PORT}` injecting
   `X-Magpie-Relay-Token` from `MAGPIE_RELAY_TOKEN` (verified in constant time
-  by `startRelay()`, which returns `403` on missing or invalid tokens).
+  by `startRelay()`, which returns `403` on missing or invalid tokens), and
+  aborts downstream cleanly when `cutDelivery()` severs an in-flight stream.
+  `runOuter`'s default slot executor forwards the pinned `taskImage` digest
+  (`resolveExpectedImageDigest`) as `expectedImageDigest` to `runSlot` so
+  `assertContainerIsolation()` verifies the live container image digest before
+  outer dispatch.
 - **Harbor `BaseAgent` adapter (`magpie_harbor.py`):** Subclasses
   `harbor.agents.base.BaseAgent` (`name() == "magpie-harbor"`,
   `version() == "0.1.0"`, keyword `arm` allowlisted to `bare-pi` or

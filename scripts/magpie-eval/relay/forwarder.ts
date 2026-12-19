@@ -11,10 +11,11 @@ import type {
 import { createConnection, createServer as createNetServer } from "node:net";
 import type { Server as NetServer, Socket } from "node:net";
 import { isAbsolute, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { z } from "zod";
-import { RELAY_AUTH_TOKEN_HEADER } from "./relay.ts";
+import { assertSafeRequestHeaders, RELAY_AUTH_TOKEN_HEADER } from "./relay.ts";
 
 const DEFAULT_LISTEN_HOST = "127.0.0.1" as const;
 const DEFAULT_LISTEN_PORT = 11434 as const;
@@ -178,6 +179,59 @@ function _buildForwardHeaders(
   return headers;
 }
 
+/** Sends a minimal JSON error response from the outer HTTP forwarder. */
+function _sendForwarderError(
+  res: ServerResponse,
+  statusCode: number,
+  code: string,
+): void {
+  if (res.destroyed || res.writableEnded) {
+    return;
+  }
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  const payload = Buffer.from(JSON.stringify({ error: code }), "utf8");
+  res.writeHead(statusCode, {
+    "content-type": "application/json",
+    "content-length": String(payload.byteLength),
+    connection: "close",
+  });
+  res.end(payload);
+}
+
+/** Streams an upstream response to `res` and aborts cleanly on cutoff/error. */
+function _pipeUpstreamResponse(
+  upstreamRes: IncomingMessage,
+  res: ServerResponse,
+): void {
+  if (res.destroyed) {
+    upstreamRes.destroy();
+    return;
+  }
+  const abortDownstream = (): void => {
+    if (!res.destroyed) {
+      res.destroy();
+    }
+  };
+  upstreamRes.once("aborted", abortDownstream);
+  upstreamRes.once("close", () => {
+    if (!upstreamRes.complete) {
+      abortDownstream();
+    }
+  });
+  res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+  void pipeline(upstreamRes, res).catch(() => {
+    if (!res.destroyed) {
+      res.destroy();
+    }
+    if (!upstreamRes.destroyed) {
+      upstreamRes.destroy();
+    }
+  });
+}
+
 /** Proxies one HTTP request to the authenticated host TCP relay without buffering. */
 function _forwardHttpRequest(
   req: IncomingMessage,
@@ -185,6 +239,12 @@ function _forwardHttpRequest(
   target: Readonly<{ hostname: string; port: number; hostHeader: string }>,
   authToken: string | undefined,
 ): void {
+  try {
+    assertSafeRequestHeaders(req);
+  } catch {
+    _sendForwarderError(res, 400, "disallowed_headers");
+    return;
+  }
   const upstreamReq = httpRequest({
     hostname: target.hostname,
     port: target.port,
@@ -194,22 +254,22 @@ function _forwardHttpRequest(
     headers: _buildForwardHeaders(req, target.hostHeader, authToken),
   });
   upstreamReq.on("response", (upstreamRes) => {
-    res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
-    upstreamRes.pipe(res);
+    _pipeUpstreamResponse(upstreamRes, res);
   });
   upstreamReq.on("error", () => {
-    if (!res.headersSent && !res.destroyed) {
-      res.writeHead(502, {
-        "content-type": "application/json",
-        connection: "close",
-      });
-      res.end('{"error":"relay_unreachable"}');
-    } else if (!res.destroyed) {
-      res.destroy();
-    }
+    req.unpipe(upstreamReq);
+    _sendForwarderError(res, 502, "relay_unreachable");
   });
-  req.on("aborted", () => {
+  const abortUpstream = (): void => {
     upstreamReq.destroy();
+  };
+  req.on("aborted", abortUpstream);
+  req.on("error", abortUpstream);
+  res.once("error", abortUpstream);
+  res.once("close", () => {
+    if (!res.writableEnded) {
+      abortUpstream();
+    }
   });
   req.pipe(upstreamReq);
 }

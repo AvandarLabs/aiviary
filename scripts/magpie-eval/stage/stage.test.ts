@@ -18,6 +18,7 @@ import { sha256Hex } from "../baseline/baseline.ts";
 import { readEvidence } from "../evidence/evidence.ts";
 import { CAMPAIGN_SCHEMA } from "../evidence/schemas.ts";
 import { hashDirectoryTree } from "../fixtures/fixtures.ts";
+import { createMeter } from "../meter/meter.ts";
 import { OUTER_TASK_IDS, OUTER_TASKS } from "../schedule/schedule.ts";
 import {
   buildOfflineStageUvEnv,
@@ -1152,5 +1153,180 @@ describe("stage offline runtime and verifier replay", () => {
       return parseOllamaApiVersionJson({ version: "not-semver" });
     }).toThrow();
     expect(parseOllamaApiVersionJson({ version: "0.40.21" })).toBe("0.40.21");
+  });
+
+  it("normalizes platformDigest to image Id when RepoDigests differs or is empty", () => {
+    const configId = `sha256:${"1".repeat(64)}`;
+    const manifestDigest = `sha256:${"e".repeat(64)}`;
+    const layerDigest = `sha256:${"a".repeat(64)}`;
+
+    // 1. RepoDigests-populated inspect JSON (e.g. innerImage tagged from debian:bookworm-slim)
+    // must match prepare.sh's raw["Id"] rather than RepoDigests[0].
+    expect(
+      parseDockerImageInspectJson(
+        JSON.stringify({
+          Id: configId,
+          RepoDigests: [`debian@${manifestDigest}`],
+          Os: "linux",
+          Architecture: "arm64",
+          RootFS: { Layers: [layerDigest] },
+        }),
+      ),
+    ).toEqual({
+      imageId: configId,
+      digest: configId,
+      platform: "linux/arm64",
+      layers: [layerDigest],
+    });
+
+    // 2. Loaded archive image with RepoDigests: [] resolves identically to config Id.
+    expect(
+      parseDockerImageInspectJson(
+        JSON.stringify({
+          Id: configId,
+          RepoDigests: [],
+          Os: "linux",
+          Architecture: "arm64",
+          RootFS: { Layers: [layerDigest] },
+        }),
+      ),
+    ).toEqual({
+      imageId: configId,
+      digest: configId,
+      platform: "linux/arm64",
+      layers: [layerDigest],
+    });
+  });
+
+  it("accepts 0-LLM-request forced-timeout control accounting while keeping scored rows and other faults fail-closed", () => {
+    // Drive real createMeter with DETACHED_WRITER_CMD's exact pi JSONL lines and 0 LLM requests.
+    const meter = createMeter("bare-pi");
+    meter.event('{"type":"session","id":"l1-timeout-control"}');
+    meter.event('{"type":"agent_start"}');
+    meter.recordProcessExit({
+      exitCode: null,
+      signal: "SIGKILL",
+      supervisorTimeout: true,
+      nativeTimeout: false,
+      stopConfirmed: true,
+      drainFailed: false,
+    });
+    const execution = meter.finish();
+    const reasons = meter.getFailureReasons();
+
+    // Scored-attempt metering still fails closed on 0 LLM requests.
+    expect(execution.coverage).toBe("partial");
+    expect(execution.requests).toEqual({ status: "observed", value: 0 });
+    expect(reasons).toEqual(["accounting_incomplete"]);
+
+    const controlRow = {
+      valid: false,
+      invalidationReasons: reasons,
+      execution,
+      grade: { complete: true, timedPass: false },
+    };
+
+    // Synthetic forced-timeout control passes when 0 LLM requests is the sole accounting fault.
+    expect(
+      classifyForcedTimeoutControl({
+        row: controlRow,
+        lateWrites: 0,
+        beforeBytes: 12,
+      }),
+    ).toEqual({ ok: true });
+
+    // Any additional invalidation code still fails.
+    expect(
+      classifyForcedTimeoutControl({
+        row: {
+          ...controlRow,
+          invalidationReasons: ["accounting_incomplete", "stop_unconfirmed"],
+        },
+        lateWrites: 0,
+        beforeBytes: 12,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: {
+          ...controlRow,
+          invalidationReasons: ["stop_unconfirmed"],
+        },
+        lateWrites: 0,
+        beforeBytes: 12,
+      }).ok,
+    ).toBe(false);
+
+    // Non-zero LLM requests with accounting_incomplete still fails.
+    expect(
+      classifyForcedTimeoutControl({
+        row: {
+          ...controlRow,
+          execution: {
+            ...execution,
+            requests: { status: "observed", value: 1 },
+          },
+        },
+        lateWrites: 0,
+        beforeBytes: 12,
+      }).ok,
+    ).toBe(false);
+
+    // Corrupted/missing pi stream, non-timeout terminal reason, missing verifier, or late writes still fail.
+    expect(
+      classifyForcedTimeoutControl({
+        row: {
+          ...controlRow,
+          execution: { ...execution, coverage: "missing" },
+        },
+        lateWrites: 0,
+        beforeBytes: 12,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: {
+          ...controlRow,
+          execution: {
+            ...execution,
+            turns: { status: "unknown", reason: "stream_dropped" },
+          },
+        },
+        lateWrites: 0,
+        beforeBytes: 12,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: {
+          ...controlRow,
+          execution: {
+            ...execution,
+            supervisorTimeout: false,
+            nativeTimeout: false,
+            terminalReason: "nonzero_exit",
+          },
+        },
+        lateWrites: 0,
+        beforeBytes: 12,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: {
+          ...controlRow,
+          grade: { complete: false, timedPass: false },
+        },
+        lateWrites: 0,
+        beforeBytes: 12,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: controlRow,
+        lateWrites: 2,
+        beforeBytes: 12,
+      }).ok,
+    ).toBe(false);
   });
 });
