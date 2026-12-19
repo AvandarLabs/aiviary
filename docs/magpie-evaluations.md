@@ -142,3 +142,32 @@ constrain all model access to a single supervisor-owned local Ollama route:
   severs downstream client sockets and revokes/unlinks the task socket before
   verification so late bytes never reach the agent, while keeping the upstream
   stream open so `drain()` can complete accounting up to the 600 s cap.
+
+## Streaming usage and pi event reconciliation (D10)
+
+`scripts/magpie-eval/meter/meter.ts` and the typed lifecycle hooks in
+`scripts/magpie-eval/relay/relay.ts` (`onRequestStart`, `onRequestBytes`,
+`onRequestEnd`) reconcile upstream server usage with pi JSONL events without
+retaining raw prompts, replies, reasoning, or tool arguments:
+
+- **First-request fingerprinting (`measureInitial`):** Extracts content-free
+  section hashes, ordered tool schema fingerprints, UTF-8 resource byte counts,
+  effective request defaults, omitted fields, and user `taskBytes` (handling
+  both plain string and OpenAI text-part arrays) in memory on request ordinal 1.
+- **Authoritative usage accounting (`createMeter`):** Decodes SSE streams with
+  streaming UTF-8 decoding across chunk boundaries, retaining only the final
+  upstream `usage` frame per request ordinal (including compaction requests) so
+  interim snapshots, duplicates, and replays are never summed. Reconciles each
+  aligned assistant `message_end` (`input + cacheRead + cacheWrite ===
+prompt_tokens` and `output === completion_tokens`), keeping reasoning inside
+  `completion_tokens` / `usage.output` without double counting.
+- **Tool call and diagnostic tracking:** Counts requested `toolCall` blocks
+  once per `(turn, id)` (including guard-blocked calls) separately from actual
+  `tool_execution_start` executions, error failures, `edit`/`write` events,
+  guard interventions, and compaction boundaries.
+- **Cutoff, drain, and fault fail-closed behavior:** Counts `deliveredBytes`
+  only for chunks written before `cutDelivery()`, while continuing to parse
+  late drained upstream bytes for the final usage frame (marking `interrupted`
+  and `drained`). Never estimates tokens from bytes. Any missing final usage,
+  counter conflict, corrupted/dropped pi event, unconfirmed process stop, or
+  failed drain marks `coverage` partial/missing and halts further dispatch.

@@ -1,0 +1,547 @@
+import { createServer } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  buildSterileArmEnv,
+  EVAL_CWD,
+  EVAL_HOME_DIR,
+} from "../barePi/barePi.ts";
+import { EXECUTION_SCHEMA } from "../evidence/schemas.ts";
+import { probeLaunch } from "../launchProbe/launchProbe.ts";
+import { startRelay } from "../relay/relay.ts";
+import { createMeter, measureInitial } from "./meter.ts";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
+const CANONICAL_PACKAGE_DIR = `${EVAL_HOME_DIR}/launch/package`;
+
+/** Builds a minimal valid first chat request matching the wire schema. */
+function _buildSyntheticChatRequest(taskText = "Reply with OK."): Buffer {
+  return Buffer.from(
+    JSON.stringify({
+      model: "inkling-2-mini-128k",
+      stream: true,
+      stream_options: { include_usage: true },
+      store: false,
+      max_tokens: 32768,
+      messages: [
+        {
+          role: "system",
+          content: [
+            "You are a coding assistant.",
+            "<tools>\nread, bash, edit, write\n</tools>",
+            "<rules>\nStay focused.\n</rules>",
+            "<docs>\n- Main documentation: /run/m2/home/launch/package/README.md\n</docs>",
+            "<cwd>\n/app\n</cwd>",
+          ].join("\n\n"),
+        },
+        { role: "user", content: taskText },
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "read",
+            description: "Read a file",
+            parameters: { type: "object", properties: {} },
+          },
+        },
+      ],
+    }),
+    "utf8",
+  );
+}
+
+/** Builds a compaction follow-up request payload without tools. */
+function _buildCompactionRequest(): Buffer {
+  return Buffer.from(
+    JSON.stringify({
+      model: "inkling-2-mini-128k",
+      stream: true,
+      stream_options: { include_usage: true },
+      store: false,
+      max_tokens: 4096,
+      messages: [{ role: "user", content: "Compact prior conversation." }],
+    }),
+    "utf8",
+  );
+}
+
+/** Extracts an observed integer value or throws if unknown. */
+function _observedValue(
+  field: { status: "observed"; value: number } | { status: "unknown" },
+): number {
+  expect(field.status).toBe("observed");
+  return field.status === "observed" ? field.value : -1;
+}
+
+describe("stream and pi event reconciliation meter", () => {
+  let probeRoot = "";
+  let realBareRequestBytes = Buffer.alloc(0);
+
+  beforeAll(async () => {
+    probeRoot = await realpath(await mkdtemp(join(tmpdir(), "magpie-meter-")));
+    const cwd = join(probeRoot, "app");
+    const home = join(probeRoot, "bare-home");
+    await mkdir(cwd, { recursive: true });
+    const baseEnv = buildSterileArmEnv({ arm: "bare-pi", home });
+    const env = { ...baseEnv, PATH: process.env["PATH"] ?? baseEnv["PATH"] };
+    const probe = await probeLaunch({
+      entry: join(REPO_ROOT, "scripts", "magpie-eval", "barePi", "main.ts"),
+      args: [],
+      cwd,
+      env,
+      input: "Reply with OK.",
+      birdHome: home,
+      home,
+      fakeOllama: true,
+    });
+    expect(probe.exitCode, `bare-pi probe stderr: ${probe.stderr}`).toBe(0);
+    const chat = probe.requests.find((req) => {
+      return req.method === "POST" && req.url === "/v1/chat/completions";
+    });
+    expect(chat).toBeDefined();
+    const packageDir = probe.childEnv["PI_PACKAGE_DIR"] ?? "";
+    const cloned = structuredClone(chat?.body) as Record<string, unknown>;
+    const messages = cloned["messages"] as Array<{
+      role: string;
+      content: unknown;
+    }>;
+    if (messages[0] !== undefined && typeof messages[0].content === "string") {
+      messages[0].content = messages[0].content
+        .replaceAll(packageDir, CANONICAL_PACKAGE_DIR)
+        .replaceAll(cwd, EVAL_CWD);
+    }
+    realBareRequestBytes = Buffer.from(JSON.stringify(cloned), "utf8");
+  }, 30_000);
+
+  afterAll(async () => {
+    if (probeRoot !== "") {
+      await rm(probeRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("counts each final usage and requested block once", () => {
+    const sentinelPrompt = "SECRET_TASK_BODY_NEVER_RETAINED_98765";
+    const req1 = _buildSyntheticChatRequest(sentinelPrompt);
+    const meter = createMeter("magpie-legacy");
+
+    meter.begin(req1);
+
+    // Split a 3-byte UTF-8 character ('✓' = 0xE2 0x9C 0x93) across chunks.
+    const sse1 = Buffer.from(
+      [
+        'data: {"choices":[{"delta":{"content":"Check ✓ ok"}}]}\n\n',
+        // Interim snapshot that must NOT be summed with final usage.
+        'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}}\n\n',
+        // Final usage with reasoning tokens already included in completion_tokens=5.
+        'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":3,"cache_creation_input_tokens":2},"completion_tokens_details":{"reasoning_tokens":2}}}\n\n',
+        // Duplicate replay of final frame must not double count.
+        'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":3,"cache_creation_input_tokens":2},"completion_tokens_details":{"reasoning_tokens":2}}}\n\n',
+        "data: [DONE]\n\n",
+      ].join(""),
+      "utf8",
+    );
+    const checkByteIdx = sse1.indexOf(0xe2);
+    expect(checkByteIdx).toBeGreaterThan(0);
+    meter.observe(sse1.subarray(0, checkByteIdx + 1));
+    meter.observe(sse1.subarray(checkByteIdx + 1, checkByteIdx + 2));
+    meter.observe(sse1.subarray(checkByteIdx + 2));
+
+    // Pi events: turn 1 with streaming update deltas, 2 requested calls (1 blocked), duplicate message_end replay.
+    meter.event(JSON.stringify({ type: "agent_start" }));
+    meter.event(JSON.stringify({ type: "turn_start" }));
+    meter.event(
+      JSON.stringify({
+        type: "message_update",
+        message: {
+          role: "assistant",
+          timestamp: 1001,
+          stopReason: "pending",
+          content: [
+            { type: "toolCall", id: "call-1", name: "edit", arguments: {} },
+          ],
+          usage: {
+            input: 7,
+            cacheRead: 3,
+            cacheWrite: 2,
+            output: 2,
+            totalTokens: 14,
+          },
+        },
+        assistantMessageEvent: { type: "text_delta", delta: "Check" },
+      }),
+    );
+    const assistantMsg = {
+      role: "assistant",
+      timestamp: 1001,
+      stopReason: "stop",
+      content: [
+        { type: "toolCall", id: "call-1", name: "edit", arguments: {} },
+        { type: "toolCall", id: "call-2", name: "bash", arguments: {} },
+      ],
+      usage: {
+        input: 7,
+        cacheRead: 3,
+        cacheWrite: 2,
+        output: 5,
+        reasoning: 2,
+        totalTokens: 17,
+      },
+    };
+    meter.event(JSON.stringify({ type: "message_end", message: assistantMsg }));
+    // Duplicate replay of the exact same message_end must be ignored.
+    meter.event(JSON.stringify({ type: "message_end", message: assistantMsg }));
+
+    // Only call-1 actually executes; call-2 is blocked by the loop guard.
+    meter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "call-1",
+        toolName: "edit",
+        args: { path: "src/a.js" },
+      }),
+    );
+    meter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "call-1",
+        toolName: "edit",
+        result: { content: [{ type: "text", text: "ok" }] },
+        isError: false,
+        durationMs: 12,
+      }),
+    );
+    meter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "call-2",
+        toolName: "bash",
+        result: {
+          content: [
+            { type: "text", text: "loop-abort: blocked repeated tool call" },
+          ],
+        },
+        isError: true,
+      }),
+    );
+    meter.event(
+      JSON.stringify({
+        type: "turn_end",
+        message: assistantMsg,
+        toolResults: [],
+      }),
+    );
+
+    // Compaction request: upstream generates 4 output tokens (including reasoning) with no assistant message_end.
+    meter.event(
+      JSON.stringify({ type: "compaction_start", reason: "threshold" }),
+    );
+    meter.begin(_buildCompactionRequest());
+    meter.observe(
+      Buffer.from(
+        'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":4,"completion_tokens_details":{"reasoning_tokens":1}}}\n\ndata: [DONE]\n\n',
+        "utf8",
+      ),
+    );
+    meter.event(
+      JSON.stringify({
+        type: "compaction_end",
+        reason: "threshold",
+        result: { summary: "compacted" },
+        aborted: false,
+        willRetry: false,
+      }),
+    );
+    meter.event(
+      JSON.stringify({
+        type: "agent_end",
+        messages: [assistantMsg],
+        willRetry: false,
+      }),
+    );
+    meter.recordProcessExit({
+      exitCode: 0,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+
+    const initial = meter.initial();
+    expect(initial.taskBytes).toBe(Buffer.byteLength(sentinelPrompt, "utf8"));
+    expect(JSON.stringify(initial)).not.toContain(sentinelPrompt);
+    expect(
+      initial.toolFingerprints.map((t) => {
+        return t.name;
+      }),
+    ).toEqual(["read"]);
+
+    const execution = EXECUTION_SCHEMA.parse(meter.finish());
+    const firstPrompt = _observedValue(execution.firstPromptTokens);
+    const output = _observedValue(execution.outputTokens);
+    const calls = _observedValue(execution.requestedCalls);
+    const starts = _observedValue(execution.callStarts);
+
+    expect(firstPrompt).toBe(12);
+    expect(output).toBe(9);
+    expect([calls, starts]).toEqual([2, 1]);
+    expect(_observedValue(execution.inputTokens)).toBe(27);
+    expect(_observedValue(execution.cacheReadTokens)).toBe(3);
+    expect(_observedValue(execution.cacheWriteTokens)).toBe(2);
+    expect(_observedValue(execution.requests)).toBe(2);
+    expect(_observedValue(execution.turns)).toBe(1);
+    expect(_observedValue(execution.callFailures)).toBe(1);
+    expect(_observedValue(execution.editEvents)).toBe(1);
+    expect(_observedValue(execution.guardEvents)).toBe(1);
+    expect(_observedValue(execution.compactionEvents)).toBe(1);
+    expect(execution.counterSource).toBe("relay_and_pi");
+    expect(execution.coverage).toBe("complete");
+    expect(execution.terminalReason).toBe("normal_stop");
+    expect(meter.isComplete()).toBe(true);
+  });
+
+  it("flags conflicting counters, lost events, and incomplete terminal records", () => {
+    // 1. Conflicting counters between relay and pi.
+    const conflictMeter = createMeter("bare-pi");
+    conflictMeter.begin(_buildSyntheticChatRequest());
+    conflictMeter.observe(
+      Buffer.from(
+        'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5}}\n\ndata: [DONE]\n\n',
+        "utf8",
+      ),
+    );
+    conflictMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 2001,
+          stopReason: "stop",
+          content: [],
+          usage: {
+            input: 99,
+            cacheRead: 0,
+            cacheWrite: 0,
+            output: 5,
+            totalTokens: 104,
+          },
+        },
+      }),
+    );
+    conflictMeter.event(
+      JSON.stringify({ type: "agent_end", messages: [{}], willRetry: false }),
+    );
+    conflictMeter.recordProcessExit({
+      exitCode: 0,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const conflictExec = EXECUTION_SCHEMA.parse(conflictMeter.finish());
+    expect(conflictExec.coverage).toBe("partial");
+    expect(conflictMeter.isComplete()).toBe(false);
+    expect(conflictMeter.getFailureReasons()).toContain(
+      "accounting_incomplete",
+    );
+
+    // 2. Lost event (malformed JSONL + tool_execution_start without matching request).
+    const lostMeter = createMeter("bare-pi");
+    lostMeter.begin(_buildSyntheticChatRequest());
+    lostMeter.observe(
+      Buffer.from(
+        'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\ndata: [DONE]\n\n',
+        "utf8",
+      ),
+    );
+    lostMeter.event("{corrupted-json-line");
+    lostMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "orphan-call",
+        toolName: "read",
+        args: {},
+      }),
+    );
+    lostMeter.recordProcessExit({
+      exitCode: 0,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const lostExec = EXECUTION_SCHEMA.parse(lostMeter.finish());
+    expect(lostExec.coverage).toBe("partial");
+    expect(lostMeter.isComplete()).toBe(false);
+
+    // 3. Missing final usage must NEVER estimate tokens from delivered bytes.
+    const missingUsageMeter = createMeter("bare-pi");
+    missingUsageMeter.begin(_buildSyntheticChatRequest());
+    missingUsageMeter.observe(
+      Buffer.from(
+        'data: {"choices":[{"delta":{"content":"hello world"}}]}\n\n',
+        "utf8",
+      ),
+    );
+    missingUsageMeter.recordProcessExit({
+      exitCode: 1,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const missingExec = EXECUTION_SCHEMA.parse(missingUsageMeter.finish());
+    expect(missingExec.outputTokens).toEqual({
+      status: "unknown",
+      reason: "provider_omitted",
+    });
+    expect(missingExec.coverage).toBe("partial");
+    expect(missingUsageMeter.isComplete()).toBe(false);
+
+    // 4. Incomplete terminal record (unconfirmed stop).
+    const unconfirmedMeter = createMeter("bare-pi");
+    unconfirmedMeter.begin(_buildSyntheticChatRequest());
+    unconfirmedMeter.observe(
+      Buffer.from(
+        'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\ndata: [DONE]\n\n',
+        "utf8",
+      ),
+    );
+    unconfirmedMeter.recordProcessExit({
+      exitCode: null,
+      signal: "SIGKILL",
+      supervisorTimeout: true,
+      nativeTimeout: false,
+      stopConfirmed: false,
+    });
+    const unconfirmedExec = EXECUTION_SCHEMA.parse(unconfirmedMeter.finish());
+    expect(unconfirmedExec.coverage).toBe("partial");
+    expect(unconfirmedMeter.isComplete()).toBe(false);
+    expect(unconfirmedMeter.getFailureReasons()).toContain("stop_unconfirmed");
+  });
+
+  it("captures late final usage during relay drain while freezing deliveredBytes at cutDelivery", async () => {
+    let releaseTail: (() => void) | undefined;
+    let firstChunkSent: (() => void) | undefined;
+    const firstChunkPromise = new Promise<void>((resolvePromise) => {
+      firstChunkSent = resolvePromise;
+    });
+    const earlyChunk = 'data: {"choices":[{"delta":{"content":"early"}}]}\n\n';
+    const lateChunk =
+      'data: {"choices":[{"delta":{"content":"tail"}}],"usage":{"prompt_tokens":44,"completion_tokens":17}}\n\ndata: [DONE]\n\n';
+
+    const upstream: Server = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => {
+          chunks.push(c);
+        });
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(earlyChunk);
+          firstChunkSent?.();
+          void new Promise<void>((resolvePromise) => {
+            releaseTail = resolvePromise;
+          }).then(() => {
+            res.write(lateChunk);
+            res.end();
+          });
+        });
+      },
+    );
+    await new Promise<void>((resolvePromise) => {
+      upstream.listen(0, "127.0.0.1", () => {
+        resolvePromise();
+      });
+    });
+    const addr = upstream.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+
+    const meter = createMeter("bare-pi");
+    const relay = await startRelay({
+      upstream: new URL(`http://127.0.0.1:${addr.port}`),
+      arm: "bare-pi",
+      begin: () => {},
+      observe: () => {},
+      onRequestStart: (event) => {
+        meter.onRequestStart(event);
+      },
+      onRequestBytes: (event) => {
+        meter.onRequestBytes(event);
+      },
+      onRequestEnd: (event) => {
+        meter.onRequestEnd(event);
+      },
+    });
+
+    try {
+      const clientPromise = fetch(`${relay.url!.origin}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: realBareRequestBytes,
+      })
+        .then((r) => {
+          return r.text();
+        })
+        .catch(() => {
+          return "";
+        });
+
+      await firstChunkPromise;
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 40);
+      });
+      relay.cutDelivery();
+      await clientPromise;
+      releaseTail?.();
+      await relay.drain();
+
+      meter.recordProcessExit({
+        exitCode: null,
+        signal: "SIGKILL",
+        supervisorTimeout: true,
+        nativeTimeout: false,
+        stopConfirmed: true,
+      });
+
+      const execution = EXECUTION_SCHEMA.parse(meter.finish());
+      expect(_observedValue(execution.deliveredBytes)).toBe(
+        Buffer.byteLength(earlyChunk, "utf8"),
+      );
+      expect(_observedValue(execution.firstPromptTokens)).toBe(44);
+      expect(_observedValue(execution.outputTokens)).toBe(17);
+      expect(_observedValue(execution.interruptedRequests)).toBe(1);
+      expect(_observedValue(execution.drainedRequests)).toBe(1);
+      expect(execution.supervisorTimeout).toBe(true);
+      expect(execution.terminalReason).toBe("supervisor_timeout");
+      expect(execution.coverage).toBe("complete");
+      expect(meter.isComplete()).toBe(true);
+
+      const initial = measureInitial(realBareRequestBytes, { arm: "bare-pi" });
+      expect(
+        initial.toolFingerprints.map((t) => {
+          return t.name;
+        }),
+      ).toEqual(["read", "bash", "edit", "write"]);
+      expect(initial.taskBytes).toBe(
+        Buffer.byteLength("Reply with OK.", "utf8"),
+      );
+    } finally {
+      releaseTail?.();
+      await relay.close();
+      await new Promise<void>((resolvePromise) => {
+        upstream.closeAllConnections();
+        upstream.close(() => {
+          resolvePromise();
+        });
+      });
+    }
+  });
+});
