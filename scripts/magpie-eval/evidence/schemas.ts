@@ -717,11 +717,13 @@ export type ObservedExecutionPhase = z.infer<
 >;
 
 /** Strict version 1 `Execution` telemetry schema. */
+const OBSERVED_BOOL_SCHEMA = z.union([z.boolean(), UNKNOWN_OBSERVATION_SCHEMA]);
+
 export const EXECUTION_SCHEMA = z.strictObject({
   exitCode: z.union([z.number().int().min(0).max(255), z.null()]),
   signal: z.union([SIGNAL_SCHEMA, z.null()]),
-  supervisorTimeout: z.boolean(),
-  nativeTimeout: z.boolean(),
+  supervisorTimeout: OBSERVED_BOOL_SCHEMA,
+  nativeTimeout: OBSERVED_BOOL_SCHEMA,
   terminalReason: z.enum([
     "normal_stop",
     "nonzero_exit",
@@ -804,8 +806,12 @@ const OBSERVED_TASK_BYTES_SCHEMA = z.union([
   UNKNOWN_OBSERVATION_SCHEMA,
 ]);
 
-/** Strict version 1 `Attempt` schema (one JSONL row in `attempts.jsonl`). */
-export const ATTEMPT_SCHEMA = z.strictObject({
+const OBSERVED_UTC_ISO_SCHEMA = z.union([
+  UTC_ISO_SCHEMA,
+  UNKNOWN_OBSERVATION_SCHEMA,
+]);
+
+const ATTEMPT_BASE_SCHEMA = z.strictObject({
   schemaVersion: z.literal(EVIDENCE_SCHEMA_VERSION),
   campaignId: RUN_ID_SCHEMA,
   slot: SLOT_SCHEMA,
@@ -817,8 +823,9 @@ export const ATTEMPT_SCHEMA = z.strictObject({
   configId: SHA256_SCHEMA,
   actualOrder: z.number().int().min(1).max(1000),
   warmState: z.enum(["warm", "reloaded", "cold", "unknown"]),
-  reloaded: z.boolean(),
-  startedAtUtc: UTC_ISO_SCHEMA,
+  reloaded: OBSERVED_BOOL_SCHEMA,
+  reservedAtUtc: UTC_ISO_SCHEMA.optional(),
+  startedAtUtc: OBSERVED_UTC_ISO_SCHEMA,
   elapsedMs: OBSERVED_ELAPSED_MS_SCHEMA,
   terminationLatencyMs: OBSERVED_INT_SCHEMA,
   taskBytes: OBSERVED_TASK_BYTES_SCHEMA,
@@ -831,6 +838,103 @@ export const ATTEMPT_SCHEMA = z.strictObject({
   execution: EXECUTION_SCHEMA,
   grade: GRADE_SCHEMA,
 });
+
+type ValidAttemptFieldCheck = readonly [
+  predicate: (
+    attempt: Readonly<z.infer<typeof ATTEMPT_BASE_SCHEMA>>,
+  ) => boolean,
+  path: ReadonlyArray<string | number>,
+  message: string,
+];
+
+const VALID_ATTEMPT_FIELD_CHECKS: readonly ValidAttemptFieldCheck[] = [
+  [
+    (attempt) => {
+      return typeof attempt.reloaded === "boolean";
+    },
+    ["reloaded"],
+    "valid_attempt_requires_boolean_reloaded",
+  ],
+  [
+    (attempt) => {
+      return typeof attempt.startedAtUtc === "string";
+    },
+    ["startedAtUtc"],
+    "valid_attempt_requires_startedAtUtc",
+  ],
+  [
+    (attempt) => {
+      return typeof attempt.elapsedMs === "number";
+    },
+    ["elapsedMs"],
+    "valid_attempt_requires_elapsedMs",
+  ],
+  [
+    (attempt) => {
+      return typeof attempt.taskBytes === "number";
+    },
+    ["taskBytes"],
+    "valid_attempt_requires_taskBytes",
+  ],
+  [
+    (attempt) => {
+      return (
+        typeof attempt.pairedOverheadInputs.taskBytes === "number" &&
+        attempt.pairedOverheadInputs.taskBytes === attempt.taskBytes
+      );
+    },
+    ["pairedOverheadInputs", "taskBytes"],
+    "valid_attempt_paired_taskBytes_mismatch",
+  ],
+  [
+    (attempt) => {
+      return typeof attempt.fixtureOrInstructionHash === "string";
+    },
+    ["fixtureOrInstructionHash"],
+    "valid_attempt_requires_fixtureOrInstructionHash",
+  ],
+  [
+    (attempt) => {
+      return typeof attempt.verifierHash === "string";
+    },
+    ["verifierHash"],
+    "valid_attempt_requires_verifierHash",
+  ],
+  [
+    (attempt) => {
+      return typeof attempt.execution.supervisorTimeout === "boolean";
+    },
+    ["execution", "supervisorTimeout"],
+    "valid_attempt_requires_boolean_supervisorTimeout",
+  ],
+  [
+    (attempt) => {
+      return typeof attempt.execution.nativeTimeout === "boolean";
+    },
+    ["execution", "nativeTimeout"],
+    "valid_attempt_requires_boolean_nativeTimeout",
+  ],
+];
+
+/** Enforces strict observed fields and paired taskBytes equality on valid rows. */
+function _validateValidAttemptFields(
+  attempt: Readonly<z.infer<typeof ATTEMPT_BASE_SCHEMA>>,
+  ctx: z.RefinementCtx,
+): void {
+  if (!attempt.valid) {
+    return;
+  }
+  VALID_ATTEMPT_FIELD_CHECKS.forEach(([predicate, path, message]) => {
+    if (!predicate(attempt)) {
+      ctx.addIssue({ code: "custom", path: [...path], message });
+    }
+  });
+}
+
+/** Strict version 1 `Attempt` schema (one JSONL row in `attempts.jsonl`). */
+export const ATTEMPT_SCHEMA = ATTEMPT_BASE_SCHEMA.superRefine(
+  _validateValidAttemptFields,
+);
 
 const FINITE_NUMBER_SCHEMA = z.number().finite();
 const NULLABLE_FINITE_SCHEMA = z.union([FINITE_NUMBER_SCHEMA, z.null()]);

@@ -3508,11 +3508,43 @@ describe("campaign recovery and pair execution orchestration", () => {
       });
       expect(preRow.execution.lastObservedPhase).toBe("provisioning");
       expect(preRow.execution.terminalReason).toBe("launch_error");
+      expect(preRow.reservedAtUtc).toMatch(/Z$/);
+      expect(preRow.startedAtUtc).toEqual({
+        status: "unknown",
+        reason: "not_applicable",
+      });
+      expect(preRow.warmState).toBe("warm");
+      expect(preRow.reloaded).toBe(false);
+      expect(preRow.execution.supervisorTimeout).toBe(false);
+      expect(preRow.execution.nativeTimeout).toBe(false);
 
-      // 2. Mid-dispatch throw (inside runInnerSlot) -> preserves real task metadata, unknown elapsed, phase=dispatching, terminalReason=unknown.
+      // 2. Mid-dispatch throw (inside runInnerSlot) after precheck observed a RELOAD:
+      //    must preserve observed reloaded residency, distinguish reservedAtUtc from unobserved
+      //    startedAtUtc, and encode timeout flags as tagged unknown instead of asserting false!
       const outDispatch = join(sandbox, "campaign-n2-dispatch");
       const lockDisp = join(sandbox, "n2-disp.lock");
       await _seedCalibratedCampaign({ out: outDispatch });
+      let slotIndex = 0;
+      let modelRunning = false;
+      const evictingOllama: OllamaResidencyClient = {
+        listTags: async () => {
+          return [{ name: "inkling-2-mini-128k:latest", digest: DIG_B }];
+        },
+        listRunning: async () => {
+          return modelRunning
+            ? [
+                {
+                  name: "inkling-2-mini-128k:latest",
+                  digest: DIG_B,
+                  contextLength: 131072,
+                },
+              ]
+            : [];
+        },
+        warmModel: async () => {
+          modelRunning = true;
+        },
+      };
       await expect(
         executePairs({
           out: outDispatch,
@@ -3520,24 +3552,153 @@ describe("campaign recovery and pair execution orchestration", () => {
           repoRoot: REPO_ROOT,
           lockPath: lockDisp,
           verifyRepoBaseline: _verifyCachedBaseline,
-          ollamaClient: _makeFakeOllama([]),
-          runInnerSlot: async () => {
+          ollamaClient: evictingOllama,
+          runInnerSlot: async (ctx) => {
+            slotIndex += 1;
+            if (slotIndex === 1) {
+              // Evict model after slot 1 so slot 2 precheck observes a genuine reload!
+              modelRunning = false;
+              return _buildSyntheticAttempt({
+                campaignId: ctx.campaignId,
+                slot: ctx.slot,
+                configId: ctx.configId,
+                attemptGroup: ctx.attemptGroup,
+                actualOrder: ctx.actualOrder,
+                mode: "pass",
+              });
+            }
             throw new Error("unexpected dispatch error after worker start");
+          },
+          runInnerReport: async () => {
+            return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
           },
         }),
       ).rejects.toThrow(/unexpected dispatch error/i);
-      const dispRow = (await readEvidence(outDispatch)).attempts[0]!;
+      const dispRow = (await readEvidence(outDispatch)).attempts[1]!;
       expect(dispRow.valid).toBe(false);
       expect(dispRow.taskBytes).toBe(expectedInnerBytes);
       expect(dispRow.pairedOverheadInputs.taskBytes).toBe(expectedInnerBytes);
       expect(dispRow.fixtureOrInstructionHash).toBe(expectedInnerFixtureHash);
       expect(dispRow.verifierHash).toBe(expectedInnerVerifierHash);
+      expect(dispRow.warmState).toBe("reloaded");
+      expect(dispRow.reloaded).toBe(true);
+      expect(dispRow.reservedAtUtc).toMatch(/Z$/);
+      expect(dispRow.startedAtUtc).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
       expect(dispRow.elapsedMs).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+      expect(dispRow.execution.supervisorTimeout).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+      expect(dispRow.execution.nativeTimeout).toEqual({
         status: "unknown",
         reason: "unobserved",
       });
       expect(dispRow.execution.lastObservedPhase).toBe("dispatching");
       expect(dispRow.execution.terminalReason).toBe("unknown");
+
+      // 2b. Mid-dispatch throw without reload: residency/reloaded/start/timeout flags are unknown (not false).
+      const outDispatchWarm = join(sandbox, "campaign-n2-dispatch-warm");
+      const lockDispWarm = join(sandbox, "n2-disp-warm.lock");
+      await _seedCalibratedCampaign({ out: outDispatchWarm });
+      await expect(
+        executePairs({
+          out: outDispatchWarm,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockDispWarm,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          runInnerSlot: async () => {
+            throw new Error("post-dispatch fault without reload");
+          },
+        }),
+      ).rejects.toThrow(/post-dispatch fault/i);
+      const dispWarmRow = (await readEvidence(outDispatchWarm)).attempts[0]!;
+      expect(dispWarmRow.warmState).toBe("unknown");
+      expect(dispWarmRow.reloaded).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+      expect(dispWarmRow.reservedAtUtc).toMatch(/Z$/);
+      expect(dispWarmRow.startedAtUtc).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+      expect(dispWarmRow.execution.supervisorTimeout).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+      expect(dispWarmRow.execution.nativeTimeout).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+
+      // 2c. Crash recovery from an unsettled reservation with observedReloaded=true preserves reloaded residency!
+      const outRecoverReload = join(sandbox, "campaign-n2-recover-reload");
+      const lockRecReload = join(sandbox, "n2-rec-reload.lock");
+      const seededRec = await _seedCalibratedCampaign({
+        out: outRecoverReload,
+      });
+      const recSlots = buildSchedule(seededRec.commonId, { root: REPO_ROOT });
+      const recRes = (await readEvidence(outRecoverReload)).resources;
+      const recCfg = recRes.find((r) => {
+        return r.arm === recSlots[0]!.arm && r.calibrationLabel === "bare";
+      })!.configId;
+      await writeFile(
+        join(resolveSiblingRuntimeDir(outRecoverReload), "pair-markers.json"),
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            runId: seededRec.campaign.runId,
+            completedPairs: {},
+            invalidGroups: {},
+            slotReservations: [
+              {
+                pairId: recSlots[0]!.pairId,
+                arm: recSlots[0]!.arm,
+                attemptGroup: 1,
+                actualOrder: 1,
+                configId: recCfg,
+                reservedAtUtc: "2026-12-19T12:00:00.000Z",
+                status: "reserved",
+                lastObservedPhase: "dispatching",
+                observedWarmState: "reloaded",
+                observedReloaded: true,
+              },
+            ],
+          },
+          undefined,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+      await recoverCampaign(outRecoverReload, {
+        repoRoot: REPO_ROOT,
+        lockPath: lockRecReload,
+        verifyRepoBaseline: _verifyCachedBaseline,
+      });
+      const recRow = (await readEvidence(outRecoverReload)).attempts[0]!;
+      expect(recRow.warmState).toBe("reloaded");
+      expect(recRow.reloaded).toBe(true);
+      expect(recRow.reservedAtUtc).toBe("2026-12-19T12:00:00.000Z");
+      expect(recRow.startedAtUtc).toEqual({
+        status: "unknown",
+        reason: "process_killed",
+      });
+      expect(recRow.execution.supervisorTimeout).toEqual({
+        status: "unknown",
+        reason: "process_killed",
+      });
+      expect(recRow.execution.nativeTimeout).toEqual({
+        status: "unknown",
+        reason: "process_killed",
+      });
 
       // 3. Outer dispatch throw -> preserves real outer instruction.md bytes/hash and tests tree verifier hash.
       const outOuter = join(sandbox, "campaign-n2-outer");
@@ -3630,6 +3791,143 @@ describe("campaign recovery and pair execution orchestration", () => {
       });
       expect(outerFaultRow.execution.lastObservedPhase).toBe("dispatching");
       expect(outerFaultRow.execution.terminalReason).toBe("unknown");
+      expect(outerFaultRow.reservedAtUtc).toMatch(/Z$/);
+      expect(outerFaultRow.startedAtUtc).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+      expect(outerFaultRow.execution.supervisorTimeout).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+      expect(outerFaultRow.execution.nativeTimeout).toEqual({
+        status: "unknown",
+        reason: "unobserved",
+      });
+
+      // 4. N9 campaign integration: real runOuter where setup succeeds, native exits 1 before dispatch,
+      //    project deletion confirms, and cancelSlot rejects for deleted container -> machine lock MUST be released!
+      const outN9 = join(sandbox, "campaign-n9-lock-clear");
+      const lockN9 = join(sandbox, "n9-lock-clear.lock");
+      const seededN9 = await _seedCalibratedCampaign({ out: outN9 });
+      const n9StagedDir = join(resolveSiblingRuntimeDir(outN9), "staged");
+      const n9TaskDir = join(n9StagedDir, "tasks", "constraints-scheduling");
+      await mkdir(join(n9TaskDir, "tests"), { recursive: true });
+      await writeFile(join(n9TaskDir, "instruction.md"), instructionText, {
+        mode: 0o600,
+      });
+      await writeFile(join(n9TaskDir, "tests", "test_outputs.py"), testPyText, {
+        mode: 0o600,
+      });
+      await writeFile(
+        join(n9StagedDir, "cache-manifest.json"),
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            runId: seededN9.campaign.runId,
+            entries: {
+              "tasks/constraints-scheduling/instruction.md": {
+                sha256: sha256Hex(Buffer.from(instructionText, "utf8")),
+                bytes: Buffer.byteLength(instructionText, "utf8"),
+                mode: 0o600,
+              },
+              "tasks/constraints-scheduling/tests/test_outputs.py": {
+                sha256: sha256Hex(Buffer.from(testPyText, "utf8")),
+                bytes: Buffer.byteLength(testPyText, "utf8"),
+                mode: 0o600,
+              },
+            },
+          },
+          undefined,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+      const { runOuter } = await import("../outer/outer.ts");
+      const { createConnection } = await import("node:net");
+      const sendCtl = async (
+        socketPath: string,
+        payload: Record<string, unknown>,
+      ): Promise<Record<string, unknown>> => {
+        return new Promise((resolvePromise, reject) => {
+          const sock = createConnection({
+            path: socketPath,
+            allowHalfOpen: true,
+          });
+          let buf = "";
+          sock.once("error", reject);
+          sock.once("connect", () => {
+            sock.end(`${JSON.stringify(payload)}\n`, "utf8");
+          });
+          sock.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+          });
+          sock.once("end", () => {
+            resolvePromise(JSON.parse(buf) as Record<string, unknown>);
+          });
+        });
+      };
+      await expect(
+        executePairs({
+          out: outN9,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockN9,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          runInnerSlot: async (ctx) => {
+            return _buildSyntheticAttempt({
+              campaignId: ctx.campaignId,
+              slot: ctx.slot,
+              configId: ctx.configId,
+              attemptGroup: ctx.attemptGroup,
+              actualOrder: ctx.actualOrder,
+              mode: "pass",
+            });
+          },
+          runInnerReport: async () => {
+            return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+          },
+          invokeRunOuter: (outerOpts) => {
+            return runOuter({
+              ...outerOpts,
+              verifyWorkerAppWritable: async () => {},
+              executeSlot: async () => {
+                throw new Error("should not execute");
+              },
+              confirmOuterProjectDeleted: async () => {},
+              cancelSlot: async (cid) => {
+                throw new Error(`No such container: ${cid}`);
+              },
+              runProcess: async (inv) => {
+                const sock = inv.env.MAGPIE_OUTER_CONTROL_SOCKET ?? "";
+                const token = inv.env.MAGPIE_OUTER_CONTROL_TOKEN ?? "";
+                await sendCtl(sock, {
+                  op: "setup",
+                  token,
+                  arm: outerOpts.slot.arm,
+                  model: outerOpts.slot.model,
+                  containerId: "ctr-n9-camp-deleted",
+                });
+                return { exitCode: 1, stdout: "", stderr: "" };
+              },
+            });
+          },
+        }),
+      ).rejects.toThrow(/validated supervisor dispatch/i);
+      // Machine lock MUST be released cleanly and no uncertain ownership record retained!
+      await expect(lstat(lockN9)).rejects.toThrow();
+      const n9Markers = JSON.parse(
+        await readFile(
+          join(resolveSiblingRuntimeDir(outN9), "pair-markers.json"),
+          "utf8",
+        ),
+      ) as { ownershipRecords?: unknown[] };
+      expect(n9Markers.ownershipRecords ?? []).toEqual([]);
+      const n9OuterRow = (await readEvidence(outN9)).attempts.find((row) => {
+        return row.slot.tier === "outer";
+      })!;
+      expect(n9OuterRow.invalidationReasons).toEqual(["process_error"]);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

@@ -134,8 +134,12 @@ export function xorshift32Step(state: number): number {
  * @returns Recomputed outcome flags.
  */
 export function evaluateAttemptOutcome(row: Readonly<Attempt>): AttemptOutcome {
+  const timeoutsObserved =
+    typeof row.execution.supervisorTimeout === "boolean" &&
+    typeof row.execution.nativeTimeout === "boolean";
   const timeout =
-    row.execution.supervisorTimeout || row.execution.nativeTimeout;
+    row.execution.supervisorTimeout === true ||
+    row.execution.nativeTimeout === true;
   const innerFailedClear =
     row.slot.tier === "outer" ||
     row.grade.failed.status !== "observed" ||
@@ -153,6 +157,7 @@ export function evaluateAttemptOutcome(row: Readonly<Attempt>): AttemptOutcome {
     row.execution.exitCode === 0 &&
     row.execution.signal === null &&
     row.execution.terminalReason === "normal_stop" &&
+    timeoutsObserved &&
     !timeout &&
     withinBudget &&
     row.execution.coverage === "complete";
@@ -190,10 +195,16 @@ export function isCompleteMeasuredRow(row: Readonly<Attempt>): boolean {
   return (
     row.valid &&
     row.invalidationReasons.length === 0 &&
+    typeof row.reloaded === "boolean" &&
+    typeof row.startedAtUtc === "string" &&
     typeof row.elapsedMs === "number" &&
     typeof row.taskBytes === "number" &&
+    typeof row.pairedOverheadInputs.taskBytes === "number" &&
+    row.pairedOverheadInputs.taskBytes === row.taskBytes &&
     typeof row.fixtureOrInstructionHash === "string" &&
     typeof row.verifierHash === "string" &&
+    typeof execution.supervisorTimeout === "boolean" &&
+    typeof execution.nativeTimeout === "boolean" &&
     execution.coverage === "complete" &&
     execution.counterSource !== "none" &&
     execution.requestedCalls.status === "observed" &&
@@ -212,7 +223,17 @@ export function isCompleteMeasuredRow(row: Readonly<Attempt>): boolean {
 /** Collects safe reason codes explaining why one row is unusable. */
 function _collectRowFaults(row: Readonly<Attempt>): ReasonCode[] {
   const reasons = new Set<ReasonCode>(row.invalidationReasons);
+  const hasObservedBasics =
+    typeof row.reloaded === "boolean" &&
+    typeof row.startedAtUtc === "string" &&
+    typeof row.elapsedMs === "number" &&
+    typeof row.taskBytes === "number" &&
+    typeof row.pairedOverheadInputs.taskBytes === "number" &&
+    row.pairedOverheadInputs.taskBytes === row.taskBytes &&
+    typeof row.execution.supervisorTimeout === "boolean" &&
+    typeof row.execution.nativeTimeout === "boolean";
   if (
+    !hasObservedBasics ||
     row.execution.coverage !== "complete" ||
     row.execution.counterSource === "none" ||
     row.execution.requestedCalls.status !== "observed" ||

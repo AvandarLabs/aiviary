@@ -2558,4 +2558,157 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
       await upstream.close();
     }
   });
+
+  it("R2: bounds entire cancellation cleanup (FIFO unlink and worker-kill) under one deadline and returns false on expiry", async () => {
+    const { PassThrough } = await import("node:stream");
+
+    // Case 1: Codex reproduction - openGateFifo aborts promptly, unlinkGateFifo hangs past deadline.
+    let openStarted!: () => void;
+    const openStartedPromise = new Promise<void>((r) => {
+      openStarted = r;
+    });
+    let releaseUnlink!: () => void;
+    const unlinkGate = new Promise<void>((r) => {
+      releaseUnlink = r;
+    });
+    let unlinkOptions: { timeoutMs?: number; signal?: AbortSignal } | undefined;
+    let childKilled = false;
+    const stderr1 = new PassThrough();
+    let close1:
+      | ((code: number | null, signal: NodeJS.Signals | null) => void)
+      | undefined;
+    const handle1 = startGatedWorkerLifecycle(
+      {
+        containerId: "ctr-r2-hung-unlink",
+        cgroupName: "magpie-worker",
+        argv: ["/opt/m2/bin/node", "/opt/m2/workspace/app.ts"],
+        env: { TZ: "UTC" },
+        cwd: "/app",
+        input: Buffer.from("Reply OK.", "utf8"),
+        onStdoutLine: () => {},
+      },
+      {
+        createGateFifo: async () => {},
+        spawnGatedChild: () => {
+          queueMicrotask(() => {
+            stderr1.write("__MAGPIE_WORKER_PID__7101\n");
+          });
+          return {
+            stdout: new PassThrough(),
+            stderr: stderr1,
+            stdin: new PassThrough(),
+            kill: () => {
+              childKilled = true;
+              close1?.(null, "SIGKILL");
+            },
+            onceError: () => {},
+            onceClose: (cb) => {
+              close1 = cb;
+            },
+          };
+        },
+        attachWorkerPid: async () => {},
+        openGateFifo: ({ signal }) => {
+          openStarted();
+          return new Promise<void>((_res, rej) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                rej(new Error("aborted"));
+              },
+              { once: true },
+            );
+          });
+        },
+        killGatedWorkerPid: async () => {},
+        unlinkGateFifo: async (_ctr, _fifo, execOptions) => {
+          unlinkOptions = execOptions;
+          await unlinkGate;
+        },
+      },
+      { gateOpenTimeoutMs: 15, gateJoinTimeoutMs: 30 },
+    );
+
+    await openStartedPromise;
+    const start1 = Date.now();
+    const cancelResult1 = await handle1.cancelLaunch!();
+    const elapsed1 = Date.now() - start1;
+    expect(cancelResult1).toBe(false);
+    expect(elapsed1).toBeLessThan(200);
+    expect(childKilled).toBe(true);
+    expect(unlinkOptions?.timeoutMs).toBeGreaterThan(0);
+    expect(unlinkOptions?.signal?.aborted).toBe(true);
+    expect(await handle1.waitLaunchSettled!()).toBe(false);
+    releaseUnlink();
+
+    // Case 2: Placement already settled, then cancelLaunch runs cleanup while killGatedWorkerPid hangs.
+    let openDone!: () => void;
+    const openDonePromise = new Promise<void>((r) => {
+      openDone = r;
+    });
+    let releaseKill!: () => void;
+    const killGate = new Promise<void>((r) => {
+      releaseKill = r;
+    });
+    let killOptions: { timeoutMs?: number; signal?: AbortSignal } | undefined;
+    const stderr2 = new PassThrough();
+    let close2:
+      | ((code: number | null, signal: NodeJS.Signals | null) => void)
+      | undefined;
+    const handle2 = startGatedWorkerLifecycle(
+      {
+        containerId: "ctr-r2-hung-kill",
+        cgroupName: "magpie-worker",
+        argv: ["/opt/m2/bin/node", "/opt/m2/workspace/app.ts"],
+        env: { TZ: "UTC" },
+        cwd: "/app",
+        input: Buffer.from("Reply OK.", "utf8"),
+        onStdoutLine: () => {},
+      },
+      {
+        createGateFifo: async () => {},
+        spawnGatedChild: () => {
+          queueMicrotask(() => {
+            stderr2.write("__MAGPIE_WORKER_PID__7102\n");
+          });
+          return {
+            stdout: new PassThrough(),
+            stderr: stderr2,
+            stdin: new PassThrough(),
+            kill: () => {
+              close2?.(null, "SIGKILL");
+            },
+            onceError: () => {},
+            onceClose: (cb) => {
+              close2 = cb;
+            },
+          };
+        },
+        attachWorkerPid: async () => {},
+        openGateFifo: async () => {
+          openDone();
+        },
+        killGatedWorkerPid: async (_ctr, _pid, execOptions) => {
+          killOptions = execOptions;
+          await killGate;
+        },
+        unlinkGateFifo: async () => {},
+      },
+      { gateOpenTimeoutMs: 15, gateJoinTimeoutMs: 30 },
+    );
+
+    await openDonePromise;
+    // Allow placementPromise to settle cleanly after openGateFifo completes.
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    const start2 = Date.now();
+    const cancelResult2 = await handle2.cancelLaunch!();
+    const elapsed2 = Date.now() - start2;
+    expect(cancelResult2).toBe(false);
+    expect(elapsed2).toBeLessThan(200);
+    expect(killOptions?.timeoutMs).toBeGreaterThan(0);
+    expect(killOptions?.signal?.aborted).toBe(true);
+    releaseKill();
+  });
 });

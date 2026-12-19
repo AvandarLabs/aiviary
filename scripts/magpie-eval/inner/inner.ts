@@ -555,7 +555,10 @@ function _callParentControlSocket(
 function _slotResultToRunnerReply(
   result: Readonly<RunSlotResult>,
 ): ControlResponse {
-  if (result.execution.supervisorTimeout || result.execution.nativeTimeout) {
+  if (
+    result.execution.supervisorTimeout === true ||
+    result.execution.nativeTimeout === true
+  ) {
     return { accepted: true, status: "timed_out", exitCode: 124 };
   }
   if (
@@ -952,7 +955,8 @@ function _reconcileNativeGrade(
   if (metrics?.complete === false || score === null) {
     return _buildIncompleteNativeGrade(options, gradeRecord, metrics);
   }
-  const agentTimedOut = execution.supervisorTimeout || execution.nativeTimeout;
+  const agentTimedOut =
+    execution.supervisorTimeout === true || execution.nativeTimeout === true;
   const cleanAgentStop =
     execution.exitCode === 0 &&
     execution.terminalReason === "normal_stop" &&

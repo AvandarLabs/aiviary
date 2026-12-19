@@ -1,12 +1,13 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import type { Server as HttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import type { Server as NetServer } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import {
   BARE_PI_LOCKED_MODEL,
@@ -186,6 +187,46 @@ export type L1IsolationProfileSpec = {
   extraMounts: readonly string[];
 };
 
+/** Resolved host bind mount entry matching Harbor's scored environment config. */
+export type OuterL1HostMount = {
+  source: string;
+  target: string;
+  readOnly?: boolean;
+};
+
+/** Injectable Docker/Compose executor for L1 profile probes. */
+export type L1ComposeExec = (
+  argv: readonly string[],
+  env: Readonly<Record<string, string>>,
+) => Promise<{ stdout: string; stderr: string }>;
+
+/** Retained Compose identity persisted when L1 teardown fails to confirm. */
+export type L1UnconfirmedCleanup = {
+  profileId: L1IsolationProfileSpec["profileId"];
+  projectName: string;
+  containerId?: string;
+  recoveryDir: string;
+  overridePath: string;
+  baseComposePath: string;
+};
+
+/** Outcome of `runLiveIsolationAndEnvControls`. */
+export type L1IsolationControlResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: "staging_failed" | "stop_unconfirmed";
+      unconfirmedCleanup?: L1UnconfirmedCleanup;
+    };
+
+/** Input supplied to an injected live-container verification hook. */
+export type L1VerifyStartedContainerInput = {
+  containerId: string;
+  profile: Readonly<L1IsolationProfileSpec>;
+  context: Readonly<L1ProfileProbeContext>;
+  env: Readonly<Record<string, string>>;
+};
+
 /** Runtime context supplied to one L1 isolation profile probe execution. */
 export type L1ProfileProbeContext = {
   workRoot: string;
@@ -198,6 +239,11 @@ export type L1ProfileProbeContext = {
   otherHostPort: number;
   dockerHost?: string;
   dockerComposePluginPath?: string;
+  execDocker?: L1ComposeExec;
+  verifyStartedContainer?: (
+    input: Readonly<L1VerifyStartedContainerInput>,
+  ) => Promise<void>;
+  onUnconfirmedCleanup?: (info: Readonly<L1UnconfirmedCleanup>) => void;
 };
 
 /** Options for asserting observed wrapper startup env matches sterile pins. */
@@ -217,17 +263,36 @@ export type RunLiveIsolationControlsOptions = {
   repoRoot: string;
   dockerHost?: string;
   dockerComposePluginPath?: string;
+  workRootBaseDir?: string;
+  execDocker?: L1ComposeExec;
+  verifyStartedContainer?: (
+    input: Readonly<L1VerifyStartedContainerInput>,
+  ) => Promise<void>;
   runProfileProbe?: (
     profile: Readonly<L1IsolationProfileSpec>,
     context: Readonly<L1ProfileProbeContext>,
   ) => Promise<void>;
 };
 
-type OuterL1OverrideDirs = {
-  logsAgentDir: string;
-  logsVerifierDir: string;
-  logsArtifactsDir: string;
-};
+const SCORED_OUTER_JOB_MOUNT_SCHEMA = z.strictObject({
+  type: z.literal("bind").optional(),
+  source: z.string().min(1),
+  target: z.string().min(1),
+  read_only: z.boolean().optional(),
+});
+
+const SCORED_OUTER_JOB_MOUNTS_SCHEMA = z.looseObject({
+  environment: z.looseObject({
+    type: z.literal("docker"),
+    force_build: z.literal(false),
+    mounts: z.array(SCORED_OUTER_JOB_MOUNT_SCHEMA).nullable().optional(),
+    kwargs: z
+      .looseObject({
+        auto_mounting: z.boolean().optional(),
+      })
+      .optional(),
+  }),
+});
 
 /** Normalizes a tar or relative path by stripping leading `./` and trailing `/`. */
 function _normalizeInventoryPath(rawPath: string): string {
@@ -319,42 +384,72 @@ export function buildRequiredL1IsolationProfiles(
       kind: "outer",
       taskImageId: options.outerTaskImages[taskId],
       isolationProfile: "harbor-main",
-      extraMounts: ["/logs/agent", "/logs/verifier", "/logs/artifacts"],
+      extraMounts: [],
     };
   });
   return [innerProfile, ...outerProfiles];
 }
 
 /**
- * Builds the Compose override YAML pairing `evals/magpie/outer/compose.yaml`
- * with Harbor's effective `/logs/agent`, `/logs/verifier`, and
- * `/logs/artifacts` bind mounts and keepalive command for L1 probing.
+ * Resolves the host bind mounts declared by the scored Harbor `job.yaml`
+ * under pinned Harbor `0.30.0` semantics (`auto_mounting` defaults to `false`,
+ * so only explicitly configured user `environment.mounts` are host-bound and
+ * `/logs/{agent,verifier,artifacts}` are never shadowed by empty host dirs).
  *
- * @param dirs Host temporary directories mirroring Harbor's log mounts.
+ * @param jobConfigPath Path to `evals/magpie/outer/job.yaml`.
+ * @returns Resolved list of scored Harbor host bind mounts (`[]` for pinned config).
+ */
+export async function resolveScoredOuterHarborHostMounts(
+  jobConfigPath: string,
+): Promise<OuterL1HostMount[]> {
+  const raw = parseYaml(await readFile(jobConfigPath, "utf8"));
+  const parsed = SCORED_OUTER_JOB_MOUNTS_SCHEMA.parse(raw);
+  if (parsed.environment.kwargs?.auto_mounting === true) {
+    throw new Error(
+      "Scored outer Harbor job.yaml must keep auto_mounting disabled.",
+    );
+  }
+  return (parsed.environment.mounts ?? []).map((entry) => {
+    return {
+      source: entry.source,
+      target: entry.target,
+      ...(entry.read_only !== undefined ? { readOnly: entry.read_only } : {}),
+    };
+  });
+}
+
+/**
+ * Builds the Compose override YAML pairing `evals/magpie/outer/compose.yaml`
+ * with Harbor's keepalive command and exact resolved host mounts (adding zero
+ * extra bind mounts over `/logs/*` when `hostMounts` is empty).
+ *
+ * @param hostMounts Resolved Harbor host bind mounts (defaults to `[]`).
  * @returns Deterministic Compose override YAML string.
  */
 export function buildOuterL1ComposeOverrideYaml(
-  dirs: Readonly<OuterL1OverrideDirs>,
+  hostMounts: readonly OuterL1HostMount[] = [],
 ): string {
-  return [
+  const lines = [
     "services:",
     "  main:",
     "    command:",
     '      - "sh"',
     '      - "-c"',
     '      - "sleep 180"',
-    "    volumes:",
-    "      - type: bind",
-    `        source: ${JSON.stringify(dirs.logsAgentDir)}`,
-    "        target: /logs/agent",
-    "      - type: bind",
-    `        source: ${JSON.stringify(dirs.logsVerifierDir)}`,
-    "        target: /logs/verifier",
-    "      - type: bind",
-    `        source: ${JSON.stringify(dirs.logsArtifactsDir)}`,
-    "        target: /logs/artifacts",
-    "",
-  ].join("\n");
+  ];
+  if (hostMounts.length > 0) {
+    lines.push("    volumes:");
+    hostMounts.forEach((mount) => {
+      lines.push("      - type: bind");
+      lines.push(`        source: ${JSON.stringify(mount.source)}`);
+      lines.push(`        target: ${JSON.stringify(mount.target)}`);
+      if (mount.readOnly === true) {
+        lines.push("        read_only: true");
+      }
+    });
+  }
+  lines.push("");
+  return lines.join("\n");
 }
 
 /**
@@ -758,10 +853,21 @@ async function _verifyWorkspaceArchiveInventory(
 }
 
 type PreparedComposeProfile = {
+  projectName: string;
+  overridePath: string;
+  baseComposePath: string;
   composeBaseArgs: string[];
   env: Record<string, string>;
   serviceName: "task" | "main";
 };
+
+/** Default live Docker CLI executor for L1 Compose lifecycle commands. */
+function _defaultExecDocker(
+  argv: readonly string[],
+  env: Readonly<Record<string, string>>,
+): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync("docker", [...argv], { env });
+}
 
 /** Builds compose base args and sterile env for the inner L1 profile. */
 async function _prepareInnerProfileCompose(options: {
@@ -782,6 +888,9 @@ async function _prepareInnerProfileCompose(options: {
     "compose.yaml",
   );
   return {
+    projectName: options.projectName,
+    overridePath: options.overridePath,
+    baseComposePath: baseCompose,
     composeBaseArgs: [
       "compose",
       "-p",
@@ -832,7 +941,6 @@ async function _prepareProfileCompose(
   return _prepareOuterProfileCompose({
     profile,
     context,
-    profileDir,
     composeHome,
     projectName,
     overridePath,
@@ -844,6 +952,7 @@ function _buildOuterProfileComposeEnv(options: {
   profile: Readonly<L1IsolationProfileSpec>;
   context: Readonly<L1ProfileProbeContext>;
   composeHome: string;
+  projectName: string;
 }): Record<string, string> {
   const env: Record<string, string> = {
     HOME: options.composeHome,
@@ -857,6 +966,7 @@ function _buildOuterProfileComposeEnv(options: {
     MAGPIE_STAGED_NODE: options.context.stagedBinDir,
     MAGPIE_RELAY_PORT: String(options.context.relayPort),
     MAGPIE_RELAY_TOKEN: options.context.relayToken,
+    MAGPIE_OUTER_SLOT_ID: options.projectName,
   };
   if (options.context.dockerHost !== undefined) {
     env["DOCKER_HOST"] = options.context.dockerHost;
@@ -864,36 +974,28 @@ function _buildOuterProfileComposeEnv(options: {
   return env;
 }
 
-/** Prepares outer Compose override mirroring Harbor's `/logs/*` mounts. */
+/** Prepares outer Compose override matching Harbor's resolved scored mounts. */
 async function _prepareOuterProfileCompose(options: {
   profile: Readonly<L1IsolationProfileSpec>;
   context: Readonly<L1ProfileProbeContext>;
-  profileDir: string;
   composeHome: string;
   projectName: string;
   overridePath: string;
 }): Promise<PreparedComposeProfile> {
-  const dirs: OuterL1OverrideDirs = {
-    logsAgentDir: join(options.profileDir, "logs", "agent"),
-    logsVerifierDir: join(options.profileDir, "logs", "verifier"),
-    logsArtifactsDir: join(options.profileDir, "logs", "artifacts"),
-  };
-  await Promise.all(
-    Object.values(dirs).map((dir) => {
-      return mkdir(dir, { recursive: true, mode: 0o755 });
-    }),
+  const outerDir = join(options.context.repoRoot, "evals", "magpie", "outer");
+  const hostMounts = await resolveScoredOuterHarborHostMounts(
+    join(outerDir, "job.yaml"),
   );
-  await writeFile(options.overridePath, buildOuterL1ComposeOverrideYaml(dirs), {
-    mode: 0o600,
-  });
-  const baseCompose = join(
-    options.context.repoRoot,
-    "evals",
-    "magpie",
-    "outer",
-    "compose.yaml",
+  await writeFile(
+    options.overridePath,
+    buildOuterL1ComposeOverrideYaml(hostMounts),
+    { mode: 0o600 },
   );
+  const baseCompose = join(outerDir, "compose.yaml");
   return {
+    projectName: options.projectName,
+    overridePath: options.overridePath,
+    baseComposePath: baseCompose,
     composeBaseArgs: [
       "compose",
       "-p",
@@ -912,30 +1014,109 @@ async function _prepareOuterProfileCompose(options: {
 async function _startL1ProfileContainer(
   profile: Readonly<L1IsolationProfileSpec>,
   prepared: Readonly<PreparedComposeProfile>,
+  execDocker: L1ComposeExec,
 ): Promise<string> {
-  await execFileAsync("docker", [...prepared.composeBaseArgs, "up", "-d"], {
-    env: prepared.env,
-  });
-  const { stdout } = await execFileAsync(
-    "docker",
+  await execDocker([...prepared.composeBaseArgs, "up", "-d"], prepared.env);
+  const { stdout } = await execDocker(
     [...prepared.composeBaseArgs, "ps", "-q", prepared.serviceName],
-    { env: prepared.env },
+    prepared.env,
   );
   const containerId = stdout.trim().split(/\s+/)[0] ?? "";
   if (containerId === "") {
     throw new Error(`L1 profile ${profile.profileId} failed to start.`);
   }
   if (profile.kind === "outer") {
-    await execFileAsync(
-      "docker",
+    await execDocker(
       buildDockerControlArgv(containerId, buildWorkerAppProvisionArgs()),
-      { env: prepared.env },
+      prepared.env,
     );
   }
   return containerId;
 }
 
-/** Runs live Compose startup, isolation check, and both arm probes for one profile. */
+/** Runs default live container inspection, loopback wait, and arm probes. */
+async function _defaultVerifyStartedContainer(
+  input: Readonly<L1VerifyStartedContainerInput>,
+): Promise<void> {
+  const inspection = await createDockerDriver().inspectContainer(
+    input.containerId,
+  );
+  assertContainerIsolation(inspection, input.profile.taskImageId, {
+    profile: input.profile.isolationProfile,
+  });
+  await _waitForProbeLoopback(
+    input.containerId,
+    input.env,
+    Date.now() + RELAY_READY_TIMEOUT_MS,
+  );
+  await _probeBothArmsInContainer({
+    containerId: input.containerId,
+    otherHostPort: input.context.otherHostPort,
+    relayHostPort: input.context.relayPort,
+    env: input.env,
+  });
+}
+
+/** Persists recovery identity when Compose teardown fails to confirm. */
+async function _recordUnconfirmedL1Cleanup(options: {
+  profile: Readonly<L1IsolationProfileSpec>;
+  prepared: Readonly<PreparedComposeProfile>;
+  profileDir: string;
+  containerId?: string;
+  context: Readonly<L1ProfileProbeContext>;
+}): Promise<L1UnconfirmedCleanup> {
+  const info: L1UnconfirmedCleanup = {
+    profileId: options.profile.profileId,
+    projectName: options.prepared.projectName,
+    ...(options.containerId !== undefined
+      ? { containerId: options.containerId }
+      : {}),
+    recoveryDir: options.profileDir,
+    overridePath: options.prepared.overridePath,
+    baseComposePath: options.prepared.baseComposePath,
+  };
+  await writeFile(
+    join(options.profileDir, "cleanup-recovery.json"),
+    `${JSON.stringify(
+      {
+        ...info,
+        serviceName: options.prepared.serviceName,
+        status: "cleanup_failed",
+        faultCode: "stop_unconfirmed",
+      },
+      undefined,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  ).catch(() => {});
+  options.context.onUnconfirmedCleanup?.(info);
+  return info;
+}
+
+/** Runs Compose teardown without discarding failures, recording recovery state. */
+async function _teardownL1ProfileCompose(options: {
+  profile: Readonly<L1IsolationProfileSpec>;
+  prepared: Readonly<PreparedComposeProfile>;
+  profileDir: string;
+  containerId?: string;
+  context: Readonly<L1ProfileProbeContext>;
+  execDocker: L1ComposeExec;
+}): Promise<void> {
+  try {
+    await options.execDocker(
+      [...options.prepared.composeBaseArgs, "down", "-v", "--remove-orphans"],
+      options.prepared.env,
+    );
+  } catch (downError: unknown) {
+    await _recordUnconfirmedL1Cleanup(options);
+    throw new Error(
+      `L1 Compose teardown failed for ${options.profile.profileId} (stop_unconfirmed).`,
+      { cause: downError },
+    );
+  }
+}
+
+/** Runs live Compose startup, isolation check, both arm probes, and verified teardown. */
 async function _runDefaultLiveProfileProbe(
   profile: Readonly<L1IsolationProfileSpec>,
   context: Readonly<L1ProfileProbeContext>,
@@ -946,29 +1127,34 @@ async function _runDefaultLiveProfileProbe(
   );
   await mkdir(profileDir, { recursive: true, mode: 0o755 });
   const prepared = await _prepareProfileCompose(profile, context, profileDir);
+  const execDocker = context.execDocker ?? _defaultExecDocker;
+  const verifyContainer =
+    context.verifyStartedContainer ?? _defaultVerifyStartedContainer;
+  let containerId: string | undefined;
+  let probeError: unknown;
+  let hasProbeError = false;
   try {
-    const containerId = await _startL1ProfileContainer(profile, prepared);
-    const inspection = await createDockerDriver().inspectContainer(containerId);
-    assertContainerIsolation(inspection, profile.taskImageId, {
-      profile: profile.isolationProfile,
-    });
-    await _waitForProbeLoopback(
+    containerId = await _startL1ProfileContainer(profile, prepared, execDocker);
+    await verifyContainer({
       containerId,
-      prepared.env,
-      Date.now() + RELAY_READY_TIMEOUT_MS,
-    );
-    await _probeBothArmsInContainer({
-      containerId,
-      otherHostPort: context.otherHostPort,
-      relayHostPort: context.relayPort,
+      profile,
+      context,
       env: prepared.env,
     });
-  } finally {
-    await execFileAsync(
-      "docker",
-      [...prepared.composeBaseArgs, "down", "-v", "--remove-orphans"],
-      { env: prepared.env },
-    ).catch(() => {});
+  } catch (error: unknown) {
+    probeError = error;
+    hasProbeError = true;
+  }
+  await _teardownL1ProfileCompose({
+    profile,
+    prepared,
+    profileDir,
+    containerId,
+    context,
+    execDocker,
+  });
+  if (hasProbeError) {
+    throw probeError;
   }
 }
 
@@ -976,7 +1162,8 @@ async function _runDefaultLiveProfileProbe(
 async function _resolveL1DockerTools(
   controls: Readonly<RunLiveIsolationControlsOptions>,
 ): Promise<{ dockerHost?: string; dockerComposePluginPath?: string }> {
-  const isLive = controls.runProfileProbe === undefined;
+  const isLive =
+    controls.runProfileProbe === undefined && controls.execDocker === undefined;
   const [dockerHost, dockerComposePluginPath] = await Promise.all([
     controls.dockerHost !== undefined
       ? resolveDockerHost({ explicit: controls.dockerHost })
@@ -1002,6 +1189,7 @@ async function _executeAllL1Profiles(options: {
   relayPort: number;
   relayToken: string;
   otherHostPort: number;
+  onUnconfirmedCleanup: (info: Readonly<L1UnconfirmedCleanup>) => void;
 }): Promise<void> {
   const { controls } = options;
   await _verifyWorkspaceArchiveInventory(controls.workspaceArchivePath);
@@ -1023,6 +1211,9 @@ async function _executeAllL1Profiles(options: {
     relayPort: options.relayPort,
     relayToken: options.relayToken,
     otherHostPort: options.otherHostPort,
+    execDocker: controls.execDocker,
+    verifyStartedContainer: controls.verifyStartedContainer,
+    onUnconfirmedCleanup: options.onUnconfirmedCleanup,
     ...tools,
   };
   const profiles = buildRequiredL1IsolationProfiles({
@@ -1040,15 +1231,19 @@ async function _executeAllL1Profiles(options: {
  * Runs live L1 isolation, wrapper startup env sterility, and relay-only
  * reachability/denial controls against the staged runtime archive across ALL
  * distinct scored profiles (inner Compose stack and all three outer task
- * images with Harbor's effective mounts) for both `bare-pi` and `magpie-legacy`.
+ * images with Harbor's resolved scored mount config) for both `bare-pi` and
+ * `magpie-legacy`. Fails closed and retains project identity and override
+ * scratch when Compose teardown fails to confirm.
  *
  * @param options Staged inputs dir, archive path, all pinned image IDs, repo root.
- * @returns `{ ok: true }` when all profiles pass, else `{ ok: false, reason }`.
+ * @returns `{ ok: true }` when all profiles pass and clean up, else failure verdict.
  */
 export async function runLiveIsolationAndEnvControls(
   options: Readonly<RunLiveIsolationControlsOptions>,
-): Promise<{ ok: true } | { ok: false; reason: "staging_failed" }> {
-  const workRoot = await createDockerMountTempDir("magpie-l1-iso-");
+): Promise<L1IsolationControlResult> {
+  const workRoot = await createDockerMountTempDir("magpie-l1-iso-", {
+    baseDir: options.workRootBaseDir,
+  });
   const servers = await _startL1ProbeHostServers();
   const relayToken = randomBytes(24).toString("hex");
   const relay = await startRelay({
@@ -1061,6 +1256,7 @@ export async function runLiveIsolationAndEnvControls(
     begin: () => {},
     observe: () => {},
   });
+  let unconfirmedCleanup: L1UnconfirmedCleanup | undefined;
   try {
     await _executeAllL1Profiles({
       controls: options,
@@ -1069,12 +1265,20 @@ export async function runLiveIsolationAndEnvControls(
       relayPort: Number(relay.url?.port ?? 0),
       relayToken,
       otherHostPort: servers.otherHostPort,
+      onUnconfirmedCleanup: (info) => {
+        unconfirmedCleanup = { ...info };
+      },
     });
     return { ok: true };
   } catch {
+    if (unconfirmedCleanup !== undefined) {
+      return { ok: false, reason: "stop_unconfirmed", unconfirmedCleanup };
+    }
     return { ok: false, reason: "staging_failed" };
   } finally {
     await Promise.allSettled([relay.close(), servers.close()]);
-    await rm(workRoot, { recursive: true, force: true }).catch(() => {});
+    if (unconfirmedCleanup === undefined) {
+      await rm(workRoot, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }

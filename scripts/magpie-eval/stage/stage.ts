@@ -1086,8 +1086,8 @@ export type ForcedTimeoutControlRow = {
   valid: boolean;
   invalidationReasons?: readonly ReasonCode[];
   execution: {
-    supervisorTimeout: boolean;
-    nativeTimeout: boolean;
+    supervisorTimeout: Execution["supervisorTimeout"];
+    nativeTimeout: Execution["nativeTimeout"];
     requests?: ObservedCount;
     turns?: ObservedCount;
     counterSource?: Execution["counterSource"];
@@ -1169,7 +1169,8 @@ export function classifyForcedTimeoutControl(
   }>,
 ): L1ControlVerdict {
   const timedOut =
-    input.row.execution.supervisorTimeout || input.row.execution.nativeTimeout;
+    input.row.execution.supervisorTimeout === true ||
+    input.row.execution.nativeTimeout === true;
   const wroteBeforeStop =
     input.beforeBytes === undefined || input.beforeBytes > 0;
   if (

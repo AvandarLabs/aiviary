@@ -111,6 +111,14 @@ export type OuterProcessResult = {
   signal?: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  creatorsStopped?: boolean;
+};
+
+/** Optional bounded timing/probe overrides for `spawnHarborProcess`. */
+export type SpawnHarborProcessOptions = {
+  abortKillGraceMs?: number;
+  groupExitTimeoutMs?: number;
+  checkGroupAlive?: (pgid: number) => boolean;
 };
 
 /** Injectable native Harbor CLI runner (defaults to spawning `uvx`). */
@@ -202,6 +210,8 @@ export type VerifierTestCounts = {
   collected: number;
   passed: number;
   failed: number;
+  skipped?: number;
+  other?: number;
 };
 
 /** Options accepted by `runOuter`. */
@@ -446,6 +456,10 @@ const CTRF_SCHEMA = z.looseObject({
       tests: z.number().int().min(0),
       passed: z.number().int().min(0),
       failed: z.number().int().min(0),
+      skipped: z.number().int().min(0).optional(),
+      pending: z.number().int().min(0).optional(),
+      other: z.number().int().min(0).optional(),
+      errors: z.number().int().min(0).optional(),
     }),
   }),
 });
@@ -778,6 +792,29 @@ export function buildHarborToolEnv(
   return env;
 }
 
+/** Builds a compact `VerifierTestCounts`, omitting zero optional categories. */
+function _buildVerifierCounts(raw: {
+  collected: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  other: number;
+}): VerifierTestCounts {
+  return {
+    collected: raw.collected,
+    passed: raw.passed,
+    failed: raw.failed,
+    ...(raw.skipped > 0 ? { skipped: raw.skipped } : {}),
+    ...(raw.other > 0 ? { other: raw.other } : {}),
+  };
+}
+
+/** Extracts a non-negative integer count for a pytest summary token, or 0. */
+function _extractPytestCategoryCount(body: string, pattern: RegExp): number {
+  const match = pattern.exec(body);
+  return match === null ? 0 : Number.parseInt(match[1] ?? "0", 10);
+}
+
 /** Parses counts from the last anchored pytest summary line (allowing CRLF). */
 function _parseAnchoredPytestSummary(
   text: string,
@@ -788,18 +825,26 @@ function _parseAnchoredPytestSummary(
     if (/\bno tests ran\b/i.test(body)) {
       return { collected: 0, passed: 0, failed: 0 };
     }
-    const passedMatch = /\b([0-9]+)\s+passed\b/.exec(body);
-    const failedMatch = /\b([0-9]+)\s+failed\b/.exec(body);
-    const errorMatch = /\b([0-9]+)\s+errors?\b/.exec(body);
-    if (passedMatch !== null || failedMatch !== null || errorMatch !== null) {
-      const passed =
-        passedMatch === null ? 0 : Number.parseInt(passedMatch[1] ?? "0", 10);
-      const failed =
-        (failedMatch === null
-          ? 0
-          : Number.parseInt(failedMatch[1] ?? "0", 10)) +
-        (errorMatch === null ? 0 : Number.parseInt(errorMatch[1] ?? "0", 10));
-      return { collected: passed + failed, passed, failed };
+    const passed = _extractPytestCategoryCount(body, /\b([0-9]+)\s+passed\b/);
+    const failedOnly = _extractPytestCategoryCount(
+      body,
+      /\b([0-9]+)\s+failed\b/,
+    );
+    const errors = _extractPytestCategoryCount(body, /\b([0-9]+)\s+errors?\b/);
+    const skipped = _extractPytestCategoryCount(body, /\b([0-9]+)\s+skipped\b/);
+    const other =
+      _extractPytestCategoryCount(body, /\b([0-9]+)\s+xfailed\b/) +
+      _extractPytestCategoryCount(body, /\b([0-9]+)\s+xpassed\b/);
+    const failed = failedOnly + errors;
+    const collected = passed + failed + skipped + other;
+    if (collected > 0) {
+      return _buildVerifierCounts({
+        collected,
+        passed,
+        failed,
+        skipped,
+        other,
+      });
     }
   }
   if (/\bno tests ran\b/i.test(text) || /\bcollected 0 items\b/i.test(text)) {
@@ -808,52 +853,178 @@ function _parseAnchoredPytestSummary(
   return undefined;
 }
 
+/** Parses optional CTRF JSON summary, distinguishing malformed files from absence. */
+function _parseCtrfSummary(ctrfJson: string | undefined): {
+  counts?: VerifierTestCounts;
+  malformed: boolean;
+} {
+  if (ctrfJson === undefined) {
+    return { malformed: false };
+  }
+  try {
+    const parsed = CTRF_SCHEMA.safeParse(JSON.parse(ctrfJson));
+    if (!parsed.success) {
+      return { malformed: true };
+    }
+    const summary = parsed.data.results.summary;
+    const failed = summary.failed + (summary.errors ?? 0);
+    const skipped = summary.skipped ?? 0;
+    const other = (summary.pending ?? 0) + (summary.other ?? 0);
+    return {
+      counts: _buildVerifierCounts({
+        collected: summary.tests,
+        passed: summary.passed,
+        failed,
+        skipped,
+        other,
+      }),
+      malformed: false,
+    };
+  } catch {
+    return { malformed: true };
+  }
+}
+
+/** Returns true iff two verifier test count summaries match on every category. */
+function _verifierCountsAgree(
+  left: Readonly<VerifierTestCounts>,
+  right: Readonly<VerifierTestCounts>,
+): boolean {
+  return (
+    left.collected === right.collected &&
+    left.passed === right.passed &&
+    left.failed === right.failed &&
+    (left.skipped ?? 0) === (right.skipped ?? 0) &&
+    (left.other ?? 0) === (right.other ?? 0)
+  );
+}
+
+/** Reconciles all available final verifier count sources (CTRF and pytest). */
+function _reconcileVerifierSources(
+  input: Readonly<{ ctrfJson?: string; stdoutText?: string }>,
+): { counts?: VerifierTestCounts; conflict: boolean } {
+  const ctrf = _parseCtrfSummary(input.ctrfJson);
+  if (ctrf.malformed) {
+    return { conflict: true };
+  }
+  const pytest = _parseAnchoredPytestSummary(input.stdoutText ?? "");
+  if (ctrf.counts !== undefined && pytest !== undefined) {
+    if (!_verifierCountsAgree(ctrf.counts, pytest)) {
+      return { conflict: true };
+    }
+    return { counts: ctrf.counts, conflict: false };
+  }
+  return { counts: ctrf.counts ?? pytest, conflict: false };
+}
+
 /**
- * Extracts actual pytest test counts from verifier CTRF JSON or an anchored
- * pytest summary line (ignoring bootstrap/apt log noise).
+ * Extracts and reconciles actual pytest test counts from verifier CTRF JSON
+ * and/or an anchored pytest summary line (ignoring bootstrap/apt log noise),
+ * returning `undefined` when sources are absent, malformed, or disagree.
  *
  * @param input Optional CTRF JSON text and/or pytest stdout log text.
- * @returns Parsed `{ collected, passed, failed }` or `undefined` when absent.
+ * @returns Reconciled counts or `undefined` when absent or conflicting.
  */
 export function parseVerifierTestCounts(
   input: Readonly<{ ctrfJson?: string; stdoutText?: string }>,
 ): VerifierTestCounts | undefined {
-  if (input.ctrfJson !== undefined) {
-    try {
-      const parsed = CTRF_SCHEMA.safeParse(JSON.parse(input.ctrfJson));
-      if (parsed.success) {
-        const summary = parsed.data.results.summary;
-        return {
-          collected: summary.tests,
-          passed: summary.passed,
-          failed: summary.failed,
-        };
-      }
-    } catch {
-      // Fall through to anchored pytest summary parsing.
-    }
-  }
-  return _parseAnchoredPytestSummary(input.stdoutText ?? "");
+  const reconciled = _reconcileVerifierSources(input);
+  return reconciled.conflict ? undefined : reconciled.counts;
 }
 
 const HARBOR_ABORT_KILL_GRACE_MS = 2_000 as const;
+const HARBOR_GROUP_EXIT_TIMEOUT_MS = 5_000 as const;
+const HARBOR_GROUP_POLL_MS = 25 as const;
 
-/** Wires timeout and `AbortSignal` termination timers onto a Harbor child. */
+/** Returns true iff any process in POSIX process group `pgid` still exists. */
+function _isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error: unknown) {
+    return _errorCode(error) !== "ESRCH";
+  }
+}
+
+/** Signals the entire spawned process group on POSIX (falling back to child). */
+function _signalHarborProcessGroup(
+  child: ReturnType<typeof spawn>,
+  sig: NodeJS.Signals,
+): void {
+  if (process.platform !== "win32" && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, sig);
+      return;
+    } catch (error: unknown) {
+      if (_errorCode(error) === "ESRCH") {
+        return;
+      }
+    }
+  }
+  child.kill(sig);
+}
+
+/** Polls until a POSIX process group reports `ESRCH` or `deadlineMs` expires. */
+async function _pollProcessGroupGone(
+  pgid: number,
+  checkAlive: (targetPgid: number) => boolean,
+  deadlineMs: number,
+): Promise<boolean> {
+  if (!checkAlive(pgid)) {
+    return true;
+  }
+  if (Date.now() >= deadlineMs) {
+    return false;
+  }
+  await new Promise<void>((resolveWait) => {
+    setTimeout(resolveWait, HARBOR_GROUP_POLL_MS);
+  });
+  return _pollProcessGroupGone(pgid, checkAlive, deadlineMs);
+}
+
+/** Ensures all descendants in the spawned process group exit before returning. */
+async function _ensureHarborGroupExited(
+  child: ReturnType<typeof spawn>,
+  options: Readonly<{
+    graceMs: number;
+    timeoutMs: number;
+    checkAlive: (targetPgid: number) => boolean;
+  }>,
+): Promise<boolean> {
+  if (process.platform === "win32" || child.pid === undefined) {
+    return true;
+  }
+  const pgid = child.pid;
+  if (!options.checkAlive(pgid)) {
+    return true;
+  }
+  const finalDeadline = Date.now() + options.timeoutMs;
+  const graceDeadline = Math.min(finalDeadline, Date.now() + options.graceMs);
+  _signalHarborProcessGroup(child, "SIGTERM");
+  if (await _pollProcessGroupGone(pgid, options.checkAlive, graceDeadline)) {
+    return true;
+  }
+  _signalHarborProcessGroup(child, "SIGKILL");
+  return _pollProcessGroupGone(pgid, options.checkAlive, finalDeadline);
+}
+
+/** Wires timeout and `AbortSignal` process-group termination timers onto a child. */
 function _bindHarborChildTimers(
   child: ReturnType<typeof spawn>,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  abortKillGraceMs: number,
 ): () => void {
   let abortKillTimer: NodeJS.Timeout | undefined;
   const onAbort = (): void => {
-    child.kill("SIGTERM");
+    _signalHarborProcessGroup(child, "SIGTERM");
     abortKillTimer = setTimeout(() => {
-      child.kill("SIGKILL");
-    }, HARBOR_ABORT_KILL_GRACE_MS);
+      _signalHarborProcessGroup(child, "SIGKILL");
+    }, abortKillGraceMs);
     abortKillTimer.unref();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   const timer = setTimeout(() => {
-    child.kill("SIGKILL");
+    _signalHarborProcessGroup(child, "SIGKILL");
   }, DEFAULT_HARBOR_TIMEOUT_MS);
   timer.unref();
   return () => {
@@ -866,15 +1037,18 @@ function _bindHarborChildTimers(
 }
 
 /**
- * Default native Harbor process runner spawning `uvx` without a shell.
- * Drains and discards stdout/stderr instead of accumulating unbounded buffers,
- * and propagates `invocation.signal` with `SIGTERM` -> `SIGKILL` escalation.
+ * Default native Harbor process runner spawning `uvx` in its own POSIX process
+ * group without a shell. Drains stdout/stderr, propagates `invocation.signal`
+ * to the full process group with `SIGTERM` -> `SIGKILL` escalation, and
+ * verifies all creator descendants have exited before resolving.
  *
  * @param invocation Command, argv, cwd, env, and optional abort signal.
- * @returns Process exit code/signal with empty drained stream fields.
+ * @param processOptions Optional grace/group-exit timing overrides for tests.
+ * @returns Exit status and `creatorsStopped` confirmation flag.
  */
 export function spawnHarborProcess(
   invocation: Readonly<OuterProcessInvocation>,
+  processOptions: Readonly<SpawnHarborProcessOptions> = {},
 ): Promise<OuterProcessResult> {
   if (invocation.signal?.aborted === true) {
     return Promise.resolve({
@@ -882,24 +1056,49 @@ export function spawnHarborProcess(
       signal: "SIGTERM",
       stdout: "",
       stderr: "",
+      creatorsStopped: true,
     });
   }
+  const graceMs = processOptions.abortKillGraceMs ?? HARBOR_ABORT_KILL_GRACE_MS;
+  const timeoutMs =
+    processOptions.groupExitTimeoutMs ?? HARBOR_GROUP_EXIT_TIMEOUT_MS;
+  const checkAlive = processOptions.checkGroupAlive ?? _isProcessGroupAlive;
   return new Promise((resolvePromise, reject) => {
     const child = spawn(invocation.command, invocation.argv, {
       cwd: invocation.cwd,
       env: invocation.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
-    const cleanupTimers = _bindHarborChildTimers(child, invocation.signal);
+    const cleanupTimers = _bindHarborChildTimers(
+      child,
+      invocation.signal,
+      graceMs,
+    );
     child.stdout.resume();
     child.stderr.resume();
     child.once("error", (error) => {
       cleanupTimers();
+      if (child.pid !== undefined) {
+        _signalHarborProcessGroup(child, "SIGKILL");
+      }
       reject(error);
     });
     child.once("close", (code, signal) => {
       cleanupTimers();
-      resolvePromise({ exitCode: code, signal, stdout: "", stderr: "" });
+      void _ensureHarborGroupExited(child, {
+        graceMs,
+        timeoutMs,
+        checkAlive,
+      }).then((creatorsStopped) => {
+        resolvePromise({
+          exitCode: code,
+          signal,
+          stdout: "",
+          stderr: "",
+          creatorsStopped,
+        });
+      });
     });
   });
 }
@@ -1006,7 +1205,8 @@ async function _finalizeOuterRunReply(
   }
   return {
     accepted: true,
-    status: result.execution.supervisorTimeout ? "timed_out" : "completed",
+    status:
+      result.execution.supervisorTimeout === true ? "timed_out" : "completed",
     exitCode: result.execution.exitCode,
   };
 }
@@ -1430,6 +1630,7 @@ type NativeTrialEvidence = {
   nativeAgentTimeout: boolean;
   verifierTimeout: boolean;
   rewardMismatch: boolean;
+  countsConflict: boolean;
   reward: number | null;
   counts?: VerifierTestCounts;
 };
@@ -1472,6 +1673,7 @@ async function _readNativeTrialEvidence(
   const trialResult = _parseTerminalTrialResult(resultText);
   const exceptionType = trialResult?.exception_info?.exception_type;
   const reconciled = _extractReconciledReward(rewardTxt, trialResult);
+  const reconciledCounts = _reconcileVerifierSources({ ctrfJson, stdoutText });
   return {
     nativeRunId,
     nativeTrialId,
@@ -1484,8 +1686,9 @@ async function _readNativeTrialEvidence(
     nativeAgentTimeout: exceptionType === "AgentTimeoutError",
     verifierTimeout: exceptionType === "VerifierTimeoutError",
     rewardMismatch: reconciled.mismatch,
+    countsConflict: reconciledCounts.conflict,
     reward: reconciled.reward,
-    counts: parseVerifierTestCounts({ ctrfJson, stdoutText }),
+    counts: reconciledCounts.counts,
   };
 }
 
@@ -1598,7 +1801,7 @@ function _detectOuterInfrastructureFault(
       reasonCodes: [_mapUnexpectedHarborException(trial.exceptionType)],
     });
   }
-  if (trial.rewardMismatch) {
+  if (trial.rewardMismatch || trial.countsConflict) {
     return _buildNonPassingOuterGrade({
       trial,
       verifierStatus: "error",
@@ -1616,7 +1819,8 @@ function _buildCompleteOuterGrade(
   reward: number,
   counts: Readonly<VerifierTestCounts>,
 ): Grade {
-  const anyTimeout = execution.supervisorTimeout || execution.nativeTimeout;
+  const anyTimeout =
+    execution.supervisorTimeout === true || execution.nativeTimeout === true;
   const cleanAgent =
     execution.exitCode === 0 &&
     execution.terminalReason === "normal_stop" &&
@@ -1640,7 +1844,7 @@ function _buildCompleteOuterGrade(
   });
 }
 
-/** Returns true iff binary reward (0 or 1) agrees coherently with pytest counts. */
+/** Returns true iff binary reward (0/1) agrees with fully accounted test counts. */
 function _isBinaryRewardCoherentWithCounts(
   reward: number,
   counts: Readonly<VerifierTestCounts>,
@@ -1648,16 +1852,22 @@ function _isBinaryRewardCoherentWithCounts(
   if (reward !== 0 && reward !== 1) {
     return false;
   }
+  const skipped = counts.skipped ?? 0;
+  const other = counts.other ?? 0;
   if (
     counts.collected <= 0 ||
     counts.passed < 0 ||
     counts.failed < 0 ||
-    counts.passed + counts.failed > counts.collected
+    skipped < 0 ||
+    other < 0 ||
+    counts.passed + counts.failed + skipped + other !== counts.collected
   ) {
     return false;
   }
-  const allPassed = counts.failed === 0 && counts.passed === counts.collected;
-  return reward === 1 ? allPassed : !allPassed;
+  if (reward === 1) {
+    return counts.failed === 0 && counts.passed === counts.collected;
+  }
+  return counts.failed > 0;
 }
 
 /** Reconciles validated native Harbor trial results, process status, and reward. */
@@ -2402,6 +2612,7 @@ type PreparedOuterRun = Awaited<ReturnType<typeof _prepareOuterRun>>;
 function _buildHarborInvocation(
   options: Readonly<RunOuterOptions>,
   prep: Readonly<PreparedOuterRun>,
+  signal: AbortSignal,
 ): OuterProcessInvocation {
   return {
     command: "uvx",
@@ -2432,58 +2643,182 @@ function _buildHarborInvocation(
       path: options.toolPath,
       dockerHost: prep.dockerHost,
     }),
-    signal: options.signal ?? options.slotOptions?.signal,
+    signal,
   };
 }
+
+type OuterProjectConfirmer = {
+  shouldConfirm: boolean;
+  confirm: () => Promise<void>;
+};
 
 /** Builds a memoized project deletion confirmer for live or injected runners. */
 function _createOuterProjectConfirmer(
   options: Readonly<RunOuterOptions>,
   prep: Readonly<PreparedOuterRun>,
-): () => Promise<void> {
+): OuterProjectConfirmer {
   const shouldConfirm =
     options.confirmOuterProjectDeleted !== undefined ||
     options.runProcess === undefined;
   let pending: Promise<void> | undefined;
-  return () => {
-    if (!shouldConfirm) {
-      return Promise.resolve();
-    }
-    if (pending === undefined) {
-      const confirm =
-        options.confirmOuterProjectDeleted ??
-        confirmOuterProjectContainersDeleted;
-      pending = confirm({
-        slotToken: prep.outerProjectToken,
-        jobName: prep.jobName,
-        jobsDir: prep.canonicalJobs,
-        containerId: prep.control.getState().containerId,
-        dockerHost: prep.dockerHost,
-        toolPath: options.toolPath,
-      });
-    }
-    return pending;
+  return {
+    shouldConfirm,
+    confirm: () => {
+      if (!shouldConfirm) {
+        return Promise.resolve();
+      }
+      if (pending === undefined) {
+        const confirm =
+          options.confirmOuterProjectDeleted ??
+          confirmOuterProjectContainersDeleted;
+        pending = confirm({
+          slotToken: prep.outerProjectToken,
+          jobName: prep.jobName,
+          jobsDir: prep.canonicalJobs,
+          containerId: prep.control.getState().containerId,
+          dockerHost: prep.dockerHost,
+          toolPath: options.toolPath,
+        });
+      }
+      return pending;
+    },
   };
 }
 
-/** Builds a single-flight teardown awaiting Harbor exit, abort/stop, project deletion, and close. */
+type OuterNativeProcessTracker = {
+  signal: AbortSignal;
+  trackRun: (runPromise: Promise<OuterProcessResult>) => void;
+  getSettled: () => Promise<void>;
+  areCreatorsStopped: () => boolean;
+  abortIfRunning: () => void;
+  detachParentAbort: () => void;
+};
+
+/** Links a parent `AbortSignal` to a child `AbortController`, returning detach. */
+function _linkParentAbortController(
+  controller: AbortController,
+  parentSignal?: AbortSignal,
+): () => void {
+  const onParentAbort = (): void => {
+    if (!controller.signal.aborted) {
+      controller.abort(
+        parentSignal?.reason ?? new Error("Outer Harbor trial aborted."),
+      );
+    }
+  };
+  if (parentSignal?.aborted === true) {
+    onParentAbort();
+  } else {
+    parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  }
+  return () => {
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  };
+}
+
+/** Tracks native Harbor process settlement, abort linkage, and creator exit. */
+function _createOuterNativeTracker(
+  parentSignal?: AbortSignal,
+): OuterNativeProcessTracker {
+  const controller = new AbortController();
+  const detachParentAbort = _linkParentAbortController(
+    controller,
+    parentSignal,
+  );
+  let running = false;
+  let creatorsStopped = true;
+  let settledPromise: Promise<void> = Promise.resolve();
+  return {
+    signal: controller.signal,
+    trackRun: (runPromise) => {
+      running = true;
+      creatorsStopped = false;
+      settledPromise = runPromise.then(
+        (result) => {
+          running = false;
+          creatorsStopped = result.creatorsStopped !== false;
+        },
+        (error: unknown) => {
+          running = false;
+          creatorsStopped = _errorCode(error) === "ENOENT";
+        },
+      );
+    },
+    getSettled: () => {
+      return settledPromise;
+    },
+    areCreatorsStopped: () => {
+      return creatorsStopped;
+    },
+    abortIfRunning: () => {
+      if (running && !controller.signal.aborted) {
+        controller.abort(new Error("Outer Harbor teardown requested."));
+      }
+    },
+    detachParentAbort,
+  };
+}
+
+/** Runs one teardown pass confirming creator exit, stop/absence, and close. */
+async function _runSharedOuterTeardownOnce(
+  prep: Readonly<PreparedOuterRun>,
+  tracker: Readonly<OuterNativeProcessTracker>,
+  projectConfirmer: Readonly<OuterProjectConfirmer>,
+  hasReturnedAttempt: () => boolean,
+): Promise<void> {
+  tracker.abortIfRunning();
+  await tracker.getSettled().catch(() => {});
+  const creatorsStopped = tracker.areCreatorsStopped();
+  try {
+    const skipUnconfirmedFakeStop =
+      hasReturnedAttempt() &&
+      !projectConfirmer.shouldConfirm &&
+      prep.control.getState().slotResult?.stopConfirmed === false;
+    let stopError: unknown;
+    if (!skipUnconfirmedFakeStop) {
+      try {
+        await prep.control.abortAndStop();
+      } catch (error: unknown) {
+        stopError = error;
+      }
+    }
+    if (!creatorsStopped) {
+      await projectConfirmer.confirm().catch(() => {});
+      throw createBoundaryFaultError({
+        faultCode: "stop_unconfirmed",
+        resourceId: "outer-native:creators",
+        retryHint:
+          "Confirm all Harbor native creator processes have exited before releasing the machine lock.",
+      });
+    }
+    if (projectConfirmer.shouldConfirm) {
+      await projectConfirmer.confirm();
+      return;
+    }
+    if (stopError !== undefined) {
+      throw stopError;
+    }
+  } finally {
+    await prep.control.close();
+  }
+}
+
+/** Builds ONE single-flight idempotent teardown shared by `finally` and caller. */
 function _createHarborTeardown(
   prep: Readonly<PreparedOuterRun>,
-  getProcessSettled: () => Promise<void>,
-  confirmProjectDeleted: () => Promise<void>,
+  tracker: Readonly<OuterNativeProcessTracker>,
+  projectConfirmer: Readonly<OuterProjectConfirmer>,
+  hasReturnedAttempt: () => boolean,
 ): () => Promise<void> {
   let teardownPromise: Promise<void> | undefined;
   return () => {
     if (teardownPromise === undefined) {
-      teardownPromise = (async () => {
-        await getProcessSettled().catch(() => {});
-        try {
-          await prep.control.abortAndStop();
-          await confirmProjectDeleted();
-        } finally {
-          await prep.control.close();
-        }
-      })();
+      teardownPromise = _runSharedOuterTeardownOnce(
+        prep,
+        tracker,
+        projectConfirmer,
+        hasReturnedAttempt,
+      );
     }
     return teardownPromise;
   };
@@ -2493,34 +2828,25 @@ function _createHarborTeardown(
 async function _invokeHarborRun(
   options: Readonly<RunOuterOptions>,
   prep: Readonly<PreparedOuterRun>,
-  confirmProjectDeleted: () => Promise<void>,
+  tracker: Readonly<OuterNativeProcessTracker>,
+  teardown: () => Promise<void>,
 ): Promise<{
   slotResult: RunSlotResult;
   nativeCancelled: boolean;
   processResult: OuterProcessResult;
 }> {
   const runner = options.runProcess ?? spawnHarborProcess;
-  const effectiveSignal = options.signal ?? options.slotOptions?.signal;
-  let processSettled: Promise<void> = Promise.resolve();
-  const teardown = _createHarborTeardown(
-    prep,
-    () => {
-      return processSettled;
-    },
-    confirmProjectDeleted,
-  );
   await options.onTeardownRegistered?.(teardown, {
     outerProjectToken: prep.outerProjectToken,
     jobName: prep.jobName,
   });
-  if (effectiveSignal?.aborted === true) {
+  if (tracker.signal.aborted) {
     throw new Error("Outer Harbor trial aborted before launch.");
   }
-  const runPromise = runner(_buildHarborInvocation(options, prep));
-  processSettled = runPromise.then(
-    () => {},
-    () => {},
+  const runPromise = runner(
+    _buildHarborInvocation(options, prep, tracker.signal),
   );
+  tracker.trackRun(runPromise);
   const processResult = await runPromise;
   const state = prep.control.getState();
   await state.inFlightRun?.catch(() => {});
@@ -2540,13 +2866,10 @@ async function _invokeHarborRun(
 async function _executeAndReconcileOuter(
   options: Readonly<RunOuterOptions>,
   prep: Readonly<PreparedOuterRun>,
-  confirmProjectDeleted: () => Promise<void>,
+  tracker: Readonly<OuterNativeProcessTracker>,
+  teardown: () => Promise<void>,
 ): Promise<Attempt> {
-  const dispatched = await _invokeHarborRun(
-    options,
-    prep,
-    confirmProjectDeleted,
-  );
+  const dispatched = await _invokeHarborRun(options, prep, tracker, teardown);
   const trial = await _readNativeTrialEvidence(
     prep.canonicalJobs,
     prep.jobName,
@@ -2558,7 +2881,8 @@ async function _executeAndReconcileOuter(
     ...dispatched.slotResult.execution,
     nativeTimeout,
     terminalReason:
-      nativeTimeout && !dispatched.slotResult.execution.supervisorTimeout
+      nativeTimeout &&
+      dispatched.slotResult.execution.supervisorTimeout !== true
         ? "native_timeout"
         : dispatched.slotResult.execution.terminalReason,
   };
@@ -2593,27 +2917,34 @@ export async function runOuter(
   options: Readonly<RunOuterOptions>,
 ): Promise<Attempt> {
   const prep = await _prepareOuterRun(options);
-  const confirmProjectDeleted = _createOuterProjectConfirmer(options, prep);
+  const projectConfirmer = _createOuterProjectConfirmer(options, prep);
+  const tracker = _createOuterNativeTracker(
+    options.signal ?? options.slotOptions?.signal,
+  );
   let primaryError: unknown;
   let hasPrimaryError = false;
   let teardownError: unknown;
   let attempt: Attempt | undefined;
+  const teardown = _createHarborTeardown(
+    prep,
+    tracker,
+    projectConfirmer,
+    () => {
+      return attempt !== undefined;
+    },
+  );
   try {
-    attempt = await _executeAndReconcileOuter(
-      options,
-      prep,
-      confirmProjectDeleted,
-    );
+    attempt = await _executeAndReconcileOuter(options, prep, tracker, teardown);
   } catch (error: unknown) {
     primaryError = error;
     hasPrimaryError = true;
   } finally {
     try {
-      await confirmProjectDeleted();
+      await teardown();
     } catch (error: unknown) {
       teardownError = error;
     }
-    await prep.control.close();
+    tracker.detachParentAbort();
     await rm(prep.emptyHome, { recursive: true, force: true });
   }
   if (hasPrimaryError) {

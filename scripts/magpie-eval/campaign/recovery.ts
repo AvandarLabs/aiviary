@@ -112,6 +112,8 @@ const SLOT_RESERVATION_SCHEMA = z.strictObject({
   verifierHash: DIGEST_SCHEMA.optional(),
   taskBytes: z.number().int().min(1).max(1_048_576).optional(),
   lastObservedPhase: OBSERVED_EXECUTION_PHASE_SCHEMA.optional(),
+  observedWarmState: z.enum(["warm", "reloaded"]).optional(),
+  observedReloaded: z.boolean().optional(),
 });
 
 const OWNERSHIP_RECORD_SCHEMA = z.strictObject({
@@ -166,6 +168,12 @@ export type KnownTaskMetadata = {
   taskBytes: number;
 };
 
+/** Observed model residency state captured before slot dispatch. */
+export type ObservedResidencyInfo = {
+  warmState: "warm" | "reloaded";
+  reloaded: boolean;
+};
+
 /** Options for constructing a sanitized typed-fault `Attempt` from a reservation. */
 export type BuildFaultAttemptOptions = {
   campaignId: string;
@@ -175,6 +183,7 @@ export type BuildFaultAttemptOptions = {
   faultCode: ReasonCode;
   taskMetadata?: Readonly<KnownTaskMetadata>;
   lastObservedPhase?: ObservedExecutionPhase;
+  observedResidency?: Readonly<ObservedResidencyInfo>;
 };
 
 /** Options accepted by `recoverCampaign` and `inspectAndRecoverCampaign`. */
@@ -921,8 +930,8 @@ function _buildUnsettledFaultExecution(
   return {
     exitCode: null,
     signal: null,
-    supervisorTimeout: false,
-    nativeTimeout: false,
+    supervisorTimeout: isObservedPreLaunch ? false : unk,
+    nativeTimeout: isObservedPreLaunch ? false : unk,
     terminalReason: isObservedPreLaunch ? "launch_error" : "unknown",
     lastObservedPhase,
     turns: unk,
@@ -996,11 +1005,101 @@ function _resolveFaultTaskFields(options: Readonly<BuildFaultAttemptOptions>): {
   };
 }
 
+/** Resolves fault residency without contradicting an observed reload. */
+function _resolveFaultResidency(options: {
+  faultCode: ReasonCode;
+  isObservedPreLaunch: boolean;
+  observedResidency?: Readonly<ObservedResidencyInfo>;
+  reservation: Readonly<SlotReservation>;
+}): {
+  warmState: Attempt["warmState"];
+  reloaded: Attempt["reloaded"];
+} {
+  const reason =
+    options.faultCode === "interrupted"
+      ? ("process_killed" as const)
+      : ("unobserved" as const);
+  const observedReloaded =
+    options.observedResidency?.reloaded ?? options.reservation.observedReloaded;
+  const observedWarmState =
+    options.observedResidency?.warmState ??
+    options.reservation.observedWarmState;
+  if (observedReloaded === true || observedWarmState === "reloaded") {
+    return { warmState: "reloaded", reloaded: true };
+  }
+  if (
+    options.isObservedPreLaunch &&
+    observedWarmState === "warm" &&
+    observedReloaded === false
+  ) {
+    return { warmState: "warm", reloaded: false };
+  }
+  return {
+    warmState: "unknown",
+    reloaded: { status: "unknown", reason },
+  };
+}
+
+/** Resolves phase and pre-launch status for an unsettled fault attempt. */
+function _resolveFaultTimingContext(
+  options: Readonly<BuildFaultAttemptOptions>,
+): {
+  elapsedReason: "process_killed" | "unobserved";
+  lastObservedPhase: ObservedExecutionPhase;
+  isObservedPreLaunch: boolean;
+} {
+  const elapsedReason =
+    options.faultCode === "interrupted" ? "process_killed" : "unobserved";
+  const lastObservedPhase =
+    options.lastObservedPhase ??
+    options.reservation.lastObservedPhase ??
+    "unknown";
+  const isObservedPreLaunch =
+    options.faultCode !== "interrupted" &&
+    (lastObservedPhase === "pre_launch" ||
+      lastObservedPhase === "provisioning");
+  return { elapsedReason, lastObservedPhase, isObservedPreLaunch };
+}
+
+/** Resolves timing and residency fields for an unsettled fault attempt. */
+function _resolveFaultAttemptEnvelope(
+  options: Readonly<BuildFaultAttemptOptions>,
+): {
+  warmState: Attempt["warmState"];
+  reloaded: Attempt["reloaded"];
+  reservedAtUtc: string;
+  startedAtUtc: Attempt["startedAtUtc"];
+  elapsedMs: Attempt["elapsedMs"];
+  lastObservedPhase: ObservedExecutionPhase;
+} {
+  const timing = _resolveFaultTimingContext(options);
+  const residency = _resolveFaultResidency({
+    faultCode: options.faultCode,
+    isObservedPreLaunch: timing.isObservedPreLaunch,
+    observedResidency: options.observedResidency,
+    reservation: options.reservation,
+  });
+  return {
+    warmState: residency.warmState,
+    reloaded: residency.reloaded,
+    reservedAtUtc: options.reservation.reservedAtUtc,
+    startedAtUtc: {
+      status: "unknown",
+      reason: timing.isObservedPreLaunch
+        ? "not_applicable"
+        : timing.elapsedReason,
+    },
+    elapsedMs: { status: "unknown", reason: timing.elapsedReason },
+    lastObservedPhase: timing.lastObservedPhase,
+  };
+}
+
 /**
  * Constructs a schema-validated sanitized fault `Attempt` row for a durably
  * reserved slot that threw or was interrupted before normal row persistence,
- * preserving known task metadata and marking unobserved execution facts unknown
- * rather than fabricating sentinel values.
+ * preserving known task metadata and observed residency while distinguishing
+ * reservation time from worker start and marking unobserved execution facts
+ * explicitly unknown rather than fabricating sentinel values.
  *
  * @param options Campaign ID, scheduled slot, durable reservation, resources, fault code.
  * @returns Validated invalidated `Attempt` preserving group and global ordinal.
@@ -1010,12 +1109,7 @@ export function buildFaultAttemptFromReservation(
 ): Attempt {
   const { campaignId, slot, reservation, faultCode } = options;
   const unk = { status: "unknown" as const, reason: "unobserved" as const };
-  const elapsedReason =
-    faultCode === "interrupted"
-      ? ("process_killed" as const)
-      : ("unobserved" as const);
-  const lastObservedPhase =
-    options.lastObservedPhase ?? reservation.lastObservedPhase ?? "unknown";
+  const envelope = _resolveFaultAttemptEnvelope(options);
   const fields = _resolveFaultTaskFields(options);
   return ATTEMPT_SCHEMA.parse({
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
@@ -1028,10 +1122,11 @@ export function buildFaultAttemptFromReservation(
     verifierHash: fields.verifierHash,
     configId: reservation.configId,
     actualOrder: reservation.actualOrder,
-    warmState: "unknown",
-    reloaded: false,
-    startedAtUtc: reservation.reservedAtUtc,
-    elapsedMs: { status: "unknown", reason: elapsedReason },
+    warmState: envelope.warmState,
+    reloaded: envelope.reloaded,
+    reservedAtUtc: envelope.reservedAtUtc,
+    startedAtUtc: envelope.startedAtUtc,
+    elapsedMs: envelope.elapsedMs,
     terminationLatencyMs: unk,
     taskBytes: fields.taskBytes,
     firstRequestFingerprints: unk,
@@ -1040,7 +1135,10 @@ export function buildFaultAttemptFromReservation(
       firstPromptTokens: unk,
       taskBytes: fields.taskBytes,
     },
-    execution: _buildUnsettledFaultExecution(faultCode, lastObservedPhase),
+    execution: _buildUnsettledFaultExecution(
+      faultCode,
+      envelope.lastObservedPhase,
+    ),
     grade: _buildUnsettledFaultGrade(faultCode),
   });
 }

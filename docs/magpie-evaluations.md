@@ -453,10 +453,14 @@ from strictly offline L1 verification:
   `UV_NO_CONFIG=1`, `test_magpie_harbor.py`, live isolation/readability/env
   sterility/relay-only reachability and denial controls in `l1Controls.ts`
   verifying `workspace.tar.gz` inventory (staged from `prepare.sh`'s single
-  production `stage_runtime_workspace_sources` routine), UID-10001 readability
-  boundaries and `/app` writability across all four distinct scored task
-  image/mount profiles (the inner Compose stack plus all three outer task
-  images with Harbor's effective `/logs/{agent,verifier,artifacts}` mounts),
+  production `stage_runtime_workspace_sources` routine, which requires a new or
+  verified empty destination before copying or `rsync --delete`), UID-10001
+  readability boundaries and `/app` writability across all four distinct scored
+  task image/mount profiles (the inner Compose stack plus all three outer task
+  images matching Harbor `0.30.0`'s resolved `auto_mounting=False` mount config
+  with zero host binds shadowing `/logs/{agent,verifier,artifacts}`, failing
+  closed with `stop_unconfirmed` and retaining override scratch and recovery
+  metadata if Compose teardown fails),
   exact `buildSterileArmEnv` startup env for both arms, relay `/api/tags`, and
   denial of `/api/pull`, direct Ollama, internet, and other host ports, and the
   short-deadline forced-timeout detached-writer Harbor control extracting
@@ -548,9 +552,12 @@ chmod 0755 /app`, preserving original input files, modes, and verifier
   `UV_PYTHON_INSTALL_DIR`, and an isolated `HOME` that symlinks only the single
   resolved `docker-compose` CLI plugin binary under `0700`
   `.docker/cli-plugins/docker-compose` (zero `config.json`, zero
-  `DOCKER_CONFIG`). `spawnHarborProcess` drains and discards Harbor stdout and
-  stderr instead of buffering unbounded strings and propagates campaign
-  `AbortSignal` cancellation (`SIGTERM` -> `SIGKILL`), while outer setup runs
+  `DOCKER_CONFIG`). `spawnHarborProcess` launches `uvx` in its own POSIX
+  process group (`detached: true`), drains and discards Harbor stdout and
+  stderr instead of buffering unbounded strings, propagates campaign
+  `AbortSignal` cancellation to the full process group (`SIGTERM` -> `SIGKILL`),
+  and verifies all native creator descendants in the process group have exited
+  before confirming project deletion, while outer setup runs
   baseline, isolation, cgroup, and warm-up checks during `"setup"` before
   Harbor's timed `"run"` entry and passes an absolute monotonic `deadlineNs`
   into `runSlot` (never resetting stale starts to the current clock). Requires
@@ -561,12 +568,17 @@ chmod 0755 /app`, preserving original input files, modes, and verifier
   the slot task ID or its pinned `harborRef` such as `terminal-bench/<task>`
   written by Harbor `0.30.0`), arm, model, and `"magpie-harbor"` identity,
   reconciling native process exit status/signal, typed Harbor exceptions,
-  `result.json` vs `verifier/reward.txt` agreement, and coherent binary reward
-  (`0` vs `1`) against CTRF or anchored pytest summary counts
-  (`parseVerifierTestCounts`). Tracks each outer slot's Harbor Compose project
-  from creation via `dev.avandar.magpie.outer_slot` labels and job trial names,
-  confirming deletion of main and sidecar containers before releasing the
-  machine lease. Preserves a measured `AgentTimeoutError` with established
+  `result.json` vs `verifier/reward.txt` agreement, all available final
+  verifier test count sources (both CTRF summary and anchored pytest summary
+  when both exist, failing closed on disagreement), and coherent binary reward
+  (`0` vs `1`) where reported categories account for all collected tests and
+  explain binary failure (`failed > 0` for reward `0`, all collected passed for
+  reward `1`). Tracks each outer slot's Harbor Compose project from creation
+  via `dev.avandar.magpie.outer_slot` labels and job trial names, sharing a
+  single idempotent teardown sequence between `runOuter`'s `finally` and the
+  registered campaign teardown callback so confirmed creator exit and project
+  deletion settle repeated cleanup cleanly without stranding the machine lock.
+  Preserves a measured `AgentTimeoutError` with established
   reward (`complete: true`, `timedPass: false`, `successAfterTimeout: true`),
   while recording an infrastructure fault on nonzero native exit, signal
   termination, missing/invalid terminal `result.json`, identity mismatch,
@@ -716,9 +728,12 @@ machine-wide lock enforcement:
   both smoke gates pass, persists inner Compose and outer Harbor project
   ownership records durably before the first externally visible startup
   operation (and preserves uncertain ownership on thrown setup/teardown paths
-  so cross-process recovery blocks until cleaned), preserves known task bytes
-  and fixture/verifier hashes with honest phase and unknown unobserved
-  telemetry on generic dispatch fault rows, propagates an `AbortSignal` through
+  so cross-process recovery blocks until cleaned), preserves known task bytes,
+  observed residency (`warmState`/`reloaded`), and fixture/verifier hashes
+  while distinguishing `reservedAtUtc` from unobserved `startedAtUtc` and
+  encoding unobserved timeout flags as tagged unknown on generic post-dispatch
+  fault rows (keeping complete valid rows strictly boolean with matching
+  numeric `pairedOverheadInputs.taskBytes`), propagates an `AbortSignal` through
   inner provisioning, native runners, and outer verification, latches
   `SIGINT`/`SIGTERM`/`SIGHUP` teardown so active native processes, container
   stacks, and relays shut down cleanly before deleting owned scratch and

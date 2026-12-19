@@ -19,12 +19,38 @@ EOF
   exit 2
 }
 
+# Require a brand-new or verified empty non-symlink destination BEFORE any
+# directory creation, copying, or `rsync --delete`.
+validate_empty_staging_dest() {
+  local dest_dir="$1"
+  if [ -z "$dest_dir" ]; then
+    echo "Workspace staging destination must not be empty." >&2
+    exit 2
+  fi
+  if [ -L "$dest_dir" ]; then
+    echo "Refusing symlink workspace staging destination: $dest_dir" >&2
+    exit 2
+  fi
+  if [ -e "$dest_dir" ]; then
+    if [ ! -d "$dest_dir" ]; then
+      echo "Refusing non-directory workspace staging destination: $dest_dir" >&2
+      exit 2
+    fi
+    if [ -n "$(find "$dest_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+      echo "Refusing populated workspace staging destination (must be a new or empty directory): $dest_dir" >&2
+      exit 2
+    fi
+  fi
+}
+
 # Stage ONLY the explicit minimal runtime source inventory (excluding
 # node_modules, temporary lockfile manifests, graders, fixtures, stage,
 # campaign, cli, report, evals, other birds, and all *.test.ts files).
 stage_runtime_workspace_sources() {
   local repo_root="$1"
   local dest_dir="$2"
+
+  validate_empty_staging_dest "$dest_dir"
 
   mkdir -p \
     "$dest_dir/packages/core/extensions" \
@@ -95,10 +121,7 @@ done
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd -P)"
 
 if [ -n "$STAGE_WS_SRC" ]; then
-  if [ -L "$STAGE_WS_SRC" ]; then
-    echo "Refusing symlink workspace staging destination: $STAGE_WS_SRC" >&2
-    exit 2
-  fi
+  validate_empty_staging_dest "$STAGE_WS_SRC"
   stage_runtime_workspace_sources "$REPO_ROOT" "$STAGE_WS_SRC"
   exit 0
 fi

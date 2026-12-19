@@ -31,9 +31,11 @@ import {
   saveEvidence,
 } from "./evidence.ts";
 import {
+  ATTEMPT_SCHEMA,
   buildAllowedWrapperArgv,
   buildCalibrationChildArgv,
   CALIBRATION_LABELS,
+  EXECUTION_SCHEMA,
   getExpectedOrderedResources,
   PINNED_PI_BIN_PATH,
   PINNED_VCC_ENTRY_PATH,
@@ -913,5 +915,27 @@ describe("sanitized evidence validation and persistence", () => {
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
+  });
+
+  it("N8: keeps evals/magpie/evidence.v1.json Attempt and Execution inventories synchronized with schemas", async () => {
+    const manifest = JSON.parse(
+      await readFile(
+        join(REPO_ROOT, "evals", "magpie", "evidence.v1.json"),
+        "utf8",
+      ),
+    ) as {
+      recordSchemas: {
+        Attempt: string[];
+        Execution: string[];
+      };
+    };
+    expect(manifest.recordSchemas.Execution).toContain("lastObservedPhase");
+    expect(manifest.recordSchemas.Attempt).toContain("reservedAtUtc");
+    expect(new Set(manifest.recordSchemas.Execution)).toEqual(
+      new Set(Object.keys(EXECUTION_SCHEMA.shape)),
+    );
+    expect(new Set(manifest.recordSchemas.Attempt)).toEqual(
+      new Set(Object.keys(ATTEMPT_SCHEMA.shape)),
+    );
   });
 });

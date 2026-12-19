@@ -62,6 +62,7 @@ import {
 } from "./recovery.ts";
 import type {
   KnownTaskMetadata,
+  ObservedResidencyInfo,
   OwnershipRecord,
   PairMarkersFile,
   RecoverySnapshot,
@@ -160,6 +161,7 @@ type InFlightSlotReservation = {
   settled: boolean;
   taskMetadata?: KnownTaskMetadata;
   lastObservedPhase: ObservedExecutionPhase;
+  observedResidency?: ObservedResidencyInfo;
 };
 
 type ExecutionState = {
@@ -1165,11 +1167,43 @@ async function _dispatchTierSlot(
   return _defaultRunOuterSlot(state, outerCtx, execOptions);
 }
 
+/** Builds one durable `SlotReservation` payload before dispatch. */
+function _buildSlotReservation(options: {
+  slot: Readonly<Slot>;
+  attemptGroup: number;
+  actualOrder: number;
+  configId: string;
+  observedResidency: Readonly<ObservedResidencyInfo>;
+  taskMetadata?: Readonly<KnownTaskMetadata>;
+}): SlotReservation {
+  return {
+    pairId: options.slot.pairId,
+    arm: options.slot.arm,
+    attemptGroup: options.attemptGroup,
+    actualOrder: options.actualOrder,
+    configId: options.configId,
+    reservedAtUtc: new Date().toISOString(),
+    status: "reserved",
+    lastObservedPhase: "pre_launch",
+    observedWarmState: options.observedResidency.warmState,
+    observedReloaded: options.observedResidency.reloaded,
+    ...(options.taskMetadata !== undefined
+      ? {
+          fixtureOrInstructionHash:
+            options.taskMetadata.fixtureOrInstructionHash,
+          verifierHash: options.taskMetadata.verifierHash,
+          taskBytes: options.taskMetadata.taskBytes,
+        }
+      : {}),
+  };
+}
+
 /** Durably reserves a slot's attemptGroup and global ordinal BEFORE dispatch. */
 async function _reserveSlotDurably(
   state: ExecutionState,
   slot: Readonly<Slot>,
   attemptGroup: number,
+  observedResidency: Readonly<ObservedResidencyInfo>,
 ): Promise<SlotReservation> {
   const actualOrder = state.nextActualOrder;
   state.nextActualOrder += 1;
@@ -1178,23 +1212,14 @@ async function _reserveSlotDurably(
     repoRoot: state.repoRoot,
     stagedCacheDir: state.stagedCacheDir,
   });
-  const reservation: SlotReservation = {
-    pairId: slot.pairId,
-    arm: slot.arm,
+  const reservation = _buildSlotReservation({
+    slot,
     attemptGroup,
     actualOrder,
     configId: state.armConfigIds[slot.arm],
-    reservedAtUtc: new Date().toISOString(),
-    status: "reserved",
-    lastObservedPhase: "pre_launch",
-    ...(taskMetadata !== undefined
-      ? {
-          fixtureOrInstructionHash: taskMetadata.fixtureOrInstructionHash,
-          verifierHash: taskMetadata.verifierHash,
-          taskBytes: taskMetadata.taskBytes,
-        }
-      : {}),
-  };
+    observedResidency,
+    taskMetadata,
+  });
   state.slotReservations.push(reservation);
   state.inFlightReservation = {
     reservation,
@@ -1202,6 +1227,7 @@ async function _reserveSlotDurably(
     settled: false,
     taskMetadata,
     lastObservedPhase: "pre_launch",
+    observedResidency: { ...observedResidency },
   };
   await writePairMarkersAtomic(
     state.runtimeDir,
@@ -1275,6 +1301,7 @@ async function _settleInFlightAsFault(
     faultCode,
     taskMetadata: active.taskMetadata,
     lastObservedPhase: active.lastObservedPhase,
+    observedResidency: active.observedResidency,
   });
   await saveEvidence({
     out: state.canonicalOut,
@@ -1392,7 +1419,7 @@ async function _dispatchAndSettleReservedSlot(options: {
       return undefined;
     }
     const finalAttempt =
-      options.previouslyReloaded && !attempt.reloaded
+      options.previouslyReloaded && attempt.reloaded !== true
         ? { ...attempt, warmState: "reloaded" as const, reloaded: true }
         : attempt;
     await _settleSlotWithAttempt(state, reservation, finalAttempt);
@@ -1439,7 +1466,10 @@ async function _prepareAndReserveSlot(
     attemptGroup,
     actualOrder: state.nextActualOrder,
   });
-  const reservation = await _reserveSlotDurably(state, slot, attemptGroup);
+  const reservation = await _reserveSlotDurably(state, slot, attemptGroup, {
+    warmState: preResidency.warmState,
+    reloaded: preResidency.reloaded,
+  });
   return {
     scratchDir,
     scratchOwnerId,

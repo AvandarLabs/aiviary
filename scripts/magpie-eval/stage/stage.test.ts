@@ -37,6 +37,7 @@ import {
   buildContainerIsolationProbeScript,
   buildOuterL1ComposeOverrideYaml,
   buildRequiredL1IsolationProfiles,
+  resolveScoredOuterHarborHostMounts,
   runLiveIsolationAndEnvControls,
 } from "./l1Controls.ts";
 import {
@@ -2005,10 +2006,76 @@ describe("stage offline runtime and verifier replay", () => {
         socketPath: "/run/m2/relay/slot.sock",
         listenPort: 11434,
       });
+
+      // N5: --stage-workspace-src MUST reject populated destinations (including nested
+      // source files and hidden dotfiles) untouched with nonzero exit, while allowing
+      // a verified empty directory!
+      const populatedDir = join(tempRoot, "populated-dest");
+      const nestedUserFile = join(
+        populatedDir,
+        "packages",
+        "core",
+        "src",
+        "user-file.ts",
+      );
+      const staleRootFile = join(populatedDir, "stale.txt");
+      await mkdir(dirname(nestedUserFile), { recursive: true });
+      await writeFile(nestedUserFile, "export const keep = 1;\n", "utf8");
+      await writeFile(staleRootFile, "keep-root\n", "utf8");
+      let populatedExit = 0;
+      let populatedStderr = "";
+      try {
+        execFileSync(
+          "bash",
+          [PREPARE_SH, "--stage-workspace-src", populatedDir],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (error: unknown) {
+        const err = error as { status?: number; stderr?: Buffer | string };
+        populatedExit = err.status ?? -1;
+        populatedStderr = String(err.stderr ?? "");
+      }
+      expect(populatedExit).not.toBe(0);
+      expect(populatedStderr).toMatch(/empty|non-empty|populated/i);
+      expect(await readFile(nestedUserFile, "utf8")).toBe(
+        "export const keep = 1;\n",
+      );
+      expect(await readFile(staleRootFile, "utf8")).toBe("keep-root\n");
+      await expect(lstat(join(populatedDir, "package.json"))).rejects.toThrow();
+
+      // Hidden dotfile alone must also reject as populated.
+      const dotfileDir = join(tempRoot, "dotfile-dest");
+      await mkdir(dotfileDir, { recursive: true });
+      await writeFile(join(dotfileDir, ".keep"), "secret\n", "utf8");
+      let dotExit = 0;
+      try {
+        execFileSync(
+          "bash",
+          [PREPARE_SH, "--stage-workspace-src", dotfileDir],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (error: unknown) {
+        dotExit = (error as { status?: number }).status ?? -1;
+      }
+      expect(dotExit).not.toBe(0);
+      expect(await readFile(join(dotfileDir, ".keep"), "utf8")).toBe(
+        "secret\n",
+      );
+
+      // Control: verified empty existing directory succeeds cleanly.
+      const emptyDest = join(tempRoot, "empty-dest");
+      await mkdir(emptyDest, { recursive: true });
+      execFileSync("bash", [PREPARE_SH, "--stage-workspace-src", emptyDest], {
+        encoding: "utf8",
+      });
+      const emptyFiles = await collectRelFiles(emptyDest);
+      expect(() => {
+        assertMinimalRuntimeWorkspaceInventory(emptyFiles);
+      }).not.toThrow();
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("enforces L1 arm readability, sterile wrapper env, and relay-only reachability/denial checks", () => {
     const bareEnv = buildSterileArmEnv({ arm: "bare-pi" });
@@ -2232,6 +2299,7 @@ describe("stage offline runtime and verifier replay", () => {
           kind: profile.kind,
           isolation: profile.isolationProfile,
           image: profile.taskImageId,
+          extraMounts: profile.extraMounts,
         };
       }),
     ).toEqual([
@@ -2240,35 +2308,43 @@ describe("stage offline runtime and verifier replay", () => {
         kind: "inner",
         isolation: "inner",
         image: innerImageId,
+        extraMounts: ["/run/m2/relay", "/app"],
       },
       {
         id: "outer:constraints-scheduling",
         kind: "outer",
         isolation: "harbor-main",
         image: outerTaskImages["constraints-scheduling"],
+        extraMounts: [],
       },
       {
         id: "outer:log-summary-date-ranges",
         kind: "outer",
         isolation: "harbor-main",
         image: outerTaskImages["log-summary-date-ranges"],
+        extraMounts: [],
       },
       {
         id: "outer:multi-source-data-merger",
         kind: "outer",
         isolation: "harbor-main",
         image: outerTaskImages["multi-source-data-merger"],
+        extraMounts: [],
       },
     ]);
 
-    const outerOverride = buildOuterL1ComposeOverrideYaml({
-      logsAgentDir: "/tmp/l1/agent",
-      logsVerifierDir: "/tmp/l1/verifier",
-      logsArtifactsDir: "/tmp/l1/artifacts",
-    });
-    expect(outerOverride).toContain("/logs/agent");
-    expect(outerOverride).toContain("/logs/verifier");
-    expect(outerOverride).toContain("/logs/artifacts");
+    // R1: Harbor 0.30.0 defaults auto_mounting=False and scored job.yaml adds zero host binds
+    // over /logs/agent, /logs/verifier, or /logs/artifacts.
+    const scoredOuterMounts = await resolveScoredOuterHarborHostMounts(
+      join(REPO_ROOT, "evals", "magpie", "outer", "job.yaml"),
+    );
+    expect(scoredOuterMounts).toEqual([]);
+    const outerOverride = buildOuterL1ComposeOverrideYaml(scoredOuterMounts);
+    expect(outerOverride).toContain("sleep 180");
+    expect(outerOverride).not.toContain("/logs/agent");
+    expect(outerOverride).not.toContain("/logs/verifier");
+    expect(outerOverride).not.toContain("/logs/artifacts");
+    expect(outerOverride).not.toContain("volumes:");
 
     const tempRoot = await realpath(
       await mkdtemp(join(tmpdir(), "magpie-l1-profiles-")),
@@ -2338,6 +2414,158 @@ describe("stage offline runtime and verifier replay", () => {
         },
       });
       expect(failRes).toEqual({ ok: false, reason: "staging_failed" });
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("N6: fails closed on L1 Compose teardown failure, stops remaining profiles, and retains override scratch and project identity", async () => {
+    const innerImageId = `sha256:${"1".repeat(64)}`;
+    const outerTaskImages = {
+      "constraints-scheduling": `sha256:${"2".repeat(64)}`,
+      "log-summary-date-ranges": `sha256:${"3".repeat(64)}`,
+      "multi-source-data-merger": `sha256:${"4".repeat(64)}`,
+    } as const;
+    const supervisorImageId = `sha256:${"5".repeat(64)}`;
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-l1-n6-")),
+    );
+    try {
+      const inputsDir = join(tempRoot, "inputs");
+      const srcWs = join(tempRoot, "ws-src");
+      const workBase = join(tempRoot, "work-base");
+      await mkdir(join(inputsDir, "runtime", "bin"), { recursive: true });
+      await mkdir(workBase, { recursive: true, mode: 0o700 });
+      execFileSync("bash", [PREPARE_SH, "--stage-workspace-src", srcWs]);
+      const archivePath = join(inputsDir, "runtime", "workspace.tar.gz");
+      execFileSync("tar", ["-czf", archivePath, "-C", srcWs, "."], {
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+      });
+
+      const startedProfiles: string[] = [];
+      const startedProjects: string[] = [];
+      const overrideContents: string[] = [];
+      const failDownRes = await runLiveIsolationAndEnvControls({
+        inputsDir,
+        workspaceArchivePath: archivePath,
+        innerImageId,
+        outerTaskImages,
+        supervisorImageId,
+        repoRoot: REPO_ROOT,
+        workRootBaseDir: workBase,
+        dockerHost: "unix:///tmp/fake-n6.sock",
+        execDocker: async (argv) => {
+          if (argv[0] === "compose" && argv.includes("up")) {
+            const pIdx = argv.indexOf("-p");
+            const project = pIdx >= 0 ? (argv[pIdx + 1] ?? "") : "";
+            startedProjects.push(project);
+            const fIndices = argv
+              .map((arg, idx) => {
+                return arg === "-f" ? idx : -1;
+              })
+              .filter((idx) => {
+                return idx >= 0;
+              });
+            const overrideFile =
+              fIndices.length > 0
+                ? argv[fIndices[fIndices.length - 1]! + 1]
+                : undefined;
+            if (overrideFile !== undefined) {
+              overrideContents.push(await readFile(overrideFile, "utf8"));
+            }
+            return { stdout: "", stderr: "" };
+          }
+          if (argv[0] === "compose" && argv.includes("ps")) {
+            return { stdout: `ctr-${startedProjects.length}\n`, stderr: "" };
+          }
+          if (argv[0] === "compose" && argv.includes("down")) {
+            if (startedProjects.length === 2) {
+              throw new Error("simulated compose down failure on outer task");
+            }
+            return { stdout: "", stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        verifyStartedContainer: async ({ profile }) => {
+          startedProfiles.push(profile.profileId);
+        },
+      });
+
+      // Must fail with stop_unconfirmed, NEVER ok: true, and stop before remaining 2 profiles!
+      expect(failDownRes.ok).toBe(false);
+      if (failDownRes.ok) {
+        throw new Error("Expected teardown failure verdict.");
+      }
+      expect(failDownRes.reason).toBe("stop_unconfirmed");
+      expect(startedProfiles).toEqual([
+        "inner",
+        "outer:constraints-scheduling",
+      ]);
+      expect(failDownRes.unconfirmedCleanup).toBeDefined();
+      const cleanup = failDownRes.unconfirmedCleanup!;
+      expect(cleanup.profileId).toBe("outer:constraints-scheduling");
+      expect(cleanup.projectName).toBe(startedProjects[1]);
+      expect(cleanup.containerId).toBe("ctr-2");
+
+      // R1 verification through real live prepare path: outer override contains zero /logs/* binds!
+      expect(overrideContents[1]).toContain("sleep 180");
+      expect(overrideContents[1]).not.toContain("/logs/agent");
+      expect(overrideContents[1]).not.toContain("/logs/verifier");
+      expect(overrideContents[1]).not.toContain("/logs/artifacts");
+
+      // N6: Override scratch and recovery identity metadata MUST still exist on disk!
+      expect((await lstat(cleanup.overridePath)).isFile()).toBe(true);
+      const recoveryMeta = JSON.parse(
+        await readFile(
+          join(cleanup.recoveryDir, "cleanup-recovery.json"),
+          "utf8",
+        ),
+      ) as {
+        profileId: string;
+        projectName: string;
+        containerId?: string;
+        status: string;
+        faultCode: string;
+      };
+      expect(recoveryMeta).toMatchObject({
+        profileId: "outer:constraints-scheduling",
+        projectName: startedProjects[1],
+        containerId: "ctr-2",
+        status: "cleanup_failed",
+        faultCode: "stop_unconfirmed",
+      });
+
+      // Control: when all 4 compose downs succeed, L1 returns ok: true and removes temp workRoot!
+      const okWorkBase = join(tempRoot, "work-base-ok");
+      await mkdir(okWorkBase, { recursive: true, mode: 0o700 });
+      const okProfiles: string[] = [];
+      const okRes = await runLiveIsolationAndEnvControls({
+        inputsDir,
+        workspaceArchivePath: archivePath,
+        innerImageId,
+        outerTaskImages,
+        supervisorImageId,
+        repoRoot: REPO_ROOT,
+        workRootBaseDir: okWorkBase,
+        dockerHost: "unix:///tmp/fake-n6-ok.sock",
+        execDocker: async (argv) => {
+          if (argv[0] === "compose" && argv.includes("ps")) {
+            return { stdout: "ctr-ok\n", stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        verifyStartedContainer: async ({ profile }) => {
+          okProfiles.push(profile.profileId);
+        },
+      });
+      expect(okRes).toEqual({ ok: true });
+      expect(okProfiles).toEqual([
+        "inner",
+        "outer:constraints-scheduling",
+        "outer:log-summary-date-ranges",
+        "outer:multi-source-data-merger",
+      ]);
+      expect(await readdir(okWorkBase)).toEqual([]);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

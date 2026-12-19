@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { EVAL_HOME_DIR, EVAL_PATH } from "../barePi/barePi.ts";
 import { saveEvidence } from "../evidence/evidence.ts";
 import {
+  ATTEMPT_SCHEMA,
   buildAllowedWrapperArgv,
   buildCalibrationChildArgv,
   getExpectedOrderedResources,
@@ -22,6 +23,8 @@ import {
   BOOTSTRAP_DRAWS,
   BOOTSTRAP_SEED,
   bootstrap,
+  isCompleteMeasuredRow,
+  normalizePairRows,
   xorshift32Step,
 } from "./bootstrap.ts";
 import { buildReport } from "./report.ts";
@@ -1134,5 +1137,120 @@ describe("paired report reducer and clustered bootstrap", () => {
     });
     expect(validSecondFaultSummary.completedPairs).toBe(1);
     expect(validSecondFaultSummary.reasonCodes).not.toContain("pin_mismatch");
+  });
+
+  it("N7 & N2: rejects valid rows with unknown/mismatched pairedOverheadInputs.taskBytes or unknown timeout/start/reloaded fields while allowing them on fault rows", () => {
+    const campaign = _makeCampaign();
+    const resources = _makeResources();
+    const fullAttempts = _buildFullCampaignAttempts(() => {
+      return { outcome: "pass" };
+    });
+    const pair1 = _slotsForPair("inner-r1-01-inclusive-date-filter");
+    const validA = _makeAttempt({
+      slot: pair1[0],
+      outcome: "pass",
+      actualOrder: 1,
+    });
+    const validB = _makeAttempt({
+      slot: pair1[1],
+      outcome: "pass",
+      actualOrder: 2,
+    });
+
+    // 1. Valid row with tagged unknown pairedOverheadInputs.taskBytes MUST fail schema, isCompleteMeasuredRow, normalizePairRows, and buildReport.
+    const unknownPairedBytesRow = {
+      ...validA,
+      pairedOverheadInputs: {
+        ...validA.pairedOverheadInputs,
+        taskBytes: {
+          status: "unknown" as const,
+          reason: "unobserved" as const,
+        },
+      },
+    } as Attempt;
+    expect(isCompleteMeasuredRow(unknownPairedBytesRow)).toBe(false);
+    expect(normalizePairRows([unknownPairedBytesRow, validB]).ok).toBe(false);
+    expect(ATTEMPT_SCHEMA.safeParse(unknownPairedBytesRow).success).toBe(false);
+    const mutatedFull = fullAttempts.map((row, index) => {
+      return index === 0
+        ? {
+            ...row,
+            pairedOverheadInputs: {
+              ...row.pairedOverheadInputs,
+              taskBytes: {
+                status: "unknown" as const,
+                reason: "unobserved" as const,
+              },
+            },
+          }
+        : row;
+    }) as Attempt[];
+    expect(() => {
+      buildReport({ campaign, resources, attempts: mutatedFull });
+    }).toThrow();
+
+    // 2. Valid row with mismatched numeric pairedOverheadInputs.taskBytes !== taskBytes MUST also be rejected.
+    const mismatchedPairedBytesRow: Attempt = {
+      ...validA,
+      pairedOverheadInputs: {
+        ...validA.pairedOverheadInputs,
+        taskBytes: Number(validA.taskBytes) + 1,
+      },
+    };
+    expect(isCompleteMeasuredRow(mismatchedPairedBytesRow)).toBe(false);
+    expect(normalizePairRows([mismatchedPairedBytesRow, validB]).ok).toBe(
+      false,
+    );
+    expect(ATTEMPT_SCHEMA.safeParse(mismatchedPairedBytesRow).success).toBe(
+      false,
+    );
+
+    // 3. Valid row with unknown timeout flags, startedAtUtc, or reloaded MUST also be rejected.
+    const unknownVal = {
+      status: "unknown" as const,
+      reason: "unobserved" as const,
+    };
+    const invalidValidRows: unknown[] = [
+      {
+        ...validA,
+        execution: { ...validA.execution, supervisorTimeout: unknownVal },
+      },
+      {
+        ...validA,
+        execution: { ...validA.execution, nativeTimeout: unknownVal },
+      },
+      { ...validA, startedAtUtc: unknownVal },
+      { ...validA, reloaded: unknownVal },
+    ];
+    invalidValidRows.forEach((candidate) => {
+      expect(ATTEMPT_SCHEMA.safeParse(candidate).success).toBe(false);
+      expect(isCompleteMeasuredRow(candidate as Attempt)).toBe(false);
+    });
+
+    // 4. Fault row (valid: false) MAY carry unknown pairedOverheadInputs.taskBytes, timeout flags, startedAtUtc, and reloaded.
+    const faultRow = {
+      ..._makeAttempt({
+        slot: pair1[0],
+        outcome: "interrupted_incomplete",
+        actualOrder: 1,
+      }),
+      valid: false,
+      reloaded: unknownVal,
+      startedAtUtc: unknownVal,
+      reservedAtUtc: "2026-12-19T05:00:00.000Z",
+      taskBytes: unknownVal,
+      pairedOverheadInputs: {
+        ...validA.pairedOverheadInputs,
+        taskBytes: unknownVal,
+      },
+      execution: {
+        ...validA.execution,
+        supervisorTimeout: unknownVal,
+        nativeTimeout: unknownVal,
+        lastObservedPhase: "dispatching" as const,
+      },
+    };
+    expect(ATTEMPT_SCHEMA.safeParse(faultRow).success).toBe(true);
+    expect(isCompleteMeasuredRow(faultRow as Attempt)).toBe(false);
   });
 });
