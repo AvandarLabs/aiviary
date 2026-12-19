@@ -1,6 +1,7 @@
 import {
   mkdir,
   mkdtemp,
+  readFile,
   realpath,
   rm,
   symlink,
@@ -10,11 +11,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { sha256Hex } from "../baseline/baseline.ts";
 import { ATTEMPT_SCHEMA } from "../evidence/schemas.ts";
 import { buildSchedule, SCHEDULE_MODEL } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
+import { assertContainerIsolation } from "../supervisor/docker.ts";
 import type { RunSlotResult } from "../supervisor/supervisor.ts";
 import {
   buildHarborRunArgv,
@@ -479,13 +481,84 @@ describe("outer Harbor bridge and trial reconciliation", () => {
   });
 
   it("validates checked-in job.yaml and compose.yaml and rejects retries, extra instructions, or unsafe compose", async () => {
-    // 1. Checked-in job.yaml and compose.yaml pass strict validation.
+    // 1. Checked-in job.yaml and compose.yaml pass strict validation, and
+    // assertContainerIsolation() accepts outer/compose.yaml's main container shape.
     await expect(
       verifyOuterJobConfig({
         jobConfigPath: JOB_YAML_PATH,
         composePath: COMPOSE_YAML_PATH,
       }),
     ).resolves.toBeUndefined();
+    const composeDoc = parseYaml(await readFile(COMPOSE_YAML_PATH, "utf8")) as {
+      services: {
+        main: {
+          network_mode: string;
+          privileged: boolean;
+          security_opt?: string[];
+          volumes: Array<{ target: string; read_only?: boolean }>;
+        };
+        forwarder: {
+          command: string[];
+          volumes: Array<{ source: string; target: string }>;
+        };
+      };
+    };
+    expect(composeDoc.services.forwarder.command).toContain("--port");
+    expect(composeDoc.services.forwarder.command).not.toContain("port: 11434");
+    expect(
+      composeDoc.services.forwarder.volumes.some((vol) => {
+        return (
+          vol.target === "/run/m2/relay" &&
+          vol.source.includes("MAGPIE_SLOT_RELAY_DIR")
+        );
+      }),
+    ).toBe(true);
+    expect(() => {
+      assertContainerIsolation(
+        {
+          id: "ctr-outer-main",
+          imageDigest: `sha256:${"a".repeat(64)}`,
+          networkMode: composeDoc.services.main.network_mode,
+          user: "",
+          privileged: composeDoc.services.main.privileged,
+          capDrop: [],
+          capAdd: [],
+          securityOpt: composeDoc.services.main.security_opt ?? [],
+          mounts: composeDoc.services.main.volumes.map((vol) => {
+            return {
+              source: `/staged${vol.target}`,
+              destination: vol.target,
+              readOnly: vol.read_only === true,
+            };
+          }),
+        },
+        `sha256:${"a".repeat(64)}`,
+        { profile: "harbor-main" },
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertContainerIsolation(
+        {
+          id: "ctr-outer-bad",
+          imageDigest: `sha256:${"a".repeat(64)}`,
+          networkMode: "none",
+          user: "10001:10001",
+          privileged: false,
+          capDrop: [],
+          capAdd: [],
+          securityOpt: ["no-new-privileges:true"],
+          mounts: [
+            {
+              source: "/staged/workspace",
+              destination: "/opt/m2/workspace",
+              readOnly: true,
+            },
+          ],
+        },
+        `sha256:${"a".repeat(64)}`,
+        { profile: "harbor-main" },
+      );
+    }).toThrow();
 
     // 2. Native Harbor argv and sterile tool env match contract.
     const argv = buildHarborRunArgv({
@@ -823,6 +896,11 @@ describe("outer Harbor bridge and trial reconciliation", () => {
 
       // 4. Reject extra_docker_compose[0] that does not resolve to composePath.
       const badComposeRef = join(tempRoot, "job-wrong-compose.yaml");
+      const noGradePolicy = {
+        should_retry: false,
+        should_grade: false,
+        has_valid_reward: false,
+      };
       await writeFile(
         badComposeRef,
         stringifyYaml({
@@ -831,6 +909,11 @@ describe("outer Harbor bridge and trial reconciliation", () => {
           n_concurrent_trials: 1,
           timeout_multiplier: 1,
           retry: { max_retries: 0 },
+          override_error_policy: {
+            MagpieStopUnconfirmedError: noGradePolicy,
+            MagpieDispatchError: noGradePolicy,
+            MagpieInstructionMismatchError: noGradePolicy,
+          },
           environment: {
             type: "docker",
             force_build: false,
@@ -888,6 +971,123 @@ describe("outer Harbor bridge and trial reconciliation", () => {
           },
         }),
       ).rejects.toThrow(/exactly one trial/i);
+
+      // 6. Reject job.yaml missing override_error_policy for MagpieStopUnconfirmedError.
+      const badPolicyJob = join(tempRoot, "job-no-error-policy.yaml");
+      await writeFile(
+        badPolicyJob,
+        stringifyYaml({
+          schema_version: 2,
+          n_samples: 1,
+          n_concurrent_trials: 1,
+          timeout_multiplier: 1,
+          retry: { max_retries: 0 },
+          environment: {
+            type: "docker",
+            force_build: false,
+            extra_docker_compose: [COMPOSE_YAML_PATH],
+          },
+          verifier: { disable: false },
+        }),
+      );
+      await expect(
+        verifyOuterJobConfig({
+          jobConfigPath: badPolicyJob,
+          composePath: COMPOSE_YAML_PATH,
+        }),
+      ).rejects.toThrow(/schema/i);
+
+      // 7. Cancel never skips cancelSlot on mismatched containerId, defaults
+      // undefined slotResult.stopConfirmed to false, and serializes replay install.
+      const cancelEdgeJobs = join(tempRoot, "jobs-cancel-edges");
+      await mkdir(cancelEdgeJobs, { mode: 0o700 });
+      const cancelledIds: string[] = [];
+      let replayInstallCount = 0;
+      let observedRelayDir: string | undefined;
+      let finishSlot: (() => void) | undefined;
+      const slotHold = new Promise<void>((resolveHold) => {
+        finishSlot = resolveHold;
+      });
+      await runOuter({
+        slot,
+        taskDir: canaryTaskDir,
+        jobs: cancelEdgeJobs,
+        campaignId: RUN_ID,
+        configId: CONFIG_ID,
+        repoRoot: REPO_ROOT,
+        verifierReplayBundleDir: join(tempRoot, "replay-bundle"),
+        installVerifierReplay: async () => {
+          replayInstallCount += 1;
+          await new Promise((resolveDelay) => {
+            setTimeout(resolveDelay, 40);
+          });
+        },
+        cancelSlot: async (containerId) => {
+          cancelledIds.push(containerId);
+        },
+        executeSlot: async () => {
+          await slotHold;
+          return _makeFakeOuterSlotResult({ stopConfirmed: true });
+        },
+        runProcess: async (inv) => {
+          observedRelayDir = inv.env.MAGPIE_SLOT_RELAY_DIR;
+          const sock = inv.env.MAGPIE_OUTER_CONTROL_SOCKET ?? "";
+          const token = inv.env.MAGPIE_OUTER_CONTROL_TOKEN ?? "";
+          await _sendControl(sock, {
+            op: "setup",
+            token,
+            arm: slot.arm,
+            model: slot.model,
+            containerId: "ctr-bound",
+          });
+          // Cancel BEFORE run starts -> undefined slotResult must default to false!
+          const earlyCancel = await _sendControl(sock, {
+            op: "cancel",
+            token,
+            arm: slot.arm,
+            model: slot.model,
+            containerId: "ctr-mismatched",
+          });
+          expect(earlyCancel.accepted).toBe(false);
+          // Now start run and concurrently send matching cancel so both paths race replay install.
+          const runReq = _sendControl(sock, {
+            op: "run",
+            token,
+            arm: slot.arm,
+            model: slot.model,
+            containerId: "ctr-bound",
+            instructionSha256: sha256Hex(expectedStripped),
+            startNs: String(process.hrtime.bigint()),
+          });
+          const cancelReq = _sendControl(sock, {
+            op: "cancel",
+            token,
+            arm: slot.arm,
+            model: slot.model,
+            containerId: "ctr-bound",
+          });
+          finishSlot?.();
+          const [runReply, cancelReply] = await Promise.all([
+            runReq,
+            cancelReq,
+          ]);
+          expect(runReply.accepted).toBe(true);
+          expect(cancelReply.accepted).toBe(true);
+          const jobName = inv.argv[inv.argv.indexOf("--job-name") + 1] ?? "";
+          await _writeHarborTrialOutputs({
+            jobsDir: cancelEdgeJobs,
+            jobName,
+            taskName: slot.task,
+            reward: "1",
+            pytestSummary: "=== 2 passed in 0.10s ===\n",
+          });
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(observedRelayDir).toBeDefined();
+      expect(cancelledIds).toContain("ctr-bound");
+      expect(cancelledIds).toContain("ctr-mismatched");
+      expect(replayInstallCount).toBe(1);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

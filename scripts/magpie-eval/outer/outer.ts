@@ -9,6 +9,7 @@ import {
   readdir,
   realpath,
   rm,
+  unlink,
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import type { Server, Socket } from "node:net";
@@ -34,6 +35,7 @@ import type {
   ReasonCode,
 } from "../evidence/schemas.ts";
 import { hashDirectoryTree } from "../fixtures/fixtures.ts";
+import type { Relay } from "../relay/relay.ts";
 import {
   ARM_SCHEMA,
   loadOuterTasks,
@@ -140,6 +142,7 @@ export type BuildHarborToolEnvOptions = {
   supervisorImage?: string;
   stagedRuntime?: string;
   stagedNode?: string;
+  slotRelayDir?: string;
   path?: string;
 };
 
@@ -194,6 +197,12 @@ export type RunOuterOptions = {
   runProcess?: OuterProcessRunner;
 };
 
+const NO_GRADE_ERROR_POLICY_SCHEMA = z.strictObject({
+  should_retry: z.literal(false),
+  should_grade: z.literal(false),
+  has_valid_reward: z.literal(false),
+});
+
 const OUTER_JOB_YAML_SCHEMA = z.strictObject({
   schema_version: z.literal(2),
   n_samples: z.literal(1),
@@ -201,6 +210,11 @@ const OUTER_JOB_YAML_SCHEMA = z.strictObject({
   timeout_multiplier: z.literal(1),
   retry: z.strictObject({
     max_retries: z.literal(0),
+  }),
+  override_error_policy: z.strictObject({
+    MagpieStopUnconfirmedError: NO_GRADE_ERROR_POLICY_SCHEMA,
+    MagpieDispatchError: NO_GRADE_ERROR_POLICY_SCHEMA,
+    MagpieInstructionMismatchError: NO_GRADE_ERROR_POLICY_SCHEMA,
   }),
   environment: z.strictObject({
     type: z.literal("docker"),
@@ -233,6 +247,7 @@ const OUTER_COMPOSE_SCHEMA = z.strictObject({
       network_mode: z.literal("none"),
       working_dir: z.literal(EVAL_CWD),
       privileged: z.literal(false),
+      security_opt: z.array(z.string()).min(1),
       logging: LOGGING_SCHEMA,
       environment: z.record(z.string(), z.string()),
       volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
@@ -251,11 +266,6 @@ const OUTER_COMPOSE_SCHEMA = z.strictObject({
       environment: z.record(z.string(), z.string()),
       volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
       command: z.array(z.string().min(1)).min(1),
-    }),
-  }),
-  volumes: z.strictObject({
-    slot_relay: z.strictObject({
-      driver: z.literal("local"),
     }),
   }),
 });
@@ -436,20 +446,31 @@ function _assertSafeOuterCompose(doc: Readonly<OuterComposeDoc>): void {
   const homeTmpfs = main.tmpfs.find((entry) => {
     return entry.startsWith("/run/m2/home:");
   });
-  const fwdHasNoNewPrivs = forwarder.security_opt.some((opt) => {
-    return opt === "no-new-privileges:true" || opt === "no-new-privileges";
-  });
+  const hasNoNewPrivs = (opts: readonly string[]): boolean => {
+    return opts.some((opt) => {
+      return opt === "no-new-privileges:true" || opt === "no-new-privileges";
+    });
+  };
   const fwdHasRelay = forwarder.volumes.some((vol) => {
-    return vol.target === "/run/m2/relay" && vol.source === "slot_relay";
+    return (
+      vol.type === "bind" &&
+      vol.target === "/run/m2/relay" &&
+      vol.source.includes("MAGPIE_SLOT_RELAY_DIR")
+    );
   });
+  const fwdUsesPortFlag =
+    forwarder.command.includes("--port") &&
+    forwarder.command.includes("--socket");
   if (
     wsMount?.read_only !== true ||
     homeTmpfs === undefined ||
     !homeTmpfs.includes("uid=10001") ||
     main.environment.HOME === "/nonexistent" ||
+    !hasNoNewPrivs(main.security_opt) ||
     !forwarder.cap_drop.includes("ALL") ||
-    !fwdHasNoNewPrivs ||
-    !fwdHasRelay
+    !hasNoNewPrivs(forwarder.security_opt) ||
+    !fwdHasRelay ||
+    !fwdUsesPortFlag
   ) {
     throw new Error("outer/compose.yaml violates container isolation rules.");
   }
@@ -577,6 +598,7 @@ export function buildHarborToolEnv(
     ["MAGPIE_SUPERVISOR_IMAGE", options.supervisorImage],
     ["MAGPIE_STAGED_RUNTIME", options.stagedRuntime],
     ["MAGPIE_STAGED_NODE", options.stagedNode],
+    ["MAGPIE_SLOT_RELAY_DIR", options.slotRelayDir],
   ];
   optionalPairs.forEach(([key, value]) => {
     if (value !== undefined) {
@@ -680,6 +702,7 @@ type OuterControlState = {
   nativeCancelled: boolean;
   inFlightRun?: Promise<RunSlotResult | undefined>;
   slotResult?: RunSlotResult;
+  replayInstallPromise?: Promise<boolean>;
 };
 
 type OuterControlOptions = {
@@ -715,23 +738,54 @@ type ControlReply = {
   exitCode?: number | null;
 };
 
-/** Installs grading-only offline verifier replay after confirmed worker stop. */
-async function _installReplayPostStop(
+/** Serializes grading-only verifier replay installation after confirmed stop. */
+function _installReplayPostStop(
   containerId: string,
+  state: OuterControlState,
   options: Readonly<OuterControlOptions>,
 ): Promise<boolean> {
   if (options.verifierReplayBundleDir === undefined) {
-    return true;
+    return Promise.resolve(true);
   }
-  try {
-    await options.installVerifierReplay(
-      containerId,
-      options.verifierReplayBundleDir,
-    );
-    return true;
-  } catch {
-    return false;
+  if (state.replayInstallPromise !== undefined) {
+    return state.replayInstallPromise;
   }
+  const bundleDir = options.verifierReplayBundleDir;
+  state.replayInstallPromise = options
+    .installVerifierReplay(containerId, bundleDir)
+    .then(() => {
+      return true;
+    })
+    .catch(() => {
+      return false;
+    });
+  return state.replayInstallPromise;
+}
+
+/** Finalizes `"run"` reply after confirming stop and installing replay bundle. */
+async function _finalizeOuterRunReply(
+  containerId: string,
+  result: Readonly<RunSlotResult>,
+  state: OuterControlState,
+  options: Readonly<OuterControlOptions>,
+): Promise<ControlReply> {
+  if (!result.stopConfirmed) {
+    return {
+      accepted: false,
+      reason: "stop_unconfirmed",
+      status: "failed",
+      exitCode: result.execution.exitCode,
+    };
+  }
+  const replayReady = await _installReplayPostStop(containerId, state, options);
+  if (!replayReady) {
+    return { accepted: false, reason: "replay_install_failed" };
+  }
+  return {
+    accepted: true,
+    status: result.execution.supervisorTimeout ? "timed_out" : "completed",
+    exitCode: result.execution.exitCode,
+  };
 }
 
 /** Executes the validated `"run"` op once and gates verifier on confirmed stop. */
@@ -761,26 +815,28 @@ async function _handleOuterRunOp(
     });
   state.inFlightRun = runPromise;
   const result = await runPromise;
-  if (!result.stopConfirmed) {
-    return {
-      accepted: false,
-      reason: "stop_unconfirmed",
-      status: "failed",
-      exitCode: result.execution.exitCode,
-    };
-  }
-  const replayReady = await _installReplayPostStop(msg.containerId, options);
-  if (!replayReady) {
-    return { accepted: false, reason: "replay_install_failed" };
-  }
-  return {
-    accepted: true,
-    status: result.execution.supervisorTimeout ? "timed_out" : "completed",
-    exitCode: result.execution.exitCode,
-  };
+  return _finalizeOuterRunReply(msg.containerId, result, state, options);
 }
 
-/** Handles `"cancel"` by revoking relay, stopping container, awaiting drain. */
+/** Cancels every candidate container ID without skipping mismatches. */
+async function _cancelTargetContainers(
+  targetIds: readonly string[],
+  cancelSlot: (containerId: string) => Promise<void>,
+): Promise<boolean> {
+  const outcomes = await Promise.all(
+    targetIds.map(async (targetId) => {
+      try {
+        await cancelSlot(targetId);
+        return true;
+      } catch {
+        return false;
+      }
+    }),
+  );
+  return outcomes.length > 0 && outcomes.every(Boolean);
+}
+
+/** Handles `"cancel"` by revoking relay, stopping container(s), awaiting drain. */
 async function _handleOuterCancelOp(
   msg: Readonly<Extract<z.infer<typeof CONTROL_MSG_SCHEMA>, { op: "cancel" }>>,
   state: OuterControlState,
@@ -788,23 +844,35 @@ async function _handleOuterCancelOp(
 ): Promise<ControlReply> {
   state.nativeCancelled = true;
   options.revokeRelay?.();
-  let cancelStopOk = true;
-  if (state.containerId === msg.containerId) {
-    try {
-      await options.cancelSlot(msg.containerId);
-    } catch {
-      cancelStopOk = false;
-    }
-  }
+  const targetIds = [
+    ...new Set(
+      [state.containerId, msg.containerId].filter((id): id is string => {
+        return id !== undefined;
+      }),
+    ),
+  ];
+  const cancelStopOk = await _cancelTargetContainers(
+    targetIds,
+    options.cancelSlot,
+  );
   if (state.inFlightRun !== undefined) {
     await state.inFlightRun.catch(() => {});
   }
+  const idMatched =
+    state.containerId !== undefined && state.containerId === msg.containerId;
   const stopConfirmed =
-    cancelStopOk && (state.slotResult?.stopConfirmed ?? true);
+    idMatched && cancelStopOk && (state.slotResult?.stopConfirmed ?? false);
   if (!stopConfirmed) {
-    return { accepted: false, reason: "stop_unconfirmed" };
+    return {
+      accepted: false,
+      reason: idMatched ? "stop_unconfirmed" : "container_id_mismatch",
+    };
   }
-  const replayReady = await _installReplayPostStop(msg.containerId, options);
+  const replayReady = await _installReplayPostStop(
+    msg.containerId,
+    state,
+    options,
+  );
   return replayReady
     ? { accepted: true, status: "cancelled" }
     : { accepted: false, reason: "replay_install_failed" };
@@ -1216,14 +1284,51 @@ type CreateSlotOuterControlOptions = {
   slot: Readonly<Slot>;
   repoRoot: string;
   outerDir: string;
+  slotSocketPath: string;
   instructionBytes: Buffer;
   expectedStrippedSha256: string;
 };
+
+/** Creates the default `runSlot` executor bound to live relay tracking. */
+function _createDefaultOuterSlotExecutor(
+  options: Readonly<CreateSlotOuterControlOptions>,
+  relayRef: { active?: Readonly<Relay>; revoked: boolean },
+): OuterControlOptions["executeSlot"] {
+  const slotOpts = options.runOptions.slotOptions;
+  return (ctx) => {
+    return runSlot({
+      ...slotOpts,
+      slot: options.slot,
+      containerId: ctx.containerId,
+      input: ctx.input,
+      startNs: ctx.startNs,
+      repoRoot: options.repoRoot,
+      socketPath: slotOpts?.socketPath ?? options.slotSocketPath,
+      isolationProfile: slotOpts?.isolationProfile ?? "harbor-main",
+      onRelayReady: (relay) => {
+        relayRef.active = relay;
+        if (relayRef.revoked) {
+          relay.cutDelivery();
+        }
+        slotOpts?.onRelayReady?.(relay);
+      },
+    });
+  };
+}
 
 /** Creates the parent control server bound to one verified outer slot. */
 function _createSlotOuterControl(
   options: Readonly<CreateSlotOuterControlOptions>,
 ): Promise<OuterControlHandle> {
+  const relayRef: { active?: Readonly<Relay>; revoked: boolean } = {
+    revoked: false,
+  };
+  const revokeRelay = (): void => {
+    relayRef.revoked = true;
+    options.runOptions.revokeRelay?.();
+    relayRef.active?.cutDelivery();
+    void unlink(options.slotSocketPath).catch(() => {});
+  };
   return _startOuterControlServer({
     slot: options.slot,
     instructionBytes: options.instructionBytes,
@@ -1231,16 +1336,7 @@ function _createSlotOuterControl(
     verifierReplayBundleDir: options.runOptions.verifierReplayBundleDir,
     executeSlot:
       options.runOptions.executeSlot ??
-      ((ctx) => {
-        return runSlot({
-          ...options.runOptions.slotOptions,
-          slot: options.slot,
-          containerId: ctx.containerId,
-          input: ctx.input,
-          startNs: ctx.startNs,
-          repoRoot: options.repoRoot,
-        });
-      }),
+      _createDefaultOuterSlotExecutor(options, relayRef),
     cancelSlot:
       options.runOptions.cancelSlot ??
       ((containerId) => {
@@ -1248,7 +1344,7 @@ function _createSlotOuterControl(
           driver: options.runOptions.slotOptions?.driver,
         });
       }),
-    revokeRelay: options.runOptions.revokeRelay,
+    revokeRelay,
     installVerifierReplay:
       options.runOptions.installVerifierReplay ??
       _createDefaultReplayInstaller(options.outerDir),
@@ -1290,6 +1386,13 @@ async function _validateOuterPaths(options: Readonly<RunOuterOptions>) {
   };
 }
 
+/** Creates a private 0700 host temp directory returning its canonical path. */
+async function _createPrivateTempDir(prefix: string): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+  await chmod(dir, 0o700);
+  return dir;
+}
+
 /** Prepares validated outer slot, task hashes, config checks, and control server. */
 async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   const paths = await _validateOuterPaths(options);
@@ -1301,20 +1404,20 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   const expectedStrippedSha256 = sha256Hex(
     stripHarborCanary(instructionBytes.toString("utf8")),
   );
-  const [testsTree, control, emptyHome] = await Promise.all([
+  const [testsTree, emptyHome, relayDir] = await Promise.all([
     hashDirectoryTree(join(paths.canonicalTaskDir, "tests")),
-    _createSlotOuterControl({
-      runOptions: options,
-      slot: paths.slot,
-      repoRoot: paths.repoRoot,
-      outerDir: paths.outerDir,
-      instructionBytes,
-      expectedStrippedSha256,
-    }),
-    mkdtemp(join(tmpdir(), "magpie-harbor-home-")).then((dir) => {
-      return realpath(dir);
-    }),
+    _createPrivateTempDir("magpie-harbor-home-"),
+    _createPrivateTempDir("magpie-slot-relay-"),
   ]);
+  const control = await _createSlotOuterControl({
+    runOptions: options,
+    slot: paths.slot,
+    repoRoot: paths.repoRoot,
+    outerDir: paths.outerDir,
+    slotSocketPath: join(relayDir, "slot.sock"),
+    instructionBytes,
+    expectedStrippedSha256,
+  });
   return {
     ...paths,
     instructionBytes,
@@ -1323,18 +1426,18 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
     verifierHash: testsTree.treeHash,
     control,
     emptyHome,
+    relayDir,
   };
 }
 
 type PreparedOuterRun = Awaited<ReturnType<typeof _prepareOuterRun>>;
 
-/** Runs `uvx --offline harbor@0.30.0 run` and requires validated dispatch. */
-async function _invokeHarborRun(
+/** Builds the `uvx` process invocation for one prepared Harbor run. */
+function _buildHarborInvocation(
   options: Readonly<RunOuterOptions>,
   prep: Readonly<PreparedOuterRun>,
-): Promise<{ slotResult: RunSlotResult; nativeCancelled: boolean }> {
-  const runner = options.runProcess ?? _spawnHarborProcess;
-  await runner({
+): OuterProcessInvocation {
+  return {
     command: "uvx",
     argv: buildHarborRunArgv({
       taskDir: prep.canonicalTaskDir,
@@ -1357,9 +1460,19 @@ async function _invokeHarborRun(
       supervisorImage: options.supervisorImage,
       stagedRuntime: options.stagedRuntime,
       stagedNode: options.stagedNode,
+      slotRelayDir: prep.relayDir,
       path: options.toolPath,
     }),
-  });
+  };
+}
+
+/** Runs `uvx --offline harbor@0.30.0 run` and requires validated dispatch. */
+async function _invokeHarborRun(
+  options: Readonly<RunOuterOptions>,
+  prep: Readonly<PreparedOuterRun>,
+): Promise<{ slotResult: RunSlotResult; nativeCancelled: boolean }> {
+  const runner = options.runProcess ?? _spawnHarborProcess;
+  await runner(_buildHarborInvocation(options, prep));
   const state = prep.control.getState();
   if (state.inFlightRun !== undefined) {
     await state.inFlightRun.catch(() => {});
@@ -1419,5 +1532,6 @@ export async function runOuter(
   } finally {
     await prep.control.close();
     await rm(prep.emptyHome, { recursive: true, force: true });
+    await rm(prep.relayDir, { recursive: true, force: true });
   }
 }

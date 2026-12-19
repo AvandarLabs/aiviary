@@ -58,6 +58,7 @@ const CONTROL_SOCKET_ENV = "MAGPIE_INNER_CONTROL_SOCKET" as const;
 const CONTROL_TOKEN_ENV = "MAGPIE_INNER_CONTROL_TOKEN" as const;
 const CONTROL_RUNS_ENV = "MAGPIE_INNER_RUNS_DIR" as const;
 const GRADER_IMAGE_ENV = "MAGPIE_INNER_GRADER_IMAGE" as const;
+const STAGED_NODE_ENV = "MAGPIE_STAGED_NODE" as const;
 const MAX_CONTROL_MSG_BYTES = 2 * 1024 * 1024;
 const DEFAULT_CLI_TIMEOUT_MS = 900_000;
 
@@ -113,6 +114,7 @@ export type BuildSmevalsToolEnvOptions = {
   controlToken?: string;
   runsDir?: string;
   graderImageDigest?: string;
+  stagedNode?: string;
 };
 
 /** Options accepted by `runInnerRunner`. */
@@ -137,6 +139,7 @@ export type RunInnerOptions = {
   uvToolDir?: string;
   toolPath?: string;
   graderImageDigest?: string;
+  stagedNode?: string;
   containerId?: string;
   containerWorkDir?: string;
   slotOptions?: Partial<RunSlotOptions>;
@@ -157,6 +160,7 @@ export type RecoverMissingGradeOptions = {
   uvToolDir?: string;
   toolPath?: string;
   graderImageDigest?: string;
+  stagedNode?: string;
   runProcess?: NativeProcessRunner;
 };
 
@@ -425,6 +429,7 @@ export function buildSmevalsToolEnv(
     [CONTROL_TOKEN_ENV, options.controlToken],
     [CONTROL_RUNS_ENV, options.runsDir],
     [GRADER_IMAGE_ENV, options.graderImageDigest],
+    [STAGED_NODE_ENV, options.stagedNode],
   ];
   optionalPairs.forEach(([key, value]) => {
     if (value !== undefined) {
@@ -959,6 +964,7 @@ export async function recoverMissingInnerGrade(
         uvToolDir: options.uvToolDir,
         path: options.toolPath,
         graderImageDigest: options.graderImageDigest,
+        stagedNode: options.stagedNode,
       }),
     });
     return true;
@@ -1243,6 +1249,7 @@ async function _reconcileCompletedInnerRun(
       uvToolDir: ctx.options.uvToolDir,
       toolPath: ctx.options.toolPath,
       graderImageDigest: ctx.options.graderImageDigest,
+      stagedNode: ctx.options.stagedNode,
       runProcess: ctx.options.runProcess,
     });
     gradeRecord = await _readSmevalsGradeYaml(ctx.runDir);
@@ -1303,6 +1310,7 @@ async function _invokeSmevalsAndCollect(
       controlToken: ctx.control.token,
       runsDir: ctx.canonicalRuns,
       graderImageDigest: ctx.options.graderImageDigest,
+      stagedNode: ctx.options.stagedNode,
     }),
   });
   const state = ctx.control.getState();

@@ -456,8 +456,14 @@ export async function loadRuntimeCompose(
   return parsed;
 }
 
+/** Isolation profile enforced by `assertContainerIsolation`. */
+export type ContainerIsolationProfile = "inner" | "harbor-main";
+
 /** Checks that every container mount obeys the read-only and no-host-leak policy. */
-function _assertSafeContainerMounts(mounts: readonly ContainerMount[]): void {
+function _assertSafeContainerMounts(
+  mounts: readonly ContainerMount[],
+  profile: ContainerIsolationProfile,
+): void {
   const workspace = mounts.find((mount) => {
     return mount.destination === "/opt/m2/workspace";
   });
@@ -472,11 +478,15 @@ function _assertSafeContainerMounts(mounts: readonly ContainerMount[]): void {
   if (nodeBin !== undefined && !nodeBin.readOnly) {
     throw new Error("Task container must mount /opt/m2/bin read-only.");
   }
-  const relaySocketMount = mounts.find((mount) => {
-    return mount.destination === "/run/m2/relay";
-  });
-  if (relaySocketMount === undefined) {
-    throw new Error("Task container must mount per-slot /run/m2/relay volume.");
+  if (profile === "inner") {
+    const relaySocketMount = mounts.find((mount) => {
+      return mount.destination === "/run/m2/relay";
+    });
+    if (relaySocketMount === undefined) {
+      throw new Error(
+        "Task container must mount per-slot /run/m2/relay volume.",
+      );
+    }
   }
   const forbidden = mounts.find((mount) => {
     return FORBIDDEN_MOUNT_PATTERNS.some((pattern) => {
@@ -490,38 +500,54 @@ function _assertSafeContainerMounts(mounts: readonly ContainerMount[]): void {
   }
 }
 
-/**
- * Verifies effective container isolation (network none, non-root supervisor
- * forwarder user distinct from worker UID 10001, unprivileged, dropped caps,
- * no-new-privileges, safe mounts, optional image digest) before dispatch.
- *
- * @param inspection Inspected container configuration.
- * @param expectedImageDigest Optional pinned `sha256:...` image digest.
- */
-export function assertContainerIsolation(
+/** Checks inner-only root/capability constraints vs Harbor default verifier user. */
+function _assertProfileUserAndCaps(
   inspection: Readonly<ContainerInspection>,
-  expectedImageDigest?: string,
+  profile: ContainerIsolationProfile,
 ): void {
-  if (inspection.networkMode !== "none") {
+  if (WORKER_USER_RE.test(inspection.user)) {
     throw new Error(
-      `Task container network_mode must be 'none', got '${inspection.networkMode}'.`,
+      `Task container identity must be distinct from worker UID ${WORKER_UID_GID}.`,
     );
+  }
+  if (profile === "harbor-main") {
+    return;
   }
   if (inspection.user === "" || ROOT_USER_RE.test(inspection.user)) {
     throw new Error(
       `Task container must run as an unprivileged non-root user, got '${inspection.user}'.`,
     );
   }
-  if (WORKER_USER_RE.test(inspection.user)) {
-    throw new Error(
-      `Task container forwarder identity must be distinct from worker UID ${WORKER_UID_GID}.`,
-    );
-  }
-  if (inspection.privileged) {
-    throw new Error("Task container must not run privileged.");
-  }
   if (!inspection.capDrop.includes("ALL") || inspection.capAdd.length > 0) {
     throw new Error("Task container must drop ALL capabilities and add none.");
+  }
+}
+
+/**
+ * Verifies effective container isolation (network none, non-worker identity,
+ * unprivileged, no-new-privileges, safe mounts, optional image digest) before
+ * dispatch. Inner profile also enforces non-root user, dropped caps, and relay
+ * mount; `harbor-main` allows Harbor's default verifier user while a separate
+ * `10002:10002` `forwarder` sidecar owns `/run/m2/relay`.
+ *
+ * @param inspection Inspected container configuration.
+ * @param expectedImageDigest Optional pinned `sha256:...` image digest.
+ * @param options Optional isolation profile (defaults to `"inner"`).
+ */
+export function assertContainerIsolation(
+  inspection: Readonly<ContainerInspection>,
+  expectedImageDigest?: string,
+  options?: Readonly<{ profile?: ContainerIsolationProfile }>,
+): void {
+  const profile = options?.profile ?? "inner";
+  if (inspection.networkMode !== "none") {
+    throw new Error(
+      `Task container network_mode must be 'none', got '${inspection.networkMode}'.`,
+    );
+  }
+  _assertProfileUserAndCaps(inspection, profile);
+  if (inspection.privileged) {
+    throw new Error("Task container must not run privileged.");
   }
   const hasNoNewPrivs = inspection.securityOpt.some((opt) => {
     return opt === "no-new-privileges:true" || opt === "no-new-privileges";
@@ -537,7 +563,7 @@ export function assertContainerIsolation(
       "Task container image digest drifted from pinned manifest.",
     );
   }
-  _assertSafeContainerMounts(inspection.mounts);
+  _assertSafeContainerMounts(inspection.mounts, profile);
 }
 
 /** Inspects a live Docker container using `docker inspect` (no shell). */

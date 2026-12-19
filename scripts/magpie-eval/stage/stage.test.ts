@@ -20,8 +20,13 @@ import { CAMPAIGN_SCHEMA } from "../evidence/schemas.ts";
 import { hashDirectoryTree } from "../fixtures/fixtures.ts";
 import { OUTER_TASK_IDS, OUTER_TASKS } from "../schedule/schedule.ts";
 import {
+  buildOuterControlPrepCommands,
+  buildOuterControlVerifierExecArgs,
+  classifyForcedTimeoutControl,
   classifyVerifierControl,
+  createForcedTimeoutClock,
   loadStageManifest,
+  parseOllamaVersionOutput,
   REQUIRED_VERIFIER_WHEELS,
   STAGE_MANIFEST_RESOLVED_SCHEMA,
   stageInputs,
@@ -102,11 +107,26 @@ async function _createSyntheticStage(
   });
   await mkdir(join(inputsDir, "uv-tools"), { recursive: true, mode: 0o755 });
 
-  // Runtime node + workspace markers.
+  // Runtime node + workspace archive (with pnpm-style symlink inside workspace/node_modules).
   const nodeBin = join(inputsDir, "runtime", "bin", "node");
   await writeFile(nodeBin, "#!/bin/sh\necho v26.15.0\n", { mode: 0o755 });
   const runtimeMarker = join(inputsDir, "runtime", "workspace", "package.json");
   await writeFile(runtimeMarker, '{"name":"aiviary-staged"}\n', {
+    mode: 0o644,
+  });
+  await mkdir(
+    join(inputsDir, "runtime", "workspace", "node_modules", ".pnpm"),
+    {
+      recursive: true,
+      mode: 0o755,
+    },
+  );
+  await symlink(
+    ".pnpm",
+    join(inputsDir, "runtime", "workspace", "node_modules", "linked-dep"),
+  );
+  const workspaceArchive = join(inputsDir, "runtime", "workspace.tar.gz");
+  await writeFile(workspaceArchive, "deterministic-workspace-tar-gz\n", {
     mode: 0o644,
   });
 
@@ -286,9 +306,8 @@ async function _createSyntheticStage(
     runtime: {
       nodeBinaryPath: "runtime/bin/node",
       nodeBinarySha256: sha256Hex(await readFile(nodeBin)),
-      workspaceTreeSha256: (
-        await hashDirectoryTree(join(inputsDir, "runtime", "workspace"))
-      ).treeHash,
+      workspaceArchivePath: "runtime/workspace.tar.gz",
+      workspaceArchiveSha256: sha256Hex(await readFile(workspaceArchive)),
       innerImage: {
         imageId: innerDigest,
         platformDigest: innerDigest,
@@ -922,16 +941,142 @@ describe("stage offline runtime and verifier replay", () => {
     expect(prepText).toContain("dpkg-scanpackages");
     expect(prepText).toContain('NODE_VERSION="26.15.0"');
     expect(prepText).toContain("node-v${NODE_VERSION}-linux");
+    expect(prepText).toContain("workspace.tar.gz");
+    expect(prepText).toContain("apt-cache show");
+    expect(prepText).toContain("uv python install");
+    expect(prepText).toContain("uv-smevals");
+    expect(prepText).toContain("uv-harbor");
+    expect(prepText).not.toContain("/run/m2/verifier-replay/verifier/");
+    expect(prepText).not.toContain('UV_CACHE_ROOT="$(uv cache dir)"');
 
-    // Verify prepare.sh rejects an --inputs directory inside this Git repository.
+    // Verify prepare.sh rejects a NONEXISTENT --inputs directory inside this Git repository
+    // BEFORE calling mkdir (so the directory is never created).
+    const nonexistentInsideRepo = join(
+      REPO_ROOT,
+      `.magpie-prepare-must-not-exist-${Date.now()}`,
+    );
     let insideRepoExit = 0;
     try {
-      execFileSync(PREPARE_SH, ["--inputs", REPO_ROOT], {
+      execFileSync(PREPARE_SH, ["--inputs", nonexistentInsideRepo], {
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (error: unknown) {
       insideRepoExit = (error as { status?: number }).status ?? -1;
     }
     expect(insideRepoExit).toBe(2);
+    await expect(lstat(nonexistentInsideRepo)).rejects.toThrow();
+  });
+
+  it("parses two-line ollama --version output, builds offline control container commands, and enforces forced-timeout control", async () => {
+    // 1. Ollama server/client parsing from exact two-line host output and single-line fallback.
+    expect(
+      parseOllamaVersionOutput(
+        "ollama version is 0.40.21\nWarning: client version is 0.40.23\n",
+      ),
+    ).toEqual({ server: "0.40.21", client: "0.40.23" });
+    expect(parseOllamaVersionOutput("ollama version is 0.40.21\n")).toEqual({
+      server: "0.40.21",
+      client: "0.40.21",
+    });
+    expect(() => {
+      return parseOllamaVersionOutput("not an ollama version");
+    }).toThrow();
+
+    // 2. Offline outer control container prep creates /tests and /solution BEFORE docker cp,
+    // and verifier exec pins UV_PYTHON_DOWNLOADS=never and UV_NO_CONFIG=1.
+    const prepCmds = buildOuterControlPrepCommands({
+      containerName: "ctr-l1-pos",
+      repoRoot: REPO_ROOT,
+      inputsDir: "/tmp/staged-inputs",
+      request: {
+        taskId: "constraints-scheduling",
+        taskDir: "/tmp/staged-inputs/tasks/constraints-scheduling",
+        imageId: `sha256:${"1".repeat(64)}`,
+        mode: "positive",
+      },
+    });
+    const mkdirIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return (
+        cmd === "docker" &&
+        argv.includes("mkdir") &&
+        argv.includes("/tests") &&
+        argv.includes("/solution")
+      );
+    });
+    const cpTestsIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return (
+        cmd === "docker" &&
+        argv[0] === "cp" &&
+        argv.some((arg) => {
+          return arg.endsWith(":/tests/");
+        })
+      );
+    });
+    const cpSolIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return (
+        cmd === "docker" &&
+        argv[0] === "cp" &&
+        argv.some((arg) => {
+          return arg.endsWith(":/solution/");
+        })
+      );
+    });
+    expect(mkdirIdx).toBeGreaterThan(-1);
+    expect(cpTestsIdx).toBeGreaterThan(mkdirIdx);
+    expect(cpSolIdx).toBeGreaterThan(mkdirIdx);
+
+    const execArgs = buildOuterControlVerifierExecArgs("ctr-l1-pos");
+    expect(execArgs).toContain("UV_OFFLINE=1");
+    expect(execArgs).toContain("UV_NO_INDEX=1");
+    expect(execArgs).toContain("UV_PYTHON_DOWNLOADS=never");
+    expect(execArgs).toContain("UV_NO_CONFIG=1");
+
+    // 3. Forced-timeout clock caps 1200s slot budgets to a short timeout, and classifier requires
+    // timeout === true, valid === true, lateWrites === 0, grade.complete === true, !timedPass.
+    const shortClock = createForcedTimeoutClock(25);
+    const startMs = Date.now();
+    await new Promise<void>((resolveTimer) => {
+      shortClock.setTimer(1_200_000, resolveTimer);
+    });
+    expect(Date.now() - startMs).toBeLessThan(500);
+
+    const baseRow = {
+      valid: true,
+      execution: { supervisorTimeout: true, nativeTimeout: false },
+      grade: { complete: true, timedPass: false },
+    };
+    expect(
+      classifyForcedTimeoutControl({ row: baseRow, lateWrites: 0 }),
+    ).toEqual({ ok: true });
+    expect(
+      classifyForcedTimeoutControl({ row: baseRow, lateWrites: 4 }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: { ...baseRow, valid: false },
+        lateWrites: 0,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: {
+          ...baseRow,
+          execution: { supervisorTimeout: false, nativeTimeout: false },
+        },
+        lateWrites: 0,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: { ...baseRow, grade: { complete: false, timedPass: false } },
+        lateWrites: 0,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: { ...baseRow, grade: { complete: true, timedPass: true } },
+        lateWrites: 0,
+      }).ok,
+    ).toBe(false);
   });
 });

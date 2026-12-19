@@ -58,9 +58,27 @@ case "$PLATFORM" in
     ;;
 esac
 
-# 1. Verify $INPUTS is not a symlink and lies strictly outside every Git repo.
+# 1. Verify $INPUTS is not a symlink and lies strictly outside every Git repo
+#    BEFORE creating any directory at $INPUTS.
 if [ -L "$INPUTS" ]; then
   echo "Refusing symlink inputs directory: $INPUTS" >&2
+  exit 2
+fi
+PROBE_DIR="$INPUTS"
+while [ ! -e "$PROBE_DIR" ]; do
+  PARENT_DIR="$(dirname "$PROBE_DIR")"
+  if [ "$PARENT_DIR" = "$PROBE_DIR" ]; then
+    break
+  fi
+  PROBE_DIR="$PARENT_DIR"
+done
+if [ -L "$PROBE_DIR" ] || [ ! -d "$PROBE_DIR" ]; then
+  echo "Refusing non-directory or symlink ancestor for inputs: $INPUTS" >&2
+  exit 2
+fi
+PROBE_REAL="$(cd "$PROBE_DIR" && pwd -P)"
+if git -C "$PROBE_REAL" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "Refusing inputs directory inside a Git repository: $INPUTS" >&2
   exit 2
 fi
 mkdir -p -m 0700 "$INPUTS"
@@ -147,11 +165,10 @@ rsync -a --delete \
 docker pull --platform "$PLATFORM" "$BASE_DEBIAN_IMAGE" >/dev/null
 docker run --rm --platform "$PLATFORM" \
   -e SKIP_SKILLS_INSTALL=1 \
-  -v "$INPUTS/runtime/workspace:/opt/m2/workspace" \
-  -v "$INPUTS/runtime/bin:/opt/m2/bin:ro" \
-  -w /opt/m2/workspace \
+  -v "$INPUTS/runtime:/opt/m2/runtime" \
+  -w /opt/m2/runtime/workspace \
   "$BASE_DEBIAN_IMAGE" \
-  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null; export PATH=/opt/m2/bin:\$PATH; corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate && pnpm install --frozen-lockfile"
+  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null; export PATH=/opt/m2/runtime/bin:\$PATH; corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate && pnpm install --frozen-lockfile && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /opt/m2/runtime/workspace . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
 
 # 6. Build/tag and export pinned Docker image archives (.tar) for inner, supervisor, and 3 tasks.
 docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-inner:staged"
@@ -167,12 +184,13 @@ for entry in "${TASKS[@]}"; do
 done
 
 # 7. Materialize grading-only offline verifier deps:
-#    apt curl + transitive .debs + dpkg-scanpackages Packages index,
-#    uv 0.9.5 installer & tarball, Python 3.13 archive, and transitive wheels.
+#    apt curl + concrete transitive .debs (virtual packages filtered) + Packages index,
+#    uv 0.9.5 installer & tarball, standalone Python 3.13 via `uv python install`,
+#    and transitive wheels.
 docker run --rm --platform "$PLATFORM" \
   -v "$INPUTS/verifier/apt:/out-apt" \
   "$BASE_DEBIAN_IMAGE" \
-  sh -c 'set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends dpkg-dev apt-rdepends >/dev/null; cd /out-apt; deps="$(apt-rdepends curl 2>/dev/null | grep -v "^ " | grep -v "^PreDepends:" | sort -u)"; apt-get download $deps >/dev/null; dpkg-scanpackages . /dev/null > Packages'
+  sh -c 'set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends dpkg-dev apt-rdepends >/dev/null; cd /out-apt; raw_deps="$(apt-rdepends curl 2>/dev/null | grep -v "^ " | grep -v "^PreDepends:" | sort -u)"; real_deps=""; for pkg in $raw_deps; do if apt-cache show "$pkg" 2>/dev/null | grep -q "^Filename:"; then real_deps="$real_deps $pkg"; fi; done; apt-get download $real_deps >/dev/null; dpkg-scanpackages . /dev/null > Packages'
 
 curl -fsSL "https://astral.sh/uv/${UV_VERIFIER_VERSION}/install.sh" \
   -o "$INPUTS/verifier/uv-installer/install.sh"
@@ -181,17 +199,25 @@ curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERIFIER_VERS
   -o "$INPUTS/verifier/uv-installer/uv-${UV_TRIPLE}.tar.gz"
 
 docker run --rm --platform "$PLATFORM" \
-  -v "$INPUTS/verifier/wheels:/out-wheels" \
+  -e "UV_TRIPLE=${UV_TRIPLE}" \
+  -e "PYTHON_VERIFIER_VERSION=${PYTHON_VERIFIER_VERSION}" \
+  -v "$INPUTS/verifier/uv-installer:/in-uv:ro" \
   -v "$INPUTS/verifier/python:/out-python" \
-  "python:${PYTHON_VERIFIER_VERSION}-slim-bookworm" \
-  sh -c 'set -eu; pip download --dest /out-wheels pytest==8.4.1 pytest-json-ctrf==0.3.5 pandas==2.3.3 pyarrow==22.0.0 >/dev/null; tar -czf /out-python/python-3.13.tar.gz -C /usr/local bin/python3.13 lib/python3.13'
+  "$BASE_DEBIAN_IMAGE" \
+  sh -c 'set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates tar gzip >/dev/null; mkdir -p /tmp/uv-bin /tmp/py-standalone; tar -xzf "/in-uv/uv-${UV_TRIPLE}.tar.gz" --strip-components=1 -C /tmp/uv-bin; UV_PYTHON_INSTALL_DIR=/tmp/py-standalone /tmp/uv-bin/uv python install "${PYTHON_VERIFIER_VERSION}"; tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner -cf - -C /tmp/py-standalone . | gzip -n > /out-python/python-3.13.tar.gz'
 
-# 8. Warm offline uv tools (smevals@0.2.0 and harbor@0.30.0) without pulling models.
-uvx smevals@0.2.0 --version >/dev/null
-uvx harbor@0.30.0 --version >/dev/null
-UV_CACHE_ROOT="$(uv cache dir)"
-tar -cf "$INPUTS/uv-tools/smevals-0.2.0.tar" -C "$UV_CACHE_ROOT" .
-tar -cf "$INPUTS/uv-tools/harbor-0.30.0.tar" -C "$UV_CACHE_ROOT" .
+docker run --rm --platform "$PLATFORM" \
+  -v "$INPUTS/verifier/wheels:/out-wheels" \
+  "python:${PYTHON_VERIFIER_VERSION}-slim-bookworm" \
+  sh -c 'set -eu; pip download --dest /out-wheels pytest==8.4.1 pytest-json-ctrf==0.3.5 pandas==2.3.3 pyarrow==22.0.0 >/dev/null'
+
+# 8. Warm offline uv tools (smevals@0.2.0 and harbor@0.30.0) in separate isolated
+#    caches without pulling models or archiving the host ambient uv cache.
+mkdir -p -m 0700 "$TMP_STAGE/uv-smevals" "$TMP_STAGE/uv-harbor"
+UV_CACHE_DIR="$TMP_STAGE/uv-smevals" uvx smevals@0.2.0 --version >/dev/null
+tar -cf "$INPUTS/uv-tools/smevals-0.2.0.tar" -C "$TMP_STAGE/uv-smevals" .
+UV_CACHE_DIR="$TMP_STAGE/uv-harbor" uvx harbor@0.30.0 --version >/dev/null
+tar -cf "$INPUTS/uv-tools/harbor-0.30.0.tar" -C "$TMP_STAGE/uv-harbor" .
 
 # 9. Record observed SHA-256 digests, replay-manifest.json, and resolved stage.v1.json.
 python3 -B - "$INPUTS" "$PLATFORM" "$DOCKER_CONTEXT" "$UV_TRIPLE" <<'PY'
@@ -205,23 +231,6 @@ uv_triple = sys.argv[4]
 
 def sha256_file(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
-
-def hash_tree(root: Path) -> str:
-    entries = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        filenames.sort()
-        for name in dirnames:
-            full = Path(dirpath) / name
-            rel = full.relative_to(root).as_posix()
-            entries.append({"path": rel, "type": "dir", "mode": full.lstat().st_mode & 0o777})
-        for name in filenames:
-            full = Path(dirpath) / name
-            rel = full.relative_to(root).as_posix()
-            data = full.read_bytes()
-            entries.append({"path": rel, "type": "file", "mode": full.lstat().st_mode & 0o777, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
-    entries.sort(key=lambda item: item["path"])
-    return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 def inspect_image(tag: str, archive_rel: str) -> dict:
     raw = json.loads(subprocess.check_output(["docker", "image", "inspect", "--format", "{{json .}}", tag], text=True))
@@ -241,11 +250,11 @@ replay_manifest = {
     "schemaVersion": 1,
     "urls": {
         "https://astral.sh/uv/0.9.5/install.sh": {
-            "path": f"/run/m2/verifier-replay/{install_rel}",
+            "path": "/run/m2/verifier-replay/uv-installer/install.sh",
             "sha256": sha256_file(inputs / install_rel),
         },
         f"https://github.com/astral-sh/uv/releases/download/0.9.5/uv-{uv_triple}.tar.gz": {
-            "path": f"/run/m2/verifier-replay/{uv_dist_rel}",
+            "path": f"/run/m2/verifier-replay/uv-installer/uv-{uv_triple}.tar.gz",
             "sha256": sha256_file(inputs / uv_dist_rel),
         },
     },
@@ -298,7 +307,8 @@ manifest = {
     "runtime": {
         "nodeBinaryPath": "runtime/bin/node",
         "nodeBinarySha256": sha256_file(inputs / "runtime/bin/node"),
-        "workspaceTreeSha256": hash_tree(inputs / "runtime/workspace"),
+        "workspaceArchivePath": "runtime/workspace.tar.gz",
+        "workspaceArchiveSha256": sha256_file(inputs / "runtime/workspace.tar.gz"),
         "innerImage": inner_img,
         "supervisorImage": sup_img,
     },

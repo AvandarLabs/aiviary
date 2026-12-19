@@ -45,6 +45,9 @@ import {
   OUTER_TASK_IDS,
   OUTER_TASKS,
 } from "../schedule/schedule.ts";
+import { createDockerDriver } from "../supervisor/docker.ts";
+import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
+import type { MonotonicClock } from "../supervisor/supervisor.ts";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -54,6 +57,11 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const GIT_SHA_RE = /^[0-9a-f]{40}$/;
 const SEMVER_RE = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[a-z0-9.]{1,24})?$/;
+const FORCED_TIMEOUT_CONTROL_MS = 2_500 as const;
+const LATE_WRITE_PROBE_MS = 350 as const;
+const LATE_WRITE_FILE = "/app/.magpie-l1-late-write" as const;
+const DETACHED_WRITER_CMD =
+  'printf \'{"type":"session","id":"l1-timeout-control"}\\n{"type":"agent_start"}\\n\'; (while true; do printf x >> /app/.magpie-l1-late-write; sleep 0.05; done) & sleep 300';
 
 const SAFE_READ_FLAGS =
   constants.O_RDONLY |
@@ -129,7 +137,8 @@ export const STAGE_MANIFEST_RESOLVED_SCHEMA = z.strictObject({
   runtime: z.strictObject({
     nodeBinaryPath: z.string().min(1),
     nodeBinarySha256: SHA256_SCHEMA,
-    workspaceTreeSha256: SHA256_SCHEMA,
+    workspaceArchivePath: z.string().min(1),
+    workspaceArchiveSha256: SHA256_SCHEMA,
     innerImage: PINNED_IMAGE_SCHEMA,
     supervisorImage: PINNED_IMAGE_SCHEMA,
   }),
@@ -277,6 +286,7 @@ export type StageInputsOptions = {
   runId?: string;
   revision?: string;
   upstream?: URL;
+  uvCacheDir?: string;
   ollamaVersions?: Readonly<OllamaVersionObservation>;
   dockerInspector?: Readonly<DockerStageInspector>;
   taskVerifier?: StagedTaskVerifier;
@@ -614,28 +624,24 @@ type PrepareOuterControlContainerOptions = {
   request: Readonly<VerifierControlRequest>;
 };
 
-/** Copies known-good solution into positive control container and runs it. */
-async function _applyPositiveControlSolution(
+/** Builds positive-control solution copy and solve commands. */
+function _buildPositiveControlCommands(
   containerName: string,
   taskDir: string,
-): Promise<void> {
-  await execFileAsync("docker", [
-    "cp",
-    `${join(taskDir, "solution")}/.`,
-    `${containerName}:/solution/`,
-  ]);
-  await execFileAsync("docker", [
-    "exec",
-    containerName,
-    "sh",
-    "/solution/solve.sh",
-  ]);
+): ReadonlyArray<readonly [string, string[]]> {
+  return [
+    [
+      "docker",
+      ["cp", `${join(taskDir, "solution")}/.`, `${containerName}:/solution/`],
+    ],
+    ["docker", ["exec", containerName, "sh", "/solution/solve.sh"]],
+  ];
 }
 
-/** Starts an offline control container, installs replay bundle, copies tests. */
-async function _prepareOuterControlContainer(
+/** Builds container launch and offline replay install commands. */
+function _buildControlContainerBootstrapCommands(
   options: Readonly<PrepareOuterControlContainerOptions>,
-): Promise<void> {
+): ReadonlyArray<readonly [string, string[]]> {
   const { containerName, request } = options;
   const replayPy = join(
     options.repoRoot,
@@ -644,47 +650,87 @@ async function _prepareOuterControlContainer(
     "outer",
     "replay.py",
   );
-  await execFileAsync("docker", [
-    "run",
-    "-d",
-    "--name",
-    containerName,
-    "--network",
-    "none",
-    request.imageId,
-    "sleep",
-    "300",
-  ]);
-  await execFileAsync("python3", [
-    "-B",
-    replayPy,
-    "install-container",
-    "--stop-confirmed",
-    "--container-id",
-    containerName,
-    "--bundle",
-    join(options.inputsDir, "verifier"),
-  ]);
-  await execFileAsync("docker", [
-    "cp",
-    `${join(request.taskDir, "tests")}/.`,
-    `${containerName}:/tests/`,
-  ]);
-  if (request.mode === "positive") {
-    await _applyPositiveControlSolution(containerName, request.taskDir);
-  }
+  return [
+    [
+      "docker",
+      [
+        "run",
+        "-d",
+        "--name",
+        containerName,
+        "--network",
+        "none",
+        request.imageId,
+        "sleep",
+        "300",
+      ],
+    ],
+    [
+      "python3",
+      [
+        "-B",
+        replayPy,
+        "install-container",
+        "--stop-confirmed",
+        "--container-id",
+        containerName,
+        "--bundle",
+        join(options.inputsDir, "verifier"),
+      ],
+    ],
+  ];
 }
 
-/** Runs unchanged `/tests/test.sh` offline inside the prepared control container. */
-async function _execOuterControlVerifier(
+/**
+ * Builds the ordered setup commands for one offline outer control container,
+ * creating `/tests` and `/solution` before copying task assets into them.
+ *
+ * @param options Container name, repo root, inputs root, and control request.
+ * @returns Ordered list of `[command, argv]` tuples.
+ */
+export function buildOuterControlPrepCommands(
+  options: Readonly<PrepareOuterControlContainerOptions>,
+): ReadonlyArray<readonly [string, string[]]> {
+  const { containerName, request } = options;
+  const prepCommands: Array<readonly [string, string[]]> = [
+    ..._buildControlContainerBootstrapCommands(options),
+    [
+      "docker",
+      ["exec", "-u", "0", containerName, "mkdir", "-p", "/tests", "/solution"],
+    ],
+    [
+      "docker",
+      ["cp", `${join(request.taskDir, "tests")}/.`, `${containerName}:/tests/`],
+    ],
+  ];
+  return request.mode === "positive"
+    ? [
+        ...prepCommands,
+        ..._buildPositiveControlCommands(containerName, request.taskDir),
+      ]
+    : prepCommands;
+}
+
+/**
+ * Builds offline `docker exec` arguments for running unchanged `/tests/test.sh`
+ * with strict `UV_OFFLINE`, `UV_NO_INDEX`, `UV_NO_CONFIG`, and `UV_PYTHON_DOWNLOADS`.
+ *
+ * @param containerName Prepared offline control container ID or name.
+ * @returns Argument vector passed to `docker`.
+ */
+export function buildOuterControlVerifierExecArgs(
   containerName: string,
-): Promise<{ stdout: string; reward: number | null }> {
-  const { stdout } = await execFileAsync("docker", [
+): string[] {
+  return [
     "exec",
     "-e",
     "UV_OFFLINE=1",
     "-e",
     "UV_NO_INDEX=1",
+    "-e",
+    "UV_NO_CONFIG=1",
+    "-e",
+    "UV_PYTHON_DOWNLOADS=never",
     "-e",
     "UV_FIND_LINKS=/run/m2/verifier-replay/wheels",
     "-e",
@@ -694,7 +740,28 @@ async function _execOuterControlVerifier(
     containerName,
     "sh",
     "/tests/test.sh",
-  ]).catch((err: unknown) => {
+  ];
+}
+
+/** Starts an offline control container, installs replay bundle, copies tests. */
+async function _prepareOuterControlContainer(
+  options: Readonly<PrepareOuterControlContainerOptions>,
+): Promise<void> {
+  const commands = buildOuterControlPrepCommands(options);
+  await commands.reduce(async (previous, [command, argv]) => {
+    await previous;
+    await execFileAsync(command, argv);
+  }, Promise.resolve());
+}
+
+/** Runs unchanged `/tests/test.sh` offline inside the prepared control container. */
+async function _execOuterControlVerifier(
+  containerName: string,
+): Promise<{ stdout: string; reward: number | null }> {
+  const { stdout } = await execFileAsync(
+    "docker",
+    buildOuterControlVerifierExecArgs(containerName),
+  ).catch((err: unknown) => {
     return { stdout: String((err as { stdout?: unknown })?.stdout ?? "") };
   });
   const rewardRaw = await execFileAsync("docker", [
@@ -751,41 +818,218 @@ async function _runDefaultOuterControl(options: {
   }
 }
 
+/**
+ * Creates a monotonic clock that caps long slot deadlines to `timeoutMs`
+ * for the L1 forced-timeout detached-writer control.
+ *
+ * @param timeoutMs Maximum delay in milliseconds for forced-timeout timers.
+ * @returns `MonotonicClock` compatible with `runSlot`.
+ */
+export function createForcedTimeoutClock(timeoutMs: number): MonotonicClock {
+  return {
+    nowNs: () => {
+      return process.hrtime.bigint();
+    },
+    setTimer: (delayMs, cb) => {
+      const capped = Math.max(0, Math.min(delayMs, timeoutMs));
+      const handle = setTimeout(cb, capped);
+      handle.unref();
+      return {
+        cancel: () => {
+          clearTimeout(handle);
+        },
+      };
+    },
+  };
+}
+
+/** Minimal Attempt projection checked by `classifyForcedTimeoutControl`. */
+export type ForcedTimeoutControlRow = {
+  valid: boolean;
+  execution: {
+    supervisorTimeout: boolean;
+    nativeTimeout: boolean;
+  };
+  grade: {
+    complete: boolean;
+    timedPass: boolean;
+  };
+};
+
+/**
+ * Classifies the L1 forced-timeout detached-writer Harbor control outcome,
+ * requiring real timeout, valid attempt, zero late writes, and complete grade.
+ *
+ * @param input Attempt outcome and measured post-stop late-write byte delta.
+ * @returns `{ ok: true }` only when all invariants hold.
+ */
+export function classifyForcedTimeoutControl(
+  input: Readonly<{
+    row: Readonly<ForcedTimeoutControlRow>;
+    lateWrites: number;
+  }>,
+): L1ControlVerdict {
+  const timedOut =
+    input.row.execution.supervisorTimeout || input.row.execution.nativeTimeout;
+  if (
+    !timedOut ||
+    !input.row.valid ||
+    input.lateWrites !== 0 ||
+    !input.row.grade.complete ||
+    input.row.grade.timedPass
+  ) {
+    return { ok: false, reason: "staging_failed" };
+  }
+  return { ok: true };
+}
+
+/** Measures byte length of `LATE_WRITE_FILE` inside `containerId`. */
+async function _readLateWriteBytes(containerId: string): Promise<number> {
+  const { stdout } = await execFileAsync("docker", [
+    "exec",
+    containerId,
+    "sh",
+    "-c",
+    `wc -c < "${LATE_WRITE_FILE}" 2>/dev/null || echo 0`,
+  ]);
+  const parsed = Number.parseInt(stdout.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : -1;
+}
+
+/** Wraps Docker driver to launch a real detached writer and check late writes. */
+function _createDetachedWriterControlDriver(
+  baseDriver: Readonly<SupervisorDockerDriver>,
+  probe: { lateWrites: number },
+): SupervisorDockerDriver {
+  return {
+    ...baseDriver,
+    execInWorkerCgroup: (execOpts) => {
+      return baseDriver.execInWorkerCgroup({
+        ...execOpts,
+        argv: ["/bin/sh", "-c", DETACHED_WRITER_CMD],
+      });
+    },
+    killWorkerCgroup: async (containerId, cgroupName, timeoutMs) => {
+      const result = await baseDriver.killWorkerCgroup(
+        containerId,
+        cgroupName,
+        timeoutMs,
+      );
+      if (!result.confirmed) {
+        return result;
+      }
+      const beforeBytes = await _readLateWriteBytes(containerId);
+      await new Promise<void>((resolveWait) => {
+        setTimeout(resolveWait, LATE_WRITE_PROBE_MS);
+      });
+      const afterBytes = await _readLateWriteBytes(containerId);
+      probe.lateWrites =
+        beforeBytes < 0 || afterBytes < 0 ? -1 : afterBytes - beforeBytes;
+      await execFileAsync("docker", [
+        "exec",
+        containerId,
+        "rm",
+        "-f",
+        LATE_WRITE_FILE,
+      ]).catch(() => {});
+      return result;
+    },
+  };
+}
+
+/** Prepares offline Harbor `uvCacheDir` from explicit override or staged tar. */
+async function _prepareOfflineHarborUvCache(
+  workRoot: string,
+  inputsDir: string,
+  manifest: Readonly<StageManifest>,
+  overrideDir?: string,
+): Promise<string> {
+  if (overrideDir !== undefined) {
+    return overrideDir;
+  }
+  const cacheDir = join(workRoot, "harbor-uv-cache");
+  await mkdir(cacheDir, { mode: 0o700 });
+  const archivePath = join(
+    inputsDir,
+    ...manifest.uvTools.harbor.file.split("/"),
+  );
+  await execFileAsync("tar", ["-xf", archivePath, "-C", cacheDir]);
+  return cacheDir;
+}
+
+/** Resolves the first scheduled outer slot for L1 forced-timeout verification. */
+async function _firstScheduledOuterSlot(repoRoot: string) {
+  const baseline = await verifyBaseline(repoRoot);
+  return buildSchedule(baseline.commonId, { root: repoRoot }).find((item) => {
+    return item.tier === "outer";
+  });
+}
+
+type RunForcedTimeoutInnerOptions = {
+  repoRoot: string;
+  inputsDir: string;
+  manifest: Readonly<StageManifest>;
+  workRoot: string;
+  uvCacheDir?: string;
+  upstream?: URL;
+  probe: { lateWrites: number };
+};
+
+/** Executes the short-deadline detached-writer outer trial inside `workRoot`. */
+async function _execForcedTimeoutControlTrial(
+  options: Readonly<RunForcedTimeoutInnerOptions>,
+): Promise<L1ControlVerdict> {
+  const outerSlot = await _firstScheduledOuterSlot(options.repoRoot);
+  if (outerSlot === undefined) {
+    return { ok: false, reason: "staging_failed" };
+  }
+  const jobsDir = join(options.workRoot, "jobs");
+  await mkdir(jobsDir, { mode: 0o700 });
+  const uvCacheDir = await _prepareOfflineHarborUvCache(
+    options.workRoot,
+    options.inputsDir,
+    options.manifest,
+    options.uvCacheDir,
+  );
+  const { inputsDir, manifest, repoRoot, upstream, probe } = options;
+  const row = await runOuter({
+    slot: outerSlot,
+    taskDir: join(inputsDir, "tasks", outerSlot.task),
+    jobs: jobsDir,
+    repoRoot,
+    uvCacheDir,
+    taskImage: manifest.tasks["constraints-scheduling"].image.imageId,
+    supervisorImage: manifest.runtime.supervisorImage.imageId,
+    stagedRuntime: join(inputsDir, "runtime", "workspace"),
+    stagedNode: join(inputsDir, "runtime", "bin"),
+    verifierReplayBundleDir: join(inputsDir, "verifier"),
+    slotOptions: {
+      clock: createForcedTimeoutClock(FORCED_TIMEOUT_CONTROL_MS),
+      driver: _createDetachedWriterControlDriver(createDockerDriver(), probe),
+      upstream,
+    },
+  });
+  return classifyForcedTimeoutControl({ row, lateWrites: probe.lateWrites });
+}
+
 /** Runs the forced-timeout detached-writer Harbor control through real Harbor. */
 async function _runDefaultForcedTimeoutControl(options: {
   repoRoot: string;
   inputsDir: string;
   manifest: Readonly<StageManifest>;
+  uvCacheDir?: string;
+  upstream?: URL;
 }): Promise<L1ControlVerdict> {
   const workRoot = await realpath(
     await mkdtemp(join(tmpdir(), "magpie-l1-timeout-")),
   );
+  const probe = { lateWrites: -1 };
   try {
-    const baseline = await verifyBaseline(options.repoRoot);
-    const outerSlot = buildSchedule(baseline.commonId, {
-      root: options.repoRoot,
-    }).find((item) => {
-      return item.tier === "outer";
+    return await _execForcedTimeoutControlTrial({
+      ...options,
+      workRoot,
+      probe,
     });
-    if (outerSlot === undefined) {
-      return { ok: false, reason: "staging_failed" };
-    }
-    const jobsDir = join(workRoot, "jobs");
-    await mkdir(jobsDir, { mode: 0o700 });
-    const row = await runOuter({
-      slot: outerSlot,
-      taskDir: join(options.inputsDir, "tasks", outerSlot.task),
-      jobs: jobsDir,
-      repoRoot: options.repoRoot,
-      taskImage: options.manifest.tasks["constraints-scheduling"].image.imageId,
-      supervisorImage: options.manifest.runtime.supervisorImage.imageId,
-      stagedRuntime: join(options.inputsDir, "runtime", "workspace"),
-      stagedNode: join(options.inputsDir, "runtime", "bin"),
-      verifierReplayBundleDir: join(options.inputsDir, "verifier"),
-    });
-    return row.grade.complete && !row.grade.timedPass
-      ? { ok: true }
-      : { ok: false, reason: "staging_failed" };
   } catch {
     return { ok: false, reason: "staging_failed" };
   } finally {
@@ -878,18 +1122,20 @@ async function _verifyStagedDependencies(
   manifest: Readonly<StageManifest>,
   inspector: Readonly<DockerStageInspector>,
 ): Promise<void> {
-  await _verifyPinnedFile(
-    inputsDir,
-    manifest.runtime.nodeBinaryPath,
-    manifest.runtime.nodeBinarySha256,
-    "Linux node binary",
-  );
-  const wsTree = await hashDirectoryTree(
-    join(inputsDir, "runtime", "workspace"),
-  );
-  if (wsTree.treeHash !== manifest.runtime.workspaceTreeSha256) {
-    throw new Error("Staged Linux runtime workspace tree hash drifted.");
-  }
+  await Promise.all([
+    _verifyPinnedFile(
+      inputsDir,
+      manifest.runtime.nodeBinaryPath,
+      manifest.runtime.nodeBinarySha256,
+      "Linux node binary",
+    ),
+    _verifyPinnedFile(
+      inputsDir,
+      manifest.runtime.workspaceArchivePath,
+      manifest.runtime.workspaceArchiveSha256,
+      "Linux workspace archive",
+    ),
+  ]);
   const depFiles = _collectPinnedDepFiles(manifest);
   await Promise.all(
     depFiles.map(([file, hash, label]) => {
@@ -1037,19 +1283,20 @@ type RunL1SuiteControlsOptions = {
   repoRoot: string;
   inputsDir: string;
   manifest: Readonly<StageManifest>;
+  uvCacheDir?: string;
+  upstream?: URL;
   overrides?: Partial<StageL1SuiteControls>;
 };
 
-/** Runs all required L1 suite controls (inner, Harbor unittest, forced timeout). */
-async function _runRequiredL1SuiteControls(
+/** Resolves the three required L1 suite control callbacks. */
+function _resolveL1SuiteChecks(
   options: Readonly<RunL1SuiteControlsOptions>,
-): Promise<void> {
-  const checks: ReadonlyArray<
-    readonly [string, () => Promise<L1ControlVerdict>]
-  > = [
+): ReadonlyArray<readonly [string, () => Promise<L1ControlVerdict>]> {
+  const overrides = options.overrides;
+  return [
     [
       "inner offline controls",
-      options.overrides?.runInnerControls ??
+      overrides?.runInnerControls ??
         (() => {
           return _runDefaultInnerControls({
             repoRoot: options.repoRoot,
@@ -1060,23 +1307,32 @@ async function _runRequiredL1SuiteControls(
     ],
     [
       "Harbor adapter tests",
-      options.overrides?.runHarborAdapterTests ??
+      overrides?.runHarborAdapterTests ??
         (() => {
           return _runDefaultHarborAdapterTests(options.repoRoot);
         }),
     ],
     [
       "forced-timeout Harbor control",
-      options.overrides?.runForcedTimeoutControl ??
+      overrides?.runForcedTimeoutControl ??
         (() => {
           return _runDefaultForcedTimeoutControl({
             repoRoot: options.repoRoot,
             inputsDir: options.inputsDir,
             manifest: options.manifest,
+            uvCacheDir: options.uvCacheDir,
+            upstream: options.upstream,
           });
         }),
     ],
   ];
+}
+
+/** Runs all required L1 suite controls (inner, Harbor unittest, forced timeout). */
+async function _runRequiredL1SuiteControls(
+  options: Readonly<RunL1SuiteControlsOptions>,
+): Promise<void> {
+  const checks = _resolveL1SuiteChecks(options);
   await checks.reduce(async (previous, [label, runCheck]) => {
     await previous;
     const verdict = await runCheck();
@@ -1084,6 +1340,36 @@ async function _runRequiredL1SuiteControls(
       throw new Error(`L1 ${label} failed (${verdict.reason}).`);
     }
   }, Promise.resolve());
+}
+
+/**
+ * Parses `ollama --version` output, handling both single-line and two-line
+ * `Warning: client version is X` formats, into validated server/client semvers.
+ *
+ * @param stdout Raw UTF-8 stdout from `ollama --version`.
+ * @param apiServerVersion Optional server semver observed via `/api/version`.
+ * @returns Validated `{ server, client }` semver pair.
+ */
+export function parseOllamaVersionOutput(
+  stdout: string,
+  apiServerVersion?: string,
+): OllamaVersionObservation {
+  const serverMatch =
+    /ollama version is\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?)/i.exec(
+      stdout,
+    );
+  const clientMatch =
+    /client version is\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?)/i.exec(
+      stdout,
+    );
+  const serverRaw = apiServerVersion ?? serverMatch?.[1];
+  if (serverRaw === undefined) {
+    throw new Error("Unable to parse local ollama server version.");
+  }
+  const server = z.string().regex(SEMVER_RE).parse(serverRaw);
+  const clientRaw = clientMatch?.[1] ?? serverMatch?.[1] ?? server;
+  const client = z.string().regex(SEMVER_RE).parse(clientRaw);
+  return { server, client };
 }
 
 /** Observes actual local Ollama server and client semver versions. */
@@ -1108,13 +1394,9 @@ async function _observeOllamaVersions(
     throw new Error(`Local Ollama /api/version returned HTTP ${res.status}.`);
   }
   const body = (await res.json()) as { version?: unknown };
-  const server = z.string().regex(SEMVER_RE).parse(body.version);
+  const apiServer = z.string().regex(SEMVER_RE).parse(body.version);
   const { stdout } = await execFileAsync("ollama", ["--version"]);
-  const clientMatch = /([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?)/.exec(stdout);
-  if (clientMatch === null) {
-    throw new Error("Unable to parse local ollama client version.");
-  }
-  return { server, client: clientMatch[1] ?? server };
+  return parseOllamaVersionOutput(stdout, apiServer);
 }
 
 /** Computes clean input manifest hashes from the repository for `Campaign`. */
@@ -1357,6 +1639,8 @@ async function _verifyAllStageAssetsAndControls(
     repoRoot,
     inputsDir: canonicalInputs,
     manifest,
+    uvCacheDir: stageOptions.uvCacheDir,
+    upstream: stageOptions.upstream,
     overrides: stageOptions.suiteControls,
   });
   return hostInfo;

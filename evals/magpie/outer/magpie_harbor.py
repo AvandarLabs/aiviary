@@ -24,6 +24,18 @@ CONTROL_TOKEN_ENV = "MAGPIE_OUTER_CONTROL_TOKEN"
 INSTRUCTION_SHA_ENV = "MAGPIE_OUTER_INSTRUCTION_SHA256"
 
 
+class MagpieStopUnconfirmedError(RuntimeError):
+    """Raised when the host supervisor cannot confirm worker shutdown before grading."""
+
+
+class MagpieDispatchError(RuntimeError):
+    """Raised when the host supervisor rejects outer trial setup or dispatch."""
+
+
+class MagpieInstructionMismatchError(ValueError):
+    """Raised when Harbor instruction bytes diverge from the pinned task SHA-256."""
+
+
 class MagpieAgent(BaseAgent):
     """Bridges one Harbor outer trial to the host-side Magpie M2 supervisor."""
 
@@ -73,7 +85,7 @@ class MagpieAgent(BaseAgent):
             raw = await reader.read(2 * 1024 * 1024)
             reply = json.loads(raw.decode("utf-8"))
             if not isinstance(reply, dict):
-                raise RuntimeError("Invalid control reply from host supervisor.")
+                raise MagpieDispatchError("Invalid control reply from host supervisor.")
             return reply
         finally:
             writer.close()
@@ -87,15 +99,15 @@ class MagpieAgent(BaseAgent):
         stdout = getattr(result, "stdout", "") or ""
         return_code = getattr(result, "return_code", 1)
         if return_code != 0:
-            raise RuntimeError("Failed to resolve task container ID during setup.")
+            raise MagpieDispatchError("Failed to resolve task container ID during setup.")
         container_id = stdout.strip().splitlines()[0].strip() if stdout.strip() else ""
         if not CONTAINER_ID_RE.match(container_id):
-            raise RuntimeError(f"Invalid resolved task container ID: {container_id!r}")
+            raise MagpieDispatchError(f"Invalid resolved task container ID: {container_id!r}")
         return container_id
 
     async def setup(self, environment: BaseEnvironment) -> None:
         if self._setup_done:
-            raise RuntimeError("Duplicate MagpieAgent.setup() invocation rejected.")
+            raise MagpieDispatchError("Duplicate MagpieAgent.setup() invocation rejected.")
         container_id = await self._resolve_container_id(environment)
         reply = await self._send_control(
             {
@@ -107,7 +119,7 @@ class MagpieAgent(BaseAgent):
             }
         )
         if not reply.get("accepted"):
-            raise RuntimeError(
+            raise MagpieDispatchError(
                 f"Supervisor rejected trial setup: {reply.get('reason', 'unknown')}"
             )
         self._container_id = container_id
@@ -136,13 +148,13 @@ class MagpieAgent(BaseAgent):
         context: AgentContext,
     ) -> None:
         if not self._setup_done or self._container_id is None:
-            raise RuntimeError("MagpieAgent.run() called before completed setup().")
+            raise MagpieDispatchError("MagpieAgent.run() called before completed setup().")
         if self._dispatched:
-            raise RuntimeError("Duplicate MagpieAgent.run() dispatch rejected.")
+            raise MagpieDispatchError("Duplicate MagpieAgent.run() dispatch rejected.")
         start_ns = time.monotonic_ns()
         actual_sha = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
         if actual_sha != self._expected_instruction_sha256:
-            raise ValueError(
+            raise MagpieInstructionMismatchError(
                 "Harbor instruction bytes did not match pinned stripped instruction SHA-256."
             )
         self._dispatched = True
@@ -161,14 +173,17 @@ class MagpieAgent(BaseAgent):
         except asyncio.CancelledError:
             cancel_reply = await asyncio.shield(self._notify_cancel_shielded())
             if cancel_reply is None or not cancel_reply.get("accepted"):
-                raise RuntimeError(
+                raise MagpieStopUnconfirmedError(
                     "Supervisor could not confirm shutdown on cancellation (stop_unconfirmed)."
                 )
             raise
         if not reply.get("accepted"):
-            raise RuntimeError(
-                f"Supervisor rejected trial dispatch: {reply.get('reason', 'unknown')}"
-            )
+            reason = str(reply.get("reason", "unknown"))
+            if reason == "stop_unconfirmed":
+                raise MagpieStopUnconfirmedError(
+                    "Supervisor could not confirm shutdown before verification (stop_unconfirmed)."
+                )
+            raise MagpieDispatchError(f"Supervisor rejected trial dispatch: {reason}")
         context.metadata = {
             "arm": self._arm,
             "status": str(reply.get("status", "unknown")),

@@ -4,6 +4,19 @@ n_concurrent_trials: 1
 timeout_multiplier: 1.0
 retry:
   max_retries: 0
+override_error_policy:
+  MagpieStopUnconfirmedError:
+    should_retry: false
+    should_grade: false
+    has_valid_reward: false
+  MagpieDispatchError:
+    should_retry: false
+    should_grade: false
+    has_valid_reward: false
+  MagpieInstructionMismatchError:
+    should_retry: false
+    should_grade: false
+    has_valid_reward: false
 environment:
   type: docker
   force_build: false

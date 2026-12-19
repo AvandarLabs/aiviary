@@ -24,7 +24,11 @@ import {
   createDockerDriver,
   WORKER_CGROUP_NAME,
 } from "./docker.ts";
-import type { SupervisorDockerDriver, WorkerExitSignal } from "./docker.ts";
+import type {
+  ContainerIsolationProfile,
+  SupervisorDockerDriver,
+  WorkerExitSignal,
+} from "./docker.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
@@ -96,11 +100,13 @@ export type RunSlotOptions = {
   previouslyWarm?: boolean;
   cgroupName?: string;
   expectedImageDigest?: string;
+  isolationProfile?: ContainerIsolationProfile;
   drainTimeoutMs?: number;
   stopConfirmTimeoutMs?: number;
   repoRoot?: string;
   skipBaselineVerify?: boolean;
   validateInitialRequest?: (request: unknown) => void;
+  onRelayReady?: (relay: Readonly<Relay>) => void;
 };
 
 /** Result returned by `runSlot` once stop confirmation and drain complete. */
@@ -605,7 +611,12 @@ async function _preflightSlot(options: {
     await verifyBaseline(runOptions.repoRoot ?? DEFAULT_REPO_ROOT);
   }
   const inspection = await driver.inspectContainer(runOptions.containerId);
-  assertContainerIsolation(inspection, runOptions.expectedImageDigest);
+  const profile =
+    runOptions.isolationProfile ??
+    (runOptions.slot.tier === "outer" ? "harbor-main" : "inner");
+  assertContainerIsolation(inspection, runOptions.expectedImageDigest, {
+    profile,
+  });
   await driver.verifyWorkerCgroup(runOptions.containerId, cgroupName);
   const ollamaClient =
     runOptions.ollamaClient ?? (await _createLocalOllamaClient(upstream));
@@ -782,6 +793,7 @@ async function _executeLockedSlot(
     drainTimeoutMs: rt.drainTimeoutMs,
     meter,
   });
+  options.onRelayReady?.(relay);
   return _runSlotWithRelay({
     runOptions: options,
     slot,

@@ -495,15 +495,18 @@ describe("inner smevals driver and runner reconciliation", () => {
       expect((runnerStat.mode & 0o111) !== 0).toBe(true);
     }
 
-    // 2. Validate sterile tooling env excludes credentials and pins UV_OFFLINE=1.
+    // 2. Validate sterile tooling env excludes credentials, pins UV_OFFLINE=1,
+    // and forwards MAGPIE_STAGED_NODE when configured.
     const toolEnv = buildSmevalsToolEnv({
       emptyHome: "/tmp/empty-home",
       uvCacheDir: "/tmp/uv-cache",
       path: "/opt/m2/bin:/usr/bin:/bin",
+      stagedNode: "/tmp/inputs/runtime/bin",
     });
     expect(toolEnv.UV_OFFLINE).toBe("1");
     expect(toolEnv.HOME).toBe("/tmp/empty-home");
     expect(toolEnv.UV_CACHE_DIR).toBe("/tmp/uv-cache");
+    expect(toolEnv.MAGPIE_STAGED_NODE).toBe("/tmp/inputs/runtime/bin");
     expect(toolEnv.OPENAI_API_KEY).toBeUndefined();
     expect(toolEnv.ANTHROPIC_API_KEY).toBeUndefined();
 

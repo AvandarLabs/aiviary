@@ -193,10 +193,28 @@ def install_grading_replay_into_container(
     """Copy sealed offline apt/curl/uv/wheel replay bundle into a stopped container."""
     if not stop_confirmed:
         raise ValueError("Refusing to install replay bundle before confirmed worker stop.")
+    st = os.lstat(bundle_dir)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("Replay bundle_dir must be a regular non-symlink directory.")
+    if bundle_dir.resolve() != bundle_dir:
+        raise ValueError("Replay bundle_dir must not traverse symlinks.")
     target = "/run/m2/verifier-replay"
     replay_src = Path(__file__).resolve()
     subprocess.run(
-        ["docker", "exec", "-u", "0", container_id, "mkdir", "-p", "-m", "0755", target],
+        [
+            "docker",
+            "exec",
+            "-u",
+            "0",
+            container_id,
+            "mkdir",
+            "-p",
+            "-m",
+            "0755",
+            target,
+            f"{target}/uv-cache",
+            f"{target}/python",
+        ],
         check=True,
     )
     subprocess.run(
@@ -209,6 +227,8 @@ def install_grading_replay_into_container(
     )
     setup_cmd = (
         f'chmod 0755 "{target}/replay.py" && '
+        f'if [ -f "{target}/python/python-3.13.tar.gz" ]; then '
+        f'tar -xzf "{target}/python/python-3.13.tar.gz" -C "{target}/python"; fi && '
         'rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources && '
         f'printf "deb [trusted=yes] file://{target}/apt ./\\n" > /etc/apt/sources.list && '
         'printf "#!/bin/sh\\nexec python3 -B /run/m2/verifier-replay/replay.py curl-shim '

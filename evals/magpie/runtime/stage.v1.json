@@ -30,7 +30,8 @@
     "nodeBinarySha256": {
       "status": "unresolved"
     },
-    "workspaceTreeSha256": {
+    "workspaceArchivePath": "runtime/workspace.tar.gz",
+    "workspaceArchiveSha256": {
       "status": "unresolved"
     },
     "innerImage": {

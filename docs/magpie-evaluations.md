@@ -304,7 +304,8 @@ slot per invocation:
 - **Parent telemetry and immutable record reconciliation (`runInner`):** Runs
   `uvx --offline smevals@0.2.0 run evals/magpie/inner -c "$arm" -t "$task" -g default --runs-dir "$runs"`
   in a sterile tooling environment (empty `HOME`, `UV_OFFLINE=1`, explicit
-  `UV_CACHE_DIR`, controlled `PATH`, zero credentials). Stages only public
+  `UV_CACHE_DIR`, optional `MAGPIE_STAGED_NODE`, controlled `PATH`, zero
+  credentials). Stages only public
   fixture bytes, collects counters via Task 15 (`runSlot`) independently in
   parent memory, snapshots the stopped tree via Task 17 (`snapshotFixture`),
   and parses both `run.yaml` and `grades/default/grade.yaml` even on nonzero
@@ -328,19 +329,23 @@ slot per invocation:
 from strictly offline L1 verification:
 
 - **Preparation vs offline staging (`prepare.sh`, `stage.v1.json`,
-  `stageInputs`):** `prepare.sh` materializes only the three allowlisted
+  `stageInputs`):** `prepare.sh` verifies `$INPUTS` lies outside every Git
+  repository before creating it, then materializes only the three allowlisted
   Terminal-Bench 2.1 entries (`constraints-scheduling`,
   `log-summary-date-ranges`, `multi-source-data-merger`) by exact Harbor
   content digest, the read-only Linux runtime (Node `26.15.0`, pnpm `10.30.3`,
-  `SKIP_SKILLS_INSTALL=1`, workspace links outside `node_modules`), inner and
-  supervisor images, offline uv tools (`smevals@0.2.0`, `harbor@0.30.0`), and
-  grading-only verifier assets without mounting developer checkouts, personal
-  homes, Docker sockets, solutions, or hidden inputs into worker mounts. The
-  checked-in `stage.v1.json` ships with explicit `status: "unresolved"` markers
-  until observed hashes are generated from verified local assets;
-  `stageInputs()` never acquires network assets and fails closed whenever any
-  pin is unresolved or mismatched, while remaining testable against synthetic
-  manifests.
+  `SKIP_SKILLS_INSTALL=1`, archived into deterministic
+  `runtime/workspace.tar.gz` so `stageInputs()` verifies the tarball SHA-256
+  without walking pnpm `node_modules` symlinks), inner and supervisor images,
+  isolated offline uv tool caches (`smevals@0.2.0`, `harbor@0.30.0`), and
+  grading-only verifier assets (filtering virtual apt packages via `apt-cache`
+  and packaging standalone Python `3.13` via `uv python install`) without
+  mounting developer checkouts, personal homes, Docker sockets, solutions, or
+  hidden inputs into worker mounts. The checked-in `stage.v1.json` ships with
+  explicit `status: "unresolved"` markers until observed hashes are generated
+  from verified local assets; `stageInputs()` never acquires network assets and
+  fails closed whenever any pin is unresolved or mismatched, while remaining
+  testable against synthetic manifests.
 - **Task digest verification (`verify_task.py`):** Calls
   `harbor.publisher.packager.Packager.compute_content_hash(path)` and prefixes
   the hex digest with `sha256:` exactly once, alongside unfollowed SHA-256
@@ -353,12 +358,15 @@ from strictly offline L1 verification:
   `UV_OFFLINE=1`, `UV_NO_INDEX=1`, and `UV_FIND_LINKS` only after confirmed
   worker stop (`--stop-confirmed`). The grading `curl-shim` supports the flags
   used by `uv`'s `install.sh` (`--proto =https`, `--tlsv1.2`, `--retry`, etc.)
-  and routes only exact pinned URLs to SHA-256-verified local bytes, preserving
-  failure statuses and rejecting every uncached URL. `stageInputs()` executes
-  all required L1 controls (inner positive/negative controls, outer
-  positive/negative controls, `test_magpie_harbor.py`, and the forced-timeout
-  detached-writer Harbor control) and observes local Ollama server/client
-  versions before marking `gates.L1 = "passed"`.
+  and routes only exact pinned URLs to SHA-256-verified local bytes under
+  `/run/m2/verifier-replay/`, preserving failure statuses and rejecting every
+  uncached URL. `stageInputs()` executes all required L1 controls (inner
+  positive/negative controls, outer positive/negative controls with
+  `UV_PYTHON_DOWNLOADS=never` and `UV_NO_CONFIG=1`, `test_magpie_harbor.py`,
+  and the short-deadline forced-timeout detached-writer Harbor control asserting
+  `timeout === true`, `valid === true`, `lateWrites === 0`, and
+  `grade.complete === true`) and parses local Ollama server/client versions
+  before marking `gates.L1 = "passed"`.
 - **Recovery commands for missing tasks or images:**
 
 ```sh
@@ -378,19 +386,25 @@ in-container control paths:
 - **Sealed local job and Compose pins (`job.yaml`, `compose.yaml`,
   `verifyOuterJobConfig`):** Pins Harbor `schema_version: 2`, `n_samples: 1`,
   `n_concurrent_trials: 1`, `timeout_multiplier: 1.0`, `retry.max_retries: 0`,
+  `override_error_policy` setting `should_grade: false`, `should_retry: false`,
+  and `has_valid_reward: false` for `MagpieStopUnconfirmedError`,
+  `MagpieDispatchError`, and `MagpieInstructionMismatchError`,
   `environment.force_build: false`, `verifier.disable: false`, offline
-  `verifier.env` (`UV_OFFLINE=1`, `UV_NO_INDEX=1`, `UV_FIND_LINKS`,
-  `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `MAGPIE_REPLAY_MANIFEST`), and
+  `verifier.env` (`UV_OFFLINE=1`, `UV_NO_INDEX=1`, `UV_NO_CONFIG=1`,
+  `UV_PYTHON_DOWNLOADS=never`, `UV_FIND_LINKS`, `UV_CACHE_DIR`,
+  `UV_PYTHON_INSTALL_DIR`, `MAGPIE_REPLAY_MANIFEST`), and
   `environment.extra_docker_compose: ["./compose.yaml"]` (verified to resolve
   to `composePath`). `compose.yaml` configures `main` with digest-pinned
   `${MAGPIE_TASK_IMAGE}`, `pull_policy: never`, `network_mode: none`,
-  `working_dir: /app`, `privileged: false`, local logging, read-only
-  `/opt/m2/workspace` and `/opt/m2/bin`, and `0700` tmpfs `/run/m2/home` owned
-  by `10001:10001` without blocking Harbor's `Verifier.verify()` default user;
-  a companion `forwarder` service (`network_mode: "service:main"`,
-  `user: "10002:10002"`, `read_only: true`, `cap_drop: ["ALL"]`,
-  `no-new-privileges:true`) binds container `127.0.0.1:11434` to
-  `/run/m2/relay/slot.sock`.
+  `working_dir: /app`, `privileged: false`, `no-new-privileges:true`, local
+  logging, read-only `/opt/m2/workspace` and `/opt/m2/bin`, and `0700` tmpfs
+  `/run/m2/home` owned by `10001:10001` (matching `assertContainerIsolation`
+  under the `"harbor-main"` profile without blocking Harbor's
+  `Verifier.verify()` default user); a companion `forwarder` service
+  (`network_mode: "service:main"`, `user: "10002:10002"`, `read_only: true`,
+  `cap_drop: ["ALL"]`, `no-new-privileges:true`) bind-mounts the per-slot host
+  `${MAGPIE_SLOT_RELAY_DIR}` to `/run/m2/relay` and runs `forwarder.ts` via
+  `--socket /run/m2/relay/slot.sock --host 127.0.0.1 --port 11434`.
 - **Harbor `BaseAgent` adapter (`magpie_harbor.py`):** Subclasses
   `harbor.agents.base.BaseAgent` (`name() == "magpie-harbor"`,
   `version() == "0.1.0"`, keyword `arm` allowlisted to `bare-pi` or
@@ -399,10 +413,12 @@ in-container control paths:
   `run()` captures monotonic `start_ns` at entry, verifies Harbor's
   canary-stripped `instruction` against `strip_canary(instruction.md)` SHA-256
   while the supervisor pins and feeds raw `instruction.md` bytes, gates
-  verifier access and replay bundle installation strictly on `stopConfirmed`,
-  and on `asyncio.CancelledError` notifies the supervisor inside
-  `asyncio.shield()` to revoke the relay, await drain and stop confirmation,
-  and raise if shutdown is unconfirmed.
+  verifier access and serialized replay bundle installation strictly on
+  `stopConfirmed`, and on `asyncio.CancelledError` notifies the supervisor
+  inside `asyncio.shield()` to revoke the live relay, invoke `cancelSlot`
+  unconditionally, await drain and stop confirmation, and raise
+  `MagpieStopUnconfirmedError` (skipping `Verifier.verify()` via
+  `override_error_policy`) if shutdown is unconfirmed.
 - **Native trial reader and timeout diagnostic rule (`runOuter`):** Executes
   `uvx --offline harbor@0.30.0 run` into a fresh `<jobs>/<jobName>` directory
   with `PYTHONPATH` restricted to `evals/magpie/outer`, requires exactly one
