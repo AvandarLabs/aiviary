@@ -4,6 +4,12 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+catalogs:
+  default:
+    zod:
+      specifier: 4.1.12
+      version: 4.1.12
+
 importers:
 
   .:
@@ -53,13 +59,16 @@ importers:
         version: 1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1)(zod@4.1.12)
       '@sting8k/pi-vcc':
         specifier: 0.13.1
-        version: 0.13.1(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1)(zod@4.1.12))(typebox@1.3.27)
+        version: 0.13.1(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1))(typebox@1.3.27)
 
   packages/core:
     dependencies:
       '@earendil-works/pi-coding-agent':
         specifier: 1.8.0
         version: 1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1)(zod@4.1.12)
+      zod:
+        specifier: 'catalog:'
+        version: 4.1.12
 
 packages:
 
@@ -2079,7 +2088,7 @@ snapshots:
 
   '@standard-schema/spec@1.1.0': {}
 
-  '@sting8k/pi-vcc@0.13.1(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1)(zod@4.1.12))(typebox@1.3.27)':
+  '@sting8k/pi-vcc@0.13.1(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1))(typebox@1.3.27)':
     dependencies:
       '@earendil-works/pi-coding-agent': 1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1)(zod@4.1.12)
       typebox: 1.3.27
@@ -2659,5 +2668,4 @@ snapshots:
 
   yaml@2.9.0: {}
 
-  zod@4.1.12:
-    optional: true
+  zod@4.1.12: {}

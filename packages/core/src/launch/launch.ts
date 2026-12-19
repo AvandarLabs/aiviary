@@ -1,11 +1,13 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { constants, homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BRAND_ENV_VAR_NAME, brandToEnvValue } from "../brand/brand.ts";
 import type { BirdBrand } from "../brand/brand.ts";
 import type { BirdSkillPolicy } from "../home/home.ts";
+import type { PinnedPi } from "../pinnedPi/pinnedPi.ts";
 
 /** The pi package every bird runs on. */
 export const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
@@ -215,12 +217,8 @@ export function buildPiEnv(options: {
 /** Where the copy of pi this package depends on is, and which version. */
 export type PiPackage = { cliPath: string; version: string };
 
-/**
- * Finds the copy of pi this package depends on.
- *
- * @returns The absolute path of pi's CLI script, and pi's version.
- */
-export function resolvePiPackage(): PiPackage {
+/** Locates pi's package root, CLI path, and declared version from core. */
+function _findPiPackage(): PiPackage & { root: string } {
   const entry = fileURLToPath(import.meta.resolve(PI_PACKAGE_NAME));
   let dir = dirname(entry);
   while (dir !== dirname(dir)) {
@@ -233,6 +231,7 @@ export function resolvePiPackage(): PiPackage {
       };
       if (manifest.name === PI_PACKAGE_NAME && manifest.bin?.["pi"]) {
         return {
+          root: dir,
           cliPath: join(dir, manifest.bin["pi"]),
           version: manifest.version ?? "unknown",
         };
@@ -241,6 +240,84 @@ export function resolvePiPackage(): PiPackage {
     dir = dirname(dir);
   }
   throw new Error(`could not find the ${PI_PACKAGE_NAME} package`);
+}
+
+/**
+ * Finds the copy of pi this package depends on.
+ *
+ * @returns The absolute path of pi's CLI script, and pi's version.
+ */
+export function resolvePiPackage(): PiPackage {
+  const { cliPath, version } = _findPiPackage();
+  return { cliPath, version };
+}
+
+/**
+ * Finds the directory containing the `package.json` of core's pi dependency.
+ *
+ * @returns The resolved package root directory before symlink canonicalization.
+ */
+export function resolvePiPackageRoot(): string {
+  return _findPiPackage().root;
+}
+
+/** Options for invoking a verified pinned pi distribution directly. */
+export type PinnedPiRunOptions = {
+  pi: Readonly<PinnedPi>;
+  args: readonly string[];
+  env: Readonly<Record<string, string | undefined>>;
+  cwd?: string;
+  stdio?: "inherit" | "ignore";
+};
+
+/**
+ * Runs a verified pinned pi binary using the canonical Node executable and
+ * verified real CLI path, without a shell or PATH lookup.
+ *
+ * @param options Verified pi metadata, argv array, environment, and cwd.
+ * @returns The child process exit code, or `128 + signal` on signal exit.
+ */
+export async function runPinnedPi(
+  options: Readonly<PinnedPiRunOptions>,
+): Promise<number> {
+  const { pi, args, env, cwd, stdio = "inherit" } = options;
+  if (
+    pi.version !== "1.8.0" ||
+    !isAbsolute(pi.root) ||
+    !isAbsolute(pi.cliPath)
+  ) {
+    throw new Error(
+      "Refusing to run unverified or non-absolute pinned pi path.",
+    );
+  }
+  const [execPath, realRoot, realCliPath] = await Promise.all([
+    realpath(process.execPath),
+    realpath(pi.root),
+    realpath(pi.cliPath),
+  ]);
+  const expectedCliPath = join(realRoot, "dist", "bundle", "cli.js");
+  if (
+    !isAbsolute(execPath) ||
+    realRoot !== pi.root ||
+    realCliPath !== pi.cliPath ||
+    realCliPath !== expectedCliPath
+  ) {
+    throw new Error(
+      "Pinned pi executable path does not match its verified real path.",
+    );
+  }
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(execPath, [realCliPath, ...args], {
+      stdio,
+      env,
+      cwd,
+      shell: false,
+    });
+    child.on("error", reject);
+    child.on("exit", (code, signal) => {
+      resolvePromise(signal ? signalToExitCode(signal) : (code ?? 0));
+    });
+  });
 }
 
 /**
@@ -265,12 +342,12 @@ export function runPi(options: {
     );
     child.on("error", reject);
     child.on("exit", (code, signal) => {
-      resolvePromise(signal ? 128 + _signalNumber(signal) : (code ?? 0));
+      resolvePromise(signal ? signalToExitCode(signal) : (code ?? 0));
     });
   });
 }
 
-/** The number of a signal, or 1 when the platform does not know it. */
-function _signalNumber(signal: NodeJS.Signals): number {
-  return constants.signals[signal] ?? 1;
+/** Converts a terminating POSIX signal into its conventional `128 + n` exit code. */
+export function signalToExitCode(signal: NodeJS.Signals): number {
+  return 128 + (constants.signals[signal] ?? 1);
 }

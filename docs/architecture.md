@@ -71,6 +71,24 @@ with pi's exit code. The core also exposes `parseBirdRequest` so an entry point
 can apply the same help, version, and locked-model precedence before doing
 bird-specific setup.
 
+### Isolated launch primitives (opt-in)
+
+Ordinary birds keep calling `resolvePiPackage()` and `runPi()` unchanged.
+Birds and evaluation wrappers that opt into isolated execution use additional
+internal helpers in `packages/core/src/`:
+
+- **Pinned engine authentication (`src/pinnedPi/`):** `resolvePinnedPi()` reuses
+  `resolvePiPackage()` for the core-relative lookup, then verifies
+  `package.json` (`@earendil-works/pi-coding-agent`, version `1.8.0`, and
+  `bin.pi = dist/bundle/cli.js` within the package root) plus the real path and
+  SHA-256 digest of every extracted file against `src/pinnedPi/integrity.json`
+  (recorded from the pnpm store distribution anchored to the lockfile's SHA-512
+  tarball integrity, excluding top-level `node_modules`). Missing files, extra
+  files, digest mismatches, and internal symlinks fail before spawn.
+  `runPinnedPi()` invokes the canonical `process.execPath` and verified real CLI
+  path directly with an argv array, `shell: false`, and no PATH lookup for `pi`,
+  global install, `npx`, or caller-supplied executable override.
+
 Magpie opts into a fixed model through `BirdDefinition.lockedModel`. Its entry
 point refreshes the Ollama provider entry in `models.json` in Magpie's own agent
 directory on each launch for the `inkling-2-mini-128k` model at a 131072-token

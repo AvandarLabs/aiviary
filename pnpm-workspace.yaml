@@ -4,3 +4,6 @@
 packages:
   - "packages/*"
   - "birds/*"
+
+catalog:
+  zod: 4.1.12
