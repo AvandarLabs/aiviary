@@ -1487,4 +1487,118 @@ describe("stream and pi event reconciliation meter", () => {
       "accounting_incomplete",
     );
   });
+
+  it("R4: invalidates interim usage followed by generated content, rejects in-band stream errors before [DONE], and accepts genuine terminal usage", () => {
+    const req1 = _buildSyntheticChatRequest("Fix CSV parser.");
+
+    const runDrainedTimeoutStream = (sseText: string) => {
+      const meter = createMeter("bare-pi");
+      meter.onRequestStart({
+        requestOrdinal: 1,
+        body: req1,
+        isInitial: true,
+      });
+      meter.event(JSON.stringify({ type: "agent_start" }));
+      meter.event(JSON.stringify({ type: "turn_start" }));
+      meter.markDeliveryCut();
+      meter.event(
+        JSON.stringify({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            timestamp: 7501,
+            stopReason: "error",
+            errorMessage: "Premature close",
+            content: [],
+            usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+          },
+        }),
+      );
+      meter.onRequestBytes({
+        requestOrdinal: 1,
+        chunk: Buffer.from(sseText, "utf8"),
+        delivered: false,
+      });
+      meter.onRequestEnd({
+        requestOrdinal: 1,
+        statusCode: 200,
+        interrupted: true,
+        drained: true,
+        drainFailed: false,
+        error: false,
+      });
+      meter.recordProcessExit({
+        exitCode: null,
+        signal: "SIGKILL",
+        supervisorTimeout: true,
+        nativeTimeout: false,
+        stopConfirmed: true,
+        drainFailed: false,
+      });
+      return { meter, exec: EXECUTION_SCHEMA.parse(meter.finish()) };
+    };
+
+    // (a) Usage snapshot at 3 output tokens followed by more generated text and [DONE] -> MUST NOT be complete.
+    const interimTextSse = [
+      'data: {"choices":[{"index":0,"delta":{"content":"hel"}}],"usage":{"prompt_tokens":100,"completion_tokens":3}}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"lo more text"}}]}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    const interimText = runDrainedTimeoutStream(interimTextSse);
+    expect(interimText.exec.coverage).not.toBe("complete");
+    expect(interimText.meter.isComplete()).toBe(false);
+    expect(interimText.exec.outputTokens.status).toBe("unknown");
+    expect(interimText.meter.getFailureReasons()).toContain(
+      "accounting_incomplete",
+    );
+
+    // (a2) Usage snapshot followed by tool_calls or reasoning_content delta and [DONE] -> MUST NOT be complete.
+    const interimToolSse = [
+      'data: {"choices":[{"index":0,"delta":{"reasoning_content":"step 1"}}],"usage":{"prompt_tokens":100,"completion_tokens":3}}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{}"}}]}}]}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    const interimTool = runDrainedTimeoutStream(interimToolSse);
+    expect(interimTool.exec.coverage).not.toBe("complete");
+    expect(interimTool.meter.isComplete()).toBe(false);
+    expect(interimTool.exec.outputTokens.status).toBe("unknown");
+
+    // (b) In-band provider error object after usage snapshot and before [DONE] -> MUST fail closed.
+    const inBandErrorSse = [
+      'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":3}}\n\n',
+      'data: {"error":{"message":"upstream inference crashed","type":"server_error"}}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    const inBandError = runDrainedTimeoutStream(inBandErrorSse);
+    expect(inBandError.exec.coverage).not.toBe("complete");
+    expect(inBandError.meter.isComplete()).toBe(false);
+    expect(inBandError.exec.outputTokens.status).toBe("unknown");
+    expect(inBandError.meter.getFailureReasons()).toContain(
+      "accounting_incomplete",
+    );
+
+    // (b2) SSE `event: error` frame before [DONE] -> MUST fail closed even if usage came before.
+    const sseEventError = [
+      'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":3}}\n\n',
+      'event: error\ndata: {"message":"stream aborted"}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    const eventErrRes = runDrainedTimeoutStream(sseEventError);
+    expect(eventErrRes.exec.coverage).not.toBe("complete");
+    expect(eventErrRes.meter.isComplete()).toBe(false);
+    expect(eventErrRes.exec.outputTokens.status).toBe("unknown");
+
+    // (c) Control: interim usage -> more content -> genuine terminal usage (no content after) -> [DONE] passes!
+    const validTerminalSse = [
+      'data: {"choices":[{"index":0,"delta":{"content":"hel"}}],"usage":{"prompt_tokens":100,"completion_tokens":3}}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"lo world"},"finish_reason":"stop"}]}\n\n',
+      'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":12}}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    const validRes = runDrainedTimeoutStream(validTerminalSse);
+    expect(validRes.exec.coverage).toBe("complete");
+    expect(validRes.meter.isComplete()).toBe(true);
+    expect(_observedValue(validRes.exec.outputTokens)).toBe(12);
+    expect(validRes.meter.getFailureReasons()).toEqual([]);
+  });
 });

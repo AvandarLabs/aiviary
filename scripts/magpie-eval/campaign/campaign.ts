@@ -17,13 +17,14 @@ import {
 import type {
   Attempt,
   Campaign,
+  ObservedExecutionPhase,
   ReasonCode,
   Resource,
 } from "../evidence/schemas.ts";
 import { runInner, runNativeSmevalsReport } from "../inner/inner.ts";
 import type { RunInnerOptions, SmevalsReportCounts } from "../inner/inner.ts";
 import { runOuter } from "../outer/outer.ts";
-import type { RunOuterOptions } from "../outer/outer.ts";
+import type { OuterTeardownMetadata, RunOuterOptions } from "../outer/outer.ts";
 import {
   isCompleteMeasuredRow,
   normalizePairRows,
@@ -54,11 +55,13 @@ import {
   hasActualHarborVerifierExecution,
   inspectAndRecoverCampaign,
   resolveExpectedArmConfigs,
+  resolveKnownTaskMetadata,
   SMOKE_INNER_PAIR_ID,
   SMOKE_OUTER_PAIR_ID,
   writePairMarkersAtomic,
 } from "./recovery.ts";
 import type {
+  KnownTaskMetadata,
   OwnershipRecord,
   PairMarkersFile,
   RecoverySnapshot,
@@ -155,6 +158,8 @@ type InFlightSlotReservation = {
   reservation: SlotReservation;
   slot: Slot;
   settled: boolean;
+  taskMetadata?: KnownTaskMetadata;
+  lastObservedPhase: ObservedExecutionPhase;
 };
 
 type ExecutionState = {
@@ -475,6 +480,16 @@ type TrackedInnerStack = {
   unregisterStack: () => void;
 };
 
+/** Records the latest observed execution phase on the active slot reservation. */
+function _setInFlightPhase(
+  state: ExecutionState,
+  phase: ObservedExecutionPhase,
+): void {
+  if (state.inFlightReservation !== undefined) {
+    state.inFlightReservation.lastObservedPhase = phase;
+  }
+}
+
 /** Handles a failed `provisionInnerContainer` call without dropping unconfirmed teardowns. */
 async function _handleFailedInnerProvision(options: {
   state: ExecutionState;
@@ -492,6 +507,10 @@ async function _handleFailedInnerProvision(options: {
     await registeredStackTeardown();
     unregisterStack?.();
     state.ownershipRecords.delete(composeOwnerId);
+    await writePairMarkersAtomic(
+      state.runtimeDir,
+      _buildPairMarkersFromState(state),
+    ).catch(() => {});
   } catch {
     await _markComposeOwnershipFailed(state, composeOwnerId);
   }
@@ -536,6 +555,31 @@ type InnerProvisionResult = {
   unregisterStack?: () => void;
 };
 
+/** Persists active inner Compose ownership and returns its unregister handle. */
+async function _registerActiveInnerStackTeardown(options: {
+  state: ExecutionState;
+  ctx: Readonly<InnerSlotExecContext>;
+  composeOwnerId: string;
+  scratchName: string;
+  teardown: ActiveSlotTeardown;
+  projectName?: string;
+}): Promise<{ memoized: ActiveSlotTeardown; unregister: () => void }> {
+  const memoized = _memoizeTeardown(options.teardown);
+  const unregister = options.ctx.registerTeardown(memoized);
+  _recordActiveComposeOwnership({
+    state: options.state,
+    composeOwnerId: options.composeOwnerId,
+    ctx: options.ctx,
+    scratchName: options.scratchName,
+    composeProject: options.projectName,
+  });
+  await writePairMarkersAtomic(
+    options.state.runtimeDir,
+    _buildPairMarkersFromState(options.state),
+  );
+  return { memoized, unregister };
+}
+
 /** Invokes `provisionInnerContainer` while registering Compose ownership before side effects. */
 async function _invokeInnerProvisionWithTracking(
   options: Readonly<InvokeInnerProvisionOptions>,
@@ -546,6 +590,7 @@ async function _invokeInnerProvisionWithTracking(
     execOptions.provisionInnerContainer ?? provisionInnerContainer;
   let registeredStackTeardown: ActiveSlotTeardown | undefined;
   let unregisterStack: (() => void) | undefined;
+  _setInFlightPhase(state, "provisioning");
   try {
     const provisioned = await provision({
       slot: ctx.slot,
@@ -557,17 +602,17 @@ async function _invokeInnerProvisionWithTracking(
       dockerHost: ctx.dockerHost,
       toolPath: ctx.toolPath,
       signal: ctx.signal,
-      onTeardownRegistered: (teardown, metadata) => {
-        const memoized = _memoizeTeardown(teardown);
-        registeredStackTeardown = memoized;
-        unregisterStack = ctx.registerTeardown(memoized);
-        _recordActiveComposeOwnership({
+      onTeardownRegistered: async (teardown, metadata) => {
+        const reg = await _registerActiveInnerStackTeardown({
           state,
-          composeOwnerId,
           ctx,
+          composeOwnerId,
           scratchName,
-          composeProject: metadata?.projectName,
+          teardown,
+          projectName: metadata?.projectName,
         });
+        registeredStackTeardown = reg.memoized;
+        unregisterStack = reg.unregister;
       },
     });
     return { provisioned, registeredStackTeardown, unregisterStack };
@@ -677,6 +722,7 @@ async function _runProvisionedInnerAttempt(
   let primaryError: unknown;
   let hasPrimaryError = false;
   let result: Attempt | undefined;
+  _setInFlightPhase(state, "dispatching");
   try {
     result = await invokeInner(
       _buildDefaultRunInnerOptions(ctx, tracked.provisioned, (teardown) => {
@@ -729,7 +775,10 @@ async function _defaultRunInnerSlot(
 /** Builds `RunOuterOptions` from an outer slot execution context. */
 function _buildDefaultRunOuterOptions(
   ctx: Readonly<OuterSlotExecContext>,
-  onTeardown: (teardown: ActiveSlotTeardown) => void,
+  onTeardown: (
+    teardown: ActiveSlotTeardown,
+    metadata?: Readonly<OuterTeardownMetadata>,
+  ) => void | Promise<void>,
 ): RunOuterOptions {
   const taskId = ctx.slot.task as keyof Campaign["digests"]["outerImages"];
   return {
@@ -761,7 +810,7 @@ function _buildDefaultRunOuterOptions(
       previouslyWarm: ctx.previouslyWarm,
       signal: ctx.signal,
       onRelayReady: (relay) => {
-        onTeardown(() => {
+        void onTeardown(() => {
           return relay.close();
         });
       },
@@ -774,14 +823,41 @@ type RegisteredTeardownEntry = {
   unregister: () => void;
 };
 
-/** Retains outer `native_process` ownership when an attempt reports `stop_unconfirmed`. */
-function _recordOuterStopUnconfirmedOwnership(
+/** Records active outer native project ownership durably before Harbor spawn. */
+async function _persistActiveOuterOwnership(options: {
+  state: ExecutionState;
+  ctx: Readonly<OuterSlotExecContext>;
+  ownerId: string;
+  outerProjectToken: string;
+}): Promise<void> {
+  const { state, ctx, ownerId, outerProjectToken } = options;
+  state.ownershipRecords.set(ownerId, {
+    id: ownerId,
+    kind: "native_process",
+    pairId: ctx.slot.pairId,
+    arm: ctx.slot.arm,
+    attemptGroup: ctx.attemptGroup,
+    actualOrder: ctx.actualOrder,
+    status: "active",
+    scratchName: basename(dirname(ctx.jobsDir)),
+    composeProject: outerProjectToken,
+    teardownUncertain: true,
+  });
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    _buildPairMarkersFromState(state),
+  );
+}
+
+/** Retains durable outer `native_process` ownership when teardown is unconfirmed. */
+async function _persistOuterOwnershipFailed(
   state: ExecutionState,
   ctx: Readonly<OuterSlotExecContext>,
-): void {
+  ownerId: string,
+): Promise<void> {
   state.teardownFailed = true;
   state.halted = true;
-  const ownerId = `outer-g${ctx.attemptGroup}-o${ctx.actualOrder}`;
+  const existing = state.ownershipRecords.get(ownerId);
   state.ownershipRecords.set(ownerId, {
     id: ownerId,
     kind: "native_process",
@@ -791,14 +867,22 @@ function _recordOuterStopUnconfirmedOwnership(
     actualOrder: ctx.actualOrder,
     status: "cleanup_failed",
     faultCode: "stop_unconfirmed",
-    scratchName: basename(dirname(ctx.jobsDir)),
+    scratchName: existing?.scratchName ?? basename(dirname(ctx.jobsDir)),
+    composeProject: existing?.composeProject,
+    containerId: existing?.containerId,
     teardownUncertain: true,
   });
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    _buildPairMarkersFromState(state),
+  ).catch(() => {});
 }
 
-/** Confirms outer teardowns on error, keeping ownership if any fails. */
+/** Confirms outer teardowns on error, persisting uncertain ownership if any fail. */
 async function _confirmOuterTeardownsOnError(
   state: ExecutionState,
+  ctx: Readonly<OuterSlotExecContext>,
+  ownerId: string,
   registered: readonly RegisteredTeardownEntry[],
 ): Promise<void> {
   const settled = await Promise.allSettled(
@@ -811,8 +895,41 @@ async function _confirmOuterTeardownsOnError(
     return item.status === "rejected";
   });
   if (hasFailure) {
-    state.teardownFailed = true;
-    state.halted = true;
+    await _persistOuterOwnershipFailed(state, ctx, ownerId);
+    return;
+  }
+  if (state.ownershipRecords.delete(ownerId)) {
+    await writePairMarkersAtomic(
+      state.runtimeDir,
+      _buildPairMarkersFromState(state),
+    ).catch(() => {});
+  }
+}
+
+/** Releases outer teardowns and removes durable outer ownership after confirmation. */
+async function _finalizeOuterSlotOwnership(options: {
+  state: ExecutionState;
+  ctx: Readonly<OuterSlotExecContext>;
+  ownerId: string;
+  attempt: Readonly<Attempt>;
+  registered: readonly RegisteredTeardownEntry[];
+}): Promise<void> {
+  if (options.attempt.invalidationReasons.includes("stop_unconfirmed")) {
+    await _persistOuterOwnershipFailed(
+      options.state,
+      options.ctx,
+      options.ownerId,
+    );
+    return;
+  }
+  options.registered.forEach((entry) => {
+    entry.unregister();
+  });
+  if (options.state.ownershipRecords.delete(options.ownerId)) {
+    await writePairMarkersAtomic(
+      options.state.runtimeDir,
+      _buildPairMarkersFromState(options.state),
+    ).catch(() => {});
   }
 }
 
@@ -823,27 +940,37 @@ async function _defaultRunOuterSlot(
   execOptions: Readonly<ExecutePairsOptions>,
 ): Promise<Attempt> {
   const invokeOuter = execOptions.invokeRunOuter ?? runOuter;
+  const outerOwnerId = `outer-g${ctx.attemptGroup}-o${ctx.actualOrder}`;
   const registered: RegisteredTeardownEntry[] = [];
+  _setInFlightPhase(state, "dispatching");
   try {
     const attempt = await invokeOuter(
-      _buildDefaultRunOuterOptions(ctx, (teardown) => {
+      _buildDefaultRunOuterOptions(ctx, async (teardown, metadata) => {
         const memoized = _memoizeTeardown(teardown);
         registered.push({
           teardown: memoized,
           unregister: ctx.registerTeardown(memoized),
         });
+        if (metadata?.outerProjectToken !== undefined) {
+          await _persistActiveOuterOwnership({
+            state,
+            ctx,
+            ownerId: outerOwnerId,
+            outerProjectToken: metadata.outerProjectToken,
+          });
+        }
       }),
     );
-    if (attempt.invalidationReasons.includes("stop_unconfirmed")) {
-      _recordOuterStopUnconfirmedOwnership(state, ctx);
-    } else {
-      registered.forEach((entry) => {
-        entry.unregister();
-      });
-    }
+    await _finalizeOuterSlotOwnership({
+      state,
+      ctx,
+      ownerId: outerOwnerId,
+      attempt,
+      registered,
+    });
     return attempt;
   } catch (error: unknown) {
-    await _confirmOuterTeardownsOnError(state, registered);
+    await _confirmOuterTeardownsOnError(state, ctx, outerOwnerId, registered);
     throw error;
   }
 }
@@ -988,10 +1115,14 @@ async function _dispatchInnerTierSlot(
     containerWorkRoot,
     uvCacheDir,
   };
-  const attempt =
-    execOptions.runInnerSlot !== undefined
-      ? await execOptions.runInnerSlot(innerCtx)
-      : await _defaultRunInnerSlot(state, innerCtx, execOptions);
+  let attempt: Attempt;
+  if (execOptions.runInnerSlot !== undefined) {
+    _setInFlightPhase(state, "dispatching");
+    attempt = await execOptions.runInnerSlot(innerCtx);
+  } else {
+    attempt = await _defaultRunInnerSlot(state, innerCtx, execOptions);
+  }
+  _setInFlightPhase(state, "reporting");
   return _runInnerNativeReport({
     state,
     slot,
@@ -1027,9 +1158,11 @@ async function _dispatchTierSlot(
     verifierReplayBundleDir: join(state.stagedCacheDir, "verifier"),
     uvCacheDir,
   };
-  return execOptions.runOuterSlot !== undefined
-    ? execOptions.runOuterSlot(outerCtx)
-    : _defaultRunOuterSlot(state, outerCtx, execOptions);
+  if (execOptions.runOuterSlot !== undefined) {
+    _setInFlightPhase(state, "dispatching");
+    return execOptions.runOuterSlot(outerCtx);
+  }
+  return _defaultRunOuterSlot(state, outerCtx, execOptions);
 }
 
 /** Durably reserves a slot's attemptGroup and global ordinal BEFORE dispatch. */
@@ -1040,6 +1173,11 @@ async function _reserveSlotDurably(
 ): Promise<SlotReservation> {
   const actualOrder = state.nextActualOrder;
   state.nextActualOrder += 1;
+  const taskMetadata = await resolveKnownTaskMetadata({
+    slot,
+    repoRoot: state.repoRoot,
+    stagedCacheDir: state.stagedCacheDir,
+  });
   const reservation: SlotReservation = {
     pairId: slot.pairId,
     arm: slot.arm,
@@ -1048,9 +1186,23 @@ async function _reserveSlotDurably(
     configId: state.armConfigIds[slot.arm],
     reservedAtUtc: new Date().toISOString(),
     status: "reserved",
+    lastObservedPhase: "pre_launch",
+    ...(taskMetadata !== undefined
+      ? {
+          fixtureOrInstructionHash: taskMetadata.fixtureOrInstructionHash,
+          verifierHash: taskMetadata.verifierHash,
+          taskBytes: taskMetadata.taskBytes,
+        }
+      : {}),
   };
   state.slotReservations.push(reservation);
-  state.inFlightReservation = { reservation, slot, settled: false };
+  state.inFlightReservation = {
+    reservation,
+    slot,
+    settled: false,
+    taskMetadata,
+    lastObservedPhase: "pre_launch",
+  };
   await writePairMarkersAtomic(
     state.runtimeDir,
     _buildPairMarkersFromState(state),
@@ -1121,6 +1273,8 @@ async function _settleInFlightAsFault(
     reservation: active.reservation,
     resources: state.resources,
     faultCode,
+    taskMetadata: active.taskMetadata,
+    lastObservedPhase: active.lastObservedPhase,
   });
   await saveEvidence({
     out: state.canonicalOut,

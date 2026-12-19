@@ -8,6 +8,7 @@ import type { Question } from "@avandar/aiviary-core";
 import { buildArmArgv } from "../barePi/barePi.ts";
 import { canonicalizeJson } from "../baseline/baseline.ts";
 import {
+  assertCampaignNotPopulatedForCalibration,
   calibrate,
   EXPECTED_ACTIVE_CONTEXT,
   EXPECTED_MODEL_DIGEST,
@@ -958,6 +959,7 @@ async function _runCalibrateCommand(
     runId: loaded.campaign.runId,
   });
   try {
+    await assertCampaignNotPopulatedForCalibration(canonicalOut);
     reporter.progress(
       "Running 8-step ordered calibration, unmodified arm-B equivalence, and L2 controls",
     );

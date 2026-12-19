@@ -90,7 +90,7 @@ export type ProvisionInnerContainerOptions = {
   onTeardownRegistered?: (
     teardown: () => Promise<void>,
     metadata?: Readonly<{ projectName: string }>,
-  ) => void;
+  ) => void | Promise<void>;
   execCommand?: InnerContainerExecRunner;
 };
 
@@ -996,7 +996,7 @@ export async function provisionInnerContainer(
   const coordinatedCleanup = _createCoordinatedInnerCleanup(ctx, () => {
     return startupSettled;
   });
-  options.onTeardownRegistered?.(coordinatedCleanup, {
+  await options.onTeardownRegistered?.(coordinatedCleanup, {
     projectName: ctx.projectName,
   });
   try {

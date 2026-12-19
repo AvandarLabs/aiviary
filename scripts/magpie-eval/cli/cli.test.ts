@@ -3052,4 +3052,61 @@ describe("magpie-eval CLI commands and offline replay", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("N1: CLI calibrate rejects recalibration on a populated campaign with existing scored attempts without overwriting provenance", async () => {
+    const pins = await _getPins();
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-n1-")),
+    );
+    const out = join(sandbox, "campaign");
+    const lockPath = join(sandbox, "cli-n1.lock");
+    try {
+      const baseCampaign = _makeCampaign(pins, {
+        L1: "passed",
+        L2: "passed",
+        L3: "passed",
+        L4: "pending",
+        L5: "pending",
+      });
+      const origResources = _makeResources(pins);
+      const firstSlot = buildSchedule(pins.commonId, { root: REPO_ROOT })[0]!;
+      await saveEvidence({ out, kind: "campaign", value: baseCampaign });
+      await saveEvidence({ out, kind: "resources", value: origResources });
+      await saveEvidence({
+        out,
+        kind: "attempt",
+        value: _makeZeroWinAttempt({
+          runId: baseCampaign.runId,
+          slot: firstSlot,
+          pins,
+        }),
+      });
+
+      let calibrateInvoked = false;
+      const streams = _captureStreams();
+      const exitCode = await runEval(
+        parseEvalArgs(["calibrate", "--out", out]),
+        {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          calibrate: async () => {
+            calibrateInvoked = true;
+            return origResources;
+          },
+          ...streams,
+        },
+      );
+      expect(exitCode).toBe(1);
+      expect(calibrateInvoked).toBe(false);
+      expect(streams.stderr.join("")).toMatch(/recalibrat|populated|scored/i);
+      const after = await readEvidence(out);
+      expect(after.campaign.calibrationId).toBe(baseCampaign.calibrationId);
+      expect(after.resources).toEqual(origResources);
+      expect(after.attempts).toHaveLength(1);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
 });

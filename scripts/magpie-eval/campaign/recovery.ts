@@ -31,16 +31,19 @@ import {
 import {
   ATTEMPT_SCHEMA,
   EVIDENCE_SCHEMA_VERSION,
+  OBSERVED_EXECUTION_PHASE_SCHEMA,
   REASON_CODE_SCHEMA,
   RUN_ID_SCHEMA,
 } from "../evidence/schemas.ts";
 import type {
   Attempt,
   Campaign,
+  ObservedExecutionPhase,
   ReasonCode,
   Resource,
 } from "../evidence/schemas.ts";
-import { hashDirectoryTree } from "../fixtures/fixtures.ts";
+import { hashDirectoryTree, loadFixture } from "../fixtures/fixtures.ts";
+import type { InnerFixtureId } from "../fixtures/fixtures.ts";
 import {
   isCompleteMeasuredRow,
   normalizePairRows,
@@ -81,6 +84,7 @@ const EXCLUSIVE_WRITE_FLAGS =
   (constants.O_NOFOLLOW ?? 0);
 
 const SHA256_SCHEMA = z.string().regex(/^[0-9a-f]{64}$/);
+const DIGEST_SCHEMA = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const SAFE_RESOURCE_TOKEN_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const UTC_ISO_SCHEMA = z
   .string()
@@ -104,6 +108,10 @@ const SLOT_RESERVATION_SCHEMA = z.strictObject({
   reservedAtUtc: UTC_ISO_SCHEMA,
   status: z.enum(["reserved", "settled", "faulted"]),
   faultCode: REASON_CODE_SCHEMA.optional(),
+  fixtureOrInstructionHash: DIGEST_SCHEMA.optional(),
+  verifierHash: DIGEST_SCHEMA.optional(),
+  taskBytes: z.number().int().min(1).max(1_048_576).optional(),
+  lastObservedPhase: OBSERVED_EXECUTION_PHASE_SCHEMA.optional(),
 });
 
 const OWNERSHIP_RECORD_SCHEMA = z.strictObject({
@@ -151,6 +159,13 @@ export type OwnershipRecord = z.infer<typeof OWNERSHIP_RECORD_SCHEMA>;
 /** Durable atomic pair completion and invalid-group marker file format. */
 export type PairMarkersFile = z.infer<typeof PAIR_MARKERS_SCHEMA>;
 
+/** Known immutable task metadata preserved on generic dispatch fault rows. */
+export type KnownTaskMetadata = {
+  fixtureOrInstructionHash: string;
+  verifierHash: string;
+  taskBytes: number;
+};
+
 /** Options for constructing a sanitized typed-fault `Attempt` from a reservation. */
 export type BuildFaultAttemptOptions = {
   campaignId: string;
@@ -158,6 +173,8 @@ export type BuildFaultAttemptOptions = {
   reservation: Readonly<SlotReservation>;
   resources: readonly Resource[];
   faultCode: ReasonCode;
+  taskMetadata?: Readonly<KnownTaskMetadata>;
+  lastObservedPhase?: ObservedExecutionPhase;
 };
 
 /** Options accepted by `recoverCampaign` and `inspectAndRecoverCampaign`. */
@@ -844,21 +861,70 @@ function _recordInvalidGroup(
   invalidGroupsByPair.set(pairId, updatedGroups);
 }
 
+/** Resolves known immutable task bytes and evidence hashes for `slot`. */
+export async function resolveKnownTaskMetadata(options: {
+  slot: Readonly<Slot>;
+  repoRoot?: string;
+  stagedCacheDir?: string;
+}): Promise<KnownTaskMetadata | undefined> {
+  if (options.slot.tier === "inner") {
+    try {
+      const fixture = await loadFixture(
+        options.slot.task as InnerFixtureId,
+        options.repoRoot ?? DEFAULT_REPO_ROOT,
+      );
+      return {
+        fixtureOrInstructionHash: `sha256:${fixture.publicTreeHash}`,
+        verifierHash: `sha256:${fixture.verifierHash}`,
+        taskBytes: Buffer.byteLength(fixture.prompt, "utf8"),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  if (options.stagedCacheDir === undefined) {
+    return undefined;
+  }
+  const taskDir = join(options.stagedCacheDir, "tasks", options.slot.task);
+  try {
+    const [instructionBytes, testsTree] = await Promise.all([
+      _readRegularNoFollow(join(taskDir, "instruction.md"), "instruction.md"),
+      hashDirectoryTree(join(taskDir, "tests")),
+    ]);
+    if (instructionBytes.byteLength < 1) {
+      return undefined;
+    }
+    return {
+      fixtureOrInstructionHash: `sha256:${sha256Hex(instructionBytes)}`,
+      verifierHash: `sha256:${testsTree.treeHash}`,
+      taskBytes: instructionBytes.byteLength,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Builds a sanitized typed-fault `Execution` block for an unsettled slot. */
 function _buildUnsettledFaultExecution(
   faultCode: ReasonCode,
+  lastObservedPhase: ObservedExecutionPhase,
 ): Attempt["execution"] {
   const reason =
     faultCode === "interrupted"
       ? ("process_killed" as const)
       : ("unobserved" as const);
   const unk = { status: "unknown" as const, reason };
+  const isObservedPreLaunch =
+    faultCode !== "interrupted" &&
+    (lastObservedPhase === "pre_launch" ||
+      lastObservedPhase === "provisioning");
   return {
     exitCode: null,
     signal: null,
     supervisorTimeout: false,
     nativeTimeout: false,
-    terminalReason: faultCode === "interrupted" ? "unknown" : "launch_error",
+    terminalReason: isObservedPreLaunch ? "launch_error" : "unknown",
+    lastObservedPhase,
     turns: unk,
     requestedCalls: unk,
     callStarts: unk,
@@ -900,9 +966,41 @@ function _buildUnsettledFaultGrade(faultCode: ReasonCode): Attempt["grade"] {
   };
 }
 
+/** Resolves observed task metadata or tagged unknown values for a fault row. */
+function _resolveFaultTaskFields(options: Readonly<BuildFaultAttemptOptions>): {
+  fixtureOrInstructionHash: Attempt["fixtureOrInstructionHash"];
+  verifierHash: Attempt["verifierHash"];
+  taskBytes: Attempt["taskBytes"];
+  calibrationStepBytes: Attempt["pairedOverheadInputs"]["calibrationStepBytes"];
+} {
+  const { slot, reservation, resources, taskMetadata } = options;
+  const targetLabel = slot.arm === "bare-pi" ? "bare" : "addendum";
+  const matched = resources.find((item) => {
+    return item.arm === slot.arm && item.calibrationLabel === targetLabel;
+  });
+  const unk = { status: "unknown" as const, reason: "unobserved" as const };
+  return {
+    fixtureOrInstructionHash:
+      taskMetadata?.fixtureOrInstructionHash ??
+      reservation.fixtureOrInstructionHash ??
+      unk,
+    verifierHash: taskMetadata?.verifierHash ?? reservation.verifierHash ?? unk,
+    taskBytes: taskMetadata?.taskBytes ?? reservation.taskBytes ?? unk,
+    calibrationStepBytes:
+      matched !== undefined
+        ? {
+            status: "observed" as const,
+            value: matched.resourceByteCounts.totalBytes,
+          }
+        : unk,
+  };
+}
+
 /**
  * Constructs a schema-validated sanitized fault `Attempt` row for a durably
- * reserved slot that threw or was interrupted before normal row persistence.
+ * reserved slot that threw or was interrupted before normal row persistence,
+ * preserving known task metadata and marking unobserved execution facts unknown
+ * rather than fabricating sentinel values.
  *
  * @param options Campaign ID, scheduled slot, durable reservation, resources, fault code.
  * @returns Validated invalidated `Attempt` preserving group and global ordinal.
@@ -910,12 +1008,15 @@ function _buildUnsettledFaultGrade(faultCode: ReasonCode): Attempt["grade"] {
 export function buildFaultAttemptFromReservation(
   options: Readonly<BuildFaultAttemptOptions>,
 ): Attempt {
-  const { campaignId, slot, reservation, resources, faultCode } = options;
-  const targetLabel = slot.arm === "bare-pi" ? "bare" : "addendum";
-  const matched = resources.find((item) => {
-    return item.arm === slot.arm && item.calibrationLabel === targetLabel;
-  });
+  const { campaignId, slot, reservation, faultCode } = options;
   const unk = { status: "unknown" as const, reason: "unobserved" as const };
+  const elapsedReason =
+    faultCode === "interrupted"
+      ? ("process_killed" as const)
+      : ("unobserved" as const);
+  const lastObservedPhase =
+    options.lastObservedPhase ?? reservation.lastObservedPhase ?? "unknown";
+  const fields = _resolveFaultTaskFields(options);
   return ATTEMPT_SCHEMA.parse({
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
     campaignId,
@@ -923,35 +1024,31 @@ export function buildFaultAttemptFromReservation(
     attemptGroup: reservation.attemptGroup,
     valid: false,
     invalidationReasons: [faultCode],
-    fixtureOrInstructionHash: slot.digest,
-    verifierHash: slot.digest,
+    fixtureOrInstructionHash: fields.fixtureOrInstructionHash,
+    verifierHash: fields.verifierHash,
     configId: reservation.configId,
     actualOrder: reservation.actualOrder,
     warmState: "unknown",
     reloaded: false,
     startedAtUtc: reservation.reservedAtUtc,
-    elapsedMs: 0,
+    elapsedMs: { status: "unknown", reason: elapsedReason },
     terminationLatencyMs: unk,
-    taskBytes: 1,
+    taskBytes: fields.taskBytes,
     firstRequestFingerprints: unk,
     pairedOverheadInputs: {
-      calibrationStepBytes:
-        matched !== undefined
-          ? {
-              status: "observed" as const,
-              value: matched.resourceByteCounts.totalBytes,
-            }
-          : unk,
+      calibrationStepBytes: fields.calibrationStepBytes,
       firstPromptTokens: unk,
-      taskBytes: 1,
+      taskBytes: fields.taskBytes,
     },
-    execution: _buildUnsettledFaultExecution(faultCode),
+    execution: _buildUnsettledFaultExecution(faultCode, lastObservedPhase),
     grade: _buildUnsettledFaultGrade(faultCode),
   });
 }
 
 type SettleUnfinishedReservationsOptions = {
   canonicalOut: string;
+  runtimeDir: string;
+  repoRoot: string;
   campaign: Readonly<Campaign>;
   resources: readonly Resource[];
   attempts: readonly Attempt[];
@@ -982,20 +1079,41 @@ function _findMatchingAttemptForReservation(
   return byOrder;
 }
 
-/** Settles one durable reservation entry during recovery, persisting fault row if missing. */
-async function _settleOneRecoveredReservation(options: {
+/** Updates one reservation entry from a matched persisted attempt row. */
+function _reservationStatusFromMatchedRow(
+  reservation: Readonly<SlotReservation>,
+  matched: Readonly<Attempt>,
+): SlotReservation {
+  const complete = isCompleteMeasuredRow(matched);
+  return {
+    ...reservation,
+    status: complete ? "settled" : "faulted",
+    ...(complete ? {} : { faultCode: extractSafeAttemptFaults(matched)[0] }),
+  };
+}
+
+type SettleOneReservationOptions = {
   reservation: Readonly<SlotReservation>;
   canonicalOut: string;
+  runtimeDir: string;
+  repoRoot: string;
   campaign: Readonly<Campaign>;
   resources: readonly Resource[];
   attempts: Attempt[];
   slotByKey: ReadonlyMap<string, Slot>;
   armConfigs: Readonly<Partial<Record<Arm, string>>>;
-}): Promise<SlotReservation> {
+};
+
+/** Settles one durable reservation entry during recovery, persisting fault row if missing. */
+async function _settleOneRecoveredReservation(
+  options: Readonly<SettleOneReservationOptions>,
+): Promise<SlotReservation> {
   const { reservation, slotByKey, armConfigs, attempts } = options;
   const slot = slotByKey.get(`${reservation.pairId}::${reservation.arm}`);
-  const expectedConfig = armConfigs[reservation.arm];
-  if (slot === undefined || expectedConfig !== reservation.configId) {
+  if (
+    slot === undefined ||
+    armConfigs[reservation.arm] !== reservation.configId
+  ) {
     throw new Error(
       `Persisted slot reservation pin mismatch for ${reservation.pairId}.`,
     );
@@ -1005,19 +1123,21 @@ async function _settleOneRecoveredReservation(options: {
     return { ...reservation };
   }
   if (matched !== undefined) {
-    const complete = isCompleteMeasuredRow(matched);
-    return {
-      ...reservation,
-      status: complete ? "settled" : "faulted",
-      ...(complete ? {} : { faultCode: extractSafeAttemptFaults(matched)[0] }),
-    };
+    return _reservationStatusFromMatchedRow(reservation, matched);
   }
+  const taskMetadata = await resolveKnownTaskMetadata({
+    slot,
+    repoRoot: options.repoRoot,
+    stagedCacheDir: join(options.runtimeDir, "staged"),
+  });
   const faultRow = buildFaultAttemptFromReservation({
     campaignId: options.campaign.runId,
     slot,
     reservation,
     resources: options.resources,
     faultCode: "interrupted",
+    taskMetadata,
+    lastObservedPhase: "unknown",
   });
   await saveEvidence({
     out: options.canonicalOut,
@@ -1050,6 +1170,8 @@ async function _settleUnfinishedReservations(
     const updated = await _settleOneRecoveredReservation({
       reservation,
       canonicalOut: options.canonicalOut,
+      runtimeDir: options.runtimeDir,
+      repoRoot: options.repoRoot,
       campaign: options.campaign,
       resources: options.resources,
       attempts,
@@ -1377,6 +1499,8 @@ export async function inspectAndRecoverCampaign(
   });
   const settled = await _settleUnfinishedReservations({
     canonicalOut: loaded.canonicalOut,
+    runtimeDir: loaded.runtimeDir,
+    repoRoot,
     campaign: loaded.campaign,
     resources: loaded.resources,
     attempts: loaded.attempts,

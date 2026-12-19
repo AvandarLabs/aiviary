@@ -2384,4 +2384,178 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
       }
     }
   });
+
+  it("R2: bounds and cancels FIFO gate open when reader disappears and surfaces stop_unconfirmed if writer cannot be joined", async () => {
+    const { PassThrough } = await import("node:stream");
+
+    // 1. Reader disappears during openGateFifo -> signal aborts immediately, writer stops, waitLaunchSettled confirms cleanly.
+    let openStarted!: () => void;
+    const openStartedPromise = new Promise<void>((resolvePromise) => {
+      openStarted = resolvePromise;
+    });
+    let observedSignal: AbortSignal | undefined;
+    let observedTimeoutMs: number | undefined;
+    let unlinkCount = 0;
+    const stderrA = new PassThrough();
+    let closeChildA:
+      | ((code: number | null, signal: NodeJS.Signals | null) => void)
+      | undefined;
+    const childA: GatedWorkerSpawnHandle = {
+      stdout: new PassThrough(),
+      stderr: stderrA,
+      stdin: new PassThrough(),
+      kill: () => {
+        closeChildA?.(null, "SIGKILL");
+      },
+      onceError: () => {},
+      onceClose: (cb) => {
+        closeChildA = cb;
+      },
+    };
+    const handleA = startGatedWorkerLifecycle(
+      {
+        containerId: "ctr-r2-reader-gone",
+        cgroupName: "magpie-worker",
+        argv: ["/opt/m2/bin/node", "/opt/m2/workspace/app.ts"],
+        env: { TZ: "UTC" },
+        cwd: "/app",
+        input: Buffer.from("Reply OK.", "utf8"),
+        onStdoutLine: () => {},
+      },
+      {
+        createGateFifo: async () => {},
+        spawnGatedChild: () => {
+          queueMicrotask(() => {
+            stderrA.write("__MAGPIE_WORKER_PID__7001\n");
+          });
+          return childA;
+        },
+        attachWorkerPid: async () => {},
+        openGateFifo: ({ signal, timeoutMs }) => {
+          observedSignal = signal;
+          observedTimeoutMs = timeoutMs;
+          openStarted();
+          return new Promise<void>((_res, rej) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                rej(new Error("gate open aborted"));
+              },
+              { once: true },
+            );
+          });
+        },
+        killGatedWorkerPid: async () => {},
+        unlinkGateFifo: async () => {
+          unlinkCount += 1;
+        },
+      },
+      { gateOpenTimeoutMs: 500, gateJoinTimeoutMs: 500 },
+    );
+    await openStartedPromise;
+    expect(observedSignal).toBeDefined();
+    expect(observedSignal?.aborted).toBe(false);
+    expect(observedTimeoutMs).toBe(500);
+    // Reader shell exits before opening its read end of the FIFO!
+    closeChildA?.(1, null);
+    await handleA.exitPromise;
+    expect(observedSignal?.aborted).toBe(true);
+    const settledA = await handleA.waitLaunchSettled?.();
+    expect(settledA).toBe(true);
+    expect(unlinkCount).toBeGreaterThanOrEqual(1);
+
+    // 2. Unresponsive writer ignores abort during gate open -> bounded join returns false and runSlot surfaces stop_unconfirmed.
+    let hungOpenStarted!: () => void;
+    const hungOpenStartedPromise = new Promise<void>((resolvePromise) => {
+      hungOpenStarted = resolvePromise;
+    });
+    const stderrB = new PassThrough();
+    let closeChildB:
+      | ((code: number | null, signal: NodeJS.Signals | null) => void)
+      | undefined;
+    const childB: GatedWorkerSpawnHandle = {
+      stdout: new PassThrough(),
+      stderr: stderrB,
+      stdin: new PassThrough(),
+      kill: () => {
+        closeChildB?.(null, "SIGKILL");
+      },
+      onceError: () => {},
+      onceClose: (cb) => {
+        closeChildB = cb;
+      },
+    };
+    const slots = buildSchedule(COMMON_ID, { root: REPO_ROOT });
+    const slot = slots[0]!;
+    const residency = _makeFakeResidencyClient(true);
+    const upstream = await _startControllableUpstream((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end("data: [DONE]\n\n");
+      });
+    });
+    let freezeCalled = false;
+    let unfreezeCalled = false;
+    try {
+      const slotPromise = runSlot({
+        slot,
+        containerId: "ctr-r2-hung-writer",
+        input: Buffer.from("Reply OK.", "utf8"),
+        startNs: process.hrtime.bigint(),
+        upstream: upstream.url,
+        lockPath: join(tempRoot, "r2-hung-writer.lock"),
+        ollamaClient: residency.client,
+        skipBaselineVerify: true,
+        driver: {
+          inspectContainer: async () => {
+            return _validContainerInspection();
+          },
+          verifyWorkerCgroup: async () => {},
+          execInWorkerCgroup: (execOpts) => {
+            return startGatedWorkerLifecycle(
+              execOpts,
+              {
+                createGateFifo: async () => {},
+                spawnGatedChild: () => {
+                  queueMicrotask(() => {
+                    stderrB.write("__MAGPIE_WORKER_PID__7002\n");
+                  });
+                  return childB;
+                },
+                attachWorkerPid: async () => {},
+                openGateFifo: () => {
+                  hungOpenStarted();
+                  // Intentionally never settles to simulate unjoinable blocked FIFO writer.
+                  return new Promise<void>(() => {});
+                },
+                killGatedWorkerPid: async () => {},
+                unlinkGateFifo: async () => {},
+              },
+              { gateOpenTimeoutMs: 40, gateJoinTimeoutMs: 60 },
+            );
+          },
+          freezeWorkerCgroup: async () => {
+            freezeCalled = true;
+          },
+          killWorkerCgroup: async () => {
+            return { confirmed: true };
+          },
+          unfreezeWorkerCgroup: async () => {
+            unfreezeCalled = true;
+          },
+        },
+      });
+      await hungOpenStartedPromise;
+      // Reader disappears while the FIFO writer is stuck forever.
+      closeChildB?.(125, null);
+      const res = await slotPromise;
+      expect(freezeCalled).toBe(true);
+      expect(unfreezeCalled).toBe(false);
+      expect(res.stopConfirmed).toBe(false);
+      expect(res.failureReasons).toContain("stop_unconfirmed");
+    } finally {
+      await upstream.close();
+    }
+  });
 });

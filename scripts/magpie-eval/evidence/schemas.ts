@@ -701,6 +701,21 @@ export const RESOURCE_SCHEMA = RESOURCE_BASE_SCHEMA.superRefine(
 /** Strict schema for `resources.json` array. */
 export const RESOURCES_LIST_SCHEMA = z.array(RESOURCE_SCHEMA).min(1).max(16);
 
+/** Observed execution phase reached before a fault or interruption. */
+export const OBSERVED_EXECUTION_PHASE_SCHEMA = z.enum([
+  "pre_launch",
+  "provisioning",
+  "dispatching",
+  "grading",
+  "reporting",
+  "unknown",
+]);
+
+/** Validated observed execution phase union. */
+export type ObservedExecutionPhase = z.infer<
+  typeof OBSERVED_EXECUTION_PHASE_SCHEMA
+>;
+
 /** Strict version 1 `Execution` telemetry schema. */
 export const EXECUTION_SCHEMA = z.strictObject({
   exitCode: z.union([z.number().int().min(0).max(255), z.null()]),
@@ -719,6 +734,7 @@ export const EXECUTION_SCHEMA = z.strictObject({
     "drain_timeout",
     "unknown",
   ]),
+  lastObservedPhase: OBSERVED_EXECUTION_PHASE_SCHEMA.optional(),
   turns: OBSERVED_INT_SCHEMA,
   requestedCalls: OBSERVED_INT_SCHEMA,
   callStarts: OBSERVED_INT_SCHEMA,
@@ -773,6 +789,21 @@ const FIRST_REQUEST_FINGERPRINTS_SCHEMA = z.union([
   UNKNOWN_OBSERVATION_SCHEMA,
 ]);
 
+const OBSERVED_DIGEST_SCHEMA = z.union([
+  DIGEST_SCHEMA,
+  UNKNOWN_OBSERVATION_SCHEMA,
+]);
+
+const OBSERVED_ELAPSED_MS_SCHEMA = z.union([
+  z.number().int().min(0).max(86_400_000),
+  UNKNOWN_OBSERVATION_SCHEMA,
+]);
+
+const OBSERVED_TASK_BYTES_SCHEMA = z.union([
+  z.number().int().min(1).max(1_048_576),
+  UNKNOWN_OBSERVATION_SCHEMA,
+]);
+
 /** Strict version 1 `Attempt` schema (one JSONL row in `attempts.jsonl`). */
 export const ATTEMPT_SCHEMA = z.strictObject({
   schemaVersion: z.literal(EVIDENCE_SCHEMA_VERSION),
@@ -781,21 +812,21 @@ export const ATTEMPT_SCHEMA = z.strictObject({
   attemptGroup: z.number().int().min(1).max(1000),
   valid: z.boolean(),
   invalidationReasons: z.array(REASON_CODE_SCHEMA).max(16),
-  fixtureOrInstructionHash: DIGEST_SCHEMA,
-  verifierHash: DIGEST_SCHEMA,
+  fixtureOrInstructionHash: OBSERVED_DIGEST_SCHEMA,
+  verifierHash: OBSERVED_DIGEST_SCHEMA,
   configId: SHA256_SCHEMA,
   actualOrder: z.number().int().min(1).max(1000),
   warmState: z.enum(["warm", "reloaded", "cold", "unknown"]),
   reloaded: z.boolean(),
   startedAtUtc: UTC_ISO_SCHEMA,
-  elapsedMs: z.number().int().min(0).max(86_400_000),
+  elapsedMs: OBSERVED_ELAPSED_MS_SCHEMA,
   terminationLatencyMs: OBSERVED_INT_SCHEMA,
-  taskBytes: z.number().int().min(1).max(1_048_576),
+  taskBytes: OBSERVED_TASK_BYTES_SCHEMA,
   firstRequestFingerprints: FIRST_REQUEST_FINGERPRINTS_SCHEMA,
   pairedOverheadInputs: z.strictObject({
     calibrationStepBytes: OBSERVED_INT_SCHEMA,
     firstPromptTokens: OBSERVED_INT_SCHEMA,
-    taskBytes: z.number().int().min(1).max(1_048_576),
+    taskBytes: OBSERVED_TASK_BYTES_SCHEMA,
   }),
   execution: EXECUTION_SCHEMA,
   grade: GRADE_SCHEMA,

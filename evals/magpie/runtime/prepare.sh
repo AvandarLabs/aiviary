@@ -11,6 +11,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 Usage: MAGPIE_UPSTREAM_TB_REV=<40-char-sha> prepare.sh --inputs <dir> [--platform <linux/arm64|linux/amd64>]
+       prepare.sh --stage-workspace-src <dir>
 
 Environment:
   MAGPIE_UPSTREAM_TB_REV  Required 40-char lowercase hex Terminal-Bench 2.1 upstream commit SHA.
@@ -18,7 +19,49 @@ EOF
   exit 2
 }
 
+# Stage ONLY the explicit minimal runtime source inventory (excluding
+# node_modules, temporary lockfile manifests, graders, fixtures, stage,
+# campaign, cli, report, evals, other birds, and all *.test.ts files).
+stage_runtime_workspace_sources() {
+  local repo_root="$1"
+  local dest_dir="$2"
+
+  mkdir -p \
+    "$dest_dir/packages/core/extensions" \
+    "$dest_dir/packages/core/src" \
+    "$dest_dir/birds/magpie-legacy/extensions" \
+    "$dest_dir/birds/magpie-legacy/vendor" \
+    "$dest_dir/birds/magpie-legacy/src" \
+    "$dest_dir/scripts/magpie-eval/barePi" \
+    "$dest_dir/scripts/magpie-eval/relay"
+
+  cp "$repo_root/package.json" "$dest_dir/package.json"
+
+  # Explicit packages/core runtime inventory (excluding tests and config).
+  cp "$repo_root/packages/core/package.json" "$dest_dir/packages/core/package.json"
+  cp "$repo_root/packages/core/extensions/branding.ts" "$dest_dir/packages/core/extensions/branding.ts"
+  rsync -a --delete --exclude '*.test.ts' \
+    "$repo_root/packages/core/src/" "$dest_dir/packages/core/src/"
+
+  # Explicit birds/magpie-legacy runtime inventory (excluding tests, baseline.v1.json, and config).
+  cp "$repo_root/birds/magpie-legacy/package.json" "$dest_dir/birds/magpie-legacy/package.json"
+  cp "$repo_root/birds/magpie-legacy/SYSTEM.md" "$dest_dir/birds/magpie-legacy/SYSTEM.md"
+  cp "$repo_root/birds/magpie-legacy/extensions/magpieModelLock.ts" "$dest_dir/birds/magpie-legacy/extensions/magpieModelLock.ts"
+  cp "$repo_root/birds/magpie-legacy/vendor/LICENSE" "$dest_dir/birds/magpie-legacy/vendor/LICENSE"
+  cp "$repo_root/birds/magpie-legacy/vendor/read-dir-redirect.ts" "$dest_dir/birds/magpie-legacy/vendor/read-dir-redirect.ts"
+  cp "$repo_root/birds/magpie-legacy/vendor/repetition-loop-abort.ts" "$dest_dir/birds/magpie-legacy/vendor/repetition-loop-abort.ts"
+  rsync -a --delete --exclude '*.test.ts' \
+    "$repo_root/birds/magpie-legacy/src/" "$dest_dir/birds/magpie-legacy/src/"
+
+  # Explicit bare-pi wrapper and container forwarder runtime inventory only.
+  cp "$repo_root/scripts/magpie-eval/barePi/main.ts" "$dest_dir/scripts/magpie-eval/barePi/main.ts"
+  cp "$repo_root/scripts/magpie-eval/barePi/barePi.ts" "$dest_dir/scripts/magpie-eval/barePi/barePi.ts"
+  cp "$repo_root/scripts/magpie-eval/relay/forwarder.ts" "$dest_dir/scripts/magpie-eval/relay/forwarder.ts"
+  cp "$repo_root/scripts/magpie-eval/relay/headers.ts" "$dest_dir/scripts/magpie-eval/relay/headers.ts"
+}
+
 INPUTS=""
+STAGE_WS_SRC=""
 PLATFORM="${MAGPIE_TARGET_PLATFORM:-linux/arm64}"
 NODE_VERSION="26.15.0"
 PNPM_VERSION="10.30.3"
@@ -38,11 +81,27 @@ while [ "$#" -gt 0 ]; do
       PLATFORM="$2"
       shift 2
       ;;
+    --stage-workspace-src)
+      [ "$#" -ge 2 ] || usage
+      STAGE_WS_SRC="$2"
+      shift 2
+      ;;
     *)
       usage
       ;;
   esac
 done
+
+REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd -P)"
+
+if [ -n "$STAGE_WS_SRC" ]; then
+  if [ -L "$STAGE_WS_SRC" ]; then
+    echo "Refusing symlink workspace staging destination: $STAGE_WS_SRC" >&2
+    exit 2
+  fi
+  stage_runtime_workspace_sources "$REPO_ROOT" "$STAGE_WS_SRC"
+  exit 0
+fi
 
 [ -n "$INPUTS" ] || usage
 
@@ -107,7 +166,6 @@ fi
 docker compose version >/dev/null
 DOCKER_CONTEXT="$(docker context show)"
 
-REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd -P)"
 VERIFY_PY="$REPO_ROOT/evals/magpie/outer/verify_task.py"
 export SKIP_SKILLS_INSTALL=1
 
@@ -172,45 +230,15 @@ docker run --rm --platform "$PLATFORM" \
 # cli, report, evals, other birds, and all *.test.ts files) and install exact
 # Linux dependencies using pinned pnpm 10.30.3 inside native Linux /tmp/build-ws
 # (avoiding virtiofs chmod/symlink issues on macOS Colima).
+stage_runtime_workspace_sources "$REPO_ROOT" "$TMP_STAGE/workspace-src"
+# Temporary workspace manifests for --frozen-lockfile only (deleted before tarring).
 mkdir -p \
-  "$TMP_STAGE/workspace-src/packages/core/extensions" \
-  "$TMP_STAGE/workspace-src/packages/core/src" \
-  "$TMP_STAGE/workspace-src/birds/magpie-legacy/extensions" \
-  "$TMP_STAGE/workspace-src/birds/magpie-legacy/vendor" \
-  "$TMP_STAGE/workspace-src/birds/magpie-legacy/src" \
   "$TMP_STAGE/workspace-src/birds/crow" \
-  "$TMP_STAGE/workspace-src/birds/magpie" \
-  "$TMP_STAGE/workspace-src/scripts/magpie-eval/barePi" \
-  "$TMP_STAGE/workspace-src/scripts/magpie-eval/relay"
-
-cp "$REPO_ROOT/package.json" "$TMP_STAGE/workspace-src/package.json"
+  "$TMP_STAGE/workspace-src/birds/magpie"
 cp "$REPO_ROOT/pnpm-lock.yaml" "$TMP_STAGE/workspace-src/pnpm-lock.yaml"
 cp "$REPO_ROOT/pnpm-workspace.yaml" "$TMP_STAGE/workspace-src/pnpm-workspace.yaml"
-# Temporary workspace package manifests for --frozen-lockfile only (deleted before tarring).
 cp "$REPO_ROOT/birds/crow/package.json" "$TMP_STAGE/workspace-src/birds/crow/package.json"
 cp "$REPO_ROOT/birds/magpie/package.json" "$TMP_STAGE/workspace-src/birds/magpie/package.json"
-
-# Explicit packages/core runtime inventory (excluding tests and config).
-cp "$REPO_ROOT/packages/core/package.json" "$TMP_STAGE/workspace-src/packages/core/package.json"
-cp "$REPO_ROOT/packages/core/extensions/branding.ts" "$TMP_STAGE/workspace-src/packages/core/extensions/branding.ts"
-rsync -a --delete --exclude '*.test.ts' \
-  "$REPO_ROOT/packages/core/src/" "$TMP_STAGE/workspace-src/packages/core/src/"
-
-# Explicit birds/magpie-legacy runtime inventory (excluding tests, baseline.v1.json, and config).
-cp "$REPO_ROOT/birds/magpie-legacy/package.json" "$TMP_STAGE/workspace-src/birds/magpie-legacy/package.json"
-cp "$REPO_ROOT/birds/magpie-legacy/SYSTEM.md" "$TMP_STAGE/workspace-src/birds/magpie-legacy/SYSTEM.md"
-cp "$REPO_ROOT/birds/magpie-legacy/extensions/magpieModelLock.ts" "$TMP_STAGE/workspace-src/birds/magpie-legacy/extensions/magpieModelLock.ts"
-cp "$REPO_ROOT/birds/magpie-legacy/vendor/LICENSE" "$TMP_STAGE/workspace-src/birds/magpie-legacy/vendor/LICENSE"
-cp "$REPO_ROOT/birds/magpie-legacy/vendor/read-dir-redirect.ts" "$TMP_STAGE/workspace-src/birds/magpie-legacy/vendor/read-dir-redirect.ts"
-cp "$REPO_ROOT/birds/magpie-legacy/vendor/repetition-loop-abort.ts" "$TMP_STAGE/workspace-src/birds/magpie-legacy/vendor/repetition-loop-abort.ts"
-rsync -a --delete --exclude '*.test.ts' \
-  "$REPO_ROOT/birds/magpie-legacy/src/" "$TMP_STAGE/workspace-src/birds/magpie-legacy/src/"
-
-# Explicit bare-pi wrapper and container forwarder runtime inventory only.
-cp "$REPO_ROOT/scripts/magpie-eval/barePi/main.ts" "$TMP_STAGE/workspace-src/scripts/magpie-eval/barePi/main.ts"
-cp "$REPO_ROOT/scripts/magpie-eval/barePi/barePi.ts" "$TMP_STAGE/workspace-src/scripts/magpie-eval/barePi/barePi.ts"
-cp "$REPO_ROOT/scripts/magpie-eval/relay/forwarder.ts" "$TMP_STAGE/workspace-src/scripts/magpie-eval/relay/forwarder.ts"
-cp "$REPO_ROOT/scripts/magpie-eval/relay/headers.ts" "$TMP_STAGE/workspace-src/scripts/magpie-eval/relay/headers.ts"
 rm -rf "$INPUTS/runtime/workspace"
 
 NODE_DIST_DIR="$TMP_STAGE/node-v${NODE_VERSION}-linux-${NODE_ARCH}"

@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildPiTheme } from "@avandar/aiviary-core";
 import { z } from "zod";
@@ -1193,6 +1193,86 @@ export function buildPairedOverheadInputs(options: {
   };
 }
 
+const MARKERS_POPULATED_CHECK_SCHEMA = z.looseObject({
+  completedPairs: z.record(z.string(), z.unknown()).optional(),
+  invalidGroups: z.record(z.string(), z.unknown()).optional(),
+  slotReservations: z.array(z.unknown()).optional(),
+});
+
+/** Reads optional sibling `pair-markers.json` to detect scored reservations. */
+async function _hasPopulatedPairMarkers(
+  canonicalOut: string,
+): Promise<boolean> {
+  const markersPath = join(
+    dirname(canonicalOut),
+    `.${basename(canonicalOut)}.magpie-runtime`,
+    "pair-markers.json",
+  );
+  let rawText: string;
+  try {
+    const stats = await lstat(markersPath);
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      return true;
+    }
+    rawText = await readFile(markersPath, "utf8");
+  } catch (error: unknown) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") {
+      return false;
+    }
+    return true;
+  }
+  try {
+    const parsed = MARKERS_POPULATED_CHECK_SCHEMA.safeParse(
+      JSON.parse(rawText),
+    );
+    if (!parsed.success) {
+      return true;
+    }
+    return (
+      (parsed.data.slotReservations?.length ?? 0) > 0 ||
+      Object.keys(parsed.data.completedPairs ?? {}).length > 0 ||
+      Object.keys(parsed.data.invalidGroups ?? {}).length > 0
+    );
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Rejects recalibration under the machine lease once scored reservations,
+ * persisted attempts, or non-pending L3-L5 gates exist so prior campaign
+ * provenance and passed gates can never be overwritten or decoupled from a
+ * changed calibration ID.
+ *
+ * @param out Private campaign evidence destination directory.
+ */
+export async function assertCampaignNotPopulatedForCalibration(
+  out: string,
+): Promise<void> {
+  let existing: Awaited<ReturnType<typeof readEvidence>>;
+  let canonicalOut: string;
+  try {
+    canonicalOut = await realpath(out);
+    existing = await readEvidence(canonicalOut);
+  } catch {
+    return;
+  }
+  const hasPostL2Gate =
+    existing.campaign.gates.L3 !== "pending" ||
+    existing.campaign.gates.L4 !== "pending" ||
+    existing.campaign.gates.L5 !== "pending";
+  const hasMarkers = await _hasPopulatedPairMarkers(canonicalOut);
+  if (existing.attempts.length > 0 || hasPostL2Gate || hasMarkers) {
+    throw new Error(
+      "Refusing to recalibrate populated campaign: scored reservations, attempts, or post-L2 gates already exist. Start a new campaign destination.",
+    );
+  }
+}
+
 /** Persists calibrated `resources.json` and updates `campaign.json` in `out`. */
 async function _persistCalibrationEvidence(options: {
   out: string;
@@ -1201,6 +1281,7 @@ async function _persistCalibrationEvidence(options: {
   l2Controls?: Readonly<L2ControlVerification>;
 }): Promise<void> {
   const { out, manifest, reconciled, l2Controls } = options;
+  await assertCampaignNotPopulatedForCalibration(out);
   const existing = await readEvidence(out);
   if (existing.campaign.contractId !== manifest.commonId) {
     throw new Error(
@@ -1897,6 +1978,9 @@ async function _runCalibrateUnderLock(
   out: string,
   options: Readonly<CalibrateOptions>,
 ): Promise<Resource[]> {
+  if (options.persist !== false) {
+    await assertCampaignNotPopulatedForCalibration(out);
+  }
   const root = options.root ?? DEFAULT_REPO_ROOT;
   const manifest = await loadCalibrationManifest(root);
   const defaultHandle =

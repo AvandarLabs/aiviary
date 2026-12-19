@@ -7,6 +7,8 @@ services:
     privileged: false
     security_opt:
       - no-new-privileges:true
+    labels:
+      dev.avandar.magpie.outer_slot: "${MAGPIE_OUTER_SLOT_ID:-}"
     logging:
       driver: local
       options:
@@ -43,6 +45,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    labels:
+      dev.avandar.magpie.outer_slot: "${MAGPIE_OUTER_SLOT_ID:-}"
     logging:
       driver: local
       options:
@@ -84,6 +88,8 @@ services:
       - no-new-privileges:true
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    labels:
+      dev.avandar.magpie.outer_slot: "${MAGPIE_OUTER_SLOT_ID:-}"
     logging:
       driver: local
       options:
@@ -118,3 +124,5 @@ services:
 volumes:
   slot_relay:
     driver: local
+    labels:
+      dev.avandar.magpie.outer_slot: "${MAGPIE_OUTER_SLOT_ID:-}"

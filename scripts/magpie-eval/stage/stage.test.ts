@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rm,
   symlink,
@@ -28,12 +29,15 @@ import {
   OUTER_TASKS,
 } from "../schedule/schedule.ts";
 import { resolveUvPythonInstallDir } from "../supervisor/docker.ts";
+import * as l1ControlsModule from "./l1Controls.ts";
 import {
   assertContainerIsolationProbeResult,
   assertMinimalRuntimeWorkspaceInventory,
   assertObservedWrapperEnvMatches,
   buildContainerIsolationProbeScript,
-  stageMinimalRuntimeWorkspaceTree,
+  buildOuterL1ComposeOverrideYaml,
+  buildRequiredL1IsolationProfiles,
+  runLiveIsolationAndEnvControls,
 } from "./l1Controls.ts";
 import {
   buildForcedTimeoutOuterOptions,
@@ -1870,16 +1874,34 @@ describe("stage offline runtime and verifier replay", () => {
     expect(prepText).toContain("packages/core");
     expect(prepText).toContain("--ignore-scripts");
 
-    // 2. Stage minimal runtime tree from repo and verify inventory + real execution of all 3 entrypoints.
+    // 2. N4: Exercise prepare.sh's real production selection routine directly
+    // (no duplicate TS staging helper in l1Controls.ts) and execute all 3 entrypoints.
+    expect("stageMinimalRuntimeWorkspaceTree" in l1ControlsModule).toBe(false);
     const tempRoot = await realpath(
       await mkdtemp(join(tmpdir(), "magpie-minimal-runtime-")),
     );
+    const collectRelFiles = async (
+      dir: string,
+      prefix = "",
+    ): Promise<string[]> => {
+      const entries = await readdir(dir, { withFileTypes: true });
+      const nested = await Promise.all(
+        entries.map((entry) => {
+          const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+          if (entry.isDirectory()) {
+            return collectRelFiles(join(dir, entry.name), rel);
+          }
+          return Promise.resolve([rel]);
+        }),
+      );
+      return nested.flat().sort();
+    };
     try {
       const wsDir = join(tempRoot, "workspace");
-      const files = await stageMinimalRuntimeWorkspaceTree({
-        repoRoot: REPO_ROOT,
-        destDir: wsDir,
+      execFileSync("bash", [PREPARE_SH, "--stage-workspace-src", wsDir], {
+        encoding: "utf8",
       });
+      const files = await collectRelFiles(wsDir);
       expect(() => {
         assertMinimalRuntimeWorkspaceInventory(files);
       }).not.toThrow();
@@ -2037,6 +2059,7 @@ describe("stage offline runtime and verifier replay", () => {
       missingAllowedPaths: [],
       forbiddenReadablePaths: [],
       testFilesFound: [],
+      appWritable: true,
       workspaceWritable: false,
       binWritable: false,
       relayTagsStatus: 200,
@@ -2069,6 +2092,7 @@ describe("stage offline runtime and verifier replay", () => {
           ],
         },
       ],
+      ["unwritable /app", { appWritable: false }],
       ["writable workspace", { workspaceWritable: true }],
       ["writable bin", { binWritable: true }],
       ["relay unreachable", { relayTagsStatus: 0 }],
@@ -2185,6 +2209,137 @@ describe("stage offline runtime and verifier replay", () => {
       }, Promise.resolve());
     } finally {
       await rm(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("R1: covers inner Compose AND all three outer task image/mount profiles in live L1 isolation controls", async () => {
+    const innerImageId = `sha256:${"1".repeat(64)}`;
+    const outerTaskImages = {
+      "constraints-scheduling": `sha256:${"2".repeat(64)}`,
+      "log-summary-date-ranges": `sha256:${"3".repeat(64)}`,
+      "multi-source-data-merger": `sha256:${"4".repeat(64)}`,
+    } as const;
+    const supervisorImageId = `sha256:${"5".repeat(64)}`;
+
+    const profiles = buildRequiredL1IsolationProfiles({
+      innerImageId,
+      outerTaskImages,
+    });
+    expect(
+      profiles.map((profile) => {
+        return {
+          id: profile.profileId,
+          kind: profile.kind,
+          isolation: profile.isolationProfile,
+          image: profile.taskImageId,
+        };
+      }),
+    ).toEqual([
+      {
+        id: "inner",
+        kind: "inner",
+        isolation: "inner",
+        image: innerImageId,
+      },
+      {
+        id: "outer:constraints-scheduling",
+        kind: "outer",
+        isolation: "harbor-main",
+        image: outerTaskImages["constraints-scheduling"],
+      },
+      {
+        id: "outer:log-summary-date-ranges",
+        kind: "outer",
+        isolation: "harbor-main",
+        image: outerTaskImages["log-summary-date-ranges"],
+      },
+      {
+        id: "outer:multi-source-data-merger",
+        kind: "outer",
+        isolation: "harbor-main",
+        image: outerTaskImages["multi-source-data-merger"],
+      },
+    ]);
+
+    const outerOverride = buildOuterL1ComposeOverrideYaml({
+      logsAgentDir: "/tmp/l1/agent",
+      logsVerifierDir: "/tmp/l1/verifier",
+      logsArtifactsDir: "/tmp/l1/artifacts",
+    });
+    expect(outerOverride).toContain("/logs/agent");
+    expect(outerOverride).toContain("/logs/verifier");
+    expect(outerOverride).toContain("/logs/artifacts");
+
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-l1-profiles-")),
+    );
+    try {
+      const inputsDir = join(tempRoot, "inputs");
+      const srcWs = join(tempRoot, "ws-src");
+      await mkdir(join(inputsDir, "runtime", "bin"), { recursive: true });
+      execFileSync("bash", [PREPARE_SH, "--stage-workspace-src", srcWs]);
+      const archivePath = join(inputsDir, "runtime", "workspace.tar.gz");
+      execFileSync("tar", ["-czf", archivePath, "-C", srcWs, "."], {
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+      });
+
+      const observedProfiles: Array<{
+        profileId: string;
+        taskImageId: string;
+        isolationProfile: string;
+        hasWorkspace: boolean;
+      }> = [];
+      const passRes = await runLiveIsolationAndEnvControls({
+        inputsDir,
+        workspaceArchivePath: archivePath,
+        innerImageId,
+        outerTaskImages,
+        supervisorImageId,
+        repoRoot: REPO_ROOT,
+        runProfileProbe: async (profile, ctx) => {
+          observedProfiles.push({
+            profileId: profile.profileId,
+            taskImageId: profile.taskImageId,
+            isolationProfile: profile.isolationProfile,
+            hasWorkspace: ctx.stagedWsDir.length > 0 && ctx.relayPort > 0,
+          });
+        },
+      });
+      expect(passRes).toEqual({ ok: true });
+      expect(observedProfiles).toHaveLength(4);
+      expect(
+        observedProfiles.map((profile) => {
+          return profile.profileId;
+        }),
+      ).toEqual([
+        "inner",
+        "outer:constraints-scheduling",
+        "outer:log-summary-date-ranges",
+        "outer:multi-source-data-merger",
+      ]);
+      expect(
+        observedProfiles.every((profile) => {
+          return profile.hasWorkspace;
+        }),
+      ).toBe(true);
+
+      // Failure in ANY distinct outer image (not just multi-source-data-merger) fails closed.
+      const failRes = await runLiveIsolationAndEnvControls({
+        inputsDir,
+        workspaceArchivePath: archivePath,
+        innerImageId,
+        outerTaskImages,
+        supervisorImageId,
+        repoRoot: REPO_ROOT,
+        runProfileProbe: async (profile) => {
+          if (profile.profileId === "outer:log-summary-date-ranges") {
+            throw new Error("env leak in log-summary-date-ranges");
+          }
+        },
+      });
+      expect(failRes).toEqual({ ok: false, reason: "staging_failed" });
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
     }
   });
 });

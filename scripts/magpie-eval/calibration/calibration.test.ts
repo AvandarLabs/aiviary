@@ -1663,4 +1663,129 @@ describe("ordered prompt and tool overhead calibration", () => {
       });
     }).toThrow(/signed deltas/i);
   });
+
+  it("N1: rejects recalibration under the machine lease once scored reservations, attempts, or post-L2 gates exist", async () => {
+    const manifest = await loadCalibrationManifest(REPO_ROOT);
+    const initialTokens = [20, 20, 20, 21, 20, 21, 25, 30];
+    const changedTokens = [22, 22, 22, 23, 22, 23, 27, 35];
+    const obsA = _buildObservations(initialTokens);
+    const obsB = _buildObservations(changedTokens);
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cal-n1-")),
+    );
+    const lockPath = join(tempRoot, "n1.lock");
+    try {
+      // 1. Seed calibrated campaign with passed L2, then populate a scored slot reservation in pair-markers.json.
+      const outReserved = join(tempRoot, "campaign-reserved");
+      await saveEvidence({
+        out: outReserved,
+        kind: "campaign",
+        value: _makeCampaign(manifest.commonId),
+      });
+      await calibrate(outReserved, {
+        root: REPO_ROOT,
+        lockPath,
+        l2Controls: _validL2Controls(),
+        runProbe: async (probe) => {
+          return probe.label === "unmodified-legacy"
+            ? obsA.unmodifiedLegacy
+            : obsA.steps.find((item) => {
+                return item.label === probe.label;
+              })!;
+        },
+      });
+      const beforeReserved = await readEvidence(outReserved);
+      const runtimeReserved = join(
+        tempRoot,
+        `.campaign-reserved.magpie-runtime`,
+      );
+      await mkdir(runtimeReserved, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(runtimeReserved, "pair-markers.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: beforeReserved.campaign.runId,
+          completedPairs: {},
+          invalidGroups: {},
+          slotReservations: [
+            {
+              pairId: "inner-r1-01-inclusive-date-filter",
+              arm: "bare-pi",
+              attemptGroup: 1,
+              actualOrder: 1,
+              configId: beforeReserved.resources[0]!.configId,
+              reservedAtUtc: "2026-12-19T00:00:00.000Z",
+              status: "reserved",
+            },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+
+      let probesRanOnReserved = 0;
+      await expect(
+        calibrate(outReserved, {
+          root: REPO_ROOT,
+          lockPath,
+          l2Controls: _validL2Controls(),
+          runProbe: async (probe) => {
+            probesRanOnReserved += 1;
+            return probe.label === "unmodified-legacy"
+              ? obsB.unmodifiedLegacy
+              : obsB.steps.find((item) => {
+                  return item.label === probe.label;
+                })!;
+          },
+        }),
+      ).rejects.toThrow(/recalibrat|populated|scored/i);
+      expect(probesRanOnReserved).toBe(0);
+      expect((await readEvidence(outReserved)).campaign.calibrationId).toBe(
+        beforeReserved.campaign.calibrationId,
+      );
+
+      // 2. Populated campaign with passed L3 gate rejects recalibration without overwriting provenance.
+      const outPassedL3 = join(tempRoot, "campaign-passed-l3");
+      await saveEvidence({
+        out: outPassedL3,
+        kind: "campaign",
+        value: {
+          ...beforeReserved.campaign,
+          gates: {
+            L1: "passed",
+            L2: "passed",
+            L3: "passed",
+            L4: "pending",
+            L5: "pending",
+          },
+        },
+      });
+      await saveEvidence({
+        out: outPassedL3,
+        kind: "resources",
+        value: beforeReserved.resources,
+      });
+      let probesRanOnL3 = 0;
+      await expect(
+        calibrate(outPassedL3, {
+          root: REPO_ROOT,
+          lockPath,
+          l2Controls: _validL2Controls(),
+          runProbe: async (probe) => {
+            probesRanOnL3 += 1;
+            return probe.label === "unmodified-legacy"
+              ? obsB.unmodifiedLegacy
+              : obsB.steps.find((item) => {
+                  return item.label === probe.label;
+                })!;
+          },
+        }),
+      ).rejects.toThrow(/recalibrat|populated|scored/i);
+      expect(probesRanOnL3).toBe(0);
+      expect((await readEvidence(outPassedL3)).campaign.calibrationId).toBe(
+        beforeReserved.campaign.calibrationId,
+      );
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -452,7 +452,11 @@ from strictly offline L1 verification:
   verifier replay and `/tests` with `UV_PYTHON_DOWNLOADS=never` and
   `UV_NO_CONFIG=1`, `test_magpie_harbor.py`, live isolation/readability/env
   sterility/relay-only reachability and denial controls in `l1Controls.ts`
-  verifying `workspace.tar.gz` inventory, UID-10001 readability boundaries,
+  verifying `workspace.tar.gz` inventory (staged from `prepare.sh`'s single
+  production `stage_runtime_workspace_sources` routine), UID-10001 readability
+  boundaries and `/app` writability across all four distinct scored task
+  image/mount profiles (the inner Compose stack plus all three outer task
+  images with Harbor's effective `/logs/{agent,verifier,artifacts}` mounts),
   exact `buildSterileArmEnv` startup env for both arms, relay `/api/tags`, and
   denial of `/api/pull`, direct Ollama, internet, and other host ports, and the
   short-deadline forced-timeout detached-writer Harbor control extracting
@@ -550,19 +554,25 @@ chmod 0755 /app`, preserving original input files, modes, and verifier
   baseline, isolation, cgroup, and warm-up checks during `"setup"` before
   Harbor's timed `"run"` entry and passes an absolute monotonic `deadlineNs`
   into `runSlot` (never resetting stale starts to the current clock). Requires
-  exactly one trial directory and a validated terminal `result.json` matching
-  the expected task (either the slot task ID or its pinned `harborRef` such as
-  `terminal-bench/<task>` written by Harbor `0.30.0`), arm, model, and
-  `"magpie-harbor"` identity, reconciling
-  native process exit status/signal, typed Harbor exceptions, `result.json`
-  vs `verifier/reward.txt` agreement, and CTRF or anchored pytest summary
-  counts (`parseVerifierTestCounts`). Preserves a measured `AgentTimeoutError`
-  with established reward (`complete: true`, `timedPass: false`,
-  `successAfterTimeout: true`), while recording an infrastructure fault on
-  nonzero native exit, signal termination, missing/invalid terminal
-  `result.json`, identity mismatch, reward disagreement, or unexpected trial
-  exceptions. Missing reward or zero collected tests marks the grade incomplete
-  (`missing_reward` or `no_tests_collected`).
+  exactly one trial directory and a validated terminal `result.json` carrying
+  Harbor `0.30.0`'s terminal fields (including explicit nullable
+  `exception_info`, validated ISO-8601 `finished_at` timestamp, `agent_info`,
+  `config`, and nullable `verifier_result`) matching the expected task (either
+  the slot task ID or its pinned `harborRef` such as `terminal-bench/<task>`
+  written by Harbor `0.30.0`), arm, model, and `"magpie-harbor"` identity,
+  reconciling native process exit status/signal, typed Harbor exceptions,
+  `result.json` vs `verifier/reward.txt` agreement, and coherent binary reward
+  (`0` vs `1`) against CTRF or anchored pytest summary counts
+  (`parseVerifierTestCounts`). Tracks each outer slot's Harbor Compose project
+  from creation via `dev.avandar.magpie.outer_slot` labels and job trial names,
+  confirming deletion of main and sidecar containers before releasing the
+  machine lease. Preserves a measured `AgentTimeoutError` with established
+  reward (`complete: true`, `timedPass: false`, `successAfterTimeout: true`),
+  while recording an infrastructure fault on nonzero native exit, signal
+  termination, missing/invalid terminal `result.json`, identity mismatch,
+  reward/test-count disagreement, or unexpected trial exceptions. Missing
+  reward or zero collected tests marks the grade incomplete (`missing_reward`
+  or `no_tests_collected`).
 - **Adapter unit test command (required at stage):**
 
 ```sh
@@ -703,8 +713,12 @@ machine-wide lock enforcement:
   permitting the first outer pair (`constraints-scheduling`), and requires
   actual Harbor verifier execution (`collected > 0`, numeric reward, native
   trial ID) before setting `gates.L3 = "passed"`. `run` rejects execution until
-  both smoke gates pass, registers teardown owners before the first Compose or
-  native `smevals`/`harbor` side effect, propagates an `AbortSignal` through
+  both smoke gates pass, persists inner Compose and outer Harbor project
+  ownership records durably before the first externally visible startup
+  operation (and preserves uncertain ownership on thrown setup/teardown paths
+  so cross-process recovery blocks until cleaned), preserves known task bytes
+  and fixture/verifier hashes with honest phase and unknown unobserved
+  telemetry on generic dispatch fault rows, propagates an `AbortSignal` through
   inner provisioning, native runners, and outer verification, latches
   `SIGINT`/`SIGTERM`/`SIGHUP` teardown so active native processes, container
   stacks, and relays shut down cleanly before deleting owned scratch and
@@ -782,7 +796,11 @@ pnpm magpie-eval report --out "$campaign" [--verbose]
 - **Live L2 calibration wiring (`calibrate`, `runLiveL2Controls`):** Acquires
   the same machine-wide lock (`acquireMachineLock`) before starting pre-checks,
   probes, or warm-up and holds it through finalization (releasing in `finally`)
-  so calibration cannot compete with another campaign destination. Pre-checks
+  so calibration cannot compete with another campaign destination. Under that
+  machine lease, `assertCampaignNotPopulatedForCalibration()` rejects
+  recalibration once scored reservations, persisted attempts, or non-pending
+  L3-L5 gates exist so prior campaign provenance and passed gates can never be
+  overwritten. Pre-checks
   the installed pinned model digest via `/api/tags` (always available on a cold
   Ollama server) and fails early on digest or `context_length` mismatch only if
   `/api/ps` already lists the model as loaded without rejecting a cold/empty
@@ -890,13 +908,13 @@ retain zero raw prompts, responses, host paths, or private campaign archives.
 
 #### Gate status (L1-L5)
 
-| Gate             | Status   | Verified evidence summary                                                                                                                                                                                                                                                                                    |
-| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| L1 (`stage`)     | `passed` | Offline caches, platform/image/layer digests, Task 9 baseline hashes, 3 outer task digests, Group A controls (UID `10001:10001` `/app` writability and positive solutions, grader invisibility, sterile env, relay denial), 11/11 Harbor tests, cgroup v2 timeout                                            |
-| L2 (`calibrate`) | `passed` | Exact model digest, `131072` active context, local-only routes, 8 steps matching unmodified `magpie-legacy` (`2495` tokens), edit/tool calls, on-disk `vcc_recall`                                                                                                                                           |
-| L3 (`smoke`)     | `passed` | 4 valid rows, 2 valid pairs (`inclusive-date-filter` AB validated before `constraints-scheduling` AB with actual Harbor verifier execution under UID `10001:10001`; both jointly solved), zero faults                                                                                                        |
-| L4 (`run`)       | `passed` | 11/11 valid pairs (16 inner + 6 outer = 22 valid graded rows + 1 retained zero-turn pre-launch `process_error` on `inner-r1-04-cli-exit-status` `attemptGroup: 1` cleanly recovered in `attemptGroup: 2`, chronological order 1..23), 0 missing slots, `relay_and_pi` coverage complete on all 22 valid rows |
-| L5 (`report`)    | `passed` | Offline replay on clean `f3f6a86dff80821136203cecc6b9d4df842f0ca1`: manifest/calibration/config IDs, 23-row chronology, planned commands, fresh empty-dest scheduling, zero model/grader calls, byte-identical summary                                                                                       |
+| Gate             | Status   | Verified evidence summary                                                                                                                                                                                                                                                                                                                  |
+| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| L1 (`stage`)     | `passed` | Offline caches, platform/image/layer digests, Task 9 baseline hashes, 3 outer task digests, Group A controls (UID `10001:10001` `/app` writability and positive solutions, grader invisibility, sterile env, relay denial), 11/11 Harbor tests, cgroup v2 timeout                                                                          |
+| L2 (`calibrate`) | `passed` | Exact model digest, `131072` active context, local-only routes, 8 steps matching unmodified `magpie-legacy` (`2495` tokens), edit/tool calls, on-disk `vcc_recall`                                                                                                                                                                         |
+| L3 (`smoke`)     | `passed` | 4 valid rows, 2 valid pairs (`inclusive-date-filter` AB validated before `constraints-scheduling` AB with scored worker execution under UID `10001:10001` and writable `/app` followed by native Harbor verifier execution under the container's default user; both jointly solved), zero faults                                           |
+| L4 (`run`)       | `passed` | 11/11 valid pairs (16 inner + 6 outer = 22 valid graded rows + 1 retained invalidated `process_error` fault row on `inner-r1-04-cli-exit-status` `attemptGroup: 1` with unobserved execution telemetry, recovered in `attemptGroup: 2`, chronological order 1..23), 0 missing slots, `relay_and_pi` coverage complete on all 22 valid rows |
+| L5 (`report`)    | `passed` | Offline replay on clean `f3f6a86dff80821136203cecc6b9d4df842f0ca1`: manifest/calibration/config IDs, 23-row chronology, planned commands, fresh empty-dest scheduling, zero model/grader calls, byte-identical summary                                                                                                                     |
 
 #### L2 ordered initial prompt and tool overhead
 
@@ -924,11 +942,13 @@ retain zero raw prompts, responses, host paths, or private campaign archives.
 | inner |       8 / 8 |         8 / 8 (100%) |               8 / 8 (100%) | 0 / 0 / 8 / 0                   |            0 pp |        0 |                     0 |            0 |     8 / 8 per arm |
 | outer |       3 / 3 |         3 / 3 (100%) |               3 / 3 (100%) | 0 / 0 / 3 / 0                   |            0 pp |        0 |                     0 |            0 |     3 / 3 per arm |
 
-- Outer verifier collection confirmed real offline Harbor `0.30.0` test
-  execution under UID `10001:10001` with writable `/app` on all 6 slots
-  (`constraints-scheduling` `3/3` per arm, `log-summary-date-ranges` `2/2` per
-  arm, `multi-source-data-merger` `3/3` per arm; `reward: 1`, `timedPass: true`
-  on all 6 outer rows).
+- Outer execution ran each scored agent as worker UID `10001:10001` with
+  writable `/app` (producing worker-owned outputs) followed by offline Harbor
+  `0.30.0` native verifier execution under the container's default user (`root`
+  in the three pinned task images) on all 6 slots (`constraints-scheduling`
+  `3/3` per arm, `log-summary-date-ranges` `2/2` per arm,
+  `multi-source-data-merger` `3/3` per arm; `reward: 1`, `timedPass: true` on
+  all 6 outer rows).
 
 #### Joint-solve efficiency counts and deltas (`B - A`)
 

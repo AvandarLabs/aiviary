@@ -55,6 +55,8 @@ const STANDARD_HOST_TOOL_DIRS = [
   "/bin",
 ] as const;
 const GATE_FIFO_DIR = "/tmp/magpie-gates" as const;
+const DEFAULT_GATE_OPEN_TIMEOUT_MS = 5_000;
+const DEFAULT_GATE_JOIN_TIMEOUT_MS = 6_000;
 const ALLOWED_INNER_MOUNT_DESTINATIONS = new Set<string>([
   "/opt/m2/workspace",
   "/opt/m2/bin",
@@ -133,8 +135,14 @@ export type WorkerExecHandle = {
     exitCode: number | null;
     signal: WorkerExitSignal | null;
   }>;
-  cancelLaunch?: () => Promise<void>;
-  waitLaunchSettled?: () => Promise<void>;
+  cancelLaunch?: () => Promise<boolean | void>;
+  waitLaunchSettled?: () => Promise<boolean | void>;
+};
+
+/** Optional bounded timing configuration for `startGatedWorkerLifecycle`. */
+export type GatedWorkerLifecycleConfig = {
+  gateOpenTimeoutMs?: number;
+  gateJoinTimeoutMs?: number;
 };
 
 /** Spawned child process interface used by `startGatedWorkerLifecycle`. */
@@ -163,7 +171,12 @@ export type GatedWorkerLifecycleOps = {
     }>,
   ) => Promise<void>;
   openGateFifo: (
-    options: Readonly<{ containerId: string; gateFifoPath: string }>,
+    options: Readonly<{
+      containerId: string;
+      gateFifoPath: string;
+      signal: AbortSignal;
+      timeoutMs: number;
+    }>,
   ) => Promise<void>;
   killGatedWorkerPid: (containerId: string, pid: string) => Promise<void>;
   unlinkGateFifo: (containerId: string, gateFifoPath: string) => Promise<void>;
@@ -371,9 +384,17 @@ async function _execDockerSafe(
   argv: readonly string[],
   resourceId: string,
   retryHint: string,
+  execOptions?: Readonly<{ timeoutMs?: number; signal?: AbortSignal }>,
 ): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("docker", [...argv]);
+    const { stdout } = await execFileAsync("docker", [...argv], {
+      ...(execOptions?.timeoutMs !== undefined
+        ? { timeout: execOptions.timeoutMs, killSignal: "SIGKILL" as const }
+        : {}),
+      ...(execOptions?.signal !== undefined
+        ? { signal: execOptions.signal, killSignal: "SIGKILL" as const }
+        : {}),
+    });
     return stdout;
   } catch (error: unknown) {
     const exitCode =
@@ -1219,11 +1240,13 @@ async function _inspectLiveContainer(
 async function _execDockerControl(
   containerId: string,
   args: readonly string[],
+  execOptions?: Readonly<{ timeoutMs?: number; signal?: AbortSignal }>,
 ): Promise<string> {
   return _execDockerSafe(
     buildDockerControlArgv(containerId, args),
     "docker:control",
     "Verify Docker container cgroup control access and retry.",
+    execOptions,
   );
 }
 
@@ -1292,18 +1315,26 @@ async function _attachWorkerPidToCgroup(options: {
   ]);
 }
 
-/** Releases a gated worker FIFO by writing `"go"` and unlinking the FIFO. */
+/** Releases a gated worker FIFO with bounded timeout and abort support. */
 async function _openWorkerGateFifo(options: {
   containerId: string;
   gateFifoPath: string;
+  signal: AbortSignal;
+  timeoutMs: number;
 }): Promise<void> {
-  await _execDockerControl(options.containerId, [
-    "sh",
-    "-c",
-    'printf "go\\n" > "$1" && rm -f "$1"',
-    "magpie-gate-go",
-    options.gateFifoPath,
-  ]);
+  const timeoutSeconds = Math.max(1, Math.ceil(options.timeoutMs / 1000));
+  await _execDockerControl(
+    options.containerId,
+    [
+      "sh",
+      "-c",
+      'if command -v timeout >/dev/null 2>&1; then exec timeout -k 1 "$2" sh -c \'printf "go\\n" > "$1" && rm -f "$1"\' magpie-gate-write "$1"; else printf "go\\n" > "$1" && rm -f "$1"; fi',
+      "magpie-gate-go",
+      options.gateFifoPath,
+      String(timeoutSeconds),
+    ],
+    { timeoutMs: options.timeoutMs, signal: options.signal },
+  );
 }
 
 /** Attaches UTF-8 line-splitting stdout reader to a spawned worker process. */
@@ -1331,11 +1362,53 @@ function _attachStdoutLineReader(
 
 type GatedLifecycleState = {
   cancelled: boolean;
+  launchUnconfirmed: boolean;
+  gateAbortController: AbortController;
   workerPid?: string;
   child?: GatedWorkerSpawnHandle;
   placementPromise?: Promise<void>;
-  cancelPromise?: Promise<void>;
+  cancelPromise?: Promise<boolean>;
 };
+
+/** Aborts the pending gate FIFO open controller idempotently. */
+function _abortGateOpen(state: GatedLifecycleState, reason: string): void {
+  if (!state.gateAbortController.signal.aborted) {
+    state.gateAbortController.abort(new Error(reason));
+  }
+}
+
+/** Awaits a promise settlement within `timeoutMs`, returning `false` on timeout. */
+async function _awaitBoundedSettlement(
+  promise: Promise<unknown> | undefined,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (promise === undefined) {
+    return true;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise.then(
+        () => {
+          return true;
+        },
+        () => {
+          return true;
+        },
+      ),
+      new Promise<boolean>((resolvePromise) => {
+        timer = setTimeout(() => {
+          resolvePromise(false);
+        }, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 /** Kills any gated worker PID, unlinks its FIFO, and kills the local child. */
 async function _cleanupCancelledOrFailedLaunch(
@@ -1356,15 +1429,24 @@ async function _cleanupCancelledOrFailedLaunch(
   state.child?.kill("SIGKILL");
 }
 
-/** Places a gated PID into its cgroup and opens the gate only if uncancelled. */
-async function _runWorkerPlacement(options: {
+type RunWorkerPlacementOptions = {
   state: GatedLifecycleState;
   ops: Readonly<GatedWorkerLifecycleOps>;
   execOptions: Readonly<WorkerExecOptions>;
   gateFifoPath: string;
   pid: string;
-}): Promise<void> {
-  const { state, ops, execOptions, gateFifoPath, pid } = options;
+  gateOpenTimeoutMs: number;
+};
+
+/** Places a gated PID into its cgroup and opens the gate only if uncancelled. */
+async function _runWorkerPlacement(
+  options: Readonly<RunWorkerPlacementOptions>,
+): Promise<void> {
+  const { state, ops, execOptions, gateFifoPath, pid, gateOpenTimeoutMs } =
+    options;
+  const isStopped = (): boolean => {
+    return state.cancelled || state.gateAbortController.signal.aborted;
+  };
   const cleanup = (): Promise<void> => {
     return _cleanupCancelledOrFailedLaunch(
       state,
@@ -1374,7 +1456,7 @@ async function _runWorkerPlacement(options: {
     );
   };
   state.workerPid = pid;
-  if (state.cancelled) {
+  if (isStopped()) {
     await cleanup();
     return;
   }
@@ -1384,13 +1466,18 @@ async function _runWorkerPlacement(options: {
       cgroupName: execOptions.cgroupName,
       pid,
     });
-    if (state.cancelled) {
+    if (isStopped()) {
       await cleanup();
       return;
     }
     await ops.openGateFifo({
       containerId: execOptions.containerId,
       gateFifoPath,
+      signal: AbortSignal.any([
+        state.gateAbortController.signal,
+        AbortSignal.timeout(gateOpenTimeoutMs),
+      ]),
+      timeoutMs: gateOpenTimeoutMs,
     });
   } catch {
     await cleanup();
@@ -1404,6 +1491,7 @@ function _watchGatedWorkerStderr(options: {
   ops: Readonly<GatedWorkerLifecycleOps>;
   execOptions: Readonly<WorkerExecOptions>;
   gateFifoPath: string;
+  gateOpenTimeoutMs: number;
 }): void {
   let pidSeen = false;
   let buf = "";
@@ -1423,6 +1511,7 @@ function _watchGatedWorkerStderr(options: {
       execOptions: options.execOptions,
       gateFifoPath: options.gateFifoPath,
       pid,
+      gateOpenTimeoutMs: options.gateOpenTimeoutMs,
     });
   });
 }
@@ -1433,8 +1522,9 @@ function _spawnAndTrackGatedChild(options: {
   ops: Readonly<GatedWorkerLifecycleOps>;
   execOptions: Readonly<WorkerExecOptions>;
   gateFifoPath: string;
+  gateOpenTimeoutMs: number;
 }): Promise<{ exitCode: number | null; signal: WorkerExitSignal | null }> {
-  const { state, ops, execOptions, gateFifoPath } = options;
+  const { state, ops, execOptions, gateFifoPath, gateOpenTimeoutMs } = options;
   const child = ops.spawnGatedChild({
     containerId: execOptions.containerId,
     cwd: execOptions.cwd,
@@ -1453,12 +1543,17 @@ function _spawnAndTrackGatedChild(options: {
     ops,
     execOptions,
     gateFifoPath,
+    gateOpenTimeoutMs,
   });
   child.stdin.on("error", () => {});
   child.stdin.end(Buffer.from(execOptions.input));
   return new Promise((resolvePromise, reject) => {
-    child.onceError(reject);
+    child.onceError((error) => {
+      _abortGateOpen(state, "Gated worker child errored before gate opened.");
+      reject(error);
+    });
     child.onceClose((code, signal) => {
+      _abortGateOpen(state, "Gated worker reader exited.");
       flushStdout();
       resolvePromise({ exitCode: code, signal: _normalizeSignal(signal) });
     });
@@ -1512,59 +1607,123 @@ function _createDefaultGatedWorkerOps(): GatedWorkerLifecycleOps {
   };
 }
 
-/** Builds `cancelLaunch` and `waitLaunchSettled` joining all continuations. */
+/** Joins a list of pending launch promises within `timeoutMs`, flagging failure. */
+async function _joinLaunchPromises(
+  state: GatedLifecycleState,
+  promises: ReadonlyArray<Promise<unknown> | undefined>,
+  timeoutMs: number,
+): Promise<boolean> {
+  const results = await promises.reduce<Promise<boolean[]>>(
+    async (previous, promise) => {
+      const acc = await previous;
+      return [...acc, await _awaitBoundedSettlement(promise, timeoutMs)];
+    },
+    Promise.resolve([]),
+  );
+  if (
+    results.some((joined) => {
+      return !joined;
+    })
+  ) {
+    state.launchUnconfirmed = true;
+  }
+  return !state.launchUnconfirmed;
+}
+
+/** Executes single-flight bounded cancellation of a gated worker launch. */
+async function _executeBoundedCancelLaunch(input: {
+  state: GatedLifecycleState;
+  ops: Readonly<GatedWorkerLifecycleOps>;
+  containerId: string;
+  gateFifoPath: string;
+  fifoPromise: Promise<void>;
+  gateJoinTimeoutMs: number;
+}): Promise<boolean> {
+  const {
+    state,
+    ops,
+    containerId,
+    gateFifoPath,
+    fifoPromise,
+    gateJoinTimeoutMs,
+  } = input;
+  await _joinLaunchPromises(
+    state,
+    [fifoPromise, state.placementPromise],
+    gateJoinTimeoutMs,
+  );
+  await _cleanupCancelledOrFailedLaunch(state, ops, containerId, gateFifoPath);
+  return _joinLaunchPromises(
+    state,
+    [state.placementPromise],
+    gateJoinTimeoutMs,
+  );
+}
+
+/** Builds bounded `cancelLaunch` and `waitLaunchSettled` joining continuations. */
 function _createGatedLifecycleControls(input: {
   state: GatedLifecycleState;
   ops: Readonly<GatedWorkerLifecycleOps>;
   containerId: string;
   gateFifoPath: string;
   fifoPromise: Promise<void>;
+  gateJoinTimeoutMs: number;
 }): Pick<WorkerExecHandle, "cancelLaunch" | "waitLaunchSettled"> {
-  const { state, ops, containerId, gateFifoPath, fifoPromise } = input;
   return {
     cancelLaunch: () => {
-      if (state.cancelPromise === undefined) {
-        state.cancelled = true;
-        state.cancelPromise = (async () => {
-          await fifoPromise.catch(() => {});
-          await state.placementPromise?.catch(() => {});
-          await _cleanupCancelledOrFailedLaunch(
-            state,
-            ops,
-            containerId,
-            gateFifoPath,
-          );
-          await state.placementPromise?.catch(() => {});
-        })();
+      if (input.state.cancelPromise === undefined) {
+        input.state.cancelled = true;
+        _abortGateOpen(input.state, "Gated worker launch cancelled.");
+        input.state.cancelPromise = _executeBoundedCancelLaunch(input);
       }
-      return state.cancelPromise;
+      return input.state.cancelPromise;
     },
-    waitLaunchSettled: async () => {
-      await fifoPromise.catch(() => {});
-      await state.placementPromise?.catch(() => {});
-      await state.cancelPromise?.catch(() => {});
+    waitLaunchSettled: () => {
+      return _joinLaunchPromises(
+        input.state,
+        [
+          input.fifoPromise,
+          input.state.placementPromise,
+          input.state.cancelPromise,
+        ],
+        input.gateJoinTimeoutMs,
+      );
     },
   };
 }
 
 /**
- * Unifies FIFO setup, gated worker spawn, cgroup attachment, gate open, and
- * cancellation into one lifecycle. Prevents a cancelled launch from spawning
- * or opening its gate and joins every pending placement continuation before
- * cancellation or shutdown settles.
+ * Unifies FIFO setup, gated worker spawn, cgroup attachment, bounded/cancellable
+ * gate open, and cancellation into one lifecycle. Prevents a cancelled launch
+ * from spawning or opening its gate, aborts FIFO open if the reader disappears,
+ * and surfaces `false` from `cancelLaunch`/`waitLaunchSettled` if a pending
+ * writer cannot be joined within the bound.
  *
  * @param options Worker exec contract.
  * @param ops Optional injectable lifecycle operations (defaults to live Docker).
+ * @param config Optional bounded gate-open and join timeouts.
  * @returns `WorkerExecHandle` with `exitPromise`, `cancelLaunch`, and `waitLaunchSettled`.
  */
 export function startGatedWorkerLifecycle(
   options: Readonly<WorkerExecOptions>,
   ops: Readonly<GatedWorkerLifecycleOps> = _createDefaultGatedWorkerOps(),
+  config: Readonly<GatedWorkerLifecycleConfig> = {},
 ): WorkerExecHandle {
   _assertValidContainerId(options.containerId);
   _assertValidCgroupName(options.cgroupName);
+  const gateOpenTimeoutMs =
+    config.gateOpenTimeoutMs ?? DEFAULT_GATE_OPEN_TIMEOUT_MS;
+  const gateJoinTimeoutMs =
+    config.gateJoinTimeoutMs ??
+    (config.gateOpenTimeoutMs !== undefined
+      ? config.gateOpenTimeoutMs
+      : DEFAULT_GATE_JOIN_TIMEOUT_MS);
   const gateFifoPath = `${GATE_FIFO_DIR}/gate-${randomBytes(8).toString("hex")}`;
-  const state: GatedLifecycleState = { cancelled: false };
+  const state: GatedLifecycleState = {
+    cancelled: false,
+    launchUnconfirmed: false,
+    gateAbortController: new AbortController(),
+  };
   const fifoPromise = ops.createGateFifo(options.containerId, gateFifoPath);
   const exitPromise = fifoPromise.then(async () => {
     if (state.cancelled) {
@@ -1578,6 +1737,7 @@ export function startGatedWorkerLifecycle(
       ops,
       execOptions: options,
       gateFifoPath,
+      gateOpenTimeoutMs,
     });
   });
   return {
@@ -1588,6 +1748,7 @@ export function startGatedWorkerLifecycle(
       containerId: options.containerId,
       gateFifoPath,
       fifoPromise,
+      gateJoinTimeoutMs,
     }),
   };
 }

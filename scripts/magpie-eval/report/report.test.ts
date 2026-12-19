@@ -1026,4 +1026,113 @@ describe("paired report reducer and clustered bootstrap", () => {
     expect(skippedOuterSummary.completedPairs).toBe(0);
     expect(skippedOuterSummary.reasonCodes).toContain("pin_mismatch");
   });
+
+  it("R6: rejects a second arm dispatched after an invalid first arm in the same group while preserving immediate group-2 retry", () => {
+    const campaign = _makeCampaign();
+    const resources = _makeResources();
+    const pair1 = _slotsForPair("inner-r1-01-inclusive-date-filter");
+
+    // 1. Legitimate v3-style retry: invalid arm 1 alone in group 1, immediately retried in group 2 -> accepted!
+    const validGroupRetry = [
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "interrupted_incomplete",
+        attemptGroup: 1,
+        actualOrder: 1,
+      }),
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 2,
+      }),
+      _makeAttempt({
+        slot: pair1[1],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 3,
+      }),
+    ];
+    const validRetrySummary = buildReport({
+      campaign,
+      resources,
+      attempts: validGroupRetry,
+    });
+    expect(validRetrySummary.completedPairs).toBe(1);
+    expect(validRetrySummary.reasonCodes).not.toContain("pin_mismatch");
+
+    // 2. Illegal history: invalid arm 1 followed by arm 2 in group 1 (even if later retried in group 2) -> rejected!
+    const illegalSecondArm = [
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "interrupted_incomplete",
+        attemptGroup: 1,
+        actualOrder: 1,
+      }),
+      _makeAttempt({
+        slot: pair1[1],
+        outcome: "pass",
+        attemptGroup: 1,
+        actualOrder: 2,
+      }),
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 3,
+      }),
+      _makeAttempt({
+        slot: pair1[1],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 4,
+      }),
+    ];
+    const rejectedSummary = buildReport({
+      campaign,
+      resources,
+      attempts: illegalSecondArm,
+    });
+    expect(rejectedSummary.complete).toBe(false);
+    expect(rejectedSummary.exitCode).toBe(1);
+    expect(rejectedSummary.status).toBe("fault");
+    expect(rejectedSummary.completedPairs).toBe(0);
+    expect(rejectedSummary.reasonCodes).toContain("pin_mismatch");
+    expect(bootstrap(illegalSecondArm)).toEqual([]);
+
+    // 3. Control: valid measured arm 1 followed by invalid arm 2 in group 1, then retried in group 2 -> legitimate!
+    const validFirstInvalidSecond = [
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "pass",
+        attemptGroup: 1,
+        actualOrder: 1,
+      }),
+      _makeAttempt({
+        slot: pair1[1],
+        outcome: "interrupted_incomplete",
+        attemptGroup: 1,
+        actualOrder: 2,
+      }),
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 3,
+      }),
+      _makeAttempt({
+        slot: pair1[1],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 4,
+      }),
+    ];
+    const validSecondFaultSummary = buildReport({
+      campaign,
+      resources,
+      attempts: validFirstInvalidSecond,
+    });
+    expect(validSecondFaultSummary.completedPairs).toBe(1);
+    expect(validSecondFaultSummary.reasonCodes).not.toContain("pin_mismatch");
+  });
 });

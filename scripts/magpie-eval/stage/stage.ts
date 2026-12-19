@@ -1875,10 +1875,19 @@ function _createIsolationAndEnvSuiteCheck(
         options.inputsDir,
         ...options.manifest.runtime.workspaceArchivePath.split("/"),
       ),
-      taskImageId:
-        options.manifest.tasks["multi-source-data-merger"].image.imageId,
+      innerImageId: options.manifest.runtime.innerImage.imageId,
+      outerTaskImages: {
+        "constraints-scheduling":
+          options.manifest.tasks["constraints-scheduling"].image.imageId,
+        "log-summary-date-ranges":
+          options.manifest.tasks["log-summary-date-ranges"].image.imageId,
+        "multi-source-data-merger":
+          options.manifest.tasks["multi-source-data-merger"].image.imageId,
+      },
       supervisorImageId: options.manifest.runtime.supervisorImage.imageId,
       repoRoot: options.repoRoot,
+      dockerHost: options.dockerHost,
+      dockerComposePluginPath: options.dockerComposePluginPath,
     });
   };
 }

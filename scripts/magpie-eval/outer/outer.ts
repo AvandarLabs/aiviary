@@ -43,6 +43,7 @@ import {
   SLOT_SCHEMA,
 } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
+import { createBoundaryFaultError } from "../supervisor/cgroup.ts";
 import {
   assertContainerIsolation,
   buildDefaultHostToolPath,
@@ -77,9 +78,13 @@ const DEFAULT_CONFIG_ID = "0".repeat(64);
 const CONTROL_SOCKET_ENV = "MAGPIE_OUTER_CONTROL_SOCKET" as const;
 const CONTROL_TOKEN_ENV = "MAGPIE_OUTER_CONTROL_TOKEN" as const;
 const INSTRUCTION_SHA_ENV = "MAGPIE_OUTER_INSTRUCTION_SHA256" as const;
+const OUTER_SLOT_ID_ENV = "MAGPIE_OUTER_SLOT_ID" as const;
+const OUTER_SLOT_LABEL_KEY = "dev.avandar.magpie.outer_slot" as const;
 const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const ISO_TIMESTAMP_RE =
+  /^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$/;
 const CANARY_LINE_RE = /^(?:<!--.*canary.*-->|#.*canary.*)$/i;
 const PYTEST_SUMMARY_LINE_RE =
   /^=+\s+(.+?)\s+in\s+[0-9.]+s(?:\s+\([^)]*\))?\s*=+\r?$/gm;
@@ -164,8 +169,26 @@ export type BuildHarborToolEnvOptions = {
   stagedNode?: string;
   relayPort?: number;
   relayToken?: string;
+  outerSlotId?: string;
   path?: string;
   dockerHost?: string;
+};
+
+/** Context passed when confirming deletion of a Harbor Compose project. */
+export type ConfirmOuterProjectDeletedContext = {
+  slotToken: string;
+  jobName: string;
+  jobsDir: string;
+  containerId?: string;
+  dockerHost?: string;
+  toolPath?: string;
+  execDocker?: (argv: readonly string[]) => Promise<string>;
+};
+
+/** Metadata reported when registering outer Harbor teardown before spawn. */
+export type OuterTeardownMetadata = {
+  outerProjectToken: string;
+  jobName: string;
 };
 
 /** Options for validating local `job.yaml` and `compose.yaml` before dispatch. */
@@ -222,7 +245,13 @@ export type RunOuterOptions = {
     bundleDir: string,
   ) => Promise<void>;
   signal?: AbortSignal;
-  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
+  onTeardownRegistered?: (
+    teardown: () => Promise<void>,
+    metadata?: Readonly<OuterTeardownMetadata>,
+  ) => void | Promise<void>;
+  confirmOuterProjectDeleted?: (
+    context: Readonly<ConfirmOuterProjectDeletedContext>,
+  ) => Promise<void>;
   runProcess?: OuterProcessRunner;
 };
 
@@ -268,6 +297,8 @@ const LOGGING_SCHEMA = z.strictObject({
   options: z.record(z.string(), z.string()),
 });
 
+const COMPOSE_LABELS_SCHEMA = z.record(z.string(), z.string()).optional();
+
 const OUTER_COMPOSE_SCHEMA = z.strictObject({
   services: z.strictObject({
     main: z.strictObject({
@@ -277,6 +308,7 @@ const OUTER_COMPOSE_SCHEMA = z.strictObject({
       working_dir: z.literal(EVAL_CWD),
       privileged: z.literal(false),
       security_opt: z.array(z.string()).min(1),
+      labels: COMPOSE_LABELS_SCHEMA,
       logging: LOGGING_SCHEMA,
       environment: z.record(z.string(), z.string()),
       volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
@@ -291,6 +323,7 @@ const OUTER_COMPOSE_SCHEMA = z.strictObject({
       privileged: z.literal(false),
       cap_drop: z.array(z.string()).min(1),
       security_opt: z.array(z.string()).min(1),
+      labels: COMPOSE_LABELS_SCHEMA,
       logging: LOGGING_SCHEMA,
       environment: z.record(z.string(), z.string()),
       volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
@@ -305,6 +338,7 @@ const OUTER_COMPOSE_SCHEMA = z.strictObject({
       cap_drop: z.array(z.string()).min(1),
       security_opt: z.array(z.string()).min(1),
       extra_hosts: z.array(z.string().min(1)).min(1),
+      labels: COMPOSE_LABELS_SCHEMA,
       logging: LOGGING_SCHEMA,
       environment: z.record(z.string(), z.string()),
       volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
@@ -314,6 +348,7 @@ const OUTER_COMPOSE_SCHEMA = z.strictObject({
   volumes: z.strictObject({
     slot_relay: z.strictObject({
       driver: z.literal("local"),
+      labels: COMPOSE_LABELS_SCHEMA,
     }),
   }),
 });
@@ -344,30 +379,44 @@ const CONTROL_MSG_SCHEMA = z.discriminatedUnion("op", [
   }),
 ]);
 
+/** Validates an ISO-8601 timestamp string with timezone offset and real calendar date. */
+function _isValidIsoTimestamp(value: string): boolean {
+  const match = ISO_TIMESTAMP_RE.exec(value);
+  if (match === null) {
+    return false;
+  }
+  const year = Number.parseInt(match[1] ?? "0", 10);
+  const month = Number.parseInt(match[2] ?? "0", 10);
+  const day = Number.parseInt(match[3] ?? "0", 10);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() + 1 !== month ||
+    check.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(value));
+}
+
 const TRIAL_RESULT_SCHEMA = z.looseObject({
   id: z.string().min(1),
   task_name: z.string().min(1),
   trial_name: z.string().min(1),
-  finished_at: z.string().min(1),
-  config: z
-    .looseObject({
-      agent: z
+  finished_at: z.string().refine(_isValidIsoTimestamp),
+  config: z.looseObject({
+    agent: z.looseObject({
+      model_name: z.string().nullable().optional(),
+      kwargs: z
         .looseObject({
-          model_name: z.string().nullable().optional(),
-          kwargs: z
-            .looseObject({
-              arm: z.string().optional(),
-            })
-            .optional(),
+          arm: z.string().optional(),
         })
         .optional(),
-    })
-    .optional(),
-  agent_info: z
-    .looseObject({
-      name: z.string().min(1),
-    })
-    .optional(),
+    }),
+  }),
+  agent_info: z.looseObject({
+    name: z.string().min(1),
+  }),
   agent_result: z
     .looseObject({
       metadata: z
@@ -383,14 +432,12 @@ const TRIAL_RESULT_SCHEMA = z.looseObject({
     .looseObject({
       rewards: z.record(z.string(), z.number().finite()).nullable().optional(),
     })
-    .nullable()
-    .optional(),
+    .nullable(),
   exception_info: z
     .looseObject({
       exception_type: z.string().min(1),
     })
-    .nullable()
-    .optional(),
+    .nullable(),
 });
 
 const CTRF_SCHEMA = z.looseObject({
@@ -721,6 +768,7 @@ export function buildHarborToolEnv(
       options.relayPort === undefined ? undefined : String(options.relayPort),
     ],
     ["MAGPIE_RELAY_TOKEN", options.relayToken],
+    [OUTER_SLOT_ID_ENV, options.outerSlotId],
   ];
   optionalPairs.forEach(([key, value]) => {
     if (value !== undefined) {
@@ -1592,6 +1640,26 @@ function _buildCompleteOuterGrade(
   });
 }
 
+/** Returns true iff binary reward (0 or 1) agrees coherently with pytest counts. */
+function _isBinaryRewardCoherentWithCounts(
+  reward: number,
+  counts: Readonly<VerifierTestCounts>,
+): boolean {
+  if (reward !== 0 && reward !== 1) {
+    return false;
+  }
+  if (
+    counts.collected <= 0 ||
+    counts.passed < 0 ||
+    counts.failed < 0 ||
+    counts.passed + counts.failed > counts.collected
+  ) {
+    return false;
+  }
+  const allPassed = counts.failed === 0 && counts.passed === counts.collected;
+  return reward === 1 ? allPassed : !allPassed;
+}
+
 /** Reconciles validated native Harbor trial results, process status, and reward. */
 function _reconcileOuterGrade(
   execution: Readonly<Execution>,
@@ -1616,6 +1684,14 @@ function _reconcileOuterGrade(
       verifierStatus: "error",
       outcome: "incomplete",
       reasonCodes: ["no_tests_collected"],
+    });
+  }
+  if (!_isBinaryRewardCoherentWithCounts(trial.reward, trial.counts)) {
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "error",
+      outcome: "fault",
+      reasonCodes: ["grader_failed"],
     });
   }
   return _buildCompleteOuterGrade(execution, trial, trial.reward, trial.counts);
@@ -2048,6 +2124,233 @@ async function _loadOuterPrepInputs(
   return { instructionBytes, hostTools, testsTree, relayPort };
 }
 
+/**
+ * Sanitizes a Harbor `session_id` to Harbor 0.30.0's exact Docker Compose
+ * `--project-name` format (lowercase, leading `'0'` if non-alphanumeric,
+ * non-`[a-z0-9_-]` replaced with `'-'`).
+ *
+ * @param sessionId Raw Harbor environment session identifier.
+ * @returns Sanitized Docker Compose project name.
+ */
+export function sanitizeHarborComposeProjectName(sessionId: string): string {
+  const lowered = sessionId.toLowerCase();
+  const prefixed = /^[a-z0-9]/.test(lowered) ? lowered : `0${lowered}`;
+  return prefixed.replace(/[^a-z0-9_-]/g, "-");
+}
+
+/** Splits non-empty trimmed lines from `docker` stdout. */
+function _splitNonEmptyLines(stdout: string): string[] {
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => {
+      return line.trim();
+    })
+    .filter((line) => {
+      return line !== "";
+    });
+}
+
+/** Executes one host `docker` command with sterile env and bounded timeout. */
+function _createOuterDockerExec(
+  options: Readonly<{ dockerHost?: string; toolPath?: string }>,
+): (argv: readonly string[]) => Promise<string> {
+  const env: Record<string, string> = {
+    PATH: options.toolPath ?? buildDefaultHostToolPath(),
+    TZ: "UTC",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    ...(options.dockerHost !== undefined
+      ? { DOCKER_HOST: options.dockerHost }
+      : {}),
+  };
+  return async (argv) => {
+    const { stdout } = await execFileAsync("docker", [...argv], {
+      env,
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+    });
+    return stdout;
+  };
+}
+
+/** Inspects `com.docker.compose.project` labels on candidate container IDs. */
+async function _inspectContainerProjects(
+  containerIds: readonly string[],
+  execDocker: (argv: readonly string[]) => Promise<string>,
+): Promise<string[]> {
+  const names = await Promise.all(
+    containerIds.map(async (id) => {
+      const raw = await execDocker([
+        "inspect",
+        "--format",
+        '{{index .Config.Labels "com.docker.compose.project"}}',
+        id,
+      ]).catch(() => {
+        return "";
+      });
+      const trimmed = raw.trim();
+      return trimmed !== "" && trimmed !== "<no value>" ? trimmed : undefined;
+    }),
+  );
+  return names.filter((name): name is string => {
+    return name !== undefined;
+  });
+}
+
+/** Discovers Harbor Compose project names from job dirs, container, and slot label. */
+async function _discoverOuterComposeProjects(
+  options: Readonly<ConfirmOuterProjectDeletedContext>,
+  execDocker: (argv: readonly string[]) => Promise<string>,
+): Promise<string[]> {
+  const projects = new Set<string>();
+  const jobRoot = join(options.jobsDir, options.jobName);
+  const dirents = await readdir(jobRoot, { withFileTypes: true }).catch(() => {
+    return [];
+  });
+  dirents.forEach((entry) => {
+    if (entry.isDirectory() && !entry.name.startsWith(".")) {
+      projects.add(sanitizeHarborComposeProjectName(`${entry.name}__env`));
+    }
+  });
+  const slotContainerIds = _splitNonEmptyLines(
+    await execDocker([
+      "ps",
+      "-aq",
+      "--filter",
+      `label=${OUTER_SLOT_LABEL_KEY}=${options.slotToken}`,
+    ]),
+  );
+  const inspectTargets = [
+    ...new Set([
+      ...slotContainerIds,
+      ...(options.containerId !== undefined ? [options.containerId] : []),
+    ]),
+  ];
+  const inspectedProjects = await _inspectContainerProjects(
+    inspectTargets,
+    execDocker,
+  );
+  inspectedProjects.forEach((proj) => {
+    projects.add(proj);
+  });
+  return [...projects];
+}
+
+/** Builds Docker label filters matching a slot token and discovered projects. */
+function _buildOuterLabelFilters(
+  slotToken: string,
+  projects: readonly string[],
+): string[] {
+  return [
+    `label=${OUTER_SLOT_LABEL_KEY}=${slotToken}`,
+    ...projects.map((project) => {
+      return `label=com.docker.compose.project=${project}`;
+    }),
+  ];
+}
+
+/** Lists all Docker container IDs matching slot label or discovered projects. */
+async function _listOuterProjectContainerIds(
+  slotToken: string,
+  projects: readonly string[],
+  execDocker: (argv: readonly string[]) => Promise<string>,
+): Promise<string[]> {
+  const filters = _buildOuterLabelFilters(slotToken, projects);
+  const lists = await Promise.all(
+    filters.map(async (filter) => {
+      return _splitNonEmptyLines(
+        await execDocker(["ps", "-aq", "--filter", filter]),
+      );
+    }),
+  );
+  return [...new Set(lists.flat())];
+}
+
+/** Best-effort removal of matching Docker volumes and networks for a slot. */
+async function _removeOuterProjectVolumesAndNetworks(
+  slotToken: string,
+  projects: readonly string[],
+  execDocker: (argv: readonly string[]) => Promise<string>,
+): Promise<void> {
+  const filters = _buildOuterLabelFilters(slotToken, projects);
+  const queryIds = (kind: "volume" | "network") => {
+    return Promise.all(
+      filters.map((filter) => {
+        return execDocker([kind, "ls", "-q", "--filter", filter])
+          .then(_splitNonEmptyLines)
+          .catch(() => {
+            return [];
+          });
+      }),
+    );
+  };
+  const [volLists, netLists] = await Promise.all([
+    queryIds("volume"),
+    queryIds("network"),
+  ]);
+  const vols = [...new Set(volLists.flat())];
+  const nets = [...new Set(netLists.flat())];
+  if (vols.length > 0) {
+    await execDocker(["volume", "rm", "-f", ...vols]).catch(() => {});
+  }
+  if (nets.length > 0) {
+    await execDocker(["network", "rm", ...nets]).catch(() => {});
+  }
+}
+
+/**
+ * Confirms that every Docker container (main AND sidecars) belonging to a
+ * Harbor outer trial Compose project or slot label is deleted, removing any
+ * leftovers and verifying zero remaining containers via Docker before
+ * returning. Throws `stop_unconfirmed` if Docker fails or any container lives.
+ *
+ * @param options Tracked slot token, job dir/name, optional container ID, and exec hook.
+ */
+export async function confirmOuterProjectContainersDeleted(
+  options: Readonly<ConfirmOuterProjectDeletedContext>,
+): Promise<void> {
+  const execDocker = options.execDocker ?? _createOuterDockerExec(options);
+  try {
+    const projects = await _discoverOuterComposeProjects(options, execDocker);
+    const initialIds = await _listOuterProjectContainerIds(
+      options.slotToken,
+      projects,
+      execDocker,
+    );
+    if (initialIds.length > 0) {
+      await execDocker(["rm", "-f", ...initialIds]).catch(() => {});
+    }
+    await _removeOuterProjectVolumesAndNetworks(
+      options.slotToken,
+      projects,
+      execDocker,
+    );
+    const remainingIds = await _listOuterProjectContainerIds(
+      options.slotToken,
+      projects,
+      execDocker,
+    );
+    if (remainingIds.length > 0) {
+      throw createBoundaryFaultError({
+        faultCode: "stop_unconfirmed",
+        resourceId: "outer-compose:teardown",
+        retryHint:
+          "Confirm Harbor main and sidecar container deletion before clearing the machine lock.",
+      });
+    }
+  } catch (error: unknown) {
+    if (error instanceof Error && error.message.includes("stop_unconfirmed")) {
+      throw error;
+    }
+    throw createBoundaryFaultError({
+      faultCode: "stop_unconfirmed",
+      resourceId: "outer-compose:teardown",
+      retryHint:
+        "Verify Docker daemon access and confirm Harbor container deletion before retrying.",
+    });
+  }
+}
+
 /** Prepares validated outer slot, hashes, empty HOME, and control server. */
 async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   const paths = await _validateOuterPaths(options);
@@ -2058,6 +2361,7 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   );
   const relayToken =
     options.slotOptions?.relayAuthToken ?? randomBytes(24).toString("hex");
+  const outerProjectToken = `magpie-outer-${randomBytes(8).toString("hex")}`;
   const emptyHome = await _createOuterEmptyHome(
     hostTools.dockerComposePluginPath,
   );
@@ -2082,6 +2386,7 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
       emptyHome,
       relayPort,
       relayToken,
+      outerProjectToken,
       dockerHost: hostTools.dockerHost,
       uvPythonInstallDir: hostTools.uvPythonInstallDir,
     };
@@ -2123,6 +2428,7 @@ function _buildHarborInvocation(
       stagedNode: options.stagedNode,
       relayPort: prep.relayPort,
       relayToken: prep.relayToken,
+      outerSlotId: prep.outerProjectToken,
       path: options.toolPath,
       dockerHost: prep.dockerHost,
     }),
@@ -2130,18 +2436,53 @@ function _buildHarborInvocation(
   };
 }
 
-/** Builds a single-flight teardown awaiting Harbor exit, abort/stop, and close. */
+/** Builds a memoized project deletion confirmer for live or injected runners. */
+function _createOuterProjectConfirmer(
+  options: Readonly<RunOuterOptions>,
+  prep: Readonly<PreparedOuterRun>,
+): () => Promise<void> {
+  const shouldConfirm =
+    options.confirmOuterProjectDeleted !== undefined ||
+    options.runProcess === undefined;
+  let pending: Promise<void> | undefined;
+  return () => {
+    if (!shouldConfirm) {
+      return Promise.resolve();
+    }
+    if (pending === undefined) {
+      const confirm =
+        options.confirmOuterProjectDeleted ??
+        confirmOuterProjectContainersDeleted;
+      pending = confirm({
+        slotToken: prep.outerProjectToken,
+        jobName: prep.jobName,
+        jobsDir: prep.canonicalJobs,
+        containerId: prep.control.getState().containerId,
+        dockerHost: prep.dockerHost,
+        toolPath: options.toolPath,
+      });
+    }
+    return pending;
+  };
+}
+
+/** Builds a single-flight teardown awaiting Harbor exit, abort/stop, project deletion, and close. */
 function _createHarborTeardown(
   prep: Readonly<PreparedOuterRun>,
   getProcessSettled: () => Promise<void>,
+  confirmProjectDeleted: () => Promise<void>,
 ): () => Promise<void> {
   let teardownPromise: Promise<void> | undefined;
   return () => {
     if (teardownPromise === undefined) {
       teardownPromise = (async () => {
         await getProcessSettled().catch(() => {});
-        await prep.control.abortAndStop();
-        await prep.control.close();
+        try {
+          await prep.control.abortAndStop();
+          await confirmProjectDeleted();
+        } finally {
+          await prep.control.close();
+        }
       })();
     }
     return teardownPromise;
@@ -2152,6 +2493,7 @@ function _createHarborTeardown(
 async function _invokeHarborRun(
   options: Readonly<RunOuterOptions>,
   prep: Readonly<PreparedOuterRun>,
+  confirmProjectDeleted: () => Promise<void>,
 ): Promise<{
   slotResult: RunSlotResult;
   nativeCancelled: boolean;
@@ -2160,11 +2502,17 @@ async function _invokeHarborRun(
   const runner = options.runProcess ?? spawnHarborProcess;
   const effectiveSignal = options.signal ?? options.slotOptions?.signal;
   let processSettled: Promise<void> = Promise.resolve();
-  options.onTeardownRegistered?.(
-    _createHarborTeardown(prep, () => {
+  const teardown = _createHarborTeardown(
+    prep,
+    () => {
       return processSettled;
-    }),
+    },
+    confirmProjectDeleted,
   );
+  await options.onTeardownRegistered?.(teardown, {
+    outerProjectToken: prep.outerProjectToken,
+    jobName: prep.jobName,
+  });
   if (effectiveSignal?.aborted === true) {
     throw new Error("Outer Harbor trial aborted before launch.");
   }
@@ -2175,9 +2523,7 @@ async function _invokeHarborRun(
   );
   const processResult = await runPromise;
   const state = prep.control.getState();
-  if (state.inFlightRun !== undefined) {
-    await state.inFlightRun.catch(() => {});
-  }
+  await state.inFlightRun?.catch(() => {});
   if (!state.dispatched || state.slotResult === undefined) {
     throw new Error(
       "Outer Harbor trial did not complete a validated supervisor dispatch.",
@@ -2188,6 +2534,49 @@ async function _invokeHarborRun(
     nativeCancelled: state.nativeCancelled,
     processResult,
   };
+}
+
+/** Runs Harbor, reads native trial evidence, and assembles the outer attempt. */
+async function _executeAndReconcileOuter(
+  options: Readonly<RunOuterOptions>,
+  prep: Readonly<PreparedOuterRun>,
+  confirmProjectDeleted: () => Promise<void>,
+): Promise<Attempt> {
+  const dispatched = await _invokeHarborRun(
+    options,
+    prep,
+    confirmProjectDeleted,
+  );
+  const trial = await _readNativeTrialEvidence(
+    prep.canonicalJobs,
+    prep.jobName,
+    prep.slot,
+    prep.expectedHarborRef,
+  );
+  const nativeTimeout = trial.nativeAgentTimeout || dispatched.nativeCancelled;
+  const execution: Execution = {
+    ...dispatched.slotResult.execution,
+    nativeTimeout,
+    terminalReason:
+      nativeTimeout && !dispatched.slotResult.execution.supervisorTimeout
+        ? "native_timeout"
+        : dispatched.slotResult.execution.terminalReason,
+  };
+  const grade = _reconcileOuterGrade(
+    execution,
+    trial,
+    dispatched.processResult,
+  );
+  return _assembleOuterAttempt({
+    options,
+    slot: prep.slot,
+    instructionBytes: prep.instructionBytes,
+    instructionSha256: prep.instructionSha256,
+    verifierHash: prep.verifierHash,
+    slotResult: dispatched.slotResult,
+    execution,
+    grade,
+  });
 }
 
 /**
@@ -2204,41 +2593,34 @@ export async function runOuter(
   options: Readonly<RunOuterOptions>,
 ): Promise<Attempt> {
   const prep = await _prepareOuterRun(options);
+  const confirmProjectDeleted = _createOuterProjectConfirmer(options, prep);
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  let teardownError: unknown;
+  let attempt: Attempt | undefined;
   try {
-    const dispatched = await _invokeHarborRun(options, prep);
-    const trial = await _readNativeTrialEvidence(
-      prep.canonicalJobs,
-      prep.jobName,
-      prep.slot,
-      prep.expectedHarborRef,
-    );
-    const nativeTimeout =
-      trial.nativeAgentTimeout || dispatched.nativeCancelled;
-    const execution: Execution = {
-      ...dispatched.slotResult.execution,
-      nativeTimeout,
-      terminalReason:
-        nativeTimeout && !dispatched.slotResult.execution.supervisorTimeout
-          ? "native_timeout"
-          : dispatched.slotResult.execution.terminalReason,
-    };
-    const grade = _reconcileOuterGrade(
-      execution,
-      trial,
-      dispatched.processResult,
-    );
-    return _assembleOuterAttempt({
+    attempt = await _executeAndReconcileOuter(
       options,
-      slot: prep.slot,
-      instructionBytes: prep.instructionBytes,
-      instructionSha256: prep.instructionSha256,
-      verifierHash: prep.verifierHash,
-      slotResult: dispatched.slotResult,
-      execution,
-      grade,
-    });
+      prep,
+      confirmProjectDeleted,
+    );
+  } catch (error: unknown) {
+    primaryError = error;
+    hasPrimaryError = true;
   } finally {
+    try {
+      await confirmProjectDeleted();
+    } catch (error: unknown) {
+      teardownError = error;
+    }
     await prep.control.close();
     await rm(prep.emptyHome, { recursive: true, force: true });
   }
+  if (hasPrimaryError) {
+    throw primaryError;
+  }
+  if (teardownError !== undefined) {
+    throw teardownError;
+  }
+  return attempt!;
 }

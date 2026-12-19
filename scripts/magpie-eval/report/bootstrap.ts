@@ -146,7 +146,9 @@ export function evaluateAttemptOutcome(row: Readonly<Attempt>): AttemptOutcome {
     row.grade.verifierStatus === "passed" &&
     row.grade.reward === 1 &&
     innerFailedClear;
-  const withinBudget = row.elapsedMs <= row.slot.agentSeconds * 1000;
+  const withinBudget =
+    typeof row.elapsedMs === "number" &&
+    row.elapsedMs <= row.slot.agentSeconds * 1000;
   const cleanStop =
     row.execution.exitCode === 0 &&
     row.execution.signal === null &&
@@ -188,6 +190,10 @@ export function isCompleteMeasuredRow(row: Readonly<Attempt>): boolean {
   return (
     row.valid &&
     row.invalidationReasons.length === 0 &&
+    typeof row.elapsedMs === "number" &&
+    typeof row.taskBytes === "number" &&
+    typeof row.fixtureOrInstructionHash === "string" &&
+    typeof row.verifierHash === "string" &&
     execution.coverage === "complete" &&
     execution.counterSource !== "none" &&
     execution.requestedCalls.status === "observed" &&
@@ -252,8 +258,11 @@ function _pairPinsAndOrderMatch(
     orderMatches &&
     rowA.campaignId === rowB.campaignId &&
     rowA.attemptGroup === rowB.attemptGroup &&
+    typeof rowA.fixtureOrInstructionHash === "string" &&
     rowA.fixtureOrInstructionHash === rowB.fixtureOrInstructionHash &&
+    typeof rowA.verifierHash === "string" &&
     rowA.verifierHash === rowB.verifierHash &&
+    typeof rowA.taskBytes === "number" &&
     rowA.taskBytes === rowB.taskBytes &&
     slotA.commonId === slotB.commonId &&
     slotA.tier === slotB.tier &&
@@ -302,8 +311,8 @@ function _buildNormalizedPair(
     aGuardAbort: outA.guardAbort,
     bGuardAbort: outB.guardAbort,
     jointSolve: outA.timedPass && outB.timedPass,
-    wallMsA: rowA.elapsedMs,
-    wallMsB: rowB.elapsedMs,
+    wallMsA: typeof rowA.elapsedMs === "number" ? rowA.elapsedMs : 0,
+    wallMsB: typeof rowB.elapsedMs === "number" ? rowB.elapsedMs : 0,
     requestedCallsA: _observedValue(rowA.execution.requestedCalls),
     requestedCallsB: _observedValue(rowB.execution.requestedCalls),
     outputTokensA: _observedValue(rowA.execution.outputTokens),
@@ -442,6 +451,13 @@ function _validateBlockArms(
     };
   }
   if (block.length === 2) {
+    if (!isCompleteMeasuredRow(block[0]!)) {
+      return {
+        ok: false,
+        reason:
+          "Second arm dispatched in attempt group after an invalid first arm.",
+      };
+    }
     if (block[1]!.slot.arm !== expectedArms[1]) {
       return {
         ok: false,

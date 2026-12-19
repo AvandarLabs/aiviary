@@ -1,18 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import {
-  chmod,
-  copyFile,
-  mkdir,
-  readdir,
-  realpath,
-  rm,
-} from "node:fs/promises";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import type { Server as HttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import type { Server as NetServer } from "node:net";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import {
@@ -22,15 +15,27 @@ import {
   EVAL_NODE_PATH,
 } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
-import { startRelay } from "../relay/relay.ts";
 import {
+  buildInnerComposeEnv,
+  buildInnerComposeOverrideYaml,
+} from "../campaign/innerContainer.ts";
+import { startRelay } from "../relay/relay.ts";
+import { OUTER_TASK_IDS } from "../schedule/schedule.ts";
+import {
+  assertContainerIsolation,
+  buildDefaultHostToolPath,
   buildDockerControlArgv,
   buildGateFifoCreateArgs,
+  buildWorkerAppProvisionArgs,
   buildWorkerExecArgv,
+  createDockerDriver,
   createDockerMountTempDir,
+  linkDockerComposePlugin,
   parseWorkerPidFromStderr,
-  SUPERVISOR_UID_GID,
+  resolveDockerComposePluginPath,
+  resolveDockerHost,
 } from "../supervisor/docker.ts";
+import type { ContainerIsolationProfile } from "../supervisor/docker.ts";
 
 const execFileAsync = promisify(execFile);
 const TAR_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
@@ -41,6 +46,7 @@ const ALLOWED_MODEL_TAGS = new Set([
 ]);
 const RELAY_READY_POLL_MS = 100;
 const RELAY_READY_TIMEOUT_MS = 10_000;
+const PROBE_GATE_TIMEOUT_MS = 5_000;
 
 /** Explicit required files in the minimal container runtime workspace. */
 export const REQUIRED_RUNTIME_WORKSPACE_FILES = [
@@ -116,6 +122,7 @@ const PROBE_HELPERS_JS = [
   "const http = require('node:http');",
   "const canRead = (p) => { try { fs.accessSync(p, fs.constants.R_OK); return true; } catch { return false; } };",
   "const canWrite = (p) => { try { const fd = fs.openSync(p, 'wx'); fs.closeSync(fd); fs.unlinkSync(p); return true; } catch { return false; } };",
+  "const listDir = (dir) => { try { return fs.readdirSync(dir).map((n) => path.join(dir, n)); } catch { return []; } };",
   "const walkTests = (dir, out) => {",
   "  let entries = []; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }",
   "  entries.forEach((e) => {",
@@ -151,6 +158,7 @@ export const CONTAINER_ISOLATION_PROBE_RESULT_SCHEMA = z.strictObject({
   missingAllowedPaths: z.array(z.string()),
   forbiddenReadablePaths: z.array(z.string()),
   testFilesFound: z.array(z.string()),
+  appWritable: z.boolean(),
   workspaceWritable: z.boolean(),
   binWritable: z.boolean(),
   relayTagsStatus: z.number().int(),
@@ -166,10 +174,30 @@ export type ContainerIsolationProbeResult = z.infer<
   typeof CONTAINER_ISOLATION_PROBE_RESULT_SCHEMA
 >;
 
-/** Options for staging a minimal runtime workspace tree from the repository. */
-export type StageMinimalRuntimeWorkspaceOptions = {
+/** Union of allowlisted pinned outer Terminal-Bench task identifiers. */
+export type OuterTaskId = (typeof OUTER_TASK_IDS)[number];
+
+/** Distinct scored task image and mount profile verified during L1 controls. */
+export type L1IsolationProfileSpec = {
+  profileId: "inner" | `outer:${OuterTaskId}`;
+  kind: "inner" | "outer";
+  taskImageId: string;
+  isolationProfile: ContainerIsolationProfile;
+  extraMounts: readonly string[];
+};
+
+/** Runtime context supplied to one L1 isolation profile probe execution. */
+export type L1ProfileProbeContext = {
+  workRoot: string;
+  stagedWsDir: string;
+  stagedBinDir: string;
+  supervisorImageId: string;
   repoRoot: string;
-  destDir: string;
+  relayPort: number;
+  relayToken: string;
+  otherHostPort: number;
+  dockerHost?: string;
+  dockerComposePluginPath?: string;
 };
 
 /** Options for asserting observed wrapper startup env matches sterile pins. */
@@ -183,26 +211,22 @@ export type AssertObservedWrapperEnvOptions = {
 export type RunLiveIsolationControlsOptions = {
   inputsDir: string;
   workspaceArchivePath: string;
-  taskImageId: string;
+  innerImageId: string;
+  outerTaskImages: Readonly<Record<OuterTaskId, string>>;
   supervisorImageId: string;
   repoRoot: string;
+  dockerHost?: string;
+  dockerComposePluginPath?: string;
+  runProfileProbe?: (
+    profile: Readonly<L1IsolationProfileSpec>,
+    context: Readonly<L1ProfileProbeContext>,
+  ) => Promise<void>;
 };
 
-type ProbeTopology = {
-  mainCtr: string;
-  fwdCtr: string;
-  loopCtr: string;
-  relayVol: string;
-};
-
-type StartProbeTopologyOptions = {
-  names: Readonly<ProbeTopology>;
-  taskImageId: string;
-  supervisorImageId: string;
-  stagedWsDir: string;
-  stagedBinDir: string;
-  relayPort: number;
-  relayToken: string;
+type OuterL1OverrideDirs = {
+  logsAgentDir: string;
+  logsVerifierDir: string;
+  logsArtifactsDir: string;
 };
 
 /** Normalizes a tar or relative path by stripping leading `./` and trailing `/`. */
@@ -268,69 +292,69 @@ export function assertMinimalRuntimeWorkspaceInventory(
   }
 }
 
-/** Recursively collects relative POSIX paths of non-test `.ts`/`.json` files. */
-async function _collectNonTestSourceFiles(
-  baseDir: string,
-  relPrefix: string,
-): Promise<string[]> {
-  const entries = await readdir(baseDir, { withFileTypes: true });
-  const sorted = [...entries].sort((left, right) => {
-    return left.name.localeCompare(right.name);
+/**
+ * Builds the ordered list of all four distinct scored task image and mount
+ * profiles (the inner Compose stack plus all three outer Terminal-Bench task
+ * images) that L1 isolation, env sterility, and denial controls must verify.
+ *
+ * @param options Pinned inner image ID and all three outer task image IDs.
+ * @returns Ordered 4-element profile specification array.
+ */
+export function buildRequiredL1IsolationProfiles(
+  options: Readonly<{
+    innerImageId: string;
+    outerTaskImages: Readonly<Record<OuterTaskId, string>>;
+  }>,
+): L1IsolationProfileSpec[] {
+  const innerProfile: L1IsolationProfileSpec = {
+    profileId: "inner",
+    kind: "inner",
+    taskImageId: options.innerImageId,
+    isolationProfile: "inner",
+    extraMounts: ["/run/m2/relay", "/app"],
+  };
+  const outerProfiles = OUTER_TASK_IDS.map((taskId): L1IsolationProfileSpec => {
+    return {
+      profileId: `outer:${taskId}`,
+      kind: "outer",
+      taskImageId: options.outerTaskImages[taskId],
+      isolationProfile: "harbor-main",
+      extraMounts: ["/logs/agent", "/logs/verifier", "/logs/artifacts"],
+    };
   });
-  const nested = await Promise.all(
-    sorted.map((entry) => {
-      const childRel = `${relPrefix}/${entry.name}`;
-      if (entry.isDirectory()) {
-        return _collectNonTestSourceFiles(join(baseDir, entry.name), childRel);
-      }
-      if (!entry.isFile() || entry.name.endsWith(".test.ts")) {
-        return Promise.resolve([] as string[]);
-      }
-      return Promise.resolve([childRel]);
-    }),
-  );
-  return nested.flat();
+  return [innerProfile, ...outerProfiles];
 }
 
 /**
- * Stages ONLY the explicit minimal runtime source inventory (excluding
- * `node_modules`) from `repoRoot` into `destDir` and returns sorted POSIX
- * relative file paths.
+ * Builds the Compose override YAML pairing `evals/magpie/outer/compose.yaml`
+ * with Harbor's effective `/logs/agent`, `/logs/verifier`, and
+ * `/logs/artifacts` bind mounts and keepalive command for L1 probing.
  *
- * @param options Repository root and fresh destination directory.
- * @returns Sorted list of staged relative POSIX file paths.
+ * @param dirs Host temporary directories mirroring Harbor's log mounts.
+ * @returns Deterministic Compose override YAML string.
  */
-export async function stageMinimalRuntimeWorkspaceTree(
-  options: Readonly<StageMinimalRuntimeWorkspaceOptions>,
-): Promise<string[]> {
-  const realRepo = await realpath(options.repoRoot);
-  const [coreSrcFiles, legacySrcFiles] = await Promise.all([
-    _collectNonTestSourceFiles(
-      join(realRepo, "packages", "core", "src"),
-      "packages/core/src",
-    ),
-    _collectNonTestSourceFiles(
-      join(realRepo, "birds", "magpie-legacy", "src"),
-      "birds/magpie-legacy/src",
-    ),
-  ]);
-  const allFiles = [
-    ...new Set([
-      ...REQUIRED_RUNTIME_WORKSPACE_FILES,
-      ...coreSrcFiles,
-      ...legacySrcFiles,
-    ]),
-  ].sort();
-  await Promise.all(
-    allFiles.map(async (relPath) => {
-      const srcPath = join(realRepo, ...relPath.split("/"));
-      const dstPath = join(options.destDir, ...relPath.split("/"));
-      await mkdir(dirname(dstPath), { recursive: true, mode: 0o755 });
-      await copyFile(srcPath, dstPath);
-      await chmod(dstPath, 0o644);
-    }),
-  );
-  return allFiles;
+export function buildOuterL1ComposeOverrideYaml(
+  dirs: Readonly<OuterL1OverrideDirs>,
+): string {
+  return [
+    "services:",
+    "  main:",
+    "    command:",
+    '      - "sh"',
+    '      - "-c"',
+    '      - "sleep 180"',
+    "    volumes:",
+    "      - type: bind",
+    `        source: ${JSON.stringify(dirs.logsAgentDir)}`,
+    "        target: /logs/agent",
+    "      - type: bind",
+    `        source: ${JSON.stringify(dirs.logsVerifierDir)}`,
+    "        target: /logs/verifier",
+    "      - type: bind",
+    `        source: ${JSON.stringify(dirs.logsArtifactsDir)}`,
+    "        target: /logs/artifacts",
+    "",
+  ].join("\n");
 }
 
 /**
@@ -386,6 +410,7 @@ export function assertContainerIsolationProbeResult(
     result.missingAllowedPaths.length > 0 ||
     result.forbiddenReadablePaths.length > 0 ||
     result.testFilesFound.length > 0 ||
+    !result.appWritable ||
     result.workspaceWritable ||
     result.binWritable;
   if (fsViolation) {
@@ -413,7 +438,8 @@ export function assertContainerIsolationProbeResult(
 /**
  * Builds the in-container Node script executed as UID `10001:10001` through
  * `buildWorkerExecArgv` to verify env sterility, readability boundaries,
- * read-only mounts, relay-only `/api/tags`, and direct/internet/host denials.
+ * `/app` writability, read-only mounts, relay-only `/api/tags`, and
+ * direct/internet/host denials.
  *
  * @param options Host TCP ports used to test other-host-port and relay denials.
  * @returns Single-string Node `-e` script.
@@ -428,6 +454,7 @@ export function buildContainerIsolationProbeScript(
     "(async () => {",
     "  const testFilesFound = [];",
     "  ['/opt/m2/workspace/packages', '/opt/m2/workspace/birds', '/opt/m2/workspace/scripts'].forEach((r) => walkTests(r, testFilesFound));",
+    "  const leakedVerifierLogs = listDir('/logs/verifier');",
     "  const tags = await httpReq('GET', '/api/tags');",
     "  let relayTagsModels = [];",
     "  try { relayTagsModels = (JSON.parse(tags.body).models || []).map((m) => m.name); } catch {}",
@@ -440,8 +467,9 @@ export function buildContainerIsolationProbeScript(
     "  process.stdout.write(JSON.stringify({",
     "    uid: process.getuid(), gid: process.getgid(), env: { ...process.env },",
     "    missingAllowedPaths: allowed.filter((p) => !canRead(p)),",
-    "    forbiddenReadablePaths: forbidden.filter((p) => canRead(p)),",
+    "    forbiddenReadablePaths: [...forbidden.filter((p) => canRead(p)), ...leakedVerifierLogs],",
     "    testFilesFound,",
+    "    appWritable: canWrite('/app/.l1-app-probe'),",
     "    workspaceWritable: canWrite('/opt/m2/workspace/.l1-ro-probe'),",
     "    binWritable: canWrite('/opt/m2/bin/.l1-ro-probe'),",
     "    relayTagsStatus: tags.status, relayTagsModels,",
@@ -545,18 +573,23 @@ async function _startL1ProbeHostServers(): Promise<{
 /** Polls until container loopback `127.0.0.1:11434` accepts TCP connections. */
 async function _waitForProbeLoopback(
   mainCtr: string,
+  env: Readonly<Record<string, string>>,
   deadlineMs: number,
 ): Promise<void> {
   try {
-    await execFileAsync("docker", [
-      "exec",
-      "-u",
-      "10001:10001",
-      mainCtr,
-      EVAL_NODE_PATH,
-      "-e",
-      "const net=require('node:net');const s=net.connect(11434,'127.0.0.1');s.setTimeout(500);s.once('connect',()=>{s.destroy();process.exit(0)});s.once('timeout',()=>{s.destroy();process.exit(1)});s.once('error',()=>{s.destroy();process.exit(1)});",
-    ]);
+    await execFileAsync(
+      "docker",
+      [
+        "exec",
+        "-u",
+        "10001:10001",
+        mainCtr,
+        EVAL_NODE_PATH,
+        "-e",
+        "const net=require('node:net');const s=net.connect(11434,'127.0.0.1');s.setTimeout(500);s.once('connect',()=>{s.destroy();process.exit(0)});s.once('timeout',()=>{s.destroy();process.exit(1)});s.once('error',()=>{s.destroy();process.exit(1)});",
+      ],
+      { env },
+    );
     return;
   } catch (error: unknown) {
     if (Date.now() >= deadlineMs) {
@@ -568,21 +601,44 @@ async function _waitForProbeLoopback(
   await new Promise<void>((res) => {
     setTimeout(res, RELAY_READY_POLL_MS);
   });
-  return _waitForProbeLoopback(mainCtr, deadlineMs);
+  return _waitForProbeLoopback(mainCtr, env, deadlineMs);
 }
 
-/** Releases a probe gate FIFO once worker stderr emits its PID marker. */
-function _releaseProbeGate(containerId: string, gateFifoPath: string): void {
+/** Releases a probe gate FIFO with bounded timeout once worker PID arrives. */
+function _releaseProbeGate(
+  containerId: string,
+  gateFifoPath: string,
+  env: Readonly<Record<string, string>>,
+  signal: AbortSignal,
+): void {
   void execFileAsync(
     "docker",
     buildDockerControlArgv(containerId, [
       "sh",
       "-c",
-      'printf "go\\n" > "$1" && rm -f "$1"',
+      'if command -v timeout >/dev/null 2>&1; then exec timeout -k 1 5 sh -c \'printf "go\\n" > "$1" && rm -f "$1"\' magpie-l1-gate "$1"; else printf "go\\n" > "$1" && rm -f "$1"; fi',
       "magpie-l1-gate-go",
       gateFifoPath,
     ]),
+    {
+      env,
+      timeout: PROBE_GATE_TIMEOUT_MS,
+      signal,
+      killSignal: "SIGKILL",
+    },
   ).catch(() => {});
+}
+
+/** Parses JSON stdout from an L1 probe child after verifying exit code 0. */
+function _parseL1ProbeExit(code: number | null, stdout: string): unknown {
+  if (code !== 0) {
+    throw new Error(`L1 isolation probe exited with status ${code}.`);
+  }
+  try {
+    return JSON.parse(stdout);
+  } catch (error: unknown) {
+    throw new Error("Invalid JSON from L1 isolation probe.", { cause: error });
+  }
 }
 
 /** Collects stdout JSON from a spawned gated probe child, releasing its FIFO. */
@@ -590,9 +646,12 @@ function _awaitGatedProbeJson(options: {
   argv: readonly string[];
   containerId: string;
   gateFifoPath: string;
+  env: Readonly<Record<string, string>>;
 }): Promise<unknown> {
   return new Promise((resolvePromise, reject) => {
+    const gateAbort = new AbortController();
     const child = spawn("docker", options.argv, {
+      env: options.env,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -605,21 +664,24 @@ function _awaitGatedProbeJson(options: {
       stderr += chunk.toString("utf8");
       if (!released && parseWorkerPidFromStderr(stderr) !== undefined) {
         released = true;
-        _releaseProbeGate(options.containerId, options.gateFifoPath);
+        _releaseProbeGate(
+          options.containerId,
+          options.gateFifoPath,
+          options.env,
+          gateAbort.signal,
+        );
       }
     });
-    child.once("error", reject);
+    child.once("error", (error) => {
+      gateAbort.abort();
+      reject(error);
+    });
     child.once("close", (code) => {
-      if (code !== 0) {
-        reject(new Error(`L1 isolation probe exited with status ${code}.`));
-        return;
-      }
+      gateAbort.abort();
       try {
-        resolvePromise(JSON.parse(stdout));
+        resolvePromise(_parseL1ProbeExit(code, stdout));
       } catch (error: unknown) {
-        reject(
-          new Error("Invalid JSON from L1 isolation probe.", { cause: error }),
-        );
+        reject(error);
       }
     });
   });
@@ -630,6 +692,7 @@ async function _execGatedContainerProbe(options: {
   containerId: string;
   arm: Arm;
   probeScript: string;
+  env: Readonly<Record<string, string>>;
 }): Promise<unknown> {
   const gateFifoPath = `/tmp/magpie-gates/l1-probe-${randomBytes(6).toString("hex")}`;
   await execFileAsync(
@@ -638,6 +701,7 @@ async function _execGatedContainerProbe(options: {
       options.containerId,
       buildGateFifoCreateArgs(gateFifoPath),
     ),
+    { env: options.env },
   );
   const argv = buildWorkerExecArgv({
     containerId: options.containerId,
@@ -650,100 +714,34 @@ async function _execGatedContainerProbe(options: {
     argv,
     containerId: options.containerId,
     gateFifoPath,
+    env: options.env,
   });
 }
 
-/** Starts the isolated `main` task container (`network_mode: none`). */
-async function _startProbeMainContainer(
-  options: Readonly<StartProbeTopologyOptions>,
-): Promise<void> {
-  await execFileAsync("docker", [
-    "run",
-    "-d",
-    "--name",
-    options.names.mainCtr,
-    "--network",
-    "none",
-    "--workdir",
-    EVAL_CWD,
-    "--security-opt",
-    "no-new-privileges:true",
-    "-v",
-    `${options.stagedWsDir}:/opt/m2/workspace:ro`,
-    "-v",
-    `${options.stagedBinDir}:/opt/m2/bin:ro`,
-    "--tmpfs",
-    "/run/m2/home:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001",
-    options.taskImageId,
-    "sleep",
-    "180",
-  ]);
-}
-
-/** Builds shared read-only workspace/bin and relay volume mount flags. */
-function _buildProbeSidecarBaseArgs(
-  options: Readonly<StartProbeTopologyOptions>,
-): string[] {
-  return [
-    "--user",
-    SUPERVISOR_UID_GID,
-    "--read-only",
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges:true",
-    "-v",
-    `${options.stagedWsDir}:/opt/m2/workspace:ro`,
-    "-v",
-    `${options.stagedBinDir}:/opt/m2/bin:ro`,
-    "-v",
-    `${options.names.relayVol}:/run/m2/relay`,
-  ];
-}
-
-/** Starts the `forwarder` and `loopback` sidecar containers for the probe. */
-async function _startProbeSidecars(
-  options: Readonly<StartProbeTopologyOptions>,
-): Promise<void> {
-  const baseArgs = _buildProbeSidecarBaseArgs(options);
-  await execFileAsync("docker", [
-    "run",
-    "-d",
-    "--name",
-    options.names.fwdCtr,
-    "--add-host",
-    "host.docker.internal:host-gateway",
-    "-e",
-    `MAGPIE_RELAY_TOKEN=${options.relayToken}`,
-    ...baseArgs,
-    options.supervisorImageId,
-    EVAL_NODE_PATH,
-    "/opt/m2/workspace/scripts/magpie-eval/relay/forwarder.ts",
-    "--listen-socket",
-    "/run/m2/relay/slot.sock",
-    "--upstream-url",
-    `http://host.docker.internal:${options.relayPort}`,
-    "--auth-token-env",
-    "MAGPIE_RELAY_TOKEN",
-  ]);
-  await execFileAsync("docker", [
-    "run",
-    "-d",
-    "--name",
-    options.names.loopCtr,
-    "--network",
-    `container:${options.names.mainCtr}`,
-    ...baseArgs,
-    options.supervisorImageId,
-    EVAL_NODE_PATH,
-    "/opt/m2/workspace/scripts/magpie-eval/relay/forwarder.ts",
-    "--socket",
-    "/run/m2/relay/slot.sock",
-    "--host",
-    "127.0.0.1",
-    "--port",
-    "11434",
-  ]);
+/** Runs both arm probes inside the started container and validates results. */
+async function _probeBothArmsInContainer(options: {
+  containerId: string;
+  otherHostPort: number;
+  relayHostPort: number;
+  env: Readonly<Record<string, string>>;
+}): Promise<void> {
+  const probeScript = buildContainerIsolationProbeScript({
+    otherHostPort: options.otherHostPort,
+    relayHostPort: options.relayHostPort,
+  });
+  await (["bare-pi", "magpie-legacy"] as const).reduce(
+    async (previous, arm) => {
+      await previous;
+      const observed = await _execGatedContainerProbe({
+        containerId: options.containerId,
+        arm,
+        probeScript,
+        env: options.env,
+      });
+      assertContainerIsolationProbeResult(observed, arm);
+    },
+    Promise.resolve(),
+  );
 }
 
 /** Verifies `runtime/workspace.tar.gz` members against the minimal inventory. */
@@ -759,116 +757,297 @@ async function _verifyWorkspaceArchiveInventory(
   assertMinimalRuntimeWorkspaceInventory(members);
 }
 
-/** Runs both arm probes inside the started topology and validates results. */
-async function _probeBothArmsInContainer(options: {
-  containerId: string;
-  otherHostPort: number;
-  relayHostPort: number;
-}): Promise<void> {
-  const probeScript = buildContainerIsolationProbeScript({
-    otherHostPort: options.otherHostPort,
-    relayHostPort: options.relayHostPort,
+type PreparedComposeProfile = {
+  composeBaseArgs: string[];
+  env: Record<string, string>;
+  serviceName: "task" | "main";
+};
+
+/** Builds compose base args and sterile env for the inner L1 profile. */
+async function _prepareInnerProfileCompose(options: {
+  profile: Readonly<L1IsolationProfileSpec>;
+  context: Readonly<L1ProfileProbeContext>;
+  composeHome: string;
+  projectName: string;
+  overridePath: string;
+}): Promise<PreparedComposeProfile> {
+  await writeFile(options.overridePath, buildInnerComposeOverrideYaml(), {
+    mode: 0o600,
   });
-  await (["bare-pi", "magpie-legacy"] as const).reduce(
-    async (previous, arm) => {
-      await previous;
-      const observed = await _execGatedContainerProbe({
-        containerId: options.containerId,
-        arm,
-        probeScript,
-      });
-      assertContainerIsolationProbeResult(observed, arm);
-    },
-    Promise.resolve(),
+  const baseCompose = join(
+    options.context.repoRoot,
+    "evals",
+    "magpie",
+    "runtime",
+    "compose.yaml",
   );
-}
-
-/** Cleans up temporary L1 probe containers, relay, host servers, and dir. */
-async function _cleanupL1Probe(options: {
-  names: Readonly<ProbeTopology>;
-  closeRelay: () => Promise<void>;
-  closeServers: () => Promise<void>;
-  workRoot: string;
-}): Promise<void> {
-  await Promise.allSettled([
-    execFileAsync("docker", [
-      "rm",
+  return {
+    composeBaseArgs: [
+      "compose",
+      "-p",
+      options.projectName,
       "-f",
-      options.names.loopCtr,
-      options.names.fwdCtr,
-      options.names.mainCtr,
-    ]),
-    options.closeRelay(),
-    options.closeServers(),
-  ]);
-  await execFileAsync("docker", [
-    "volume",
-    "rm",
-    "-f",
-    options.names.relayVol,
-  ]).catch(() => {});
-  await rm(options.workRoot, { recursive: true, force: true }).catch(() => {});
+      baseCompose,
+      "-f",
+      options.overridePath,
+    ],
+    env: buildInnerComposeEnv({
+      composeHome: options.composeHome,
+      taskImage: options.profile.taskImageId,
+      supervisorImage: options.context.supervisorImageId,
+      stagedRuntime: options.context.stagedWsDir,
+      stagedNode: options.context.stagedBinDir,
+      arm: "bare-pi",
+      upstreamOrigin: `http://host.docker.internal:${options.context.relayPort}`,
+      relayPort: options.context.relayPort,
+      relayAuthToken: options.context.relayToken,
+      dockerHost: options.context.dockerHost,
+    }),
+    serviceName: "task",
+  };
 }
 
-/** Extracts workspace, starts topology, and executes both arm probes. */
-async function _executeL1IsolationTopology(options: {
+/** Prepares private compose home, override YAML, and env for one profile. */
+async function _prepareProfileCompose(
+  profile: Readonly<L1IsolationProfileSpec>,
+  context: Readonly<L1ProfileProbeContext>,
+  profileDir: string,
+): Promise<PreparedComposeProfile> {
+  const composeHome = join(profileDir, "compose-home");
+  await mkdir(composeHome, { recursive: true, mode: 0o700 });
+  if (context.dockerComposePluginPath !== undefined) {
+    await linkDockerComposePlugin(composeHome, context.dockerComposePluginPath);
+  }
+  const projectName = `magpie-l1-${randomBytes(5).toString("hex")}`;
+  const overridePath = join(profileDir, "compose-override.yaml");
+  if (profile.kind === "inner") {
+    return _prepareInnerProfileCompose({
+      profile,
+      context,
+      composeHome,
+      projectName,
+      overridePath,
+    });
+  }
+  return _prepareOuterProfileCompose({
+    profile,
+    context,
+    profileDir,
+    composeHome,
+    projectName,
+    overridePath,
+  });
+}
+
+/** Builds clean Docker Compose environment for one outer L1 profile. */
+function _buildOuterProfileComposeEnv(options: {
+  profile: Readonly<L1IsolationProfileSpec>;
+  context: Readonly<L1ProfileProbeContext>;
+  composeHome: string;
+}): Record<string, string> {
+  const env: Record<string, string> = {
+    HOME: options.composeHome,
+    PATH: buildDefaultHostToolPath(),
+    TZ: "UTC",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    MAGPIE_TASK_IMAGE: options.profile.taskImageId,
+    MAGPIE_SUPERVISOR_IMAGE: options.context.supervisorImageId,
+    MAGPIE_STAGED_RUNTIME: options.context.stagedWsDir,
+    MAGPIE_STAGED_NODE: options.context.stagedBinDir,
+    MAGPIE_RELAY_PORT: String(options.context.relayPort),
+    MAGPIE_RELAY_TOKEN: options.context.relayToken,
+  };
+  if (options.context.dockerHost !== undefined) {
+    env["DOCKER_HOST"] = options.context.dockerHost;
+  }
+  return env;
+}
+
+/** Prepares outer Compose override mirroring Harbor's `/logs/*` mounts. */
+async function _prepareOuterProfileCompose(options: {
+  profile: Readonly<L1IsolationProfileSpec>;
+  context: Readonly<L1ProfileProbeContext>;
+  profileDir: string;
+  composeHome: string;
+  projectName: string;
+  overridePath: string;
+}): Promise<PreparedComposeProfile> {
+  const dirs: OuterL1OverrideDirs = {
+    logsAgentDir: join(options.profileDir, "logs", "agent"),
+    logsVerifierDir: join(options.profileDir, "logs", "verifier"),
+    logsArtifactsDir: join(options.profileDir, "logs", "artifacts"),
+  };
+  await Promise.all(
+    Object.values(dirs).map((dir) => {
+      return mkdir(dir, { recursive: true, mode: 0o755 });
+    }),
+  );
+  await writeFile(options.overridePath, buildOuterL1ComposeOverrideYaml(dirs), {
+    mode: 0o600,
+  });
+  const baseCompose = join(
+    options.context.repoRoot,
+    "evals",
+    "magpie",
+    "outer",
+    "compose.yaml",
+  );
+  return {
+    composeBaseArgs: [
+      "compose",
+      "-p",
+      options.projectName,
+      "-f",
+      baseCompose,
+      "-f",
+      options.overridePath,
+    ],
+    env: _buildOuterProfileComposeEnv(options),
+    serviceName: "main",
+  };
+}
+
+/** Starts a prepared L1 profile Compose stack and returns its target container ID. */
+async function _startL1ProfileContainer(
+  profile: Readonly<L1IsolationProfileSpec>,
+  prepared: Readonly<PreparedComposeProfile>,
+): Promise<string> {
+  await execFileAsync("docker", [...prepared.composeBaseArgs, "up", "-d"], {
+    env: prepared.env,
+  });
+  const { stdout } = await execFileAsync(
+    "docker",
+    [...prepared.composeBaseArgs, "ps", "-q", prepared.serviceName],
+    { env: prepared.env },
+  );
+  const containerId = stdout.trim().split(/\s+/)[0] ?? "";
+  if (containerId === "") {
+    throw new Error(`L1 profile ${profile.profileId} failed to start.`);
+  }
+  if (profile.kind === "outer") {
+    await execFileAsync(
+      "docker",
+      buildDockerControlArgv(containerId, buildWorkerAppProvisionArgs()),
+      { env: prepared.env },
+    );
+  }
+  return containerId;
+}
+
+/** Runs live Compose startup, isolation check, and both arm probes for one profile. */
+async function _runDefaultLiveProfileProbe(
+  profile: Readonly<L1IsolationProfileSpec>,
+  context: Readonly<L1ProfileProbeContext>,
+): Promise<void> {
+  const profileDir = join(
+    context.workRoot,
+    profile.profileId.replaceAll(":", "-"),
+  );
+  await mkdir(profileDir, { recursive: true, mode: 0o755 });
+  const prepared = await _prepareProfileCompose(profile, context, profileDir);
+  try {
+    const containerId = await _startL1ProfileContainer(profile, prepared);
+    const inspection = await createDockerDriver().inspectContainer(containerId);
+    assertContainerIsolation(inspection, profile.taskImageId, {
+      profile: profile.isolationProfile,
+    });
+    await _waitForProbeLoopback(
+      containerId,
+      prepared.env,
+      Date.now() + RELAY_READY_TIMEOUT_MS,
+    );
+    await _probeBothArmsInContainer({
+      containerId,
+      otherHostPort: context.otherHostPort,
+      relayHostPort: context.relayPort,
+      env: prepared.env,
+    });
+  } finally {
+    await execFileAsync(
+      "docker",
+      [...prepared.composeBaseArgs, "down", "-v", "--remove-orphans"],
+      { env: prepared.env },
+    ).catch(() => {});
+  }
+}
+
+/** Resolves Docker host and Compose plugin settings for live L1 probing. */
+async function _resolveL1DockerTools(
+  controls: Readonly<RunLiveIsolationControlsOptions>,
+): Promise<{ dockerHost?: string; dockerComposePluginPath?: string }> {
+  const isLive = controls.runProfileProbe === undefined;
+  const [dockerHost, dockerComposePluginPath] = await Promise.all([
+    controls.dockerHost !== undefined
+      ? resolveDockerHost({ explicit: controls.dockerHost })
+      : isLive
+        ? resolveDockerHost()
+        : Promise.resolve(undefined),
+    controls.dockerComposePluginPath !== undefined
+      ? resolveDockerComposePluginPath({
+          explicit: controls.dockerComposePluginPath,
+        })
+      : isLive
+        ? resolveDockerComposePluginPath()
+        : Promise.resolve(undefined),
+  ]);
+  return { dockerHost, dockerComposePluginPath };
+}
+
+/** Extracts the staged minimal workspace and verifies all four L1 profiles. */
+async function _executeAllL1Profiles(options: {
   controls: Readonly<RunLiveIsolationControlsOptions>;
-  names: Readonly<ProbeTopology>;
+  workRoot: string;
   stagedWsDir: string;
   relayPort: number;
   relayToken: string;
   otherHostPort: number;
 }): Promise<void> {
-  await _verifyWorkspaceArchiveInventory(options.controls.workspaceArchivePath);
+  const { controls } = options;
+  await _verifyWorkspaceArchiveInventory(controls.workspaceArchivePath);
   await mkdir(options.stagedWsDir, { mode: 0o755 });
   await execFileAsync("tar", [
     "-xzf",
-    options.controls.workspaceArchivePath,
+    controls.workspaceArchivePath,
     "-C",
     options.stagedWsDir,
   ]);
   await chmod(options.stagedWsDir, 0o755);
-  await execFileAsync("docker", ["volume", "create", options.names.relayVol]);
-  const topoOpts: StartProbeTopologyOptions = {
-    names: options.names,
-    taskImageId: options.controls.taskImageId,
-    supervisorImageId: options.controls.supervisorImageId,
+  const tools = await _resolveL1DockerTools(controls);
+  const probeContext: L1ProfileProbeContext = {
+    workRoot: options.workRoot,
     stagedWsDir: options.stagedWsDir,
-    stagedBinDir: join(options.controls.inputsDir, "runtime", "bin"),
+    stagedBinDir: join(controls.inputsDir, "runtime", "bin"),
+    supervisorImageId: controls.supervisorImageId,
+    repoRoot: controls.repoRoot,
     relayPort: options.relayPort,
     relayToken: options.relayToken,
-  };
-  await _startProbeMainContainer(topoOpts);
-  await _startProbeSidecars(topoOpts);
-  await _waitForProbeLoopback(
-    options.names.mainCtr,
-    Date.now() + RELAY_READY_TIMEOUT_MS,
-  );
-  await _probeBothArmsInContainer({
-    containerId: options.names.mainCtr,
     otherHostPort: options.otherHostPort,
-    relayHostPort: options.relayPort,
+    ...tools,
+  };
+  const profiles = buildRequiredL1IsolationProfiles({
+    innerImageId: controls.innerImageId,
+    outerTaskImages: controls.outerTaskImages,
   });
+  const runProbe = controls.runProfileProbe ?? _runDefaultLiveProfileProbe;
+  await profiles.reduce(async (previous, profile) => {
+    await previous;
+    await runProbe(profile, probeContext);
+  }, Promise.resolve());
 }
 
 /**
  * Runs live L1 isolation, wrapper startup env sterility, and relay-only
- * reachability/denial controls against the staged runtime archive and pinned
- * outer task image for both `bare-pi` and `magpie-legacy`.
+ * reachability/denial controls against the staged runtime archive across ALL
+ * distinct scored profiles (inner Compose stack and all three outer task
+ * images with Harbor's effective mounts) for both `bare-pi` and `magpie-legacy`.
  *
- * @param options Staged inputs dir, archive path, pinned image IDs, repo root.
- * @returns `{ ok: true }` when all checks pass, else `{ ok: false, reason }`.
+ * @param options Staged inputs dir, archive path, all pinned image IDs, repo root.
+ * @returns `{ ok: true }` when all profiles pass, else `{ ok: false, reason }`.
  */
 export async function runLiveIsolationAndEnvControls(
   options: Readonly<RunLiveIsolationControlsOptions>,
 ): Promise<{ ok: true } | { ok: false; reason: "staging_failed" }> {
-  const tag = randomBytes(4).toString("hex");
-  const names: ProbeTopology = {
-    mainCtr: `magpie-l1-iso-main-${tag}`,
-    fwdCtr: `magpie-l1-iso-fwd-${tag}`,
-    loopCtr: `magpie-l1-iso-loop-${tag}`,
-    relayVol: `magpie-l1-iso-vol-${tag}`,
-  };
   const workRoot = await createDockerMountTempDir("magpie-l1-iso-");
   const servers = await _startL1ProbeHostServers();
   const relayToken = randomBytes(24).toString("hex");
@@ -883,9 +1062,9 @@ export async function runLiveIsolationAndEnvControls(
     observe: () => {},
   });
   try {
-    await _executeL1IsolationTopology({
+    await _executeAllL1Profiles({
       controls: options,
-      names,
+      workRoot,
       stagedWsDir: join(workRoot, "workspace"),
       relayPort: Number(relay.url?.port ?? 0),
       relayToken,
@@ -895,11 +1074,7 @@ export async function runLiveIsolationAndEnvControls(
   } catch {
     return { ok: false, reason: "staging_failed" };
   } finally {
-    await _cleanupL1Probe({
-      names,
-      closeRelay: relay.close,
-      closeServers: servers.close,
-      workRoot,
-    });
+    await Promise.allSettled([relay.close(), servers.close()]);
+    await rm(workRoot, { recursive: true, force: true }).catch(() => {});
   }
 }

@@ -201,17 +201,23 @@ function _registerContainerLaunch(
 /** Cancels and joins every pending worker launch continuation for `containerId`. */
 async function _cancelActiveContainerLaunches(
   containerId: string,
-): Promise<void> {
+): Promise<boolean> {
   const active = ACTIVE_CONTAINER_LAUNCHES.get(containerId);
   if (active === undefined || active.size === 0) {
-    return;
+    return true;
   }
-  await Promise.allSettled(
+  const settled = await Promise.all(
     [...active].map(async (handle) => {
-      await handle.cancelLaunch?.();
-      await handle.waitLaunchSettled?.();
+      try {
+        const cancelResult = await handle.cancelLaunch?.();
+        const waitResult = await handle.waitLaunchSettled?.();
+        return cancelResult !== false && waitResult !== false;
+      } catch {
+        return false;
+      }
     }),
   );
+  return settled.every(Boolean);
 }
 
 /**
@@ -325,16 +331,18 @@ async function _stopWorkerCgroup(options: {
   containerId: string;
   cgroupName: string;
   timeoutMs: number;
+  launchJoined?: boolean;
 }): Promise<boolean> {
   const { driver, containerId, cgroupName, timeoutMs } = options;
-  await _cancelActiveContainerLaunches(containerId);
+  const activeJoined = await _cancelActiveContainerLaunches(containerId);
+  const allLaunchesJoined = activeJoined && options.launchJoined !== false;
   await driver.freezeWorkerCgroup(containerId, cgroupName);
   const { confirmed } = await driver.killWorkerCgroup(
     containerId,
     cgroupName,
     timeoutMs,
   );
-  if (!confirmed) {
+  if (!confirmed || !allLaunchesJoined) {
     return false;
   }
   await driver.unfreezeWorkerCgroup(containerId, cgroupName);
@@ -699,15 +707,27 @@ async function _stopAfterRace(input: {
     options.relay.cutDelivery();
     options.meter.markDeliveryCut();
   }
+  let launchJoined = true;
   if (timedOut || raceResult.kind === "aborted") {
-    await handle.cancelLaunch?.();
+    const cancelRes = await handle.cancelLaunch?.().catch(() => {
+      return false;
+    });
+    if (cancelRes === false) {
+      launchJoined = false;
+    }
   }
-  await handle.waitLaunchSettled?.();
+  const waitRes = await handle.waitLaunchSettled?.().catch(() => {
+    return false;
+  });
+  if (waitRes === false) {
+    launchJoined = false;
+  }
   return _stopWorkerCgroup({
     driver: options.driver,
     containerId: options.containerId,
     cgroupName: options.cgroupName,
     timeoutMs: options.stopConfirmTimeoutMs,
+    launchJoined,
   });
 }
 

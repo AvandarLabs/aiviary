@@ -132,10 +132,12 @@ type RequestTracker = {
   decoder: TextDecoder;
   lineBuffer: string;
   sseDataLines: string[];
+  currentSseEvent: string | undefined;
   rawJsonChunks: string[];
   sawSsePrefix: boolean;
   sawDoneMarker: boolean;
   sawMalformedFrame: boolean;
+  sawStreamError: boolean;
   finalUsage: UpstreamUsageRecord | undefined;
   statusCode: number | undefined;
   interrupted: boolean;
@@ -339,30 +341,133 @@ function _extractUpstreamUsage(
   return { promptTokens, completionTokens, cachedTokens, cacheWriteTokens };
 }
 
-/** Parses one completed SSE `data` payload and overwrites the request's final usage. */
+/** Returns true iff an SSE payload or event name signals an in-band error. */
+function _isInBandErrorPayload(
+  payload: Readonly<Record<string, unknown>>,
+  sseEvent: string | undefined,
+): boolean {
+  if (sseEvent === "error") {
+    return true;
+  }
+  if (payload["error"] !== undefined && payload["error"] !== null) {
+    return true;
+  }
+  return payload["type"] === "error";
+}
+
+/** Returns true iff a chat delta/message carries newly generated content. */
+function _chunkObjectHasGeneratedContent(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  const nonEmptyStringKeys = [
+    "content",
+    "reasoning",
+    "reasoning_content",
+    "thinking",
+    "refusal",
+  ] as const;
+  if (
+    nonEmptyStringKeys.some((key) => {
+      const entry = obj[key];
+      return typeof entry === "string" && entry.length > 0;
+    })
+  ) {
+    return true;
+  }
+  if (Array.isArray(obj["content"]) && obj["content"].length > 0) {
+    return true;
+  }
+  if (Array.isArray(obj["tool_calls"]) && obj["tool_calls"].length > 0) {
+    return true;
+  }
+  return obj["function_call"] !== undefined && obj["function_call"] !== null;
+}
+
+/** Returns true iff an SSE/JSON completion chunk contains generated content. */
+function _payloadHasGeneratedContent(
+  payload: Readonly<Record<string, unknown>>,
+): boolean {
+  if (typeof payload["text"] === "string" && payload["text"].length > 0) {
+    return true;
+  }
+  const choices = payload["choices"];
+  if (!Array.isArray(choices)) {
+    return false;
+  }
+  return choices.some((choice) => {
+    if (typeof choice !== "object" || choice === null) {
+      return false;
+    }
+    const rec = choice as Record<string, unknown>;
+    return (
+      _chunkObjectHasGeneratedContent(rec["delta"]) ||
+      _chunkObjectHasGeneratedContent(rec["message"]) ||
+      (typeof rec["text"] === "string" && rec["text"].length > 0)
+    );
+  });
+}
+
+/** Updates usage/error state for one parsed SSE/JSON object payload. */
+function _applyParsedSseRecord(
+  tracker: RequestTracker,
+  rec: Readonly<Record<string, unknown>>,
+  sseEvent: string | undefined,
+): void {
+  if (_isInBandErrorPayload(rec, sseEvent)) {
+    tracker.sawStreamError = true;
+    tracker.finalUsage = undefined;
+    return;
+  }
+  if (tracker.sawMalformedFrame || tracker.sawStreamError) {
+    return;
+  }
+  const usage = _extractUpstreamUsage(rec);
+  if (usage !== undefined) {
+    tracker.finalUsage = usage;
+    return;
+  }
+  if (tracker.finalUsage !== undefined && _payloadHasGeneratedContent(rec)) {
+    tracker.finalUsage = undefined;
+  }
+}
+
+/** Parses one SSE/JSON payload, rejecting errors and invalidating interim usage. */
 function _consumeSseDataPayload(
   tracker: RequestTracker,
   rawData: string,
 ): void {
+  const sseEvent = tracker.currentSseEvent;
+  tracker.currentSseEvent = undefined;
   const trimmed = rawData.trim();
-  if (trimmed === "") {
+  if (trimmed === "" || trimmed === "[DONE]") {
+    if (sseEvent === "error") {
+      tracker.sawStreamError = true;
+      tracker.finalUsage = undefined;
+    }
+    if (trimmed === "[DONE]") {
+      tracker.sawDoneMarker = true;
+    }
     return;
   }
-  if (trimmed === "[DONE]") {
-    tracker.sawDoneMarker = true;
+  if (tracker.sawDoneMarker) {
+    tracker.sawMalformedFrame = true;
+    tracker.finalUsage = undefined;
     return;
   }
   try {
     const parsed: unknown = JSON.parse(trimmed);
-    if (typeof parsed !== "object" || parsed === null) {
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
       tracker.sawMalformedFrame = true;
       tracker.finalUsage = undefined;
       return;
     }
-    const usage = _extractUpstreamUsage(parsed);
-    if (usage !== undefined && !tracker.sawMalformedFrame) {
-      tracker.finalUsage = usage;
-    }
+    _applyParsedSseRecord(tracker, parsed as Record<string, unknown>, sseEvent);
   } catch {
     tracker.sawMalformedFrame = true;
     tracker.finalUsage = undefined;
@@ -372,6 +477,11 @@ function _consumeSseDataPayload(
 /** Flushes accumulated `data:` lines for one SSE event boundary. */
 function _flushSseEvent(tracker: RequestTracker): void {
   if (tracker.sseDataLines.length === 0) {
+    if (tracker.currentSseEvent === "error") {
+      tracker.sawStreamError = true;
+      tracker.finalUsage = undefined;
+    }
+    tracker.currentSseEvent = undefined;
     return;
   }
   const joined = tracker.sseDataLines.join("\n");
@@ -392,9 +502,13 @@ function _processUpstreamLine(tracker: RequestTracker, rawLine: string): void {
     tracker.sseDataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
     return;
   }
+  if (line.startsWith("event:")) {
+    tracker.sawSsePrefix = true;
+    tracker.currentSseEvent = line.slice(6).trim().toLowerCase();
+    return;
+  }
   if (
     line.startsWith(":") ||
-    line.startsWith("event:") ||
     line.startsWith("id:") ||
     line.startsWith("retry:")
   ) {
@@ -487,10 +601,12 @@ function _startTrackedRequest(
     decoder: new TextDecoder("utf-8", { fatal: false }),
     lineBuffer: "",
     sseDataLines: [],
+    currentSseEvent: undefined,
     rawJsonChunks: [],
     sawSsePrefix: false,
     sawDoneMarker: false,
     sawMalformedFrame: false,
+    sawStreamError: false,
     finalUsage: undefined,
     statusCode: undefined,
     interrupted: false,
@@ -970,6 +1086,7 @@ function _hasAuthoritativeFinalUsage(req: Readonly<RequestTracker>): boolean {
   if (
     req.drainFailed ||
     req.error ||
+    req.sawStreamError ||
     req.sawMalformedFrame ||
     req.finalUsage === undefined
   ) {
@@ -994,15 +1111,16 @@ function _isPostCutZeroErrorUsage(piUsage: Readonly<PiUsageRecord>): boolean {
 }
 
 /**
- * Returns `undefined` when an interrupted, cleanly drained request aligns with
- * a post-cut 0/0 error/aborted `message_end` emitted by `pi` before cgroup
- * freeze, trusting the authoritative drained upstream usage instead.
+ * Returns `undefined` when an interrupted, cleanly drained request with
+ * validated terminal upstream usage aligns with a post-cut 0/0 error/aborted
+ * `message_end` emitted by `pi` before cgroup freeze.
  */
 function _resolveReconcilePiUsage(
   req: Readonly<RequestTracker>,
   alignedPi: Readonly<PiUsageRecord> | undefined,
 ): Readonly<PiUsageRecord> | undefined {
   if (
+    _hasAuthoritativeFinalUsage(req) &&
     req.interrupted &&
     req.drained &&
     alignedPi !== undefined &&
@@ -1075,7 +1193,7 @@ function _collectStreamFaultFlags(state: Readonly<MeterState>): {
   const anyTransportError =
     state.processExit?.transportError === true ||
     state.requests.some((req) => {
-      return req.error;
+      return req.error || req.sawStreamError;
     });
   const anyMalformedFrame = state.requests.some((req) => {
     return (
