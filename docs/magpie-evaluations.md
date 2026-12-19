@@ -739,8 +739,97 @@ pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
   check, workspace tests, and script tests) plus
   `uv run --offline --no-project --with harbor==0.30.0 python -B -m unittest discover -s evals/magpie/outer -p test_magpie_harbor.py`
   verify all automated contracts with zero live model or network traffic. Live
-  gates `L1` through `L5` remain open until executed on the pinned clean
-  implementation commit against prepared Docker and Ollama prerequisites.
+  gates `L1` through `L5` passed on clean scored revision
+  `a9e5def1aec551968bb20d5444302b888f28851b` (`run-d59c2a5a92e4`); the safe
+  sanitized outcomes are recorded separately below while raw campaign evidence
+  remains private outside Git.
+
+### Verified live campaign outcomes (`run-d59c2a5a92e4`)
+
+Recorded separately from the clean scored revision per the M2 evaluation plan.
+Results below are descriptive only for this small local subset
+(`descriptive_local_subset_no_general_advantage_or_leaderboard_claim`) and
+retain zero raw prompts, responses, host paths, or private campaign archives.
+
+- **Scored revision and campaign pins:**
+  - Scored clean commit: `a9e5def1aec551968bb20d5444302b888f28851b`
+  - Run ID: `run-d59c2a5a92e4`
+  - Contract ID (`commonId`): `e4e0b8d8105cfc3fdf25e75fab3056dd0fa7097ce3e36c9c428522f4e761abba`
+  - Schedule ID: `e5836c21f04c913984b43bdbadac03529bbbcbe6c9848af5c3a1a258c710802c`
+  - Calibration ID: `e0e794561f722146c7d956c79566813ec078faf2298be2e7bccbdf11ea4a78ef`
+  - Arm config IDs: `bare-pi` `42d8f6a192c53175dc1f61723e860a67ff7ece3915f0ca93e1a024917df1fcc3`,
+    `magpie-legacy` `addf47f4ab1e120e4af40c2729635e4fa26de884b203e41801562a974dce942c`
+  - Model and runtime: `ollama/inkling-2-mini-128k`
+    (`sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0`),
+    `131072` configured and active context, `32768` output limit, MLX / NVFP4,
+    Apple Silicon `arm64`, Docker `29.5.2` (`linux/arm64` on Colima), Ollama
+    server `0.40.21` / client `0.40.23`
+  - Replay `summarySha256`: `37633106c28eea4daffa038e290b1299a79351113cf59b175dec8cfbbc299db2`
+    (retained `summary.json` SHA-256: `14b398c75283efbb49dfbaa069e36b3ceed61d2353ab7af09017de9428067503`)
+
+#### Gate status (L1-L5)
+
+| Gate             | Status   | Verified evidence summary                                                                                                                                              |
+| ---------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| L1 (`stage`)     | `passed` | Offline caches, platform/image/layer digests, Task 9 baseline hashes, 3 outer task digests, 7 positive/negative native controls, 10/10 Harbor tests, cgroup v2 timeout |
+| L2 (`calibrate`) | `passed` | Exact model digest, `131072` active context, local-only routes, 8 steps matching unmodified `magpie-legacy` (`2499` tokens), edit/tool calls, on-disk `vcc_recall`     |
+| L3 (`smoke`)     | `passed` | 4 valid rows, 2 valid pairs (`inclusive-date-filter` AB validated before `constraints-scheduling` AB with actual Harbor verifier execution), zero faults               |
+| L4 (`run`)       | `passed` | 11/11 valid pairs (16 inner + 6 outer = 22 complete graded rows in canonical order 1..22), 0 missing slots, 0 invalid groups, `relay_and_pi` coverage complete on all  |
+| L5 (`report`)    | `passed` | Offline replay on clean `a9e5def1aec551968bb20d5444302b888f28851b`: manifest/config IDs, commands, fresh scheduling, zero model/grader calls, byte-identical summary   |
+
+#### L2 ordered initial prompt and tool overhead
+
+| Step | Label        | Total bytes | Byte delta | Initial server tokens | Token delta |
+| ---: | ------------ | ----------: | ---------: | --------------------: | ----------: |
+|    0 | `bare`       |        4984 |         +0 |                  1548 |          +0 |
+|    1 | `branding`   |        4984 |         +0 |                  1548 |          +0 |
+|    2 | `theme`      |        4984 |         +0 |                  1548 |          +0 |
+|    3 | `model-lock` |        4984 |         +0 |                  1548 |          +0 |
+|    4 | `dir-guard`  |        4984 |         +0 |                  1548 |          +0 |
+|    5 | `loop-guard` |        4984 |         +0 |                  1548 |          +0 |
+|    6 | `vcc`        |        7654 |      +2670 |                  2437 |        +889 |
+|    7 | `addendum`   |        7879 |       +225 |                  2499 |         +62 |
+
+- **Total M1 initial overhead (`magpie-legacy` minus `bare-pi`):** `+2895`
+  bytes and `+951` initial server tokens (`+889` from `vcc_recall`, `+62` from
+  `SYSTEM.md` addendum, `0` from branding, theme, model-lock, dir-guard, and
+  loop-guard). Every one of the 11 scored pairs replicated an exact `+951`
+  first-request prompt token delta (`B - A`).
+
+#### Per-tier timed pass counts
+
+| Tier  | Valid pairs | `bare-pi` timed pass | `magpie-legacy` timed pass | Paired (W / L / Both / Neither) | Delta (`B - A`) | Timeouts | Success after timeout | Guard aborts | Coverage complete |
+| ----- | ----------: | -------------------: | -------------------------: | ------------------------------- | --------------: | -------: | --------------------: | -----------: | ----------------: |
+| inner |       8 / 8 |         8 / 8 (100%) |               8 / 8 (100%) | 0 / 0 / 8 / 0                   |            0 pp |        0 |                     0 |            0 |     8 / 8 per arm |
+| outer |       3 / 3 |           0 / 3 (0%) |                 0 / 3 (0%) | 0 / 0 / 0 / 3                   |            0 pp |        0 |                     0 |            0 |     3 / 3 per arm |
+
+- Outer verifier collection confirmed real offline Harbor `0.30.0` test
+  execution on all 6 slots (`constraints-scheduling` `0/3` per arm,
+  `log-summary-date-ranges` `0/2` per arm, `multi-source-data-merger` `0/3` per
+  arm; all recorded as valid measured `task_failed` outcomes without retry).
+
+#### Joint-solve efficiency counts and deltas (`B - A`)
+
+| Tier  | Joint solves (tasks) | Metric          | `bare-pi` mean | `magpie-legacy` mean | Mean delta (`B - A`) | Magnitude | Relative change vs A |
+| ----- | -------------------- | --------------- | -------------: | -------------------: | -------------------: | --------: | -------------------: |
+| inner | 8 (4 tasks)          | Wall time (ms)  |       52125.00 |             43110.75 |             -9014.25 |   9014.25 |              -17.29% |
+| inner | 8 (4 tasks)          | Requested calls |          5.125 |                4.625 |               -0.500 |     0.500 |               -9.76% |
+| inner | 8 (4 tasks)          | Output tokens   |       1909.125 |             1616.500 |             -292.625 |   292.625 |              -15.33% |
+| outer | 0 (0 tasks)          | All efficiency  |    unavailable |          unavailable |          unavailable |       n/a |          unavailable |
+
+#### Clustered bootstrap 95% intervals (`xorshift32` seed `20261218`, `10000` draws)
+
+| Tier  | Metric                      | Contributing tasks | Usable draws | 95% CI lower | 95% CI upper | Status                                |
+| ----- | --------------------------- | -----------------: | -----------: | -----------: | -----------: | ------------------------------------- |
+| inner | `passRateDeltaPp`           |                  4 |        10000 |            0 |            0 | reported                              |
+| inner | `wallMsDelta`               |                  4 |        10000 |    -29115.75 |      7292.75 | reported                              |
+| inner | `wallMsRelativePct`         |                  4 |        10000 |      -48.93% |       11.08% | reported                              |
+| inner | `requestedCallsDelta`       |                  4 |        10000 |           -2 |        1.125 | reported                              |
+| inner | `requestedCallsRelativePct` |                  4 |        10000 |      -33.33% |       24.32% | reported                              |
+| inner | `outputTokensDelta`         |                  4 |        10000 |     -1206.25 |      412.875 | reported                              |
+| inner | `outputTokensRelativePct`   |                  4 |        10000 |      -53.17% |       15.74% | reported                              |
+| outer | `passRateDeltaPp`           |                  3 |        10000 |            0 |            0 | reported                              |
+| outer | All 6 efficiency intervals  |                  0 |            0 |          n/a |          n/a | omitted (`insufficient_source_tasks`) |
 
 ### Failure taxonomy and per-gate stop rules
 
