@@ -43,6 +43,8 @@ import { buildReport } from "../report/report.ts";
 import type { Summary } from "../report/report.ts";
 import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
+import { formatL1RecoveryRecordLocation } from "../stage/stage.ts";
+import { resolveDockerMountTempRoot } from "../supervisor/docker.ts";
 import { buildEvalHelp, parseEvalArgs, parseEvalEnv, runEval } from "./cli.ts";
 import {
   cloneVerifiedUvCacheToScratch,
@@ -3105,6 +3107,88 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(after.campaign.calibrationId).toBe(baseCampaign.calibrationId);
       expect(after.resources).toEqual(origResources);
       expect(after.attempts).toHaveLength(1);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("N10: preserves retained Compose project name and logical relative recovery record path on stage CLI stderr without leaking host paths", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-n10-")),
+    );
+    const inputs = join(sandbox, "inputs");
+    const out = join(sandbox, "campaign");
+    await mkdir(inputs, { recursive: true, mode: 0o700 });
+    try {
+      const projectName = "magpie-l1-outer-constraints-deadbeef";
+      const dockerTmpRoot = resolveDockerMountTempRoot();
+      const logicalRecord = formatL1RecoveryRecordLocation(
+        join(
+          dockerTmpRoot,
+          "magpie-l1-iso-cli-n10",
+          "outer-constraints-scheduling",
+        ),
+      );
+      expect(logicalRecord).toBe(
+        "$DOCKER_TMP/magpie-l1-iso-cli-n10/outer-constraints-scheduling/cleanup-recovery.json",
+      );
+
+      // 1. Stage teardown failure formatted with $DOCKER_TMP logical root passes through
+      //    CLI stderr intact (no truncation, no <redacted-path>) while hiding host paths.
+      const logicalStreams = _captureStreams();
+      const logicalExit = await runEval(
+        parseEvalArgs(["stage", "--inputs", inputs, "--out", out]),
+        {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          stageInputs: async () => {
+            throw new Error(
+              `L1 isolation, readability, env sterility, and denial controls failed (stop_unconfirmed; retained Compose project ${projectName}; recovery record: ${logicalRecord}).`,
+            );
+          },
+          ...logicalStreams,
+        },
+      );
+      expect(logicalExit).toBe(1);
+      expect(logicalStreams.stdout.join("")).toBe("");
+      const logicalStderr = logicalStreams.stderr.join("");
+      expect(logicalStderr).toContain("stop_unconfirmed");
+      expect(logicalStderr).toContain(projectName);
+      expect(logicalStderr).toContain(logicalRecord);
+      expect(logicalStderr).not.toContain("recovery record: <redacted-path>");
+      expect(logicalStderr).not.toContain(sandbox);
+      expect(logicalStderr).not.toMatch(/\/(?:Users|home)\//);
+
+      // 2. Even if an error embeds a macOS Docker temp host path alongside another
+      //    personal host path, CLI stderr preserves the $DOCKER_TMP relative record path
+      //    while still redacting personal host paths.
+      const rawMacPath =
+        "/Users/example/.cache/avandar-magpie-docker-tmp/magpie-l1-iso-raw/outer-constraints/cleanup-recovery.json";
+      const rawStreams = _captureStreams();
+      const rawExit = await runEval(
+        parseEvalArgs(["stage", "--inputs", inputs, "--out", out]),
+        {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          stageInputs: async () => {
+            throw new Error(
+              `L1 controls failed (stop_unconfirmed; retained Compose project ${projectName}; recovery record: ${rawMacPath}; note: /Users/example/.ssh/id_rsa).`,
+            );
+          },
+          ...rawStreams,
+        },
+      );
+      expect(rawExit).toBe(1);
+      const rawStderr = rawStreams.stderr.join("");
+      expect(rawStderr).toContain(projectName);
+      expect(rawStderr).toContain(
+        "$DOCKER_TMP/magpie-l1-iso-raw/outer-constraints/cleanup-recovery.json",
+      );
+      expect(rawStderr).toContain("note: <redacted-path>");
+      expect(rawStderr).not.toContain("/Users/example");
+      expect(rawStderr).not.toContain(sandbox);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

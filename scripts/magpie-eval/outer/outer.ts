@@ -832,21 +832,38 @@ type PytestCollectionHeader = {
   selected?: number;
 };
 
-/** Returns the log slice belonging solely to the final pytest session. */
-function _extractFinalPytestSessionPrefix(
-  text: string,
-  prevMatch: RegExpExecArray | undefined,
-  lastMatch: RegExpExecArray,
-): string {
-  const summaryStart = lastMatch.index ?? 0;
-  const afterPrev =
-    prevMatch === undefined ? 0 : (prevMatch.index ?? 0) + prevMatch[0].length;
-  const windowText = text.slice(afterPrev, summaryStart);
-  const lastHeader = [...windowText.matchAll(PYTEST_SESSION_START_RE)].at(-1);
-  if (lastHeader === undefined) {
-    return windowText;
+type PytestSessionParseResult = {
+  counts?: VerifierTestCounts;
+  expectedSelected?: number;
+  conflict: boolean;
+};
+
+/** Locates the final pytest session (splitting at the last start/collection boundary). */
+function _locateFinalPytestSession(text: string): {
+  prefix: string;
+  summary?: RegExpExecArray;
+} {
+  const lastBanner = [...text.matchAll(PYTEST_SESSION_START_RE)].at(-1);
+  const scope =
+    lastBanner === undefined
+      ? text
+      : text.slice((lastBanner.index ?? 0) + lastBanner[0].length);
+  const summaries = [...scope.matchAll(PYTEST_SUMMARY_LINE_RE)];
+  const lastSummary = summaries.at(-1);
+  if (lastSummary === undefined) {
+    return { prefix: scope };
   }
-  return windowText.slice((lastHeader.index ?? 0) + lastHeader[0].length);
+  const summaryStart = lastSummary.index ?? 0;
+  const tail = scope.slice(summaryStart + lastSummary[0].length);
+  if ([...tail.matchAll(PYTEST_COLLECTED_LINE_RE)].length > 0) {
+    return { prefix: tail };
+  }
+  const prevSummary = summaries.length >= 2 ? summaries.at(-2) : undefined;
+  const afterPrev =
+    prevSummary === undefined
+      ? 0
+      : (prevSummary.index ?? 0) + prevSummary[0].length;
+  return { prefix: scope.slice(afterPrev, summaryStart), summary: lastSummary };
 }
 
 /** Parses an explicit pytest `collected N items` header inside a session. */
@@ -919,36 +936,44 @@ function _extractPytestSummaryCategories(body: string): {
   };
 }
 
-/** Handles pytest logs without an anchored summary line. */
-function _parseUnanchoredPytestFallback(text: string): {
-  counts?: VerifierTestCounts;
-  conflict: boolean;
-} {
-  const header = _parsePytestCollectionHeader(text);
-  if (header !== undefined && header.collected > (header.deselected ?? 0)) {
-    return { conflict: true };
+/** Builds a zero-test `PytestSessionParseResult` for `no tests ran` / 0-selected logs. */
+function _zeroPytestSessionResult(): PytestSessionParseResult {
+  return {
+    counts: { collected: 0, passed: 0, failed: 0 },
+    expectedSelected: 0,
+    conflict: false,
+  };
+}
+
+/** Parses a final pytest session that ended without an anchored summary line. */
+function _parseUnanchoredPytestSession(
+  prefix: string,
+): PytestSessionParseResult {
+  const header = _parsePytestCollectionHeader(prefix);
+  if (header !== undefined) {
+    const resolved = _resolvePytestExpectedCount(header, undefined);
+    if (resolved.conflict) {
+      return { conflict: true };
+    }
+    if (resolved.expected === 0) {
+      return _zeroPytestSessionResult();
+    }
+    return { expectedSelected: resolved.expected, conflict: false };
   }
-  if (/\bno tests ran\b/i.test(text) || /\bcollected 0 items\b/i.test(text)) {
-    return { counts: { collected: 0, passed: 0, failed: 0 }, conflict: false };
+  if (/\bno tests ran\b/i.test(prefix)) {
+    return _zeroPytestSessionResult();
   }
   return { conflict: false };
 }
 
-/** Parses counts from the last anchored pytest summary line (allowing CRLF). */
-function _parseAnchoredPytestSummary(text: string): {
-  counts?: VerifierTestCounts;
-  conflict: boolean;
-} {
-  const matches = [...text.matchAll(PYTEST_SUMMARY_LINE_RE)];
-  const lastMatch = matches.at(-1);
-  if (lastMatch === undefined) {
-    return _parseUnanchoredPytestFallback(text);
+/** Parses counts and expected selection strictly from the final pytest session. */
+function _parseFinalPytestSession(text: string): PytestSessionParseResult {
+  const session = _locateFinalPytestSession(text);
+  if (session.summary === undefined) {
+    return _parseUnanchoredPytestSession(session.prefix);
   }
-  const prevMatch = matches.length >= 2 ? matches.at(-2) : undefined;
-  const header = _parsePytestCollectionHeader(
-    _extractFinalPytestSessionPrefix(text, prevMatch, lastMatch),
-  );
-  const body = lastMatch[1] ?? "";
+  const header = _parsePytestCollectionHeader(session.prefix);
+  const body = session.summary[1] ?? "";
   const summaryDeselected = _extractOptionalPytestCount(
     body,
     /\b([0-9]+)\s+deselected\b/i,
@@ -958,10 +983,9 @@ function _parseAnchoredPytestSummary(text: string): {
     return { conflict: true };
   }
   if (/\bno tests ran\b/i.test(body)) {
-    if (resolved.expected !== undefined && resolved.expected !== 0) {
-      return { conflict: true };
-    }
-    return { counts: { collected: 0, passed: 0, failed: 0 }, conflict: false };
+    return resolved.expected !== undefined && resolved.expected !== 0
+      ? { conflict: true }
+      : _zeroPytestSessionResult();
   }
   const cats = _extractPytestSummaryCategories(body);
   if (resolved.expected !== undefined && cats.total !== resolved.expected) {
@@ -969,11 +993,12 @@ function _parseAnchoredPytestSummary(text: string): {
   }
   if (cats.total === 0) {
     return resolved.expected === 0 || (summaryDeselected ?? 0) > 0
-      ? { counts: { collected: 0, passed: 0, failed: 0 }, conflict: false }
+      ? _zeroPytestSessionResult()
       : { conflict: false };
   }
   return {
     counts: _buildVerifierCounts({ collected: cats.total, ...cats }),
+    expectedSelected: resolved.expected,
     conflict: false,
   };
 }
@@ -1032,17 +1057,31 @@ function _reconcileVerifierSources(
   if (ctrf.malformed) {
     return { conflict: true };
   }
-  const pytest = _parseAnchoredPytestSummary(input.stdoutText ?? "");
+  const pytest = _parseFinalPytestSession(input.stdoutText ?? "");
   if (pytest.conflict) {
     return { conflict: true };
   }
   if (ctrf.counts !== undefined && pytest.counts !== undefined) {
-    if (!_verifierCountsAgree(ctrf.counts, pytest.counts)) {
+    return _verifierCountsAgree(ctrf.counts, pytest.counts)
+      ? { counts: ctrf.counts, conflict: false }
+      : { conflict: true };
+  }
+  if (ctrf.counts !== undefined) {
+    if (
+      pytest.expectedSelected !== undefined &&
+      ctrf.counts.collected !== pytest.expectedSelected
+    ) {
       return { conflict: true };
     }
     return { counts: ctrf.counts, conflict: false };
   }
-  return { counts: ctrf.counts ?? pytest.counts, conflict: false };
+  if (pytest.counts !== undefined) {
+    return { counts: pytest.counts, conflict: false };
+  }
+  if (pytest.expectedSelected !== undefined && pytest.expectedSelected > 0) {
+    return { conflict: true };
+  }
+  return { conflict: false };
 }
 
 /**

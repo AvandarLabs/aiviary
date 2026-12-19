@@ -28,7 +28,10 @@ import {
   OUTER_TASK_IDS,
   OUTER_TASKS,
 } from "../schedule/schedule.ts";
-import { resolveUvPythonInstallDir } from "../supervisor/docker.ts";
+import {
+  resolveDockerMountTempRoot,
+  resolveUvPythonInstallDir,
+} from "../supervisor/docker.ts";
 import * as l1ControlsModule from "./l1Controls.ts";
 import {
   assertContainerIsolationProbeResult,
@@ -50,6 +53,7 @@ import {
   computeLateWriteDelta,
   createForcedTimeoutClock,
   extractVerifiedWorkspaceArchive,
+  formatL1RecoveryRecordLocation,
   LATE_WRITE_FILE,
   loadStageManifest,
   parseDockerImageInspectJson,
@@ -2607,13 +2611,19 @@ describe("stage offline runtime and verifier replay", () => {
     }
   }, 30_000);
 
-  it("N10: includes retained Compose project name and recovery-record path in stageInputs error on L1 teardown failure", async () => {
+  it("N10: includes retained Compose project name and logical relative recovery-record path in stageInputs error on L1 teardown failure", async () => {
     const fx = await _createSyntheticStage("magpie-stage-n10-");
     try {
       const outPath = join(fx.root, "campaign-n10");
-      const recoveryDir = join(fx.root, "l1-recovery", "outer-constraints");
+      const dockerTmpRoot = resolveDockerMountTempRoot();
+      const recoveryDir = join(
+        dockerTmpRoot,
+        "magpie-l1-iso-n10",
+        "outer-constraints-scheduling",
+      );
       const projectName = "magpie-l1-outer-constraints-deadbeef";
-      const expectedRecoveryRecord = join(recoveryDir, "cleanup-recovery.json");
+      const expectedLogicalRecord =
+        "$DOCKER_TMP/magpie-l1-iso-n10/outer-constraints-scheduling/cleanup-recovery.json";
       const failingIsolation =
         async (): Promise<l1ControlsModule.L1IsolationControlResult> => {
           return {
@@ -2657,8 +2667,58 @@ describe("stage offline runtime and verifier replay", () => {
       }
       expect(thrownMessage).toContain("stop_unconfirmed");
       expect(thrownMessage).toContain(projectName);
-      expect(thrownMessage).toContain(expectedRecoveryRecord);
+      expect(thrownMessage).toContain(expectedLogicalRecord);
+      expect(thrownMessage).not.toContain(dockerTmpRoot);
+      expect(thrownMessage).not.toMatch(/\/(?:Users|home)\//);
       await expect(lstat(join(outPath, "campaign.json"))).rejects.toThrow();
+
+      // Verify logical-root formatting across macOS $DOCKER_TMP, Linux $DOCKER_TMP, $TMPDIR, and home-relative roots.
+      expect(
+        formatL1RecoveryRecordLocation(
+          "/Users/example/.cache/avandar-magpie-docker-tmp/magpie-l1-iso-mac/outer-constraints",
+          {
+            dockerTmpRoot: "/Users/example/.cache/avandar-magpie-docker-tmp",
+            osTmpDir: "/var/folders/xx/yy/T",
+            homeDir: "/Users/example",
+          },
+        ),
+      ).toBe(
+        "$DOCKER_TMP/magpie-l1-iso-mac/outer-constraints/cleanup-recovery.json",
+      );
+      expect(
+        formatL1RecoveryRecordLocation(
+          "/tmp/magpie-l1-iso-lin/outer-constraints",
+          {
+            dockerTmpRoot: "/tmp",
+            osTmpDir: "/tmp",
+            homeDir: "/home/example",
+          },
+        ),
+      ).toBe(
+        "$DOCKER_TMP/magpie-l1-iso-lin/outer-constraints/cleanup-recovery.json",
+      );
+      expect(
+        formatL1RecoveryRecordLocation(
+          "/private/var/folders/xx/yy/T/magpie-stage-n10/outer-constraints",
+          {
+            dockerTmpRoot: "/Users/example/.cache/avandar-magpie-docker-tmp",
+            osTmpDir: "/var/folders/xx/yy/T",
+            homeDir: "/Users/example",
+          },
+        ),
+      ).toBe(
+        "$TMPDIR/magpie-stage-n10/outer-constraints/cleanup-recovery.json",
+      );
+      expect(
+        formatL1RecoveryRecordLocation(
+          "/Users/example/custom-recovery/outer-constraints",
+          {
+            dockerTmpRoot: "/Users/example/.cache/avandar-magpie-docker-tmp",
+            osTmpDir: "/var/folders/xx/yy/T",
+            homeDir: "/Users/example",
+          },
+        ),
+      ).toBe("~/custom-recovery/outer-constraints/cleanup-recovery.json");
     } finally {
       await rm(fx.root, { recursive: true, force: true });
     }

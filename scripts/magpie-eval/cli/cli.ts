@@ -1186,9 +1186,11 @@ async function _dispatchValidatedCommand(
 
 const RAW_SUBPROCESS_MESSAGE_RE =
   /^(?:Command failed:|Colima cgroup command exited |\S+ exited with status )/i;
+const DOCKER_TMP_HOST_PREFIX_RE =
+  /\/(?:Users|home)\/[^/\s"'`]+\/\.cache\/avandar-magpie-docker-tmp(?=\/)/g;
 const HOST_PATH_REDACT_RE =
   /(?:\/(?:Users|home)\/[^\s"'`]+|\/private\/(?:var|tmp)\/[^\s"'`]+)/g;
-const MAX_CLI_DIAGNOSTIC_LENGTH = 240;
+const MAX_CLI_DIAGNOSTIC_LENGTH = 360;
 
 /** Detects Node `execFile`/`spawn` errors that embed raw command lines or stderr. */
 function _isRawSubprocessError(error: unknown): boolean {
@@ -1224,6 +1226,7 @@ function _sanitizeCliDiagnosticText(
     }
   });
   cleaned = cleaned
+    .replace(DOCKER_TMP_HOST_PREFIX_RE, "$DOCKER_TMP")
     .replace(HOST_PATH_REDACT_RE, "<redacted-path>")
     .replace(/\s+/g, " ")
     .trim();

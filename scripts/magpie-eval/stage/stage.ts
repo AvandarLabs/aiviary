@@ -15,8 +15,14 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { arch as hostArch, platform as hostPlatform, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  arch as hostArch,
+  homedir,
+  platform as hostPlatform,
+  tmpdir,
+  userInfo,
+} from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -65,6 +71,7 @@ import {
   buildWorkerAppWritePreflightArgv,
   createDockerDriver,
   createDockerMountTempDir,
+  resolveDockerMountTempRoot,
   resolveUvPythonInstallDir,
   WORKER_UID_GID,
 } from "../supervisor/docker.ts";
@@ -1938,6 +1945,117 @@ function _resolveL1SuiteChecks(
   ];
 }
 
+const MACOS_DOCKER_TMP_RE =
+  /^\/(?:Users|home)\/[^/]+\/\.cache\/avandar-magpie-docker-tmp\/(.+)$/;
+const PRIVATE_HOST_ROOT_RE = /^\/(?:Users|home|private\/(?:var|tmp))\//;
+
+/** Expands a root with its macOS `/private` alias without synchronous I/O. */
+function _expandPlatformRootAliases(root: string): string[] {
+  const normalized = resolve(root);
+  const aliases = [normalized];
+  if (
+    normalized === "/tmp" ||
+    normalized.startsWith("/tmp/") ||
+    normalized.startsWith("/var/")
+  ) {
+    aliases.push(`/private${normalized}`);
+  } else if (
+    normalized === "/private/tmp" ||
+    normalized.startsWith("/private/tmp/") ||
+    normalized.startsWith("/private/var/")
+  ) {
+    aliases.push(normalized.slice("/private".length));
+  }
+  return aliases;
+}
+
+/** Returns POSIX relative path when `target` is strictly inside `root`. */
+function _relativeUnderRoot(root: string, target: string): string | undefined {
+  const normalizedTarget = resolve(target);
+  return _expandPlatformRootAliases(root)
+    .map((candidate) => {
+      const rel = relative(candidate, normalizedTarget);
+      if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+        return undefined;
+      }
+      return rel.split(sep).join("/");
+    })
+    .find((rel): rel is string => {
+      return rel !== undefined;
+    });
+}
+
+/** Returns deduplicated real/env user home directories for relative formatting. */
+function _resolveHomeRoots(explicitHome?: string): string[] {
+  if (explicitHome !== undefined) {
+    return [explicitHome];
+  }
+  const roots: string[] = [];
+  try {
+    const pwHome = userInfo().homedir;
+    if (pwHome !== "") {
+      roots.push(pwHome);
+    }
+  } catch {
+    // Fall back to os.homedir() when passwd lookup is unavailable.
+  }
+  const envHome = homedir();
+  if (envHome !== "" && !roots.includes(envHome)) {
+    roots.push(envHome);
+  }
+  return roots;
+}
+
+/**
+ * Formats a retained L1 recovery record location with a logical root plus
+ * relative record path (such as `$DOCKER_TMP/<dir>/cleanup-recovery.json`) so
+ * CLI redaction preserves recovery details without leaking host paths.
+ *
+ * @param recoveryDir Retained L1 profile recovery directory.
+ * @param options Optional root overrides for testing.
+ * @returns Logical-root relative path to the retained cleanup recovery record.
+ */
+export function formatL1RecoveryRecordLocation(
+  recoveryDir: string,
+  options: Readonly<{
+    dockerTmpRoot?: string;
+    osTmpDir?: string;
+    homeDir?: string;
+  }> = {},
+): string {
+  const recordPath = join(recoveryDir, L1_CLEANUP_RECOVERY_FILENAME);
+  const relDockerTmp = _relativeUnderRoot(
+    options.dockerTmpRoot ?? resolveDockerMountTempRoot(),
+    recordPath,
+  );
+  if (relDockerTmp !== undefined) {
+    return `$DOCKER_TMP/${relDockerTmp}`;
+  }
+  const normalizedPosix = resolve(recordPath).split(sep).join("/");
+  const macosDockerTmp = MACOS_DOCKER_TMP_RE.exec(normalizedPosix);
+  if (macosDockerTmp?.[1] !== undefined) {
+    return `$DOCKER_TMP/${macosDockerTmp[1]}`;
+  }
+  const relTmp = _relativeUnderRoot(options.osTmpDir ?? tmpdir(), recordPath);
+  if (relTmp !== undefined) {
+    return `$TMPDIR/${relTmp}`;
+  }
+  const relHome = _resolveHomeRoots(options.homeDir)
+    .map((homeRoot) => {
+      return _relativeUnderRoot(homeRoot, recordPath);
+    })
+    .find((rel): rel is string => {
+      return rel !== undefined;
+    });
+  if (relHome !== undefined) {
+    return `~/${relHome}`;
+  }
+  if (PRIVATE_HOST_ROOT_RE.test(normalizedPosix)) {
+    return `<redacted-root>/${normalizedPosix.split("/").slice(-3).join("/")}`;
+  }
+  return normalizedPosix;
+}
+
 /** Formats an L1 suite control failure message, exposing retained recovery info. */
 function _formatL1SuiteFailureMessage(
   label: string,
@@ -1947,11 +2065,8 @@ function _formatL1SuiteFailureMessage(
   if (cleanup === undefined) {
     return `L1 ${label} failed (${verdict.reason}).`;
   }
-  const recoveryRecordPath = join(
-    cleanup.recoveryDir,
-    L1_CLEANUP_RECOVERY_FILENAME,
-  );
-  return `L1 ${label} failed (${verdict.reason}; retained Compose project ${cleanup.projectName}; recovery record: ${recoveryRecordPath}).`;
+  const recoveryLocation = formatL1RecoveryRecordLocation(cleanup.recoveryDir);
+  return `L1 ${label} failed (${verdict.reason}; retained Compose project ${cleanup.projectName}; recovery record: ${recoveryLocation}).`;
 }
 
 /** Runs all required L1 suite controls (inner, Harbor unittest, forced timeout). */

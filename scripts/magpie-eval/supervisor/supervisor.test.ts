@@ -2839,10 +2839,41 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
     expect(await unlinkReject.handle.cancelLaunch!()).toBe(false);
     expect(await unlinkReject.handle.waitLaunchSettled!()).toBe(false);
 
-    // 4. Control: independently confirmed absent targets (ENOENT on unlink, ESRCH on kill) succeed.
-    const absentTargets = buildLifecycle({
-      containerId: "ctr-r2-absent-targets",
+    // 4. Control: adapters that map target-specific absence to resolve() succeed cleanly.
+    const resolvedAdapter = buildLifecycle({
+      containerId: "ctr-r2-adapter-resolved",
       pid: "7204",
+      openMode: "wait-abort",
+      killGatedWorkerPid: async () => {},
+      unlinkGateFifo: async () => {},
+    });
+    await resolvedAdapter.openReadyPromise;
+    expect(await resolvedAdapter.handle.cancelLaunch!()).toBe(true);
+    expect(await resolvedAdapter.handle.waitLaunchSettled!()).toBe(true);
+
+    // 5. R2 Codex re-review #5: a spawn ENOENT from unlink (e.g. missing helper executable)
+    //    MUST NOT be misread as FIFO already absent; both cancelLaunch and waitLaunchSettled return false.
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const execFileAsync = promisify(execFile);
+    const spawnEnoentUnlink = buildLifecycle({
+      containerId: "ctr-r2-spawn-enoent",
+      pid: "7205",
+      openMode: "wait-abort",
+      killGatedWorkerPid: async () => {},
+      unlinkGateFifo: async () => {
+        await execFileAsync("/nonexistent-magpie-r2-helper-binary", []);
+      },
+    });
+    await spawnEnoentUnlink.openReadyPromise;
+    expect(await spawnEnoentUnlink.handle.cancelLaunch!()).toBe(false);
+    expect(await spawnEnoentUnlink.handle.waitLaunchSettled!()).toBe(false);
+
+    // 6. Any rejected cleanup promise (including raw ENOENT/ESRCH) stays unconfirmed until
+    //    the concrete adapter explicitly maps target-specific absence to resolve().
+    const rawErrnoRejected = buildLifecycle({
+      containerId: "ctr-r2-raw-errno-rejected",
+      pid: "7206",
       openMode: "wait-abort",
       killGatedWorkerPid: async () => {
         throw Object.assign(new Error("No such process"), { code: "ESRCH" });
@@ -2853,22 +2884,8 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
         });
       },
     });
-    await absentTargets.openReadyPromise;
-    expect(await absentTargets.handle.cancelLaunch!()).toBe(true);
-    expect(await absentTargets.handle.waitLaunchSettled!()).toBe(true);
-
-    // 5. Cross-target error guard: ESRCH on unlink does NOT confirm file absence.
-    const mismatchedErrno = buildLifecycle({
-      containerId: "ctr-r2-wrong-errno",
-      pid: "7205",
-      openMode: "wait-abort",
-      killGatedWorkerPid: async () => {},
-      unlinkGateFifo: async () => {
-        throw Object.assign(new Error("No such process"), { code: "ESRCH" });
-      },
-    });
-    await mismatchedErrno.openReadyPromise;
-    expect(await mismatchedErrno.handle.cancelLaunch!()).toBe(false);
-    expect(await mismatchedErrno.handle.waitLaunchSettled!()).toBe(false);
+    await rawErrnoRejected.openReadyPromise;
+    expect(await rawErrnoRejected.handle.cancelLaunch!()).toBe(false);
+    expect(await rawErrnoRejected.handle.waitLaunchSettled!()).toBe(false);
   });
 });

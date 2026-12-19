@@ -157,7 +157,11 @@ export type GatedWorkerSpawnHandle = {
   ) => void;
 };
 
-/** Injectable low-level operations for the unified gated worker launch lifecycle. */
+/**
+ * Injectable low-level operations for the unified gated worker launch
+ * lifecycle. Cleanup ops (`killGatedWorkerPid`, `unlinkGateFifo`) must map
+ * target-specific absence to resolution and reject on transport/helper errors.
+ */
 export type GatedWorkerLifecycleOps = {
   createGateFifo: (containerId: string, gateFifoPath: string) => Promise<void>;
   spawnGatedChild: (
@@ -1420,50 +1424,15 @@ async function _awaitBoundedSettlement(
   }
 }
 
-/** Extracts a string errno code from `error` or its `cause`, if present. */
-function _extractErrnoCode(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null) {
-    return undefined;
-  }
-  const code = (error as { code?: unknown }).code;
-  if (typeof code === "string") {
-    return code;
-  }
-  if ("cause" in error) {
-    const cause = (error as { cause?: unknown }).cause;
-    if (typeof cause === "object" && cause !== null) {
-      const causeCode = (cause as { code?: unknown }).code;
-      if (typeof causeCode === "string") {
-        return causeCode;
-      }
-    }
-  }
-  return undefined;
-}
-
-/** Returns true iff a cleanup rejection independently confirms target absence. */
-function _isConfirmedAbsentCleanupError(
-  kind: "unlink" | "kill",
-  error: unknown,
-): boolean {
-  const code = _extractErrnoCode(error);
-  const message = error instanceof Error ? error.message : String(error);
-  if (kind === "unlink") {
-    return code === "ENOENT" || /\bENOENT\b|no such file/i.test(message);
-  }
-  return code === "ESRCH" || /\bESRCH\b|no such process/i.test(message);
-}
-
-/** Runs one cleanup op, returning true only on success or confirmed absence. */
+/** Runs one cleanup op, returning true only when the adapter resolves cleanly. */
 async function _runConfirmedCleanupTask(
-  kind: "unlink" | "kill",
   run: () => Promise<void>,
 ): Promise<boolean> {
   try {
     await run();
     return true;
-  } catch (error: unknown) {
-    return _isConfirmedAbsentCleanupError(kind, error);
+  } catch {
+    return false;
   }
 }
 
@@ -1476,7 +1445,7 @@ function _startCleanupTasks(options: {
   execOptions: Readonly<{ timeoutMs: number; signal: AbortSignal }>;
 }): Array<Promise<boolean>> {
   const tasks: Array<Promise<boolean>> = [
-    _runConfirmedCleanupTask("unlink", () => {
+    _runConfirmedCleanupTask(() => {
       return options.ops.unlinkGateFifo(
         options.containerId,
         options.gateFifoPath,
@@ -1487,7 +1456,7 @@ function _startCleanupTasks(options: {
   const workerPid = options.state.workerPid;
   if (workerPid !== undefined) {
     tasks.push(
-      _runConfirmedCleanupTask("kill", () => {
+      _runConfirmedCleanupTask(() => {
         return options.ops.killGatedWorkerPid(
           options.containerId,
           workerPid,

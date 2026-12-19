@@ -241,7 +241,9 @@ locking:
 - **Unified worker launch/cancellation and monotonic deadline (`startGatedWorkerLifecycle`, `runSlot`, `stopSlot`):**
   Unifies gate FIFO setup, gated worker spawn, cgroup attachment, gate open,
   and cancellation into one lifecycle (`startGatedWorkerLifecycle`) so a
-  cancelled launch never spawns or opens its gate and `stopSlot` / deadline
+  cancelled launch never spawns or opens its gate, every rejected cleanup
+  operation stays unconfirmed unless its concrete adapter maps target-specific
+  absence to resolution, and `stopSlot` / deadline
   teardown joins every in-flight placement continuation before freezing,
   killing, and confirming `cgroup.procs` empty. Carries an absolute monotonic
   deadline (`deadlineNs`) from the contract start, skips worker launch when
@@ -460,7 +462,8 @@ from strictly offline L1 verification:
   images matching Harbor `0.30.0`'s resolved `auto_mounting=False` mount config
   with zero host binds shadowing `/logs/{agent,verifier,artifacts}`, failing
   closed with `stop_unconfirmed`, retaining override scratch and recovery
-  metadata, and surfacing the retained project name and recovery-record path in
+  metadata, and surfacing the retained project name and a logical-root relative
+  recovery-record path (`$DOCKER_TMP/<relative-dir>/cleanup-recovery.json`) in
   the stage error if Compose teardown fails),
   exact `buildSterileArmEnv` startup env for both arms, relay `/api/tags`, and
   denial of `/api/pull`, direct Ollama, internet, and other host ports, and the
@@ -570,9 +573,12 @@ chmod 0755 /app`, preserving original input files, modes, and verifier
   written by Harbor `0.30.0`), arm, model, and `"magpie-harbor"` identity,
   reconciling native process exit status/signal, typed Harbor exceptions,
   `result.json` vs `verifier/reward.txt` agreement, all available final
-  verifier test count sources (both CTRF summary and anchored pytest summary
-  when both exist, failing closed on disagreement, and requiring pytest-only
-  sessions to account for explicit `collected - deselected` totals), and coherent binary reward
+  verifier test count sources (identifying the final pytest session first so an
+  earlier completed session can never satisfy a later unfinished session,
+  reconciling CTRF summary and anchored pytest summary when both exist, and
+  carrying the final session's `collected - deselected` expected count into
+  reconciliation so an agreeing complete CTRF result is preserved without an
+  anchored stdout banner while missing or mismatched outcomes fault), and coherent binary reward
   (`0` vs `1`) where reported categories account for all collected tests and
   explain binary failure (`failed > 0` for reward `0`, all collected passed for
   reward `1`). Tracks each outer slot's Harbor Compose project from creation
@@ -837,7 +843,9 @@ pnpm magpie-eval report --out "$campaign" [--verbose]
   check leaves `gates.L2 = "pending"` and exits `1`.
 - **Sanitized CLI failure reporting (`runEval`):** Maps `SafeBoundaryFaultError`
   and raw subprocess failures to typed fault codes, logical resource IDs, and
-  safe retry invocations while redacting host paths and raw child stderr so
+  safe retry invocations while redacting host paths and raw child stderr
+  (preserving `$DOCKER_TMP/<relative-dir>/<filename>` recovery locations
+  without leaking personal host prefixes) so
   neither CLI streams nor retained evidence leak raw subprocess stderr text.
 - **Logical path expansion:** Persisted records and reproduction templates use
   only `$INPUTS`, `$SCRATCH`, and `$CAMPAIGN`, expanded at runtime via
