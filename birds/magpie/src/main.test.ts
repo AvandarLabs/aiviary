@@ -172,6 +172,54 @@ describe("Magpie's skill discovery", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   }, 20000);
+
+  it("leaves broken project .pi/settings.json and legacy .pi/commands intact across startup", () => {
+    const directory = mkdtempSync(join(tmpdir(), "magpie-shield-"));
+    try {
+      const home = join(directory, "home");
+      const magpieHome = join(home, ".magpie");
+      const project = join(directory, "project");
+      const brokenSettings = Buffer.from("{not valid json");
+      const legacyCommand = Buffer.from("legacy command body");
+      _writeFixture(join(project, ".pi", "settings.json"), "");
+      writeFileSync(join(project, ".pi", "settings.json"), brokenSettings);
+      _writeFixture(join(project, ".pi", "commands", "x.md"), "");
+      writeFileSync(join(project, ".pi", "commands", "x.md"), legacyCommand);
+      const mainPath = fileURLToPath(new URL("./main.ts", import.meta.url));
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+          globalThis.fetch = async () => Response.json({ models: [{ name: ${JSON.stringify(MAGPIE_MODEL.id)} }] });
+          process.argv = ${JSON.stringify([process.execPath, mainPath, "--pi-help"])};
+          await import(${JSON.stringify(mainPath)});
+          `,
+        ],
+        {
+          cwd: project,
+          env: {
+            PATH: process.env["PATH"],
+            HOME: home,
+            MAGPIE_HOME: magpieHome,
+          },
+          encoding: "utf8",
+          timeout: 15000,
+          input: "",
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(join(project, ".pi", "settings.json"))).toEqual(
+        brokenSettings,
+      );
+      expect(readFileSync(join(project, ".pi", "commands", "x.md"))).toEqual(
+        legacyCommand,
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 20000);
 });
 
 describe("magpieModelLock", () => {

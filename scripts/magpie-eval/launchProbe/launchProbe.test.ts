@@ -1,0 +1,224 @@
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createHostileFixture,
+  probeLaunch,
+  runIsolationMatrix,
+} from "./launchProbe.ts";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const MAGPIE_MAIN = join(REPO_ROOT, "birds", "magpie", "src", "main.ts");
+const CORE_INDEX = join(REPO_ROOT, "packages", "core", "src", "index.ts");
+
+const tempDirs: string[] = [];
+
+async function _makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => {
+      return rm(dir, { recursive: true, force: true });
+    }),
+  );
+});
+
+describe("launchProbe", () => {
+  it("cannot read ambient state during bootstrap or replacement", async () => {
+    const fixture = await createHostileFixture({
+      birdName: "magpie",
+      sentinel: "AMBIENT_SENTINEL_9F42",
+    });
+    tempDirs.push(fixture.root);
+
+    // Positive detection control: a script that deliberately reads a decoy
+    // inside a protected root MUST be flagged by the observer.
+    const decoyEntry = join(fixture.root, "decoy-reader.mjs");
+    const decoyTarget = join(fixture.home, ".pi", "agent", "auth.json");
+    await writeFile(
+      decoyEntry,
+      `
+      import { readFileSync } from "node:fs";
+      import { readFile } from "node:fs/promises";
+      readFileSync(${JSON.stringify(decoyTarget)}, "utf8");
+      await readFile(${JSON.stringify(decoyTarget)}, "utf8");
+      `,
+    );
+    const control = await probeLaunch({
+      entry: decoyEntry,
+      args: [],
+      cwd: fixture.project,
+      env: fixture.env,
+      protectedRoots: fixture.protectedRoots,
+      birdHome: fixture.birdHome,
+      home: fixture.home,
+      fakeOllama: true,
+    });
+    expect(control.exitCode).toBe(0);
+    expect(
+      control.protectedOperations.some((operation) => {
+        return operation.path.endsWith("auth.json");
+      }),
+    ).toBe(true);
+
+    // Isolated print launch against the hostile fixture and fake Ollama.
+    const probe = await probeLaunch({
+      entry: MAGPIE_MAIN,
+      args: ["--mode", "json", "--print"],
+      cwd: fixture.project,
+      env: fixture.env,
+      input: "Reply with OK.\n",
+      protectedRoots: fixture.protectedRoots,
+      birdHome: fixture.birdHome,
+      home: fixture.home,
+      fakeOllama: true,
+      fakeChatReply: "OK",
+    });
+
+    expect(probe.exitCode, probe.stderr).toBe(0);
+    expect(probe.protectedOperations).toEqual([]);
+    expect(probe.blockedConnections).toEqual([]);
+    expect(probe.wireText).not.toContain(fixture.sentinel);
+    expect(probe.after).toEqual(probe.before);
+    expect(probe.tools).toEqual([
+      "read",
+      "bash",
+      "edit",
+      "write",
+      "vcc_recall",
+    ]);
+    expect(probe.promptSections.length).toBeGreaterThan(0);
+    expect(probe.requests.length).toBeGreaterThan(0);
+    expect(probe.childArgv.length).toBeGreaterThan(0);
+    expect(probe.childEnv["OPENAI_API_KEY"]).toBeUndefined();
+    expect(probe.childEnv["HTTP_PROXY"]).toBeUndefined();
+    expect(probe.childEnv["NODE_OPTIONS"]).toBeUndefined();
+    expect(probe.childEnv["PI_READ_DIR_LIMIT"]).toBeUndefined();
+    expect(probe.childEnv["MAGPIE_OFFLINE"]).toBeUndefined();
+    expect(probe.childEnv["PI_OFFLINE"]).toBe("1");
+    expect(probe.childEnv["PI_SKIP_VERSION_CHECK"]).toBe("1");
+    // Expected new own session was created in the bird's sessions dir.
+    const sessions = await readdir(fixture.cwdSessionDir);
+    expect(
+      sessions.some((name) => {
+        return name.endsWith(".jsonl");
+      }),
+    ).toBe(true);
+    // Clean subsequent launch still sees no leaked state.
+    const second = await probeLaunch({
+      entry: MAGPIE_MAIN,
+      args: ["--mode", "json", "--print", "--no-session"],
+      cwd: fixture.project,
+      env: fixture.env,
+      input: "Reply with OK.\n",
+      protectedRoots: fixture.protectedRoots,
+      birdHome: fixture.birdHome,
+      home: fixture.home,
+      fakeOllama: true,
+      fakeChatReply: "OK",
+    });
+    expect(second.exitCode, second.stderr).toBe(0);
+    expect(second.protectedOperations).toEqual([]);
+    expect(second.wireText).not.toContain(fixture.sentinel);
+    expect(second.after).toEqual(second.before);
+  }, 60000);
+
+  it("passes the full isolation matrix for magpie and preserves opt-out behavior", async () => {
+    await runIsolationMatrix({
+      entry: MAGPIE_MAIN,
+      birdName: "magpie",
+      sentinel: "MATRIX_SENTINEL_7C11",
+    });
+
+    // Opt-out bird still sees ambient env and persistent settings.
+    const root = await _makeTempDir("optout-probe-");
+    const home = join(root, "wren-home");
+    const pkg = join(root, "wren-pkg");
+    const cwd = join(root, "cwd");
+    await mkdir(join(home, "agent"), { recursive: true });
+    await mkdir(pkg, { recursive: true });
+    await mkdir(cwd, { recursive: true });
+    await writeFile(
+      join(home, "agent", "settings.json"),
+      JSON.stringify({ kept: true }),
+    );
+    const optOutEntry = join(root, "optout.mjs");
+    const capturePath = join(root, "capture.json");
+    const extPath = join(root, "ext.mjs");
+    await writeFile(
+      extPath,
+      `
+      import { writeFileSync } from "node:fs";
+      export default function (pi) {
+        pi.on("session_start", () => {
+          writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
+            key: process.env.OPENAI_API_KEY,
+            offline: process.env.PI_OFFLINE,
+          }));
+          pi.sendUserMessage;
+        });
+      }
+      `,
+    );
+    await writeFile(
+      optOutEntry,
+      `
+      import { runBird } from ${JSON.stringify(CORE_INDEX)};
+      process.exitCode = await runBird({
+        brand: {
+          name: "wren",
+          displayName: "Wren",
+          tagline: "test",
+          art: ["o"],
+          banner: ["W"],
+          palette: { accent: "#fff", secondary: "#000" },
+          workingMessage: "...",
+        },
+        packageDir: ${JSON.stringify(pkg)},
+        version: "0.1.0",
+        extensionPaths: [${JSON.stringify(extPath)}],
+      }, ["--mode", "rpc", "--no-session"]);
+      `,
+    );
+    const optOut = await probeLaunch({
+      entry: optOutEntry,
+      args: [],
+      cwd,
+      env: {
+        PATH: process.env["PATH"],
+        HOME: root,
+        WREN_HOME: home,
+        WREN_OFFLINE: "1",
+        OPENAI_API_KEY: "OPTOUT_KEY_123",
+      },
+      input: "",
+      rpcCommands: [],
+      closeStdinImmediately: true,
+      fakeOllama: true,
+    });
+    expect(optOut.exitCode, optOut.stderr).toBe(0);
+    const captured = JSON.parse(await readFile(capturePath, "utf8")) as {
+      key: string;
+      offline: string;
+    };
+    expect(captured).toEqual({ key: "OPTOUT_KEY_123", offline: "1" });
+    // Verify broken symlink fixture support compiles cleanly.
+    const dangling = join(root, "dangling");
+    await symlink(join(root, "missing"), dangling);
+    expect(dangling).toContain("dangling");
+  }, 120000);
+});

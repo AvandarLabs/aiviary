@@ -393,7 +393,12 @@ export async function runIsolatedEngineHelp(
       bird,
     });
     await verifyPrivateLaunchBeforeSpawn({ launch, cwd, pi });
-    return await runPinnedPi({ pi, args: ["--help"], env: childEnv, cwd });
+    return await runPinnedPi({
+      pi,
+      args: [...ISOLATED_COMMON_FLAGS, "--help"],
+      env: childEnv,
+      cwd,
+    });
   } finally {
     await launch.dispose();
   }
