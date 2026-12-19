@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -19,8 +20,13 @@ import { readEvidence } from "../evidence/evidence.ts";
 import { CAMPAIGN_SCHEMA } from "../evidence/schemas.ts";
 import { hashDirectoryTree } from "../fixtures/fixtures.ts";
 import { createMeter } from "../meter/meter.ts";
-import { OUTER_TASK_IDS, OUTER_TASKS } from "../schedule/schedule.ts";
 import {
+  buildSchedule,
+  OUTER_TASK_IDS,
+  OUTER_TASKS,
+} from "../schedule/schedule.ts";
+import {
+  buildForcedTimeoutOuterOptions,
   buildOfflineStageUvEnv,
   buildOuterControlPrepCommands,
   buildOuterControlVerifierExecArgs,
@@ -28,6 +34,7 @@ import {
   classifyVerifierControl,
   computeLateWriteDelta,
   createForcedTimeoutClock,
+  extractVerifiedWorkspaceArchive,
   LATE_WRITE_FILE,
   loadStageManifest,
   parseDockerImageInspectJson,
@@ -152,6 +159,28 @@ async function _createSyntheticStage(
     "uv-aarch64-unknown-linux-gnu.tar.gz",
   );
   await writeFile(uvDist, "synthetic-uv-0.9.5-tarball\n", { mode: 0o644 });
+  await writeFile(
+    join(inputsDir, "verifier", "replay-manifest.json"),
+    `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        urls: {
+          "https://astral.sh/uv/0.9.5/install.sh": {
+            path: "/run/m2/verifier-replay/uv-installer/install.sh",
+            sha256: sha256Hex(await readFile(uvInstallSh)),
+          },
+          "https://github.com/astral-sh/uv/releases/download/0.9.5/uv-aarch64-unknown-linux-gnu.tar.gz":
+            {
+              path: "/run/m2/verifier-replay/uv-installer/uv-aarch64-unknown-linux-gnu.tar.gz",
+              sha256: sha256Hex(await readFile(uvDist)),
+            },
+        },
+      },
+      undefined,
+      2,
+    )}\n`,
+    { mode: 0o644 },
+  );
   const pyDist = join(inputsDir, "verifier", "python", "python-3.13.tar.gz");
   await writeFile(pyDist, "synthetic-python-3.13\n", { mode: 0o644 });
 
@@ -460,17 +489,31 @@ describe("stage offline runtime and verifier replay", () => {
   it("requires the pinned platform and actual offline tests", async () => {
     const fx = await _createSyntheticStage("magpie-stage-main-");
     try {
-      // 1. Happy path against complete synthetic offline inputs + observed Ollama versions.
+      // 1. Happy path against complete synthetic offline inputs + observed Ollama versions,
+      // including valid verifier/replay-manifest.json and forwarded toolPath/dockerHost.
+      let seenControlCtx: { toolPath?: string; dockerHost?: string } = {};
       const campaign = await stageInputs({
         inputs: fx.inputsDir,
         out: fx.outDir,
         manifestPath: fx.manifestPath,
         repoRoot: REPO_ROOT,
+        toolPath: "/custom/tools:/usr/bin",
+        dockerHost: "unix:///tmp/colima-stage.sock",
         dockerInspector: fx.dockerInspector,
         taskVerifier: fx.taskVerifier,
         controlRunner: fx.controlRunner,
-        suiteControls: fx.suiteControls,
+        suiteControls: {
+          ...fx.suiteControls,
+          runForcedTimeoutControl: async (ctx) => {
+            seenControlCtx = ctx;
+            return { ok: true };
+          },
+        },
         ollamaVersions: fx.ollamaVersions,
+      });
+      expect(seenControlCtx).toEqual({
+        toolPath: "/custom/tools:/usr/bin",
+        dockerHost: "unix:///tmp/colima-stage.sock",
       });
       expect(CAMPAIGN_SCHEMA.safeParse(campaign).success).toBe(true);
       expect(campaign.gates.L1).toBe("passed");
@@ -957,6 +1000,36 @@ describe("stage offline runtime and verifier replay", () => {
     expect(prepText).not.toContain("/run/m2/verifier-replay/verifier/");
     expect(prepText).not.toContain('UV_CACHE_ROOT="$(uv cache dir)"');
     expect(prepText).toContain('"platformDigest": raw["Id"]');
+    expect(prepText).toContain("chmod -R a+rX");
+    expect(prepText).toContain('chmod 0755 "$INPUTS/runtime"');
+    expect(prepText).not.toContain("mkdir -p -m");
+    expect(prepText).not.toContain("evals/magpie/inner/hidden");
+    expect(prepText).not.toContain("evals/magpie/inner/reference");
+
+    // Verify prepare.sh fails fast when MAGPIE_UPSTREAM_TB_REV is unset without creating --inputs.
+    const unsetRevTmp = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-prepare-unset-rev-")),
+    );
+    try {
+      const unsetRevInputs = join(unsetRevTmp, "inputs-must-not-exist");
+      let unsetRevExit = 0;
+      let unsetRevStderr = "";
+      try {
+        execFileSync(PREPARE_SH, ["--inputs", unsetRevInputs], {
+          env: { PATH: process.env.PATH },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (error: unknown) {
+        const err = error as { status?: number; stderr?: Buffer | string };
+        unsetRevExit = err.status ?? -1;
+        unsetRevStderr = String(err.stderr ?? "");
+      }
+      expect(unsetRevExit).toBe(2);
+      expect(unsetRevStderr).toContain("MAGPIE_UPSTREAM_TB_REV");
+      await expect(lstat(unsetRevInputs)).rejects.toThrow();
+    } finally {
+      await rm(unsetRevTmp, { recursive: true, force: true });
+    }
 
     // Verify prepare.sh rejects a NONEXISTENT --inputs directory inside this Git repository
     // BEFORE calling mkdir (so the directory is never created).
@@ -967,6 +1040,7 @@ describe("stage offline runtime and verifier replay", () => {
     let insideRepoExit = 0;
     try {
       execFileSync(PREPARE_SH, ["--inputs", nonexistentInsideRepo], {
+        env: { ...process.env, MAGPIE_UPSTREAM_TB_REV: "1".repeat(40) },
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (error: unknown) {
@@ -1110,7 +1184,8 @@ describe("stage offline runtime and verifier replay", () => {
       }),
     ).toEqual({ ok: true });
 
-    // 5. Sterile offline stage uv environment never inherits ambient credentials.
+    // 5. Sterile offline stage uv environment never inherits ambient credentials
+    // and defaults PATH to controlled host tool dirs (not /opt/m2/bin).
     const stageUvEnv = buildOfflineStageUvEnv({
       emptyHome: "/tmp/empty-stage-home",
       uvCacheDir: "/tmp/staged-harbor-uv-cache",
@@ -1123,6 +1198,10 @@ describe("stage offline runtime and verifier replay", () => {
       UV_CACHE_DIR: "/tmp/staged-harbor-uv-cache",
     });
     expect(stageUvEnv.OPENAI_API_KEY).toBeUndefined();
+    const stagePathDirs = (stageUvEnv.PATH ?? "").split(":");
+    expect(stagePathDirs).toContain(dirname(process.execPath));
+    expect(stagePathDirs).toContain("/opt/homebrew/bin");
+    expect(stagePathDirs).not.toContain("/opt/m2/bin");
 
     // 6. Zod validation for Docker inspect JSON and Ollama /api/version JSON rejects null/corrupt payloads.
     expect(() => {
@@ -1328,5 +1407,126 @@ describe("stage offline runtime and verifier replay", () => {
         beforeBytes: 12,
       }).ok,
     ).toBe(false);
+  });
+
+  it("enforces 0o755 on extracted workspace root and wires toolPath/dockerHost into forced-timeout RunOuterOptions", async () => {
+    const fx = await _createSyntheticStage("magpie-stage-extract-");
+    try {
+      // 1. Archive with restrictive 0700 root mode must still extract with destDir 0o755.
+      const srcWs = join(fx.root, "restrictive-ws");
+      await mkdir(srcWs, { mode: 0o700 });
+      await chmod(srcWs, 0o700);
+      await writeFile(join(srcWs, "marker.txt"), "ok\n", { mode: 0o644 });
+      const archivePath = join(fx.root, "restrictive-ws.tar.gz");
+      execFileSync("tar", ["-czf", archivePath, "-C", srcWs, "."], {
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+        stdio: "pipe",
+      });
+      const extractWorkRoot = join(fx.root, "extract-work");
+      await mkdir(extractWorkRoot, { mode: 0o700 });
+      const destDir = await extractVerifiedWorkspaceArchive({
+        workRoot: extractWorkRoot,
+        archivePath,
+      });
+      const destStat = await lstat(destDir);
+      expect(destStat.mode & 0o777).toBe(0o755);
+
+      const firstOuterSlot = buildSchedule("a".repeat(64), {
+        root: REPO_ROOT,
+      }).find((item) => {
+        return item.tier === "outer";
+      });
+      if (firstOuterSlot === undefined) {
+        throw new Error("Expected at least one outer slot.");
+      }
+      const outerOpts = buildForcedTimeoutOuterOptions({
+        slot: firstOuterSlot,
+        inputsDir: fx.inputsDir,
+        jobsDir: join(fx.root, "jobs-opt"),
+        repoRoot: REPO_ROOT,
+        uvCacheDir: join(fx.root, "uv-opt"),
+        stagedRuntime: destDir,
+        manifest: fx.manifest,
+        probe: { beforeBytes: 0, lateWrites: -1 },
+        toolPath: "/custom/tools:/usr/bin",
+        dockerHost: "unix:///tmp/colima-stage.sock",
+      });
+      expect(outerOpts.toolPath).toBe("/custom/tools:/usr/bin");
+      expect(outerOpts.dockerHost).toBe("unix:///tmp/colima-stage.sock");
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects missing, symlinked, tampered, and extra-URL verifier replay-manifest.json", async () => {
+    const fx = await _createSyntheticStage("magpie-stage-replay-manifest-");
+    try {
+      const replayPath = join(fx.inputsDir, "verifier", "replay-manifest.json");
+      const validReplayRaw = await readFile(replayPath, "utf8");
+      const validReplayObj = JSON.parse(validReplayRaw) as {
+        schemaVersion: number;
+        urls: Record<string, { path: string; sha256: string }>;
+      };
+
+      const runStageReject = async (label: string) => {
+        await expect(
+          stageInputs({
+            inputs: fx.inputsDir,
+            out: join(fx.root, `out-replay-${label}`),
+            manifestPath: fx.manifestPath,
+            repoRoot: REPO_ROOT,
+            dockerInspector: fx.dockerInspector,
+            taskVerifier: fx.taskVerifier,
+            controlRunner: fx.controlRunner,
+            suiteControls: fx.suiteControls,
+            ollamaVersions: fx.ollamaVersions,
+          }),
+        ).rejects.toThrow();
+      };
+
+      // Missing replay-manifest.json.
+      await unlink(replayPath);
+      await runStageReject("missing");
+
+      // Symlinked replay-manifest.json.
+      const outsideReplay = join(fx.root, "outside-replay-manifest.json");
+      await writeFile(outsideReplay, validReplayRaw, { mode: 0o644 });
+      await symlink(outsideReplay, replayPath);
+      await runStageReject("symlink");
+      await unlink(replayPath);
+
+      // Tampered SHA-256 in replay-manifest.json.
+      const tamperedSha = structuredClone(validReplayObj);
+      const installerEntry =
+        tamperedSha.urls[fx.manifest.verifierDeps.uvInstaller.url];
+      if (installerEntry !== undefined) {
+        installerEntry.sha256 = "f".repeat(64);
+      }
+      await writeFile(replayPath, JSON.stringify(tamperedSha), { mode: 0o644 });
+      await runStageReject("tampered-sha");
+
+      // Tampered path in replay-manifest.json.
+      const tamperedPath = structuredClone(validReplayObj);
+      const distEntry =
+        tamperedPath.urls[fx.manifest.verifierDeps.uvDistribution.url];
+      if (distEntry !== undefined) {
+        distEntry.path = "/run/m2/verifier-replay/uv-installer/wrong.tar.gz";
+      }
+      await writeFile(replayPath, JSON.stringify(tamperedPath), {
+        mode: 0o644,
+      });
+      await runStageReject("tampered-path");
+
+      // Extra URL in replay-manifest.json.
+      const extraUrl = structuredClone(validReplayObj);
+      extraUrl.urls["https://evil.example/extra.sh"] = {
+        path: "/run/m2/verifier-replay/uv-installer/install.sh",
+        sha256: fx.manifest.verifierDeps.uvInstaller.sha256,
+      };
+      await writeFile(replayPath, JSON.stringify(extraUrl), { mode: 0o644 });
+      await runStageReject("extra-url");
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
   });
 });

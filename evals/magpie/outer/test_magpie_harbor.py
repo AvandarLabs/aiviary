@@ -6,7 +6,10 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -384,6 +387,43 @@ class MagpieHarborAgentTest(unittest.TestCase):
                     container_id=bad_id,
                     bundle_dir=real_bundle,
                 )
+
+    def test_replay_curl_wrapper_falls_back_to_extracted_python_when_system_python3_absent(
+        self,
+    ) -> None:
+        target = (self.root / "verifier-replay").resolve()
+        py_bin_dir = target / "python" / "cpython-3.13.0" / "bin"
+        py_bin_dir.mkdir(parents=True, mode=0o755)
+        (py_bin_dir / "python3").symlink_to(sys.executable)
+        shutil.copy2(Path(replay.__file__).resolve(), target / "replay.py")
+        cached = target / "install.sh"
+        payload = b"#!/bin/sh\necho uv 0.9.5\n"
+        cached.write_bytes(payload)
+        manifest_path = target / "replay-manifest.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "urls": {
+                        "https://astral.sh/uv/0.9.5/install.sh": {
+                            "path": str(cached),
+                            "sha256": hashlib.sha256(payload).hexdigest(),
+                        }
+                    },
+                }
+            )
+        )
+        wrapper = self.root / "curl"
+        wrapper.write_text(replay.build_curl_wrapper_script(str(target)))
+        wrapper.chmod(0o755)
+        result = subprocess.run(
+            ["/bin/sh", str(wrapper), "-LsSf", "https://astral.sh/uv/0.9.5/install.sh"],
+            env={"PATH": "/nonexistent"},
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual(result.stdout, payload)
 
 
 if __name__ == "__main__":

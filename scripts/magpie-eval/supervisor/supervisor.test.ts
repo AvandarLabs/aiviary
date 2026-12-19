@@ -12,11 +12,13 @@ import {
   buildAttachErrorFifoCleanupArgv,
   buildAttachErrorWorkerKillArgv,
   buildCgroupFallbackWorkerKillArgv,
+  buildDefaultHostToolPath,
   buildDockerControlArgv,
   buildGateFifoCreateArgs,
   buildWorkerExecArgv,
   loadRuntimeCompose,
   parseWorkerPidFromStderr,
+  resolveDockerHost,
   SUPERVISOR_UID_GID,
   WORKER_UID_GID,
 } from "./docker.ts";
@@ -898,6 +900,77 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
         }),
       });
     }).toThrow();
+
+    // harbor-main allows default verifier user without capDrop ALL, but still rejects added caps.
+    const validHarborMain: ContainerInspection = {
+      ...valid,
+      user: "",
+      capDrop: [],
+      capAdd: [],
+      mounts: valid.mounts.filter((mount) => {
+        return mount.destination !== "/run/m2/relay";
+      }),
+    };
+    expect(() => {
+      assertContainerIsolation(validHarborMain, undefined, {
+        profile: "harbor-main",
+      });
+    }).not.toThrow();
+    expect(() => {
+      assertContainerIsolation(
+        { ...validHarborMain, capAdd: ["SYS_ADMIN"] },
+        undefined,
+        { profile: "harbor-main" },
+      );
+    }).toThrow(/capabilities/i);
+
+    // Controlled host tool PATH includes active node dir + standard host dirs, never /opt/m2/bin.
+    const hostPath = buildDefaultHostToolPath();
+    const pathDirs = hostPath.split(":");
+    expect(pathDirs).toContain(dirname(process.execPath));
+    expect(pathDirs).toContain("/opt/homebrew/bin");
+    expect(pathDirs).toContain("/usr/local/bin");
+    expect(pathDirs).toContain("/usr/bin");
+    expect(pathDirs).toContain("/bin");
+    expect(pathDirs).not.toContain("/opt/m2/bin");
+
+    // resolveDockerHost honors explicit > env.DOCKER_HOST > context inspect and rejects invalid URIs.
+    expect(
+      await resolveDockerHost({
+        explicit: "unix:///tmp/explicit.sock",
+        env: { DOCKER_HOST: "unix:///tmp/env.sock" },
+        inspectContextHost: async () => {
+          return "unix:///tmp/ctx.sock";
+        },
+      }),
+    ).toBe("unix:///tmp/explicit.sock");
+    expect(
+      await resolveDockerHost({
+        env: { DOCKER_HOST: "unix:///tmp/env.sock" },
+        inspectContextHost: async () => {
+          return "unix:///tmp/ctx.sock";
+        },
+      }),
+    ).toBe("unix:///tmp/env.sock");
+    expect(
+      await resolveDockerHost({
+        env: {},
+        inspectContextHost: async () => {
+          return "unix:///Users/example/.colima/default/docker.sock";
+        },
+      }),
+    ).toBe("unix:///Users/example/.colima/default/docker.sock");
+    expect(
+      await resolveDockerHost({
+        env: {},
+        inspectContextHost: async () => {
+          return undefined;
+        },
+      }),
+    ).toBeUndefined();
+    await expect(
+      resolveDockerHost({ explicit: "not-a-valid-docker-host" }),
+    ).rejects.toThrow(/DOCKER_HOST/);
   });
 
   it("excludes preflight and model warm-up duration from agent wall-time budget", async () => {

@@ -470,11 +470,17 @@ describe("outer Harbor bridge and trial reconciliation", () => {
         campaignId: RUN_ID,
         configId: CONFIG_ID,
         repoRoot: REPO_ROOT,
+        dockerHost: "unix:///tmp/colima-outer.sock",
+        toolPath: "/custom/bin:/usr/bin",
         executeSlot: async () => {
           dispatchCount += 1;
           return _makeFakeOuterSlotResult();
         },
-        runProcess: runWithGuards,
+        runProcess: async (inv) => {
+          expect(inv.env.DOCKER_HOST).toBe("unix:///tmp/colima-outer.sock");
+          expect(inv.env.PATH).toBe("/custom/bin:/usr/bin");
+          return runWithGuards(inv);
+        },
       });
       expect(dispatchCount).toBe(1);
       expect(passRow.grade.timedPass).toBe(true);
@@ -633,6 +639,27 @@ describe("outer Harbor bridge and trial reconciliation", () => {
     expect(env.PYTHONPATH).toBe(OUTER_DIR);
     expect(env.UV_OFFLINE).toBe("1");
     expect(env.HOME).toBe("/tmp/empty");
+    expect(env.DOCKER_HOST).toBeUndefined();
+    expect(env.DOCKER_CONFIG).toBeUndefined();
+    const defaultPathDirs = (env.PATH ?? "").split(":");
+    expect(defaultPathDirs).toContain(dirname(process.execPath));
+    expect(defaultPathDirs).toContain("/opt/homebrew/bin");
+    expect(defaultPathDirs).not.toContain("/opt/m2/bin");
+
+    const envWithDockerHost = buildHarborToolEnv({
+      emptyHome: "/tmp/empty",
+      uvCacheDir: "/tmp/uv-cache",
+      moduleRoot: OUTER_DIR,
+      controlSocket: "/tmp/ctl.sock",
+      controlToken: "a".repeat(48),
+      instructionSha256: "b".repeat(64),
+      dockerHost: "unix:///Users/example/.colima/default/docker.sock",
+    });
+    expect(envWithDockerHost.HOME).toBe("/tmp/empty");
+    expect(envWithDockerHost.DOCKER_HOST).toBe(
+      "unix:///Users/example/.colima/default/docker.sock",
+    );
+    expect(envWithDockerHost.DOCKER_CONFIG).toBeUndefined();
 
     // 3. Reject retries > 0, extra_instructions, wrong schema_version, and unsafe compose.
     const tempRoot = await realpath(
@@ -713,6 +740,100 @@ describe("outer Harbor bridge and trial reconciliation", () => {
         }),
       ).rejects.toThrow();
 
+      // 3b. Reject compose where main /opt/m2/bin is writable or main mounts slot_relay.
+      const baseComposeObj = parseYaml(
+        await readFile(COMPOSE_YAML_PATH, "utf8"),
+      ) as {
+        services: {
+          main: {
+            volumes: Array<{
+              type: string;
+              source: string;
+              target: string;
+              read_only?: boolean;
+            }>;
+          };
+          loopback: Record<string, unknown>;
+          forwarder: Record<string, unknown>;
+        };
+        volumes: Record<string, unknown>;
+      };
+      const makeJobForCompose = async (name: string, composeFile: string) => {
+        const jobDoc = parseYaml(await readFile(JOB_YAML_PATH, "utf8")) as {
+          environment: { extra_docker_compose: string[] };
+        };
+        const outJob = join(tempRoot, name);
+        await writeFile(
+          outJob,
+          stringifyYaml({
+            ...jobDoc,
+            environment: {
+              ...jobDoc.environment,
+              extra_docker_compose: [composeFile],
+            },
+          }),
+        );
+        return outJob;
+      };
+      const writableBinCompose = join(tempRoot, "compose-writable-bin.yaml");
+      await writeFile(
+        writableBinCompose,
+        stringifyYaml({
+          ...baseComposeObj,
+          services: {
+            ...baseComposeObj.services,
+            main: {
+              ...baseComposeObj.services.main,
+              volumes: baseComposeObj.services.main.volumes.map((vol) => {
+                return vol.target === "/opt/m2/bin"
+                  ? { ...vol, read_only: false }
+                  : vol;
+              }),
+            },
+          },
+        }),
+      );
+      await expect(
+        verifyOuterJobConfig({
+          jobConfigPath: await makeJobForCompose(
+            "job-writable-bin.yaml",
+            writableBinCompose,
+          ),
+          composePath: writableBinCompose,
+        }),
+      ).rejects.toThrow(/isolation/i);
+
+      const mainRelayCompose = join(tempRoot, "compose-main-relay.yaml");
+      await writeFile(
+        mainRelayCompose,
+        stringifyYaml({
+          ...baseComposeObj,
+          services: {
+            ...baseComposeObj.services,
+            main: {
+              ...baseComposeObj.services.main,
+              volumes: [
+                ...baseComposeObj.services.main.volumes,
+                {
+                  type: "volume",
+                  source: "slot_relay",
+                  target: "/run/m2/relay",
+                },
+              ],
+            },
+          },
+        }),
+      );
+      await expect(
+        verifyOuterJobConfig({
+          jobConfigPath: await makeJobForCompose(
+            "job-main-relay.yaml",
+            mainRelayCompose,
+          ),
+          composePath: mainRelayCompose,
+        }),
+      ).rejects.toThrow(/isolation/i);
+
       // 4. Reject symlinked jobs directory before dispatch.
       const realJobs = join(tempRoot, "real-jobs");
       const linkedJobs = join(tempRoot, "linked-jobs");
@@ -731,13 +852,25 @@ describe("outer Harbor bridge and trial reconciliation", () => {
         }),
       ).rejects.toThrow();
 
-      // 5. Verify CTRF and anchored pytest summary count parsers (ignore bootstrap noise).
+      // 5. Verify CTRF and anchored pytest summary count parsers (ignore bootstrap noise,
+      // support CRLF, and prefer last anchored summary over earlier "no tests ran" noise).
       expect(
         parseVerifierTestCounts({
           stdoutText:
             "apt-get: 2 passed checks, 1 error ignored during cache\n=== 2 failed, 3 passed in 1.12s ===\n",
         }),
       ).toEqual({ collected: 5, passed: 3, failed: 2 });
+      expect(
+        parseVerifierTestCounts({
+          stdoutText:
+            "test output mentioned no tests ran earlier\r\n=== 1 failed in 0.10s ===\r\n=== 4 passed in 0.85s ===\r\n",
+        }),
+      ).toEqual({ collected: 4, passed: 4, failed: 0 });
+      expect(
+        parseVerifierTestCounts({
+          stdoutText: "=== no tests ran in 0.01s ===\r\n",
+        }),
+      ).toEqual({ collected: 0, passed: 0, failed: 0 });
       expect(
         parseVerifierTestCounts({
           stdoutText: "bootstrap noise: 3 passed without pytest summary line\n",

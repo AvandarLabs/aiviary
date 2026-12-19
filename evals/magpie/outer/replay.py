@@ -187,6 +187,28 @@ def stage_grading_bundle(
     }
 
 
+def build_curl_wrapper_script(target: str = "/run/m2/verifier-replay") -> str:
+    """Return the POSIX sh `/usr/local/bin/curl` replay wrapper with Python fallback."""
+    return (
+        "#!/bin/sh\n"
+        'PY="$(command -v python3 2>/dev/null || true)"\n'
+        'if [ -z "$PY" ]; then\n'
+        f'  for cand in "{target}"/python/*/bin/python3; do\n'
+        '    if [ -x "$cand" ]; then\n'
+        '      PY="$cand"\n'
+        "      break\n"
+        "    fi\n"
+        "  done\n"
+        "fi\n"
+        'if [ -z "$PY" ]; then\n'
+        '  echo "curl-shim: python3 not found" >&2\n'
+        "  exit 127\n"
+        "fi\n"
+        f'exec "$PY" -B "{target}/replay.py" curl-shim '
+        f'--manifest "{target}/replay-manifest.json" -- "$@"\n'
+    )
+
+
 def install_grading_replay_into_container(
     *,
     stop_confirmed: bool,
@@ -230,15 +252,18 @@ def install_grading_replay_into_container(
         ["docker", "cp", str(replay_src), f"{container_id}:{target}/replay.py"],
         check=True,
     )
+    wrapper_script = build_curl_wrapper_script(target)
     setup_cmd = (
-        f'chmod 0755 "{target}/replay.py" && '
+        "set -eu\n"
+        f'chmod 0755 "{target}/replay.py"\n'
         f'if [ -f "{target}/python/python-3.13.tar.gz" ]; then '
-        f'tar -xzf "{target}/python/python-3.13.tar.gz" -C "{target}/python"; fi && '
-        'rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources && '
-        f'printf "deb [trusted=yes] file://{target}/apt ./\\n" > /etc/apt/sources.list && '
-        'printf "#!/bin/sh\\nexec python3 -B /run/m2/verifier-replay/replay.py curl-shim '
-        '--manifest /run/m2/verifier-replay/replay-manifest.json -- \\"\\$@\\"\\n" '
-        '> /usr/local/bin/curl && chmod 0755 /usr/local/bin/curl'
+        f'tar -xzf "{target}/python/python-3.13.tar.gz" -C "{target}/python"; fi\n'
+        "rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources\n"
+        f'printf "deb [trusted=yes] file://{target}/apt ./\\n" > /etc/apt/sources.list\n'
+        "cat <<'MAGPIE_CURL_SHIM_EOF' > /usr/local/bin/curl\n"
+        f"{wrapper_script}"
+        "MAGPIE_CURL_SHIM_EOF\n"
+        "chmod 0755 /usr/local/bin/curl\n"
     )
     subprocess.run(
         ["docker", "exec", "-u", "0", container_id, "sh", "-c", setup_cmd],

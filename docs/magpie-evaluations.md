@@ -331,8 +331,12 @@ slot per invocation:
 from strictly offline L1 verification:
 
 - **Preparation vs offline staging (`prepare.sh`, `stage.v1.json`,
-  `stageInputs`):** `prepare.sh` verifies `$INPUTS` lies outside every Git
-  repository before creating it, then materializes only the three allowlisted
+  `stageInputs`):** `prepare.sh` requires `MAGPIE_UPSTREAM_TB_REV` at startup,
+  verifies `$INPUTS` lies outside every Git repository before creating it (mode
+  `0700` on `$INPUTS` with `0755` on `runtime/bin` and `runtime/workspace` plus
+  `chmod -R a+rX` before archiving `workspace.tar.gz` so container UIDs `10001`
+  and `10002` can read `/opt/m2/bin:ro` and `/opt/m2/workspace:ro`), then
+  materializes only the three allowlisted
   Terminal-Bench 2.1 entries (`constraints-scheduling`,
   `log-summary-date-ranges`, `multi-source-data-merger`) by exact Harbor
   content digest, the read-only Linux runtime (Node `26.15.0`, pnpm `10.30.3`
@@ -364,9 +368,14 @@ from strictly offline L1 verification:
   worker stop (`--stop-confirmed`). The grading `curl-shim` supports the flags
   used by `uv`'s `install.sh` (`--proto =https`, `--tlsv1.2`, `--retry`, etc.)
   and routes only exact pinned URLs to SHA-256-verified local bytes under
-  `/run/m2/verifier-replay/`, preserving failure statuses and rejecting every
-  uncached URL. `stageInputs()` executes all required L1 controls under sterile
-  offline `uv` environments backed by the staged `harbor-0.30.0.tar` cache
+  `/run/m2/verifier-replay/`, falling back to extracted standalone Python under
+  `/run/m2/verifier-replay/python/*/bin/python3` if system `python3` is absent,
+  preserving failure statuses and rejecting every uncached URL. `stageInputs()`
+  verifies `$INPUTS/verifier/replay-manifest.json` against `uvInstaller` and
+  `uvDistribution` pins without following symlinks and executes all required L1
+  controls under sterile offline `uv` environments (with controlled host tool
+  `PATH` and optional `DOCKER_HOST` forwarding under isolated `HOME`) backed by
+  the staged `harbor-0.30.0.tar` cache
   (inner positive/negative controls, outer positive/negative controls creating
   `/tests`, `/solution`, and `/logs/verifier` with `UV_PYTHON_DOWNLOADS=never`
   and `UV_NO_CONFIG=1`, `test_magpie_harbor.py`, and the short-deadline
@@ -381,7 +390,7 @@ from strictly offline L1 verification:
 - **Recovery commands for missing tasks or images:**
 
 ```sh
-./evals/magpie/runtime/prepare.sh --inputs "$inputs"
+MAGPIE_UPSTREAM_TB_REV="$rev" ./evals/magpie/runtime/prepare.sh --inputs "$inputs"
 uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$inputs/tasks/$task"
 docker image load --input "$inputs/images/$task.tar"
 pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"

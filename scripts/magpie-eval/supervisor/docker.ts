@@ -26,6 +26,13 @@ const CGROUP_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ROOT_USER_RE = /^(?:0|root)(?::.*)?$/i;
 const WORKER_USER_RE = /^(?:10001(?::.*)?|[^:]*:10001)$/;
 const WORKER_PID_RE = /__MAGPIE_WORKER_PID__([0-9]+)\r?\n/;
+const DOCKER_HOST_RE = /^(?:unix|tcp|http|https|ssh|fd|npipe):\/\/[^\0\r\n]+$/;
+const STANDARD_HOST_TOOL_DIRS = [
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+  "/usr/bin",
+  "/bin",
+] as const;
 const GATE_FIFO_DIR = "/tmp/magpie-gates" as const;
 const FORBIDDEN_MOUNT_PATTERNS: readonly RegExp[] = [
   /docker\.sock/i,
@@ -500,7 +507,80 @@ function _assertSafeContainerMounts(
   }
 }
 
-/** Checks inner-only root/capability constraints vs Harbor default verifier user. */
+/** Options for resolving the active host `DOCKER_HOST` endpoint. */
+export type ResolveDockerHostOptions = {
+  explicit?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  inspectContextHost?: () => Promise<string | undefined>;
+};
+
+/** Validates a `DOCKER_HOST` URI string, returning it trimmed or throwing. */
+function _validateDockerHost(value: string, source: string): string {
+  const trimmed = value.trim();
+  if (!DOCKER_HOST_RE.test(trimmed)) {
+    throw new Error(`Invalid DOCKER_HOST from ${source}.`);
+  }
+  return trimmed;
+}
+
+/** Queries the active Docker context endpoint without exposing auth config. */
+async function _inspectActiveDockerContextHost(): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync(
+      "docker",
+      ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+      { timeout: 5_000 },
+    );
+    const trimmed = stdout.trim();
+    return trimmed !== "" && DOCKER_HOST_RE.test(trimmed) ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Builds a controlled host tool `PATH` containing the active Node binary
+ * directory plus standard host binary locations (never container-only
+ * `/opt/m2/bin` and never inheriting arbitrary ambient user `PATH`).
+ *
+ * @param execPath Node executable path (defaults to `process.execPath`).
+ * @returns Colon-delimited host tool `PATH` string.
+ */
+export function buildDefaultHostToolPath(
+  execPath: string = process.execPath,
+): string {
+  return [...new Set([dirname(execPath), ...STANDARD_HOST_TOOL_DIRS])].join(
+    ":",
+  );
+}
+
+/**
+ * Resolves a host `DOCKER_HOST` endpoint from an explicit override, ambient
+ * `DOCKER_HOST`, or the active Docker context (such as Colima) without
+ * forwarding `DOCKER_CONFIG` or Docker registry credentials.
+ *
+ * @param options Optional explicit override, env map, or context inspector.
+ * @returns Validated `DOCKER_HOST` URI, or `undefined` when unavailable.
+ */
+export async function resolveDockerHost(
+  options: Readonly<ResolveDockerHostOptions> = {},
+): Promise<string | undefined> {
+  if (options.explicit !== undefined) {
+    return _validateDockerHost(options.explicit, "explicit option");
+  }
+  const envHost = (options.env ?? process.env).DOCKER_HOST?.trim();
+  if (envHost !== undefined && envHost !== "") {
+    return _validateDockerHost(envHost, "DOCKER_HOST");
+  }
+  const inspect = options.inspectContextHost ?? _inspectActiveDockerContextHost;
+  const inspected = await inspect();
+  if (inspected === undefined || inspected.trim() === "") {
+    return undefined;
+  }
+  return _validateDockerHost(inspected, "docker context inspect");
+}
+
+/** Checks profile user/capability constraints (no added caps in any profile). */
 function _assertProfileUserAndCaps(
   inspection: Readonly<ContainerInspection>,
   profile: ContainerIsolationProfile,
@@ -510,6 +590,9 @@ function _assertProfileUserAndCaps(
       `Task container identity must be distinct from worker UID ${WORKER_UID_GID}.`,
     );
   }
+  if (inspection.capAdd.length > 0) {
+    throw new Error("Task container must not add Linux capabilities.");
+  }
   if (profile === "harbor-main") {
     return;
   }
@@ -518,7 +601,7 @@ function _assertProfileUserAndCaps(
       `Task container must run as an unprivileged non-root user, got '${inspection.user}'.`,
     );
   }
-  if (!inspection.capDrop.includes("ALL") || inspection.capAdd.length > 0) {
+  if (!inspection.capDrop.includes("ALL")) {
     throw new Error("Task container must drop ALL capabilities and add none.");
   }
 }

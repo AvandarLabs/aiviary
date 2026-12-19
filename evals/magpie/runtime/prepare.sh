@@ -10,7 +10,10 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-Usage: prepare.sh --inputs <dir> [--platform <linux/arm64|linux/amd64>]
+Usage: MAGPIE_UPSTREAM_TB_REV=<40-char-sha> prepare.sh --inputs <dir> [--platform <linux/arm64|linux/amd64>]
+
+Environment:
+  MAGPIE_UPSTREAM_TB_REV  Required 40-char lowercase hex Terminal-Bench 2.1 upstream commit SHA.
 EOF
   exit 2
 }
@@ -58,6 +61,12 @@ case "$PLATFORM" in
     ;;
 esac
 
+UPSTREAM_TB_REV="${MAGPIE_UPSTREAM_TB_REV:-}"
+if [[ ! "$UPSTREAM_TB_REV" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "MAGPIE_UPSTREAM_TB_REV must be set to the verified 40-char lowercase hex Terminal-Bench 2.1 upstream commit SHA." >&2
+  usage
+fi
+
 # 1. Verify $INPUTS is not a symlink and lies strictly outside every Git repo
 #    BEFORE creating any directory at $INPUTS.
 if [ -L "$INPUTS" ]; then
@@ -81,7 +90,8 @@ if git -C "$PROBE_REAL" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "Refusing inputs directory inside a Git repository: $INPUTS" >&2
   exit 2
 fi
-mkdir -p -m 0700 "$INPUTS"
+mkdir -p "$INPUTS"
+chmod 0700 "$INPUTS"
 INPUTS="$(cd "$INPUTS" && pwd -P)"
 if git -C "$INPUTS" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "Refusing inputs directory inside a Git repository: $INPUTS" >&2
@@ -101,10 +111,15 @@ REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd -P)"
 VERIFY_PY="$REPO_ROOT/evals/magpie/outer/verify_task.py"
 export SKIP_SKILLS_INSTALL=1
 
-mkdir -p -m 0700 "$INPUTS/tasks" "$INPUTS/images" "$INPUTS/runtime/bin" \
+mkdir -p "$INPUTS/tasks" "$INPUTS/images" "$INPUTS/runtime/bin" \
   "$INPUTS/runtime/workspace" "$INPUTS/uv-tools" \
   "$INPUTS/verifier/apt" "$INPUTS/verifier/uv-installer" \
   "$INPUTS/verifier/python" "$INPUTS/verifier/wheels"
+chmod 0700 "$INPUTS/tasks" "$INPUTS/images" "$INPUTS/uv-tools" \
+  "$INPUTS/verifier" "$INPUTS/verifier/apt" \
+  "$INPUTS/verifier/uv-installer" "$INPUTS/verifier/python" \
+  "$INPUTS/verifier/wheels"
+chmod 0755 "$INPUTS/runtime" "$INPUTS/runtime/bin" "$INPUTS/runtime/workspace"
 
 # 3. Materialize ONLY the three allowlisted Terminal-Bench 2.1 tasks by exact digest.
 TASKS=(
@@ -151,8 +166,6 @@ rsync -a --delete \
   --exclude '.claude' \
   --exclude '.cursor' \
   --exclude '.opencode' \
-  --exclude 'evals/magpie/inner/hidden' \
-  --exclude 'evals/magpie/inner/reference' \
   "$REPO_ROOT/package.json" \
   "$REPO_ROOT/pnpm-lock.yaml" \
   "$REPO_ROOT/pnpm-workspace.yaml" \
@@ -170,7 +183,7 @@ docker run --rm --platform "$PLATFORM" \
   -v "$NODE_DIST_DIR:/opt/m2/node-full:ro" \
   -w /opt/m2/runtime/workspace \
   "$BASE_DEBIAN_IMAGE" \
-  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null; export PATH=/opt/m2/node-full/bin:\$PATH; npm install --global --prefix /tmp/pnpm-prefix \"pnpm@${PNPM_VERSION}\" >/dev/null && /tmp/pnpm-prefix/bin/pnpm install --frozen-lockfile && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /opt/m2/runtime/workspace . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
+  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null; export PATH=/opt/m2/node-full/bin:\$PATH; npm install --global --prefix /tmp/pnpm-prefix \"pnpm@${PNPM_VERSION}\" >/dev/null && /tmp/pnpm-prefix/bin/pnpm install --frozen-lockfile && chmod -R a+rX /opt/m2/runtime/workspace && chmod 0755 /opt/m2/runtime/workspace && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /opt/m2/runtime/workspace . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
 
 # 6. Build/tag and export pinned Docker image archives (.tar) for inner, supervisor, and 3 tasks.
 docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-inner:staged"
@@ -221,7 +234,8 @@ docker run --rm --platform "$PLATFORM" \
 
 # 8. Warm offline uv tools (smevals@0.2.0 and harbor@0.30.0) in separate isolated
 #    caches without pulling models or archiving the host ambient uv cache.
-mkdir -p -m 0700 "$TMP_STAGE/uv-smevals" "$TMP_STAGE/uv-harbor"
+mkdir -p "$TMP_STAGE/uv-smevals" "$TMP_STAGE/uv-harbor"
+chmod 0700 "$TMP_STAGE/uv-smevals" "$TMP_STAGE/uv-harbor"
 UV_CACHE_DIR="$TMP_STAGE/uv-smevals" uvx smevals@0.2.0 --version >/dev/null
 tar -cf "$INPUTS/uv-tools/smevals-0.2.0.tar" -C "$TMP_STAGE/uv-smevals" .
 UV_CACHE_DIR="$TMP_STAGE/uv-harbor" uvx harbor@0.30.0 --version >/dev/null

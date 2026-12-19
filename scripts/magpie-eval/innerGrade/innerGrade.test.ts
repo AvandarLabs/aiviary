@@ -27,6 +27,7 @@ import {
 import {
   appendBoundedStreamChunk,
   buildGradingContainerArgv,
+  CONTAINER_TREE_INSPECT_SCRIPT,
   DEFAULT_GRADING_CEILING_MS,
   formatCheckerResult,
   gradeFixture,
@@ -710,6 +711,120 @@ describe("innerGrade offline snapshot and grading", () => {
           repoRoot: REPO_ROOT,
         }),
       ).rejects.toThrow(/symlink|canonical/i);
+
+      // 9. runInnerChecker catches unexpected gradeFixture errors and returns structured JSON + exit 2.
+      const symlinkNodeCheck = await runInnerChecker({
+        argv: [],
+        env: {
+          SMEVALS_RUN_DIR: validSnapRun,
+          SMEVALS_TASK: "stable-dedupe",
+          SMEVALS_TASK_FIXTURE: "stable-dedupe",
+          MAGPIE_INNER_GRADER_IMAGE: `node@sha256:${"a".repeat(64)}`,
+          MAGPIE_STAGED_NODE: linkedNodeDir,
+        },
+        repoRoot: REPO_ROOT,
+      });
+      expect(symlinkNodeCheck).toEqual({
+        exitCode: 2,
+        payload: {
+          metrics: { complete: false, scope_valid: false, timed_out: false },
+          tags: ["grader_failed"],
+        },
+      });
+
+      const throwingRunnerCheck = await runInnerChecker({
+        argv: [],
+        env: {
+          SMEVALS_RUN_DIR: cliRun,
+          SMEVALS_TASK: "inclusive-date-filter",
+          SMEVALS_TASK_FIXTURE: "inclusive-date-filter",
+        },
+        runner: async () => {
+          throw new Error("unexpected grader runner boom");
+        },
+        repoRoot: REPO_ROOT,
+      });
+      // cliRun had a scope violation, so prepare a valid snapshot to reach the throwing runner.
+      const throwRun = join(tempRoot, "run-throw-runner");
+      const throwCtr = join(tempRoot, "ctr-throw-runner");
+      await mkdir(throwRun, { mode: 0o700 });
+      await _stageMutableTree("inclusive-date-filter", throwCtr);
+      await snapshotFixture({
+        id: "inclusive-date-filter",
+        containerId: "ctr-throw-runner",
+        runDir: throwRun,
+        driver: _createDirSnapshotDriver(
+          new Map([["ctr-throw-runner", throwCtr]]),
+        ),
+        repoRoot: REPO_ROOT,
+      });
+      expect(throwingRunnerCheck.exitCode).toBe(1);
+      const caughtRunnerErr = await runInnerChecker({
+        argv: [],
+        env: {
+          SMEVALS_RUN_DIR: throwRun,
+          SMEVALS_TASK: "inclusive-date-filter",
+          SMEVALS_TASK_FIXTURE: "inclusive-date-filter",
+        },
+        runner: async () => {
+          throw new Error("unexpected grader runner boom");
+        },
+        repoRoot: REPO_ROOT,
+      });
+      expect(caughtRunnerErr).toEqual({
+        exitCode: 2,
+        payload: {
+          metrics: { complete: false, scope_valid: false, timed_out: false },
+          tags: ["grader_failed"],
+        },
+      });
+
+      // 10. CONTAINER_TREE_INSPECT_SCRIPT and inspectLocalDirectoryTree handle EACCES (0000 file)
+      // cleanly without throwing, reporting a mode/unreadable scope_violation.
+      const unreadableCtr = join(tempRoot, "ctr-unreadable");
+      const unreadableRun = join(tempRoot, "run-unreadable");
+      const unreadableFile = join(unreadableCtr, "src", "filter.js");
+      await mkdir(unreadableRun, { mode: 0o700 });
+      await _stageMutableTree("inclusive-date-filter", unreadableCtr);
+      await chmod(unreadableFile, 0o000);
+      try {
+        const inspectOut = execFileSync(
+          process.execPath,
+          ["-e", CONTAINER_TREE_INSPECT_SCRIPT, unreadableCtr, "src/filter.js"],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+        const parsedInspect = JSON.parse(inspectOut) as {
+          entries: Array<{ path: string; mode: number; sha256?: string }>;
+          allowedFileBase64: string | null;
+        };
+        const filterEntry = parsedInspect.entries.find((entry) => {
+          return entry.path === "src/filter.js";
+        });
+        expect(filterEntry?.mode).toBe(0o000);
+        expect(filterEntry?.sha256).toBeUndefined();
+        expect(parsedInspect.allowedFileBase64).toBeNull();
+
+        await snapshotFixture({
+          id: "inclusive-date-filter",
+          containerId: "ctr-unreadable",
+          runDir: unreadableRun,
+          driver: _createDirSnapshotDriver(
+            new Map([["ctr-unreadable", unreadableCtr]]),
+          ),
+          repoRoot: REPO_ROOT,
+        });
+        const unreadableGrade = await gradeFixture({
+          id: "inclusive-date-filter",
+          runDir: unreadableRun,
+          runner: _createTestContainerRunner(),
+          repoRoot: REPO_ROOT,
+        });
+        expect(unreadableGrade.complete).toBe(true);
+        expect(unreadableGrade.outcome).toBe("fail");
+        expect(unreadableGrade.reasonCodes).toContain("scope_violation");
+      } finally {
+        await chmod(unreadableFile, 0o644).catch(() => {});
+      }
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

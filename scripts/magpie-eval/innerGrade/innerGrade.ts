@@ -448,7 +448,15 @@ async function _inspectLocalEntry(
   ) {
     return [baseEntry];
   }
-  return [await _readHashedLocalFile(options, baseEntry)];
+  try {
+    return [await _readHashedLocalFile(options, baseEntry)];
+  } catch (error: unknown) {
+    const code = _errorCode(error);
+    if (code === "EACCES" || code === "EPERM") {
+      return [baseEntry];
+    }
+    throw error;
+  }
 }
 
 /** Recursively walks `currentDir` without following symlinks. */
@@ -458,7 +466,16 @@ async function _walkLocalTree(
   allowedPath: string,
   captureAllowed: (bytes: Buffer) => void,
 ): Promise<ContainerTreeEntry[]> {
-  const dirents = await readdir(currentDir, { withFileTypes: true });
+  let dirents;
+  try {
+    dirents = await readdir(currentDir, { withFileTypes: true });
+  } catch (error: unknown) {
+    const code = _errorCode(error);
+    if (code === "EACCES" || code === "EPERM") {
+      return [];
+    }
+    throw error;
+  }
   const sorted = [...dirents].sort((left, right) => {
     return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
   });
@@ -501,7 +518,7 @@ export async function inspectLocalDirectoryTree(
 }
 
 /** Container-side read-only Node inspector script (never runs `/app` code). */
-const CONTAINER_TREE_INSPECT_SCRIPT = [
+export const CONTAINER_TREE_INSPECT_SCRIPT = [
   'const fs = require("node:fs");',
   'const path = require("node:path");',
   'const crypto = require("node:crypto");',
@@ -511,9 +528,12 @@ const CONTAINER_TREE_INSPECT_SCRIPT = [
   "const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);",
   "const entries = [];",
   "let allowedFileBase64 = null;",
+  "const isPermErr = (e) => Boolean(e && (e.code === 'EACCES' || e.code === 'EPERM'));",
   "const classify = (s) => s.isSymbolicLink() ? 'symlink' : s.isFile() ? 'file' : s.isDirectory() ? 'dir' : s.isFIFO() ? 'fifo' : s.isSocket() ? 'socket' : s.isBlockDevice() ? 'block' : s.isCharacterDevice() ? 'char' : 'other';",
   "const walk = (cur) => {",
-  "  for (const name of fs.readdirSync(cur).sort()) {",
+  "  let names;",
+  "  try { names = fs.readdirSync(cur).sort(); } catch (err) { if (isPermErr(err)) return; throw err; }",
+  "  for (const name of names) {",
   "    const full = path.join(cur, name);",
   "    const rel = path.relative(root, full).split(path.sep).join('/');",
   "    const st = fs.lstatSync(full);",
@@ -521,7 +541,8 @@ const CONTAINER_TREE_INSPECT_SCRIPT = [
   "    const rec = { path: rel, type, mode: st.mode & 0o777, nlink: st.nlink, dev: st.dev, ino: st.ino };",
   "    if (type === 'dir') { entries.push(rec); walk(full); continue; }",
   "    if (type === 'file' && st.nlink === 1 && st.size <= maxBytes) {",
-  "      const fd = fs.openSync(full, flags);",
+  "      let fd;",
+  "      try { fd = fs.openSync(full, flags); } catch (err) { if (isPermErr(err)) { entries.push(rec); continue; } throw err; }",
   "      try {",
   "        const fst = fs.fstatSync(fd);",
   "        if (fst.isFile() && fst.dev === st.dev && fst.ino === st.ino && fst.nlink === 1) {",
@@ -1449,6 +1470,17 @@ export function formatCheckerResult(
   };
 }
 
+/** Builds a structured incomplete checker error result (exit 2, no score). */
+function _checkerIncompleteError(): CheckerExecutionResult {
+  return {
+    exitCode: 2,
+    payload: {
+      metrics: { complete: false, scope_valid: false, timed_out: false },
+      tags: ["grader_failed"],
+    },
+  };
+}
+
 /**
  * Entry logic for the no-argument smevals checker `evals/magpie/inner/graders/check.mjs`.
  * Validates `argv`, `SMEVALS_RUN_DIR`, and `SMEVALS_TASK` before grading.
@@ -1460,13 +1492,7 @@ export async function runInnerChecker(
   options: Readonly<RunInnerCheckerOptions>,
 ): Promise<CheckerExecutionResult> {
   if (options.argv.length > 0) {
-    return {
-      exitCode: 2,
-      payload: {
-        metrics: { complete: false, scope_valid: false, timed_out: false },
-        tags: ["grader_failed"],
-      },
-    };
+    return _checkerIncompleteError();
   }
   const parsedEnv = CHECKER_ENV_SCHEMA.safeParse({
     runDir: options.env.SMEVALS_RUN_DIR,
@@ -1480,22 +1506,20 @@ export async function runInnerChecker(
     (parsedEnv.data.fixture !== undefined &&
       parsedEnv.data.fixture !== parsedEnv.data.task)
   ) {
-    return {
-      exitCode: 2,
-      payload: {
-        metrics: { complete: false, scope_valid: false, timed_out: false },
-        tags: ["grader_failed"],
-      },
-    };
+    return _checkerIncompleteError();
   }
-  const grade = await gradeFixture({
-    id: parsedEnv.data.task,
-    runDir: parsedEnv.data.runDir,
-    runner: options.runner,
-    timeoutMs: options.timeoutMs,
-    imageDigest: parsedEnv.data.imageDigest,
-    nodeBinDirHost: parsedEnv.data.nodeBinDirHost,
-    repoRoot: options.repoRoot,
-  });
-  return formatCheckerResult(grade);
+  try {
+    const grade = await gradeFixture({
+      id: parsedEnv.data.task,
+      runDir: parsedEnv.data.runDir,
+      runner: options.runner,
+      timeoutMs: options.timeoutMs,
+      imageDigest: parsedEnv.data.imageDigest,
+      nodeBinDirHost: parsedEnv.data.nodeBinDirHost,
+      repoRoot: options.repoRoot,
+    });
+    return formatCheckerResult(grade);
+  } catch {
+    return _checkerIncompleteError();
+  }
 }

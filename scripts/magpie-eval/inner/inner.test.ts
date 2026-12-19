@@ -398,10 +398,14 @@ describe("inner smevals driver and runner reconciliation", () => {
         evalDir,
         runsDir,
         runDir,
+        dockerHost: "unix:///tmp/colima-recover.sock",
+        toolPath: "/custom/recover:/usr/bin",
         runProcess: async (inv): Promise<NativeProcessResult> => {
           seenInvocations.push(inv);
           expect(inv.argv).toEqual(buildSmevalsGradeArgv({ evalDir, runsDir }));
           expect(inv.argv).not.toContain("--regrade");
+          expect(inv.env.DOCKER_HOST).toBe("unix:///tmp/colima-recover.sock");
+          expect(inv.env.PATH).toBe("/custom/recover:/usr/bin");
           const gradeDir = join(runDir, "grades", "default");
           await mkdir(gradeDir, { recursive: true, mode: 0o700 });
           await writeFile(
@@ -496,17 +500,35 @@ describe("inner smevals driver and runner reconciliation", () => {
     }
 
     // 2. Validate sterile tooling env excludes credentials, pins UV_OFFLINE=1,
-    // and forwards MAGPIE_STAGED_NODE when configured.
+    // uses controlled host PATH by default, forwards optional DOCKER_HOST with
+    // isolated HOME, and forwards MAGPIE_STAGED_NODE when configured.
+    const defaultToolEnv = buildSmevalsToolEnv({
+      emptyHome: "/tmp/empty-home",
+      uvCacheDir: "/tmp/uv-cache",
+    });
+    expect(defaultToolEnv.HOME).toBe("/tmp/empty-home");
+    expect(defaultToolEnv.DOCKER_HOST).toBeUndefined();
+    expect(defaultToolEnv.DOCKER_CONFIG).toBeUndefined();
+    const defaultPathDirs = (defaultToolEnv.PATH ?? "").split(":");
+    expect(defaultPathDirs).toContain(dirname(process.execPath));
+    expect(defaultPathDirs).toContain("/opt/homebrew/bin");
+    expect(defaultPathDirs).not.toContain("/opt/m2/bin");
+
     const toolEnv = buildSmevalsToolEnv({
       emptyHome: "/tmp/empty-home",
       uvCacheDir: "/tmp/uv-cache",
       path: "/opt/m2/bin:/usr/bin:/bin",
       stagedNode: "/tmp/inputs/runtime/bin",
+      dockerHost: "unix:///Users/example/.colima/default/docker.sock",
     });
     expect(toolEnv.UV_OFFLINE).toBe("1");
     expect(toolEnv.HOME).toBe("/tmp/empty-home");
     expect(toolEnv.UV_CACHE_DIR).toBe("/tmp/uv-cache");
     expect(toolEnv.MAGPIE_STAGED_NODE).toBe("/tmp/inputs/runtime/bin");
+    expect(toolEnv.DOCKER_HOST).toBe(
+      "unix:///Users/example/.colima/default/docker.sock",
+    );
+    expect(toolEnv.DOCKER_CONFIG).toBeUndefined();
     expect(toolEnv.OPENAI_API_KEY).toBeUndefined();
     expect(toolEnv.ANTHROPIC_API_KEY).toBeUndefined();
 
@@ -712,6 +734,65 @@ describe("inner smevals driver and runner reconciliation", () => {
         status: "observed",
         value: 120,
       });
+
+      // 9. Concurrent control connections dispatch executeSlot strictly once and forward dockerHost/toolPath.
+      const raceRuns = join(tempRoot, "runs-race");
+      await mkdir(raceRuns, { mode: 0o700 });
+      let raceDispatches = 0;
+      await runInner({
+        slot,
+        runs: raceRuns,
+        campaignId: RUN_ID,
+        configId: CONFIG_ID,
+        repoRoot: REPO_ROOT,
+        dockerHost: "unix:///tmp/colima-inner.sock",
+        toolPath: "/custom/inner:/usr/bin",
+        autoRecoverMissingGrade: false,
+        executeSlot: async () => {
+          raceDispatches += 1;
+          await new Promise((resolveDelay) => {
+            setTimeout(resolveDelay, 20);
+          });
+          return _makeFakeSlotResult({ stopConfirmed: true });
+        },
+        runProcess: async (inv) => {
+          expect(inv.env.DOCKER_HOST).toBe("unix:///tmp/colima-inner.sock");
+          expect(inv.env.PATH).toBe("/custom/inner:/usr/bin");
+          const runDir = await _createSmevalsRunDir(raceRuns, slot);
+          const runnerEnv = {
+            ...inv.env,
+            SMEVALS_RUN_DIR: runDir,
+            SMEVALS_TASK: slot.task,
+            SMEVALS_TASK_FIXTURE: slot.task,
+            SMEVALS_MODEL: slot.model,
+            SMEVALS_PROMPT: fixture.prompt,
+          };
+          const exits = await Promise.all([
+            runInnerRunner(slot.arm, {
+              argv: [],
+              env: runnerEnv,
+              repoRoot: REPO_ROOT,
+              writeStdout: () => {},
+            }),
+            runInnerRunner(slot.arm, {
+              argv: [],
+              env: runnerEnv,
+              repoRoot: REPO_ROOT,
+              writeStdout: () => {},
+            }),
+          ]);
+          expect(exits.sort()).toEqual([0, 2]);
+          await _writeNativeRecords({
+            runDir,
+            slot,
+            prompt: fixture.prompt,
+            runnerExitCode: 0,
+            outputText: "completed\n",
+          });
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(raceDispatches).toBe(1);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

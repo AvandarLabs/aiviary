@@ -42,6 +42,7 @@ import {
   snapshotFixture,
 } from "../innerGrade/innerGrade.ts";
 import { parseVerifierTestCounts, runOuter } from "../outer/outer.ts";
+import type { RunOuterOptions } from "../outer/outer.ts";
 import { resolveLocalUpstream } from "../relay/relay.ts";
 import {
   buildSchedule,
@@ -50,7 +51,11 @@ import {
   OUTER_TASK_IDS,
   OUTER_TASKS,
 } from "../schedule/schedule.ts";
-import { createDockerDriver } from "../supervisor/docker.ts";
+import type { Slot } from "../schedule/schedule.ts";
+import {
+  buildDefaultHostToolPath,
+  createDockerDriver,
+} from "../supervisor/docker.ts";
 import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
 import type { MonotonicClock } from "../supervisor/supervisor.ts";
 
@@ -64,6 +69,7 @@ const GIT_SHA_RE = /^[0-9a-f]{40}$/;
 const SEMVER_RE = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[a-z0-9.]{1,24})?$/;
 const FORCED_TIMEOUT_CONTROL_MS = 2_500 as const;
 const LATE_WRITE_PROBE_MS = 350 as const;
+const REPLAY_CONTAINER_ROOT = "/run/m2/verifier-replay" as const;
 
 /** Writable UID-10001 path probed for late writes during L1 forced-timeout control. */
 export const LATE_WRITE_FILE = "/run/m2/home/.magpie-l1-late-write" as const;
@@ -98,6 +104,17 @@ const PINNED_URL_FILE_SCHEMA = z.strictObject({
   url: z.string().url(),
   file: z.string().min(1),
   sha256: SHA256_SCHEMA,
+});
+
+const REPLAY_MANIFEST_SCHEMA = z.strictObject({
+  schemaVersion: z.literal(1),
+  urls: z.record(
+    z.string().url(),
+    z.strictObject({
+      path: z.string().min(1),
+      sha256: SHA256_SCHEMA,
+    }),
+  ),
 });
 
 const PINNED_IMAGE_SCHEMA = z.strictObject({
@@ -270,7 +287,9 @@ export type L1ControlVerdict = { ok: true } | { ok: false; reason: ReasonCode };
 export type StageL1SuiteControls = {
   runInnerControls: () => Promise<L1ControlVerdict>;
   runHarborAdapterTests: () => Promise<L1ControlVerdict>;
-  runForcedTimeoutControl: () => Promise<L1ControlVerdict>;
+  runForcedTimeoutControl: (
+    context: Readonly<{ toolPath?: string; dockerHost?: string }>,
+  ) => Promise<L1ControlVerdict>;
 };
 
 /** Observed local Ollama server and client semver versions. */
@@ -295,6 +314,8 @@ export type StageInputsOptions = {
   revision?: string;
   upstream?: URL;
   uvCacheDir?: string;
+  toolPath?: string;
+  dockerHost?: string;
   ollamaVersions?: Readonly<OllamaVersionObservation>;
   dockerInspector?: Readonly<DockerStageInspector>;
   taskVerifier?: StagedTaskVerifier;
@@ -352,7 +373,7 @@ export function buildOfflineStageUvEnv(
     UV_NO_CONFIG: "1",
     UV_PYTHON_DOWNLOADS: "never",
     UV_CACHE_DIR: options.uvCacheDir,
-    PATH: options.path ?? process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    PATH: options.path ?? buildDefaultHostToolPath(),
     TZ: "UTC",
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
@@ -1102,19 +1123,21 @@ function _createDetachedWriterControlDriver(
   };
 }
 
-/** Extracts verified `workspaceArchivePath` into a fresh directory under `workRoot`. */
-async function _extractVerifiedWorkspaceArchive(
-  workRoot: string,
-  inputsDir: string,
-  manifest: Readonly<StageManifest>,
+/**
+ * Extracts a verified workspace archive into a fresh `workspace` directory
+ * under `workRoot` and enforces `0o755` permissions on the root directory so
+ * unprivileged container UIDs can traverse `/opt/m2/workspace:ro`.
+ *
+ * @param options Host `workRoot` and verified archive path.
+ * @returns Path to the extracted `workspace` directory.
+ */
+export async function extractVerifiedWorkspaceArchive(
+  options: Readonly<{ workRoot: string; archivePath: string }>,
 ): Promise<string> {
-  const destDir = join(workRoot, "workspace");
+  const destDir = join(options.workRoot, "workspace");
   await mkdir(destDir, { mode: 0o755 });
-  const archivePath = join(
-    inputsDir,
-    ...manifest.runtime.workspaceArchivePath.split("/"),
-  );
-  await execFileAsync("tar", ["-xzf", archivePath, "-C", destDir]);
+  await execFileAsync("tar", ["-xzf", options.archivePath, "-C", destDir]);
+  await chmod(destDir, 0o755);
   return destDir;
 }
 
@@ -1155,6 +1178,58 @@ async function _firstScheduledOuterSlot(repoRoot: string) {
   });
 }
 
+/** Input parameters for building forced-timeout outer control options. */
+export type BuildForcedTimeoutOuterOptionsInput = {
+  slot: Readonly<Slot>;
+  inputsDir: string;
+  jobsDir: string;
+  repoRoot: string;
+  uvCacheDir: string;
+  stagedRuntime: string;
+  manifest: Readonly<StageManifest>;
+  probe: { beforeBytes: number; lateWrites: number };
+  upstream?: URL;
+  toolPath?: string;
+  dockerHost?: string;
+};
+
+/**
+ * Builds the `RunOuterOptions` used by the L1 forced-timeout detached-writer
+ * Harbor control, forwarding optional `toolPath` and `dockerHost`.
+ *
+ * @param options Slot, staged paths, manifest, probe, and optional host overrides.
+ * @returns `RunOuterOptions` ready for `runOuter`.
+ */
+export function buildForcedTimeoutOuterOptions(
+  options: Readonly<BuildForcedTimeoutOuterOptionsInput>,
+): RunOuterOptions {
+  return {
+    slot: options.slot,
+    taskDir: join(options.inputsDir, "tasks", options.slot.task),
+    jobs: options.jobsDir,
+    repoRoot: options.repoRoot,
+    uvCacheDir: options.uvCacheDir,
+    toolPath: options.toolPath,
+    dockerHost: options.dockerHost,
+    taskImage: _resolvePinnedOuterTaskImageId(
+      options.manifest,
+      options.slot.task,
+    ),
+    supervisorImage: options.manifest.runtime.supervisorImage.imageId,
+    stagedRuntime: options.stagedRuntime,
+    stagedNode: join(options.inputsDir, "runtime", "bin"),
+    verifierReplayBundleDir: join(options.inputsDir, "verifier"),
+    slotOptions: {
+      clock: createForcedTimeoutClock(FORCED_TIMEOUT_CONTROL_MS),
+      driver: _createDetachedWriterControlDriver(
+        createDockerDriver(),
+        options.probe,
+      ),
+      upstream: options.upstream,
+    },
+  };
+}
+
 type RunForcedTimeoutInnerOptions = {
   repoRoot: string;
   inputsDir: string;
@@ -1162,6 +1237,8 @@ type RunForcedTimeoutInnerOptions = {
   workRoot: string;
   uvCacheDir?: string;
   upstream?: URL;
+  toolPath?: string;
+  dockerHost?: string;
   probe: { beforeBytes: number; lateWrites: number };
 };
 
@@ -1175,6 +1252,10 @@ async function _execForcedTimeoutControlTrial(
     return { ok: false, reason: "staging_failed" };
   }
   const jobsDir = join(workRoot, "jobs");
+  const archivePath = join(
+    inputsDir,
+    ...manifest.runtime.workspaceArchivePath.split("/"),
+  );
   const [, uvCacheDir, stagedRuntime] = await Promise.all([
     mkdir(jobsDir, { mode: 0o700 }),
     _prepareOfflineHarborUvCache(
@@ -1183,25 +1264,23 @@ async function _execForcedTimeoutControlTrial(
       manifest,
       options.uvCacheDir,
     ),
-    _extractVerifiedWorkspaceArchive(workRoot, inputsDir, manifest),
+    extractVerifiedWorkspaceArchive({ workRoot, archivePath }),
   ]);
-  const row = await runOuter({
-    slot: outerSlot,
-    taskDir: join(inputsDir, "tasks", outerSlot.task),
-    jobs: jobsDir,
-    repoRoot,
-    uvCacheDir,
-    taskImage: _resolvePinnedOuterTaskImageId(manifest, outerSlot.task),
-    supervisorImage: manifest.runtime.supervisorImage.imageId,
-    stagedRuntime,
-    stagedNode: join(inputsDir, "runtime", "bin"),
-    verifierReplayBundleDir: join(inputsDir, "verifier"),
-    slotOptions: {
-      clock: createForcedTimeoutClock(FORCED_TIMEOUT_CONTROL_MS),
-      driver: _createDetachedWriterControlDriver(createDockerDriver(), probe),
+  const row = await runOuter(
+    buildForcedTimeoutOuterOptions({
+      slot: outerSlot,
+      inputsDir,
+      jobsDir,
+      repoRoot,
+      uvCacheDir,
+      stagedRuntime,
+      manifest,
+      probe,
       upstream,
-    },
-  });
+      toolPath: options.toolPath,
+      dockerHost: options.dockerHost,
+    }),
+  );
   return classifyForcedTimeoutControl({
     row,
     lateWrites: probe.lateWrites,
@@ -1216,6 +1295,8 @@ async function _runDefaultForcedTimeoutControl(options: {
   manifest: Readonly<StageManifest>;
   uvCacheDir?: string;
   upstream?: URL;
+  toolPath?: string;
+  dockerHost?: string;
 }): Promise<L1ControlVerdict> {
   const workRoot = await realpath(
     await mkdtemp(join(tmpdir(), "magpie-l1-timeout-")),
@@ -1313,6 +1394,90 @@ function _collectPinnedDepFiles(
   ];
 }
 
+/** Maps a `verifier/...` staged relative path to its in-container replay path. */
+function _expectedReplayContainerPath(
+  stagedRelPath: string,
+  label: string,
+): string {
+  if (
+    !stagedRelPath.startsWith("verifier/") ||
+    stagedRelPath.includes("\\") ||
+    stagedRelPath.split("/").includes("..")
+  ) {
+    throw new Error(`Invalid verifier asset path for ${label}.`);
+  }
+  return `${REPLAY_CONTAINER_ROOT}/${stagedRelPath.slice("verifier/".length)}`;
+}
+
+/** Builds the exact expected URL map for `$INPUTS/verifier/replay-manifest.json`. */
+function _buildExpectedReplayUrls(
+  manifest: Readonly<StageManifest>,
+): ReadonlyArray<readonly [string, { path: string; sha256: string }]> {
+  const { uvInstaller, uvDistribution } = manifest.verifierDeps;
+  return [
+    [
+      uvInstaller.url,
+      {
+        path: _expectedReplayContainerPath(uvInstaller.file, "uvInstaller"),
+        sha256: uvInstaller.sha256,
+      },
+    ],
+    [
+      uvDistribution.url,
+      {
+        path: _expectedReplayContainerPath(
+          uvDistribution.file,
+          "uvDistribution",
+        ),
+        sha256: uvDistribution.sha256,
+      },
+    ],
+  ];
+}
+
+/** Verifies `$INPUTS/verifier/replay-manifest.json` against pinned uv URLs and hashes. */
+async function _verifyReplayManifest(
+  inputsDir: string,
+  manifest: Readonly<StageManifest>,
+): Promise<void> {
+  const replayPath = join(inputsDir, "verifier", "replay-manifest.json");
+  const bytes = await _readRegularNoFollow(
+    replayPath,
+    "verifier/replay-manifest.json",
+  );
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(bytes.toString("utf8"));
+  } catch (error: unknown) {
+    throw new Error("verifier/replay-manifest.json is not valid JSON.", {
+      cause: error,
+    });
+  }
+  const parsed = REPLAY_MANIFEST_SCHEMA.safeParse(rawJson);
+  if (!parsed.success) {
+    throw new Error(
+      "verifier/replay-manifest.json failed strict schema validation.",
+    );
+  }
+  const expectedEntries = _buildExpectedReplayUrls(manifest);
+  const actualUrls = Object.keys(parsed.data.urls);
+  const allMatch =
+    actualUrls.length === expectedEntries.length &&
+    expectedEntries.every(([url, expected]) => {
+      const actual = parsed.data.urls[url];
+      return (
+        actual !== undefined &&
+        actual.path === expected.path &&
+        actual.sha256 === expected.sha256
+      );
+    });
+  if (!allMatch) {
+    throw new Error(
+      "verifier/replay-manifest.json does not match staged uvInstaller/uvDistribution pins.",
+    );
+  }
+}
+
 /** Verifies all staged runtime, uv tool caches, and offline verifier wheels. */
 async function _verifyStagedDependencies(
   inputsDir: string,
@@ -1332,6 +1497,7 @@ async function _verifyStagedDependencies(
       manifest.runtime.workspaceArchiveSha256,
       "Linux workspace archive",
     ),
+    _verifyReplayManifest(inputsDir, manifest),
   ]);
   const depFiles = _collectPinnedDepFiles(manifest);
   await Promise.all(
@@ -1482,9 +1648,37 @@ type RunL1SuiteControlsOptions = {
   manifest: Readonly<StageManifest>;
   uvCacheDir?: string;
   upstream?: URL;
+  toolPath?: string;
+  dockerHost?: string;
   getOfflineUvEnv: () => Promise<Record<string, string>>;
   overrides?: Partial<StageL1SuiteControls>;
 };
+
+/** Builds the forced-timeout L1 control callback with forwarded host options. */
+function _createForcedTimeoutSuiteCheck(
+  options: Readonly<RunL1SuiteControlsOptions>,
+): () => Promise<L1ControlVerdict> {
+  const override = options.overrides?.runForcedTimeoutControl;
+  if (override !== undefined) {
+    return () => {
+      return override({
+        toolPath: options.toolPath,
+        dockerHost: options.dockerHost,
+      });
+    };
+  }
+  return () => {
+    return _runDefaultForcedTimeoutControl({
+      repoRoot: options.repoRoot,
+      inputsDir: options.inputsDir,
+      manifest: options.manifest,
+      uvCacheDir: options.uvCacheDir,
+      upstream: options.upstream,
+      toolPath: options.toolPath,
+      dockerHost: options.dockerHost,
+    });
+  };
+}
 
 /** Resolves the three required L1 suite control callbacks. */
 function _resolveL1SuiteChecks(
@@ -1513,19 +1707,7 @@ function _resolveL1SuiteChecks(
           );
         }),
     ],
-    [
-      "forced-timeout Harbor control",
-      overrides?.runForcedTimeoutControl ??
-        (() => {
-          return _runDefaultForcedTimeoutControl({
-            repoRoot: options.repoRoot,
-            inputsDir: options.inputsDir,
-            manifest: options.manifest,
-            uvCacheDir: options.uvCacheDir,
-            upstream: options.upstream,
-          });
-        }),
-    ],
+    ["forced-timeout Harbor control", _createForcedTimeoutSuiteCheck(options)],
   ];
 }
 
@@ -1811,6 +1993,7 @@ function _createLazyOfflineHarborEnv(options: {
   inputsDir: string;
   manifest: Readonly<StageManifest>;
   overrideUvCacheDir?: string;
+  toolPath?: string;
 }): {
   getEnv: () => Promise<Record<string, string>>;
   cleanup: () => Promise<void>;
@@ -1835,7 +2018,11 @@ function _createLazyOfflineHarborEnv(options: {
           options.manifest,
           options.overrideUvCacheDir,
         );
-        return buildOfflineStageUvEnv({ emptyHome, uvCacheDir });
+        return buildOfflineStageUvEnv({
+          emptyHome,
+          uvCacheDir,
+          path: options.toolPath,
+        });
       })();
       return envPromise;
     },
@@ -1878,6 +2065,8 @@ async function _verifyTasksAndL1Controls(
     manifest,
     uvCacheDir: stageOptions.uvCacheDir,
     upstream: stageOptions.upstream,
+    toolPath: stageOptions.toolPath,
+    dockerHost: stageOptions.dockerHost,
     getOfflineUvEnv,
     overrides: stageOptions.suiteControls,
   });
@@ -1899,6 +2088,7 @@ async function _verifyAllStageAssetsAndControls(
     inputsDir: canonicalInputs,
     manifest,
     overrideUvCacheDir: stageOptions.uvCacheDir,
+    toolPath: stageOptions.toolPath,
   });
   try {
     await _verifyTasksAndL1Controls(options, inspector, offlineHarbor.getEnv);

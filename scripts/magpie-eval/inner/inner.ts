@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
@@ -9,7 +9,6 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
-import { EVAL_PATH } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
 import { sha256Hex } from "../baseline/baseline.ts";
 import {
@@ -42,6 +41,10 @@ import {
   SLOT_SCHEMA,
 } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
+import {
+  buildDefaultHostToolPath,
+  resolveDockerHost,
+} from "../supervisor/docker.ts";
 import { runSlot } from "../supervisor/supervisor.ts";
 import type {
   RunSlotOptions,
@@ -110,6 +113,7 @@ export type BuildSmevalsToolEnvOptions = {
   uvPythonInstallDir?: string;
   uvToolDir?: string;
   path?: string;
+  dockerHost?: string;
   controlSocket?: string;
   controlToken?: string;
   runsDir?: string;
@@ -138,6 +142,7 @@ export type RunInnerOptions = {
   uvPythonInstallDir?: string;
   uvToolDir?: string;
   toolPath?: string;
+  dockerHost?: string;
   graderImageDigest?: string;
   stagedNode?: string;
   containerId?: string;
@@ -159,6 +164,7 @@ export type RecoverMissingGradeOptions = {
   uvPythonInstallDir?: string;
   uvToolDir?: string;
   toolPath?: string;
+  dockerHost?: string;
   graderImageDigest?: string;
   stagedNode?: string;
   runProcess?: NativeProcessRunner;
@@ -172,6 +178,7 @@ export type RunNativeSmevalsReportOptions = {
   uvPythonInstallDir?: string;
   uvToolDir?: string;
   toolPath?: string;
+  dockerHost?: string;
   runProcess?: NativeProcessRunner;
 };
 
@@ -415,7 +422,7 @@ export function buildSmevalsToolEnv(
     UV_NO_CONFIG: "1",
     UV_PYTHON_DOWNLOADS: "never",
     UV_CACHE_DIR: options.uvCacheDir,
-    PATH: options.path ?? EVAL_PATH,
+    PATH: options.path ?? buildDefaultHostToolPath(),
     TZ: "UTC",
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
@@ -423,6 +430,7 @@ export function buildSmevalsToolEnv(
     NO_COLOR: "1",
   };
   const optionalPairs: ReadonlyArray<readonly [string, string | undefined]> = [
+    ["DOCKER_HOST", options.dockerHost],
     ["UV_PYTHON_INSTALL_DIR", options.uvPythonInstallDir],
     ["UV_TOOL_DIR", options.uvToolDir],
     [CONTROL_SOCKET_ENV, options.controlSocket],
@@ -543,6 +551,16 @@ type ControlServerOptions = {
   ) => Promise<RunSlotResult>;
 };
 
+/** Compares two secret tokens in constant time. */
+function _tokensEqual(actual: string, expected: string): boolean {
+  const actualBuf = Buffer.from(actual, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  return (
+    actualBuf.byteLength === expectedBuf.byteLength &&
+    timingSafeEqual(actualBuf, expectedBuf)
+  );
+}
+
 /** Validates one inbound runner control message against the bound slot. */
 async function _validateControlRequest(
   rawText: string,
@@ -558,7 +576,7 @@ async function _validateControlRequest(
   const parsed = CONTROL_REQUEST_SCHEMA.safeParse(parsedJson);
   if (
     !parsed.success ||
-    parsed.data.token !== token ||
+    !_tokensEqual(parsed.data.token, token) ||
     parsed.data.arm !== options.slot.arm ||
     parsed.data.model !== options.slot.model ||
     parsed.data.task !== options.slot.task ||
@@ -589,7 +607,7 @@ async function _processControlConnection(
     return { accepted: false, status: "failed", exitCode: 2 };
   }
   const validated = await _validateControlRequest(rawText, token, options);
-  if (!validated.ok) {
+  if (!validated.ok || state.dispatched) {
     return { accepted: false, status: "failed", exitCode: 2 };
   }
   state.dispatched = true;
@@ -953,9 +971,14 @@ export async function recoverMissingInnerGrade(
   if (!(await _canRecoverMissingGrade(canonicalRun))) {
     return false;
   }
-  const emptyHome = await realpath(
-    await mkdtemp(join(tmpdir(), "magpie-smevals-home-")),
-  );
+  const [emptyHome, dockerHost] = await Promise.all([
+    realpath(await mkdtemp(join(tmpdir(), "magpie-smevals-home-"))),
+    options.dockerHost !== undefined
+      ? resolveDockerHost({ explicit: options.dockerHost })
+      : options.runProcess === undefined
+        ? resolveDockerHost()
+        : Promise.resolve(undefined),
+  ]);
   try {
     const runner = options.runProcess ?? _spawnNativeProcess;
     await runner({
@@ -971,6 +994,7 @@ export async function recoverMissingInnerGrade(
         uvPythonInstallDir: options.uvPythonInstallDir,
         uvToolDir: options.uvToolDir,
         path: options.toolPath,
+        dockerHost,
         graderImageDigest: options.graderImageDigest,
         stagedNode: options.stagedNode,
       }),
@@ -1038,6 +1062,7 @@ export async function runNativeSmevalsReport(
         uvPythonInstallDir: options.uvPythonInstallDir,
         uvToolDir: options.uvToolDir,
         path: options.toolPath,
+        dockerHost: options.dockerHost,
       }),
     });
     if (result.exitCode !== 0) {
@@ -1256,6 +1281,7 @@ async function _reconcileCompletedInnerRun(
       uvPythonInstallDir: ctx.options.uvPythonInstallDir,
       uvToolDir: ctx.options.uvToolDir,
       toolPath: ctx.options.toolPath,
+      dockerHost: ctx.options.dockerHost,
       graderImageDigest: ctx.options.graderImageDigest,
       stagedNode: ctx.options.stagedNode,
       runProcess: ctx.options.runProcess,
@@ -1291,6 +1317,7 @@ type RunSmevalsCliOptions = {
   evalDir: string;
   canonicalRuns: string;
   emptyHome: string;
+  dockerHost?: string;
   control: Readonly<ControlServerHandle>;
 };
 
@@ -1314,6 +1341,7 @@ async function _invokeSmevalsAndCollect(
       uvPythonInstallDir: ctx.options.uvPythonInstallDir,
       uvToolDir: ctx.options.uvToolDir,
       path: ctx.options.toolPath,
+      dockerHost: ctx.dockerHost,
       controlSocket: ctx.control.socketPath,
       controlToken: ctx.control.token,
       runsDir: ctx.canonicalRuns,
@@ -1342,20 +1370,33 @@ async function _prepareInnerExecution(options: Readonly<RunInnerOptions>) {
   const evalDir = join(await realpath(repoRoot), "evals", "magpie", "inner");
   const canonicalRuns = await _assertCanonicalDir(options.runs, "runs root");
   const fixture = await loadFixture(slot.task, repoRoot);
-  const control = await _startControlServer({
+  const [control, emptyHome, dockerHost] = await Promise.all([
+    _startControlServer({
+      slot,
+      fixture,
+      canonicalRuns,
+      executeSlot:
+        options.executeSlot ??
+        ((ctx) => {
+          return _defaultExecuteInnerSlot(options, slot, fixture, ctx.runDir);
+        }),
+    }),
+    realpath(await mkdtemp(join(tmpdir(), "magpie-smevals-home-"))),
+    options.dockerHost !== undefined
+      ? resolveDockerHost({ explicit: options.dockerHost })
+      : options.runProcess === undefined
+        ? resolveDockerHost()
+        : Promise.resolve(undefined),
+  ]);
+  return {
     slot,
-    fixture,
+    evalDir,
     canonicalRuns,
-    executeSlot:
-      options.executeSlot ??
-      ((ctx) => {
-        return _defaultExecuteInnerSlot(options, slot, fixture, ctx.runDir);
-      }),
-  });
-  const emptyHome = await realpath(
-    await mkdtemp(join(tmpdir(), "magpie-smevals-home-")),
-  );
-  return { slot, evalDir, canonicalRuns, fixture, control, emptyHome };
+    fixture,
+    control,
+    emptyHome,
+    dockerHost,
+  };
 }
 
 /**

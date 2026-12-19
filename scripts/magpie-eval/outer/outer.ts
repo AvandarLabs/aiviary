@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { constants } from "node:fs";
 import {
   chmod,
@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
-import { EVAL_CWD, EVAL_PATH } from "../barePi/barePi.ts";
+import { EVAL_CWD } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
 import { sha256Hex } from "../baseline/baseline.ts";
 import {
@@ -42,7 +42,11 @@ import {
   SLOT_SCHEMA,
 } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
-import { SUPERVISOR_UID_GID } from "../supervisor/docker.ts";
+import {
+  buildDefaultHostToolPath,
+  resolveDockerHost,
+  SUPERVISOR_UID_GID,
+} from "../supervisor/docker.ts";
 import { runSlot, stopSlot } from "../supervisor/supervisor.ts";
 import type {
   RunSlotOptions,
@@ -64,7 +68,7 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const CANARY_LINE_RE = /^(?:<!--.*canary.*-->|#.*canary.*)$/i;
 const PYTEST_SUMMARY_LINE_RE =
-  /^=+\s+(.+?)\s+in\s+[0-9.]+s(?:\s+\([^)]*\))?\s*=+$/m;
+  /^=+\s+(.+?)\s+in\s+[0-9.]+s(?:\s+\([^)]*\))?\s*=+\r?$/gm;
 const MAX_CONTROL_MSG_BYTES = 1024 * 1024;
 const DEFAULT_HARBOR_TIMEOUT_MS = 3_600_000;
 
@@ -145,6 +149,7 @@ export type BuildHarborToolEnvOptions = {
   relayPort?: number;
   relayToken?: string;
   path?: string;
+  dockerHost?: string;
 };
 
 /** Options for validating local `job.yaml` and `compose.yaml` before dispatch. */
@@ -176,6 +181,7 @@ export type RunOuterOptions = {
   uvPythonInstallDir?: string;
   uvToolDir?: string;
   toolPath?: string;
+  dockerHost?: string;
   taskImage?: string;
   supervisorImage?: string;
   stagedRuntime?: string;
@@ -477,17 +483,35 @@ function _hasSlotRelayVolume(
   });
 }
 
+/** Compares two secret tokens in constant time. */
+function _tokensEqual(actual: string, expected: string): boolean {
+  const actualBuf = Buffer.from(actual, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  return (
+    actualBuf.byteLength === expectedBuf.byteLength &&
+    timingSafeEqual(actualBuf, expectedBuf)
+  );
+}
+
 /** Validates isolation invariants on `main`, `loopback`, and `forwarder`. */
 function _assertSafeOuterCompose(doc: Readonly<OuterComposeDoc>): void {
   const { main, loopback, forwarder } = doc.services;
   const wsMount = main.volumes.find((vol) => {
     return vol.target === "/opt/m2/workspace";
   });
+  const binMount = main.volumes.find((vol) => {
+    return vol.target === "/opt/m2/bin";
+  });
+  const mainHasSlotRelay = main.volumes.some((vol) => {
+    return vol.source === "slot_relay" || vol.target === "/run/m2/relay";
+  });
   const homeTmpfs = main.tmpfs.find((entry) => {
     return entry.startsWith("/run/m2/home:");
   });
   const mainOk =
     wsMount?.read_only === true &&
+    binMount?.read_only === true &&
+    !mainHasSlotRelay &&
     homeTmpfs !== undefined &&
     homeTmpfs.includes("uid=10001") &&
     main.environment.HOME !== "/nonexistent" &&
@@ -618,7 +642,7 @@ export function buildHarborToolEnv(
     UV_PYTHON_DOWNLOADS: "never",
     UV_CACHE_DIR: options.uvCacheDir,
     PYTHONPATH: options.moduleRoot,
-    PATH: options.path ?? EVAL_PATH,
+    PATH: options.path ?? buildDefaultHostToolPath(),
     TZ: "UTC",
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
@@ -629,6 +653,7 @@ export function buildHarborToolEnv(
     [INSTRUCTION_SHA_ENV]: options.instructionSha256,
   };
   const optionalPairs: ReadonlyArray<readonly [string, string | undefined]> = [
+    ["DOCKER_HOST", options.dockerHost],
     ["UV_PYTHON_INSTALL_DIR", options.uvPythonInstallDir],
     ["UV_TOOL_DIR", options.uvToolDir],
     ["MAGPIE_TASK_IMAGE", options.taskImage],
@@ -649,30 +674,34 @@ export function buildHarborToolEnv(
   return env;
 }
 
-/** Parses counts from an anchored pytest `=== ... in Xs ===` summary line. */
+/** Parses counts from the last anchored pytest summary line (allowing CRLF). */
 function _parseAnchoredPytestSummary(
   text: string,
 ): VerifierTestCounts | undefined {
+  const lastMatch = [...text.matchAll(PYTEST_SUMMARY_LINE_RE)].at(-1);
+  if (lastMatch !== undefined) {
+    const body = lastMatch[1] ?? "";
+    if (/\bno tests ran\b/i.test(body)) {
+      return { collected: 0, passed: 0, failed: 0 };
+    }
+    const passedMatch = /\b([0-9]+)\s+passed\b/.exec(body);
+    const failedMatch = /\b([0-9]+)\s+failed\b/.exec(body);
+    const errorMatch = /\b([0-9]+)\s+errors?\b/.exec(body);
+    if (passedMatch !== null || failedMatch !== null || errorMatch !== null) {
+      const passed =
+        passedMatch === null ? 0 : Number.parseInt(passedMatch[1] ?? "0", 10);
+      const failed =
+        (failedMatch === null
+          ? 0
+          : Number.parseInt(failedMatch[1] ?? "0", 10)) +
+        (errorMatch === null ? 0 : Number.parseInt(errorMatch[1] ?? "0", 10));
+      return { collected: passed + failed, passed, failed };
+    }
+  }
   if (/\bno tests ran\b/i.test(text) || /\bcollected 0 items\b/i.test(text)) {
     return { collected: 0, passed: 0, failed: 0 };
   }
-  const summaryMatch = PYTEST_SUMMARY_LINE_RE.exec(text);
-  if (summaryMatch === null) {
-    return undefined;
-  }
-  const body = summaryMatch[1] ?? "";
-  const passedMatch = /\b([0-9]+)\s+passed\b/.exec(body);
-  const failedMatch = /\b([0-9]+)\s+failed\b/.exec(body);
-  const errorMatch = /\b([0-9]+)\s+errors?\b/.exec(body);
-  if (passedMatch === null && failedMatch === null && errorMatch === null) {
-    return undefined;
-  }
-  const passed =
-    passedMatch === null ? 0 : Number.parseInt(passedMatch[1] ?? "0", 10);
-  const failed =
-    (failedMatch === null ? 0 : Number.parseInt(failedMatch[1] ?? "0", 10)) +
-    (errorMatch === null ? 0 : Number.parseInt(errorMatch[1] ?? "0", 10));
-  return { collected: passed + failed, passed, failed };
+  return undefined;
 }
 
 /**
@@ -935,7 +964,7 @@ async function _handleOuterControlMsg(
   const parsed = CONTROL_MSG_SCHEMA.safeParse(rawJson);
   if (
     !parsed.success ||
-    parsed.data.token !== token ||
+    !_tokensEqual(parsed.data.token, token) ||
     parsed.data.arm !== options.slot.arm ||
     parsed.data.model !== options.slot.model
   ) {
@@ -1498,6 +1527,18 @@ async function _reserveEphemeralRelayPort(): Promise<number> {
   }
 }
 
+/** Resolves optional `DOCKER_HOST` for outer Harbor invocations. */
+function _resolveOuterDockerHost(
+  options: Readonly<RunOuterOptions>,
+): Promise<string | undefined> {
+  if (options.dockerHost !== undefined) {
+    return resolveDockerHost({ explicit: options.dockerHost });
+  }
+  return options.runProcess === undefined
+    ? resolveDockerHost()
+    : Promise.resolve(undefined);
+}
+
 /** Prepares validated outer slot, task hashes, config checks, and control server. */
 async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   const paths = await _validateOuterPaths(options);
@@ -1511,12 +1552,13 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   );
   const relayToken =
     options.slotOptions?.relayAuthToken ?? randomBytes(24).toString("hex");
-  const [testsTree, emptyHome, relayPort] = await Promise.all([
+  const [testsTree, emptyHome, relayPort, dockerHost] = await Promise.all([
     hashDirectoryTree(join(paths.canonicalTaskDir, "tests")),
     _createPrivateTempDir("magpie-harbor-home-"),
     options.slotOptions?.relayListenPort !== undefined
       ? Promise.resolve(options.slotOptions.relayListenPort)
       : _reserveEphemeralRelayPort(),
+    _resolveOuterDockerHost(options),
   ]);
   const control = await _createSlotOuterControl({
     runOptions: options,
@@ -1538,6 +1580,7 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
     emptyHome,
     relayPort,
     relayToken,
+    dockerHost,
   };
 }
 
@@ -1574,6 +1617,7 @@ function _buildHarborInvocation(
       relayPort: prep.relayPort,
       relayToken: prep.relayToken,
       path: options.toolPath,
+      dockerHost: prep.dockerHost,
     }),
   };
 }
