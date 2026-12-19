@@ -7,11 +7,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
+
+CONTAINER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 ALLOWED_SHORT_FLAGS = frozenset({"f", "s", "S", "L"})
 ALLOWED_LONG_NO_VALUE_FLAGS = frozenset(
@@ -193,6 +196,8 @@ def install_grading_replay_into_container(
     """Copy sealed offline apt/curl/uv/wheel replay bundle into a stopped container."""
     if not stop_confirmed:
         raise ValueError("Refusing to install replay bundle before confirmed worker stop.")
+    if not CONTAINER_ID_RE.match(container_id):
+        raise ValueError(f"Invalid container_id for replay install: {container_id!r}")
     st = os.lstat(bundle_dir)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ValueError("Replay bundle_dir must be a regular non-symlink directory.")

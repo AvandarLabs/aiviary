@@ -15,6 +15,7 @@ import { probeLaunch } from "../launchProbe/launchProbe.ts";
 import { parseForwarderArgs, startLoopbackForwarder } from "./forwarder.ts";
 import {
   parseStrictUniqueJson,
+  RELAY_AUTH_TOKEN_HEADER,
   resolveLocalUpstream,
   startRelay,
 } from "./relay.ts";
@@ -848,5 +849,118 @@ describe("Ollama supervisor relay and loopback forwarder", () => {
       parseForwarderArgs(["--socket", "/tmp/relay.sock", "--port", "0"])
         .listenPort,
     ).toBe(0);
+  });
+
+  it("enforces X-Magpie-Relay-Token on TCP host relay and bridges authenticated TCP and in-VM forwarder hops", async () => {
+    const slotDir = await mkdtemp(join(probeRoot, "slot-tcp-auth-"));
+    const upstream = await _startFakeUpstream((req, _body, res) => {
+      if (req.url === "/api/tags") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            models: [{ name: "inkling-2-mini-128k:latest" }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(
+        'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\ndata: [DONE]\n\n',
+      );
+    });
+    const authToken = "c".repeat(48);
+
+    // 1. Binding 0.0.0.0 without authToken must fail closed.
+    await expect(
+      startRelay({
+        upstream: upstream.url,
+        arm: "bare-pi",
+        listenHost: "0.0.0.0",
+        begin: () => {},
+        observe: () => {},
+      }),
+    ).rejects.toThrow(/authToken/i);
+
+    // 2. Authenticated TCP relay rejects missing/wrong tokens with 403 and accepts valid token.
+    const relay = await startRelay({
+      upstream: upstream.url,
+      arm: "bare-pi",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      authToken,
+      begin: () => {},
+      observe: () => {},
+    });
+    const directFwd = await startLoopbackForwarder({
+      upstreamUrl: relay.url!.origin,
+      authToken,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+    });
+    const vmSock = join(slotDir, "vm.sock");
+    const vmBridge = await startLoopbackForwarder({
+      listenSocketPath: vmSock,
+      upstreamUrl: relay.url!.origin,
+      authToken,
+    });
+    const loBridge = await startLoopbackForwarder({
+      socketPath: vmSock,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+    });
+    try {
+      const noTokenRes = await fetch(`${relay.url!.origin}/api/tags`);
+      expect(noTokenRes.status).toBe(403);
+      const badTokenRes = await fetch(`${relay.url!.origin}/api/tags`, {
+        headers: { [RELAY_AUTH_TOKEN_HEADER]: "d".repeat(48) },
+      });
+      expect(badTokenRes.status).toBe(403);
+
+      // Direct TCP forwarder -> authenticated TCP host relay works and strips token before upstream.
+      const directTags = await fetch(`${directFwd.url.origin}/api/tags`);
+      expect(directTags.status).toBe(200);
+      expect(await directTags.json()).toEqual({
+        models: [{ name: "inkling-2-mini-128k:latest" }],
+      });
+      expect(upstream.requests.at(-1)?.headers[RELAY_AUTH_TOKEN_HEADER]).toBe(
+        undefined,
+      );
+
+      // 2-hop (loopback -> in-VM Unix socket -> forwarder -> authenticated TCP host relay) streams chat.
+      const chatRes = await fetch(
+        `${loBridge.url.origin}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(validBareRequest),
+        },
+      );
+      expect(chatRes.status).toBe(200);
+      expect(await chatRes.text()).toContain("[DONE]");
+
+      // CLI arg parsing for TCP upstream + env-provided token + listen-socket mode.
+      const parsedCli = parseForwarderArgs(
+        [
+          "--listen-socket",
+          "/run/m2/relay/slot.sock",
+          "--upstream-url",
+          "http://host.docker.internal:43123",
+          "--auth-token-env",
+          "MAGPIE_RELAY_TOKEN",
+        ],
+        { MAGPIE_RELAY_TOKEN: authToken },
+      );
+      expect(parsedCli).toMatchObject({
+        listenSocketPath: "/run/m2/relay/slot.sock",
+        upstreamUrl: "http://host.docker.internal:43123",
+        authToken,
+      });
+    } finally {
+      await loBridge.close();
+      await vmBridge.close();
+      await directFwd.close();
+      await relay.close();
+      await upstream.close();
+    }
   });
 });

@@ -9,7 +9,6 @@ import {
   readdir,
   realpath,
   rm,
-  unlink,
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import type { Server, Socket } from "node:net";
@@ -142,7 +141,8 @@ export type BuildHarborToolEnvOptions = {
   supervisorImage?: string;
   stagedRuntime?: string;
   stagedNode?: string;
-  slotRelayDir?: string;
+  relayPort?: number;
+  relayToken?: string;
   path?: string;
 };
 
@@ -253,7 +253,7 @@ const OUTER_COMPOSE_SCHEMA = z.strictObject({
       volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
       tmpfs: z.array(z.string()).min(1),
     }),
-    forwarder: z.strictObject({
+    loopback: z.strictObject({
       image: z.string().min(1),
       pull_policy: z.literal("never"),
       network_mode: z.literal("service:main"),
@@ -266,6 +266,25 @@ const OUTER_COMPOSE_SCHEMA = z.strictObject({
       environment: z.record(z.string(), z.string()),
       volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
       command: z.array(z.string().min(1)).min(1),
+    }),
+    forwarder: z.strictObject({
+      image: z.string().min(1),
+      pull_policy: z.literal("never"),
+      user: z.literal(SUPERVISOR_UID_GID),
+      read_only: z.literal(true),
+      privileged: z.literal(false),
+      cap_drop: z.array(z.string()).min(1),
+      security_opt: z.array(z.string()).min(1),
+      extra_hosts: z.array(z.string().min(1)).min(1),
+      logging: LOGGING_SCHEMA,
+      environment: z.record(z.string(), z.string()),
+      volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
+      command: z.array(z.string().min(1)).min(1),
+    }),
+  }),
+  volumes: z.strictObject({
+    slot_relay: z.strictObject({
+      driver: z.literal("local"),
     }),
   }),
 });
@@ -437,41 +456,58 @@ async function _readOptionalUtf8(
   }
 }
 
-/** Validates isolation invariants on `services.main` and `services.forwarder`. */
+/** Returns true iff `opts` enables `no-new-privileges`. */
+function _hasNoNewPrivileges(opts: readonly string[]): boolean {
+  return opts.some((opt) => {
+    return opt === "no-new-privileges:true" || opt === "no-new-privileges";
+  });
+}
+
+/** Returns true iff `volumes` mounts the in-VM `slot_relay` volume at `/run/m2/relay`. */
+function _hasSlotRelayVolume(
+  volumes: ReadonlyArray<z.infer<typeof COMPOSE_VOLUME_SCHEMA>>,
+): boolean {
+  return volumes.some((vol) => {
+    return (
+      vol.type === "volume" &&
+      vol.source === "slot_relay" &&
+      vol.target === "/run/m2/relay"
+    );
+  });
+}
+
+/** Validates isolation invariants on `main`, `loopback`, and `forwarder`. */
 function _assertSafeOuterCompose(doc: Readonly<OuterComposeDoc>): void {
-  const { main, forwarder } = doc.services;
+  const { main, loopback, forwarder } = doc.services;
   const wsMount = main.volumes.find((vol) => {
     return vol.target === "/opt/m2/workspace";
   });
   const homeTmpfs = main.tmpfs.find((entry) => {
     return entry.startsWith("/run/m2/home:");
   });
-  const hasNoNewPrivs = (opts: readonly string[]): boolean => {
-    return opts.some((opt) => {
-      return opt === "no-new-privileges:true" || opt === "no-new-privileges";
-    });
-  };
-  const fwdHasRelay = forwarder.volumes.some((vol) => {
-    return (
-      vol.type === "bind" &&
-      vol.target === "/run/m2/relay" &&
-      vol.source.includes("MAGPIE_SLOT_RELAY_DIR")
-    );
-  });
-  const fwdUsesPortFlag =
-    forwarder.command.includes("--port") &&
-    forwarder.command.includes("--socket");
-  if (
-    wsMount?.read_only !== true ||
-    homeTmpfs === undefined ||
-    !homeTmpfs.includes("uid=10001") ||
-    main.environment.HOME === "/nonexistent" ||
-    !hasNoNewPrivs(main.security_opt) ||
-    !forwarder.cap_drop.includes("ALL") ||
-    !hasNoNewPrivs(forwarder.security_opt) ||
-    !fwdHasRelay ||
-    !fwdUsesPortFlag
-  ) {
+  const mainOk =
+    wsMount?.read_only === true &&
+    homeTmpfs !== undefined &&
+    homeTmpfs.includes("uid=10001") &&
+    main.environment.HOME !== "/nonexistent" &&
+    main.environment.MAGPIE_RELAY_TOKEN === undefined &&
+    _hasNoNewPrivileges(main.security_opt);
+  const loopbackOk =
+    loopback.cap_drop.includes("ALL") &&
+    _hasNoNewPrivileges(loopback.security_opt) &&
+    loopback.environment.MAGPIE_RELAY_TOKEN === undefined &&
+    _hasSlotRelayVolume(loopback.volumes) &&
+    loopback.command.includes("--socket") &&
+    loopback.command.includes("--port");
+  const forwarderOk =
+    forwarder.cap_drop.includes("ALL") &&
+    _hasNoNewPrivileges(forwarder.security_opt) &&
+    forwarder.extra_hosts.includes("host.docker.internal:host-gateway") &&
+    forwarder.environment.MAGPIE_RELAY_TOKEN !== undefined &&
+    _hasSlotRelayVolume(forwarder.volumes) &&
+    forwarder.command.includes("--upstream-url") &&
+    forwarder.command.includes("--auth-token-env");
+  if (!mainOk || !loopbackOk || !forwarderOk) {
     throw new Error("outer/compose.yaml violates container isolation rules.");
   }
 }
@@ -598,7 +634,11 @@ export function buildHarborToolEnv(
     ["MAGPIE_SUPERVISOR_IMAGE", options.supervisorImage],
     ["MAGPIE_STAGED_RUNTIME", options.stagedRuntime],
     ["MAGPIE_STAGED_NODE", options.stagedNode],
-    ["MAGPIE_SLOT_RELAY_DIR", options.slotRelayDir],
+    [
+      "MAGPIE_RELAY_PORT",
+      options.relayPort === undefined ? undefined : String(options.relayPort),
+    ],
+    ["MAGPIE_RELAY_TOKEN", options.relayToken],
   ];
   optionalPairs.forEach(([key, value]) => {
     if (value !== undefined) {
@@ -1076,9 +1116,13 @@ async function _readNativeTrialEvidence(
   ]);
   let trialResult: TrialResultRecord | undefined;
   if (resultText !== undefined) {
-    const parsed = TRIAL_RESULT_SCHEMA.safeParse(JSON.parse(resultText));
-    if (parsed.success) {
-      trialResult = parsed.data;
+    try {
+      const parsed = TRIAL_RESULT_SCHEMA.safeParse(JSON.parse(resultText));
+      if (parsed.success) {
+        trialResult = parsed.data;
+      }
+    } catch {
+      // Corrupt or truncated result.json leaves trialResult undefined for incomplete grading.
     }
   }
   const excType = trialResult?.exception_info?.exception_type ?? "";
@@ -1284,12 +1328,13 @@ type CreateSlotOuterControlOptions = {
   slot: Readonly<Slot>;
   repoRoot: string;
   outerDir: string;
-  slotSocketPath: string;
+  relayPort: number;
+  relayToken: string;
   instructionBytes: Buffer;
   expectedStrippedSha256: string;
 };
 
-/** Creates the default `runSlot` executor bound to live relay tracking. */
+/** Creates the default `runSlot` executor bound to live authenticated TCP relay. */
 function _createDefaultOuterSlotExecutor(
   options: Readonly<CreateSlotOuterControlOptions>,
   relayRef: { active?: Readonly<Relay>; revoked: boolean },
@@ -1303,7 +1348,9 @@ function _createDefaultOuterSlotExecutor(
       input: ctx.input,
       startNs: ctx.startNs,
       repoRoot: options.repoRoot,
-      socketPath: slotOpts?.socketPath ?? options.slotSocketPath,
+      relayListenHost: slotOpts?.relayListenHost ?? "0.0.0.0",
+      relayListenPort: slotOpts?.relayListenPort ?? options.relayPort,
+      relayAuthToken: slotOpts?.relayAuthToken ?? options.relayToken,
       isolationProfile: slotOpts?.isolationProfile ?? "harbor-main",
       onRelayReady: (relay) => {
         relayRef.active = relay;
@@ -1327,7 +1374,6 @@ function _createSlotOuterControl(
     relayRef.revoked = true;
     options.runOptions.revokeRelay?.();
     relayRef.active?.cutDelivery();
-    void unlink(options.slotSocketPath).catch(() => {});
   };
   return _startOuterControlServer({
     slot: options.slot,
@@ -1393,6 +1439,31 @@ async function _createPrivateTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
+/** Allocates a free host TCP port for the per-slot authenticated relay. */
+async function _reserveEphemeralRelayPort(): Promise<number> {
+  const probe = createServer();
+  try {
+    await new Promise<void>((resolvePromise, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "0.0.0.0", () => {
+        probe.off("error", reject);
+        resolvePromise();
+      });
+    });
+    const addr = probe.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Failed to allocate host TCP relay port.");
+    }
+    return addr.port;
+  } finally {
+    await new Promise<void>((resolvePromise) => {
+      probe.close(() => {
+        resolvePromise();
+      });
+    });
+  }
+}
+
 /** Prepares validated outer slot, task hashes, config checks, and control server. */
 async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   const paths = await _validateOuterPaths(options);
@@ -1404,17 +1475,22 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   const expectedStrippedSha256 = sha256Hex(
     stripHarborCanary(instructionBytes.toString("utf8")),
   );
-  const [testsTree, emptyHome, relayDir] = await Promise.all([
+  const relayToken =
+    options.slotOptions?.relayAuthToken ?? randomBytes(24).toString("hex");
+  const [testsTree, emptyHome, relayPort] = await Promise.all([
     hashDirectoryTree(join(paths.canonicalTaskDir, "tests")),
     _createPrivateTempDir("magpie-harbor-home-"),
-    _createPrivateTempDir("magpie-slot-relay-"),
+    options.slotOptions?.relayListenPort !== undefined
+      ? Promise.resolve(options.slotOptions.relayListenPort)
+      : _reserveEphemeralRelayPort(),
   ]);
   const control = await _createSlotOuterControl({
     runOptions: options,
     slot: paths.slot,
     repoRoot: paths.repoRoot,
     outerDir: paths.outerDir,
-    slotSocketPath: join(relayDir, "slot.sock"),
+    relayPort,
+    relayToken,
     instructionBytes,
     expectedStrippedSha256,
   });
@@ -1426,7 +1502,8 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
     verifierHash: testsTree.treeHash,
     control,
     emptyHome,
-    relayDir,
+    relayPort,
+    relayToken,
   };
 }
 
@@ -1460,7 +1537,8 @@ function _buildHarborInvocation(
       supervisorImage: options.supervisorImage,
       stagedRuntime: options.stagedRuntime,
       stagedNode: options.stagedNode,
-      slotRelayDir: prep.relayDir,
+      relayPort: prep.relayPort,
+      relayToken: prep.relayToken,
       path: options.toolPath,
     }),
   };
@@ -1532,6 +1610,5 @@ export async function runOuter(
   } finally {
     await prep.control.close();
     await rm(prep.emptyHome, { recursive: true, force: true });
-    await rm(prep.relayDir, { recursive: true, force: true });
   }
 }

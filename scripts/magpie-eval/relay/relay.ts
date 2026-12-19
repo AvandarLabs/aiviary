@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
@@ -29,7 +30,13 @@ const ALLOWED_TAG_NAMES = new Set([
   `${PINNED_MODEL_ID}:latest`,
 ]);
 const ALLOWED_HOST_HEADER_RE =
-  /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i;
+  /^(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal)(?::[0-9]{1,5})?$/i;
+
+/** Request header name carrying the per-slot secret token for TCP relay auth. */
+export const RELAY_AUTH_TOKEN_HEADER = "x-magpie-relay-token" as const;
+
+const MIN_AUTH_TOKEN_LENGTH = 32;
+const ALLOWED_LISTEN_HOSTS = new Set(["127.0.0.1", "0.0.0.0"]);
 
 const FORBIDDEN_REQUEST_HEADERS = new Set([
   "proxy-authorization",
@@ -147,6 +154,9 @@ export type StartRelayOptions = {
   onRequestEnd?: (event: Readonly<RelayRequestEndEvent>) => void;
   socketPath?: string;
   socketMode?: RelaySocketMode;
+  listenHost?: "127.0.0.1" | "0.0.0.0";
+  listenPort?: number;
+  authToken?: string;
   packageDir?: string;
   cwd?: string;
   root?: string;
@@ -159,6 +169,7 @@ export type StartRelayOptions = {
 export type Relay = {
   readonly url: URL | undefined;
   readonly socketPath: string | undefined;
+  readonly authToken: string | undefined;
   readonly upstreamHost: string;
   readonly upstreamPort: number;
   cutDelivery: () => void;
@@ -181,6 +192,7 @@ type RelayState = {
   options: Readonly<StartRelayOptions>;
   server: Server;
   socketPath: string | undefined;
+  authToken: string | undefined;
   clientSockets: Set<Socket>;
   activeChat: ActiveChatState | undefined;
   chatClaimed: boolean;
@@ -1020,6 +1032,23 @@ async function _handleChatRequest(
   }
 }
 
+/** Checks per-slot `X-Magpie-Relay-Token` header in constant time when enabled. */
+function _hasValidRelayToken(state: RelayState, req: IncomingMessage): boolean {
+  if (state.authToken === undefined) {
+    return true;
+  }
+  const rawHeader = req.headers[RELAY_AUTH_TOKEN_HEADER];
+  if (typeof rawHeader !== "string" || rawHeader === "") {
+    return false;
+  }
+  const actual = Buffer.from(rawHeader, "utf8");
+  const expected = Buffer.from(state.authToken, "utf8");
+  if (actual.byteLength !== expected.byteLength) {
+    return false;
+  }
+  return timingSafeEqual(actual, expected);
+}
+
 /** Routes incoming relay HTTP requests, rejecting every unapproved target. */
 async function _handleIncomingRequest(
   state: RelayState,
@@ -1028,6 +1057,10 @@ async function _handleIncomingRequest(
 ): Promise<void> {
   if (state.deliveryCut || state.closed) {
     _sendJsonError(res, 503, "relay_closed");
+    return;
+  }
+  if (!_hasValidRelayToken(state, req)) {
+    _sendJsonError(res, 403, "invalid_relay_token");
     return;
   }
   try {
@@ -1104,35 +1137,61 @@ function _assertSafeSocketMode(socketMode: number | undefined): number {
   return mode;
 }
 
-/** Binds the relay HTTP server to a per-slot Unix socket or ephemeral loopback. */
+/** Validates TCP host/port/authToken options, failing closed on unauth 0.0.0.0. */
+function _resolveTcpListenOptions(options: Readonly<StartRelayOptions>): {
+  host: "127.0.0.1" | "0.0.0.0";
+  port: number;
+  authToken: string | undefined;
+} {
+  const host = options.listenHost ?? "127.0.0.1";
+  if (!ALLOWED_LISTEN_HOSTS.has(host)) {
+    throw new Error(`Disallowed relay listenHost: ${host}`);
+  }
+  const port = options.listenPort ?? 0;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid relay listenPort: ${port}`);
+  }
+  const authToken = options.authToken;
+  if (authToken !== undefined && authToken.length < MIN_AUTH_TOKEN_LENGTH) {
+    throw new Error(
+      `Relay authToken must be at least ${MIN_AUTH_TOKEN_LENGTH} characters.`,
+    );
+  }
+  if (host === "0.0.0.0" && authToken === undefined) {
+    throw new Error("Binding relay to 0.0.0.0 requires authToken.");
+  }
+  return { host, port, authToken };
+}
+
+/** Binds the relay HTTP server to a per-slot Unix socket or TCP endpoint. */
 async function _listenRelayServer(
   server: Server,
-  socketPath: string | undefined,
-  socketMode: number | undefined,
+  options: Readonly<StartRelayOptions>,
 ): Promise<URL | undefined> {
-  if (socketPath !== undefined) {
-    const mode = _assertSafeSocketMode(socketMode);
-    await _assertFreshSocketPath(socketPath);
+  if (options.socketPath !== undefined) {
+    const mode = _assertSafeSocketMode(options.socketMode);
+    await _assertFreshSocketPath(options.socketPath);
     await new Promise<void>((resolvePromise, reject) => {
       server.once("error", reject);
-      server.listen(socketPath, () => {
+      server.listen(options.socketPath, () => {
         server.off("error", reject);
         resolvePromise();
       });
     });
-    await chmod(socketPath, mode);
+    await chmod(options.socketPath, mode);
     return undefined;
   }
+  const tcp = _resolveTcpListenOptions(options);
   await new Promise<void>((resolvePromise, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(tcp.port, tcp.host, () => {
       server.off("error", reject);
       resolvePromise();
     });
   });
   const addr = server.address();
   if (addr === null || typeof addr === "string") {
-    throw new Error("Expected TCP address for loopback relay.");
+    throw new Error("Expected TCP address for host relay.");
   }
   return new URL(`http://127.0.0.1:${addr.port}`);
 }
@@ -1192,6 +1251,7 @@ function _createInitialRelayState(
     options,
     server,
     socketPath: options.socketPath,
+    authToken: options.authToken,
     clientSockets: new Set<Socket>(),
     activeChat: undefined,
     chatClaimed: false,
@@ -1208,6 +1268,7 @@ function _createRelayHandle(state: RelayState, url: URL | undefined): Relay {
   return {
     url,
     socketPath: state.options.socketPath,
+    authToken: state.authToken,
     upstreamHost: state.pinned.address,
     upstreamPort: state.pinned.port,
     cutDelivery: () => {
@@ -1257,10 +1318,6 @@ export async function startRelay(
       _sendJsonError(res, 500, "relay_internal_error");
     });
   });
-  const url = await _listenRelayServer(
-    server,
-    options.socketPath,
-    options.socketMode,
-  );
+  const url = await _listenRelayServer(server, options);
   return _createRelayHandle(state, url);
 }

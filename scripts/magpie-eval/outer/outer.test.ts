@@ -495,22 +495,40 @@ describe("outer Harbor bridge and trial reconciliation", () => {
           network_mode: string;
           privileged: boolean;
           security_opt?: string[];
+          environment?: Record<string, string>;
           volumes: Array<{ target: string; read_only?: boolean }>;
         };
-        forwarder: {
+        loopback: {
+          network_mode: string;
           command: string[];
+          environment?: Record<string, string>;
+          volumes: Array<{ source: string; target: string }>;
+        };
+        forwarder: {
+          extra_hosts?: string[];
+          command: string[];
+          environment?: Record<string, string>;
           volumes: Array<{ source: string; target: string }>;
         };
       };
     };
-    expect(composeDoc.services.forwarder.command).toContain("--port");
-    expect(composeDoc.services.forwarder.command).not.toContain("port: 11434");
+    expect(composeDoc.services.main.environment?.MAGPIE_RELAY_TOKEN).toBe(
+      undefined,
+    );
+    expect(composeDoc.services.loopback.network_mode).toBe("service:main");
+    expect(composeDoc.services.loopback.command).toContain("--port");
+    expect(composeDoc.services.loopback.command).toContain("--socket");
+    expect(composeDoc.services.forwarder.extra_hosts).toContain(
+      "host.docker.internal:host-gateway",
+    );
+    expect(composeDoc.services.forwarder.command).toContain("--upstream-url");
+    expect(composeDoc.services.forwarder.command).toContain("--auth-token-env");
+    expect(
+      composeDoc.services.forwarder.environment?.MAGPIE_RELAY_TOKEN,
+    ).toBeDefined();
     expect(
       composeDoc.services.forwarder.volumes.some((vol) => {
-        return (
-          vol.target === "/run/m2/relay" &&
-          vol.source.includes("MAGPIE_SLOT_RELAY_DIR")
-        );
+        return vol.target === "/run/m2/relay" && vol.source === "slot_relay";
       }),
     ).toBe(true);
     expect(() => {
@@ -1003,7 +1021,8 @@ describe("outer Harbor bridge and trial reconciliation", () => {
       await mkdir(cancelEdgeJobs, { mode: 0o700 });
       const cancelledIds: string[] = [];
       let replayInstallCount = 0;
-      let observedRelayDir: string | undefined;
+      let observedRelayPort: string | undefined;
+      let observedRelayToken: string | undefined;
       let finishSlot: (() => void) | undefined;
       const slotHold = new Promise<void>((resolveHold) => {
         finishSlot = resolveHold;
@@ -1030,7 +1049,8 @@ describe("outer Harbor bridge and trial reconciliation", () => {
           return _makeFakeOuterSlotResult({ stopConfirmed: true });
         },
         runProcess: async (inv) => {
-          observedRelayDir = inv.env.MAGPIE_SLOT_RELAY_DIR;
+          observedRelayPort = inv.env.MAGPIE_RELAY_PORT;
+          observedRelayToken = inv.env.MAGPIE_RELAY_TOKEN;
           const sock = inv.env.MAGPIE_OUTER_CONTROL_SOCKET ?? "";
           const token = inv.env.MAGPIE_OUTER_CONTROL_TOKEN ?? "";
           await _sendControl(sock, {
@@ -1084,10 +1104,60 @@ describe("outer Harbor bridge and trial reconciliation", () => {
           return { exitCode: 0, stdout: "", stderr: "" };
         },
       });
-      expect(observedRelayDir).toBeDefined();
+      expect(observedRelayPort).toMatch(/^[0-9]+$/);
+      expect(observedRelayToken).toMatch(/^[0-9a-f]{48}$/);
       expect(cancelledIds).toContain("ctr-bound");
       expect(cancelledIds).toContain("ctr-mismatched");
       expect(replayInstallCount).toBe(1);
+
+      // 8. Corrupt/truncated result.json after crash records incomplete grade without losing telemetry.
+      const corruptJobs = join(tempRoot, "jobs-corrupt-result");
+      await mkdir(corruptJobs, { mode: 0o700 });
+      const corruptRow = await runOuter({
+        slot,
+        taskDir: canaryTaskDir,
+        jobs: corruptJobs,
+        campaignId: RUN_ID,
+        configId: CONFIG_ID,
+        repoRoot: REPO_ROOT,
+        executeSlot: async () => {
+          return _makeFakeOuterSlotResult({ stopConfirmed: true });
+        },
+        runProcess: async (inv) => {
+          const sock = inv.env.MAGPIE_OUTER_CONTROL_SOCKET ?? "";
+          const token = inv.env.MAGPIE_OUTER_CONTROL_TOKEN ?? "";
+          await _sendControl(sock, {
+            op: "setup",
+            token,
+            arm: slot.arm,
+            model: slot.model,
+            containerId: "ctr-corrupt",
+          });
+          await _sendControl(sock, {
+            op: "run",
+            token,
+            arm: slot.arm,
+            model: slot.model,
+            containerId: "ctr-corrupt",
+            instructionSha256: sha256Hex(expectedStripped),
+            startNs: String(process.hrtime.bigint()),
+          });
+          const jobName = inv.argv[inv.argv.indexOf("--job-name") + 1] ?? "";
+          const trialDir = join(corruptJobs, jobName, `${slot.task}__crash01`);
+          await mkdir(trialDir, { recursive: true, mode: 0o700 });
+          await writeFile(join(trialDir, "result.json"), '{"truncated": ', {
+            mode: 0o600,
+          });
+          return { exitCode: 1, stdout: "", stderr: "crash" };
+        },
+      });
+      expect(corruptRow.valid).toBe(false);
+      expect(corruptRow.grade.complete).toBe(false);
+      expect(corruptRow.grade.reasonCodes).toContain("missing_reward");
+      expect(corruptRow.execution.requests).toEqual({
+        status: "observed",
+        value: 2,
+      });
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

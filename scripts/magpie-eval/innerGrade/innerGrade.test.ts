@@ -25,11 +25,13 @@ import {
   stagePublicFixture,
 } from "../fixtures/fixtures.ts";
 import {
+  appendBoundedStreamChunk,
   buildGradingContainerArgv,
   DEFAULT_GRADING_CEILING_MS,
   formatCheckerResult,
   gradeFixture,
   inspectLocalDirectoryTree,
+  MAX_GRADING_STREAM_BYTES,
   parseNodeTapOutput,
   runInnerChecker,
   snapshotFixture,
@@ -663,6 +665,51 @@ describe("innerGrade offline snapshot and grading", () => {
         tags: ["scope_violation"],
       });
       expect(await readdir(cliGradeWs)).toEqual([]);
+
+      // 7. Bounded stdout/stderr capture caps at MAX_GRADING_STREAM_BYTES and marks truncated.
+      expect(MAX_GRADING_STREAM_BYTES).toBe(1024 * 1024);
+      const capState = { text: "", bytes: 0, truncated: false };
+      appendBoundedStreamChunk(
+        capState,
+        Buffer.alloc(700 * 1024, "a"),
+        MAX_GRADING_STREAM_BYTES,
+      );
+      expect(capState.truncated).toBe(false);
+      appendBoundedStreamChunk(
+        capState,
+        Buffer.alloc(600 * 1024, "b"),
+        MAX_GRADING_STREAM_BYTES,
+      );
+      expect(capState.truncated).toBe(true);
+      expect(capState.bytes).toBe(MAX_GRADING_STREAM_BYTES);
+      expect(Buffer.byteLength(capState.text, "utf8")).toBe(
+        MAX_GRADING_STREAM_BYTES,
+      );
+
+      // 8. Reject colon-bearing and symlinked nodeBinDirHost (MAGPIE_STAGED_NODE).
+      expect(() => {
+        return buildGradingContainerArgv({
+          imageDigest: `node@sha256:${"a".repeat(64)}`,
+          workDirHost: "/tmp/example-work",
+          nodePathInContainer: "/opt/m2/bin/node",
+          nodeBinDirHost: "/tmp/bad:colon/bin",
+        });
+      }).toThrow(/nodeBinDirHost|colon/i);
+
+      const realNodeDir = join(tempRoot, "real-node-bin");
+      await mkdir(realNodeDir, { mode: 0o755 });
+      const linkedNodeDir = join(tempRoot, "linked-node-bin");
+      await symlink(realNodeDir, linkedNodeDir);
+      const validSnapRun = join(tempRoot, "run-stable-dedupe");
+      await expect(
+        gradeFixture({
+          id: "stable-dedupe",
+          runDir: validSnapRun,
+          imageDigest: `node@sha256:${"a".repeat(64)}`,
+          nodeBinDirHost: linkedNodeDir,
+          repoRoot: REPO_ROOT,
+        }),
+      ).rejects.toThrow(/symlink|canonical/i);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

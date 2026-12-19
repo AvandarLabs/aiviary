@@ -659,6 +659,59 @@ describe("inner smevals driver and runner reconciliation", () => {
         status: "observed",
         value: 120,
       });
+
+      // 8. Corrupt/truncated run.yaml and grade.yaml after crash record incomplete grade
+      // without throwing or discarding parent execution telemetry.
+      const corruptRuns = join(tempRoot, "runs-corrupt-yaml");
+      await mkdir(corruptRuns, { mode: 0o700 });
+      const corruptRow = await runInner({
+        slot,
+        runs: corruptRuns,
+        campaignId: RUN_ID,
+        configId: CONFIG_ID,
+        repoRoot: REPO_ROOT,
+        autoRecoverMissingGrade: false,
+        executeSlot: async () => {
+          return _makeFakeSlotResult({ stopConfirmed: true });
+        },
+        runProcess: async (inv) => {
+          const runDir = await _createSmevalsRunDir(corruptRuns, slot);
+          const runnerExit = await runInnerRunner(slot.arm, {
+            argv: [],
+            env: {
+              ...inv.env,
+              SMEVALS_RUN_DIR: runDir,
+              SMEVALS_TASK: slot.task,
+              SMEVALS_TASK_FIXTURE: slot.task,
+              SMEVALS_MODEL: slot.model,
+              SMEVALS_PROMPT: fixture.prompt,
+            },
+            repoRoot: REPO_ROOT,
+            writeStdout: () => {},
+          });
+          expect(runnerExit).toBe(0);
+          await mkdir(join(runDir, "grades", "default"), {
+            recursive: true,
+            mode: 0o700,
+          });
+          await writeFile(join(runDir, "run.yaml"), "id: [unterminated\n", {
+            mode: 0o600,
+          });
+          await writeFile(
+            join(runDir, "grades", "default", "grade.yaml"),
+            "results: [corrupt: yaml:\n",
+            { mode: 0o600 },
+          );
+          return { exitCode: 1, stdout: "", stderr: "crash" };
+        },
+      });
+      expect(corruptRow.valid).toBe(false);
+      expect(corruptRow.grade.complete).toBe(false);
+      expect(corruptRow.grade.reasonCodes).toContain("missing_grade");
+      expect(corruptRow.execution.firstPromptTokens).toEqual({
+        status: "observed",
+        value: 120,
+      });
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

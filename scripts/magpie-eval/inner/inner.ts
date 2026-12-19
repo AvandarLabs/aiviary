@@ -773,10 +773,14 @@ async function _readSmevalsRunYaml(
     return undefined;
   }
   const bytes = await _readRegularFileSafe(runYamlPath, "run.yaml");
-  const parsed = SMEVALS_RUN_YAML_SCHEMA.safeParse(
-    parseYaml(bytes.toString("utf8")),
-  );
-  return parsed.success ? parsed.data : undefined;
+  try {
+    const parsed = SMEVALS_RUN_YAML_SCHEMA.safeParse(
+      parseYaml(bytes.toString("utf8")),
+    );
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Parses immutable `grades/default/grade.yaml` without following symlinks. */
@@ -788,10 +792,14 @@ async function _readSmevalsGradeYaml(
     return undefined;
   }
   const bytes = await _readRegularFileSafe(gradePath, "grade.yaml");
-  const parsed = SMEVALS_GRADE_YAML_SCHEMA.safeParse(
-    parseYaml(bytes.toString("utf8")),
-  );
-  return parsed.success ? parsed.data : undefined;
+  try {
+    const parsed = SMEVALS_GRADE_YAML_SCHEMA.safeParse(
+      parseYaml(bytes.toString("utf8")),
+    );
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Extracts an allowlisted integer metric from checker metrics, else unknown. */

@@ -91,6 +91,9 @@ export type RunSlotOptions = {
   startNs: bigint;
   upstream?: URL;
   socketPath?: string;
+  relayListenHost?: "127.0.0.1" | "0.0.0.0";
+  relayListenPort?: number;
+  relayAuthToken?: string;
   driver?: Readonly<SupervisorDockerDriver>;
   clock?: Readonly<MonotonicClock>;
   campaignLock?: MachineLockHandle;
@@ -639,6 +642,9 @@ function _startSlotRelay(options: {
     upstream,
     arm: slot.arm,
     socketPath: runOptions.socketPath,
+    listenHost: runOptions.relayListenHost,
+    listenPort: runOptions.relayListenPort,
+    authToken: runOptions.relayAuthToken,
     drainTimeoutMs,
     root: runOptions.repoRoot,
     validateInitialRequest: runOptions.validateInitialRequest,

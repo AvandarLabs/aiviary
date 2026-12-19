@@ -374,6 +374,17 @@ class MagpieHarborAgentTest(unittest.TestCase):
                 bundle_dir=link_bundle,
             )
 
+    def test_replay_install_container_rejects_invalid_container_id(self) -> None:
+        real_bundle = (self.root / "valid-bundle").resolve()
+        real_bundle.mkdir(mode=0o700)
+        for bad_id in ("-leading-dash", "bad/slash", "ctr;echo", ""):
+            with self.assertRaisesRegex(ValueError, "container_id"):
+                replay.install_grading_replay_into_container(
+                    stop_confirmed=True,
+                    container_id=bad_id,
+                    bundle_dir=real_bundle,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

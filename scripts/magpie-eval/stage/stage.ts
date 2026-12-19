@@ -59,9 +59,12 @@ const GIT_SHA_RE = /^[0-9a-f]{40}$/;
 const SEMVER_RE = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[a-z0-9.]{1,24})?$/;
 const FORCED_TIMEOUT_CONTROL_MS = 2_500 as const;
 const LATE_WRITE_PROBE_MS = 350 as const;
-const LATE_WRITE_FILE = "/app/.magpie-l1-late-write" as const;
+
+/** Writable UID-10001 path probed for late writes during L1 forced-timeout control. */
+export const LATE_WRITE_FILE = "/run/m2/home/.magpie-l1-late-write" as const;
+
 const DETACHED_WRITER_CMD =
-  'printf \'{"type":"session","id":"l1-timeout-control"}\\n{"type":"agent_start"}\\n\'; (while true; do printf x >> /app/.magpie-l1-late-write; sleep 0.05; done) & sleep 300';
+  'printf \'{"type":"session","id":"l1-timeout-control"}\\n{"type":"agent_start"}\\n\'; (while true; do printf x >> /run/m2/home/.magpie-l1-late-write; sleep 0.05; done) & sleep 300';
 
 const SAFE_READ_FLAGS =
   constants.O_RDONLY |
@@ -302,6 +305,91 @@ const VERIFY_TASK_JSON_SCHEMA = z.strictObject({
   testShSha256: SHA256_SCHEMA,
 });
 
+const DOCKER_IMAGE_INSPECT_SCHEMA = z.looseObject({
+  Id: z.string().min(1),
+  RepoDigests: z.array(z.string()).nullable().optional(),
+  Os: z.string().min(1),
+  Architecture: z.string().min(1),
+  RootFS: z
+    .looseObject({
+      Layers: z.array(z.string()).nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+});
+
+const OLLAMA_API_VERSION_SCHEMA = z.looseObject({
+  version: z.string().regex(SEMVER_RE),
+});
+
+/** Options for building a sterile offline `uv` environment during L1 stage. */
+export type BuildOfflineStageUvEnvOptions = {
+  emptyHome: string;
+  uvCacheDir: string;
+  uvPythonInstallDir?: string;
+  uvToolDir?: string;
+  path?: string;
+};
+
+/**
+ * Builds a sterile offline `uv` environment for L1 task verification and
+ * Harbor adapter unittests without inheriting ambient host credentials.
+ *
+ * @param options Empty HOME, staged Harbor uv cache dir, and optional paths.
+ * @returns Controlled environment map passed to `uv`.
+ */
+export function buildOfflineStageUvEnv(
+  options: Readonly<BuildOfflineStageUvEnvOptions>,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    HOME: options.emptyHome,
+    UV_OFFLINE: "1",
+    UV_NO_CONFIG: "1",
+    UV_PYTHON_DOWNLOADS: "never",
+    UV_CACHE_DIR: options.uvCacheDir,
+    PATH: options.path ?? process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    TZ: "UTC",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    NO_COLOR: "1",
+  };
+  if (options.uvPythonInstallDir !== undefined) {
+    env.UV_PYTHON_INSTALL_DIR = options.uvPythonInstallDir;
+  }
+  if (options.uvToolDir !== undefined) {
+    env.UV_TOOL_DIR = options.uvToolDir;
+  }
+  return env;
+}
+
+/**
+ * Parses and validates raw `docker image inspect --format '{{json .}}'` JSON
+ * against `DOCKER_IMAGE_INSPECT_SCHEMA` (rejecting corrupt JSON or `null`).
+ *
+ * @param stdout Raw JSON stdout from `docker image inspect`.
+ * @returns Validated `DockerImageInfo`.
+ */
+export function parseDockerImageInspectJson(stdout: string): DockerImageInfo {
+  const parsed = DOCKER_IMAGE_INSPECT_SCHEMA.parse(JSON.parse(stdout));
+  const repoDigest = parsed.RepoDigests?.[0]?.split("@")[1] ?? parsed.Id;
+  return {
+    imageId: parsed.Id,
+    digest: repoDigest,
+    platform: `${parsed.Os}/${parsed.Architecture}`,
+    layers: parsed.RootFS?.Layers ?? [],
+  };
+}
+
+/**
+ * Validates parsed JSON from local Ollama `GET /api/version` with Zod.
+ *
+ * @param raw Unknown parsed JSON value returned by `/api/version`.
+ * @returns Validated Ollama server semver string.
+ */
+export function parseOllamaApiVersionJson(raw: unknown): string {
+  return OLLAMA_API_VERSION_SCHEMA.parse(raw).version;
+}
+
 /** Reads a verified non-symlink regular file without reopening its path. */
 async function _readRegularNoFollow(
   filePath: string,
@@ -449,26 +537,16 @@ function _createDefaultDockerInspector(): DockerStageInspector {
         "{{json .}}",
         imageRef,
       ]);
-      const raw = JSON.parse(stdout) as {
-        Id?: string;
-        RepoDigests?: string[];
-        Os?: string;
-        Architecture?: string;
-        RootFS?: { Layers?: string[] };
-      };
-      const repoDigest = raw.RepoDigests?.[0]?.split("@")[1] ?? raw.Id ?? "";
-      return {
-        imageId: raw.Id ?? "",
-        digest: repoDigest,
-        platform: `${raw.Os ?? ""}/${raw.Architecture ?? ""}`,
-        layers: raw.RootFS?.Layers ?? [],
-      };
+      return parseDockerImageInspectJson(stdout);
     },
   };
 }
 
 /** Default task verifier invoking `evals/magpie/outer/verify_task.py` offline. */
-function _createDefaultTaskVerifier(repoRoot: string): StagedTaskVerifier {
+function _createDefaultTaskVerifier(
+  repoRoot: string,
+  getOfflineUvEnv: () => Promise<Record<string, string>>,
+): StagedTaskVerifier {
   const scriptPath = join(
     repoRoot,
     "evals",
@@ -477,19 +555,24 @@ function _createDefaultTaskVerifier(repoRoot: string): StagedTaskVerifier {
     "verify_task.py",
   );
   return async (taskDir) => {
-    const { stdout } = await execFileAsync("uv", [
-      "run",
-      "--offline",
-      "--no-project",
-      "--with",
-      "harbor==0.30.0",
-      "python",
-      "-B",
-      scriptPath,
-      "--task-dir",
-      taskDir,
-      "--json",
-    ]);
+    const env = await getOfflineUvEnv();
+    const { stdout } = await execFileAsync(
+      "uv",
+      [
+        "run",
+        "--offline",
+        "--no-project",
+        "--with",
+        "harbor==0.30.0",
+        "python",
+        "-B",
+        scriptPath,
+        "--task-dir",
+        taskDir,
+        "--json",
+      ],
+      { env },
+    );
     return VERIFY_TASK_JSON_SCHEMA.parse(JSON.parse(stdout));
   };
 }
@@ -589,8 +672,10 @@ async function _runDefaultInnerControls(options: {
 /** Runs `test_magpie_harbor.py` via the exact pinned offline Harbor unittest CLI. */
 async function _runDefaultHarborAdapterTests(
   repoRoot: string,
+  getOfflineUvEnv: () => Promise<Record<string, string>>,
 ): Promise<L1ControlVerdict> {
   try {
+    const env = await getOfflineUvEnv();
     await execFileAsync(
       "uv",
       [
@@ -609,7 +694,7 @@ async function _runDefaultHarborAdapterTests(
         "-p",
         "test_magpie_harbor.py",
       ],
-      { cwd: repoRoot },
+      { cwd: repoRoot, env },
     );
     return { ok: true };
   } catch {
@@ -696,7 +781,17 @@ export function buildOuterControlPrepCommands(
     ..._buildControlContainerBootstrapCommands(options),
     [
       "docker",
-      ["exec", "-u", "0", containerName, "mkdir", "-p", "/tests", "/solution"],
+      [
+        "exec",
+        "-u",
+        "0",
+        containerName,
+        "mkdir",
+        "-p",
+        "/tests",
+        "/solution",
+        "/logs/verifier",
+      ],
     ],
     [
       "docker",
@@ -857,23 +952,46 @@ export type ForcedTimeoutControlRow = {
 };
 
 /**
- * Classifies the L1 forced-timeout detached-writer Harbor control outcome,
- * requiring real timeout, valid attempt, zero late writes, and complete grade.
+ * Computes the post-stop late-write delta, returning `-1` when `beforeBytes <= 0`
+ * (proving the detached writer never wrote) or when bytes shrank/failed to read.
  *
- * @param input Attempt outcome and measured post-stop late-write byte delta.
+ * @param beforeBytes Measured byte length right after stop confirmation.
+ * @param afterBytes Measured byte length after the post-stop settle window.
+ * @returns Non-negative late-write byte delta, or `-1` on invalid probe.
+ */
+export function computeLateWriteDelta(
+  beforeBytes: number,
+  afterBytes: number,
+): number {
+  if (beforeBytes <= 0 || afterBytes < beforeBytes) {
+    return -1;
+  }
+  return afterBytes - beforeBytes;
+}
+
+/**
+ * Classifies the L1 forced-timeout detached-writer Harbor control outcome,
+ * requiring real timeout, valid attempt, positive initial writes (`beforeBytes > 0`),
+ * zero late writes, and complete grade.
+ *
+ * @param input Attempt outcome, post-stop late-write delta, and optional `beforeBytes`.
  * @returns `{ ok: true }` only when all invariants hold.
  */
 export function classifyForcedTimeoutControl(
   input: Readonly<{
     row: Readonly<ForcedTimeoutControlRow>;
     lateWrites: number;
+    beforeBytes?: number;
   }>,
 ): L1ControlVerdict {
   const timedOut =
     input.row.execution.supervisorTimeout || input.row.execution.nativeTimeout;
+  const wroteBeforeStop =
+    input.beforeBytes === undefined || input.beforeBytes > 0;
   if (
     !timedOut ||
     !input.row.valid ||
+    !wroteBeforeStop ||
     input.lateWrites !== 0 ||
     !input.row.grade.complete ||
     input.row.grade.timedPass
@@ -899,7 +1017,7 @@ async function _readLateWriteBytes(containerId: string): Promise<number> {
 /** Wraps Docker driver to launch a real detached writer and check late writes. */
 function _createDetachedWriterControlDriver(
   baseDriver: Readonly<SupervisorDockerDriver>,
-  probe: { lateWrites: number },
+  probe: { beforeBytes: number; lateWrites: number },
 ): SupervisorDockerDriver {
   return {
     ...baseDriver,
@@ -923,8 +1041,8 @@ function _createDetachedWriterControlDriver(
         setTimeout(resolveWait, LATE_WRITE_PROBE_MS);
       });
       const afterBytes = await _readLateWriteBytes(containerId);
-      probe.lateWrites =
-        beforeBytes < 0 || afterBytes < 0 ? -1 : afterBytes - beforeBytes;
+      probe.beforeBytes = beforeBytes;
+      probe.lateWrites = computeLateWriteDelta(beforeBytes, afterBytes);
       await execFileAsync("docker", [
         "exec",
         containerId,
@@ -935,6 +1053,31 @@ function _createDetachedWriterControlDriver(
       return result;
     },
   };
+}
+
+/** Extracts verified `workspaceArchivePath` into a fresh directory under `workRoot`. */
+async function _extractVerifiedWorkspaceArchive(
+  workRoot: string,
+  inputsDir: string,
+  manifest: Readonly<StageManifest>,
+): Promise<string> {
+  const destDir = join(workRoot, "workspace");
+  await mkdir(destDir, { mode: 0o755 });
+  const archivePath = join(
+    inputsDir,
+    ...manifest.runtime.workspaceArchivePath.split("/"),
+  );
+  await execFileAsync("tar", ["-xzf", archivePath, "-C", destDir]);
+  return destDir;
+}
+
+/** Resolves the pinned outer task image ID for `taskId` from `manifest.tasks`. */
+function _resolvePinnedOuterTaskImageId(
+  manifest: Readonly<StageManifest>,
+  taskId: string,
+): string {
+  const parsedId = z.enum(OUTER_TASK_IDS).parse(taskId);
+  return manifest.tasks[parsedId].image.imageId;
 }
 
 /** Prepares offline Harbor `uvCacheDir` from explicit override or staged tar. */
@@ -972,35 +1115,38 @@ type RunForcedTimeoutInnerOptions = {
   workRoot: string;
   uvCacheDir?: string;
   upstream?: URL;
-  probe: { lateWrites: number };
+  probe: { beforeBytes: number; lateWrites: number };
 };
 
 /** Executes the short-deadline detached-writer outer trial inside `workRoot`. */
 async function _execForcedTimeoutControlTrial(
   options: Readonly<RunForcedTimeoutInnerOptions>,
 ): Promise<L1ControlVerdict> {
-  const outerSlot = await _firstScheduledOuterSlot(options.repoRoot);
+  const { inputsDir, manifest, repoRoot, workRoot, upstream, probe } = options;
+  const outerSlot = await _firstScheduledOuterSlot(repoRoot);
   if (outerSlot === undefined) {
     return { ok: false, reason: "staging_failed" };
   }
-  const jobsDir = join(options.workRoot, "jobs");
-  await mkdir(jobsDir, { mode: 0o700 });
-  const uvCacheDir = await _prepareOfflineHarborUvCache(
-    options.workRoot,
-    options.inputsDir,
-    options.manifest,
-    options.uvCacheDir,
-  );
-  const { inputsDir, manifest, repoRoot, upstream, probe } = options;
+  const jobsDir = join(workRoot, "jobs");
+  const [, uvCacheDir, stagedRuntime] = await Promise.all([
+    mkdir(jobsDir, { mode: 0o700 }),
+    _prepareOfflineHarborUvCache(
+      workRoot,
+      inputsDir,
+      manifest,
+      options.uvCacheDir,
+    ),
+    _extractVerifiedWorkspaceArchive(workRoot, inputsDir, manifest),
+  ]);
   const row = await runOuter({
     slot: outerSlot,
     taskDir: join(inputsDir, "tasks", outerSlot.task),
     jobs: jobsDir,
     repoRoot,
     uvCacheDir,
-    taskImage: manifest.tasks["constraints-scheduling"].image.imageId,
+    taskImage: _resolvePinnedOuterTaskImageId(manifest, outerSlot.task),
     supervisorImage: manifest.runtime.supervisorImage.imageId,
-    stagedRuntime: join(inputsDir, "runtime", "workspace"),
+    stagedRuntime,
     stagedNode: join(inputsDir, "runtime", "bin"),
     verifierReplayBundleDir: join(inputsDir, "verifier"),
     slotOptions: {
@@ -1009,7 +1155,11 @@ async function _execForcedTimeoutControlTrial(
       upstream,
     },
   });
-  return classifyForcedTimeoutControl({ row, lateWrites: probe.lateWrites });
+  return classifyForcedTimeoutControl({
+    row,
+    lateWrites: probe.lateWrites,
+    beforeBytes: probe.beforeBytes,
+  });
 }
 
 /** Runs the forced-timeout detached-writer Harbor control through real Harbor. */
@@ -1023,7 +1173,7 @@ async function _runDefaultForcedTimeoutControl(options: {
   const workRoot = await realpath(
     await mkdtemp(join(tmpdir(), "magpie-l1-timeout-")),
   );
-  const probe = { lateWrites: -1 };
+  const probe = { beforeBytes: 0, lateWrites: -1 };
   try {
     return await _execForcedTimeoutControlTrial({
       ...options,
@@ -1285,6 +1435,7 @@ type RunL1SuiteControlsOptions = {
   manifest: Readonly<StageManifest>;
   uvCacheDir?: string;
   upstream?: URL;
+  getOfflineUvEnv: () => Promise<Record<string, string>>;
   overrides?: Partial<StageL1SuiteControls>;
 };
 
@@ -1309,7 +1460,10 @@ function _resolveL1SuiteChecks(
       "Harbor adapter tests",
       overrides?.runHarborAdapterTests ??
         (() => {
-          return _runDefaultHarborAdapterTests(options.repoRoot);
+          return _runDefaultHarborAdapterTests(
+            options.repoRoot,
+            options.getOfflineUvEnv,
+          );
         }),
     ],
     [
@@ -1393,8 +1547,7 @@ async function _observeOllamaVersions(
   if (!res.ok) {
     throw new Error(`Local Ollama /api/version returned HTTP ${res.status}.`);
   }
-  const body = (await res.json()) as { version?: unknown };
-  const apiServer = z.string().regex(SEMVER_RE).parse(body.version);
+  const apiServer = parseOllamaApiVersionJson(await res.json());
   const { stdout } = await execFileAsync("ollama", ["--version"]);
   return parseOllamaVersionOutput(stdout, apiServer);
 }
@@ -1606,18 +1759,54 @@ async function _verifyHostDockerPlatform(
   return hostInfo;
 }
 
-/** Verifies host Docker platform, dependencies, tasks, and L1 controls. */
-async function _verifyAllStageAssetsAndControls(
+/** Creates a lazy, cached sterile offline `uv` env backed by staged Harbor tar. */
+function _createLazyOfflineHarborEnv(options: {
+  inputsDir: string;
+  manifest: Readonly<StageManifest>;
+  overrideUvCacheDir?: string;
+}): {
+  getEnv: () => Promise<Record<string, string>>;
+  cleanup: () => Promise<void>;
+} {
+  let stageTmpRoot: string | undefined;
+  let envPromise: Promise<Record<string, string>> | undefined;
+  return {
+    getEnv: () => {
+      if (envPromise !== undefined) {
+        return envPromise;
+      }
+      envPromise = (async () => {
+        stageTmpRoot = await realpath(
+          await mkdtemp(join(tmpdir(), "magpie-stage-uv-")),
+        );
+        await chmod(stageTmpRoot, 0o700);
+        const emptyHome = join(stageTmpRoot, "home");
+        await mkdir(emptyHome, { mode: 0o700 });
+        const uvCacheDir = await _prepareOfflineHarborUvCache(
+          stageTmpRoot,
+          options.inputsDir,
+          options.manifest,
+          options.overrideUvCacheDir,
+        );
+        return buildOfflineStageUvEnv({ emptyHome, uvCacheDir });
+      })();
+      return envPromise;
+    },
+    cleanup: async () => {
+      if (stageTmpRoot !== undefined) {
+        await rm(stageTmpRoot, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+/** Runs outer task verification and required L1 suite controls under offline uv env. */
+async function _verifyTasksAndL1Controls(
   options: Readonly<VerifyStageAssetsOptions>,
-): Promise<DockerHostInfo> {
+  inspector: Readonly<DockerStageInspector>,
+  getOfflineUvEnv: () => Promise<Record<string, string>>,
+): Promise<void> {
   const { stageOptions, repoRoot, canonicalInputs, manifest } = options;
-  const inspector =
-    stageOptions.dockerInspector ?? _createDefaultDockerInspector();
-  const hostInfo = await _verifyHostDockerPlatform(
-    inspector,
-    manifest.platform,
-  );
-  await _verifyStagedDependencies(canonicalInputs, manifest, inspector);
   const controlRunner =
     stageOptions.controlRunner ??
     ((request: Readonly<VerifierControlRequest>) => {
@@ -1632,7 +1821,8 @@ async function _verifyAllStageAssetsAndControls(
     manifest,
     inspector,
     taskVerifier:
-      stageOptions.taskVerifier ?? _createDefaultTaskVerifier(repoRoot),
+      stageOptions.taskVerifier ??
+      _createDefaultTaskVerifier(repoRoot, getOfflineUvEnv),
     controlRunner,
   });
   await _runRequiredL1SuiteControls({
@@ -1641,9 +1831,34 @@ async function _verifyAllStageAssetsAndControls(
     manifest,
     uvCacheDir: stageOptions.uvCacheDir,
     upstream: stageOptions.upstream,
+    getOfflineUvEnv,
     overrides: stageOptions.suiteControls,
   });
-  return hostInfo;
+}
+
+/** Verifies host Docker platform, dependencies, tasks, and L1 controls. */
+async function _verifyAllStageAssetsAndControls(
+  options: Readonly<VerifyStageAssetsOptions>,
+): Promise<DockerHostInfo> {
+  const { stageOptions, canonicalInputs, manifest } = options;
+  const inspector =
+    stageOptions.dockerInspector ?? _createDefaultDockerInspector();
+  const hostInfo = await _verifyHostDockerPlatform(
+    inspector,
+    manifest.platform,
+  );
+  await _verifyStagedDependencies(canonicalInputs, manifest, inspector);
+  const offlineHarbor = _createLazyOfflineHarborEnv({
+    inputsDir: canonicalInputs,
+    manifest,
+    overrideUvCacheDir: stageOptions.uvCacheDir,
+  });
+  try {
+    await _verifyTasksAndL1Controls(options, inspector, offlineHarbor.getEnv);
+    return hostInfo;
+  } finally {
+    await offlineHarbor.cleanup();
+  }
 }
 
 /**

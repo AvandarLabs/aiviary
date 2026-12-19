@@ -58,6 +58,9 @@ const IMAGE_DIGEST_RE = /^(?:[a-z0-9._/-]+@)?sha256:[0-9a-f]{64}$/;
 const MAX_SUBMISSION_BYTES = 1024 * 1024;
 const MAX_INSPECT_BUFFER_BYTES = 8 * 1024 * 1024;
 
+/** Maximum bytes retained per stdout or stderr stream from a grading container. */
+export const MAX_GRADING_STREAM_BYTES = 1024 * 1024;
+
 const SAFE_READ_FLAGS =
   constants.O_RDONLY |
   (constants.O_NOFOLLOW ?? 0) |
@@ -803,6 +806,37 @@ export async function snapshotFixture(
   });
 }
 
+/** Validates host bind path syntax for `nodeBinDirHost` (absolute, no colons/traversal). */
+function _assertSafeDockerBindPath(hostPath: string, label: string): void {
+  if (
+    hostPath === "" ||
+    hostPath.includes("\0") ||
+    hostPath.includes(":") ||
+    !isAbsolute(hostPath) ||
+    hostPath.split(/[/\\]/).includes("..")
+  ) {
+    throw new Error(
+      `${label} must be an absolute path without colons or traversal segments.`,
+    );
+  }
+}
+
+/** Builds the constant security/isolation flags for offline inner grading. */
+const GRADING_ISOLATION_FLAGS = [
+  "--network",
+  "none",
+  "--read-only",
+  "--privileged=false",
+  "--cap-drop",
+  "ALL",
+  "--security-opt",
+  "no-new-privileges:true",
+  "--user",
+  WORKER_UID_GID,
+  "--tmpfs",
+  "/tmp:rw,noexec,nosuid,nodev,mode=0700",
+] as const;
+
 /**
  * Builds the `docker run` argv array for a fresh, offline, read-only,
  * unprivileged grading container running `node --test --test-reporter=tap`.
@@ -818,6 +852,10 @@ export function buildGradingContainerArgv(
       "Grading container image must be pinned by SHA-256 digest.",
     );
   }
+  _assertSafeDockerBindPath(options.workDirHost, "workDirHost");
+  if (options.nodeBinDirHost !== undefined) {
+    _assertSafeDockerBindPath(options.nodeBinDirHost, "nodeBinDirHost");
+  }
   const nameArgs =
     options.containerName !== undefined
       ? ["--name", options.containerName]
@@ -830,18 +868,7 @@ export function buildGradingContainerArgv(
     "run",
     "--rm",
     ...nameArgs,
-    "--network",
-    "none",
-    "--read-only",
-    "--privileged=false",
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges:true",
-    "--user",
-    WORKER_UID_GID,
-    "--tmpfs",
-    "/tmp:rw,noexec,nosuid,nodev,mode=0700",
+    ...GRADING_ISOLATION_FLAGS,
     ...nodeBinArgs,
     "-v",
     `${options.workDirHost}:/work:ro`,
@@ -856,24 +883,63 @@ export function buildGradingContainerArgv(
   ];
 }
 
+/** Mutable bounded UTF-8 capture buffer preventing unbounded memory growth. */
+export type BoundedStreamBuffer = {
+  text: string;
+  bytes: number;
+  truncated: boolean;
+};
+
+/**
+ * Appends `chunk` into `target` without exceeding `maxBytes`, recording truncation.
+ *
+ * @param target Mutable bounded capture buffer.
+ * @param chunk Incoming UTF-8 byte chunk from child stdout or stderr.
+ * @param maxBytes Hard upper byte limit for retained stream content.
+ */
+export function appendBoundedStreamChunk(
+  target: BoundedStreamBuffer,
+  chunk: Buffer,
+  maxBytes: number = MAX_GRADING_STREAM_BYTES,
+): void {
+  const remaining = maxBytes - target.bytes;
+  if (remaining <= 0) {
+    if (chunk.byteLength > 0) {
+      target.truncated = true;
+    }
+    return;
+  }
+  if (chunk.byteLength > remaining) {
+    target.text += chunk.subarray(0, remaining).toString("utf8");
+    target.bytes = maxBytes;
+    target.truncated = true;
+    return;
+  }
+  target.text += chunk.toString("utf8");
+  target.bytes += chunk.byteLength;
+}
+
 type GradingStreamState = {
   timedOut: boolean;
   launcherStarted: boolean;
-  stdoutText: string;
-  stderrText: string;
+  stdout: BoundedStreamBuffer;
+  stderr: BoundedStreamBuffer;
 };
 
-/** Drains stdout/stderr from a grading container and tracks readiness sentinel. */
+/** Drains bounded stdout/stderr from a grading container and tracks readiness. */
 function _attachGradingStreams(
   child: ReturnType<typeof spawn>,
   state: GradingStreamState,
 ): void {
   child.stdout?.on("data", (chunk: Buffer) => {
-    state.stdoutText += chunk.toString("utf8");
+    appendBoundedStreamChunk(state.stdout, chunk, MAX_GRADING_STREAM_BYTES);
   });
   child.stderr?.on("data", (chunk: Buffer) => {
-    state.stderrText += chunk.toString("utf8");
-    if (state.stderrText.includes(GRADER_READY_SENTINEL)) {
+    appendBoundedStreamChunk(state.stderr, chunk, MAX_GRADING_STREAM_BYTES);
+    if (
+      !state.launcherStarted &&
+      state.stderr.text.includes(GRADER_READY_SENTINEL)
+    ) {
       state.launcherStarted = true;
     }
   });
@@ -889,8 +955,8 @@ function _spawnGradingDocker(
     const state: GradingStreamState = {
       timedOut: false,
       launcherStarted: false,
-      stdoutText: "",
-      stderrText: "",
+      stdout: { text: "", bytes: 0, truncated: false },
+      stderr: { text: "", bytes: 0, truncated: false },
     };
     const child = spawn("docker", [...argv], {
       stdio: ["ignore", "pipe", "pipe"],
@@ -917,7 +983,7 @@ function _spawnGradingDocker(
         launcherStarted: state.launcherStarted,
         timedOut: state.timedOut,
         exitCode: code,
-        tapOutput: state.stdoutText,
+        tapOutput: state.stdout.text,
       });
     });
   });
@@ -1279,6 +1345,17 @@ function _buildScopeViolationGrade(
   });
 }
 
+/** Validates optional host `nodeBinDirHost` (`MAGPIE_STAGED_NODE`) against symlinks/colons. */
+async function _validateOptionalNodeBinDir(
+  nodeBinDirHost: string | undefined,
+): Promise<string | undefined> {
+  if (nodeBinDirHost === undefined) {
+    return undefined;
+  }
+  _assertSafeDockerBindPath(nodeBinDirHost, "nodeBinDirHost");
+  return _assertCanonicalDir(nodeBinDirHost, "nodeBinDirHost");
+}
+
 /**
  * Grades a validated inner snapshot offline inside a fresh isolated grading
  * container with hidden tests introduced only there, enforcing a single 60 s
@@ -1292,6 +1369,9 @@ export async function gradeFixture(
 ): Promise<Grade> {
   const nativeRunId = options.nativeRunId ?? null;
   const nativeGradeOrTrialId = options.nativeGradeOrTrialId ?? null;
+  const validatedNodeBinDir = await _validateOptionalNodeBinDir(
+    options.nodeBinDirHost,
+  );
   const fixture = await loadFixture(options.id, options.repoRoot);
   const loaded = await _readVerifiedSnapshot(options.runDir, fixture);
   if (!loaded.ok) {
@@ -1314,7 +1394,7 @@ export async function gradeFixture(
     timeoutMs: options.timeoutMs ?? DEFAULT_GRADING_CEILING_MS,
     imageDigest: options.imageDigest,
     nodePathInContainer: options.nodePathInContainer ?? EVAL_NODE_PATH,
-    nodeBinDirHost: options.nodeBinDirHost,
+    nodeBinDirHost: validatedNodeBinDir,
   });
   return _classifyContainerResult({
     fixtureId: fixture.id,

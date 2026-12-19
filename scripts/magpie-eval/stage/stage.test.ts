@@ -20,12 +20,17 @@ import { CAMPAIGN_SCHEMA } from "../evidence/schemas.ts";
 import { hashDirectoryTree } from "../fixtures/fixtures.ts";
 import { OUTER_TASK_IDS, OUTER_TASKS } from "../schedule/schedule.ts";
 import {
+  buildOfflineStageUvEnv,
   buildOuterControlPrepCommands,
   buildOuterControlVerifierExecArgs,
   classifyForcedTimeoutControl,
   classifyVerifierControl,
+  computeLateWriteDelta,
   createForcedTimeoutClock,
+  LATE_WRITE_FILE,
   loadStageManifest,
+  parseDockerImageInspectJson,
+  parseOllamaApiVersionJson,
   parseOllamaVersionOutput,
   REQUIRED_VERIFIER_WHEELS,
   STAGE_MANIFEST_RESOLVED_SCHEMA,
@@ -946,8 +951,11 @@ describe("stage offline runtime and verifier replay", () => {
     expect(prepText).toContain("uv python install");
     expect(prepText).toContain("uv-smevals");
     expect(prepText).toContain("uv-harbor");
+    expect(prepText).toContain("pnpm@${PNPM_VERSION}");
+    expect(prepText).not.toContain("corepack");
     expect(prepText).not.toContain("/run/m2/verifier-replay/verifier/");
     expect(prepText).not.toContain('UV_CACHE_ROOT="$(uv cache dir)"');
+    expect(prepText).toContain('"platformDigest": raw["Id"]');
 
     // Verify prepare.sh rejects a NONEXISTENT --inputs directory inside this Git repository
     // BEFORE calling mkdir (so the directory is never created).
@@ -1000,7 +1008,8 @@ describe("stage offline runtime and verifier replay", () => {
         cmd === "docker" &&
         argv.includes("mkdir") &&
         argv.includes("/tests") &&
-        argv.includes("/solution")
+        argv.includes("/solution") &&
+        argv.includes("/logs/verifier")
       );
     });
     const cpTestsIdx = prepCmds.findIndex(([cmd, argv]) => {
@@ -1078,5 +1087,70 @@ describe("stage offline runtime and verifier replay", () => {
         lateWrites: 0,
       }).ok,
     ).toBe(false);
+
+    // 4. Detached writer writes under /run/m2/home (writable by UID 10001) and
+    // beforeBytes === 0 fails so the forced-timeout control never passes vacuously.
+    expect(LATE_WRITE_FILE).toBe("/run/m2/home/.magpie-l1-late-write");
+    expect(computeLateWriteDelta(0, 0)).toBe(-1);
+    expect(computeLateWriteDelta(12, 12)).toBe(0);
+    expect(computeLateWriteDelta(12, 16)).toBe(4);
+    expect(
+      classifyForcedTimeoutControl({
+        row: baseRow,
+        lateWrites: 0,
+        beforeBytes: 0,
+      }).ok,
+    ).toBe(false);
+    expect(
+      classifyForcedTimeoutControl({
+        row: baseRow,
+        lateWrites: 0,
+        beforeBytes: 12,
+      }),
+    ).toEqual({ ok: true });
+
+    // 5. Sterile offline stage uv environment never inherits ambient credentials.
+    const stageUvEnv = buildOfflineStageUvEnv({
+      emptyHome: "/tmp/empty-stage-home",
+      uvCacheDir: "/tmp/staged-harbor-uv-cache",
+    });
+    expect(stageUvEnv).toMatchObject({
+      HOME: "/tmp/empty-stage-home",
+      UV_OFFLINE: "1",
+      UV_NO_CONFIG: "1",
+      UV_PYTHON_DOWNLOADS: "never",
+      UV_CACHE_DIR: "/tmp/staged-harbor-uv-cache",
+    });
+    expect(stageUvEnv.OPENAI_API_KEY).toBeUndefined();
+
+    // 6. Zod validation for Docker inspect JSON and Ollama /api/version JSON rejects null/corrupt payloads.
+    expect(() => {
+      return parseDockerImageInspectJson("null");
+    }).toThrow();
+    expect(() => {
+      return parseDockerImageInspectJson("{corrupt");
+    }).toThrow();
+    expect(
+      parseDockerImageInspectJson(
+        JSON.stringify({
+          Id: `sha256:${"1".repeat(64)}`,
+          Os: "linux",
+          Architecture: "arm64",
+          RootFS: { Layers: [`sha256:${"a".repeat(64)}`] },
+        }),
+      ),
+    ).toEqual({
+      imageId: `sha256:${"1".repeat(64)}`,
+      digest: `sha256:${"1".repeat(64)}`,
+      platform: "linux/arm64",
+      layers: [`sha256:${"a".repeat(64)}`],
+    });
+    expect(() => {
+      return parseOllamaApiVersionJson(null);
+    }).toThrow();
+    expect(() => {
+      return parseOllamaApiVersionJson({ version: "not-semver" });
+    }).toThrow();
+    expect(parseOllamaApiVersionJson({ version: "0.40.21" })).toBe("0.40.21");
   });
 });

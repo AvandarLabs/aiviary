@@ -268,7 +268,9 @@ host:
   verified public fixture plus the validated submission bytes, and introduces
   `evals/magpie/inner/hidden/<id>.test.mjs` only inside a fresh read-only,
   `--network none`, `--cap-drop ALL`, `no-new-privileges:true`, UID `10001`
-  grading container under one `60 s` ceiling. Validates exact `node --test` TAP
+  grading container under one `60 s` ceiling (validating canonical, colon-free
+  `nodeBinDirHost` and capping stdout/stderr capture to `1 MiB` per stream).
+  Validates exact `node --test` TAP
   collection and suite counts against each fixture's expected public + hidden
   totals, distinguishing a hanging submission (measured loss: `complete: true`,
   `reward: 0`, `verifierStatus: "timeout"`, `score: 0`) from broken grader
@@ -308,10 +310,10 @@ slot per invocation:
   credentials). Stages only public
   fixture bytes, collects counters via Task 15 (`runSlot`) independently in
   parent memory, snapshots the stopped tree via Task 17 (`snapshotFixture`),
-  and parses both `run.yaml` and `grades/default/grade.yaml` even on nonzero
-  CLI exit to separate measured task losses (`complete: true`,
-  `timedPass: false`) from missing grades or incomplete execution
-  (`complete: false`).
+  and parses both `run.yaml` and `grades/default/grade.yaml` safely (catching
+  corrupt/truncated YAML after crashes) even on nonzero CLI exit to separate
+  measured task losses (`complete: true`, `timedPass: false`) from missing
+  grades or incomplete execution (`complete: false`).
 - **Grade recovery and native report (`recoverMissingInnerGrade`,
   `runNativeSmevalsReport`):** Recovers a missing grade only when `run.yaml`
   and `.magpie-snapshot/snapshot.json` remain intact using native
@@ -333,19 +335,21 @@ from strictly offline L1 verification:
   repository before creating it, then materializes only the three allowlisted
   Terminal-Bench 2.1 entries (`constraints-scheduling`,
   `log-summary-date-ranges`, `multi-source-data-merger`) by exact Harbor
-  content digest, the read-only Linux runtime (Node `26.15.0`, pnpm `10.30.3`,
-  `SKIP_SKILLS_INSTALL=1`, archived into deterministic
-  `runtime/workspace.tar.gz` so `stageInputs()` verifies the tarball SHA-256
-  without walking pnpm `node_modules` symlinks), inner and supervisor images,
-  isolated offline uv tool caches (`smevals@0.2.0`, `harbor@0.30.0`), and
-  grading-only verifier assets (filtering virtual apt packages via `apt-cache`
-  and packaging standalone Python `3.13` via `uv python install`) without
-  mounting developer checkouts, personal homes, Docker sockets, solutions, or
-  hidden inputs into worker mounts. The checked-in `stage.v1.json` ships with
-  explicit `status: "unresolved"` markers until observed hashes are generated
-  from verified local assets; `stageInputs()` never acquires network assets and
-  fails closed whenever any pin is unresolved or mismatched, while remaining
-  testable against synthetic manifests.
+  content digest, the read-only Linux runtime (Node `26.15.0`, pnpm `10.30.3`
+  installed via Node's `npm` without `corepack`, `SKIP_SKILLS_INSTALL=1`,
+  archived into deterministic `runtime/workspace.tar.gz` so `stageInputs()`
+  verifies the tarball SHA-256 without walking pnpm `node_modules` symlinks),
+  inner and supervisor images (recording `raw.Id` consistently across
+  `docker image load`), isolated offline uv tool caches (`smevals@0.2.0`,
+  `harbor@0.30.0`), and grading-only verifier assets (filtering virtual apt
+  packages via `apt-cache` and packaging standalone Python `3.13` via
+  `uv python install`) without mounting developer checkouts, personal homes,
+  Docker sockets, solutions, or hidden inputs into worker mounts. The
+  checked-in `stage.v1.json` ships with explicit `status: "unresolved"` markers
+  until observed hashes are generated from verified local assets;
+  `stageInputs()` never acquires network assets and fails closed whenever any
+  pin is unresolved or mismatched, while remaining testable against synthetic
+  manifests.
 - **Task digest verification (`verify_task.py`):** Calls
   `harbor.publisher.packager.Packager.compute_content_hash(path)` and prefixes
   the hex digest with `sha256:` exactly once, alongside unfollowed SHA-256
@@ -360,13 +364,16 @@ from strictly offline L1 verification:
   used by `uv`'s `install.sh` (`--proto =https`, `--tlsv1.2`, `--retry`, etc.)
   and routes only exact pinned URLs to SHA-256-verified local bytes under
   `/run/m2/verifier-replay/`, preserving failure statuses and rejecting every
-  uncached URL. `stageInputs()` executes all required L1 controls (inner
-  positive/negative controls, outer positive/negative controls with
-  `UV_PYTHON_DOWNLOADS=never` and `UV_NO_CONFIG=1`, `test_magpie_harbor.py`,
-  and the short-deadline forced-timeout detached-writer Harbor control asserting
-  `timeout === true`, `valid === true`, `lateWrites === 0`, and
-  `grade.complete === true`) and parses local Ollama server/client versions
-  before marking `gates.L1 = "passed"`.
+  uncached URL. `stageInputs()` executes all required L1 controls under sterile
+  offline `uv` environments backed by the staged `harbor-0.30.0.tar` cache
+  (inner positive/negative controls, outer positive/negative controls creating
+  `/tests`, `/solution`, and `/logs/verifier` with `UV_PYTHON_DOWNLOADS=never`
+  and `UV_NO_CONFIG=1`, `test_magpie_harbor.py`, and the short-deadline
+  forced-timeout detached-writer Harbor control extracting verified
+  `workspace.tar.gz`, writing under UID-10001 `/run/m2/home/`, and asserting
+  `beforeBytes > 0`, `timeout === true`, `valid === true`, `lateWrites === 0`,
+  and `grade.complete === true`) and validates Docker inspect and local Ollama
+  server/client JSON via Zod before marking `gates.L1 = "passed"`.
 - **Recovery commands for missing tasks or images:**
 
 ```sh
@@ -400,11 +407,18 @@ in-container control paths:
   logging, read-only `/opt/m2/workspace` and `/opt/m2/bin`, and `0700` tmpfs
   `/run/m2/home` owned by `10001:10001` (matching `assertContainerIsolation`
   under the `"harbor-main"` profile without blocking Harbor's
-  `Verifier.verify()` default user); a companion `forwarder` service
-  (`network_mode: "service:main"`, `user: "10002:10002"`, `read_only: true`,
-  `cap_drop: ["ALL"]`, `no-new-privileges:true`) bind-mounts the per-slot host
-  `${MAGPIE_SLOT_RELAY_DIR}` to `/run/m2/relay` and runs `forwarder.ts` via
-  `--socket /run/m2/relay/slot.sock --host 127.0.0.1 --port 11434`.
+  `Verifier.verify()` default user and never exposing `MAGPIE_RELAY_TOKEN`).
+  For Colima VM and Linux UID portability without host Unix socket mounts, a
+  `loopback` sidecar (`network_mode: "service:main"`, `user: "10002:10002"`,
+  `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges:true`) binds
+  `main`'s `127.0.0.1:11434` to an in-VM Docker volume `slot_relay` socket
+  `/run/m2/relay/slot.sock`, while `forwarder` (`user: "10002:10002"`,
+  `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges:true`,
+  `extra_hosts: ["host.docker.internal:host-gateway"]`) listens on
+  `/run/m2/relay/slot.sock` and forwards HTTP requests to the authenticated
+  host TCP relay `http://host.docker.internal:${MAGPIE_RELAY_PORT}` injecting
+  `X-Magpie-Relay-Token` from `MAGPIE_RELAY_TOKEN` (verified in constant time
+  by `startRelay()`, which returns `403` on missing or invalid tokens).
 - **Harbor `BaseAgent` adapter (`magpie_harbor.py`):** Subclasses
   `harbor.agents.base.BaseAgent` (`name() == "magpie-harbor"`,
   `version() == "0.1.0"`, keyword `arm` allowlisted to `bare-pi` or

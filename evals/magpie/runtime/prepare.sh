@@ -163,16 +163,24 @@ rsync -a --delete \
   "$INPUTS/runtime/workspace/"
 
 docker pull --platform "$PLATFORM" "$BASE_DEBIAN_IMAGE" >/dev/null
+NODE_DIST_DIR="$TMP_STAGE/node-v${NODE_VERSION}-linux-${NODE_ARCH}"
 docker run --rm --platform "$PLATFORM" \
   -e SKIP_SKILLS_INSTALL=1 \
   -v "$INPUTS/runtime:/opt/m2/runtime" \
+  -v "$NODE_DIST_DIR:/opt/m2/node-full:ro" \
   -w /opt/m2/runtime/workspace \
   "$BASE_DEBIAN_IMAGE" \
-  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null; export PATH=/opt/m2/runtime/bin:\$PATH; corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate && pnpm install --frozen-lockfile && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /opt/m2/runtime/workspace . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
+  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null; export PATH=/opt/m2/node-full/bin:\$PATH; npm install --global --prefix /tmp/pnpm-prefix \"pnpm@${PNPM_VERSION}\" >/dev/null && /tmp/pnpm-prefix/bin/pnpm install --frozen-lockfile && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /opt/m2/runtime/workspace . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
 
 # 6. Build/tag and export pinned Docker image archives (.tar) for inner, supervisor, and 3 tasks.
 docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-inner:staged"
-docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-supervisor:staged"
+mkdir -p "$TMP_STAGE/supervisor-ctx"
+cat >"$TMP_STAGE/supervisor-ctx/Dockerfile" <<EOF
+FROM ${BASE_DEBIAN_IMAGE}
+RUN install -d -o 10002 -g 10002 -m 0700 /run/m2/relay
+EOF
+docker build --platform "$PLATFORM" -t "magpie-m2-supervisor:staged" \
+  "$TMP_STAGE/supervisor-ctx" >/dev/null
 docker save -o "$INPUTS/images/inner.tar" "magpie-m2-inner:staged"
 docker save -o "$INPUTS/images/supervisor.tar" "magpie-m2-supervisor:staged"
 
@@ -234,11 +242,9 @@ def sha256_file(p: Path) -> str:
 
 def inspect_image(tag: str, archive_rel: str) -> dict:
     raw = json.loads(subprocess.check_output(["docker", "image", "inspect", "--format", "{{json .}}", tag], text=True))
-    digest = (raw.get("RepoDigests") or [None])[0]
-    platform_digest = digest.split("@")[1] if digest and "@" in digest else raw["Id"]
     return {
         "imageId": raw["Id"],
-        "platformDigest": platform_digest,
+        "platformDigest": raw["Id"],
         "archivePath": archive_rel,
         "archiveSha256": sha256_file(inputs / archive_rel),
         "layers": raw.get("RootFS", {}).get("Layers", []),
