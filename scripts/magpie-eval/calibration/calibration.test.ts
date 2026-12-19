@@ -619,9 +619,13 @@ describe("ordered prompt and tool overhead calibration", () => {
     const tokenCounts = [20, 20, 20, 21, 20, 21, 25, 30, 30];
     let chatIndex = 0;
     let tagsHits = 0;
+    const rawChatBodies: string[] = [];
     const upstream: Server = createServer(
       (req: IncomingMessage, res: ServerResponse) => {
-        req.resume();
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
         req.on("end", () => {
           if (req.url === "/api/tags") {
             tagsHits += 1;
@@ -638,6 +642,7 @@ describe("ordered prompt and tool overhead calibration", () => {
             );
             return;
           }
+          rawChatBodies.push(Buffer.concat(chunks).toString("utf8"));
           const promptTokens = tokenCounts[chatIndex++] ?? 30;
           res.writeHead(200, { "content-type": "text/event-stream" });
           res.end(
@@ -675,6 +680,32 @@ describe("ordered prompt and tool overhead calibration", () => {
       });
       expect(resources).toHaveLength(8);
       expect(chatIndex).toBe(9);
+      // Every probe in a series must use byte-identical cwd and packageDir so
+      // real BPE tokenizers produce zero random suffix drift between steps and unmodified B.
+      expect(rawChatBodies).toHaveLength(9);
+      const cwdBlocks = rawChatBodies.map((body) => {
+        const parsed = JSON.parse(body) as {
+          messages: Array<{
+            role: string;
+            content: string | Array<{ text?: string }>;
+          }>;
+        };
+        const rawContent = parsed.messages[0]?.content;
+        const sys =
+          typeof rawContent === "string"
+            ? rawContent
+            : Array.isArray(rawContent)
+              ? rawContent
+                  .map((part) => {
+                    return part.text ?? "";
+                  })
+                  .join("")
+              : "";
+        return /<cwd>\n[\s\S]*?\n<\/cwd>/.exec(sys)?.[0] ?? "";
+      });
+      expect(cwdBlocks[0]).toMatch(/<cwd>\n[\s\S]*\/app\n<\/cwd>/);
+      expect(new Set(cwdBlocks).size).toBe(1);
+      expect(rawChatBodies[7]).toBe(rawChatBodies[8]);
       // Unmodified birds/magpie-legacy/src/main.ts performs the M1 /api/tags readiness check!
       expect(tagsHits).toBeGreaterThanOrEqual(1);
       const deltas = resources.slice(1).map((r) => {

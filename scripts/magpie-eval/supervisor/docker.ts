@@ -4,17 +4,27 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   readFile,
   realpath,
   stat,
   symlink,
 } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { EVAL_CWD } from "../barePi/barePi.ts";
+import {
+  buildColimaCgroupCommand,
+  detectActiveDockerContext,
+  execColimaCgroupCommand,
+  resolveCgroupBackend,
+  resolveFullContainerId,
+} from "./cgroup.ts";
+import type { ColimaCgroupOp } from "./cgroup.ts";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -42,14 +52,26 @@ const STANDARD_HOST_TOOL_DIRS = [
   "/bin",
 ] as const;
 const GATE_FIFO_DIR = "/tmp/magpie-gates" as const;
-const FORBIDDEN_MOUNT_PATTERNS: readonly RegExp[] = [
+const ALLOWED_INNER_MOUNT_DESTINATIONS = new Set<string>([
+  "/opt/m2/workspace",
+  "/opt/m2/bin",
+  "/run/m2/relay",
+]);
+const ALLOWED_HARBOR_MAIN_MOUNT_DESTINATIONS = new Set<string>([
+  "/opt/m2/workspace",
+  "/opt/m2/bin",
+  "/logs/agent",
+  "/logs/verifier",
+  "/logs/artifacts",
+]);
+const FORBIDDEN_MOUNT_SOURCE_PATTERNS: readonly RegExp[] = [
   /docker\.sock/i,
-  /^\/Users(?:\/|$)/i,
-  /^\/home(?:\/|$)/i,
+  /^\/(?:Users|home)(?:\/[^/]+)?\/?$/i,
   /^\/root(?:\/|$)/i,
   /^\/etc(?:\/|$)/i,
   /^\/var\/run(?:\/|$)/i,
   /(?:^|\/)(?:hidden|reference|solutions?)(?:\/|$)/i,
+  /(?:^|\/)\.(?:git|ssh|aws|gnupg|docker|pi|crow|magpie|magpie-legacy|pigeon|ollama|config)(?:\/|$)/i,
 ];
 
 /** Validated mount entry reported by `docker inspect`. */
@@ -474,6 +496,25 @@ export async function loadRuntimeCompose(
 /** Isolation profile enforced by `assertContainerIsolation`. */
 export type ContainerIsolationProfile = "inner" | "harbor-main";
 
+/** Returns the first mount violating profile destinations or source rules. */
+function _findDisallowedMount(
+  mounts: readonly ContainerMount[],
+  profile: ContainerIsolationProfile,
+): ContainerMount | undefined {
+  const allowedDestinations =
+    profile === "inner"
+      ? ALLOWED_INNER_MOUNT_DESTINATIONS
+      : ALLOWED_HARBOR_MAIN_MOUNT_DESTINATIONS;
+  return mounts.find((mount) => {
+    if (!allowedDestinations.has(mount.destination)) {
+      return true;
+    }
+    return FORBIDDEN_MOUNT_SOURCE_PATTERNS.some((pattern) => {
+      return pattern.test(mount.source);
+    });
+  });
+}
+
 /** Checks that every container mount obeys the read-only and no-host-leak policy. */
 function _assertSafeContainerMounts(
   mounts: readonly ContainerMount[],
@@ -493,24 +534,18 @@ function _assertSafeContainerMounts(
   if (nodeBin !== undefined && !nodeBin.readOnly) {
     throw new Error("Task container must mount /opt/m2/bin read-only.");
   }
-  if (profile === "inner") {
-    const relaySocketMount = mounts.find((mount) => {
+  if (
+    profile === "inner" &&
+    !mounts.some((mount) => {
       return mount.destination === "/run/m2/relay";
-    });
-    if (relaySocketMount === undefined) {
-      throw new Error(
-        "Task container must mount per-slot /run/m2/relay volume.",
-      );
-    }
+    })
+  ) {
+    throw new Error("Task container must mount per-slot /run/m2/relay volume.");
   }
-  const forbidden = mounts.find((mount) => {
-    return FORBIDDEN_MOUNT_PATTERNS.some((pattern) => {
-      return pattern.test(mount.source) || pattern.test(mount.destination);
-    });
-  });
-  if (forbidden !== undefined) {
+  const disallowed = _findDisallowedMount(mounts, profile);
+  if (disallowed !== undefined) {
     throw new Error(
-      `Task container contains disallowed mount at ${forbidden.destination}.`,
+      `Task container contains disallowed mount at ${disallowed.destination}.`,
     );
   }
 }
@@ -802,6 +837,65 @@ export async function linkDockerComposePlugin(
   return linkPath;
 }
 
+/** Options for resolving the Docker-mountable temporary parent directory. */
+export type ResolveDockerMountTempRootOptions = {
+  platform?: NodeJS.Platform;
+  home?: string;
+  osTmpDir?: string;
+};
+
+/**
+ * Resolves a host temp parent directory guaranteed to be bind-mountable by
+ * Docker: on macOS (`darwin`), Colima mounts `$HOME` rather than `/var/folders`
+ * or `/tmp`, so temporary Docker bind-mount directories live under
+ * `~/.cache/avandar-magpie-docker-tmp`. On Linux, `os.tmpdir()` is used.
+ *
+ * @param options Optional platform/home/tmpdir overrides for testing.
+ * @returns Absolute parent directory path for Docker bind-mount temp dirs.
+ */
+export function resolveDockerMountTempRoot(
+  options: Readonly<ResolveDockerMountTempRootOptions> = {},
+): string {
+  const platform = options.platform ?? process.platform;
+  if (platform === "darwin") {
+    return join(
+      options.home ?? homedir(),
+      ".cache",
+      "avandar-magpie-docker-tmp",
+    );
+  }
+  return options.osTmpDir ?? tmpdir();
+}
+
+/**
+ * Creates a canonical, non-symlink temporary directory (`0o755`) under a
+ * Docker-mountable parent directory (`0o700` when created under `~/.cache`
+ * on macOS) so container UID 10001 can read mounted trees under Colima.
+ *
+ * @param prefix Leaf directory prefix passed to `mkdtemp`.
+ * @param options Optional explicit `baseDir` override for tests.
+ * @returns Canonical path to the newly created temporary directory.
+ */
+export async function createDockerMountTempDir(
+  prefix: string,
+  options: Readonly<{ baseDir?: string }> = {},
+): Promise<string> {
+  const baseDir = options.baseDir ?? resolveDockerMountTempRoot();
+  const usePrivateBase =
+    options.baseDir !== undefined || process.platform === "darwin";
+  if (usePrivateBase) {
+    await mkdir(dirname(baseDir), { recursive: true });
+    await _ensurePrivateNonSymlinkDir(baseDir);
+  }
+  const canonicalBase = await _assertCanonicalHostDir(
+    baseDir,
+    "docker mount temp base",
+  );
+  const created = await realpath(await mkdtemp(join(canonicalBase, prefix)));
+  await chmod(created, 0o755);
+  return created;
+}
+
 /**
  * Resolves the host uv-managed Python directory from an explicit override,
  * `UV_PYTHON_INSTALL_DIR`, or `uv python dir`, exposing only interpreter
@@ -954,13 +1048,10 @@ async function _execDockerControl(
 
 /** Polls worker `cgroup.procs` until empty or deadline expires. */
 async function _pollCgroupEmpty(
-  containerId: string,
-  cgroupPath: string,
+  readProcs: () => Promise<string>,
   deadlineMs: number,
 ): Promise<boolean> {
-  const procs = (
-    await _execDockerControl(containerId, ["cat", `${cgroupPath}/cgroup.procs`])
-  ).trim();
+  const procs = (await readProcs()).trim();
   if (procs === "") {
     return true;
   }
@@ -970,7 +1061,63 @@ async function _pollCgroupEmpty(
   await new Promise((resolvePromise) => {
     setTimeout(resolvePromise, 25);
   });
-  return _pollCgroupEmpty(containerId, cgroupPath, deadlineMs);
+  return _pollCgroupEmpty(readProcs, deadlineMs);
+}
+
+/** Runs one Colima host-side cgroup v2 op for `containerId` and `cgroupName`. */
+async function _runColimaCgroupOp(options: {
+  op: ColimaCgroupOp;
+  containerId: string;
+  cgroupName: string;
+  dockerContext: string;
+  containerPid?: string;
+}): Promise<string> {
+  const fullContainerId = await resolveFullContainerId(options.containerId);
+  return execColimaCgroupCommand(
+    buildColimaCgroupCommand({
+      op: options.op,
+      fullContainerId,
+      cgroupName: options.cgroupName,
+      containerPid: options.containerPid,
+      dockerContext: options.dockerContext,
+    }),
+  );
+}
+
+/** Places a gated worker PID into its worker cgroup and releases the gate FIFO. */
+async function _placeWorkerAndReleaseGate(options: {
+  containerId: string;
+  cgroupName: string;
+  pid: string;
+  gateFifoPath: string;
+}): Promise<void> {
+  const dockerContext = await detectActiveDockerContext();
+  if (resolveCgroupBackend({ dockerContext }) === "colima-host") {
+    await _runColimaCgroupOp({
+      op: "attach",
+      containerId: options.containerId,
+      cgroupName: options.cgroupName,
+      dockerContext,
+      containerPid: options.pid,
+    });
+    await _execDockerControl(options.containerId, [
+      "sh",
+      "-c",
+      'printf "go\\n" > "$1" && rm -f "$1"',
+      "magpie-gate-go",
+      options.gateFifoPath,
+    ]);
+    return;
+  }
+  await _execDockerControl(options.containerId, [
+    "sh",
+    "-c",
+    'printf "%s\\n" "$2" > "$1/cgroup.procs" && printf "go\\n" > "$3" && rm -f "$3"',
+    "magpie-cgroup-attach",
+    `/sys/fs/cgroup/${options.cgroupName}`,
+    options.pid,
+    options.gateFifoPath,
+  ]);
 }
 
 /** Attaches UTF-8 line-splitting stdout reader to a spawned worker process. */
@@ -1000,7 +1147,7 @@ function _attachStdoutLineReader(
 function _attachWorkerCgroupGate(options: {
   stderr: NodeJS.ReadableStream;
   containerId: string;
-  cgroupPath: string;
+  cgroupName: string;
   gateFifoPath: string;
   onAttachError: (pid: string) => void;
 }): void {
@@ -1016,15 +1163,12 @@ function _attachWorkerCgroupGate(options: {
       return;
     }
     attached = true;
-    void _execDockerControl(options.containerId, [
-      "sh",
-      "-c",
-      'printf "%s\\n" "$2" > "$1/cgroup.procs" && printf "go\\n" > "$3" && rm -f "$3"',
-      "magpie-cgroup-attach",
-      options.cgroupPath,
+    void _placeWorkerAndReleaseGate({
+      containerId: options.containerId,
+      cgroupName: options.cgroupName,
       pid,
-      options.gateFifoPath,
-    ]).catch(() => {
+      gateFifoPath: options.gateFifoPath,
+    }).catch(() => {
       options.onAttachError(pid);
     });
   });
@@ -1075,7 +1219,6 @@ function _awaitWorkerChildExit(
 /** Runs the gated `docker exec` child and awaits completion or spawn error. */
 function _spawnGatedWorkerProcess(
   options: Readonly<WorkerExecOptions>,
-  cgroupPath: string,
   gateFifoPath: string,
 ): Promise<{ exitCode: number | null; signal: WorkerExitSignal | null }> {
   const child = spawn(
@@ -1096,7 +1239,7 @@ function _spawnGatedWorkerProcess(
   _attachWorkerCgroupGate({
     stderr: child.stderr,
     containerId: options.containerId,
-    cgroupPath,
+    cgroupName: options.cgroupName,
     gateFifoPath,
     onAttachError: (pid) => {
       _cleanupFailedGateAttach({
@@ -1120,13 +1263,12 @@ function _execLiveWorker(
 ): WorkerExecHandle {
   _assertValidContainerId(options.containerId);
   _assertValidCgroupName(options.cgroupName);
-  const cgroupPath = `/sys/fs/cgroup/${options.cgroupName}`;
   const gateFifoPath = `${GATE_FIFO_DIR}/gate-${randomBytes(8).toString("hex")}`;
   const exitPromise = _execDockerControl(
     options.containerId,
     buildGateFifoCreateArgs(gateFifoPath),
   ).then(() => {
-    return _spawnGatedWorkerProcess(options, cgroupPath, gateFifoPath);
+    return _spawnGatedWorkerProcess(options, gateFifoPath);
   });
   return { exitPromise };
 }
@@ -1137,6 +1279,16 @@ async function _verifyLiveCgroup(
   cgroupName: string,
 ): Promise<void> {
   _assertValidCgroupName(cgroupName);
+  const dockerContext = await detectActiveDockerContext();
+  if (resolveCgroupBackend({ dockerContext }) === "colima-host") {
+    await _runColimaCgroupOp({
+      op: "verify",
+      containerId,
+      cgroupName,
+      dockerContext,
+    });
+    return;
+  }
   const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
   await _execDockerControl(containerId, [
     "sh",
@@ -1154,6 +1306,16 @@ async function _setLiveCgroupFreeze(
   value: "0" | "1",
 ): Promise<void> {
   _assertValidCgroupName(cgroupName);
+  const dockerContext = await detectActiveDockerContext();
+  if (resolveCgroupBackend({ dockerContext }) === "colima-host") {
+    await _runColimaCgroupOp({
+      op: value === "1" ? "freeze" : "unfreeze",
+      containerId,
+      cgroupName,
+      dockerContext,
+    });
+    return;
+  }
   const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
   await _execDockerControl(containerId, [
     "sh",
@@ -1165,13 +1327,12 @@ async function _setLiveCgroupFreeze(
   ]);
 }
 
-/** Kills all processes in the root-owned worker cgroup and polls until empty. */
-async function _killLiveCgroup(
+/** Kills and polls an in-container writable cgroup v2 leaf. */
+async function _killInContainerCgroup(
   containerId: string,
   cgroupName: string,
   timeoutMs: number,
 ): Promise<KillCgroupResult> {
-  _assertValidCgroupName(cgroupName);
   const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
   const output = await _execDockerControl(containerId, [
     "sh",
@@ -1191,11 +1352,40 @@ async function _killLiveCgroup(
       ).catch(() => {});
     }
   }
-  const confirmed = await _pollCgroupEmpty(
+  const confirmed = await _pollCgroupEmpty(() => {
+    return _execDockerControl(containerId, [
+      "cat",
+      `${cgroupPath}/cgroup.procs`,
+    ]);
+  }, Date.now() + timeoutMs);
+  return { confirmed };
+}
+
+/** Kills all processes in the root-owned worker cgroup and polls until empty. */
+async function _killLiveCgroup(
+  containerId: string,
+  cgroupName: string,
+  timeoutMs: number,
+): Promise<KillCgroupResult> {
+  _assertValidCgroupName(cgroupName);
+  const dockerContext = await detectActiveDockerContext();
+  if (resolveCgroupBackend({ dockerContext }) !== "colima-host") {
+    return _killInContainerCgroup(containerId, cgroupName, timeoutMs);
+  }
+  await _runColimaCgroupOp({
+    op: "kill",
     containerId,
-    cgroupPath,
-    Date.now() + timeoutMs,
-  );
+    cgroupName,
+    dockerContext,
+  });
+  const confirmed = await _pollCgroupEmpty(() => {
+    return _runColimaCgroupOp({
+      op: "read-procs",
+      containerId,
+      cgroupName,
+      dockerContext,
+    });
+  }, Date.now() + timeoutMs);
   return { confirmed };
 }
 

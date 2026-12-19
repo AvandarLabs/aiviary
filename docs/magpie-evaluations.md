@@ -175,24 +175,34 @@ prompt_tokens` and `output === completion_tokens`), keeping reasoning inside
 ## Single-slot supervisor, deadline freeze, and container layout (D9, D10)
 
 `evals/magpie/runtime/compose.yaml`, `scripts/magpie-eval/supervisor/docker.ts`,
-and `scripts/magpie-eval/supervisor/supervisor.ts` enforce external container
+`scripts/magpie-eval/supervisor/cgroup.ts`, and
+`scripts/magpie-eval/supervisor/supervisor.ts` enforce external container
 isolation, host-clock deadlines, detached descendant shutdown, and serial slot
 locking:
 
-- **Container layout (`evals/magpie/runtime/compose.yaml`, `docker.ts`):**
-  Runs the task container with `network_mode: none`, supervisor/forwarder
-  identity (`10002:10002`) distinct from the unprivileged worker identity
-  (`10001:10001`), `privileged: false`, `cap_drop: ["ALL"]`,
+- **Container layout (`evals/magpie/runtime/compose.yaml`, `docker.ts`,
+  `cgroup.ts`):** Runs the task container with `network_mode: none`,
+  supervisor/forwarder identity (`10002:10002`) distinct from the unprivileged
+  worker identity (`10001:10001`), `privileged: false`, `cap_drop: ["ALL"]`,
   `no-new-privileges:true`, read-only staged runtime mounts
   (`/opt/m2/workspace:ro`, `/opt/m2/bin:ro`), ephemeral `0700` `/run/m2/home`
   tmpfs owned by `uid=10001,gid=10001`, and a per-slot shared socket volume
   (`/run/m2/relay`, `0600` or `0660` owned by `10002:10002` and inaccessible to
-  worker UID `10001`). Host-driven `docker exec -u 0` owns
-  `/sys/fs/cgroup/magpie-worker` and places each gated worker (`-u 10001:10001`,
-  synced via a root-owned `0644` FIFO in a `0755` dir requiring no `CAP_CHOWN`)
-  into `cgroup.procs` before `exec` so UID `10001` never owns or writes its own
-  cgroup. `assertContainerIsolation()` and `loadRuntimeCompose()` reject host
-  Docker socket mounts, host home mounts, writable runtime mounts, root or
+  worker UID `10001`). On Colima contexts (where unprivileged containers mount
+  `/sys/fs/cgroup` read-only), `cgroup.ts` supervises
+  `/sys/fs/cgroup/docker/<fullId>/magpie-worker` directly on the Colima Linux
+  VM host via `colima ssh -- sudo sh -s --` (matching the gated UID-10001
+  worker's `NSpid` before releasing the gate FIFO, freezing until `frozen 1`,
+  killing via `cgroup.kill`, and verifying `cgroup.procs` empty while frozen);
+  on native Linux with delegated in-container cgroups, `docker exec -u 0`
+  manages `/sys/fs/cgroup/magpie-worker`. `createDockerMountTempDir()` places
+  temporary Docker bind-mount directories under `~/.cache/avandar-magpie-docker-tmp`
+  on macOS (Colima mounts `$HOME`, not `/var/folders` or `/tmp`) and `os.tmpdir()`
+  on Linux. `assertContainerIsolation()` enforces profile-allowlisted mount
+  destinations (`/opt/m2/workspace:ro`, `/opt/m2/bin:ro`, plus `/run/m2/relay`
+  for `inner` or `/logs/{agent,verifier,artifacts}` for `harbor-main`) and
+  rejects host Docker sockets, host home roots, personal dotfiles/bird homes,
+  `.git`, `hidden`/`reference`/`solution(s)`, writable runtime mounts, root or
   worker-UID/GID container users, capabilities, or image digest drift before
   dispatch.
 - **Machine-wide lock and residency (`acquireMachineLock`, `ensureModelResidency`):**
@@ -232,13 +242,18 @@ byte and first-request server token overhead without touching scored launchers:
   after `--append-system-prompt`) and validating every ordered resource SHA-256
   against the sealed baseline manifests.
 - **Reconciliation and equivalence (`reconcileCalibrationSeries`, `calibrate`):**
-  Applies `measureInitial()` to every probe without storing raw prompt text,
-  computes exact signed byte and server-token deltas (supporting negative
-  tokenizer-merge deltas and flagging order-dependent interactions), reconciles
-  their sum to `final - bare`, checks step 0 against `goldens/bare-pi.v1.json`
-  and step 7 against both `goldens/magpie-legacy.v1.json` and a separate
-  unmodified `magpie-legacy` run, and persists validated `Resource[]` records
-  via `saveEvidence()` without emitting any scored attempts.
+  Runs all eight cumulative steps plus the separate unmodified `magpie-legacy`
+  probe serially inside one shared temporary series root (wiping `home` and
+  `app` fresh before each probe and deleting the root in `finally`) so every
+  probe sees byte-identical `cwd` and `PI_PACKAGE_DIR` paths with zero random
+  BPE tokenizer suffix drift. Applies `measureInitial()` to every probe without
+  storing raw prompt text, computes exact signed byte and server-token deltas
+  (supporting negative tokenizer-merge deltas and flagging order-dependent
+  interactions), reconciles their sum to `final - bare`, checks step 0 against
+  `goldens/bare-pi.v1.json` and step 7 against both
+  `goldens/magpie-legacy.v1.json` and the separate unmodified `magpie-legacy`
+  run, and persists validated `Resource[]` records via `saveEvidence()` without
+  emitting any scored attempts.
 - **L2 controls (`verifyL2Controls`) and scored overhead
   (`buildPairedOverheadInputs`):** Verifies the pinned model digest, loaded
   `131072` active context after calibration, local-only routes, disposable edit
@@ -704,15 +719,15 @@ pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
 - **Resolved staging pins (`evals/magpie/runtime/stage.v1.json`):**
   - Linux runtime: `node` `26.15.0` (`sha256:7ea72b3b6a737957b57ecd06b628949cb397ce8904c39866acf0a5f57811fdc1`),
     `libatomic.so.1` (`sha256:c90c21008853899dfa102eeaa43b703c2bf41553dd56b13aac6da2803d5884b7`),
-    `workspace.tar.gz` (`sha256:86a333c46f308ae723f5592351364b6a39df318f043c5706ba28d8a90ddb60fd`).
+    `workspace.tar.gz` (`sha256:533716295ccf71608fb5c26a7a486fe797018c931618f26f90b0b10e1f7173b5`).
   - Staged images: `inner.tar` (`sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c`),
-    `supervisor.tar` (`sha256:f7872852047b4a6f4fb2ee9fa28e7db3714979b3a8124e8c0158aa8cfd940391`),
-    `constraints-scheduling.tar` (`sha256:19ac3d5c895c6872f87ce17c3797d207a88174e29c6273b44f2b5c2b3b387e25`),
-    `log-summary-date-ranges.tar` (`sha256:05e8f72b126f23bbdd4805d39dfc67f487c0eb1ba1c8099d40a0aebca464d44b`),
-    `multi-source-data-merger.tar` (`sha256:5be45dbd531a8fc0cad1fd7435c470962309157b4af1afb8ad202a704e808e22`).
+    `supervisor.tar` (`sha256:41b691979ceb191d06ba811124e626e05a6fbb448392ec0e8f991febd991fd4e`),
+    `constraints-scheduling.tar` (`sha256:618ac86ce8f2f9c1256391687c9bc280995827bc7fddd5d7f494152eb9bc76ea`),
+    `log-summary-date-ranges.tar` (`sha256:e389800c0b7605c9e97df1716bfa4cfde49400889dc65ce0bcd0702361d6d253`),
+    `multi-source-data-merger.tar` (`sha256:3b0f943dda2a9a6149a27b73d7f89af97b857ff94ff627609835432d5f11183c`).
   - Offline `uv` caches and verifier bundle: `smevals-0.2.0.tar`
-    (`sha256:0719da0de84ca023239d8b9f5b8bc39f9d1f97831d2f9dfd8c634dd379a1de0d`),
-    `harbor-0.30.0.tar` (`sha256:7bd9dcf38c73c7b3094857b79dfcf3b684a5c51ca8086a9797b490bbd77bb609`),
+    (`sha256:f0883f6d71e96604082a2eaf59c9ddbb2f158580e6ee8ffc559e948d0ba144e8`),
+    `harbor-0.30.0.tar` (`sha256:96eb84783e563618cac820d5785135be2cbc4cca290f1294afcd05ea35112cb1`),
     `uv 0.9.5` `install.sh` (`sha256:8402ab80d2ef54d7044a71ea4e4e1e8db3b20c87c7bffbc30bff59f1e80ebbd5`),
     `uv-aarch64-unknown-linux-gnu.tar.gz` (`sha256:9db0c2f6683099f86bfeea47f4134e915f382512278de95b2a0e625957594ff3`),
     `python-3.13.tar.gz` (`sha256:f0fe9cdc94fa460d761afde05dd344581116d54698c676c101e5a9556abc0620`),

@@ -56,6 +56,7 @@ import type { Slot } from "../schedule/schedule.ts";
 import {
   buildDefaultHostToolPath,
   createDockerDriver,
+  createDockerMountTempDir,
   resolveUvPythonInstallDir,
 } from "../supervisor/docker.ts";
 import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
@@ -1101,6 +1102,8 @@ export function classifyForcedTimeoutControl(
 async function _readLateWriteBytes(containerId: string): Promise<number> {
   const { stdout } = await execFileAsync("docker", [
     "exec",
+    "-u",
+    "10001:10001",
     containerId,
     "sh",
     "-c",
@@ -1141,6 +1144,8 @@ function _createDetachedWriterControlDriver(
       probe.lateWrites = computeLateWriteDelta(beforeBytes, afterBytes);
       await execFileAsync("docker", [
         "exec",
+        "-u",
+        "10001:10001",
         containerId,
         "rm",
         "-f",
@@ -1347,9 +1352,7 @@ async function _runDefaultForcedTimeoutControl(options: {
   dockerHost?: string;
   dockerComposePluginPath?: string;
 }): Promise<L1ControlVerdict> {
-  const workRoot = await realpath(
-    await mkdtemp(join(tmpdir(), "magpie-l1-timeout-")),
-  );
+  const workRoot = await createDockerMountTempDir("magpie-l1-timeout-");
   const probe = { beforeBytes: 0, lateWrites: -1 };
   try {
     return await _execForcedTimeoutControlTrial({

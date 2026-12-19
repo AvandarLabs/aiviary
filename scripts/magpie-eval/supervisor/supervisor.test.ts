@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EXECUTION_SCHEMA } from "../evidence/schemas.ts";
 import { buildSchedule } from "../schedule/schedule.ts";
+import { buildColimaCgroupCommand, resolveCgroupBackend } from "./cgroup.ts";
 import {
   assertContainerIsolation,
   buildAttachErrorFifoCleanupArgv,
@@ -27,12 +28,14 @@ import {
   buildDockerControlArgv,
   buildGateFifoCreateArgs,
   buildWorkerExecArgv,
+  createDockerMountTempDir,
   linkDockerComposePlugin,
   loadRuntimeCompose,
   parseDockerComposePluginPathJson,
   parseWorkerPidFromStderr,
   resolveDockerComposePluginPath,
   resolveDockerHost,
+  resolveDockerMountTempRoot,
   resolveUvPythonInstallDir,
   SUPERVISOR_UID_GID,
   WORKER_UID_GID,
@@ -1300,5 +1303,225 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
       await lock.release();
       await upstream.close();
     }
+  });
+
+  it("places Docker bind-mount temp dirs under ~/.cache on darwin and tmpdir on linux, rejecting symlinks", async () => {
+    expect(
+      resolveDockerMountTempRoot({
+        platform: "darwin",
+        home: "/Users/example",
+        osTmpDir: "/var/folders/xx/yy/T",
+      }),
+    ).toBe("/Users/example/.cache/avandar-magpie-docker-tmp");
+    expect(
+      resolveDockerMountTempRoot({
+        platform: "linux",
+        home: "/home/example",
+        osTmpDir: "/tmp",
+      }),
+    ).toBe("/tmp");
+
+    const fakeBase = join(tempRoot, "docker-mount-base");
+    const created = await createDockerMountTempDir("magpie-test-", {
+      baseDir: fakeBase,
+    });
+    try {
+      const baseStat = await lstat(fakeBase);
+      const dirStat = await lstat(created);
+      expect(baseStat.mode & 0o777).toBe(0o700);
+      expect(dirStat.isDirectory()).toBe(true);
+      expect(dirStat.isSymbolicLink()).toBe(false);
+      expect(dirStat.mode & 0o777).toBe(0o755);
+      expect(created).toBe(await realpath(created));
+    } finally {
+      await rm(created, { recursive: true, force: true });
+    }
+
+    const linkedBase = join(tempRoot, "docker-mount-linked-base");
+    await symlink(fakeBase, linkedBase);
+    await expect(
+      createDockerMountTempDir("magpie-test-", { baseDir: linkedBase }),
+    ).rejects.toThrow(/symlink|directory/i);
+  });
+
+  it("allows Colima staged runtime and Harbor log mounts under /Users while rejecting home roots, dotfiles, and extra destinations", () => {
+    const base = _validContainerInspection();
+    const colimaHarbor: ContainerInspection = {
+      ...base,
+      user: "",
+      capDrop: [],
+      capAdd: [],
+      mounts: [
+        {
+          source: "/Users/example/.cache/avandar-magpie-docker-tmp/ws",
+          destination: "/opt/m2/workspace",
+          readOnly: true,
+        },
+        {
+          source: "/Users/example/.local/state/aiviary/m2/inputs/runtime/bin",
+          destination: "/opt/m2/bin",
+          readOnly: true,
+        },
+        {
+          source: "/Users/example/.cache/avandar-magpie-docker-tmp/jobs/agent",
+          destination: "/logs/agent",
+          readOnly: false,
+        },
+        {
+          source:
+            "/Users/example/.cache/avandar-magpie-docker-tmp/jobs/verifier",
+          destination: "/logs/verifier",
+          readOnly: false,
+        },
+        {
+          source:
+            "/Users/example/.cache/avandar-magpie-docker-tmp/jobs/artifacts",
+          destination: "/logs/artifacts",
+          readOnly: false,
+        },
+      ],
+    };
+    expect(() => {
+      assertContainerIsolation(colimaHarbor, undefined, {
+        profile: "harbor-main",
+      });
+    }).not.toThrow();
+
+    // Reject personal home root, personal dotdirs/bird homes, git repos, and unallowlisted destinations.
+    const badSources = [
+      "/Users/example",
+      "/Users/example/",
+      "/home/example",
+      "/Users/example/.ssh",
+      "/Users/example/.magpie/sessions",
+      "/Users/example/.pi/agent",
+      "/Users/example/src/repo/.git",
+      "/Users/example/tasks/solution",
+    ];
+    for (const source of badSources) {
+      expect(() => {
+        assertContainerIsolation(
+          {
+            ...colimaHarbor,
+            mounts: [
+              { ...colimaHarbor.mounts[0]!, source },
+              ...colimaHarbor.mounts.slice(1),
+            ],
+          },
+          undefined,
+          { profile: "harbor-main" },
+        );
+      }, `expected rejection for source ${source}`).toThrow();
+    }
+
+    // Reject unallowlisted destinations (e.g. /tests on harbor-main, /logs/agent on inner).
+    expect(() => {
+      assertContainerIsolation(
+        {
+          ...colimaHarbor,
+          mounts: [
+            ...colimaHarbor.mounts,
+            {
+              source: "/Users/example/.cache/avandar-magpie-docker-tmp/extra",
+              destination: "/tests",
+              readOnly: true,
+            },
+          ],
+        },
+        undefined,
+        { profile: "harbor-main" },
+      );
+    }).toThrow();
+    expect(() => {
+      assertContainerIsolation({
+        ...base,
+        mounts: [
+          ...base.mounts,
+          {
+            source: "/var/lib/m2/logs",
+            destination: "/logs/agent",
+            readOnly: false,
+          },
+        ],
+      });
+    }).toThrow();
+  });
+
+  it("builds validated Colima host-side cgroup v2 commands for verify, attach, freeze, kill, and unfreeze", () => {
+    const fullId = "a".repeat(64);
+    expect(resolveCgroupBackend({ dockerContext: "colima" })).toBe(
+      "colima-host",
+    );
+    expect(resolveCgroupBackend({ dockerContext: "colima-custom" })).toBe(
+      "colima-host",
+    );
+    expect(resolveCgroupBackend({ dockerContext: "default" })).toBe(
+      "in-container",
+    );
+
+    const verifyCmd = buildColimaCgroupCommand({
+      op: "verify",
+      fullContainerId: fullId,
+      cgroupName: "magpie-worker",
+    });
+    expect(verifyCmd.argv).toEqual([
+      "ssh",
+      "--",
+      "sudo",
+      "sh",
+      "-s",
+      "--",
+      fullId,
+      "magpie-worker",
+    ]);
+    expect(verifyCmd.script).toContain("cgroup.freeze");
+    expect(verifyCmd.script).toContain("cgroup.kill");
+
+    const attachCmd = buildColimaCgroupCommand({
+      op: "attach",
+      fullContainerId: fullId,
+      cgroupName: "magpie-worker",
+      containerPid: "42",
+      dockerContext: "colima-gpu",
+    });
+    expect(attachCmd.argv.slice(0, 4)).toEqual([
+      "ssh",
+      "--profile",
+      "gpu",
+      "--",
+    ]);
+    expect(attachCmd.argv.at(-1)).toBe("42");
+    expect(attachCmd.script).toContain("NSpid:");
+    expect(attachCmd.script).toContain("10001");
+
+    const freezeCmd = buildColimaCgroupCommand({
+      op: "freeze",
+      fullContainerId: fullId,
+      cgroupName: "magpie-worker",
+    });
+    expect(freezeCmd.script).toContain("frozen 1");
+
+    const unfreezeCmd = buildColimaCgroupCommand({
+      op: "unfreeze",
+      fullContainerId: fullId,
+      cgroupName: "magpie-worker",
+    });
+    expect(unfreezeCmd.script).toContain("cgroup.procs");
+
+    expect(() => {
+      buildColimaCgroupCommand({
+        op: "verify",
+        fullContainerId: "short-id",
+        cgroupName: "magpie-worker",
+      });
+    }).toThrow(/container/i);
+    expect(() => {
+      buildColimaCgroupCommand({
+        op: "attach",
+        fullContainerId: fullId,
+        cgroupName: "magpie-worker",
+        containerPid: "42;rm -rf /",
+      });
+    }).toThrow(/PID/i);
   });
 });

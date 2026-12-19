@@ -1440,6 +1440,7 @@ type RunOneDefaultProbeOptions = {
   root: string;
   upstream: URL;
   legacyBrandJson: string;
+  seriesRoot?: string;
   execProbe?: DefaultCalibrationProbeExecutor;
 };
 
@@ -1474,16 +1475,20 @@ function _buildDefaultProbeObservation(options: {
   };
 }
 
-/** Allocates a fresh private temporary workspace for one real calibration probe. */
-async function _createProbeWorkspace(): Promise<LocalProbeWorkspace> {
-  const probeDir = await realpath(
-    await mkdtemp(join(tmpdir(), "magpie-cal-probe-")),
-  );
-  const homeDir = join(probeDir, "home");
-  const cwd = join(probeDir, "app");
+/** Wipes and recreates fresh `home`/`app` subdirs inside shared `seriesRoot`. */
+async function _prepareFreshProbeWorkspace(
+  seriesRoot: string,
+): Promise<LocalProbeWorkspace> {
+  const homeDir = join(seriesRoot, "home");
+  const cwd = join(seriesRoot, "app");
+  await Promise.all([
+    rm(homeDir, { recursive: true, force: true }),
+    rm(cwd, { recursive: true, force: true }),
+    rm(join(seriesRoot, "observe.jsonl"), { force: true }),
+  ]);
   await mkdir(cwd, { recursive: true, mode: 0o700 });
   return {
-    probeDir,
+    probeDir: seriesRoot,
     homeDir,
     cwd,
     packageDir: join(homeDir, "launch", "package"),
@@ -1515,7 +1520,7 @@ function _executeProbeAgainstRelay(
   });
 }
 
-/** Tears down relay and temporary probe workspace safely on exit or error. */
+/** Tears down relay and clears per-probe state inside the shared series root. */
 async function _closeDefaultProbeResources(
   relay: Awaited<ReturnType<typeof startRelay>> | undefined,
   workspace: Readonly<LocalProbeWorkspace> | undefined,
@@ -1524,7 +1529,11 @@ async function _closeDefaultProbeResources(
     await relay.close();
   }
   if (workspace !== undefined) {
-    await rm(workspace.probeDir, { recursive: true, force: true });
+    await Promise.all([
+      rm(workspace.homeDir, { recursive: true, force: true }),
+      rm(workspace.cwd, { recursive: true, force: true }),
+      rm(join(workspace.probeDir, "observe.jsonl"), { force: true }),
+    ]);
   }
 }
 
@@ -1532,12 +1541,14 @@ async function _closeDefaultProbeResources(
 async function _runOneDefaultProbe(
   options: Readonly<RunOneDefaultProbeOptions>,
 ): Promise<CalibrationProbeObservation> {
-  const { probe, manifest, root, upstream, execProbe } = options;
+  const { probe, manifest, root, upstream, execProbe, seriesRoot } = options;
   let workspace: LocalProbeWorkspace | undefined;
   let relay: Awaited<ReturnType<typeof startRelay>> | undefined;
   try {
     workspace =
-      execProbe === undefined ? await _createProbeWorkspace() : undefined;
+      execProbe === undefined && seriesRoot !== undefined
+        ? await _prepareFreshProbeWorkspace(seriesRoot)
+        : undefined;
     const meter = createMeter(probe.arm, {
       packageDir: workspace?.packageDir,
       cwd: workspace?.cwd,
@@ -1574,13 +1585,18 @@ async function _runOneDefaultProbe(
   }
 }
 
+type DefaultProbeRunnerHandle = {
+  runProbe: CalibrationProbeRunner;
+  dispose: () => Promise<void>;
+};
+
 /** Creates the default probe runner wired directly through `startRelay` and `createMeter`. */
 async function _createDefaultProbeRunner(options: {
   manifest: Readonly<CalibrationManifest>;
   root: string;
   upstream: URL;
   execProbe?: DefaultCalibrationProbeExecutor;
-}): Promise<CalibrationProbeRunner> {
+}): Promise<DefaultProbeRunnerHandle> {
   const realRoot = await realpath(options.root);
   const legacySlice = await _readJsonNoFollow(
     join(realRoot, "birds", "magpie-legacy", "baseline.v1.json"),
@@ -1588,16 +1604,51 @@ async function _createDefaultProbeRunner(options: {
     "birds/magpie-legacy/baseline.v1.json",
   );
   const legacyBrandJson = legacySlice.controlledEnv["AIVIARY_BRAND"] ?? "";
-  return (probe) => {
-    return _runOneDefaultProbe({
-      probe,
-      manifest: options.manifest,
-      root: realRoot,
-      upstream: options.upstream,
-      legacyBrandJson,
-      execProbe: options.execProbe,
-    });
+  const seriesRoot =
+    options.execProbe === undefined
+      ? await realpath(await mkdtemp(join(tmpdir(), "magpie-cal-probe-")))
+      : undefined;
+  return {
+    runProbe: (probe) => {
+      return _runOneDefaultProbe({
+        probe,
+        manifest: options.manifest,
+        root: realRoot,
+        upstream: options.upstream,
+        legacyBrandJson,
+        seriesRoot,
+        execProbe: options.execProbe,
+      });
+    },
+    dispose: async () => {
+      if (seriesRoot !== undefined) {
+        await rm(seriesRoot, { recursive: true, force: true });
+      }
+    },
   };
+}
+
+/** Runs the 8 cumulative calibration steps plus separate unmodified B probe. */
+async function _collectCalibrationObservations(
+  manifest: Readonly<CalibrationManifest>,
+  runProbe: CalibrationProbeRunner,
+): Promise<{
+  stepObservations: CalibrationProbeObservation[];
+  unmodifiedLegacy: CalibrationProbeObservation;
+}> {
+  const stepObservations = await manifest.steps.reduce<
+    Promise<CalibrationProbeObservation[]>
+  >(async (previousPromise, stepSpec) => {
+    const collected = await previousPromise;
+    return [...collected, await runProbe(stepSpec)];
+  }, Promise.resolve([]));
+  const unmodifiedLegacy = await runProbe({
+    label: "unmodified-legacy",
+    arm: "magpie-legacy",
+    wrapperArgv: buildArmArgv("magpie-legacy") as ArgvToken[],
+    childArgv: buildCalibrationChildArgv("addendum"),
+  });
+  return { stepObservations, unmodifiedLegacy };
 }
 
 /**
@@ -1615,48 +1666,44 @@ export async function calibrate(
 ): Promise<Resource[]> {
   const root = options.root ?? DEFAULT_REPO_ROOT;
   const manifest = await loadCalibrationManifest(root);
-  const runProbe =
-    options.runProbe ??
-    (await _createDefaultProbeRunner({
+  const defaultHandle =
+    options.runProbe === undefined
+      ? await _createDefaultProbeRunner({
+          manifest,
+          root,
+          upstream: options.upstream ?? DEFAULT_CALIBRATION_UPSTREAM,
+          execProbe: options.execProbe,
+        })
+      : undefined;
+  try {
+    const runProbe = options.runProbe ?? defaultHandle!.runProbe;
+    const { stepObservations, unmodifiedLegacy } =
+      await _collectCalibrationObservations(manifest, runProbe);
+    const reconciled = reconcileCalibrationSeries({
       manifest,
+      steps: stepObservations,
+      unmodifiedLegacy,
       root,
-      upstream: options.upstream ?? DEFAULT_CALIBRATION_UPSTREAM,
-      execProbe: options.execProbe,
-    }));
-  const stepObservations = await manifest.steps.reduce<
-    Promise<CalibrationProbeObservation[]>
-  >(async (previousPromise, stepSpec) => {
-    const collected = await previousPromise;
-    return [...collected, await runProbe(stepSpec)];
-  }, Promise.resolve([]));
-  const unmodifiedLegacy = await runProbe({
-    label: "unmodified-legacy",
-    arm: "magpie-legacy",
-    wrapperArgv: buildArmArgv("magpie-legacy") as ArgvToken[],
-    childArgv: buildCalibrationChildArgv("addendum"),
-  });
-  const reconciled = reconcileCalibrationSeries({
-    manifest,
-    steps: stepObservations,
-    unmodifiedLegacy,
-    root,
-  });
-  const resolvedL2Controls =
-    options.collectL2Controls !== undefined
-      ? await options.collectL2Controls()
-      : options.l2Controls;
-  if (resolvedL2Controls !== undefined) {
-    verifyL2Controls(resolvedL2Controls, manifest);
-  }
-  if (options.persist !== false) {
-    await _persistCalibrationEvidence({
-      out,
-      manifest,
-      reconciled,
-      l2Controls: resolvedL2Controls,
     });
+    const resolvedL2Controls =
+      options.collectL2Controls !== undefined
+        ? await options.collectL2Controls()
+        : options.l2Controls;
+    if (resolvedL2Controls !== undefined) {
+      verifyL2Controls(resolvedL2Controls, manifest);
+    }
+    if (options.persist !== false) {
+      await _persistCalibrationEvidence({
+        out,
+        manifest,
+        reconciled,
+        l2Controls: resolvedL2Controls,
+      });
+    }
+    return reconciled.resources;
+  } finally {
+    await defaultHandle?.dispose();
   }
-  return reconciled.resources;
 }
 
 export {

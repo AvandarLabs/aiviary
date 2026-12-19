@@ -6,7 +6,6 @@ import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
   open,
   readdir,
   realpath,
@@ -15,7 +14,6 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -36,6 +34,7 @@ import type {
 import { INNER_VERIFIER_SECONDS } from "../schedule/schedule.ts";
 import {
   buildDockerControlArgv,
+  createDockerMountTempDir,
   WORKER_UID_GID,
 } from "../supervisor/docker.ts";
 import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
@@ -1032,10 +1031,9 @@ function _spawnGradingDocker(
 async function _stageFreshGradingWorkDir(
   invocation: Readonly<GradeContainerInvocation>,
 ): Promise<{ stageRoot: string; workDir: string }> {
-  const stageRoot = await realpath(
-    await mkdtemp(join(tmpdir(), `magpie-grade-${invocation.fixture.id}-`)),
+  const stageRoot = await createDockerMountTempDir(
+    `magpie-grade-${invocation.fixture.id}-`,
   );
-  await chmod(stageRoot, 0o755);
   const workDir = join(stageRoot, "app");
   await stagePublicFixture({
     fixture: invocation.fixture,
