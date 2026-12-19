@@ -3,6 +3,8 @@
   "extends": ["./oxlint.typescript.json"],
   "ignorePatterns": [
     "birds/magpie/vendor/read-dir-redirect.ts",
-    "birds/magpie/vendor/repetition-loop-abort.ts"
+    "birds/magpie/vendor/repetition-loop-abort.ts",
+    "birds/magpie-legacy/vendor/read-dir-redirect.ts",
+    "birds/magpie-legacy/vendor/repetition-loop-abort.ts"
   ]
 }

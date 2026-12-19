@@ -53,3 +53,30 @@ bundle with no production bypass and no real port takeover:
   reload invalidates an extension context within 250 ms, so
   `packages/core/extensions/branding.ts` clears its title-reassertion timer on
   `session_shutdown` and guards stale-context callbacks.
+
+## Frozen `magpie-legacy` bird
+
+`birds/magpie-legacy` (`@avandar/magpie-legacy`, private, bin `magpie-legacy`,
+root script `pnpm magpie-legacy`) freezes the verified isolated M1 Magpie
+implementation without importing from `birds/magpie`, seeding homes, globbing
+resources, or running Git at runtime:
+
+- **Source revision:** `6d53a52441eaafd565f6f7297b23d3a5fb84f06d` (the commit
+  immediately after the Task 6 real-CLI isolation probe passed).
+- **Exact copied inventory:** `package.json`, `tsconfig.json`,
+  `vitest.config.ts`, `SYSTEM.md`, `src/{main,main.test,brand,brand.test}.ts`,
+  `src/model/MagpieModelHelpers/{MagpieModelHelpers,MagpieModelHelpers.test}.ts`,
+  `src/model/restoreMagpieModel/{restoreMagpieModel,restoreMagpieModel.test}.ts`,
+  `extensions/magpieModelLock.ts`, and
+  `vendor/{LICENSE,read-dir-redirect.ts,repetition-loop-abort.ts}`.
+- **Preserved bytes:** `SYSTEM.md` (including its original `Magpie` wording) and
+  all three files under `vendor/` are byte-for-byte identical to the source
+  snapshot. Only command identity, presentation (`Magpie Legacy`,
+  `magpie-legacy`), diagnostics, and tests distinguish the frozen bird.
+- **Independent state and pins:** Uses `~/.magpie-legacy` and `MAGPIE_LEGACY_*`
+  (never overlapping `~/.magpie` or `MAGPIE_*`), `workspace:*` for
+  `@avandar/aiviary-core`, `@earendil-works/pi-coding-agent` `1.8.0`, and
+  `@sting8k/pi-vcc` `0.13.1`. Both `.oxfmtrc.json` and `.oxlintrc.json` mirror
+  only the two `vendor/*.ts` ignore entries. Discovered automatically by
+  `pnpm birds list --bin-dir <dir>` and verified by
+  `scripts/magpie-eval/legacyBin/legacyBin.test.ts`.

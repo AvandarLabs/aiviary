@@ -61,6 +61,18 @@ importers:
         specifier: 0.13.1
         version: 0.13.1(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1))(typebox@1.3.27)
 
+  birds/magpie-legacy:
+    dependencies:
+      '@avandar/aiviary-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@earendil-works/pi-coding-agent':
+        specifier: 1.8.0
+        version: 1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1)(zod@4.1.12)
+      '@sting8k/pi-vcc':
+        specifier: 0.13.1
+        version: 0.13.1(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.22.1))(typebox@1.3.27)
+
   packages/core:
     dependencies:
       '@earendil-works/pi-coding-agent':

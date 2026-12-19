@@ -1,0 +1,26 @@
+{
+  "name": "@avandar/magpie-legacy",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Frozen M1 offline local-model coding agent baseline.",
+  "type": "module",
+  "bin": {
+    "magpie-legacy": "src/main.ts"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "node src/main.ts",
+    "bird:link": "node ../../scripts/birds/birds.ts link magpie-legacy",
+    "bird:unlink": "node ../../scripts/birds/birds.ts unlink magpie-legacy",
+    "type-check": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@avandar/aiviary-core": "workspace:*",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@sting8k/pi-vcc": "0.13.1"
+  }
+}
