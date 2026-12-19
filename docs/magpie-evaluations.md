@@ -206,3 +206,33 @@ locking:
   before unfreezing for grading (leaving the workspace frozen and marking
   `stop_unconfirmed` if verification fails), and blocks the next slot until
   upstream drain (capped at 600 s) and meter reconciliation finish.
+
+## Ordered initial prompt and tool overhead calibration (D10)
+
+`evals/magpie/calibration.v1.json` and
+`scripts/magpie-eval/calibration/calibration.ts` measure exact per-resource
+byte and first-request server token overhead without touching scored launchers:
+
+- **Fixed incremental series (`calibration.v1.json`):** Fixes the neutral stdin
+  prompt (`Reply with OK.`, 14 UTF-8 bytes), `/app` cwd,
+  `/run/m2/home/launch/package` view, `/run/m2/home/agent/sessions/--app--`
+  fresh session path, and pinned model/context targets (`131072`). Evaluates
+  eight cumulative steps in order: `bare`, `branding`, `theme`, `model-lock`,
+  `dir-guard`, `loop-guard`, `vcc`, and `addendum`, building each direct probe
+  argv from `buildCalibrationChildArgv()` (keeping `--theme`/`--use-theme`
+  after `--append-system-prompt`) and validating every ordered resource SHA-256
+  against the sealed baseline manifests.
+- **Reconciliation and equivalence (`reconcileCalibrationSeries`, `calibrate`):**
+  Applies `measureInitial()` to every probe without storing raw prompt text,
+  computes exact signed byte and server-token deltas (supporting negative
+  tokenizer-merge deltas and flagging order-dependent interactions), reconciles
+  their sum to `final - bare`, checks step 0 against `goldens/bare-pi.v1.json`
+  and step 7 against both `goldens/magpie-legacy.v1.json` and a separate
+  unmodified `magpie-legacy` run, and persists validated `Resource[]` records
+  via `saveEvidence()` without emitting any scored attempts.
+- **L2 controls (`verifyL2Controls`) and scored overhead
+  (`buildPairedOverheadInputs`):** Verifies the pinned model digest, loaded
+  `131072` active context after calibration, local-only routes, disposable edit
+  and tool calls on both arms, and `vcc_recall` from an on-disk legacy session
+  (strictly excluded from scores). Scored attempts reuse `measureInitial()` to
+  record task bytes and paired overhead inputs separately from calibration.

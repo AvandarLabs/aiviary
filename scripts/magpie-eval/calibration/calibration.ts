@@ -1,0 +1,924 @@
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildPiTheme } from "@avandar/aiviary-core";
+import { z } from "zod";
+import {
+  buildArmArgv,
+  EVAL_CWD,
+  EVAL_HOME_DIR,
+  EVAL_PATH,
+  EVAL_WORKSPACE_ROOT,
+} from "../barePi/barePi.ts";
+import type { Arm } from "../barePi/barePi.ts";
+import {
+  assertWire,
+  canonicalizeJson,
+  OMITTED_REQUEST_FIELDS,
+  sha256Hex,
+  verifyBaseline,
+} from "../baseline/baseline.ts";
+import { readEvidence, saveEvidence } from "../evidence/evidence.ts";
+import {
+  buildAllowedWrapperArgv,
+  buildCalibrationChildArgv,
+  CALIBRATION_LABELS,
+  CALIBRATION_PROBE_LABELS,
+  getExpectedOrderedResources,
+  PINNED_PI_BIN_PATH,
+  PINNED_VCC_ENTRY_PATH,
+  RESOURCE_SCHEMA,
+} from "../evidence/schemas.ts";
+import type {
+  ArgvToken,
+  Attempt,
+  CalibrationProbeLabel,
+  ObservedCount,
+  Resource,
+} from "../evidence/schemas.ts";
+import { measureInitial } from "../meter/meter.ts";
+import type { InitialInput } from "../meter/meter.ts";
+import { SCHEDULE_MODEL } from "../schedule/schedule.ts";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const LAUNCH_ROOT = `${EVAL_HOME_DIR}/launch` as const;
+const CANONICAL_PACKAGE_DIR = `${LAUNCH_ROOT}/package` as const;
+const CANONICAL_SESSION_DIR =
+  `${EVAL_HOME_DIR}/agent/sessions/--app--` as const;
+const LEGACY_THEME_PATH =
+  `${LAUNCH_ROOT}/agent/themes/magpie-legacy.json` as const;
+const LEGACY_SYSTEM_MD_PATH =
+  `${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/SYSTEM.md` as const;
+
+/** Fixed neutral prompt passed verbatim on stdin during calibration. */
+export const CALIBRATION_NEUTRAL_INPUT = "Reply with OK." as const;
+
+/** Exact UTF-8 byte count of `CALIBRATION_NEUTRAL_INPUT`. */
+export const CALIBRATION_NEUTRAL_BYTES = 14 as const;
+
+/** Pinned local Ollama model digest verified at L2 calibration. */
+export const EXPECTED_MODEL_DIGEST =
+  "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0" as const;
+
+/** Required loaded active context size verified at L2 calibration. */
+export const EXPECTED_ACTIVE_CONTEXT = 131072 as const;
+
+const SHA256_SCHEMA = z.string().regex(SHA256_RE);
+const DIGEST_SCHEMA = z.string().regex(DIGEST_RE);
+
+const ORDERED_RESOURCE_SPEC_SCHEMA = z.strictObject({
+  order: z.number().int().min(1).max(7),
+  kind: z.enum(["extension", "system-prompt", "theme"]),
+  path: z.string().min(1),
+  sha256: SHA256_SCHEMA,
+});
+
+const CALIBRATION_STEP_SPEC_SCHEMA = z.strictObject({
+  step: z.number().int().min(0).max(7),
+  label: z.enum(CALIBRATION_PROBE_LABELS),
+  arm: z.enum(["bare-pi", "magpie-legacy"]),
+  wrapperArgv: z.array(z.string().min(1)).min(2).max(35),
+  childArgv: z.array(z.string().min(1)).min(19).max(35),
+  orderedResources: z.array(ORDERED_RESOURCE_SPEC_SCHEMA).max(7),
+});
+
+const CALIBRATION_MANIFEST_SCHEMA = z.strictObject({
+  schemaVersion: z.literal(1),
+  calibrationSpecId: SHA256_SCHEMA,
+  bareId: SHA256_SCHEMA,
+  legacyId: SHA256_SCHEMA,
+  commonId: SHA256_SCHEMA,
+  brandEnvSha256: SHA256_SCHEMA,
+  legacyVersion: z.string().min(1),
+  piBinPath: z.literal(PINNED_PI_BIN_PATH),
+  vccEntryPath: z.literal(PINNED_VCC_ENTRY_PATH),
+  neutralInput: z.literal(CALIBRATION_NEUTRAL_INPUT),
+  neutralInputBytes: z.literal(CALIBRATION_NEUTRAL_BYTES),
+  neutralInputSha256: SHA256_SCHEMA,
+  cwd: z.literal(EVAL_CWD),
+  packageDir: z.literal(CANONICAL_PACKAGE_DIR),
+  sessionDir: z.literal(CANONICAL_SESSION_DIR),
+  model: z.literal(SCHEDULE_MODEL),
+  expectedModelDigest: DIGEST_SCHEMA,
+  expectedActiveContext: z.literal(EXPECTED_ACTIVE_CONTEXT),
+  allowedLabels: z.array(z.enum(CALIBRATION_LABELS)).length(9),
+  steps: z.array(CALIBRATION_STEP_SPEC_SCHEMA).length(8),
+});
+
+/** Validated `evals/magpie/calibration.v1.json` manifest type. */
+export type CalibrationManifest = z.infer<typeof CALIBRATION_MANIFEST_SCHEMA>;
+
+/** Single incremental calibration probe specification. */
+export type CalibrationStepSpec = z.infer<typeof CALIBRATION_STEP_SPEC_SCHEMA>;
+
+/** Separate unmodified arm-B equivalence probe specification. */
+export type UnmodifiedLegacyProbeSpec = {
+  readonly label: "unmodified-legacy";
+  readonly arm: "magpie-legacy";
+  readonly wrapperArgv: ArgvToken[];
+  readonly childArgv: ArgvToken[];
+};
+
+/** Captured wire body and authoritative first-request server tokens for one probe. */
+export type CalibrationProbeObservation = {
+  label: CalibrationProbeLabel | "unmodified-legacy";
+  body: Uint8Array;
+  firstPromptTokens: ObservedCount;
+  packageDir?: string;
+  cwd?: string;
+};
+
+/** Runner callback executing one calibration probe against local Ollama. */
+export type CalibrationProbeRunner = (
+  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>,
+) => Promise<CalibrationProbeObservation>;
+
+/** Order-dependent interaction detected between consecutive calibration steps. */
+export type CalibrationInteraction = {
+  step: number;
+  label: CalibrationProbeLabel;
+  kind:
+    | "negative_token_delta"
+    | "zero_byte_token_shift"
+    | "section_interaction";
+  byteDelta: number;
+  tokenDelta: number;
+};
+
+/** L2 live-gate control verification evidence (strictly excluded from scores). */
+export type L2ControlVerification = {
+  modelDigest: string;
+  activeContext: number;
+  localRoutesOnly: boolean;
+  bareEditToolCall: { editEvents: number; callStarts: number };
+  legacyEditToolCall: { editEvents: number; callStarts: number };
+  legacyRecallVerified: boolean;
+  legacySessionOnDisk: boolean;
+};
+
+/** Options accepted by `reconcileCalibrationSeries`. */
+export type ReconcileCalibrationOptions = {
+  manifest: Readonly<CalibrationManifest>;
+  steps: readonly CalibrationProbeObservation[];
+  unmodifiedLegacy: Readonly<CalibrationProbeObservation>;
+  root?: string;
+};
+
+/** Reconciled output of the 8-step incremental calibration series. */
+export type ReconciledCalibration = {
+  resources: Resource[];
+  tokenDeltas: number[];
+  byteDeltas: number[];
+  tokenDeltaSum: number;
+  byteDeltaSum: number;
+  interactions: CalibrationInteraction[];
+  calibrationId: string;
+};
+
+/** Options accepted by `calibrate`. */
+export type CalibrateOptions = {
+  root?: string;
+  runProbe?: CalibrationProbeRunner;
+  l2Controls?: Readonly<L2ControlVerification>;
+  persist?: boolean;
+};
+
+const LEGACY_MANIFEST_SLICE_SCHEMA = z.looseObject({
+  brandEnvSha256: SHA256_SCHEMA,
+  birdPackage: z.looseObject({ version: z.string().min(1) }),
+  controlledEnv: z.record(z.string(), z.string()),
+  common: z.looseObject({
+    sharedCoreClosure: z.record(z.string(), SHA256_SCHEMA),
+  }),
+  ownedInputs: z.record(z.string(), SHA256_SCHEMA),
+  vcc: z.looseObject({
+    files: z.record(z.string(), SHA256_SCHEMA),
+  }),
+});
+
+/** Reads a non-symlink JSON file from `filePath` and validates with `schema`. */
+async function _readJsonNoFollow<T>(
+  filePath: string,
+  schema: z.ZodType<T>,
+  label: string,
+): Promise<T> {
+  const stats = await lstat(filePath);
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error(`${label} must be a regular non-symlink file.`);
+  }
+  const canonical = await realpath(filePath);
+  if (canonical !== filePath) {
+    throw new Error(`${label} traversed an unexpected symlink.`);
+  }
+  const parsed = schema.safeParse(JSON.parse(await readFile(filePath, "utf8")));
+  if (!parsed.success) {
+    throw new Error(`${label} failed schema validation.`);
+  }
+  return parsed.data;
+}
+
+/** Resolves exact pinned SHA-256 hashes for every ordered calibration resource. */
+function _buildResourceHashLookup(
+  legacyManifest: Readonly<z.infer<typeof LEGACY_MANIFEST_SLICE_SCHEMA>>,
+): Record<string, string> {
+  const rawBrand = legacyManifest.controlledEnv["AIVIARY_BRAND"];
+  if (rawBrand === undefined) {
+    throw new Error("magpie-legacy baseline is missing AIVIARY_BRAND.");
+  }
+  const brand = JSON.parse(rawBrand) as Parameters<typeof buildPiTheme>[0];
+  const themeJson = `${JSON.stringify(buildPiTheme(brand), undefined, 2)}\n`;
+  const themeSha = sha256Hex(themeJson);
+  return {
+    [`${EVAL_WORKSPACE_ROOT}/packages/core/extensions/branding.ts`]:
+      legacyManifest.common.sharedCoreClosure[
+        "packages/core/extensions/branding.ts"
+      ]!,
+    [`${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/extensions/magpieModelLock.ts`]:
+      legacyManifest.ownedInputs[
+        "birds/magpie-legacy/extensions/magpieModelLock.ts"
+      ]!,
+    [`${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/vendor/read-dir-redirect.ts`]:
+      legacyManifest.ownedInputs[
+        "birds/magpie-legacy/vendor/read-dir-redirect.ts"
+      ]!,
+    [`${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/vendor/repetition-loop-abort.ts`]:
+      legacyManifest.ownedInputs[
+        "birds/magpie-legacy/vendor/repetition-loop-abort.ts"
+      ]!,
+    [PINNED_VCC_ENTRY_PATH]: legacyManifest.vcc.files["index.ts"]!,
+    [LEGACY_SYSTEM_MD_PATH]:
+      legacyManifest.ownedInputs["birds/magpie-legacy/SYSTEM.md"]!,
+    [LEGACY_THEME_PATH]: themeSha,
+  };
+}
+
+/** Builds the 8 ordered `CalibrationStepSpec` entries from sealed templates. */
+function _buildStepSpecs(
+  hashByPath: Readonly<Record<string, string>>,
+): CalibrationStepSpec[] {
+  return CALIBRATION_PROBE_LABELS.map((label, step) => {
+    const arm: Arm = label === "bare" ? "bare-pi" : "magpie-legacy";
+    const childArgv = buildCalibrationChildArgv(label);
+    const allowedWrappers = buildAllowedWrapperArgv({
+      arm,
+      calibrationLabel: label,
+    });
+    const wrapperArgv = label === "bare" ? buildArmArgv("bare-pi") : childArgv;
+    if (
+      !allowedWrappers.some((candidate) => {
+        return canonicalizeJson(candidate) === canonicalizeJson(wrapperArgv);
+      })
+    ) {
+      throw new Error(`Calibration wrapperArgv not allowlisted for ${label}.`);
+    }
+    const orderedResources = getExpectedOrderedResources(label).map(
+      (entry, index) => {
+        const sha256 = hashByPath[entry.path];
+        if (sha256 === undefined) {
+          throw new Error(
+            `Missing pinned hash for calibration resource ${entry.path}.`,
+          );
+        }
+        return {
+          order: index + 1,
+          kind: entry.kind,
+          path: entry.path,
+          sha256,
+        };
+      },
+    );
+    return CALIBRATION_STEP_SPEC_SCHEMA.parse({
+      step,
+      label,
+      arm,
+      wrapperArgv,
+      childArgv,
+      orderedResources,
+    });
+  });
+}
+
+/**
+ * Builds the canonical `evals/magpie/calibration.v1.json` manifest from sealed
+ * baseline artifacts under `root` without writing to disk.
+ *
+ * @param root Optional repository root.
+ * @returns Deterministically populated `CalibrationManifest`.
+ */
+export async function buildCalibrationManifest(
+  root = DEFAULT_REPO_ROOT,
+): Promise<CalibrationManifest> {
+  const realRoot = await realpath(root);
+  const verified = await verifyBaseline(realRoot);
+  const legacySlice = await _readJsonNoFollow(
+    join(realRoot, "birds", "magpie-legacy", "baseline.v1.json"),
+    LEGACY_MANIFEST_SLICE_SCHEMA,
+    "birds/magpie-legacy/baseline.v1.json",
+  );
+  const hashByPath = _buildResourceHashLookup(legacySlice);
+  const steps = _buildStepSpecs(hashByPath);
+  const body = {
+    schemaVersion: 1 as const,
+    bareId: verified.bareId,
+    legacyId: verified.legacyId,
+    commonId: verified.commonId,
+    brandEnvSha256: legacySlice.brandEnvSha256,
+    legacyVersion: legacySlice.birdPackage.version,
+    piBinPath: PINNED_PI_BIN_PATH,
+    vccEntryPath: PINNED_VCC_ENTRY_PATH,
+    neutralInput: CALIBRATION_NEUTRAL_INPUT,
+    neutralInputBytes: CALIBRATION_NEUTRAL_BYTES,
+    neutralInputSha256: sha256Hex(CALIBRATION_NEUTRAL_INPUT),
+    cwd: EVAL_CWD,
+    packageDir: CANONICAL_PACKAGE_DIR,
+    sessionDir: CANONICAL_SESSION_DIR,
+    model: SCHEDULE_MODEL,
+    expectedModelDigest: EXPECTED_MODEL_DIGEST,
+    expectedActiveContext: EXPECTED_ACTIVE_CONTEXT,
+    allowedLabels: [...CALIBRATION_LABELS],
+    steps,
+  };
+  return CALIBRATION_MANIFEST_SCHEMA.parse({
+    ...body,
+    calibrationSpecId: sha256Hex(canonicalizeJson(body)),
+  });
+}
+
+/**
+ * Loads and verifies `evals/magpie/calibration.v1.json` against the sealed
+ * baseline manifests and templates, failing closed on any drift.
+ *
+ * @param root Optional repository root.
+ * @returns Verified `CalibrationManifest`.
+ */
+export async function loadCalibrationManifest(
+  root = DEFAULT_REPO_ROOT,
+): Promise<CalibrationManifest> {
+  const realRoot = await realpath(root);
+  const stored = await _readJsonNoFollow(
+    join(realRoot, "evals", "magpie", "calibration.v1.json"),
+    CALIBRATION_MANIFEST_SCHEMA,
+    "evals/magpie/calibration.v1.json",
+  );
+  const expected = await buildCalibrationManifest(realRoot);
+  if (canonicalizeJson(stored) !== canonicalizeJson(expected)) {
+    throw new Error(
+      "evals/magpie/calibration.v1.json drifted from canonical calibration contract.",
+    );
+  }
+  return stored;
+}
+
+/** Builds the deterministic `controlledEnv` object for a calibration step. */
+function _buildControlledEnv(
+  step: Readonly<CalibrationStepSpec>,
+  manifest: Readonly<CalibrationManifest>,
+): Resource["controlledEnv"] {
+  const base: Resource["controlledEnv"] = {
+    HOME: `${LAUNCH_ROOT}/home`,
+    USERPROFILE: `${LAUNCH_ROOT}/home`,
+    XDG_CONFIG_HOME: `${LAUNCH_ROOT}/xdg/config`,
+    XDG_CACHE_HOME: `${LAUNCH_ROOT}/xdg/cache`,
+    XDG_DATA_HOME: `${LAUNCH_ROOT}/xdg/data`,
+    XDG_STATE_HOME: `${LAUNCH_ROOT}/xdg/state`,
+    TMPDIR: `${LAUNCH_ROOT}/tmp`,
+    TMP: `${LAUNCH_ROOT}/tmp`,
+    TEMP: `${LAUNCH_ROOT}/tmp`,
+    PI_CODING_AGENT_DIR: `${LAUNCH_ROOT}/agent`,
+    PI_PACKAGE_DIR: CANONICAL_PACKAGE_DIR,
+    PI_OFFLINE: "1",
+    PI_SKIP_VERSION_CHECK: "1",
+    PATH: EVAL_PATH,
+    TZ: "UTC",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    TERM: "dumb",
+    NO_COLOR: "1",
+  };
+  if (step.label === "bare") {
+    return base;
+  }
+  return {
+    ...base,
+    AIVIARY_BIRD_VERSION: manifest.legacyVersion,
+    AIVIARY_BRAND_SHA256: manifest.brandEnvSha256,
+  };
+}
+
+type ValidateProbeParams = {
+  observation: Readonly<CalibrationProbeObservation>;
+  expectedLabel: CalibrationProbeLabel | "unmodified-legacy";
+  arm: Arm;
+  assertGoldenArm?: Arm;
+  root: string;
+};
+
+/** Validates one probe observation's wire request, parameters, task bytes, and tokens. */
+function _measureAndValidateProbe(options: Readonly<ValidateProbeParams>): {
+  initial: InitialInput;
+  tokens: number;
+} {
+  const { observation, expectedLabel, arm, assertGoldenArm, root } = options;
+  if (observation.label !== expectedLabel) {
+    throw new Error(
+      `Probe mismatch: expected ${expectedLabel}, got ${observation.label}.`,
+    );
+  }
+  if (observation.firstPromptTokens.status !== "observed") {
+    throw new Error(`Probe ${expectedLabel} missing firstPromptTokens.`);
+  }
+  const initial = measureInitial(observation.body, {
+    arm,
+    packageDir: observation.packageDir,
+    cwd: observation.cwd,
+  });
+  if (initial.taskBytes !== CALIBRATION_NEUTRAL_BYTES) {
+    throw new Error(
+      `Probe ${expectedLabel} taskBytes drifted (${initial.taskBytes}).`,
+    );
+  }
+  if (
+    canonicalizeJson(initial.omittedRequestFields) !==
+    canonicalizeJson([...OMITTED_REQUEST_FIELDS])
+  ) {
+    throw new Error(`Probe ${expectedLabel} omittedRequestFields drifted.`);
+  }
+  if (assertGoldenArm !== undefined) {
+    assertWire({
+      arm: assertGoldenArm,
+      request: JSON.parse(Buffer.from(observation.body).toString("utf8")),
+      packageDir: observation.packageDir,
+      cwd: observation.cwd,
+      root,
+    });
+  }
+  return { initial, tokens: observation.firstPromptTokens.value };
+}
+
+type DetectInteractionParams = {
+  step: number;
+  label: CalibrationProbeLabel;
+  prevInitial: Readonly<InitialInput>;
+  currInitial: Readonly<InitialInput>;
+  byteDelta: number;
+  tokenDelta: number;
+};
+
+/** Detects order-dependent tokenizer or section interactions between steps. */
+function _detectStepInteractions(
+  options: Readonly<DetectInteractionParams>,
+): CalibrationInteraction[] {
+  const { step, label, prevInitial, currInitial, byteDelta, tokenDelta } =
+    options;
+  const found: CalibrationInteraction[] = [];
+  if (tokenDelta < 0) {
+    found.push({
+      step,
+      label,
+      kind: "negative_token_delta",
+      byteDelta,
+      tokenDelta,
+    });
+  } else if (byteDelta === 0 && tokenDelta !== 0) {
+    found.push({
+      step,
+      label,
+      kind: "zero_byte_token_shift",
+      byteDelta,
+      tokenDelta,
+    });
+  }
+  const prevTools = prevInitial.sectionFingerprints.find((s) => {
+    return s.name === "tools";
+  });
+  const currTools = currInitial.sectionFingerprints.find((s) => {
+    return s.name === "tools";
+  });
+  const toolsSectionChanged =
+    prevTools !== undefined &&
+    currTools !== undefined &&
+    prevTools.sha256 !== currTools.sha256 &&
+    prevInitial.toolFingerprints.length !== currInitial.toolFingerprints.length;
+  if (toolsSectionChanged) {
+    found.push({
+      step,
+      label,
+      kind: "section_interaction",
+      byteDelta,
+      tokenDelta,
+    });
+  }
+  return found;
+}
+
+const CALIBRATION_EMPTY_SETS: Resource["emptySets"] = {
+  skills: [],
+  promptTemplates: [],
+  mcp: [],
+  extraPlugins: [],
+  projectInstructions: [],
+  personalInstructions: [],
+};
+
+const CALIBRATION_EFFECTIVE_PROVIDER: Resource["effectiveProvider"] = {
+  provider: "ollama",
+  api: "openai-completions",
+  baseUrl: "http://localhost:11434/v1",
+  model: "inkling-2-mini-128k",
+  maxTokensField: "max_tokens",
+  contextWindow: 131072,
+  maxTokens: 32768,
+};
+
+/** Computes the deterministic `configId` for one calibration step. */
+function _resolveStepConfigId(
+  stepSpec: Readonly<CalibrationStepSpec>,
+  manifest: Readonly<CalibrationManifest>,
+): string {
+  if (stepSpec.label === "bare") {
+    return manifest.bareId;
+  }
+  if (stepSpec.label === "addendum") {
+    return manifest.legacyId;
+  }
+  return sha256Hex(
+    canonicalizeJson({
+      commonId: manifest.commonId,
+      label: stepSpec.label,
+      childArgv: stepSpec.childArgv,
+      orderedResources: stepSpec.orderedResources,
+    }),
+  );
+}
+
+type BuildStepResourceParams = {
+  stepSpec: Readonly<CalibrationStepSpec>;
+  manifest: Readonly<CalibrationManifest>;
+  initial: Readonly<InitialInput>;
+  tokens: number;
+  byteDelta: number;
+  tokenDelta: number;
+};
+
+/** Assembles one strict `RESOURCE_SCHEMA`-validated record for a measured step. */
+function _buildStepResourceRecord(
+  options: Readonly<BuildStepResourceParams>,
+): Resource {
+  const { stepSpec, manifest, initial, tokens, byteDelta, tokenDelta } =
+    options;
+  return RESOURCE_SCHEMA.parse({
+    schemaVersion: 1,
+    arm: stepSpec.arm,
+    configId: _resolveStepConfigId(stepSpec, manifest),
+    wrapperArgv: stepSpec.wrapperArgv,
+    childArgv: stepSpec.childArgv,
+    controlledEnv: _buildControlledEnv(stepSpec, manifest),
+    orderedResources: stepSpec.orderedResources,
+    emptySets: structuredClone(CALIBRATION_EMPTY_SETS),
+    effectiveProvider: structuredClone(CALIBRATION_EFFECTIVE_PROVIDER),
+    effectiveRequestDefaults: initial.effectiveRequestDefaults,
+    omittedRequestFields: initial.omittedRequestFields,
+    toolFingerprints: initial.toolFingerprints,
+    sectionFingerprints: initial.sectionFingerprints,
+    resourceByteCounts: initial.resourceByteCounts,
+    initialServerTokens: { status: "observed", value: tokens },
+    calibrationStep: stepSpec.step,
+    calibrationLabel: stepSpec.label,
+    signedCalibrationDeltas: {
+      bytes: { status: "observed", value: byteDelta },
+      serverTokens: { status: "observed", value: tokenDelta },
+    },
+  });
+}
+
+type MeasuredProbeStep = {
+  stepSpec: CalibrationStepSpec;
+  initial: InitialInput;
+  tokens: number;
+};
+
+/** Asserts final calibration step (addendum) matches unmodified arm-B run. */
+function _assertUnmodifiedLegacyEquivalence(
+  finalStep: Readonly<MeasuredProbeStep>,
+  unmodified: Readonly<{ initial: InitialInput; tokens: number }>,
+): void {
+  if (
+    canonicalizeJson(finalStep.initial) !== canonicalizeJson(unmodified.initial)
+  ) {
+    throw new Error(
+      "Final calibration step drifted from unmodified magpie-legacy wire fingerprint.",
+    );
+  }
+  if (finalStep.tokens !== unmodified.tokens) {
+    throw new Error(
+      `Final calibration tokens (${finalStep.tokens}) disagree with unmodified B (${unmodified.tokens}).`,
+    );
+  }
+}
+
+/** Validates all 8 ordered step probes plus separate unmodified legacy equivalence. */
+function _measureAllCalibrationSteps(
+  options: Readonly<ReconcileCalibrationOptions>,
+): MeasuredProbeStep[] {
+  const {
+    manifest,
+    steps,
+    unmodifiedLegacy,
+    root = DEFAULT_REPO_ROOT,
+  } = options;
+  if (steps.length !== CALIBRATION_PROBE_LABELS.length) {
+    throw new Error(
+      `Expected ${CALIBRATION_PROBE_LABELS.length} calibration steps, got ${steps.length}.`,
+    );
+  }
+  const measured = manifest.steps.map((stepSpec, index) => {
+    const assertGoldenArm: Arm | undefined =
+      stepSpec.label === "bare"
+        ? "bare-pi"
+        : stepSpec.label === "addendum"
+          ? "magpie-legacy"
+          : undefined;
+    return {
+      stepSpec,
+      ..._measureAndValidateProbe({
+        observation: steps[index]!,
+        expectedLabel: stepSpec.label,
+        arm: stepSpec.arm,
+        assertGoldenArm,
+        root,
+      }),
+    };
+  });
+  const unmodified = _measureAndValidateProbe({
+    observation: unmodifiedLegacy,
+    expectedLabel: "unmodified-legacy",
+    arm: "magpie-legacy",
+    assertGoldenArm: "magpie-legacy",
+    root,
+  });
+  _assertUnmodifiedLegacyEquivalence(
+    measured[measured.length - 1]!,
+    unmodified,
+  );
+  return measured;
+}
+
+/** Computes signed deltas, interactions, and validated `Resource[]` from measured steps. */
+function _collectSignedStepSeries(
+  measured: readonly MeasuredProbeStep[],
+  manifest: Readonly<CalibrationManifest>,
+): {
+  resources: Resource[];
+  tokenDeltas: number[];
+  byteDeltas: number[];
+  interactions: CalibrationInteraction[];
+} {
+  const tokenDeltas: number[] = [];
+  const byteDeltas: number[] = [];
+  const interactions: CalibrationInteraction[] = [];
+  const resources = measured.map((entry, index) => {
+    const prev = index === 0 ? entry : measured[index - 1]!;
+    const byteDelta =
+      index === 0
+        ? 0
+        : entry.initial.resourceByteCounts.totalBytes -
+          prev.initial.resourceByteCounts.totalBytes;
+    const tokenDelta = index === 0 ? 0 : entry.tokens - prev.tokens;
+    if (index > 0) {
+      byteDeltas.push(byteDelta);
+      tokenDeltas.push(tokenDelta);
+      interactions.push(
+        ..._detectStepInteractions({
+          step: entry.stepSpec.step,
+          label: entry.stepSpec.label,
+          prevInitial: prev.initial,
+          currInitial: entry.initial,
+          byteDelta,
+          tokenDelta,
+        }),
+      );
+    }
+    return _buildStepResourceRecord({
+      stepSpec: entry.stepSpec,
+      manifest,
+      initial: entry.initial,
+      tokens: entry.tokens,
+      byteDelta,
+      tokenDelta,
+    });
+  });
+  return { resources, tokenDeltas, byteDeltas, interactions };
+}
+
+/**
+ * Reconciles all 8 incremental calibration steps against `manifest`, sealed
+ * wire goldens, and a separate unmodified `magpie-legacy` probe, returning
+ * strict `Resource` records, signed marginals, and detected interactions.
+ *
+ * @param options Manifest, 8 ordered step observations, unmodified B observation, and root.
+ * @returns Reconciled `Resource[]`, signed deltas, sums, interactions, and `calibrationId`.
+ */
+export function reconcileCalibrationSeries(
+  options: Readonly<ReconcileCalibrationOptions>,
+): ReconciledCalibration {
+  const measured = _measureAllCalibrationSteps(options);
+  const { resources, tokenDeltas, byteDeltas, interactions } =
+    _collectSignedStepSeries(measured, options.manifest);
+  const tokenDeltaSum = tokenDeltas.reduce((acc, value) => {
+    return acc + value;
+  }, 0);
+  const byteDeltaSum = byteDeltas.reduce((acc, value) => {
+    return acc + value;
+  }, 0);
+  const firstStep = measured[0]!;
+  const finalStep = measured[measured.length - 1]!;
+  const expectedByteSpan =
+    finalStep.initial.resourceByteCounts.totalBytes -
+    firstStep.initial.resourceByteCounts.totalBytes;
+  if (
+    tokenDeltaSum !== finalStep.tokens - firstStep.tokens ||
+    byteDeltaSum !== expectedByteSpan
+  ) {
+    throw new Error(
+      "Calibration signed deltas failed to reconcile to final minus bare.",
+    );
+  }
+  return {
+    resources,
+    tokenDeltas,
+    byteDeltas,
+    tokenDeltaSum,
+    byteDeltaSum,
+    interactions,
+    calibrationId: sha256Hex(canonicalizeJson(resources)),
+  };
+}
+
+/**
+ * Verifies the L2 live-gate control checks (pinned model digest, loaded
+ * 131072 active context, local-only routes, disposable edit + tool call on
+ * both arms, and legacy `vcc_recall` from an on-disk session).
+ *
+ * @param controls Measured L2 control outcomes (excluded from scored rows).
+ * @param manifest Verified `CalibrationManifest`.
+ */
+export function verifyL2Controls(
+  controls: Readonly<L2ControlVerification>,
+  manifest: Readonly<CalibrationManifest>,
+): void {
+  if (controls.modelDigest !== manifest.expectedModelDigest) {
+    throw new Error(
+      `L2 model digest mismatch: expected ${manifest.expectedModelDigest}, got ${controls.modelDigest}.`,
+    );
+  }
+  if (controls.activeContext !== manifest.expectedActiveContext) {
+    throw new Error(
+      `L2 active context mismatch: expected ${manifest.expectedActiveContext}, got ${controls.activeContext}.`,
+    );
+  }
+  if (!controls.localRoutesOnly) {
+    throw new Error("L2 local-only route check failed.");
+  }
+  if (
+    controls.bareEditToolCall.editEvents < 1 ||
+    controls.bareEditToolCall.callStarts < 1
+  ) {
+    throw new Error("L2 bare-pi disposable edit/tool call control failed.");
+  }
+  if (
+    controls.legacyEditToolCall.editEvents < 1 ||
+    controls.legacyEditToolCall.callStarts < 1
+  ) {
+    throw new Error(
+      "L2 magpie-legacy disposable edit/tool call control failed.",
+    );
+  }
+  if (!controls.legacyRecallVerified || !controls.legacySessionOnDisk) {
+    throw new Error(
+      "L2 magpie-legacy vcc_recall control requires a verified on-disk session.",
+    );
+  }
+}
+
+/**
+ * Builds `Attempt.pairedOverheadInputs` for a scored run using the same
+ * first-request measurement while keeping task bytes separate from calibration.
+ *
+ * @param options Scored attempt initial input, first prompt tokens, calibration resources, and arm.
+ * @returns Validated `Attempt["pairedOverheadInputs"]`.
+ */
+export function buildPairedOverheadInputs(options: {
+  initial: Readonly<InitialInput>;
+  firstPromptTokens: ObservedCount;
+  calibrationResources: readonly Resource[];
+  arm: Arm;
+}): Attempt["pairedOverheadInputs"] {
+  const targetLabel = options.arm === "bare-pi" ? "bare" : "addendum";
+  const matched = options.calibrationResources.find((resource) => {
+    return resource.calibrationLabel === targetLabel;
+  });
+  return {
+    calibrationStepBytes:
+      matched !== undefined
+        ? { status: "observed", value: matched.resourceByteCounts.totalBytes }
+        : { status: "unknown", reason: "unobserved" },
+    firstPromptTokens: options.firstPromptTokens,
+    taskBytes: options.initial.taskBytes,
+  };
+}
+
+/** Persists calibrated `resources.json` and updates `campaign.json` in `out`. */
+async function _persistCalibrationEvidence(options: {
+  out: string;
+  manifest: Readonly<CalibrationManifest>;
+  reconciled: Readonly<ReconciledCalibration>;
+  l2Controls?: Readonly<L2ControlVerification>;
+}): Promise<void> {
+  const { out, manifest, reconciled, l2Controls } = options;
+  const existing = await readEvidence(out);
+  if (existing.campaign.contractId !== manifest.commonId) {
+    throw new Error(
+      "Campaign contractId does not match verified baseline commonId.",
+    );
+  }
+  await saveEvidence({
+    out,
+    kind: "resources",
+    value: reconciled.resources,
+  });
+  await saveEvidence({
+    out,
+    kind: "campaign",
+    value: {
+      ...existing.campaign,
+      calibrationId: reconciled.calibrationId,
+      activeContext:
+        l2Controls !== undefined
+          ? l2Controls.activeContext
+          : existing.campaign.activeContext,
+      gates: {
+        ...existing.campaign.gates,
+        L2:
+          l2Controls !== undefined
+            ? ("passed" as const)
+            : existing.campaign.gates.L2,
+      },
+    },
+  });
+}
+
+/**
+ * Runs the fixed 8-step calibration probe chain plus the separate unmodified
+ * `magpie-legacy` equivalence check, validates L2 controls when supplied, and
+ * persists sanitized `resources.json` (and updated `campaign.json`) to `out`.
+ *
+ * @param out Private campaign evidence destination directory.
+ * @param options Probe runner, L2 control record, repository root, and persist flag.
+ * @returns Validated 8-element `Resource[]` array.
+ */
+export async function calibrate(
+  out: string,
+  options: Readonly<CalibrateOptions> = {},
+): Promise<Resource[]> {
+  const root = options.root ?? DEFAULT_REPO_ROOT;
+  const manifest = await loadCalibrationManifest(root);
+  if (options.runProbe === undefined) {
+    throw new Error(
+      "Calibration requires a local probe runner wired to the supervised Ollama relay.",
+    );
+  }
+  const runProbe = options.runProbe;
+  const stepObservations = await manifest.steps.reduce<
+    Promise<CalibrationProbeObservation[]>
+  >(async (previousPromise, stepSpec) => {
+    const collected = await previousPromise;
+    return [...collected, await runProbe(stepSpec)];
+  }, Promise.resolve([]));
+  const unmodifiedLegacy = await runProbe({
+    label: "unmodified-legacy",
+    arm: "magpie-legacy",
+    wrapperArgv: buildArmArgv("magpie-legacy") as ArgvToken[],
+    childArgv: buildCalibrationChildArgv("addendum"),
+  });
+  const reconciled = reconcileCalibrationSeries({
+    manifest,
+    steps: stepObservations,
+    unmodifiedLegacy,
+    root,
+  });
+  if (options.l2Controls !== undefined) {
+    verifyL2Controls(options.l2Controls, manifest);
+  }
+  if (options.persist !== false) {
+    await _persistCalibrationEvidence({
+      out,
+      manifest,
+      reconciled,
+      l2Controls: options.l2Controls,
+    });
+  }
+  return reconciled.resources;
+}
