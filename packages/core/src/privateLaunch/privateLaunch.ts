@@ -1,7 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { constants } from "node:fs";
 import {
   lstat,
   mkdir,
+  open,
   readFile,
   readlink,
   realpath,
@@ -10,6 +12,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import {
   dirname,
   isAbsolute,
@@ -437,6 +440,36 @@ function _buildViewManifest(
   };
 }
 
+/** Opens a regular UTF-8 file with `O_NOFOLLOW`, rejecting symlinks and non-files. */
+async function _readRegularManifestUtf8(filePath: string): Promise<string> {
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (error: unknown) {
+    if (_errorCode(error) === "ELOOP") {
+      throw new Error(
+        `Private package.json must not be a symlink: ${filePath}`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  try {
+    const fdStats = await handle.stat();
+    if (!fdStats.isFile()) {
+      throw new Error(
+        `Private package.json is not a regular file: ${filePath}`,
+      );
+    }
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Reads and validates the generated `piConfig.configDir` from a private view.
  *
@@ -446,19 +479,13 @@ function _buildViewManifest(
 export async function readPrivateConfigDir(
   packageDir: string,
 ): Promise<string> {
-  const cleanDir = _assertCleanAbsolutePath(packageDir, "packageDir");
-  const dirStats = await lstat(cleanDir);
-  if (dirStats.isSymbolicLink() || !dirStats.isDirectory()) {
-    throw new Error(`Private packageDir is not a real directory: ${cleanDir}`);
-  }
-  const manifestPath = join(cleanDir, "package.json");
-  const manifestStats = await lstat(manifestPath);
-  if (manifestStats.isSymbolicLink() || !manifestStats.isFile()) {
-    throw new Error(
-      `Private package.json is not a regular file: ${manifestPath}`,
-    );
-  }
-  const raw = await readFile(manifestPath, "utf8");
+  const safePackageDir = await resolveSafeDirectory({
+    path: packageDir,
+    label: "packageDir",
+    createMissing: false,
+  });
+  const manifestPath = join(safePackageDir, "package.json");
+  const raw = await _readRegularManifestUtf8(manifestPath);
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw);
@@ -569,15 +596,15 @@ async function _disposeLaunchRoot(
 export async function createPrivateLaunch(
   options: Readonly<PrivateLaunchOptions>,
 ): Promise<PrivateLaunch> {
-  const [realHome, originalManifest, configDir] = await Promise.all([
-    resolveSafeDirectory({
-      path: options.home,
-      label: "home",
-      createMissing: true,
-    }),
+  const [originalManifest, configDir] = await Promise.all([
     _readVerifiedPiManifest(options.pi),
     chooseAbsentConfigDir(options.cwd),
   ]);
+  const realHome = await resolveSafeDirectory({
+    path: options.home,
+    label: "home",
+    createMissing: true,
+  });
   const root = await _allocateLaunchRoot(realHome);
   const agentDir = join(root, "agent");
   const packageDir = join(root, "package");

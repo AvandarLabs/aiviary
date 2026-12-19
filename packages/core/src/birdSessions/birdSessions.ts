@@ -61,7 +61,7 @@ const NOFOLLOW_FLAG = constants.O_NOFOLLOW ?? 0;
 
 const SESSION_HEADER_SCHEMA = z.looseObject({
   type: z.literal("session"),
-  id: z.string().min(1),
+  id: z.string(),
   cwd: z.unknown(),
 });
 
@@ -337,6 +337,9 @@ function _parseHeaderLine(
   try {
     parsedJson = JSON.parse(line);
   } catch {
+    return undefined;
+  }
+  if (!parsedJson) {
     return undefined;
   }
   const parsed = SESSION_HEADER_SCHEMA.safeParse(parsedJson);
@@ -768,7 +771,7 @@ async function _validateEnumeratedSessions(
       return (
         typeof headerCwd === "string" &&
         headerCwd !== "" &&
-        resolve(headerCwd) === resolvedCwd
+        resolve(cwd, headerCwd) === resolvedCwd
       );
     });
     if (recent !== undefined) {

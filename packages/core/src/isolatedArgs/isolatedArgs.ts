@@ -146,7 +146,7 @@ const RESOURCE_FILE_FLAGS = new Set([
   "--prompt-template",
   "--theme",
 ]);
-const BUILTIN_THEME_NAMES = new Set(["dark", "light"]);
+const BUILTIN_THEME_NAMES = new Set(["dark", "light", "system"]);
 const EARLY_AGENT_DIR_FLAG = "--agent-dir";
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const NARROW_NO_BREAK_SPACE = "\u202F";
@@ -732,7 +732,7 @@ async function _tryResolveExistingFile(
   cwd: string,
   userHome: string,
 ): Promise<string | undefined> {
-  if (value === "" || value.includes("\0")) {
+  if (value === "" || value.includes("\0") || /^file:\/\//i.test(value)) {
     return undefined;
   }
   try {
@@ -749,10 +749,19 @@ function _assertAllowedThemeSelection(
   raw: string,
   allowedThemes: ReadonlySet<string>,
 ): void {
-  const names = raw.split("/").filter((part) => {
-    return part.length > 0;
-  });
-  if (names.length === 0 || names.length > 2) {
+  const slashIndex = raw.indexOf("/");
+  let names: string[];
+  if (slashIndex === -1) {
+    names = raw === "" ? [] : [raw];
+  } else if (raw.indexOf("/", slashIndex + 1) !== -1) {
+    names = [];
+  } else {
+    const lightTheme = raw.slice(0, slashIndex).trim();
+    const darkTheme = raw.slice(slashIndex + 1).trim();
+    names =
+      lightTheme !== "" && darkTheme !== "" ? [lightTheme, darkTheme] : [];
+  }
+  if (names.length === 0) {
     throw new Error(`Invalid --use-theme value: ${raw}`);
   }
   const disallowed = names.find((name) => {

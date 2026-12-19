@@ -484,4 +484,127 @@ describe("birdSessions", () => {
       await launch.dispose();
     }
   });
+
+  it("skips falsy JSON lines, accepts empty-string header ids, and resolves relative continue cwd against options.cwd", async () => {
+    const base = await _makeTempDir("bird-sessions-headers-");
+    const workCwd = join(base, "work");
+    const invalidCwd = join(base, "does-not-exist");
+    await mkdir(workCwd);
+    expect(workCwd).not.toBe(process.cwd());
+
+    const makeIsolatedStore = async (
+      name: string,
+      content: string,
+    ): Promise<{ home: string; filePath: string }> => {
+      const home = join(base, name);
+      const sessionDir = join(
+        home,
+        "agent",
+        "sessions",
+        encodeSessionCwd(workCwd),
+      );
+      await mkdir(sessionDir, { recursive: true });
+      const filePath = join(sessionDir, "2026-12-18_case.jsonl");
+      await writeFile(filePath, content);
+      return { home, filePath };
+    };
+
+    const falsyInvalid = `null\n${JSON.stringify({ type: "session", id: "falsy-1", cwd: invalidCwd })}\n`;
+    const falsyMulti = `false\n0\n""\n${JSON.stringify({ type: "session", id: "falsy-2", cwd: invalidCwd })}\n`;
+    const emptyIdInvalid = `${JSON.stringify({ type: "session", id: "", cwd: invalidCwd })}\n`;
+    const falsyDot = `null\n${JSON.stringify({ type: "session", id: "falsy-1", cwd: "." })}\n`;
+    const emptyIdDot = `${JSON.stringify({ type: "session", id: "", cwd: "." })}\n`;
+
+    const falsyStore = await makeIsolatedStore("home-falsy", falsyInvalid);
+    await expect(
+      resolveSessionArgs({ home: falsyStore.home, cwd: workCwd, args: ["-r"] }),
+    ).rejects.toThrow(/does not exist|cwd/i);
+    await expect(
+      resolveSessionArgs({
+        home: falsyStore.home,
+        cwd: workCwd,
+        args: ["--resume"],
+      }),
+    ).rejects.toThrow(/does not exist|cwd/i);
+    await expect(
+      resolveSessionArgs({
+        home: falsyStore.home,
+        cwd: workCwd,
+        args: ["--session-id", "falsy-1"],
+      }),
+    ).rejects.toThrow(/does not exist|cwd/i);
+
+    const falsyMultiStore = await makeIsolatedStore(
+      "home-falsy-multi",
+      falsyMulti,
+    );
+    await expect(
+      resolveSessionArgs({
+        home: falsyMultiStore.home,
+        cwd: workCwd,
+        args: ["--session-id", "falsy-2"],
+      }),
+    ).rejects.toThrow(/does not exist|cwd/i);
+
+    const emptyIdStore = await makeIsolatedStore(
+      "home-empty-id",
+      emptyIdInvalid,
+    );
+    await expect(
+      resolveSessionArgs({
+        home: emptyIdStore.home,
+        cwd: workCwd,
+        args: ["-r"],
+      }),
+    ).rejects.toThrow(/does not exist|cwd/i);
+    await expect(
+      resolveSessionArgs({
+        home: emptyIdStore.home,
+        cwd: workCwd,
+        args: ["--session-id", ""],
+      }),
+    ).rejects.toThrow(/session id/i);
+
+    const falsyDotStore = await makeIsolatedStore("home-falsy-dot", falsyDot);
+    await expect(
+      resolveSessionArgs({
+        home: falsyDotStore.home,
+        cwd: workCwd,
+        args: ["-c"],
+      }),
+    ).rejects.toThrow(/absolute/i);
+    await expect(
+      resolveSessionArgs({
+        home: falsyDotStore.home,
+        cwd: workCwd,
+        args: ["--continue"],
+      }),
+    ).rejects.toThrow(/absolute/i);
+    await expect(
+      resolveSessionArgs({
+        home: falsyDotStore.home,
+        cwd: workCwd,
+        args: ["--session-id", "falsy-1"],
+      }),
+    ).rejects.toThrow(/absolute/i);
+
+    const emptyIdDotStore = await makeIsolatedStore(
+      "home-empty-id-dot",
+      emptyIdDot,
+    );
+    await expect(
+      resolveSessionArgs({
+        home: emptyIdDotStore.home,
+        cwd: workCwd,
+        args: ["-c"],
+      }),
+    ).rejects.toThrow(/absolute/i);
+    await expect(
+      resolveSessionArgs({
+        home: emptyIdDotStore.home,
+        cwd: workCwd,
+        args: ["--continue"],
+      }),
+    ).rejects.toThrow(/absolute/i);
+  });
 });

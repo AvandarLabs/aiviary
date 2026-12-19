@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseIsolatedArgs, resolveLocalInputs } from "./isolatedArgs.ts";
 
@@ -354,6 +355,12 @@ describe("resolveLocalInputs", () => {
       ["--theme", "./themes"],
       ["--prompt-template", "./themes"],
       ["--use-theme", "unloaded-theme"],
+      ["--use-theme", "dark/"],
+      ["--use-theme", "/dark"],
+      ["--use-theme", " / "],
+      ["--use-theme", "dark/light/system"],
+      ["--use-theme", " dark "],
+      ["--use-theme", ""],
     ];
     await Promise.all(
       badCases.map(async (args) => {
@@ -363,5 +370,47 @@ describe("resolveLocalInputs", () => {
         ).rejects.toThrow();
       }),
     );
+
+    expect(
+      await resolveLocalInputs({
+        args: ["--use-theme", "system"],
+        cwd,
+        userHome,
+      }),
+    ).toEqual(["--use-theme", "system"]);
+    expect(
+      await resolveLocalInputs({
+        args: ["--use-theme", "light / dark"],
+        cwd,
+        userHome,
+      }),
+    ).toEqual(["--use-theme", "light / dark"]);
+    expect(
+      await resolveLocalInputs({
+        args: ["--use-theme", " system / dark "],
+        cwd,
+        userHome,
+      }),
+    ).toEqual(["--use-theme", " system / dark "]);
+  });
+
+  it("keeps file:// URLs as literal text for system prompt flags", async () => {
+    const cwd = await _makeTempDir("iso-args-fileurl-cwd-");
+    const userHome = await _makeTempDir("iso-args-fileurl-home-");
+    const promptFile = join(cwd, "sys.md");
+    await writeFile(promptFile, "should not resolve via file URL\n");
+    const fileUrl = pathToFileURL(promptFile).href;
+
+    const resolved = await resolveLocalInputs({
+      args: ["--system-prompt", fileUrl, "--append-system-prompt", fileUrl],
+      cwd,
+      userHome,
+    });
+    expect(resolved).toEqual([
+      "--system-prompt",
+      fileUrl,
+      "--append-system-prompt",
+      fileUrl,
+    ]);
   });
 });

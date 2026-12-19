@@ -536,6 +536,22 @@ describe("createPrivateLaunch", () => {
     const launch = await createPrivateLaunch({ home: realHome, cwd, pi });
     try {
       const configDir = await readPrivateConfigDir(launch.packageDir);
+      const aliasRoot = join(base, "alias-pkg-parent");
+      await symlink(launch.root, aliasRoot);
+      await expect(
+        readPrivateConfigDir(join(aliasRoot, "package")),
+      ).rejects.toThrow(/symlink/i);
+
+      const linkedManifestDir = join(base, "linked-manifest-pkg");
+      await mkdir(linkedManifestDir, { mode: 0o700 });
+      await symlink(
+        join(launch.packageDir, "package.json"),
+        join(linkedManifestDir, "package.json"),
+      );
+      await expect(readPrivateConfigDir(linkedManifestDir)).rejects.toThrow(
+        /symlink/i,
+      );
+
       await symlink("/nonexistent/raced", join(cwd, configDir));
       await expect(
         verifyPrivateLaunchBeforeSpawn({ launch, cwd, pi }),
@@ -543,5 +559,29 @@ describe("createPrivateLaunch", () => {
     } finally {
       await launch.dispose();
     }
+
+    const missingHomeOnBadCwd = join(base, "missing-home-bad-cwd");
+    await expect(
+      createPrivateLaunch({
+        home: missingHomeOnBadCwd,
+        cwd: join(base, "no-such-cwd"),
+        pi,
+      }),
+    ).rejects.toThrow();
+    await expect(lstat(missingHomeOnBadCwd)).rejects.toThrow();
+
+    const missingHomeOnBadPi = join(base, "missing-home-bad-pi");
+    await expect(
+      createPrivateLaunch({
+        home: missingHomeOnBadPi,
+        cwd,
+        pi: {
+          root: join(base, "no-such-pi"),
+          cliPath: join(base, "no-such-pi", "dist", "bundle", "cli.js"),
+          version: "1.8.0",
+        },
+      }),
+    ).rejects.toThrow();
+    await expect(lstat(missingHomeOnBadPi)).rejects.toThrow();
   });
 });

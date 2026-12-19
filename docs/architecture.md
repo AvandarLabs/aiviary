@@ -85,8 +85,8 @@ internal helpers in `packages/core/src/`:
   (recorded from the pnpm store distribution anchored to the lockfile's SHA-512
   tarball integrity, excluding top-level `node_modules`). Missing files, extra
   files, digest mismatches, and internal symlinks fail before spawn.
-  `runPinnedPi()` invokes the canonical `process.execPath` and verified real CLI
-  path directly with an argv array, `shell: false`, and no PATH lookup for `pi`,
+  `runPinnedPi()` (in `src/launch/launch.ts`) invokes the canonical
+  `process.execPath` and verified real CLI path directly with an argv array, `shell: false`, and no PATH lookup for `pi`,
   global install, `npx`, or caller-supplied executable override.
 - **Private package view (`src/privateLaunch/`):** `createPrivateLaunch()`
   validates the bird home against escaping `..` segments and unsafe symlink
@@ -130,8 +130,9 @@ internal helpers in `packages/core/src/`:
   strip one leading slash or backslash, replace every `/`, `\`, and `:` with
   `-`, and wrap in `--`). `resolveSessionArgs()` validates `home`, `agent/`,
   `sessions/`, and `<encoded-cwd>` without following symlinks, prepends one
-  absolute `--session-dir <home>/agent/sessions/<encoded-cwd>` (preserving
-  deliberate `--no-session`, new sessions, `-c`/`--continue`, `-r`/`--resume`,
+  absolute `--session-dir <home>/agent/sessions/<encoded-cwd>` when
+  `--no-session` is not passed (omitting `--session-dir` for deliberate
+  `--no-session`, and preserving new sessions, `-c`/`--continue`, `-r`/`--resume`,
   `--session`, `--session-id`, and `--fork`, and never auto-resuming), and
   confines explicit path-based reads (including `--export`) to the bird's
   `agent/sessions` root. It rejects `..` traversal, prefix lookalikes, symlinked
