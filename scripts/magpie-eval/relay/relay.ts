@@ -52,6 +52,9 @@ const JSON_STRING_RE = /"(?:[^"\\]|\\.)*"/y;
 const JSON_PRIMITIVE_RE =
   /true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 
+const ALLOWED_SOCKET_MODES = new Set([0o600, 0o660]);
+const IPV6_ULA_RE = /^f[cd][0-9a-f]{2}:/i;
+
 const LATER_TURN_MESSAGE_SCHEMA = z.strictObject({
   role: z.enum(["system", "user", "assistant", "tool"]),
   content: z.unknown().optional(),
@@ -59,7 +62,10 @@ const LATER_TURN_MESSAGE_SCHEMA = z.strictObject({
   tool_call_id: z.string().optional(),
   name: z.string().optional(),
   refusal: z.unknown().optional(),
+  reasoning: z.unknown().optional(),
   reasoning_content: z.unknown().optional(),
+  reasoning_text: z.unknown().optional(),
+  reasoning_details: z.unknown().optional(),
 });
 
 const LATER_TURN_TOOL_SCHEMA = z.strictObject({
@@ -127,6 +133,9 @@ export type RelayRequestEndEvent = {
   readonly error: boolean;
 };
 
+/** Permitted POSIX modes for the supervisor-owned per-slot Unix socket. */
+export type RelaySocketMode = 0o600 | 0o660;
+
 /** Configuration options for `startRelay`. */
 export type StartRelayOptions = {
   upstream: URL;
@@ -137,6 +146,7 @@ export type StartRelayOptions = {
   onRequestBytes?: (event: Readonly<RelayRequestByteEvent>) => void;
   onRequestEnd?: (event: Readonly<RelayRequestEndEvent>) => void;
   socketPath?: string;
+  socketMode?: RelaySocketMode;
   packageDir?: string;
   cwd?: string;
   root?: string;
@@ -220,7 +230,7 @@ function _isAllowedLocalIp(address: string): boolean {
   if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") {
     return true;
   }
-  return lower.startsWith("fc") || lower.startsWith("fd");
+  return IPV6_ULA_RE.test(lower);
 }
 
 /** Default DNS resolver returning all A/AAAA addresses for `hostname`. */
@@ -1018,12 +1028,25 @@ function _revokeListeningEndpoint(state: RelayState): Promise<void> {
   return state.revokePromise;
 }
 
+/** Validates that `socketMode` is strictly `0o600` or `0o660` (never world-accessible). */
+function _assertSafeSocketMode(socketMode: number | undefined): number {
+  const mode = socketMode ?? 0o600;
+  if (!ALLOWED_SOCKET_MODES.has(mode)) {
+    throw new Error(
+      `Disallowed relay socketMode ${mode.toString(8)}; only 0600 or 0660 permissions are permitted.`,
+    );
+  }
+  return mode;
+}
+
 /** Binds the relay HTTP server to a per-slot Unix socket or ephemeral loopback. */
 async function _listenRelayServer(
   server: Server,
   socketPath: string | undefined,
+  socketMode: number | undefined,
 ): Promise<URL | undefined> {
   if (socketPath !== undefined) {
+    const mode = _assertSafeSocketMode(socketMode);
     await _assertFreshSocketPath(socketPath);
     await new Promise<void>((resolvePromise, reject) => {
       server.once("error", reject);
@@ -1032,7 +1055,7 @@ async function _listenRelayServer(
         resolvePromise();
       });
     });
-    await chmod(socketPath, 0o600);
+    await chmod(socketPath, mode);
     return undefined;
   }
   await new Promise<void>((resolvePromise, reject) => {
@@ -1134,7 +1157,11 @@ export async function startRelay(
       _sendJsonError(res, 500, "relay_internal_error");
     });
   });
-  const url = await _listenRelayServer(server, options.socketPath);
+  const url = await _listenRelayServer(
+    server,
+    options.socketPath,
+    options.socketMode,
+  );
   return {
     url,
     socketPath: options.socketPath,

@@ -1,4 +1,14 @@
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPiTheme } from "@avandar/aiviary-core";
@@ -36,8 +46,9 @@ import type {
   ObservedCount,
   Resource,
 } from "../evidence/schemas.ts";
-import { measureInitial } from "../meter/meter.ts";
+import { createMeter, measureInitial } from "../meter/meter.ts";
 import type { InitialInput } from "../meter/meter.ts";
+import { parseStrictUniqueJson, startRelay } from "../relay/relay.ts";
 import { SCHEDULE_MODEL } from "../schedule/schedule.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -178,10 +189,33 @@ export type ReconciledCalibration = {
   calibrationId: string;
 };
 
+/** Inputs handed to the default probe executor wired to the calibration relay. */
+export type DefaultProbeExecOptions = {
+  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>;
+  relayUrl: URL;
+  neutralInput: string;
+  root: string;
+};
+
+/** Output of one default probe process execution against the local relay. */
+export type DefaultProbeExecResult = {
+  exitCode: number | null;
+  stdoutLines: string[];
+  packageDir?: string;
+  cwd?: string;
+};
+
+/** Executor callback used by the default calibration probe runner (injectable in tests). */
+export type DefaultCalibrationProbeExecutor = (
+  options: Readonly<DefaultProbeExecOptions>,
+) => Promise<DefaultProbeExecResult>;
+
 /** Options accepted by `calibrate`. */
 export type CalibrateOptions = {
   root?: string;
+  upstream?: URL;
   runProbe?: CalibrationProbeRunner;
+  execProbe?: DefaultCalibrationProbeExecutor;
   l2Controls?: Readonly<L2ControlVerification>;
   persist?: boolean;
 };
@@ -408,33 +442,106 @@ function _buildControlledEnv(
   };
 }
 
+const STOCK_TOOL_NAMES = ["read", "bash", "edit", "write"] as const;
+const LEGACY_TOOL_NAMES = [
+  "read",
+  "bash",
+  "edit",
+  "write",
+  "vcc_recall",
+] as const;
+const STEPS_WITHOUT_VCC = new Set<CalibrationProbeLabel>([
+  "bare",
+  "branding",
+  "theme",
+  "model-lock",
+  "dir-guard",
+  "loop-guard",
+]);
+const DEFAULT_CALIBRATION_UPSTREAM = new URL("http://127.0.0.1:11434");
+
+/** Verifies the first user prompt bytes match `expectedSha256` without retaining text. */
+function _assertNeutralPromptSha256(
+  body: Uint8Array,
+  expectedSha256: string,
+  label: string,
+): void {
+  const parsed = parseStrictUniqueJson(body) as {
+    messages?: Array<{ role?: unknown; content?: unknown }>;
+  };
+  const content = parsed.messages?.[1]?.content;
+  let text: string;
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    text = content
+      .map((part) => {
+        return typeof part === "object" &&
+          part !== null &&
+          (part as { type?: unknown }).type === "text" &&
+          typeof (part as { text?: unknown }).text === "string"
+          ? (part as { text: string }).text
+          : "";
+      })
+      .join("");
+  } else {
+    throw new Error(`Probe ${label} has unreadable neutral user prompt.`);
+  }
+  if (sha256Hex(text) !== expectedSha256) {
+    throw new Error(`Probe ${label} neutral prompt SHA-256 drifted.`);
+  }
+}
+
+/** Enforces probe-specific tool list and addendum presence for intermediate steps 1-6. */
+function _assertIntermediateProbeShape(
+  label: CalibrationProbeLabel | "unmodified-legacy",
+  initial: Readonly<InitialInput>,
+): void {
+  if (
+    label === "bare" ||
+    label === "addendum" ||
+    label === "unmodified-legacy"
+  ) {
+    return;
+  }
+  const actualTools = initial.toolFingerprints.map((t) => {
+    return t.name;
+  });
+  const hasAddendum =
+    initial.resourceByteCounts.addendumBytes > 0 ||
+    initial.sectionFingerprints.some((s) => {
+      return s.name === "addendum";
+    });
+  if (hasAddendum) {
+    throw new Error(
+      `Intermediate probe ${label} unexpectedly included <addendum>.`,
+    );
+  }
+  const expectedTools = STEPS_WITHOUT_VCC.has(label)
+    ? [...STOCK_TOOL_NAMES]
+    : [...LEGACY_TOOL_NAMES];
+  if (canonicalizeJson(actualTools) !== canonicalizeJson(expectedTools)) {
+    throw new Error(
+      `Intermediate probe ${label} tool list mismatch (expected ${expectedTools.join(",")}, got ${actualTools.join(",")}).`,
+    );
+  }
+}
+
 type ValidateProbeParams = {
   observation: Readonly<CalibrationProbeObservation>;
   expectedLabel: CalibrationProbeLabel | "unmodified-legacy";
+  expectedPromptSha256: string;
   arm: Arm;
   assertGoldenArm?: Arm;
   root: string;
 };
 
-/** Validates one probe observation's wire request, parameters, task bytes, and tokens. */
-function _measureAndValidateProbe(options: Readonly<ValidateProbeParams>): {
-  initial: InitialInput;
-  tokens: number;
-} {
-  const { observation, expectedLabel, arm, assertGoldenArm, root } = options;
-  if (observation.label !== expectedLabel) {
-    throw new Error(
-      `Probe mismatch: expected ${expectedLabel}, got ${observation.label}.`,
-    );
-  }
-  if (observation.firstPromptTokens.status !== "observed") {
-    throw new Error(`Probe ${expectedLabel} missing firstPromptTokens.`);
-  }
-  const initial = measureInitial(observation.body, {
-    arm,
-    packageDir: observation.packageDir,
-    cwd: observation.cwd,
-  });
+/** Checks neutral task bytes, omitted request fields, and golden/probe shape. */
+function _assertProbeWireContract(
+  options: Readonly<ValidateProbeParams>,
+  initial: Readonly<InitialInput>,
+): void {
+  const { observation, expectedLabel, assertGoldenArm, root } = options;
   if (initial.taskBytes !== CALIBRATION_NEUTRAL_BYTES) {
     throw new Error(
       `Probe ${expectedLabel} taskBytes drifted (${initial.taskBytes}).`,
@@ -446,15 +553,43 @@ function _measureAndValidateProbe(options: Readonly<ValidateProbeParams>): {
   ) {
     throw new Error(`Probe ${expectedLabel} omittedRequestFields drifted.`);
   }
+  _assertIntermediateProbeShape(expectedLabel, initial);
   if (assertGoldenArm !== undefined) {
     assertWire({
       arm: assertGoldenArm,
-      request: JSON.parse(Buffer.from(observation.body).toString("utf8")),
+      request: parseStrictUniqueJson(observation.body),
       packageDir: observation.packageDir,
       cwd: observation.cwd,
       root,
     });
   }
+}
+
+/** Validates one probe observation's wire request, parameters, prompt hash, and tokens. */
+function _measureAndValidateProbe(options: Readonly<ValidateProbeParams>): {
+  initial: InitialInput;
+  tokens: number;
+} {
+  const { observation, expectedLabel, expectedPromptSha256, arm } = options;
+  if (observation.label !== expectedLabel) {
+    throw new Error(
+      `Probe mismatch: expected ${expectedLabel}, got ${observation.label}.`,
+    );
+  }
+  if (observation.firstPromptTokens.status !== "observed") {
+    throw new Error(`Probe ${expectedLabel} missing firstPromptTokens.`);
+  }
+  _assertNeutralPromptSha256(
+    observation.body,
+    expectedPromptSha256,
+    expectedLabel,
+  );
+  const initial = measureInitial(observation.body, {
+    arm,
+    packageDir: observation.packageDir,
+    cwd: observation.cwd,
+  });
+  _assertProbeWireContract(options, initial);
   return { initial, tokens: observation.firstPromptTokens.value };
 }
 
@@ -619,6 +754,17 @@ function _assertUnmodifiedLegacyEquivalence(
   }
 }
 
+/** Returns the sealed wire-golden arm for step 0 (`bare`) and step 7 (`addendum`). */
+function _goldenArmForStep(label: CalibrationProbeLabel): Arm | undefined {
+  if (label === "bare") {
+    return "bare-pi";
+  }
+  if (label === "addendum") {
+    return "magpie-legacy";
+  }
+  return undefined;
+}
+
 /** Validates all 8 ordered step probes plus separate unmodified legacy equivalence. */
 function _measureAllCalibrationSteps(
   options: Readonly<ReconcileCalibrationOptions>,
@@ -635,19 +781,14 @@ function _measureAllCalibrationSteps(
     );
   }
   const measured = manifest.steps.map((stepSpec, index) => {
-    const assertGoldenArm: Arm | undefined =
-      stepSpec.label === "bare"
-        ? "bare-pi"
-        : stepSpec.label === "addendum"
-          ? "magpie-legacy"
-          : undefined;
     return {
       stepSpec,
       ..._measureAndValidateProbe({
         observation: steps[index]!,
         expectedLabel: stepSpec.label,
+        expectedPromptSha256: manifest.neutralInputSha256,
         arm: stepSpec.arm,
-        assertGoldenArm,
+        assertGoldenArm: _goldenArmForStep(stepSpec.label),
         root,
       }),
     };
@@ -655,6 +796,7 @@ function _measureAllCalibrationSteps(
   const unmodified = _measureAndValidateProbe({
     observation: unmodifiedLegacy,
     expectedLabel: "unmodified-legacy",
+    expectedPromptSha256: manifest.neutralInputSha256,
     arm: "magpie-legacy",
     assertGoldenArm: "magpie-legacy",
     root,
@@ -870,6 +1012,279 @@ async function _persistCalibrationEvidence(options: {
   });
 }
 
+/** Maps container workspace paths in `childArgv` to host checkout paths for live probes. */
+function _resolveHostProbeArgv(
+  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>,
+  root: string,
+  homeDir: string,
+): string[] {
+  const sessionDir = join(homeDir, "agent", "sessions", "--app--");
+  const themePath = join(
+    homeDir,
+    "launch",
+    "agent",
+    "themes",
+    "magpie-legacy.json",
+  );
+  return probe.childArgv.slice(1).map((token) => {
+    if (token === CANONICAL_SESSION_DIR) {
+      return sessionDir;
+    }
+    if (token === LEGACY_THEME_PATH) {
+      return themePath;
+    }
+    if (token.startsWith(`${EVAL_WORKSPACE_ROOT}/`)) {
+      return join(root, token.slice(EVAL_WORKSPACE_ROOT.length + 1));
+    }
+    return token;
+  });
+}
+
+/** Writes a fresh relay-targeted `models.json` into a temporary calibration dir. */
+async function _writeProbeModelsConfig(
+  agentDir: string,
+  relayOrigin: string,
+): Promise<void> {
+  await mkdir(join(agentDir, "themes"), { recursive: true, mode: 0o700 });
+  const payload = {
+    providers: {
+      ollama: {
+        baseUrl: `${relayOrigin}/v1`,
+        api: "openai-completions",
+        apiKey: "ollama",
+        models: [
+          {
+            id: "inkling-2-mini-128k",
+            name: "inkling-2-mini-128k",
+            input: ["text"],
+            contextWindow: 131072,
+            maxTokens: 32768,
+            compat: { maxTokensField: "max_tokens" },
+          },
+        ],
+      },
+    },
+  };
+  await writeFile(
+    join(agentDir, "models.json"),
+    `${JSON.stringify(payload)}\n`,
+    { flag: "wx", mode: 0o600 },
+  );
+}
+
+/** Spawns the local Node probe process and collects stdout lines cleanly. */
+function _runLocalProbeChild(options: {
+  argv: readonly string[];
+  cwd: string;
+  homeDir: string;
+  agentDir: string;
+  neutralInput: string;
+}): Promise<DefaultProbeExecResult> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [...options.argv], {
+      cwd: options.cwd,
+      env: {
+        PATH: process.env["PATH"] ?? EVAL_PATH,
+        HOME: options.homeDir,
+        PI_CODING_AGENT_DIR: options.agentDir,
+        PI_OFFLINE: "1",
+        PI_SKIP_VERSION_CHECK: "1",
+        TZ: "UTC",
+        LANG: "C.UTF-8",
+        LC_ALL: "C.UTF-8",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    child.once("error", reject);
+    child.stdin.end(Buffer.from(options.neutralInput, "utf8"));
+    child.once("close", (code) => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      resolvePromise({
+        exitCode: code,
+        stdoutLines: text.split("\n"),
+        cwd: options.cwd,
+      });
+    });
+  });
+}
+
+/** Spawns one local direct calibration probe against `relayUrl` in a fresh temp home. */
+async function _spawnDefaultCalibrationProbe(
+  options: Readonly<DefaultProbeExecOptions>,
+): Promise<DefaultProbeExecResult> {
+  const probeDir = await realpath(
+    await mkdtemp(join(tmpdir(), "magpie-cal-probe-")),
+  );
+  const homeDir = join(probeDir, "home");
+  const cwd = join(probeDir, "app");
+  const agentDir = join(homeDir, "launch", "agent");
+  try {
+    await mkdir(cwd, { recursive: true, mode: 0o700 });
+    await _writeProbeModelsConfig(agentDir, options.relayUrl.origin);
+    const argv = _resolveHostProbeArgv(options.probe, options.root, homeDir);
+    return await _runLocalProbeChild({
+      argv,
+      cwd,
+      homeDir,
+      agentDir,
+      neutralInput: options.neutralInput,
+    });
+  } finally {
+    await rm(probeDir, { recursive: true, force: true });
+  }
+}
+
+/** Returns a probe-specific initial wire validator for intermediate steps 1-6. */
+function _buildProbeRelayValidator(
+  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>,
+  manifest: Readonly<CalibrationManifest>,
+): ((request: unknown) => void) | undefined {
+  if (
+    probe.label === "bare" ||
+    probe.label === "addendum" ||
+    probe.label === "unmodified-legacy"
+  ) {
+    return undefined;
+  }
+  return (request) => {
+    const raw = Buffer.from(JSON.stringify(request), "utf8");
+    _assertNeutralPromptSha256(raw, manifest.neutralInputSha256, probe.label);
+    _assertIntermediateProbeShape(
+      probe.label,
+      measureInitial(raw, { arm: probe.arm }),
+    );
+  };
+}
+
+/** Starts a calibration probe relay wired to `meter` and body capture. */
+function _startCalibrationRelay(options: {
+  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>;
+  manifest: Readonly<CalibrationManifest>;
+  root: string;
+  upstream: URL;
+  meter: ReturnType<typeof createMeter>;
+  onCapturedBody: (body: Uint8Array) => void;
+}): ReturnType<typeof startRelay> {
+  const { probe, manifest, root, upstream, meter, onCapturedBody } = options;
+  return startRelay({
+    upstream,
+    arm: probe.arm,
+    root,
+    validateInitialRequest: _buildProbeRelayValidator(probe, manifest),
+    begin: (body) => {
+      onCapturedBody(Buffer.from(body));
+    },
+    observe: () => {},
+    onRequestStart: (event) => {
+      meter.onRequestStart(event);
+    },
+    onRequestBytes: (event) => {
+      meter.onRequestBytes(event);
+    },
+    onRequestEnd: (event) => {
+      meter.onRequestEnd(event);
+    },
+  });
+}
+
+type RunOneDefaultProbeOptions = {
+  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>;
+  manifest: Readonly<CalibrationManifest>;
+  root: string;
+  upstream: URL;
+  executor: DefaultCalibrationProbeExecutor;
+};
+
+/** Finalizes meter state for one default probe and returns its observation. */
+function _buildDefaultProbeObservation(options: {
+  label: CalibrationProbeLabel | "unmodified-legacy";
+  meter: ReturnType<typeof createMeter>;
+  execResult: Readonly<DefaultProbeExecResult>;
+  capturedBody: Uint8Array | undefined;
+}): CalibrationProbeObservation {
+  const { label, meter, execResult, capturedBody } = options;
+  execResult.stdoutLines.forEach((line) => {
+    meter.event(line);
+  });
+  meter.recordProcessExit({
+    exitCode: execResult.exitCode,
+    signal: null,
+    supervisorTimeout: false,
+    nativeTimeout: false,
+    stopConfirmed: true,
+  });
+  const execution = meter.finish();
+  if (capturedBody === undefined) {
+    throw new Error(`Calibration probe ${label} sent no chat request.`);
+  }
+  return {
+    label,
+    body: capturedBody,
+    firstPromptTokens: execution.firstPromptTokens,
+    packageDir: execResult.packageDir,
+    cwd: execResult.cwd,
+  };
+}
+
+/** Executes one calibration probe against a dedicated `startRelay` + `createMeter`. */
+async function _runOneDefaultProbe(
+  options: Readonly<RunOneDefaultProbeOptions>,
+): Promise<CalibrationProbeObservation> {
+  const { probe, manifest, root, upstream, executor } = options;
+  const meter = createMeter(probe.arm);
+  let capturedBody: Uint8Array | undefined;
+  const relay = await _startCalibrationRelay({
+    probe,
+    manifest,
+    root,
+    upstream,
+    meter,
+    onCapturedBody: (body) => {
+      capturedBody = body;
+    },
+  });
+  try {
+    const execResult = await executor({
+      probe,
+      relayUrl: relay.url!,
+      neutralInput: manifest.neutralInput,
+      root,
+    });
+    await relay.drain();
+    return _buildDefaultProbeObservation({
+      label: probe.label,
+      meter,
+      execResult,
+      capturedBody,
+    });
+  } finally {
+    await relay.close();
+  }
+}
+
+/** Creates the default probe runner wired directly through `startRelay` and `createMeter`. */
+function _createDefaultProbeRunner(options: {
+  manifest: Readonly<CalibrationManifest>;
+  root: string;
+  upstream: URL;
+  execProbe?: DefaultCalibrationProbeExecutor;
+}): CalibrationProbeRunner {
+  const executor = options.execProbe ?? _spawnDefaultCalibrationProbe;
+  return (probe) => {
+    return _runOneDefaultProbe({
+      probe,
+      manifest: options.manifest,
+      root: options.root,
+      upstream: options.upstream,
+      executor,
+    });
+  };
+}
+
 /**
  * Runs the fixed 8-step calibration probe chain plus the separate unmodified
  * `magpie-legacy` equivalence check, validates L2 controls when supplied, and
@@ -885,12 +1300,14 @@ export async function calibrate(
 ): Promise<Resource[]> {
   const root = options.root ?? DEFAULT_REPO_ROOT;
   const manifest = await loadCalibrationManifest(root);
-  if (options.runProbe === undefined) {
-    throw new Error(
-      "Calibration requires a local probe runner wired to the supervised Ollama relay.",
-    );
-  }
-  const runProbe = options.runProbe;
+  const runProbe =
+    options.runProbe ??
+    _createDefaultProbeRunner({
+      manifest,
+      root,
+      upstream: options.upstream ?? DEFAULT_CALIBRATION_UPSTREAM,
+      execProbe: options.execProbe,
+    });
   const stepObservations = await manifest.steps.reduce<
     Promise<CalibrationProbeObservation[]>
   >(async (previousPromise, stepSpec) => {

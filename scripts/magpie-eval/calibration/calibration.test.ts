@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -420,6 +422,135 @@ describe("ordered prompt and tool overhead calibration", () => {
         root: REPO_ROOT,
       });
     }).toThrow();
+
+    // 6. Fail on swapped step 5 (loop-guard, 4 stock tools) and step 6 (vcc, 5 tools) payloads even with matching labels.
+    const swapped56 = obs.steps.map((step, index) => {
+      if (index === 5) {
+        return {
+          ...step,
+          body: Buffer.from(JSON.stringify(vccOnlyReq), "utf8"),
+        };
+      }
+      if (index === 6) {
+        return { ...step, body: Buffer.from(JSON.stringify(bareReq), "utf8") };
+      }
+      return step;
+    });
+    expect(() => {
+      reconcileCalibrationSeries({
+        manifest,
+        steps: swapped56,
+        unmodifiedLegacy: obs.unmodifiedLegacy,
+        root: REPO_ROOT,
+      });
+    }).toThrow();
+
+    // 7. Fail on same-length (14-byte) mutated neutral prompt ("Reply with NO." vs "Reply with OK.").
+    const sameLenMutated = structuredClone(bareReq);
+    (sameLenMutated["messages"] as Array<{ content: unknown }>)[1]!.content =
+      "Reply with NO.";
+    const badPromptSteps = obs.steps.map((step, index) => {
+      return index === 1
+        ? { ...step, body: Buffer.from(JSON.stringify(sameLenMutated), "utf8") }
+        : step;
+    });
+    expect(() => {
+      reconcileCalibrationSeries({
+        manifest,
+        steps: badPromptSteps,
+        unmodifiedLegacy: obs.unmodifiedLegacy,
+        root: REPO_ROOT,
+      });
+    }).toThrow();
+  });
+
+  it("wires default calibrate(out) probe runner through startRelay and createMeter", async () => {
+    const manifest = await loadCalibrationManifest(REPO_ROOT);
+    const tokenCounts = [20, 20, 20, 21, 20, 21, 25, 30, 30];
+    let upstreamIdx = 0;
+    const upstream: Server = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        req.resume();
+        req.on("end", () => {
+          if (req.url === "/api/tags") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [{ name: "inkling-2-mini-128k:latest" }],
+              }),
+            );
+            return;
+          }
+          const promptTokens = tokenCounts[upstreamIdx++] ?? 30;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            `data: {"choices":[],"usage":{"prompt_tokens":${promptTokens},"completion_tokens":1}}\n\ndata: [DONE]\n\n`,
+          );
+        });
+      },
+    );
+    await new Promise<void>((resolvePromise) => {
+      upstream.listen(0, "127.0.0.1", () => {
+        resolvePromise();
+      });
+    });
+    const addr = upstream.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    const defaultOut = join(probeRoot, "campaign-default-runner");
+    await saveEvidence({
+      out: defaultOut,
+      kind: "campaign",
+      value: _makeCampaign(manifest.commonId),
+    });
+
+    try {
+      const resources = await calibrate(defaultOut, {
+        root: REPO_ROOT,
+        upstream: new URL(`http://127.0.0.1:${addr.port}`),
+        l2Controls: _validL2Controls(),
+        execProbe: async ({ probe, relayUrl }) => {
+          const bodyObj =
+            probe.label === "vcc"
+              ? vccOnlyReq
+              : probe.label === "addendum" ||
+                  probe.label === "unmodified-legacy"
+                ? legacyReq
+                : bareReq;
+          const res = await fetch(`${relayUrl.origin}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(bodyObj),
+          });
+          expect(res.status).toBe(200);
+          await res.text();
+          return {
+            exitCode: 0,
+            stdoutLines: [
+              JSON.stringify({ type: "agent_start" }),
+              JSON.stringify({ type: "turn_start" }),
+              JSON.stringify({ type: "agent_settled", aborted: false }),
+            ],
+          };
+        },
+      });
+      expect(resources).toHaveLength(8);
+      expect(upstreamIdx).toBe(9);
+      const deltas = resources.slice(1).map((r) => {
+        return r.signedCalibrationDeltas.serverTokens.status === "observed"
+          ? r.signedCalibrationDeltas.serverTokens.value
+          : -999;
+      });
+      expect(deltas).toEqual([0, 0, 1, -1, 1, 4, 5]);
+    } finally {
+      await new Promise<void>((resolvePromise) => {
+        upstream.closeAllConnections();
+        upstream.close(() => {
+          resolvePromise();
+        });
+      });
+    }
   });
 
   it("validates L2 controls including digest, active context, edits, and disk session recall", async () => {

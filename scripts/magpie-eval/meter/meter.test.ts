@@ -482,6 +482,9 @@ describe("stream and pi event reconciliation meter", () => {
     });
 
     try {
+      // Real pi always emits agent_start + turn_start before its first HTTP request.
+      meter.event(JSON.stringify({ type: "agent_start" }));
+      meter.event(JSON.stringify({ type: "turn_start" }));
       const clientPromise = fetch(`${relay.url!.origin}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -543,5 +546,219 @@ describe("stream and pi event reconciliation meter", () => {
         });
       });
     }
+  });
+
+  it("handles pi 1.8.0 pre-block tool_execution_start, readDirRedirect details, unobserved pi streams, and non-normal stops", () => {
+    const guardMeter = createMeter("magpie-legacy");
+    const req1 = _buildSyntheticChatRequest("Fix bug.");
+    // Verify wiring BOTH begin/observe and onRequestStart/onRequestBytes with same buffers does NOT double count.
+    guardMeter.begin(req1);
+    guardMeter.onRequestStart({
+      requestOrdinal: 1,
+      body: req1,
+      isInitial: true,
+    });
+    const chunk1 = Buffer.from(
+      'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":6,"prompt_tokens_details":{"prompt_cache_hit_tokens":4,"cache_write_tokens":1}}}\n\ndata: [DONE]\n\n',
+      "utf8",
+    );
+    guardMeter.observe(chunk1);
+    guardMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: chunk1,
+      delivered: true,
+    });
+    guardMeter.onRequestEnd({
+      requestOrdinal: 1,
+      statusCode: 200,
+      interrupted: false,
+      drained: false,
+      drainFailed: false,
+      error: false,
+    });
+
+    guardMeter.event(JSON.stringify({ type: "agent_start" }));
+    guardMeter.event(JSON.stringify({ type: "turn_start" }));
+    const assistantMsg = {
+      role: "assistant",
+      timestamp: 3001,
+      stopReason: "stop",
+      content: [
+        {
+          type: "toolCall",
+          id: "c1",
+          name: "read",
+          arguments: { path: "src" },
+        },
+        {
+          type: "toolCall",
+          id: "c2",
+          name: "edit",
+          arguments: { path: "src/a.js" },
+        },
+      ],
+      usage: {
+        input: 10,
+        cacheRead: 4,
+        cacheWrite: 1,
+        output: 6,
+        totalTokens: 21,
+      },
+    };
+    guardMeter.event(
+      JSON.stringify({ type: "message_end", message: assistantMsg }),
+    );
+    // Both c1 and c2 emit tool_execution_start BEFORE beforeToolCall in pi 1.8.0.
+    guardMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "c1",
+        toolName: "read",
+        args: {},
+      }),
+    );
+    guardMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "c2",
+        toolName: "edit",
+        args: {},
+      }),
+    );
+    // c1 executes and triggers read-dir-redirect via details.readDirRedirect (isError: false).
+    guardMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "c1",
+        toolName: "read",
+        result: {
+          content: [
+            { type: "text", text: '"src" is a directory, not a file.' },
+          ],
+          details: {
+            readDirRedirect: { path: "/app/src", entries: 2, total: 2 },
+          },
+        },
+        isError: false,
+        durationMs: 4,
+      }),
+    );
+    // c2 is blocked before execution: durationMs is omitted, so remove from callStarts and editEvents.
+    guardMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "c2",
+        toolName: "edit",
+        result: { content: [{ type: "text", text: "blocked" }] },
+        isError: true,
+      }),
+    );
+    guardMeter.event(
+      JSON.stringify({
+        type: "agent_end",
+        messages: [assistantMsg],
+        willRetry: false,
+      }),
+    );
+    guardMeter.recordProcessExit({
+      exitCode: 0,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const guardExec = EXECUTION_SCHEMA.parse(guardMeter.finish());
+    expect(_observedValue(guardExec.requests)).toBe(1);
+    expect(_observedValue(guardExec.deliveredBytes)).toBe(chunk1.byteLength);
+    expect(_observedValue(guardExec.requestedCalls)).toBe(2);
+    expect(_observedValue(guardExec.callStarts)).toBe(1);
+    expect(_observedValue(guardExec.editEvents)).toBe(0);
+    expect(_observedValue(guardExec.guardEvents)).toBe(2);
+    expect(_observedValue(guardExec.inputTokens)).toBe(10);
+    expect(_observedValue(guardExec.cacheReadTokens)).toBe(4);
+    expect(_observedValue(guardExec.cacheWriteTokens)).toBe(1);
+    expect(guardExec.coverage).toBe("complete");
+
+    // 2. Unobserved pi stream (sawPiEvents === false) reports pi counters unknown and NEVER complete.
+    const noPiMeter = createMeter("bare-pi");
+    noPiMeter.begin(_buildSyntheticChatRequest());
+    noPiMeter.observe(
+      Buffer.from(
+        'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\ndata: [DONE]\n\n',
+        "utf8",
+      ),
+    );
+    noPiMeter.recordProcessExit({
+      exitCode: null,
+      signal: "SIGKILL",
+      supervisorTimeout: true,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const noPiExec = EXECUTION_SCHEMA.parse(noPiMeter.finish());
+    expect(noPiExec.turns).toEqual({ status: "unknown", reason: "unobserved" });
+    expect(noPiExec.requestedCalls).toEqual({
+      status: "unknown",
+      reason: "unobserved",
+    });
+    expect(noPiExec.callStarts).toEqual({
+      status: "unknown",
+      reason: "unobserved",
+    });
+    expect(noPiExec.coverage).toBe("partial");
+    expect(noPiMeter.isComplete()).toBe(false);
+
+    // 3. Non-normal stops (aborted, agent_settled.aborted, error, length) must NEVER become normal_stop.
+    const cases = [
+      { stopReason: "aborted", settledAborted: true },
+      { stopReason: "error", settledAborted: false },
+      { stopReason: "length", settledAborted: false },
+      { stopReason: "stop", settledAborted: true },
+    ];
+    cases.forEach((stopCase) => {
+      const meter = createMeter("bare-pi");
+      meter.begin(_buildSyntheticChatRequest());
+      meter.observe(
+        Buffer.from(
+          'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\ndata: [DONE]\n\n',
+          "utf8",
+        ),
+      );
+      meter.event(JSON.stringify({ type: "agent_start" }));
+      meter.event(JSON.stringify({ type: "turn_start" }));
+      meter.event(
+        JSON.stringify({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            timestamp: 4001,
+            stopReason: stopCase.stopReason,
+            content: [],
+            usage: {
+              input: 10,
+              cacheRead: 0,
+              cacheWrite: 0,
+              output: 3,
+              totalTokens: 13,
+            },
+          },
+        }),
+      );
+      meter.event(
+        JSON.stringify({
+          type: "agent_settled",
+          aborted: stopCase.settledAborted,
+        }),
+      );
+      meter.recordProcessExit({
+        exitCode: 0,
+        signal: null,
+        supervisorTimeout: false,
+        nativeTimeout: false,
+        stopConfirmed: true,
+      });
+      const res = EXECUTION_SCHEMA.parse(meter.finish());
+      expect(res.terminalReason).not.toBe("normal_stop");
+    });
   });
 });

@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { connect } from "node:net";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -353,25 +353,39 @@ describe("Ollama supervisor relay and loopback forwarder", () => {
         firstStreamText,
       );
 
-      // 5. Later turn (including compaction without tools) is bound to the pinned model.
-      const compactionBody = Buffer.from(
+      // 5. Later turn (including compaction without tools and reasoning replay) is bound to the pinned model.
+      const reasoningTurnBody = Buffer.from(
         JSON.stringify({
           model: "inkling-2-mini-128k",
           stream: true,
           stream_options: { include_usage: true },
           store: false,
           max_tokens: 4096,
-          messages: [{ role: "user", content: "Summarize this session." }],
+          messages: [
+            { role: "user", content: "Explain why." },
+            {
+              role: "assistant",
+              content: "Done.",
+              reasoning: "Step-by-step reasoning",
+              reasoning_content: "Step-by-step reasoning",
+              reasoning_text: "Step-by-step reasoning",
+              reasoning_details: [{ type: "reasoning.text", text: "step" }],
+            },
+            { role: "user", content: "Summarize this session." },
+          ],
         }),
         "utf8",
       );
-      const compactionRes = await fetch(`${base}/v1/chat/completions`, {
+      const reasoningRes = await fetch(`${base}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: compactionBody,
+        body: reasoningTurnBody,
       });
-      expect(compactionRes.status).toBe(200);
-      await compactionRes.text();
+      expect(reasoningRes.status).toBe(200);
+      await reasoningRes.text();
+      expect(upstream.requests[upstream.requests.length - 1]?.body).toEqual(
+        reasoningTurnBody,
+      );
       expect(deniedUpstreamCalls).toBe(0);
     } finally {
       releaseFirstUpstream?.();
@@ -442,6 +456,16 @@ describe("Ollama supervisor relay and loopback forwarder", () => {
       await expect(
         resolveLocalUpstream(new URL("http://0.0.0.0:11434")),
       ).rejects.toThrow();
+      await expect(
+        resolveLocalUpstream(new URL("http://[fe80::1]:11434")),
+      ).rejects.toThrow();
+      await expect(
+        resolveLocalUpstream(new URL("http://[fc0::1]:11434")),
+      ).rejects.toThrow();
+      const validUla = await resolveLocalUpstream(
+        new URL("http://[fd12::1]:11434"),
+      );
+      expect(validUla.address).toBe("fd12::1");
     } finally {
       await relay.close();
       await redirectingUpstream.close();
@@ -600,6 +624,41 @@ describe("Ollama supervisor relay and loopback forwarder", () => {
       releaseTail?.();
       await forwarder.close();
       await relay.close();
+      await upstream.close();
+    }
+  });
+
+  it("enforces supervisor-only Unix socket permissions (0600 or 0660, never world-accessible)", async () => {
+    const slotDir = await mkdtemp(join(probeRoot, "slot-perms-"));
+    const upstream = await _startFakeUpstream((_req, _body, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"models":[]}');
+    });
+    const groupSocket = join(slotDir, "group.sock");
+    const badSocket = join(slotDir, "world.sock");
+    const groupRelay = await startRelay({
+      upstream: upstream.url,
+      arm: "bare-pi",
+      socketPath: groupSocket,
+      socketMode: 0o660,
+      begin: () => {},
+      observe: () => {},
+    });
+    try {
+      const stats = await lstat(groupSocket);
+      expect(stats.mode & 0o777).toBe(0o660);
+      await expect(
+        startRelay({
+          upstream: upstream.url,
+          arm: "bare-pi",
+          socketPath: badSocket,
+          socketMode: 0o666 as unknown as 0o600,
+          begin: () => {},
+          observe: () => {},
+        }),
+      ).rejects.toThrow(/socketMode|permission/i);
+    } finally {
+      await groupRelay.close();
       await upstream.close();
     }
   });

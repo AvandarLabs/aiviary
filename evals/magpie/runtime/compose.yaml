@@ -16,6 +16,7 @@ services:
       LC_ALL: C.UTF-8
       MAGPIE_OLLAMA_UPSTREAM: ${MAGPIE_OLLAMA_UPSTREAM:-http://host.docker.internal:11434}
       MAGPIE_SLOT_SOCKET: /run/m2/relay/slot.sock
+      MAGPIE_SLOT_SOCKET_MODE: "0660"
       MAGPIE_ARM: ${MAGPIE_ARM:?MAGPIE_ARM must be bare-pi or magpie-legacy}
     volumes:
       - type: volume
@@ -35,7 +36,7 @@ services:
   task:
     image: ${MAGPIE_TASK_IMAGE:?MAGPIE_TASK_IMAGE must be pinned by digest}
     network_mode: none
-    user: "10001:10001"
+    user: "10002:10002"
     working_dir: /app
     privileged: false
     cap_drop:
@@ -49,6 +50,8 @@ services:
       TERM: dumb
       NO_COLOR: "1"
       HOME: /nonexistent
+      MAGPIE_FORWARDER_UID_GID: "10002:10002"
+      MAGPIE_WORKER_UID_GID: "10001:10001"
       PATH: /opt/m2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     volumes:
       - type: bind

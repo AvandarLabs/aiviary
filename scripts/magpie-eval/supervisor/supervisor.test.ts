@@ -7,7 +7,14 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EXECUTION_SCHEMA } from "../evidence/schemas.ts";
 import { buildSchedule } from "../schedule/schedule.ts";
-import { assertContainerIsolation, loadRuntimeCompose } from "./docker.ts";
+import {
+  assertContainerIsolation,
+  buildDockerControlArgv,
+  buildWorkerExecArgv,
+  loadRuntimeCompose,
+  SUPERVISOR_UID_GID,
+  WORKER_UID_GID,
+} from "./docker.ts";
 import type {
   ContainerInspection,
   SupervisorDockerDriver,
@@ -76,7 +83,7 @@ function _validContainerInspection(): ContainerInspection {
     id: "container-slot-1",
     imageDigest: `sha256:${"a".repeat(64)}`,
     networkMode: "none",
-    user: "10001:10001",
+    user: SUPERVISOR_UID_GID,
     privileged: false,
     capDrop: ["ALL"],
     capAdd: [],
@@ -273,6 +280,8 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
         dispatchCount += 1;
         if (dispatchCount === 2) {
           secondDispatch = true;
+          onStdoutLine(JSON.stringify({ type: "agent_start" }));
+          onStdoutLine(JSON.stringify({ type: "turn_start" }));
           onStdoutLine(
             JSON.stringify({
               type: "message_end",
@@ -309,7 +318,9 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
           return { exitPromise: done } satisfies WorkerExecHandle;
         }
 
-        // Slot 1: start upstream request and run a detached writer attempting writes after deadline.
+        // Slot 1: emit agent_start + turn_start like real pi, then start upstream request.
+        onStdoutLine(JSON.stringify({ type: "agent_start" }));
+        onStdoutLine(JSON.stringify({ type: "turn_start" }));
         void fetch(`${relayUrl!.origin}/v1/chat/completions`, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -571,7 +582,9 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
       const fakeSignal = _createFakeClock(15_000_000_000n);
       const signalDriver: SupervisorDockerDriver = {
         ...normalDriver,
-        execInWorkerCgroup: ({ relayUrl }) => {
+        execInWorkerCgroup: ({ relayUrl, onStdoutLine }) => {
+          onStdoutLine(JSON.stringify({ type: "agent_start" }));
+          onStdoutLine(JSON.stringify({ type: "turn_start" }));
           const exitPromise = fetch(`${relayUrl!.origin}/v1/chat/completions`, {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -738,15 +751,45 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
   it("validates compose.yaml and rejects unsafe container configurations before dispatch", async () => {
     const compose = await loadRuntimeCompose(REPO_ROOT);
     expect(compose.services.task.network_mode).toBe("none");
+    expect(compose.services.supervisor.user).toBe(SUPERVISOR_UID_GID);
+    expect(compose.services.task.user).toBe(SUPERVISOR_UID_GID);
+    expect(SUPERVISOR_UID_GID).not.toBe(WORKER_UID_GID);
     expect(compose.services.task.cap_drop).toContain("ALL");
     expect(compose.services.task.security_opt).toContain(
       "no-new-privileges:true",
     );
 
+    const controlArgv = buildDockerControlArgv("container-1", [
+      "cat",
+      "/sys/fs/cgroup/magpie-worker/cgroup.procs",
+    ]);
+    expect(controlArgv.slice(0, 4)).toEqual(["exec", "-u", "0", "container-1"]);
+    const workerArgv = buildWorkerExecArgv({
+      containerId: "container-1",
+      cwd: "/app",
+      env: { TZ: "UTC" },
+      gateFifoPath: "/tmp/.magpie-gate-abc",
+      argv: [
+        "/opt/m2/bin/node",
+        "/opt/m2/workspace/scripts/magpie-eval/barePi/main.ts",
+      ],
+    });
+    expect(workerArgv.slice(0, 4)).toEqual([
+      "exec",
+      "-i",
+      "-u",
+      WORKER_UID_GID,
+    ]);
+    expect(workerArgv.join(" ")).not.toContain("cgroup.procs");
+
     const valid = _validContainerInspection();
     expect(() => {
       assertContainerIsolation(valid);
     }).not.toThrow();
+
+    expect(() => {
+      assertContainerIsolation({ ...valid, user: WORKER_UID_GID });
+    }).toThrow();
 
     expect(() => {
       assertContainerIsolation({ ...valid, networkMode: "bridge" });
@@ -780,5 +823,113 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
         }),
       });
     }).toThrow();
+  });
+
+  it("excludes preflight and model warm-up duration from agent wall-time budget", async () => {
+    const slots = buildSchedule(COMMON_ID, { root: REPO_ROOT });
+    const slot = slots[0]!;
+    const fake = _createFakeClock(1_000_000_000n);
+    const lockPath = join(tempRoot, "machine-preflight-budget.lock");
+    const upstream = await _startControllableUpstream((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":4}}\n\ndata: [DONE]\n\n',
+        );
+      });
+    });
+
+    let loaded = false;
+    const slowWarmClient: OllamaResidencyClient = {
+      listTags: async () => {
+        fake.advanceMs(5_000);
+        return ["inkling-2-mini-128k:latest"];
+      },
+      listRunning: async () => {
+        return loaded ? ["inkling-2-mini-128k:latest"] : [];
+      },
+      warmModel: async () => {
+        fake.advanceMs(40_000);
+        loaded = true;
+      },
+    };
+
+    const driver: SupervisorDockerDriver = {
+      inspectContainer: async () => {
+        fake.advanceMs(2_000);
+        return _validContainerInspection();
+      },
+      verifyWorkerCgroup: async () => {
+        fake.advanceMs(3_000);
+      },
+      execInWorkerCgroup: ({ relayUrl, onStdoutLine }) => {
+        const exitPromise = fetch(`${relayUrl!.origin}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: _syntheticChatBody(),
+        }).then(async (r) => {
+          await r.text();
+          onStdoutLine(JSON.stringify({ type: "agent_start" }));
+          onStdoutLine(JSON.stringify({ type: "turn_start" }));
+          onStdoutLine(
+            JSON.stringify({
+              type: "message_end",
+              message: {
+                role: "assistant",
+                timestamp: 700,
+                stopReason: "stop",
+                content: [],
+                usage: {
+                  input: 15,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  output: 4,
+                  totalTokens: 19,
+                },
+              },
+            }),
+          );
+          onStdoutLine(
+            JSON.stringify({
+              type: "agent_end",
+              messages: [{ role: "assistant" }],
+              willRetry: false,
+            }),
+          );
+          fake.advanceMs(10_000);
+          return { exitCode: 0, signal: null };
+        });
+        return { exitPromise };
+      },
+      freezeWorkerCgroup: async () => {},
+      killWorkerCgroup: async () => {
+        return { confirmed: true };
+      },
+      unfreezeWorkerCgroup: async () => {},
+    };
+
+    const lock = await acquireMachineLock({ lockPath, runId: "run-warm01" });
+    try {
+      const result = await runSlot({
+        slot,
+        containerId: "container-warm-budget",
+        input: Buffer.from("Reply with OK.", "utf8"),
+        startNs: fake.clock.nowNs(),
+        upstream: upstream.url,
+        driver,
+        clock: fake.clock,
+        campaignLock: lock,
+        ollamaClient: slowWarmClient,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+      expect(result.elapsedMs).toBe(10_000);
+      expect(result.execution.supervisorTimeout).toBe(false);
+      expect(result.execution.coverage).toBe("complete");
+    } finally {
+      await lock.release();
+      await upstream.close();
+    }
   });
 });

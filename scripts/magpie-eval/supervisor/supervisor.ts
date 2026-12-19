@@ -473,31 +473,41 @@ async function _settleExitAfterTimeout(
   }
 }
 
-/** Executes the worker under one host monotonic deadline and confirms shutdown. */
-async function _executeUnderDeadline(options: {
+type WorkerRaceResult =
+  | {
+      kind: "exit";
+      exit: { exitCode: number | null; signal: WorkerExitSignal | null };
+      atNs: bigint;
+    }
+  | { kind: "timeout"; atNs: bigint };
+
+type DispatchWorkerOptions = {
   slot: Readonly<Slot>;
   containerId: string;
   cgroupName: string;
   input: Buffer;
-  startNs: bigint;
   clock: Readonly<MonotonicClock>;
   driver: Readonly<SupervisorDockerDriver>;
   relay: Readonly<Relay>;
   meter: Readonly<Meter>;
-  stopConfirmTimeoutMs: number;
-}): Promise<SupervisedExecOutcome> {
-  const { slot, containerId, cgroupName, input, startNs, clock, driver } =
-    options;
-  const budgetMs = slot.agentSeconds * 1000;
-  const budgetNs = BigInt(budgetMs) * 1_000_000n;
-  const nowBeforeExec = clock.nowNs();
-  if (startNs > nowBeforeExec) {
-    throw new Error("startNs cannot be ahead of the host monotonic clock.");
-  }
-  const remainingNs = budgetNs - (nowBeforeExec - startNs);
-  const remainingMs = remainingNs > 0n ? Number(remainingNs / 1_000_000n) : 0;
+};
 
+type ExecuteDeadlineOptions = DispatchWorkerOptions & {
+  stopConfirmTimeoutMs: number;
+};
+
+/** Launches the worker process and runs it against its full agent deadline. */
+async function _dispatchAndWaitWorker(
+  options: Readonly<DispatchWorkerOptions>,
+): Promise<{
+  dispatchStartNs: bigint;
+  handle: ReturnType<SupervisorDockerDriver["execInWorkerCgroup"]>;
+  raceResult: WorkerRaceResult;
+}> {
+  const { slot, containerId, cgroupName, input, clock, driver, relay, meter } =
+    options;
   CONFIRMED_STOPPED_CONTAINERS.delete(containerId);
+  const dispatchStartNs = clock.nowNs();
   const handle = driver.execInWorkerCgroup({
     containerId,
     cgroupName,
@@ -505,23 +515,35 @@ async function _executeUnderDeadline(options: {
     env: buildSterileArmEnv({ arm: slot.arm }),
     cwd: EVAL_CWD,
     input,
-    relayUrl: options.relay.url,
-    relaySocketPath: options.relay.socketPath,
+    relayUrl: relay.url,
+    relaySocketPath: relay.socketPath,
     onStdoutLine: (line) => {
-      options.meter.event(line);
+      meter.event(line);
     },
   });
   const raceResult = await _raceWorkerAgainstDeadline({
     exitPromise: handle.exitPromise,
-    remainingMs,
+    remainingMs: slot.agentSeconds * 1000,
     clock,
-    relay: options.relay,
-    meter: options.meter,
+    relay,
+    meter,
   });
+  return { dispatchStartNs, handle, raceResult };
+}
+
+/** Executes the worker under one host monotonic deadline and confirms shutdown. */
+async function _executeUnderDeadline(
+  options: Readonly<ExecuteDeadlineOptions>,
+): Promise<SupervisedExecOutcome> {
+  const { slot, containerId, cgroupName, clock, driver, relay, meter } =
+    options;
+  const budgetMs = slot.agentSeconds * 1000;
+  const { dispatchStartNs, handle, raceResult } =
+    await _dispatchAndWaitWorker(options);
   const timedOut = raceResult.kind === "timeout";
   if (!timedOut) {
-    options.relay.cutDelivery();
-    options.meter.markDeliveryCut();
+    relay.cutDelivery();
+    meter.markDeliveryCut();
   }
   const stopConfirmed = await _stopWorkerCgroup({
     driver,
@@ -541,7 +563,7 @@ async function _executeUnderDeadline(options: {
     ? budgetMs
     : Math.min(
         budgetMs,
-        Math.max(0, Number((raceResult.atNs - startNs) / 1_000_000n)),
+        Math.max(0, Number((raceResult.atNs - dispatchStartNs) / 1_000_000n)),
       );
   return {
     exitCode: settled.exitCode,
@@ -614,75 +636,136 @@ function _tryReadInitial(meter: Readonly<Meter>): InitialInput | undefined {
   }
 }
 
+/** Assembles the final `RunSlotResult` after stop confirmation and drain. */
+function _assembleSlotResult(options: {
+  execOutcome: Readonly<SupervisedExecOutcome>;
+  residency: Readonly<ModelResidencyResult>;
+  meter: Readonly<Meter>;
+  startedAtUtc: string;
+  drainFailed: boolean;
+}): RunSlotResult {
+  const { execOutcome, residency, meter, startedAtUtc, drainFailed } = options;
+  meter.recordProcessExit({
+    exitCode: execOutcome.exitCode,
+    signal: execOutcome.signal,
+    supervisorTimeout: execOutcome.supervisorTimeout,
+    nativeTimeout: false,
+    stopConfirmed: execOutcome.stopConfirmed,
+    drainFailed,
+  });
+  return {
+    execution: meter.finish(),
+    initial: _tryReadInitial(meter),
+    elapsedMs: execOutcome.elapsedMs,
+    terminationLatencyMs: execOutcome.terminationLatencyMs,
+    warmState: residency.warmState,
+    reloaded: residency.reloaded,
+    startedAtUtc,
+    stopConfirmed: execOutcome.stopConfirmed,
+    failureReasons: meter.getFailureReasons(),
+  };
+}
+
+type ResolvedSlotRuntime = {
+  driver: Readonly<SupervisorDockerDriver>;
+  clock: Readonly<MonotonicClock>;
+  upstream: URL;
+  cgroupName: string;
+  drainTimeoutMs: number;
+  stopConfirmTimeoutMs: number;
+};
+
+/** Resolves default runtime hooks and validates `startNs` against host clock. */
+function _resolveSlotRuntime(
+  options: Readonly<RunSlotOptions>,
+): ResolvedSlotRuntime {
+  const clock = options.clock ?? REAL_CLOCK;
+  if (options.startNs > clock.nowNs()) {
+    throw new Error("startNs cannot be ahead of the host monotonic clock.");
+  }
+  return {
+    driver: options.driver ?? createDockerDriver(),
+    clock,
+    upstream: options.upstream ?? DEFAULT_UPSTREAM_URL,
+    cgroupName: options.cgroupName ?? WORKER_CGROUP_NAME,
+    drainTimeoutMs: options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS,
+    stopConfirmTimeoutMs:
+      options.stopConfirmTimeoutMs ?? DEFAULT_STOP_CONFIRM_TIMEOUT_MS,
+  };
+}
+
+/** Executes, drains, and finalizes one relay-backed slot inside `try/finally`. */
+async function _runSlotWithRelay(options: {
+  runOptions: Readonly<RunSlotOptions>;
+  slot: Readonly<Slot>;
+  rt: Readonly<ResolvedSlotRuntime>;
+  residency: Readonly<ModelResidencyResult>;
+  validatedInput: Buffer;
+  relay: Readonly<Relay>;
+  meter: Readonly<Meter>;
+}): Promise<RunSlotResult> {
+  const { runOptions, slot, rt, residency, validatedInput, relay, meter } =
+    options;
+  const startedAtUtc = new Date().toISOString();
+  try {
+    const execOutcome = await _executeUnderDeadline({
+      slot,
+      containerId: runOptions.containerId,
+      cgroupName: rt.cgroupName,
+      input: validatedInput,
+      clock: rt.clock,
+      driver: rt.driver,
+      relay,
+      meter,
+      stopConfirmTimeoutMs: rt.stopConfirmTimeoutMs,
+    });
+    const drainFailed = await _drainRelayWithClock(
+      relay,
+      rt.clock,
+      rt.drainTimeoutMs,
+    );
+    return _assembleSlotResult({
+      execOutcome,
+      residency,
+      meter,
+      startedAtUtc,
+      drainFailed,
+    });
+  } finally {
+    await relay.close();
+  }
+}
+
 /** Runs one preflighted slot inside an already-acquired serial lock boundary. */
 async function _executeLockedSlot(
   options: Readonly<RunSlotOptions>,
   slot: Readonly<Slot>,
   validatedInput: Buffer,
 ): Promise<RunSlotResult> {
-  const driver = options.driver ?? createDockerDriver();
-  const clock = options.clock ?? REAL_CLOCK;
-  const upstream = options.upstream ?? DEFAULT_UPSTREAM_URL;
-  const cgroupName = options.cgroupName ?? WORKER_CGROUP_NAME;
-  const drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
-  const stopConfirmTimeoutMs =
-    options.stopConfirmTimeoutMs ?? DEFAULT_STOP_CONFIRM_TIMEOUT_MS;
-
+  const rt = _resolveSlotRuntime(options);
   const residency = await _preflightSlot({
     runOptions: options,
-    driver,
-    upstream,
-    cgroupName,
+    driver: rt.driver,
+    upstream: rt.upstream,
+    cgroupName: rt.cgroupName,
   });
   const meter = createMeter(slot.arm);
-  const startedAtUtc = new Date().toISOString();
   const relay = await _startSlotRelay({
     runOptions: options,
     slot,
-    upstream,
-    drainTimeoutMs,
+    upstream: rt.upstream,
+    drainTimeoutMs: rt.drainTimeoutMs,
     meter,
   });
-  try {
-    const execOutcome = await _executeUnderDeadline({
-      slot,
-      containerId: options.containerId,
-      cgroupName,
-      input: validatedInput,
-      startNs: options.startNs,
-      clock,
-      driver,
-      relay,
-      meter,
-      stopConfirmTimeoutMs,
-    });
-    const drainFailed = await _drainRelayWithClock(
-      relay,
-      clock,
-      drainTimeoutMs,
-    );
-    meter.recordProcessExit({
-      exitCode: execOutcome.exitCode,
-      signal: execOutcome.signal,
-      supervisorTimeout: execOutcome.supervisorTimeout,
-      nativeTimeout: false,
-      stopConfirmed: execOutcome.stopConfirmed,
-      drainFailed,
-    });
-    return {
-      execution: meter.finish(),
-      initial: _tryReadInitial(meter),
-      elapsedMs: execOutcome.elapsedMs,
-      terminationLatencyMs: execOutcome.terminationLatencyMs,
-      warmState: residency.warmState,
-      reloaded: residency.reloaded,
-      startedAtUtc,
-      stopConfirmed: execOutcome.stopConfirmed,
-      failureReasons: meter.getFailureReasons(),
-    };
-  } finally {
-    await relay.close();
-  }
+  return _runSlotWithRelay({
+    runOptions: options,
+    slot,
+    rt,
+    residency,
+    validatedInput,
+    relay,
+    meter,
+  });
 }
 
 /**

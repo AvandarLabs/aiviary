@@ -162,16 +162,21 @@ type MeterState = {
   lastStopReason: string | undefined;
   sawGuardAbort: boolean;
   sawTerminalAgentEvent: boolean;
+  sawAgentSettledAborted: boolean;
   agentEndAssistantCount: number | undefined;
   piAssistantUsages: PiUsageRecord[];
   requestedCallKeys: Set<string>;
   requestedCallIds: Set<string>;
-  startedCallIds: Set<string>;
-  failedCallIds: Set<string>;
+  startedCallKeys: Set<string>;
+  blockedCallKeys: Set<string>;
+  failedCallKeys: Set<string>;
   guardCallKeys: Set<string>;
-  editCallIds: Set<string>;
+  editCallKeys: Set<string>;
   orphanToolStart: boolean;
   errors: number;
+  lastBeginBodyRef: Uint8Array | undefined;
+  lastObserveChunkRef: Uint8Array | undefined;
+  lastObserveDelivered: boolean;
   processExit: ProcessExitInfo | undefined;
   lastFailureReasons: ReasonCode[];
 };
@@ -304,13 +309,22 @@ function _extractUpstreamUsage(
     return undefined;
   }
   const details = rec["prompt_tokens_details"];
-  let cachedTokens: number | undefined;
-  let cacheWriteTokens: number | undefined;
-  if (typeof details === "object" && details !== null) {
-    const det = details as Record<string, unknown>;
-    cachedTokens = _asNonNegInt(det["cached_tokens"]);
-    cacheWriteTokens = _asNonNegInt(det["cache_creation_input_tokens"]);
-  }
+  const det =
+    typeof details === "object" && details !== null
+      ? (details as Record<string, unknown>)
+      : {};
+  const cachedTokens = _asNonNegInt(
+    det["cached_tokens"] ??
+      det["prompt_cache_hit_tokens"] ??
+      rec["cached_tokens"] ??
+      rec["prompt_cache_hit_tokens"],
+  );
+  const cacheWriteTokens = _asNonNegInt(
+    det["cache_write_tokens"] ??
+      det["cache_creation_input_tokens"] ??
+      rec["cache_write_tokens"] ??
+      rec["cache_creation_input_tokens"],
+  );
   return { promptTokens, completionTokens, cachedTokens, cacheWriteTokens };
 }
 
@@ -582,7 +596,53 @@ function _handleAssistantMessageEnd(
   }
 }
 
-/** Handles `tool_execution_start`, `tool_execution_end`, and `toolResult` messages. */
+/** Returns the current turn-scoped key for a tool call ID. */
+function _toolCallKey(state: MeterState, callId: string): string {
+  const turnScope =
+    state.turnOrdinal > 0 ? state.turnOrdinal : state.assistantTurns;
+  return `${turnScope}:${callId}`;
+}
+
+/** Returns true iff `value` carries a structured `readDirRedirect` guard marker. */
+function _hasReadDirRedirectDetails(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  if (rec["readDirRedirect"] !== undefined && rec["readDirRedirect"] !== null) {
+    return true;
+  }
+  const nestedDetails = rec["details"];
+  return (
+    typeof nestedDetails === "object" &&
+    nestedDetails !== null &&
+    (nestedDetails as Record<string, unknown>)["readDirRedirect"] !== undefined
+  );
+}
+
+/** Records a `tool_execution_start` event (adjusted later if blocked before exec). */
+function _handleToolStart(
+  state: MeterState,
+  event: Record<string, unknown>,
+  callId: string,
+  callKey: string,
+): void {
+  if (
+    !state.requestedCallKeys.has(callKey) &&
+    !state.requestedCallIds.has(callId)
+  ) {
+    state.orphanToolStart = true;
+  }
+  if (!state.blockedCallKeys.has(callKey)) {
+    state.startedCallKeys.add(callKey);
+    const toolName = event["toolName"];
+    if (toolName === "edit" || toolName === "write") {
+      state.editCallKeys.add(callKey);
+    }
+  }
+}
+
+/** Handles `tool_execution_start` and `tool_execution_end` events accurately for pi 1.8.0. */
 function _handleToolEvent(
   state: MeterState,
   event: Record<string, unknown>,
@@ -591,30 +651,36 @@ function _handleToolEvent(
   const rawId = event["toolCallId"];
   const callId =
     typeof rawId === "string" && rawId.length > 0 ? rawId : undefined;
-  if (type === "tool_execution_start" && callId !== undefined) {
-    if (!state.requestedCallIds.has(callId)) {
-      state.orphanToolStart = true;
-    }
-    state.startedCallIds.add(callId);
-    const toolName = event["toolName"];
-    if (toolName === "edit" || toolName === "write") {
-      state.editCallIds.add(callId);
-    }
+  if (callId === undefined) {
     return;
   }
-  if (type === "tool_execution_end" && callId !== undefined) {
+  const callKey = _toolCallKey(state, callId);
+  if (type === "tool_execution_start") {
+    _handleToolStart(state, event, callId, callKey);
+    return;
+  }
+  if (type === "tool_execution_end") {
     if (event["isError"] === true) {
-      state.failedCallIds.add(callId);
+      state.failedCallKeys.add(callKey);
     }
-    const blockedBeforeStart =
-      !state.startedCallIds.has(callId) && event["durationMs"] === undefined;
-    if (blockedBeforeStart || _resultContainsGuardMarker(event["result"])) {
-      state.guardCallKeys.add(`tool:${callId}`);
+    const blockedBeforeExec = event["durationMs"] === undefined;
+    if (blockedBeforeExec) {
+      state.blockedCallKeys.add(callKey);
+      state.startedCallKeys.delete(callKey);
+      state.editCallKeys.delete(callKey);
+    }
+    if (
+      blockedBeforeExec ||
+      _resultContainsGuardMarker(event["result"]) ||
+      _hasReadDirRedirectDetails(event["result"]) ||
+      _hasReadDirRedirectDetails(event["details"])
+    ) {
+      state.guardCallKeys.add(`tool:${callKey}`);
     }
   }
 }
 
-/** Handles `agent_end`, `compaction_*`, and explicit fault/guard events. */
+/** Handles `agent_end`, `agent_settled`, `compaction_*`, and explicit fault/guard events. */
 function _handleLifecycleEvent(
   state: MeterState,
   event: Record<string, unknown>,
@@ -632,15 +698,17 @@ function _handleLifecycleEvent(
   }
   if (type === "agent_end" || type === "agent_settled") {
     state.sawTerminalAgentEvent = true;
+    if (type === "agent_settled" && event["aborted"] === true) {
+      state.sawAgentSettledAborted = true;
+    }
     if (type === "agent_end" && Array.isArray(event["messages"])) {
-      const assistantCount = event["messages"].filter((msg) => {
+      state.agentEndAssistantCount = event["messages"].filter((msg) => {
         return (
           typeof msg === "object" &&
           msg !== null &&
           (msg as Record<string, unknown>)["role"] === "assistant"
         );
       }).length;
-      state.agentEndAssistantCount = assistantCount;
     }
     return;
   }
@@ -655,6 +723,34 @@ function _handleLifecycleEvent(
   }
   if (type === "event_dropped") {
     state.droppedEvents = true;
+  }
+}
+
+/** Handles a `message_end` event for assistant or `toolResult` messages. */
+function _handleMessageEndEvent(state: MeterState, message: unknown): void {
+  if (typeof message !== "object" || message === null) {
+    return;
+  }
+  const msg = message as Record<string, unknown>;
+  if (msg["role"] === "assistant") {
+    _handleAssistantMessageEnd(state, msg);
+    return;
+  }
+  if (msg["role"] === "toolResult") {
+    const callId = msg["toolCallId"];
+    if (typeof callId !== "string" || callId.length === 0) {
+      return;
+    }
+    const callKey = _toolCallKey(state, callId);
+    if (msg["isError"] === true) {
+      state.failedCallKeys.add(callKey);
+    }
+    if (
+      _resultContainsGuardMarker(msg["content"]) ||
+      _hasReadDirRedirectDetails(msg["details"])
+    ) {
+      state.guardCallKeys.add(`tool:${callKey}`);
+    }
   }
 }
 
@@ -688,21 +784,7 @@ function _consumePiEventLine(state: MeterState, line: string): void {
     return;
   }
   if (type === "message_end") {
-    const message = event["message"];
-    if (typeof message === "object" && message !== null) {
-      const msg = message as Record<string, unknown>;
-      if (msg["role"] === "assistant") {
-        _handleAssistantMessageEnd(state, msg);
-      } else if (msg["role"] === "toolResult") {
-        const callId = msg["toolCallId"];
-        if (typeof callId === "string" && msg["isError"] === true) {
-          state.failedCallIds.add(callId);
-          if (_resultContainsGuardMarker(msg["content"])) {
-            state.guardCallKeys.add(`tool:${callId}`);
-          }
-        }
-      }
-    }
+    _handleMessageEndEvent(state, event["message"]);
     return;
   }
   if (type === "tool_execution_start" || type === "tool_execution_end") {
@@ -801,8 +883,7 @@ function _unknownTokenSummary(options: {
   };
 }
 
-/** Sums reconciled per-request token counts across all tracked upstream requests. */
-function _sumReconciledRequests(state: MeterState): {
+type ReconciledTotals = {
   firstPrompt: number;
   totalInput: number;
   totalCacheRead: number;
@@ -810,49 +891,46 @@ function _sumReconciledRequests(state: MeterState): {
   totalOutput: number;
   missingUsage: boolean;
   hasConflict: boolean;
-} {
+};
+
+/** Sums reconciled per-request token counts across all tracked upstream requests. */
+function _sumReconciledRequests(state: MeterState): ReconciledTotals {
   let piCursor = 0;
-  let firstPrompt = 0;
-  let totalInput = 0;
-  let totalCacheRead = 0;
-  let totalCacheWrite = 0;
-  let totalOutput = 0;
-  let missingUsage = false;
-  let hasConflict = false;
+  const totals: ReconciledTotals = {
+    firstPrompt: 0,
+    totalInput: 0,
+    totalCacheRead: 0,
+    totalCacheWrite: 0,
+    totalOutput: 0,
+    missingUsage: false,
+    hasConflict: false,
+  };
   state.requests.forEach((req, idx) => {
     const alignedPi =
       !req.isCompaction && piCursor < state.piAssistantUsages.length
         ? state.piAssistantUsages[piCursor++]
         : undefined;
     if (req.drainFailed || req.finalUsage === undefined) {
-      missingUsage = true;
+      totals.missingUsage = true;
       return;
     }
     const reconciled = _reconcileSingleRequest(req.finalUsage, alignedPi);
     if (!reconciled.ok) {
-      hasConflict = true;
+      totals.hasConflict = true;
       return;
     }
     if (idx === 0) {
-      firstPrompt = reconciled.promptTotal;
+      totals.firstPrompt = reconciled.promptTotal;
     }
-    totalInput += reconciled.input;
-    totalCacheRead += reconciled.cacheRead;
-    totalCacheWrite += reconciled.cacheWrite;
-    totalOutput += reconciled.output;
+    totals.totalInput += reconciled.input;
+    totals.totalCacheRead += reconciled.cacheRead;
+    totals.totalCacheWrite += reconciled.cacheWrite;
+    totals.totalOutput += reconciled.output;
   });
   if (piCursor < state.piAssistantUsages.length) {
-    hasConflict = true;
+    totals.hasConflict = true;
   }
-  return {
-    firstPrompt,
-    totalInput,
-    totalCacheRead,
-    totalCacheWrite,
-    totalOutput,
-    missingUsage,
-    hasConflict,
-  };
+  return totals;
 }
 
 /** Reconciles all relay requests against pi assistant `message_end` usages. */
@@ -870,33 +948,30 @@ function _reconcileTokenAccounting(state: MeterState): TokenAccountingSummary {
       anyDrainFailed,
     });
   }
-  if (state.piAssistantUsages.length > state.requests.length) {
-    return _unknownTokenSummary({
-      reason: "unobserved",
-      hasConflict: true,
-      missingUsage: false,
-      anyDrainFailed,
-    });
-  }
-  const summed = _sumReconciledRequests(state);
+  const summed =
+    state.piAssistantUsages.length > state.requests.length
+      ? { missingUsage: false, hasConflict: true }
+      : _sumReconciledRequests(state);
   if (summed.missingUsage || summed.hasConflict || anyDrainFailed) {
+    const reason = anyDrainFailed
+      ? "drain_failed"
+      : summed.missingUsage
+        ? "provider_omitted"
+        : "unobserved";
     return _unknownTokenSummary({
-      reason: anyDrainFailed
-        ? "drain_failed"
-        : summed.missingUsage
-          ? "provider_omitted"
-          : "unobserved",
+      reason,
       hasConflict: summed.hasConflict,
       missingUsage: summed.missingUsage,
       anyDrainFailed,
     });
   }
+  const ok = summed as ReconciledTotals;
   return {
-    firstPromptTokens: { status: "observed", value: summed.firstPrompt },
-    inputTokens: { status: "observed", value: summed.totalInput },
-    cacheReadTokens: { status: "observed", value: summed.totalCacheRead },
-    cacheWriteTokens: { status: "observed", value: summed.totalCacheWrite },
-    outputTokens: { status: "observed", value: summed.totalOutput },
+    firstPromptTokens: { status: "observed", value: ok.firstPrompt },
+    inputTokens: { status: "observed", value: ok.totalInput },
+    cacheReadTokens: { status: "observed", value: ok.totalCacheRead },
+    cacheWriteTokens: { status: "observed", value: ok.totalCacheWrite },
+    outputTokens: { status: "observed", value: ok.totalOutput },
     hasConflict: false,
     missingUsage: false,
     anyDrainFailed: false,
@@ -939,9 +1014,9 @@ function _resolveTerminalReason(
   }
   if (
     exit?.exitCode === 0 &&
-    (state.sawTerminalAgentEvent ||
-      state.lastStopReason === "stop" ||
-      state.lastStopReason === "length")
+    !state.sawAgentSettledAborted &&
+    state.lastStopReason === "stop" &&
+    state.sawTerminalAgentEvent
   ) {
     return "normal_stop";
   }
@@ -965,24 +1040,23 @@ function _evaluateCompleteness(
     reasons.add("drain_failed");
     reasons.add("accounting_incomplete");
   }
-  if (tokens.hasConflict || tokens.missingUsage || state.initialError) {
-    reasons.add("accounting_incomplete");
-  }
   const missingAgentEvents =
     state.agentEndAssistantCount !== undefined &&
     state.agentEndAssistantCount > state.assistantTurns;
   const unfinishedCompaction =
     !timedOut && state.compactionStarts > state.compactionEnds;
   if (
+    tokens.hasConflict ||
+    tokens.missingUsage ||
+    state.initialError ||
+    !state.sawPiEvents ||
     state.streamCorrupted ||
     state.droppedEvents ||
     state.orphanToolStart ||
     missingAgentEvents ||
-    unfinishedCompaction
+    unfinishedCompaction ||
+    terminalReason === "unknown"
   ) {
-    reasons.add("accounting_incomplete");
-  }
-  if (terminalReason === "unknown") {
     reasons.add("accounting_incomplete");
   }
   const list = [...reasons];
@@ -1009,12 +1083,58 @@ function _resolveCounterSource(state: MeterState): Execution["counterSource"] {
   return "none";
 }
 
-/** Wraps an observed integer count, or returns tagged unknown if pi stream dropped. */
+/** Wraps an observed integer count, or returns tagged unknown if unobserved/dropped. */
 function _piCount(state: MeterState, value: number): ObservedCount {
+  if (!state.sawPiEvents) {
+    return { status: "unknown", reason: "unobserved" };
+  }
   if (state.streamCorrupted || state.droppedEvents || state.orphanToolStart) {
     return { status: "unknown", reason: "stream_dropped" };
   }
   return { status: "observed", value };
+}
+
+/** Builds the validated `Execution` payload from finalized meter totals. */
+function _buildExecutionRecord(options: {
+  state: MeterState;
+  tokens: Readonly<TokenAccountingSummary>;
+  terminalReason: Execution["terminalReason"];
+  coverage: Execution["coverage"];
+}): Execution {
+  const { state, tokens, terminalReason, coverage } = options;
+  const exit = state.processExit;
+  const interruptedCount = state.requests.filter((r) => {
+    return r.interrupted;
+  }).length;
+  const drainedCount = state.requests.filter((r) => {
+    return r.drained;
+  }).length;
+  return EXECUTION_SCHEMA.parse({
+    exitCode: exit?.exitCode ?? null,
+    signal: exit?.signal ?? null,
+    supervisorTimeout: exit?.supervisorTimeout ?? false,
+    nativeTimeout: exit?.nativeTimeout ?? false,
+    terminalReason,
+    turns: _piCount(state, state.assistantTurns),
+    requestedCalls: _piCount(state, state.requestedCallKeys.size),
+    callStarts: _piCount(state, state.startedCallKeys.size),
+    callFailures: _piCount(state, state.failedCallKeys.size),
+    errors: _piCount(state, state.errors),
+    guardEvents: _piCount(state, state.guardCallKeys.size),
+    editEvents: _piCount(state, state.editCallKeys.size),
+    compactionEvents: _piCount(state, state.compactionEnds),
+    requests: { status: "observed", value: state.requests.length },
+    firstPromptTokens: tokens.firstPromptTokens,
+    inputTokens: tokens.inputTokens,
+    cacheReadTokens: tokens.cacheReadTokens,
+    cacheWriteTokens: tokens.cacheWriteTokens,
+    outputTokens: tokens.outputTokens,
+    interruptedRequests: { status: "observed", value: interruptedCount },
+    drainedRequests: { status: "observed", value: drainedCount },
+    deliveredBytes: { status: "observed", value: state.deliveredBytes },
+    counterSource: _resolveCounterSource(state),
+    coverage,
+  });
 }
 
 /** Finalizes open requests, reconciles counters, and returns a validated `Execution`. */
@@ -1031,41 +1151,7 @@ function _finalizeExecution(state: MeterState): Execution {
     terminalReason,
   );
   state.lastFailureReasons = reasons;
-
-  const interruptedCount = state.requests.filter((req) => {
-    return req.interrupted;
-  }).length;
-  const drainedCount = state.requests.filter((req) => {
-    return req.drained;
-  }).length;
-  const exit = state.processExit;
-
-  return EXECUTION_SCHEMA.parse({
-    exitCode: exit?.exitCode ?? null,
-    signal: exit?.signal ?? null,
-    supervisorTimeout: exit?.supervisorTimeout ?? false,
-    nativeTimeout: exit?.nativeTimeout ?? false,
-    terminalReason,
-    turns: _piCount(state, state.assistantTurns),
-    requestedCalls: _piCount(state, state.requestedCallKeys.size),
-    callStarts: _piCount(state, state.startedCallIds.size),
-    callFailures: _piCount(state, state.failedCallIds.size),
-    errors: _piCount(state, state.errors),
-    guardEvents: _piCount(state, state.guardCallKeys.size),
-    editEvents: _piCount(state, state.editCallIds.size),
-    compactionEvents: _piCount(state, state.compactionEnds),
-    requests: { status: "observed", value: state.requests.length },
-    firstPromptTokens: tokens.firstPromptTokens,
-    inputTokens: tokens.inputTokens,
-    cacheReadTokens: tokens.cacheReadTokens,
-    cacheWriteTokens: tokens.cacheWriteTokens,
-    outputTokens: tokens.outputTokens,
-    interruptedRequests: { status: "observed", value: interruptedCount },
-    drainedRequests: { status: "observed", value: drainedCount },
-    deliveredBytes: { status: "observed", value: state.deliveredBytes },
-    counterSource: _resolveCounterSource(state),
-    coverage,
-  });
+  return _buildExecutionRecord({ state, tokens, terminalReason, coverage });
 }
 
 /** Creates an initial empty mutable `MeterState` for `arm`. */
@@ -1095,33 +1181,73 @@ function _createInitialState(
     lastStopReason: undefined,
     sawGuardAbort: false,
     sawTerminalAgentEvent: false,
+    sawAgentSettledAborted: false,
     agentEndAssistantCount: undefined,
     piAssistantUsages: [],
     requestedCallKeys: new Set<string>(),
     requestedCallIds: new Set<string>(),
-    startedCallIds: new Set<string>(),
-    failedCallIds: new Set<string>(),
+    startedCallKeys: new Set<string>(),
+    blockedCallKeys: new Set<string>(),
+    failedCallKeys: new Set<string>(),
     guardCallKeys: new Set<string>(),
-    editCallIds: new Set<string>(),
+    editCallKeys: new Set<string>(),
     orphanToolStart: false,
     errors: 0,
+    lastBeginBodyRef: undefined,
+    lastObserveChunkRef: undefined,
+    lastObserveDelivered: false,
     processExit: undefined,
     lastFailureReasons: [],
   };
 }
 
-/** Handles a typed relay byte notification on the matching request tracker. */
+/** Handles `onRequestStart`, deduplicating if `begin(body)` already started it. */
+function _handleRelayStart(
+  state: MeterState,
+  event: Readonly<RelayRequestStartEvent>,
+): void {
+  if (
+    state.lastBeginBodyRef !== undefined &&
+    event.body === state.lastBeginBodyRef &&
+    state.activeRequest !== undefined
+  ) {
+    state.lastBeginBodyRef = undefined;
+    state.activeRequest.ordinal = event.requestOrdinal;
+    return;
+  }
+  state.lastBeginBodyRef = undefined;
+  _startTrackedRequest(state, event.body, event.requestOrdinal);
+}
+
+/** Handles `onRequestBytes`, deduplicating if `observe(chunk)` already fed it. */
 function _handleRelayBytes(
   state: MeterState,
   event: Readonly<RelayRequestByteEvent>,
 ): void {
+  const effectiveDelivered = event.delivered && !state.deliveryCut;
+  if (
+    state.lastObserveChunkRef !== undefined &&
+    event.chunk === state.lastObserveChunkRef
+  ) {
+    state.lastObserveChunkRef = undefined;
+    if (state.lastObserveDelivered && !effectiveDelivered) {
+      state.deliveredBytes = Math.max(
+        0,
+        state.deliveredBytes - event.chunk.byteLength,
+      );
+    } else if (!state.lastObserveDelivered && effectiveDelivered) {
+      state.deliveredBytes += event.chunk.byteLength;
+    }
+    return;
+  }
+  state.lastObserveChunkRef = undefined;
   const target = state.requests.find((req) => {
     return req.ordinal === event.requestOrdinal;
   });
   if (target === undefined) {
     return;
   }
-  if (event.delivered && !state.deliveryCut) {
+  if (effectiveDelivered) {
     state.deliveredBytes += event.chunk.byteLength;
   }
   _feedRequestBytes(target, event.chunk, false);
@@ -1162,6 +1288,7 @@ export function createMeter(
   const state = _createInitialState(arm, options);
   return {
     begin: (body) => {
+      state.lastBeginBodyRef = body;
       _startTrackedRequest(state, body);
     },
     observe: (chunk) => {
@@ -1169,13 +1296,15 @@ export function createMeter(
       if (active === undefined) {
         return;
       }
+      state.lastObserveChunkRef = chunk;
+      state.lastObserveDelivered = !state.deliveryCut;
       if (!state.deliveryCut) {
         state.deliveredBytes += chunk.byteLength;
       }
       _feedRequestBytes(active, chunk, false);
     },
     onRequestStart: (event) => {
-      _startTrackedRequest(state, event.body, event.requestOrdinal);
+      _handleRelayStart(state, event);
     },
     onRequestBytes: (event) => {
       _handleRelayBytes(state, event);

@@ -115,6 +115,31 @@ async function _listenForwarderServer(
   return address.port;
 }
 
+/** Closes the forwarder server and destroys all tracked sockets idempotently. */
+function _createForwarderCloser(
+  server: Server,
+  tracked: Set<Socket>,
+): () => Promise<void> {
+  let closed = false;
+  return () => {
+    if (closed) {
+      return Promise.resolve();
+    }
+    closed = true;
+    tracked.forEach((socket) => {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
+    tracked.clear();
+    return new Promise<void>((resolvePromise) => {
+      server.close(() => {
+        resolvePromise();
+      });
+    });
+  };
+}
+
 /**
  * Starts a loopback-only TCP server (default `127.0.0.1:11434`) that bridges
  * connections to a dedicated per-slot Unix domain socket owned by the relay.
@@ -148,29 +173,11 @@ export async function startLoopbackForwarder(
   const hostLiteral = parsed.listenHost.includes(":")
     ? `[${parsed.listenHost}]`
     : parsed.listenHost;
-  let closed = false;
-
   return {
     host: parsed.listenHost,
     port: boundPort,
     url: new URL(`http://${hostLiteral}:${boundPort}`),
-    close: () => {
-      if (closed) {
-        return Promise.resolve();
-      }
-      closed = true;
-      tracked.forEach((socket) => {
-        if (!socket.destroyed) {
-          socket.destroy();
-        }
-      });
-      tracked.clear();
-      return new Promise<void>((resolvePromise) => {
-        server.close(() => {
-          resolvePromise();
-        });
-      });
-    },
+    close: _createForwarderCloser(server, tracked),
   };
 }
 

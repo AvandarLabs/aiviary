@@ -180,15 +180,19 @@ isolation, host-clock deadlines, detached descendant shutdown, and serial slot
 locking:
 
 - **Container layout (`evals/magpie/runtime/compose.yaml`, `docker.ts`):**
-  Runs the task container with `network_mode: none`, non-root unprivileged
-  worker user (`10001:10001`), `privileged: false`, `cap_drop: ["ALL"]`,
+  Runs the task container with `network_mode: none`, supervisor/forwarder
+  identity (`10002:10002`) distinct from the unprivileged worker identity
+  (`10001:10001`), `privileged: false`, `cap_drop: ["ALL"]`,
   `no-new-privileges:true`, read-only staged runtime mounts
   (`/opt/m2/workspace:ro`, `/opt/m2/bin:ro`), ephemeral `0700` `/run/m2/home`
-  tmpfs, and a per-slot shared socket volume (`/run/m2/relay`) connecting only
-  to the separate `supervisor` container. `assertContainerIsolation()` and
+  tmpfs, and a per-slot shared socket volume (`/run/m2/relay`, `0600` or `0660`
+  owned by `10002:10002` and inaccessible to worker UID `10001`). Host-driven
+  `docker exec -u 0` owns `/sys/fs/cgroup/magpie-worker` and places each gated
+  worker (`-u 10001:10001`) into `cgroup.procs` before `exec` so UID `10001`
+  never owns or writes its own cgroup. `assertContainerIsolation()` and
   `loadRuntimeCompose()` reject host Docker socket mounts, host home mounts,
-  writable runtime mounts, root users, capabilities, or image digest drift
-  before dispatch.
+  writable runtime mounts, root or worker-matching container users,
+  capabilities, or image digest drift before dispatch.
 - **Machine-wide lock and residency (`acquireMachineLock`, `ensureModelResidency`):**
   Acquires an exclusive `O_CREAT | O_EXCL` lock across all campaign
   destinations on the host and serializes slots on that lock so a second slot
@@ -197,15 +201,17 @@ locking:
   once outside timing and rewarming only on lost residency (`reloaded: true`)
   without flushing caches or evicting other models.
 - **Monotonic deadline, cgroup freeze, and drain (`runSlot`, `stopSlot`):**
-  Measures wall time from a single host monotonic origin (`startNs: bigint`),
-  capping `elapsedMs` at `slot.agentSeconds * 1000` on expiry and recording
-  `terminationLatencyMs` separately. On exit or deadline, immediately cuts
-  relay delivery, freezes the delegated worker-only cgroup (`magpie-worker`,
-  leaving container PID 1 and the loopback forwarder untouched), kills all
-  worker members including detached writers, verifies `cgroup.procs` empty
-  before unfreezing for grading (leaving the workspace frozen and marking
-  `stop_unconfirmed` if verification fails), and blocks the next slot until
-  upstream drain (capped at 600 s) and meter reconciliation finish.
+  Captures agent dispatch start time on the host monotonic clock after
+  preflight, warm-up, and relay startup complete so none of those are billed to
+  the agent budget, capping `elapsedMs` at `slot.agentSeconds * 1000` on expiry
+  and recording `terminationLatencyMs` separately. On exit or deadline,
+  immediately cuts relay delivery, freezes the root-owned worker cgroup
+  (`magpie-worker`, leaving container PID 1 and the `10002:10002` forwarder
+  untouched), kills all worker members including detached writers, verifies
+  `cgroup.procs` empty before unfreezing for grading (leaving the workspace
+  frozen and marking `stop_unconfirmed` if verification fails), and blocks the
+  next slot until upstream drain (capped at 600 s) and meter reconciliation
+  finish.
 
 ## Ordered initial prompt and tool overhead calibration (D10)
 

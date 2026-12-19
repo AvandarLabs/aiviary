@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,12 +15,17 @@ const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
 /** Default delegated cgroup v2 leaf reserved exclusively for worker processes. */
 export const WORKER_CGROUP_NAME = "magpie-worker" as const;
 
-/** Default unprivileged UID:GID assigned to task worker executions. */
+/** Unprivileged UID:GID assigned exclusively to task worker executions. */
 export const WORKER_UID_GID = "10001:10001" as const;
+
+/** Supervisor and task-side forwarder UID:GID distinct from worker UID 10001. */
+export const SUPERVISOR_UID_GID = "10002:10002" as const;
 
 const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const CGROUP_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ROOT_USER_RE = /^(?:0|root)(?::.*)?$/i;
+const WORKER_USER_RE = /^10001(?::.*)?$/;
+const WORKER_PID_RE = /__MAGPIE_WORKER_PID__([0-9]+)/;
 const FORBIDDEN_MOUNT_PATTERNS: readonly RegExp[] = [
   /docker\.sock/i,
   /^\/Users(?:\/|$)/i,
@@ -61,6 +67,15 @@ export type WorkerExecOptions = {
   relayUrl?: URL;
   relaySocketPath?: string;
   onStdoutLine: (line: string) => void;
+};
+
+/** Parameters for building `docker exec` argv for a gated unprivileged worker. */
+export type BuildWorkerExecArgvOptions = {
+  containerId: string;
+  cwd: string;
+  env: Readonly<Record<string, string>>;
+  gateFifoPath: string;
+  argv: readonly string[];
 };
 
 /** Signal union recognized for worker exit reporting. */
@@ -120,7 +135,7 @@ const RUNTIME_COMPOSE_SCHEMA = z.strictObject({
   services: z.strictObject({
     supervisor: z.strictObject({
       image: z.string().min(1),
-      user: z.string().min(1),
+      user: z.literal(SUPERVISOR_UID_GID),
       read_only: z.literal(true),
       privileged: z.literal(false),
       cap_drop: z.array(z.string()).min(1),
@@ -133,7 +148,7 @@ const RUNTIME_COMPOSE_SCHEMA = z.strictObject({
     task: z.strictObject({
       image: z.string().min(1),
       network_mode: z.literal("none"),
-      user: z.string().min(1),
+      user: z.literal(SUPERVISOR_UID_GID),
       working_dir: z.literal(EVAL_CWD),
       privileged: z.literal(false),
       cap_drop: z.array(z.string()).min(1),
@@ -209,8 +224,57 @@ function _normalizeSignal(
 }
 
 /**
+ * Builds the `docker exec -u 0` argv array used for all host-controlled root
+ * cgroup setup, placement, freeze, kill, and unfreeze operations.
+ *
+ * @param containerId Target task container ID.
+ * @param args Command and arguments executed as UID 0 inside the container.
+ * @returns Direct `docker` argv array (no shell).
+ */
+export function buildDockerControlArgv(
+  containerId: string,
+  args: readonly string[],
+): string[] {
+  _assertValidContainerId(containerId);
+  return ["exec", "-u", "0", containerId, ...args];
+}
+
+/**
+ * Builds the `docker exec -i -u 10001:10001` argv array for launching an
+ * unprivileged worker gated on a root-owned FIFO so UID 10001 never owns or
+ * writes to `cgroup.procs`.
+ *
+ * @param options Container ID, cwd, sterile env, gate FIFO path, and arm argv.
+ * @returns Direct `docker` argv array.
+ */
+export function buildWorkerExecArgv(
+  options: Readonly<BuildWorkerExecArgvOptions>,
+): string[] {
+  _assertValidContainerId(options.containerId);
+  const envArgs = Object.entries(options.env).flatMap(([key, value]) => {
+    return ["-e", `${key}=${value}`];
+  });
+  return [
+    "exec",
+    "-i",
+    "-u",
+    WORKER_UID_GID,
+    "-w",
+    options.cwd,
+    ...envArgs,
+    options.containerId,
+    "sh",
+    "-c",
+    'printf "__MAGPIE_WORKER_PID__%d\\n" "$$" >&2; read _ < "$1"; shift; exec "$@"',
+    "magpie-worker-gate",
+    options.gateFifoPath,
+    ...options.argv,
+  ];
+}
+
+/**
  * Loads and validates `evals/magpie/runtime/compose.yaml` without following
- * symlinks, checking required isolation flags and read-only runtime mounts.
+ * symlinks, checking UID separation, isolation flags, and read-only mounts.
  *
  * @param root Optional repository root.
  * @returns Validated `RuntimeComposeSpec`.
@@ -287,9 +351,9 @@ function _assertSafeContainerMounts(mounts: readonly ContainerMount[]): void {
 }
 
 /**
- * Verifies effective container isolation (network none, non-root worker user,
- * unprivileged, dropped caps, no-new-privileges, safe mounts, optional image
- * digest) prior to dispatching a scored slot.
+ * Verifies effective container isolation (network none, non-root supervisor
+ * forwarder user distinct from worker UID 10001, unprivileged, dropped caps,
+ * no-new-privileges, safe mounts, optional image digest) before dispatch.
  *
  * @param inspection Inspected container configuration.
  * @param expectedImageDigest Optional pinned `sha256:...` image digest.
@@ -306,6 +370,11 @@ export function assertContainerIsolation(
   if (inspection.user === "" || ROOT_USER_RE.test(inspection.user)) {
     throw new Error(
       `Task container must run as an unprivileged non-root user, got '${inspection.user}'.`,
+    );
+  }
+  if (WORKER_USER_RE.test(inspection.user)) {
+    throw new Error(
+      `Task container forwarder identity must be distinct from worker UID ${WORKER_UID_GID}.`,
     );
   }
   if (inspection.privileged) {
@@ -362,17 +431,15 @@ async function _inspectLiveContainer(
   };
 }
 
-/** Runs `docker exec` for a cgroup control operation without invoking a shell. */
+/** Runs `docker exec -u 0` for root cgroup control without invoking a host shell. */
 async function _execDockerControl(
   containerId: string,
   args: readonly string[],
 ): Promise<string> {
-  _assertValidContainerId(containerId);
-  const { stdout } = await execFileAsync("docker", [
-    "exec",
-    containerId,
-    ...args,
-  ]);
+  const { stdout } = await execFileAsync(
+    "docker",
+    buildDockerControlArgv(containerId, args),
+  );
   return stdout;
 }
 
@@ -420,54 +487,118 @@ function _attachStdoutLineReader(
   };
 }
 
-/** Spawns the arm command inside the delegated worker-only cgroup. */
-function _execLiveWorker(
-  options: Readonly<WorkerExecOptions>,
-): WorkerExecHandle {
-  _assertValidContainerId(options.containerId);
-  _assertValidCgroupName(options.cgroupName);
-  const cgroupPath = `/sys/fs/cgroup/${options.cgroupName}`;
-  const envArgs = Object.entries(options.env).flatMap(([key, value]) => {
-    return ["-e", `${key}=${value}`];
-  });
-  const child = spawn(
-    "docker",
-    [
-      "exec",
-      "-i",
-      "-u",
-      WORKER_UID_GID,
-      "-w",
-      options.cwd,
-      ...envArgs,
-      options.containerId,
+/** Watches gated worker stderr for its PID and moves it into root-owned cgroup. */
+function _attachWorkerCgroupGate(options: {
+  stderr: NodeJS.ReadableStream;
+  containerId: string;
+  cgroupPath: string;
+  gateFifoPath: string;
+  onAttachError: () => void;
+}): void {
+  let attached = false;
+  let buf = "";
+  options.stderr.on("data", (chunk: Buffer) => {
+    if (attached) {
+      return;
+    }
+    buf += chunk.toString("utf8");
+    const match = WORKER_PID_RE.exec(buf);
+    if (match === null) {
+      return;
+    }
+    attached = true;
+    const pid = match[1]!;
+    void _execDockerControl(options.containerId, [
       "sh",
       "-c",
-      'printf "%d\\n" "$$" > "$1/cgroup.procs" && shift && exec "$@"',
-      "magpie-cgroup-enter",
-      cgroupPath,
-      ...options.argv,
-    ],
+      'printf "%s\\n" "$2" > "$1/cgroup.procs" && printf "go\\n" > "$3" && rm -f "$3"',
+      "magpie-cgroup-attach",
+      options.cgroupPath,
+      pid,
+      options.gateFifoPath,
+    ]).catch(() => {
+      options.onAttachError();
+    });
+  });
+}
+
+/** Runs the gated `docker exec` child and awaits completion or spawn error. */
+function _spawnGatedWorkerProcess(
+  options: Readonly<WorkerExecOptions>,
+  cgroupPath: string,
+  gateFifoPath: string,
+): Promise<{ exitCode: number | null; signal: WorkerExitSignal | null }> {
+  const child = spawn(
+    "docker",
+    buildWorkerExecArgv({
+      containerId: options.containerId,
+      cwd: options.cwd,
+      env: options.env,
+      gateFifoPath,
+      argv: options.argv,
+    }),
     { stdio: ["pipe", "pipe", "pipe"] },
   );
   const flushStdout = _attachStdoutLineReader(
     child.stdout,
     options.onStdoutLine,
   );
+  _attachWorkerCgroupGate({
+    stderr: child.stderr,
+    containerId: options.containerId,
+    cgroupPath,
+    gateFifoPath,
+    onAttachError: () => {
+      child.kill("SIGKILL");
+    },
+  });
   child.stdin.end(Buffer.from(options.input));
-  const exitPromise = new Promise<{
-    exitCode: number | null;
-    signal: WorkerExitSignal | null;
-  }>((resolvePromise) => {
+  return new Promise((resolvePromise, reject) => {
+    child.once("error", reject);
     child.once("close", (code, signal) => {
       flushStdout();
       resolvePromise({ exitCode: code, signal: _normalizeSignal(signal) });
     });
   });
+}
+
+/** Spawns the unprivileged worker gated on root-owned cgroup placement. */
+function _execLiveWorker(
+  options: Readonly<WorkerExecOptions>,
+): WorkerExecHandle {
+  _assertValidContainerId(options.containerId);
+  _assertValidCgroupName(options.cgroupName);
+  const cgroupPath = `/sys/fs/cgroup/${options.cgroupName}`;
+  const gateFifoPath = `/tmp/.magpie-gate-${randomBytes(8).toString("hex")}`;
+  const exitPromise = _execDockerControl(options.containerId, [
+    "sh",
+    "-c",
+    'mkfifo -m 0640 "$1" && chown 0:10001 "$1"',
+    "magpie-gate-mkfifo",
+    gateFifoPath,
+  ]).then(() => {
+    return _spawnGatedWorkerProcess(options, cgroupPath, gateFifoPath);
+  });
   return { exitPromise };
 }
 
-/** Writes `"1"` or `"0"` to the worker cgroup's `cgroup.freeze` control file. */
+/** Verifies root owns the delegated worker cgroup and UID 10001 cannot write it. */
+async function _verifyLiveCgroup(
+  containerId: string,
+  cgroupName: string,
+): Promise<void> {
+  _assertValidCgroupName(cgroupName);
+  const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
+  await _execDockerControl(containerId, [
+    "sh",
+    "-c",
+    'mkdir -p "$1" && chown 0:0 "$1" && chmod 0755 "$1" && chmod 0644 "$1/cgroup.procs" "$1/cgroup.freeze" && test -w "$1/cgroup.freeze" -a -r "$1/cgroup.procs"',
+    "magpie-cgroup-verify",
+    cgroupPath,
+  ]);
+}
+
+/** Writes `"1"` or `"0"` to the root-owned worker cgroup's `cgroup.freeze`. */
 async function _setLiveCgroupFreeze(
   containerId: string,
   cgroupName: string,
@@ -485,7 +616,7 @@ async function _setLiveCgroupFreeze(
   ]);
 }
 
-/** Kills all processes in the worker cgroup and polls until empty. */
+/** Kills all processes in the root-owned worker cgroup and polls until empty. */
 async function _killLiveCgroup(
   containerId: string,
   cgroupName: string,
@@ -510,25 +641,14 @@ async function _killLiveCgroup(
 
 /**
  * Creates the production Docker + cgroup v2 `SupervisorDockerDriver` that
- * supervises the delegated worker cgroup separately from PID 1 and forwarder.
+ * supervises the root-owned worker cgroup separately from PID 1 and forwarder.
  *
  * @returns Production `SupervisorDockerDriver`.
  */
 export function createDockerDriver(): SupervisorDockerDriver {
   return {
     inspectContainer: _inspectLiveContainer,
-    verifyWorkerCgroup: async (containerId, cgroupName) => {
-      _assertValidCgroupName(cgroupName);
-      const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
-      await _execDockerControl(containerId, [
-        "test",
-        "-w",
-        `${cgroupPath}/cgroup.freeze`,
-        "-a",
-        "-r",
-        `${cgroupPath}/cgroup.procs`,
-      ]);
-    },
+    verifyWorkerCgroup: _verifyLiveCgroup,
     execInWorkerCgroup: _execLiveWorker,
     freezeWorkerCgroup: (containerId, cgroupName) => {
       return _setLiveCgroupFreeze(containerId, cgroupName, "1");
