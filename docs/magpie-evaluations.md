@@ -488,14 +488,17 @@ summaries solely from persisted sanitized evidence (`campaign.json`,
 
 - **Strict pair matching (`buildReport`, `normalizePairRows`):** Validates
   campaign, resource, and attempt schemas, enforces `campaign.scheduleId` and
-  per-arm `configId` pins, matches each `(pairId, attemptGroup)` on campaign,
-  tier, task digest, round, common contract, paired `fixtureOrInstructionHash`,
-  `verifierHash`, `taskBytes`, canonical `pairOrder` (`AB`/`BA` adjacency), and
-  complete execution/grade evidence. Rejects duplicate arm rows and duplicate
-  valid attempt groups (never selecting best-of). Infrastructure, pin, order,
-  duplicate, or missing-slot faults yield explicit `missingSlots`,
-  `invalidGroups`, `partialCounts`, safe `reasonCodes`, `complete: false`, and
-  `exitCode: 1`.
+  requires both calibrated arm `configId` pins in `resources` whenever attempts
+  are present (never bypassing `configId` checks when an arm is absent),
+  matches each `(pairId, attemptGroup)` on campaign, tier, task digest, round,
+  common contract, paired `fixtureOrInstructionHash`, `verifierHash`,
+  `taskBytes`, canonical `pairOrder` (`AB`/`BA` adjacency), and complete
+  execution/grade evidence (including actual Harbor verifier execution on outer
+  rows). Rejects duplicate arm rows, duplicate valid attempt groups (never
+  selecting best-of), foreign `campaignId` rows, and unscheduled `pairId` rows
+  even alongside 11 valid pairs. Infrastructure, pin, order, duplicate, or
+  missing-slot faults yield explicit `missingSlots`, `invalidGroups`,
+  `partialCounts`, safe `reasonCodes`, `complete: false`, and `exitCode: 1`.
 - **Timed pass vs diagnostic outcome (`evaluateAttemptOutcome`):** Recomputes
   `timedPass` directly from `exitCode === 0`, `signal === null`,
   `terminalReason === "normal_stop"`, neither timeout flag,
@@ -527,19 +530,22 @@ summaries solely from persisted sanitized evidence (`campaign.json`,
 
 ## Durable campaign recovery and serial pair orchestration (D10)
 
-`scripts/magpie-eval/campaign/recovery.ts` and
+`scripts/magpie-eval/campaign/recovery.ts`,
+`scripts/magpie-eval/campaign/innerContainer.ts`, and
 `scripts/magpie-eval/campaign/campaign.ts` coordinate Tasks 11 through 21 with
-durable pair recovery, fault retention, and machine-wide lock enforcement:
+durable pair recovery, fault retention, isolated inner container lifecycle, and
+machine-wide lock enforcement:
 
 - **Pre-dispatch recovery and pin verification (`recoverCampaign`,
   `inspectAndRecoverCampaign`):** Verifies `L1` staging, checks the machine-wide
   lock (`assertMachineLockClearOrOwned`) without auto-deleting stale or foreign
   locks, validates `verifyBaseline`, `schedule.v1.json`, `calibration.v1.json`,
-  `cleanInputHashes`, optional `sourceHashes`, and every persisted attempt's
-  slot/budget/`configId` pins against the repository, cleans owned leftover
-  scratch under `<runtimeDir>/scratch` (refusing symlinks or unowned
-  directories and never removing retained evidence in `out`), and atomically
-  recovers any complete pair from two valid matching rows into
+  `cleanInputHashes`, optional `sourceHashes`, both calibrated arm `configId`
+  pins in `resources`, and every persisted attempt's slot/budget/`configId`
+  pins against the repository, cleans owned leftover scratch under
+  `<runtimeDir>/scratch` (refusing symlinks or unowned directories and never
+  removing retained evidence in `out`), and atomically recovers complete pairs
+  (requiring `hasActualHarborVerifierExecution` on `SMOKE_OUTER_PAIR_ID`) into
   `<runtimeDir>/pair-markers.json`.
 - **No retry of scored failures; new attempt groups for invalid pairs:** Valid
   completed pairs (including valid smoke losses) are never replayed. Any torn
@@ -548,24 +554,40 @@ durable pair recovery, fault retention, and machine-wide lock enforcement:
   repair, rerunning executes both arms in canonical `pairOrder` (`AB` or `BA`)
   under a brand-new `attemptGroup` with zero mixed-group pairs and zero best-of
   selection.
-- **L3 smoke and L4 completion gates (`executePairs`):** Requires `L1` and
-  `L2` (`activeContext === 131072`, calibrated arm resources) before any slot,
-  and rechecks lock ownership and local Ollama residency (`ensureModelResidency`)
-  before each ordered slot. In `smoke`, validates and recomputes the first inner
-  pair (`inclusive-date-filter`) before permitting the first outer pair
-  (`constraints-scheduling`), and requires actual Harbor verifier execution
-  (`collected > 0`, numeric reward, native trial ID) before setting
-  `gates.L3 = "passed"`. `run` rejects execution until both smoke gates pass,
-  runs native `smevals report` before inner scratch cleanup, removes owned
-  scratch on errors and `SIGINT`/`SIGTERM`/`SIGHUP`, halts immediately on any
+- **Shared lock, residency tracking, and inner Compose lifecycle
+  (`executePairs`, `provisionInnerContainer`):** Requires `L1` and `L2`
+  (`activeContext === 131072`, calibrated arm resources) before any slot,
+  forwards the acquired `campaignLock`, pinned local `upstream`, `ollamaClient`,
+  and `previouslyWarm` into `runInner`/`runOuter` (`slotOptions`) so `runSlot`
+  shares the campaign lock without deadlocking, and preserves real mid-campaign
+  residency reloads (`warmState: "reloaded"`, `reloaded: true`) on persisted
+  attempts. For each inner slot, `provisionInnerContainer()` validates and
+  brings up `evals/magpie/runtime/compose.yaml` with a per-slot override
+  (`pull_policy: never`, pinned `innerImage`/`supervisorImage`, read-only
+  staged runtime, authenticated relay forwarder, and UID-10001 `/app` tmpfs),
+  copies verified public fixture entries from `containerWorkDir` into `/app`
+  as `10001:10001`, passes `containerId` and `containerWorkDir` to `runInner`,
+  runs native `smevals report` with the staged `smevals-cache` `uvCacheDir`
+  (surfacing any report failure as a `grader_failed` campaign fault before
+  cleanup), and tears down the Compose stack and `slot_relay` volume cleanly in
+  `finally`.
+- **L3 smoke and L4 completion gates (`executePairs`):** In `smoke`, validates
+  and recomputes the first inner pair (`inclusive-date-filter`) before
+  permitting the first outer pair (`constraints-scheduling`), and requires
+  actual Harbor verifier execution (`collected > 0`, numeric reward, native
+  trial ID) before setting `gates.L3 = "passed"`. `run` rejects execution until
+  both smoke gates pass, removes owned scratch on errors and
+  `SIGINT`/`SIGTERM`/`SIGHUP`, halts immediately on any
   staging/transport/accounting/privacy/grading fault, and promotes
   `gates.L4 = "passed"` only after confirming 11 valid pairs (8 inner, 3 outer,
   16 inner and 6 outer rows) with zero missing slots.
 
 ## Operator CLI, private sibling cache, and offline replay (D10)
 
-`scripts/magpie-eval/main.ts` and `scripts/magpie-eval/cli/cli.ts` expose the
-five scriptable operator commands via root `pnpm magpie-eval`:
+`scripts/magpie-eval/main.ts`, `scripts/magpie-eval/cli/env.ts`,
+`scripts/magpie-eval/cli/stagedCache.ts`, and
+`scripts/magpie-eval/cli/cli.ts` expose the five scriptable operator commands
+via root `pnpm magpie-eval`:
 
 ```sh
 pnpm magpie-eval stage --inputs "$inputs" --out "$campaign" [--verbose]
@@ -575,23 +597,45 @@ pnpm magpie-eval run --out "$campaign" [--verbose]
 pnpm magpie-eval report --out "$campaign" [--verbose]
 ```
 
-- **Scriptable flags and TTY-only prompts:** Uses `node:util` `parseArgs`
-  (`strict: true`), `@avandar/aiviary-core`'s `Output`, `askIfMissing`, and
-  `selectOption`. Requires `--out` on all five commands and allows `--inputs`
-  exclusively on `stage`. Opens interactive menus and prompts only when both
-  `stdin` and `stderr` are TTYs; otherwise exits `2` with help and the exact
-  answering invocation on stderr. Machine-readable JSON goes exclusively to
-  stdout; progress, safe `--verbose` diagnostics, missing gates, and retry
-  commands go to stderr. Rejects unknown flags, model/task/tier overrides,
-  symlinks, Git repository paths, system roots, and overlapping `--inputs`/`--out`.
+- **Validated entry environment, scriptable flags, and TTY-only prompts:**
+  `main.ts` validates `process.env` once via Zod (`parseEvalEnv`), passing
+  parsed `DOCKER_HOST`, `UV_PYTHON_INSTALL_DIR`, local `MAGPIE_OLLAMA_UPSTREAM`,
+  `NO_COLOR`, and `PATH` down and rejecting disallowed model, task, tier, or
+  gate override variables (`exit 2`). Argument parsing uses `node:util`
+  `parseArgs` (`strict: true`), `@avandar/aiviary-core`'s `Output`,
+  `askIfMissing`, and `selectOption`. Requires `--out` on all five commands and
+  allows `--inputs` exclusively on `stage`. Opens interactive menus and prompts
+  only when both `stdin` and `stderr` are TTYs; otherwise prints usage
+  (`buildEvalHelp()`) and the exact answering invocation to stderr and exits
+  `2` for missing commands, `--out`, or `--inputs`. Machine-readable JSON goes
+  exclusively to stdout; progress, safe `--verbose` diagnostics, missing gates,
+  and retry commands go to stderr. Rejects unknown flags, model/task/tier
+  overrides, symlinks, Git repository paths, system roots, and overlapping
+  `--inputs`/`--out`.
 - **Private sibling staged cache (zero host mapping stored):** Neither
   `$campaign` (`campaign.json`, `resources.json`, `attempts.jsonl`,
   `summary.json`) nor the private `0700` sibling runtime directory
-  (`.<basename>.magpie-runtime/staged/cache-manifest.json`) ever persists the
-  host `--inputs` path. `stage` copies verified staged assets into the sibling
-  cache indexed solely by campaign-relative logical IDs (`tasks/<id>`,
-  `verifier`, `runtime`, `uv-tools`) and verifies `assertNoLeakedBytes` against
-  both host roots before writing.
+  (`.<basename>.magpie-runtime/staged/cache-manifest.json`, `0600`) ever
+  persists the host `--inputs` path. `stage` prepares and verifies the sibling
+  cache via `stageInputs`'s `beforePersistCampaign` hook (with L1 rollback on
+  error) before `gates.L1 = "passed"` is persisted, copying verified assets
+  indexed solely by logical IDs (`tasks/<id>`, `verifier`, `runtime`,
+  `uv-tools`), extracting verified `runtime/workspace.tar.gz` into
+  `runtime/workspace` (skipping host `runtime/workspace` pnpm symlinks) and
+  extracting `uv-tools/smevals-0.2.0.tar` / `uv-tools/harbor-0.30.0.tar` into
+  `uv-tools/smevals-cache` / `uv-tools/harbor-cache`, enforcing
+  container-readable `0755`/`a+rX` permissions on container-mounted trees
+  (`runtime`, `tasks`, `verifier`) while keeping private evidence and sibling
+  runtime root `0700`/`0600`, and running `assertNoLeakedBytes` against both
+  host roots before atomic swap.
+- **Live L2 calibration wiring (`calibrate`, `runLiveL2Controls`):** Runs
+  `runLiveL2Controls()` (verifying local-only routes, real disposable edit/tool
+  calls on unmodified `bare-pi` and `magpie-legacy`, on-disk `vcc_recall`
+  verification against `magpie-legacy`'s `.jsonl` session file, and exact
+  pinned model digest plus loaded `131072` `context_length` via `/api/tags` and
+  `/api/ps`), passes `l2Controls` into `calibrate()`, verifies persisted
+  `gates.L2 === "passed"` and `activeContext === 131072`, and exits `1` if L2
+  did not pass.
 - **Logical path expansion:** Persisted records and reproduction templates use
   only `$INPUTS`, `$SCRATCH`, and `$CAMPAIGN`, expanded at runtime via
   `expandLogicalPath()` without traversing symlinks or parent segments.

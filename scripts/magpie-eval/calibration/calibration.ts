@@ -1653,3 +1653,6 @@ export async function calibrate(
   }
   return reconciled.resources;
 }
+
+export { runLiveL2Controls } from "./l2Controls.ts";
+export type { RunLiveL2ControlsOptions } from "./l2Controls.ts";

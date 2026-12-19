@@ -37,7 +37,7 @@ import { buildReport } from "../report/report.ts";
 import type { Summary } from "../report/report.ts";
 import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
-import { buildEvalHelp, parseEvalArgs, runEval } from "./cli.ts";
+import { buildEvalHelp, parseEvalArgs, parseEvalEnv, runEval } from "./cli.ts";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -688,6 +688,81 @@ describe("magpie-eval CLI commands and offline replay", () => {
         }),
       ).toBe(1);
       expect(sumDriftRep.stderr.join("")).toMatch(/drift|differ/i);
+
+      // C4: calibrate MUST exit nonzero when gates.L2 remains pending (never exit 0 with L2 pending).
+      await saveEvidence({
+        out,
+        kind: "campaign",
+        value: _makeCampaign(pins, {
+          L1: "passed",
+          L2: "pending",
+          L3: "pending",
+          L4: "pending",
+          L5: "pending",
+        }),
+      });
+      const calStillPending = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["calibrate", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          calibrate: async () => {
+            // Simulate calibrate returning resources without setting gates.L2 = "passed".
+            return _makeResources(pins);
+          },
+          ...calStillPending,
+        }),
+      ).toBe(1);
+      expect(calStillPending.stderr.join("")).toMatch(/L2/i);
+
+      // C4: calibrate forwards runL2Controls output as l2Controls into calibrate(...) and exits 0 only when L2 passes.
+      let receivedL2Controls: unknown;
+      const calWithControls = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["calibrate", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          runL2Controls: async () => {
+            return {
+              modelDigest: DIG_B,
+              activeContext: 131072,
+              localRoutesOnly: true,
+              bareEditToolCall: { editEvents: 1, callStarts: 1 },
+              legacyEditToolCall: { editEvents: 1, callStarts: 2 },
+              legacyRecallVerified: true,
+              legacySessionOnDisk: true,
+            };
+          },
+          calibrate: async (targetOut, opts) => {
+            receivedL2Controls = opts?.l2Controls;
+            const resources = _makeResources(pins);
+            const existing = await readEvidence(targetOut);
+            await saveEvidence({
+              out: targetOut,
+              kind: "resources",
+              value: resources,
+            });
+            await saveEvidence({
+              out: targetOut,
+              kind: "campaign",
+              value: {
+                ...existing.campaign,
+                calibrationId: HEX_C,
+                activeContext: 131072,
+                gates: { ...existing.campaign.gates, L2: "passed" },
+              },
+            });
+            return resources;
+          },
+          ...calWithControls,
+        }),
+      ).toBe(0);
+      expect(receivedL2Controls).toBeDefined();
+      expect(
+        (receivedL2Controls as { activeContext?: number }).activeContext,
+      ).toBe(131072);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
@@ -712,7 +787,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(noCmd.stdout.join("")).toBe("");
       expect(noCmd.stderr.join("")).toContain("pnpm magpie-eval");
 
-      // Non-interactive missing --out and missing --inputs.
+      // Non-interactive missing --out and missing --inputs print usage + exact command on stderr.
       const noOut = _captureStreams();
       expect(
         await runEval(parseEvalArgs(["report"]), {
@@ -721,6 +796,8 @@ describe("magpie-eval CLI commands and offline replay", () => {
           ...noOut,
         }),
       ).toBe(2);
+      expect(noOut.stdout.join("")).toBe("");
+      expect(noOut.stderr.join("")).toContain("Usage:");
       expect(noOut.stderr.join("")).toContain("--out");
 
       const noInputs = _captureStreams();
@@ -731,6 +808,8 @@ describe("magpie-eval CLI commands and offline replay", () => {
           ...noInputs,
         }),
       ).toBe(2);
+      expect(noInputs.stdout.join("")).toBe("");
+      expect(noInputs.stderr.join("")).toContain("Usage:");
       expect(noInputs.stderr.join("")).toContain("--inputs");
 
       // TTY menu cancelled -> nonzero, zero stdout.
@@ -883,6 +962,268 @@ describe("magpie-eval CLI commands and offline replay", () => {
           await lstat(join(REPO_ROOT, "scripts", "magpie-eval", "main.ts"))
         ).isFile(),
       ).toBe(true);
+
+      // I3: parseEvalEnv validates allowed env vars with Zod and rejects disallowed overrides.
+      const parsedEnv = parseEvalEnv({
+        DOCKER_HOST: "unix:///var/run/docker.sock",
+        UV_PYTHON_INSTALL_DIR: "/opt/uv/python",
+        MAGPIE_OLLAMA_UPSTREAM: "http://127.0.0.1:11434",
+        NO_COLOR: "1",
+        PATH: "/usr/bin:/bin",
+      });
+      expect(parsedEnv.dockerHost).toBe("unix:///var/run/docker.sock");
+      expect(parsedEnv.uvPythonInstallDir).toBe("/opt/uv/python");
+      expect(parsedEnv.ollamaUpstream.origin).toBe("http://127.0.0.1:11434");
+      expect(parsedEnv.noColor).toBe(true);
+      expect(() => {
+        return parseEvalEnv({ MAGPIE_TASKS: "all" });
+      }).toThrow(/disallowed/i);
+      expect(() => {
+        return parseEvalEnv({ MAGPIE_TIER: "inner" });
+      }).toThrow(/disallowed/i);
+      expect(() => {
+        return parseEvalEnv({ MAGPIE_SKIP_GATES: "1" });
+      }).toThrow(/disallowed/i);
+      expect(() => {
+        return parseEvalEnv({ DOCKER_HOST: "ftp://invalid" });
+      }).toThrow();
+      expect(() => {
+        return parseEvalEnv({ UV_PYTHON_INSTALL_DIR: "../relative" });
+      }).toThrow();
+      expect(() => {
+        return parseEvalEnv({
+          MAGPIE_OLLAMA_UPSTREAM: "https://api.example.com",
+        });
+      }).toThrow();
+
+      // I3: main.ts rejects disallowed override env vars via Zod validation (exit 2).
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [
+            join(REPO_ROOT, "scripts", "magpie-eval", "main.ts"),
+            "report",
+            "--out",
+            join(sandbox, "env-out"),
+          ],
+          { env: { ...process.env, MAGPIE_MODEL: "gpt-4o" } },
+        ),
+      ).rejects.toMatchObject({ code: 2 });
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts verified runtime/workspace.tar.gz and uv-tools tars with container-readable perms and rolls back L1 on cache failure", async () => {
+    const pins = await _getPins();
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-c3cache-")),
+    );
+    const inputs = join(sandbox, "prepare-inputs");
+    const out = join(sandbox, "campaign-c3");
+    const tmpPack = join(sandbox, "pack-src");
+    try {
+      // Reproduce real prepare.sh layout: runtime/workspace with pnpm symlink + workspace.tar.gz + uv-tools tars.
+      await mkdir(join(inputs, "runtime", "bin"), {
+        recursive: true,
+        mode: 0o755,
+      });
+      await mkdir(join(inputs, "runtime", "workspace", "node_modules"), {
+        recursive: true,
+        mode: 0o755,
+      });
+      await mkdir(join(inputs, "uv-tools"), { recursive: true, mode: 0o700 });
+      await mkdir(join(inputs, "verifier", "apt"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      await mkdir(join(inputs, "tasks", "constraints-scheduling"), {
+        recursive: true,
+        mode: 0o700,
+      });
+
+      // Plant a real pnpm-style symlink inside $inputs/runtime/workspace (must NOT crash stage!).
+      await writeFile(
+        join(inputs, "runtime", "workspace", "package.json"),
+        '{"name":"aiviary"}\n',
+        { mode: 0o644 },
+      );
+      await symlink(
+        "../package.json",
+        join(inputs, "runtime", "workspace", "node_modules", "pkg-link"),
+      );
+      await writeFile(
+        join(inputs, "runtime", "bin", "node"),
+        "#!/bin/sh\necho node\n",
+        { mode: 0o755 },
+      );
+      await writeFile(
+        join(inputs, "verifier", "apt", "Packages"),
+        "Package: curl\n",
+        { mode: 0o644 },
+      );
+      await writeFile(
+        join(inputs, "tasks", "constraints-scheduling", "instruction.md"),
+        "Solve task.\n",
+        { mode: 0o644 },
+      );
+
+      // Build verified runtime/workspace.tar.gz, uv-tools/smevals-0.2.0.tar, uv-tools/harbor-0.30.0.tar.
+      await mkdir(join(tmpPack, "ws", "scripts"), { recursive: true });
+      await writeFile(
+        join(tmpPack, "ws", "scripts", "entry.ts"),
+        "export const ok = true;\n",
+        { mode: 0o600 },
+      );
+      await execFileAsync("tar", [
+        "-czf",
+        join(inputs, "runtime", "workspace.tar.gz"),
+        "-C",
+        join(tmpPack, "ws"),
+        ".",
+      ]);
+      await mkdir(join(tmpPack, "smevals"), { recursive: true });
+      await writeFile(
+        join(tmpPack, "smevals", "smevals-marker.txt"),
+        "smevals-0.2.0\n",
+      );
+      await execFileAsync("tar", [
+        "-cf",
+        join(inputs, "uv-tools", "smevals-0.2.0.tar"),
+        "-C",
+        join(tmpPack, "smevals"),
+        ".",
+      ]);
+      await mkdir(join(tmpPack, "harbor"), { recursive: true });
+      await writeFile(
+        join(tmpPack, "harbor", "harbor-marker.txt"),
+        "harbor-0.30.0\n",
+      );
+      await execFileAsync("tar", [
+        "-cf",
+        join(inputs, "uv-tools", "harbor-0.30.0.tar"),
+        "-C",
+        join(tmpPack, "harbor"),
+        ".",
+      ]);
+
+      const stageStream = _captureStreams();
+      const code = await runEval(
+        parseEvalArgs(["stage", "--inputs", inputs, "--out", out]),
+        {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          stageInputs: async (opts) => {
+            const campaign = _makeCampaign(pins, {
+              L1: "passed",
+              L2: "pending",
+              L3: "pending",
+              L4: "pending",
+              L5: "pending",
+            });
+            await opts.beforePersistCampaign?.(campaign);
+            await saveEvidence({
+              out: opts.out,
+              inputs: opts.inputs,
+              kind: "campaign",
+              value: campaign,
+            });
+            return campaign;
+          },
+          ...stageStream,
+        },
+      );
+      expect(code).toBe(0);
+
+      const runtimeDir = resolveSiblingRuntimeDir(out);
+      const stagedDir = join(runtimeDir, "staged");
+      // Runtime extracted from workspace.tar.gz with container-readable 0o755 / a+rX perms!
+      expect(
+        await readFile(
+          join(stagedDir, "runtime", "workspace", "scripts", "entry.ts"),
+          "utf8",
+        ),
+      ).toContain("ok = true");
+      expect((await lstat(join(stagedDir, "runtime"))).mode & 0o777).toBe(
+        0o755,
+      );
+      expect(
+        (await lstat(join(stagedDir, "runtime", "workspace"))).mode & 0o777,
+      ).toBe(0o755);
+      expect(
+        (
+          await lstat(
+            join(stagedDir, "runtime", "workspace", "scripts", "entry.ts"),
+          )
+        ).mode & 0o444,
+      ).toBe(0o444);
+      expect(
+        (await lstat(join(stagedDir, "runtime", "bin", "node"))).mode & 0o777,
+      ).toBe(0o755);
+
+      // uv-tools tarballs extracted into smevals-cache and harbor-cache matching campaign.ts!
+      expect(
+        await readFile(
+          join(stagedDir, "uv-tools", "smevals-cache", "smevals-marker.txt"),
+          "utf8",
+        ),
+      ).toContain("smevals-0.2.0");
+      expect(
+        await readFile(
+          join(stagedDir, "uv-tools", "harbor-cache", "harbor-marker.txt"),
+          "utf8",
+        ),
+      ).toContain("harbor-0.30.0");
+
+      // Private evidence and runtime root stay 0o700 / 0o600.
+      expect((await lstat(runtimeDir)).mode & 0o777).toBe(0o700);
+      expect(
+        (await lstat(join(stagedDir, "cache-manifest.json"))).mode & 0o777,
+      ).toBe(0o600);
+      expect((await lstat(out)).mode & 0o777).toBe(0o700);
+
+      // Cache failure (symlink inside $inputs/tasks) MUST NOT leave gates.L1 = "passed" persisted!
+      const badInputs = join(sandbox, "bad-inputs");
+      const badOut = join(sandbox, "bad-campaign");
+      await mkdir(join(badInputs, "tasks", "constraints-scheduling"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      await symlink(
+        "/etc/hosts",
+        join(badInputs, "tasks", "constraints-scheduling", "evil-link"),
+      );
+      const badStageStream = _captureStreams();
+      const badCode = await runEval(
+        parseEvalArgs(["stage", "--inputs", badInputs, "--out", badOut]),
+        {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          stageInputs: async (opts) => {
+            const campaign = _makeCampaign(pins, {
+              L1: "passed",
+              L2: "pending",
+              L3: "pending",
+              L4: "pending",
+              L5: "pending",
+            });
+            // Even if a mock ignores beforePersistCampaign and writes L1=passed, rollback must fire!
+            await saveEvidence({
+              out: opts.out,
+              inputs: opts.inputs,
+              kind: "campaign",
+              value: campaign,
+            });
+            return campaign;
+          },
+          ...badStageStream,
+        },
+      );
+      expect(badCode).toBe(1);
+      const afterBad = await readEvidence(badOut);
+      expect(afterBad.campaign.gates.L1).not.toBe("passed");
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

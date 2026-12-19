@@ -200,6 +200,7 @@ function _sortReasons(codes: Iterable<ReasonCode>): ReasonCode[] {
 function _resolveArmConfigIds(resources: readonly Resource[]): {
   expectedByArm: Partial<Record<Arm, string>>;
   hasConflict: boolean;
+  missingArms: boolean;
 } {
   const seen: Record<Arm, Set<string>> = {
     "bare-pi": new Set(),
@@ -220,6 +221,8 @@ function _resolveArmConfigIds(resources: readonly Resource[]): {
   });
   const hasConflict =
     seen["bare-pi"].size > 1 || seen["magpie-legacy"].size > 1;
+  const missingArms =
+    seen["bare-pi"].size === 0 || seen["magpie-legacy"].size === 0;
   return {
     expectedByArm: {
       "bare-pi":
@@ -230,6 +233,7 @@ function _resolveArmConfigIds(resources: readonly Resource[]): {
           : undefined,
     },
     hasConflict,
+    missingArms,
   };
 }
 
@@ -253,7 +257,7 @@ function _rowMatchesCampaignPins(options: {
     return false;
   }
   const expectedConfig = expectedConfigByArm[row.slot.arm];
-  if (expectedConfig !== undefined && row.configId !== expectedConfig) {
+  if (expectedConfig === undefined || row.configId !== expectedConfig) {
     return false;
   }
   return true;
@@ -263,6 +267,7 @@ type PartitionedGroups = {
   validCandidatesByPair: Map<string, NormalizedPair[]>;
   invalidGroups: InvalidGroupRecord[];
   invalidAttempts: number;
+  hasPinContamination: boolean;
 };
 
 /** Evaluates one attempt group against campaign pins and pair completeness. */
@@ -271,7 +276,11 @@ function _classifyAttemptGroup(options: {
   campaign: Readonly<Campaign>;
   expectedSlotByKey: ReadonlyMap<string, Slot>;
   expectedConfigByArm: Readonly<Partial<Record<Arm, string>>>;
-}): { pair?: NormalizedPair; invalid?: InvalidGroupRecord } {
+}): {
+  pair?: NormalizedPair;
+  invalid?: InvalidGroupRecord;
+  pinMismatch: boolean;
+} {
   const { rows, campaign, expectedSlotByKey, expectedConfigByArm } = options;
   const first = rows[0]!;
   const pinsOk = rows.every((row) => {
@@ -284,7 +293,7 @@ function _classifyAttemptGroup(options: {
   });
   const normalized = normalizePairRows(rows);
   if (pinsOk && normalized.ok) {
-    return { pair: normalized.pair };
+    return { pair: normalized.pair, pinMismatch: false };
   }
   const reasons = new Set<ReasonCode>(normalized.ok ? [] : normalized.reasons);
   if (!pinsOk) {
@@ -299,7 +308,22 @@ function _classifyAttemptGroup(options: {
       attemptGroup: first.attemptGroup,
       reasons: _sortReasons(reasons),
     },
+    pinMismatch: !pinsOk,
   };
+}
+
+/** Indexes raw attempt rows by `(pairId, attemptGroup)`. */
+function _groupAttemptsByPair(
+  attempts: readonly Attempt[],
+): Map<string, Attempt[]> {
+  const grouped = new Map<string, Attempt[]>();
+  attempts.forEach((row) => {
+    const key = `${row.slot.pairId}::${row.attemptGroup}`;
+    const bucket = grouped.get(key) ?? [];
+    bucket.push(row);
+    grouped.set(key, bucket);
+  });
+  return grouped;
 }
 
 /** Groups all attempts by `(pairId, attemptGroup)` and separates valid vs invalid. */
@@ -314,16 +338,11 @@ function _partitionAttemptGroups(options: {
       return [`${slot.pairId}::${slot.arm}`, slot] as const;
     }),
   );
-  const grouped = new Map<string, Attempt[]>();
-  options.attempts.forEach((row) => {
-    const key = `${row.slot.pairId}::${row.attemptGroup}`;
-    const bucket = grouped.get(key) ?? [];
-    bucket.push(row);
-    grouped.set(key, bucket);
-  });
+  const grouped = _groupAttemptsByPair(options.attempts);
   const validCandidatesByPair = new Map<string, NormalizedPair[]>();
   const invalidGroups: InvalidGroupRecord[] = [];
   let invalidAttempts = 0;
+  let hasPinContamination = false;
   grouped.forEach((rows) => {
     const result = _classifyAttemptGroup({
       rows,
@@ -331,6 +350,9 @@ function _partitionAttemptGroups(options: {
       expectedSlotByKey,
       expectedConfigByArm: options.expectedConfigByArm,
     });
+    if (result.pinMismatch) {
+      hasPinContamination = true;
+    }
     if (result.pair !== undefined) {
       const list = validCandidatesByPair.get(result.pair.pairId) ?? [];
       list.push(result.pair);
@@ -340,7 +362,12 @@ function _partitionAttemptGroups(options: {
       invalidAttempts += rows.length;
     }
   });
-  return { validCandidatesByPair, invalidGroups, invalidAttempts };
+  return {
+    validCandidatesByPair,
+    invalidGroups,
+    invalidAttempts,
+    hasPinContamination,
+  };
 }
 
 /** Chooses the primary safe reason code explaining a missing scheduled pair. */
@@ -816,6 +843,27 @@ function _finalizeSummary(options: {
   return SUMMARY_SCHEMA.parse(summary) as Summary;
 }
 
+/** Builds both per-tier summary blocks from resolved valid pairs. */
+function _buildBothTierSummaries(validPairs: readonly NormalizedPair[]): {
+  inner: TierSummary;
+  outer: TierSummary;
+} {
+  return {
+    inner: _buildTierSummary(
+      "inner",
+      validPairs.filter((pair) => {
+        return pair.tier === "inner";
+      }),
+    ),
+    outer: _buildTierSummary(
+      "outer",
+      validPairs.filter((pair) => {
+        return pair.tier === "outer";
+      }),
+    ),
+  };
+}
+
 /**
  * Reduces validated campaign, resource, and attempt records into a deterministic
  * per-tier paired summary with joint-solve-only efficiency and clustered
@@ -838,34 +886,26 @@ export function buildReport(options: Readonly<BuildReportOptions>): Summary {
     root: options.root,
   });
   const hasScheduleMismatch = campaign.scheduleId !== schedule.scheduleId;
-  const { expectedByArm, hasConflict } = _resolveArmConfigIds(resources);
-  const globalFaults: ReasonCode[] = [];
-  if (hasScheduleMismatch || hasConflict) {
-    globalFaults.push("pin_mismatch");
-  }
+  const { expectedByArm, hasConflict, missingArms } =
+    _resolveArmConfigIds(resources);
   const partitioned = _partitionAttemptGroups({
     attempts,
     campaign,
     expectedSlots,
     expectedConfigByArm: expectedByArm,
   });
+  const hasGlobalPinFault =
+    hasScheduleMismatch || hasConflict || (missingArms && attempts.length > 0);
+  const globalFaults: ReasonCode[] =
+    hasGlobalPinFault || partitioned.hasPinContamination
+      ? ["pin_mismatch"]
+      : [];
   const resolved = _resolveScheduledPairs({
     schedulePairs: schedule.pairs,
     expectedSlots,
     partitioned,
-    hasScheduleMismatch: hasScheduleMismatch || hasConflict,
+    hasScheduleMismatch: hasGlobalPinFault,
   });
-  const inner = _buildTierSummary(
-    "inner",
-    resolved.validPairs.filter((pair) => {
-      return pair.tier === "inner";
-    }),
-  );
-  const outer = _buildTierSummary(
-    "outer",
-    resolved.validPairs.filter((pair) => {
-      return pair.tier === "outer";
-    }),
-  );
+  const { inner, outer } = _buildBothTierSummaries(resolved.validPairs);
   return _finalizeSummary({ campaign, resolved, inner, outer, globalFaults });
 }

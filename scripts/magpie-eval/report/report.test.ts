@@ -789,6 +789,70 @@ describe("paired report reducer and clustered bootstrap", () => {
     });
     expect(overBudgetSummary.tiers.inner.armA.timedPasses).toBe(0);
     expect(overBudgetSummary.tiers.inner.armB.timedPasses).toBe(1);
+
+    // 8. Missing arm pins in resources must fail configId validation (never bypass).
+    const fullAttempts = _buildFullCampaignAttempts(() => {
+      return { outcome: "pass" };
+    });
+    const emptyResourcesSummary = buildReport({
+      campaign,
+      resources: [],
+      attempts: fullAttempts,
+    });
+    expect(emptyResourcesSummary.complete).toBe(false);
+    expect(emptyResourcesSummary.exitCode).toBe(1);
+    expect(emptyResourcesSummary.completedPairs).toBe(0);
+    expect(emptyResourcesSummary.reasonCodes).toContain("pin_mismatch");
+
+    const oneArmResourcesSummary = buildReport({
+      campaign,
+      resources: resources.filter((item) => {
+        return item.arm === "bare-pi";
+      }),
+      attempts: fullAttempts,
+    });
+    expect(oneArmResourcesSummary.complete).toBe(false);
+    expect(oneArmResourcesSummary.exitCode).toBe(1);
+    expect(oneArmResourcesSummary.completedPairs).toBe(0);
+    expect(oneArmResourcesSummary.reasonCodes).toContain("pin_mismatch");
+
+    // 9. Foreign campaignId or unscheduled pairId rows alongside 11 valid pairs must fail completion.
+    const foreignRow = _makeAttempt({
+      slot: pair1[0],
+      outcome: "pass",
+      campaignId: "run-foreign99",
+      attemptGroup: 9,
+      actualOrder: 99,
+    });
+    const withForeignRow = buildReport({
+      campaign,
+      resources,
+      attempts: [...fullAttempts, foreignRow],
+    });
+    expect(withForeignRow.complete).toBe(false);
+    expect(withForeignRow.exitCode).toBe(1);
+    expect(withForeignRow.status).toBe("fault");
+    expect(withForeignRow.reasonCodes).toContain("pin_mismatch");
+
+    const unscheduledOuterRow = _makeAttempt({
+      slot: {
+        ...ALL_SLOTS[2]!,
+        pairId: "outer-r2-01-constraints-scheduling",
+        round: 2,
+      },
+      outcome: "pass",
+      attemptGroup: 1,
+      actualOrder: 100,
+    });
+    const withUnscheduledRow = buildReport({
+      campaign,
+      resources,
+      attempts: [...fullAttempts, unscheduledOuterRow],
+    });
+    expect(withUnscheduledRow.complete).toBe(false);
+    expect(withUnscheduledRow.exitCode).toBe(1);
+    expect(withUnscheduledRow.status).toBe("fault");
+    expect(withUnscheduledRow.reasonCodes).toContain("pin_mismatch");
   });
 
   it("produces stable deterministic output bytes and persists cleanly via saveEvidence", async () => {

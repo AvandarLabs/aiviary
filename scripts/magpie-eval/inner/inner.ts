@@ -148,6 +148,13 @@ export type RunInnerOptions = {
   stagedNode?: string;
   containerId?: string;
   containerWorkDir?: string;
+  syncFixtureToContainer?: (
+    context: Readonly<{
+      fixture: Readonly<Fixture>;
+      stagedHostDir: string;
+      containerId: string;
+    }>,
+  ) => Promise<void>;
   slotOptions?: Partial<RunSlotOptions>;
   executeSlot?: (
     context: Readonly<{ runDir: string }>,
@@ -1150,6 +1157,13 @@ async function _defaultExecuteInnerSlot(
       fixture,
       destination: options.containerWorkDir,
     });
+    if (options.syncFixtureToContainer !== undefined) {
+      await options.syncFixtureToContainer({
+        fixture,
+        stagedHostDir: options.containerWorkDir,
+        containerId: options.containerId,
+      });
+    }
   }
   const result = await runSlot({
     ...options.slotOptions,

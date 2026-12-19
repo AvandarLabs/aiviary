@@ -30,10 +30,21 @@ import type {
   ObservedCount,
   Resource,
 } from "../evidence/schemas.ts";
-import { loadScheduleManifest } from "../schedule/schedule.ts";
+import { loadFixture, stagePublicFixture } from "../fixtures/fixtures.ts";
+import type { RunInnerOptions } from "../inner/inner.ts";
+import type { RunOuterOptions } from "../outer/outer.ts";
+import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
+import { SUPERVISOR_UID_GID } from "../supervisor/docker.ts";
+import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
+import { runSlot } from "../supervisor/supervisor.ts";
 import type { OllamaResidencyClient } from "../supervisor/supervisor.ts";
 import { executePairs } from "./campaign.ts";
+import {
+  buildInnerComposeEnv,
+  buildInnerComposeOverrideYaml,
+  provisionInnerContainer,
+} from "./innerContainer.ts";
 import {
   computeCampaignCleanInputHashes,
   computeCampaignSourceHashes,
@@ -849,6 +860,585 @@ describe("campaign recovery and pair execution orchestration", () => {
       );
       expect(remainingScratch).toEqual([]);
       await expect(lstat(lockPath)).rejects.toThrow();
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("rejects unverified outer smoke pair in recovery and missing arm resource pins", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-rec-i1i2-")),
+    );
+    const out = join(sandbox, "campaign");
+    const lockPath = join(sandbox, "machine.lock");
+    try {
+      const { campaign, bareId, legacyId } = await _seedCalibratedCampaign({
+        out,
+      });
+      const allSlots = buildSchedule(campaign.contractId, { root: REPO_ROOT });
+      const innerSlotA = allSlots[0]!;
+      const innerSlotB = allSlots[1]!;
+      const outerSlotA = allSlots[2]!;
+      const outerSlotB = allSlots[3]!;
+      // Persist valid inner smoke pair + outer smoke pair that passes normalizePairRows
+      // (valid: true, grade.complete: true) yet lacks actual Harbor verifier execution (collected: 0).
+      const innerA = _buildSyntheticAttempt({
+        campaignId: campaign.runId,
+        slot: innerSlotA,
+        configId: bareId,
+        attemptGroup: 1,
+        actualOrder: 1,
+        mode: "pass",
+      });
+      const innerB = _buildSyntheticAttempt({
+        campaignId: campaign.runId,
+        slot: innerSlotB,
+        configId: legacyId,
+        attemptGroup: 1,
+        actualOrder: 2,
+        mode: "pass",
+      });
+      const unverifiedOuterA: Attempt = {
+        ..._buildSyntheticAttempt({
+          campaignId: campaign.runId,
+          slot: outerSlotA,
+          configId: bareId,
+          attemptGroup: 1,
+          actualOrder: 3,
+          mode: "loss",
+        }),
+        grade: {
+          nativeRunId: "harbor-job-0001",
+          nativeGradeOrTrialId: "trial-out-0001",
+          collected: _obs(0),
+          passed: _obs(0),
+          failed: _obs(0),
+          verifierStatus: "failed",
+          outcome: "fail",
+          reward: 0,
+          timedPass: false,
+          successAfterTimeout: false,
+          complete: true,
+          reasonCodes: ["task_failed"],
+        },
+      };
+      const unverifiedOuterB: Attempt = {
+        ...unverifiedOuterA,
+        slot: outerSlotB,
+        configId: legacyId,
+        actualOrder: 4,
+      };
+      await [innerA, innerB, unverifiedOuterA, unverifiedOuterB].reduce(
+        async (prev, row) => {
+          await prev;
+          await saveEvidence({ out, kind: "attempt", value: row });
+        },
+        Promise.resolve(),
+      );
+
+      // I1: recovery must NOT mark the unverified outer smoke pair complete, so smoke
+      // reruns it in attemptGroup 2 rather than deadlocking with L3 pending.
+      const recovered = await recoverCampaign(out, {
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+      });
+      expect(recovered.gates.L3).toBe("pending");
+
+      const executedOuterGroups: number[] = [];
+      const smokeSummary = await executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        runOuterSlot: async (ctx) => {
+          executedOuterGroups.push(ctx.attemptGroup);
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "loss",
+          });
+        },
+      });
+      expect(executedOuterGroups).toEqual([2, 2]);
+      expect(smokeSummary.completedPairs).toBe(2);
+      expect((await readEvidence(out)).campaign.gates.L3).toBe("passed");
+
+      // I2: recovery must reject attempts when an arm is missing from resources.json.
+      const loaded = await readEvidence(out);
+      await saveEvidence({
+        out,
+        kind: "resources",
+        value: loaded.resources.filter((item) => {
+          return item.arm === "bare-pi";
+        }),
+      });
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/configId|resource|pin/i);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("forwards campaignLock and residency reload state, provisions/tears down inner container, and surfaces native report faults", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-c1c2c3-")),
+    );
+    const out = join(sandbox, "campaign");
+    const lockPath = join(sandbox, "machine.lock");
+    try {
+      await _seedCalibratedCampaign({ out });
+      // Fake Ollama that evicts model between slot 1 and slot 2 to trigger a mid-campaign reload.
+      let running = false;
+      let slotCounter = 0;
+      const reloadOllama: OllamaResidencyClient = {
+        listTags: async () => {
+          return ["inkling-2-mini-128k:latest"];
+        },
+        listRunning: async () => {
+          return running ? ["inkling-2-mini-128k:latest"] : [];
+        },
+        warmModel: async () => {
+          running = true;
+        },
+      };
+
+      const seenContexts: Array<{
+        hasLock: boolean;
+        lockPathMatches: boolean;
+        hasUpstream: boolean;
+        previouslyWarm: boolean;
+      }> = [];
+      const seenReportUvCaches: string[] = [];
+
+      const summary = await executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        upstream: new URL("http://127.0.0.1:11434"),
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: reloadOllama,
+        runInnerSlot: async (ctx) => {
+          slotCounter += 1;
+          const anyCtx = ctx as Record<string, unknown>;
+          const lock = anyCtx["campaignLock"] as
+            | { lockPath?: string }
+            | undefined;
+          seenContexts.push({
+            hasLock: lock !== undefined,
+            lockPathMatches: lock?.lockPath === lockPath,
+            hasUpstream: anyCtx["upstream"] instanceof URL,
+            previouslyWarm: Boolean(anyCtx["previouslyWarm"]),
+          });
+          if (slotCounter === 1) {
+            // Evict model after slot 1 finishes so slot 2 must reload it!
+            running = false;
+          }
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async (ctx) => {
+          const anyCtx = ctx as Record<string, unknown>;
+          seenReportUvCaches.push(String(anyCtx["uvCacheDir"] ?? ""));
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        runOuterSlot: async (ctx) => {
+          const anyCtx = ctx as Record<string, unknown>;
+          const lock = anyCtx["campaignLock"] as
+            | { lockPath?: string }
+            | undefined;
+          seenContexts.push({
+            hasLock: lock !== undefined,
+            lockPathMatches: lock?.lockPath === lockPath,
+            hasUpstream: anyCtx["upstream"] instanceof URL,
+            previouslyWarm: Boolean(anyCtx["previouslyWarm"]),
+          });
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+      });
+
+      // C1: lock + upstream + previouslyWarm forwarded to both inner and outer slots.
+      expect(seenContexts.length).toBe(4);
+      expect(
+        seenContexts.every((item) => {
+          return item.hasLock && item.lockPathMatches && item.hasUpstream;
+        }),
+      ).toBe(true);
+      expect(summary.completedPairs).toBe(2);
+
+      // C1: slot 2 reload state is preserved on persisted attempt (not overwritten as false).
+      const persisted = await readEvidence(out);
+      expect(persisted.attempts[0]?.warmState).toBe("warm");
+      expect(persisted.attempts[0]?.reloaded).toBe(false);
+      expect(persisted.attempts[1]?.warmState).toBe("reloaded");
+      expect(persisted.attempts[1]?.reloaded).toBe(true);
+
+      // C3: uvCacheDir passed to inner native report points to staged smevals-cache.
+      expect(seenReportUvCaches.length).toBe(2);
+      expect(
+        seenReportUvCaches.every((dir) => {
+          return dir.endsWith(join("uv-tools", "smevals-cache"));
+        }),
+      ).toBe(true);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("halts with grader_failed when native inner report fails instead of swallowing error", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-repfail-")),
+    );
+    const out = join(sandbox, "campaign");
+    const lockPath = join(sandbox, "machine.lock");
+    try {
+      await _seedCalibratedCampaign({ out });
+      const summary = await executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        runInnerSlot: async (ctx) => {
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          throw new Error("uvx offline smevals report failed");
+        },
+      });
+      expect(summary.complete).toBe(false);
+      expect(summary.exitCode).toBe(1);
+      expect(summary.completedPairs).toBe(0);
+      expect(summary.reasonCodes).toContain("grader_failed");
+      const persisted = await readEvidence(out);
+      expect(persisted.attempts.length).toBe(1);
+      expect(persisted.attempts[0]?.valid).toBe(false);
+      expect(persisted.attempts[0]?.invalidationReasons).toContain(
+        "grader_failed",
+      );
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("provisions and tears down isolated inner Compose stack in default slot executors and wires shared lock", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-innerctr-")),
+    );
+    const out = join(sandbox, "campaign");
+    const lockPath = join(sandbox, "machine.lock");
+    try {
+      await _seedCalibratedCampaign({ out });
+      const dockerCalls: Array<{
+        command: string;
+        argv: readonly string[];
+        env: Readonly<Record<string, string>>;
+        hasInput: boolean;
+      }> = [];
+      const capturedInnerOpts: RunInnerOptions[] = [];
+      const capturedOuterOpts: RunOuterOptions[] = [];
+
+      const summary = await executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        upstream: new URL("http://127.0.0.1:11434"),
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        provisionInnerContainer: (opts) => {
+          return provisionInnerContainer({
+            ...opts,
+            execCommand: async (inv) => {
+              dockerCalls.push({
+                command: inv.command,
+                argv: inv.argv,
+                env: inv.env,
+                hasInput: inv.input !== undefined,
+              });
+              if (inv.argv.includes("ps") && inv.argv.includes("supervisor")) {
+                return { stdout: "sup-cid-001\n", stderr: "" };
+              }
+              if (inv.argv.includes("ps") && inv.argv.includes("task")) {
+                return { stdout: "task-cid-001\n", stderr: "" };
+              }
+              return { stdout: "", stderr: "" };
+            },
+          });
+        },
+        invokeRunInner: async (innerOpts) => {
+          capturedInnerOpts.push(innerOpts);
+          // Exercise real fixture staging + syncFixtureToContainer callback!
+          const fixture = await loadFixture(innerOpts.slot.task, REPO_ROOT);
+          await stagePublicFixture({
+            fixture,
+            destination: innerOpts.containerWorkDir!,
+          });
+          await innerOpts.syncFixtureToContainer!({
+            fixture,
+            stagedHostDir: innerOpts.containerWorkDir!,
+            containerId: innerOpts.containerId!,
+          });
+          return _buildSyntheticAttempt({
+            campaignId: innerOpts.campaignId!,
+            slot: innerOpts.slot,
+            configId: innerOpts.configId!,
+            attemptGroup: innerOpts.attemptGroup!,
+            actualOrder: innerOpts.actualOrder!,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        invokeRunOuter: async (outerOpts) => {
+          capturedOuterOpts.push(outerOpts);
+          return _buildSyntheticAttempt({
+            campaignId: outerOpts.campaignId!,
+            slot: outerOpts.slot,
+            configId: outerOpts.configId!,
+            attemptGroup: outerOpts.attemptGroup!,
+            actualOrder: outerOpts.actualOrder!,
+            mode: "pass",
+          });
+        },
+      });
+
+      expect(summary.completedPairs).toBe(2);
+      expect(capturedInnerOpts.length).toBe(2);
+      expect(capturedOuterOpts.length).toBe(2);
+
+      // Verify C1 + C2 wiring on inner default slot executor.
+      capturedInnerOpts.forEach((opts) => {
+        expect(opts.containerId).toBe("task-cid-001");
+        expect(opts.containerWorkDir).toBeDefined();
+        expect(opts.syncFixtureToContainer).toBeDefined();
+        expect(opts.slotOptions?.campaignLock?.lockPath).toBe(lockPath);
+        expect(opts.slotOptions?.expectedImageDigest).toBe(DIG_A);
+        expect(opts.slotOptions?.isolationProfile).toBe("inner");
+        expect(opts.slotOptions?.relayListenHost).toBe("0.0.0.0");
+        expect(opts.slotOptions?.relayListenPort).toBeGreaterThan(0);
+        expect(opts.slotOptions?.relayAuthToken?.length).toBe(48);
+        expect(opts.slotOptions?.previouslyWarm).toBe(true);
+      });
+
+      // Verify C1 wiring on outer default slot executor.
+      capturedOuterOpts.forEach((opts) => {
+        expect(opts.slotOptions?.campaignLock?.lockPath).toBe(lockPath);
+        expect(opts.slotOptions?.upstream?.origin).toBe(
+          "http://127.0.0.1:11434",
+        );
+        expect(opts.slotOptions?.ollamaClient).toBeDefined();
+        expect(opts.slotOptions?.previouslyWarm).toBe(true);
+        expect(opts.uvCacheDir).toContain(join("uv-tools", "harbor-cache"));
+      });
+
+      // Verify Compose up/down/exec sequence + UID-10001 fixture population + teardown.
+      const upSupCalls = dockerCalls.filter((c) => {
+        return c.argv.includes("up") && c.argv.includes("supervisor");
+      });
+      const upTaskCalls = dockerCalls.filter((c) => {
+        return c.argv.includes("up") && c.argv.includes("task");
+      });
+      const downCalls = dockerCalls.filter((c) => {
+        return c.argv.includes("down") && c.argv.includes("-v");
+      });
+      const syncCalls = dockerCalls.filter((c) => {
+        return c.argv.includes("10001:10001") && c.hasInput;
+      });
+      expect(upSupCalls.length).toBe(2);
+      expect(upTaskCalls.length).toBe(2);
+      expect(downCalls.length).toBe(2);
+      expect(syncCalls.length).toBe(2);
+      expect(upSupCalls[0]?.env["MAGPIE_TASK_IMAGE"]).toBe(DIG_A);
+      expect(upSupCalls[0]?.env["MAGPIE_SUPERVISOR_IMAGE"]).toBe(DIG_B);
+
+      // Verify compose override & env helpers directly.
+      const overrideYaml = buildInnerComposeOverrideYaml();
+      expect(overrideYaml).toContain("pull_policy: never");
+      expect(overrideYaml).toContain(
+        "/app:rw,nosuid,nodev,mode=0755,uid=10001,gid=10001",
+      );
+      const sampleEnv = buildInnerComposeEnv({
+        composeHome: "/tmp/h",
+        taskImage: DIG_A,
+        supervisorImage: DIG_B,
+        stagedRuntime: "/tmp/rt",
+        stagedNode: "/tmp/bin",
+        arm: "bare-pi",
+        upstreamOrigin: "http://127.0.0.1:11434",
+        relayPort: 19999,
+        relayAuthToken: "a".repeat(48),
+      });
+      expect(sampleEnv["MAGPIE_RELAY_PORT"]).toBe("19999");
+
+      // Verify cleanup still runs in finally when runInner throws!
+      const outErr = join(sandbox, "campaign-err");
+      await _seedCalibratedCampaign({ out: outErr });
+      let teardownCalled = 0;
+      await expect(
+        executePairs({
+          out: outErr,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          provisionInnerContainer: async () => {
+            return {
+              containerId: "task-err-cid",
+              containerWorkDir: join(sandbox, "unused-work"),
+              relayPort: 18888,
+              relayAuthToken: "b".repeat(48),
+              projectName: "magpie-inner-err",
+              syncFixtureToContainer: async () => {},
+              cleanup: async () => {
+                teardownCalled += 1;
+              },
+            };
+          },
+          invokeRunInner: async () => {
+            throw new Error("simulated inner slot failure");
+          },
+        }),
+      ).rejects.toThrow("simulated inner slot failure");
+      expect(teardownCalled).toBe(1);
+
+      // Verify C1 directly against REAL runSlot() using the forwarded campaignLock (zero deadlock!).
+      const outLockTest = join(sandbox, "campaign-real-lock");
+      await _seedCalibratedCampaign({ out: outLockTest });
+      const fakeDriver: SupervisorDockerDriver = {
+        inspectContainer: async () => {
+          return {
+            id: "cid-lock-test",
+            imageDigest: DIG_A,
+            networkMode: "none",
+            user: SUPERVISOR_UID_GID,
+            privileged: false,
+            capDrop: ["ALL"],
+            capAdd: [],
+            securityOpt: ["no-new-privileges:true"],
+            mounts: [
+              {
+                source: "/var/lib/m2/runtime",
+                destination: "/opt/m2/workspace",
+                readOnly: true,
+              },
+              {
+                source: "/var/lib/m2/node",
+                destination: "/opt/m2/bin",
+                readOnly: true,
+              },
+              {
+                source: "slot-relay-lock",
+                destination: "/run/m2/relay",
+                readOnly: false,
+              },
+            ],
+          };
+        },
+        verifyWorkerCgroup: async () => {},
+        execInWorkerCgroup: () => {
+          return {
+            exitPromise: Promise.resolve({ exitCode: 0, signal: null }),
+          };
+        },
+        freezeWorkerCgroup: async () => {},
+        killWorkerCgroup: async () => {
+          return { confirmed: true };
+        },
+        unfreezeWorkerCgroup: async () => {},
+      };
+      let realRunSlotRan = false;
+      await executePairs({
+        out: outLockTest,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        provisionInnerContainer: async () => {
+          return {
+            containerId: "cid-lock-test",
+            containerWorkDir: join(sandbox, "unused-lock-work"),
+            relayPort: 0,
+            relayAuthToken: "c".repeat(48),
+            projectName: "magpie-inner-lock",
+            syncFixtureToContainer: async () => {},
+            cleanup: async () => {},
+          };
+        },
+        invokeRunInner: async (innerOpts) => {
+          if (!realRunSlotRan) {
+            const slotRes = await runSlot({
+              ...innerOpts.slotOptions,
+              slot: innerOpts.slot,
+              containerId: innerOpts.containerId!,
+              input: Buffer.from("Reply OK.", "utf8"),
+              startNs: process.hrtime.bigint(),
+              driver: fakeDriver,
+              skipBaselineVerify: true,
+              repoRoot: REPO_ROOT,
+            });
+            expect(slotRes.stopConfirmed).toBe(true);
+            realRunSlotRan = true;
+          }
+          return _buildSyntheticAttempt({
+            campaignId: innerOpts.campaignId!,
+            slot: innerOpts.slot,
+            configId: innerOpts.configId!,
+            attemptGroup: innerOpts.attemptGroup!,
+            actualOrder: innerOpts.actualOrder!,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        invokeRunOuter: async (outerOpts) => {
+          return _buildSyntheticAttempt({
+            campaignId: outerOpts.campaignId!,
+            slot: outerOpts.slot,
+            configId: outerOpts.configId!,
+            attemptGroup: outerOpts.attemptGroup!,
+            actualOrder: outerOpts.actualOrder!,
+            mode: "pass",
+          });
+        },
+      });
+      expect(realRunSlotRan).toBe(true);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 import { Output } from "@avandar/aiviary-core";
-import { buildEvalHelp, parseEvalArgs, runEval } from "./cli/cli.ts";
+import {
+  buildEvalHelp,
+  parseEvalArgs,
+  parseEvalEnv,
+  runEval,
+} from "./cli/cli.ts";
 
 /**
  * `pnpm magpie-eval`: thin operator entry point for Magpie M2 stage,
@@ -8,8 +13,9 @@ import { buildEvalHelp, parseEvalArgs, runEval } from "./cli/cli.ts";
  */
 async function _main(): Promise<number> {
   try {
+    const env = parseEvalEnv(process.env);
     const request = parseEvalArgs(process.argv.slice(2));
-    return await runEval(request);
+    return await runEval(request, { env });
   } catch (error: unknown) {
     process.stderr.write(buildEvalHelp());
     Output.error({

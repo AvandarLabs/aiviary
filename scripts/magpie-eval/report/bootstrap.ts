@@ -151,6 +151,19 @@ export function evaluateAttemptOutcome(row: Readonly<Attempt>): AttemptOutcome {
   };
 }
 
+/** Verifies an outer attempt row proves actual Harbor verifier execution. */
+function _hasCompleteOuterVerifier(row: Readonly<Attempt>): boolean {
+  if (row.slot.tier !== "outer") {
+    return true;
+  }
+  return (
+    row.grade.reward !== null &&
+    row.grade.nativeGradeOrTrialId !== null &&
+    row.grade.collected.status === "observed" &&
+    row.grade.collected.value > 0
+  );
+}
+
 /**
  * Checks whether a single attempt row carries complete valid execution and
  * grading telemetry suitable for paired reduction.
@@ -173,7 +186,8 @@ export function isCompleteMeasuredRow(row: Readonly<Attempt>): boolean {
     grade.verifierStatus !== "skipped" &&
     grade.verifierStatus !== "error" &&
     grade.outcome !== "incomplete" &&
-    grade.outcome !== "fault"
+    grade.outcome !== "fault" &&
+    _hasCompleteOuterVerifier(row)
   );
 }
 
@@ -198,6 +212,12 @@ function _collectRowFaults(row: Readonly<Attempt>): ReasonCode[] {
     if (reasons.size === 0) {
       reasons.add("missing_grade");
     }
+  }
+  if (!_hasCompleteOuterVerifier(row)) {
+    const hasTests =
+      row.grade.collected.status === "observed" &&
+      row.grade.collected.value > 0;
+    reasons.add(hasTests ? "missing_reward" : "no_tests_collected");
   }
   if (!row.valid && reasons.size === 0) {
     reasons.add("unknown_fault");

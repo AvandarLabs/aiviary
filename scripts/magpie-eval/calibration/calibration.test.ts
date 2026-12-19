@@ -30,6 +30,7 @@ import {
   EXPECTED_MODEL_DIGEST,
   loadCalibrationManifest,
   reconcileCalibrationSeries,
+  runLiveL2Controls,
   verifyL2Controls,
 } from "./calibration.ts";
 import type {
@@ -710,4 +711,179 @@ describe("ordered prompt and tool overhead calibration", () => {
       verifyL2Controls({ ...valid, legacySessionOnDisk: false }, manifest);
     }).toThrow();
   });
+
+  it("executes live L2 controls end-to-end against local Ollama with real edit and on-disk vcc_recall", async () => {
+    const manifest = await loadCalibrationManifest(REPO_ROOT);
+    let psContextLength: number = EXPECTED_ACTIVE_CONTEXT;
+    const upstream = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        req.on("end", () => {
+          if (req.url === "/api/tags") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [
+                  {
+                    name: "inkling-2-mini-128k:latest",
+                    digest: EXPECTED_MODEL_DIGEST.slice("sha256:".length),
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          if (req.url === "/api/ps") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [
+                  {
+                    name: "inkling-2-mini-128k:latest",
+                    digest: EXPECTED_MODEL_DIGEST.slice("sha256:".length),
+                    context_length: psContextLength,
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            messages: Array<{ role: string; content?: unknown }>;
+            tools?: Array<{ function?: { name?: string } }>;
+          };
+          const hasVcc = (body.tools ?? []).some((tool) => {
+            return tool.function?.name === "vcc_recall";
+          });
+          const toolResults = body.messages.filter((msg) => {
+            return msg.role === "tool";
+          }).length;
+
+          const sendSse = (
+            delta: Record<string, unknown>,
+            finishReason: string,
+            promptTokens: number,
+            completionTokens: number,
+          ): void => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [{ index: 0, delta, finish_reason: null }],
+              })}\n\n`,
+            );
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+                usage: {
+                  prompt_tokens: promptTokens,
+                  completion_tokens: completionTokens,
+                },
+              })}\n\n`,
+            );
+            res.end("data: [DONE]\n\n");
+          };
+
+          if (toolResults === 0) {
+            sendSse(
+              {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_edit_1",
+                    type: "function",
+                    function: {
+                      name: "edit",
+                      arguments: JSON.stringify({
+                        path: "note.txt",
+                        edits: [
+                          { oldText: "STATUS=PENDING", newText: "STATUS=DONE" },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+              "tool_calls",
+              40,
+              15,
+            );
+            return;
+          }
+          if (hasVcc && toolResults === 1) {
+            sendSse(
+              {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_recall_1",
+                    type: "function",
+                    function: {
+                      name: "vcc_recall",
+                      arguments: JSON.stringify({ mode: "touched" }),
+                    },
+                  },
+                ],
+              },
+              "tool_calls",
+              55,
+              12,
+            );
+            return;
+          }
+          sendSse({ role: "assistant", content: "OK" }, "stop", 70, 4);
+        });
+      },
+    );
+    await new Promise<void>((resolvePromise) => {
+      upstream.listen(0, "127.0.0.1", () => {
+        resolvePromise();
+      });
+    });
+    const addr = upstream.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    try {
+      const observed = await runLiveL2Controls({
+        root: REPO_ROOT,
+        upstream: new URL(`http://127.0.0.1:${addr.port}`),
+        path: process.env["PATH"],
+      });
+      expect(observed.localRoutesOnly).toBe(true);
+      expect(observed.modelDigest).toBe(EXPECTED_MODEL_DIGEST);
+      expect(observed.activeContext).toBe(EXPECTED_ACTIVE_CONTEXT);
+      expect(observed.bareEditToolCall.editEvents).toBeGreaterThanOrEqual(1);
+      expect(observed.bareEditToolCall.callStarts).toBeGreaterThanOrEqual(1);
+      expect(observed.legacyEditToolCall.editEvents).toBeGreaterThanOrEqual(1);
+      expect(observed.legacyEditToolCall.callStarts).toBeGreaterThanOrEqual(2);
+      expect(observed.legacySessionOnDisk).toBe(true);
+      expect(observed.legacyRecallVerified).toBe(true);
+      expect(() => {
+        verifyL2Controls(observed, manifest);
+      }).not.toThrow();
+
+      // Wrong activeContext fails verifyL2Controls.
+      psContextLength = 32768;
+      const wrongCtx = await runLiveL2Controls({
+        root: REPO_ROOT,
+        upstream: new URL(`http://127.0.0.1:${addr.port}`),
+        path: process.env["PATH"],
+      });
+      expect(() => {
+        verifyL2Controls(wrongCtx, manifest);
+      }).toThrow(/active context/i);
+    } finally {
+      await new Promise<void>((resolvePromise) => {
+        upstream.closeAllConnections();
+        upstream.close(() => {
+          resolvePromise();
+        });
+      });
+    }
+  }, 60_000);
 });

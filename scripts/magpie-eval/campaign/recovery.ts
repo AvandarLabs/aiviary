@@ -119,6 +119,7 @@ const SOURCE_HASH_GROUPS = {
   calibration: [
     "evals/magpie/calibration.v1.json",
     "scripts/magpie-eval/calibration/calibration.ts",
+    "scripts/magpie-eval/calibration/l2Controls.ts",
   ],
   reducer: [
     "scripts/magpie-eval/report/report.ts",
@@ -588,11 +589,14 @@ function _computePairSha256(rows: readonly Attempt[]): string {
   return sha256Hex(canonicalizeJson(ordered));
 }
 
-/** Extracts expected arm `configId` lookup from validated `resources`. */
+/** Extracts unambiguous expected arm `configId` lookup from `resources`. */
 function _expectedArmConfigs(
   resources: readonly Resource[],
 ): Partial<Record<Arm, string>> {
-  const byArm: Partial<Record<Arm, string>> = {};
+  const seen: Record<Arm, Set<string>> = {
+    "bare-pi": new Set(),
+    "magpie-legacy": new Set(),
+  };
   resources.forEach((resource) => {
     const isBare =
       resource.arm === "bare-pi" &&
@@ -603,10 +607,19 @@ function _expectedArmConfigs(
       (resource.calibrationLabel === "addendum" ||
         resource.calibrationLabel === "arm-final");
     if (isBare || isLegacy) {
-      byArm[resource.arm] = resource.configId;
+      seen[resource.arm].add(resource.configId);
     }
   });
-  return byArm;
+  if (seen["bare-pi"].size > 1 || seen["magpie-legacy"].size > 1) {
+    throw new Error("Conflicting calibrated arm configId pins in resources.");
+  }
+  return {
+    "bare-pi": seen["bare-pi"].size === 1 ? [...seen["bare-pi"]][0] : undefined,
+    "magpie-legacy":
+      seen["magpie-legacy"].size === 1
+        ? [...seen["magpie-legacy"]][0]
+        : undefined,
+  };
 }
 
 /** Asserts every persisted row matches campaign, schedule, and config pins. */
@@ -616,12 +629,23 @@ function _assertPersistedAttemptPins(options: {
   resources: readonly Resource[];
   expectedSlots: readonly Slot[];
 }): void {
+  if (options.attempts.length === 0) {
+    return;
+  }
   const slotByKey = new Map<string, Slot>(
     options.expectedSlots.map((slot) => {
       return [`${slot.pairId}::${slot.arm}`, slot] as const;
     }),
   );
   const armConfigs = _expectedArmConfigs(options.resources);
+  if (
+    armConfigs["bare-pi"] === undefined ||
+    armConfigs["magpie-legacy"] === undefined
+  ) {
+    throw new Error(
+      "Missing required calibrated arm configId pins in resources.",
+    );
+  }
   options.attempts.forEach((row) => {
     if (row.campaignId !== options.campaign.runId) {
       throw new Error("Persisted attempt campaignId pin mismatch.");
@@ -636,7 +660,7 @@ function _assertPersistedAttemptPins(options: {
       );
     }
     const expectedConfig = armConfigs[row.slot.arm];
-    if (expectedConfig !== undefined && row.configId !== expectedConfig) {
+    if (expectedConfig === undefined || row.configId !== expectedConfig) {
       throw new Error(
         `Persisted attempt configId pin mismatch for ${row.slot.arm}.`,
       );
@@ -715,7 +739,9 @@ function _reconcileAttemptGroups(options: {
   grouped.forEach((rows) => {
     const { pairId } = rows[0]!.slot;
     const group = rows[0]!.attemptGroup;
-    if (normalizePairRows(rows).ok) {
+    const outerVerifierOk =
+      pairId !== SMOKE_OUTER_PAIR_ID || hasActualHarborVerifierExecution(rows);
+    if (normalizePairRows(rows).ok && outerVerifierOk) {
       if (completedPairGroups.has(pairId)) {
         throw new Error(`Duplicate valid attempt groups for pair ${pairId}.`);
       }
@@ -826,20 +852,18 @@ async function _persistRecoveryUpdates(
   return { campaign: updated, summary };
 }
 
-/**
- * Validates persisted evidence, manifests, pins, lock state, and owned scratch,
- * atomically recovers any complete pair from two valid rows, preserves invalid
- * fault groups, and returns the full recovery snapshot.
- *
- * @param out Private campaign evidence archive directory.
- * @param options Optional repo root, lock path, and active lock handle.
- * @returns Full validated `RecoverySnapshot`.
- */
-export async function inspectAndRecoverCampaign(
+/** Loads campaign evidence, verifies lock/pins, and cleans owned scratch. */
+async function _loadValidatedCampaignForRecovery(
   out: string,
-  options: Readonly<RecoverCampaignOptions> = {},
-): Promise<RecoverySnapshot> {
-  const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
+  repoRoot: string,
+  options: Readonly<RecoverCampaignOptions>,
+): Promise<{
+  canonicalOut: string;
+  runtimeDir: string;
+  campaign: Campaign;
+  resources: Resource[];
+  attempts: Attempt[];
+}> {
   const { canonical: canonicalOut, exists } = await assertSafeEvidencePath(
     out,
     "campaign archive",
@@ -863,36 +887,61 @@ export async function inspectAndRecoverCampaign(
     runId: campaign.runId,
     out: canonicalOut,
   });
-  const expectedSlots = buildSchedule(campaign.contractId, { root: repoRoot });
-  _assertPersistedAttemptPins({ attempts, campaign, resources, expectedSlots });
+  return { canonicalOut, runtimeDir, campaign, resources, attempts };
+}
+
+/**
+ * Validates persisted evidence, manifests, pins, lock state, and owned scratch,
+ * atomically recovers any complete pair from two valid rows, preserves invalid
+ * fault groups, and returns the full recovery snapshot.
+ *
+ * @param out Private campaign evidence archive directory.
+ * @param options Optional repo root, lock path, and active lock handle.
+ * @returns Full validated `RecoverySnapshot`.
+ */
+export async function inspectAndRecoverCampaign(
+  out: string,
+  options: Readonly<RecoverCampaignOptions> = {},
+): Promise<RecoverySnapshot> {
+  const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
+  const loaded = await _loadValidatedCampaignForRecovery(
+    out,
+    repoRoot,
+    options,
+  );
+  const expectedSlots = buildSchedule(loaded.campaign.contractId, {
+    root: repoRoot,
+  });
+  _assertPersistedAttemptPins({
+    attempts: loaded.attempts,
+    campaign: loaded.campaign,
+    resources: loaded.resources,
+    expectedSlots,
+  });
   const existingMarkers = await _readOptionalPairMarkers(
-    runtimeDir,
-    campaign.runId,
+    loaded.runtimeDir,
+    loaded.campaign.runId,
   );
   const reconciled = _reconcileAttemptGroups({
-    runId: campaign.runId,
-    attempts,
+    runId: loaded.campaign.runId,
+    attempts: loaded.attempts,
     existingMarkers,
   });
   const persisted = await _persistRecoveryUpdates({
-    canonicalOut,
-    runtimeDir,
-    campaign,
-    resources,
-    attempts,
+    ...loaded,
     existingMarkers,
     reconciled,
     repoRoot,
   });
   return {
     campaign: persisted.campaign,
-    resources,
-    attempts,
+    resources: loaded.resources,
+    attempts: loaded.attempts,
     completedPairGroups: reconciled.completedPairGroups,
     invalidGroupsByPair: reconciled.invalidGroupsByPair,
     summary: persisted.summary,
-    runtimeDir,
-    canonicalOut,
+    runtimeDir: loaded.runtimeDir,
+    canonicalOut: loaded.canonicalOut,
   };
 }
 

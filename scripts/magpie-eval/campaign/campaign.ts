@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,10 +11,16 @@ import {
   readEvidence,
   saveEvidence,
 } from "../evidence/evidence.ts";
-import type { Attempt, Campaign, Resource } from "../evidence/schemas.ts";
+import type {
+  Attempt,
+  Campaign,
+  ReasonCode,
+  Resource,
+} from "../evidence/schemas.ts";
 import { runInner, runNativeSmevalsReport } from "../inner/inner.ts";
-import type { SmevalsReportCounts } from "../inner/inner.ts";
+import type { RunInnerOptions, SmevalsReportCounts } from "../inner/inner.ts";
 import { runOuter } from "../outer/outer.ts";
+import type { RunOuterOptions } from "../outer/outer.ts";
 import { resolveLocalUpstream } from "../relay/relay.ts";
 import {
   isCompleteMeasuredRow,
@@ -31,6 +38,11 @@ import type {
   MachineLockHandle,
   OllamaResidencyClient,
 } from "../supervisor/supervisor.ts";
+import { provisionInnerContainer } from "./innerContainer.ts";
+import type {
+  ProvisionedInnerContainer,
+  ProvisionInnerContainerOptions,
+} from "./innerContainer.ts";
 import {
   assertMachineLockClearOrOwned,
   hasActualHarborVerifierExecution,
@@ -51,6 +63,7 @@ const PINNED_MODEL_ID = BARE_PI_LOCKED_MODEL.id;
 export type InnerSlotExecContext = {
   slot: Readonly<Slot>;
   runsDir: string;
+  containerWorkRoot: string;
   campaignId: string;
   configId: string;
   attemptGroup: number;
@@ -58,6 +71,13 @@ export type InnerSlotExecContext = {
   campaign: Readonly<Campaign>;
   stagedCacheDir: string;
   repoRoot: string;
+  campaignLock: MachineLockHandle;
+  upstream: URL;
+  ollamaClient: Readonly<OllamaResidencyClient>;
+  previouslyWarm: boolean;
+  dockerHost?: string;
+  uvPythonInstallDir?: string;
+  toolPath?: string;
 };
 
 /** Context supplied to an outer slot executor callback. */
@@ -73,12 +93,23 @@ export type OuterSlotExecContext = {
   campaign: Readonly<Campaign>;
   stagedCacheDir: string;
   repoRoot: string;
+  campaignLock: MachineLockHandle;
+  upstream: URL;
+  ollamaClient: Readonly<OllamaResidencyClient>;
+  previouslyWarm: boolean;
+  dockerHost?: string;
+  uvPythonInstallDir?: string;
+  toolPath?: string;
 };
 
 /** Context supplied to a native inner report callback before scratch cleanup. */
 export type InnerReportContext = {
   evalDir: string;
   runsDir: string;
+  uvCacheDir: string;
+  uvPythonInstallDir?: string;
+  dockerHost?: string;
+  toolPath?: string;
   slot: Readonly<Slot>;
 };
 
@@ -91,6 +122,14 @@ export type ExecutePairsOptions = {
   upstream?: URL;
   ollamaClient?: Readonly<OllamaResidencyClient>;
   stagedCacheDir?: string;
+  dockerHost?: string;
+  uvPythonInstallDir?: string;
+  toolPath?: string;
+  provisionInnerContainer?: (
+    options: Readonly<ProvisionInnerContainerOptions>,
+  ) => Promise<ProvisionedInnerContainer>;
+  invokeRunInner?: (options: Readonly<RunInnerOptions>) => Promise<Attempt>;
+  invokeRunOuter?: (options: Readonly<RunOuterOptions>) => Promise<Attempt>;
   runInnerSlot?: (ctx: Readonly<InnerSlotExecContext>) => Promise<Attempt>;
   runOuterSlot?: (ctx: Readonly<OuterSlotExecContext>) => Promise<Attempt>;
   runInnerReport?: (
@@ -116,7 +155,11 @@ type ExecutionState = {
   repoRoot: string;
   lockPath: string;
   lock: MachineLockHandle;
+  upstream: URL;
   ollamaClient: Readonly<OllamaResidencyClient>;
+  dockerHost?: string;
+  uvPythonInstallDir?: string;
+  toolPath?: string;
   activeScratchDirs: Set<string>;
   previouslyWarm: boolean;
   nextActualOrder: number;
@@ -275,13 +318,12 @@ function _nextAttemptGroupForPair(
   return maxGroup + 1;
 }
 
-/** Default inner slot executor wiring Task 18 `runInner` with grade recovery. */
-function _defaultRunInnerSlot(
+/** Builds `RunInnerOptions` from a provisioned inner container and slot context. */
+function _buildDefaultRunInnerOptions(
   ctx: Readonly<InnerSlotExecContext>,
-): Promise<Attempt> {
-  const stagedNode = join(ctx.stagedCacheDir, "runtime", "bin");
-  const uvCacheDir = join(ctx.stagedCacheDir, "uv-tools", "smevals-cache");
-  return runInner({
+  provisioned: Readonly<ProvisionedInnerContainer>,
+): RunInnerOptions {
+  return {
     slot: ctx.slot,
     runs: ctx.runsDir,
     campaignId: ctx.campaignId,
@@ -289,19 +331,63 @@ function _defaultRunInnerSlot(
     attemptGroup: ctx.attemptGroup,
     actualOrder: ctx.actualOrder,
     repoRoot: ctx.repoRoot,
-    uvCacheDir,
+    uvCacheDir: join(ctx.stagedCacheDir, "uv-tools", "smevals-cache"),
+    uvPythonInstallDir: ctx.uvPythonInstallDir,
+    dockerHost: ctx.dockerHost,
+    toolPath: ctx.toolPath,
     graderImageDigest: ctx.campaign.digests.innerImage,
-    stagedNode,
+    stagedNode: join(ctx.stagedCacheDir, "runtime", "bin"),
+    containerId: provisioned.containerId,
+    containerWorkDir: provisioned.containerWorkDir,
+    syncFixtureToContainer: provisioned.syncFixtureToContainer,
+    slotOptions: {
+      campaignLock: ctx.campaignLock,
+      upstream: ctx.upstream,
+      ollamaClient: ctx.ollamaClient,
+      previouslyWarm: ctx.previouslyWarm,
+      expectedImageDigest: ctx.campaign.digests.innerImage,
+      relayListenHost: "0.0.0.0",
+      relayListenPort: provisioned.relayPort,
+      relayAuthToken: provisioned.relayAuthToken,
+      isolationProfile: "inner",
+    },
     autoRecoverMissingGrade: true,
-  });
+  };
 }
 
-/** Default outer slot executor wiring Task 20 `runOuter` via staged logical IDs. */
+/** Default inner slot executor: provisions isolated Compose stack, runs `runInner`, tears down. */
+async function _defaultRunInnerSlot(
+  ctx: Readonly<InnerSlotExecContext>,
+  execOptions: Readonly<ExecutePairsOptions>,
+): Promise<Attempt> {
+  const provision =
+    execOptions.provisionInnerContainer ?? provisionInnerContainer;
+  const invokeInner = execOptions.invokeRunInner ?? runInner;
+  const provisioned = await provision({
+    slot: ctx.slot,
+    campaign: ctx.campaign,
+    stagedCacheDir: ctx.stagedCacheDir,
+    repoRoot: ctx.repoRoot,
+    workRoot: ctx.containerWorkRoot,
+    upstream: ctx.upstream,
+    dockerHost: ctx.dockerHost,
+    toolPath: ctx.toolPath,
+  });
+  try {
+    return await invokeInner(_buildDefaultRunInnerOptions(ctx, provisioned));
+  } finally {
+    await provisioned.cleanup();
+  }
+}
+
+/** Default outer slot executor wiring Task 20 `runOuter` with shared campaign lock. */
 function _defaultRunOuterSlot(
   ctx: Readonly<OuterSlotExecContext>,
+  execOptions: Readonly<ExecutePairsOptions>,
 ): Promise<Attempt> {
   const taskId = ctx.slot.task as keyof Campaign["digests"]["outerImages"];
-  return runOuter({
+  const invokeOuter = execOptions.invokeRunOuter ?? runOuter;
+  return invokeOuter({
     slot: ctx.slot,
     taskDir: ctx.taskDir,
     jobs: ctx.jobsDir,
@@ -311,34 +397,117 @@ function _defaultRunOuterSlot(
     actualOrder: ctx.actualOrder,
     repoRoot: ctx.repoRoot,
     uvCacheDir: join(ctx.stagedCacheDir, "uv-tools", "harbor-cache"),
+    uvPythonInstallDir: ctx.uvPythonInstallDir,
+    dockerHost: ctx.dockerHost,
+    toolPath: ctx.toolPath,
     taskImage: ctx.campaign.digests.outerImages[taskId],
     supervisorImage: ctx.campaign.digests.supervisorImage,
     stagedRuntime: join(ctx.stagedCacheDir, "runtime", "workspace"),
     stagedNode: join(ctx.stagedCacheDir, "runtime", "bin"),
     verifierReplayBundleDir: ctx.verifierReplayBundleDir,
+    slotOptions: {
+      campaignLock: ctx.campaignLock,
+      upstream: ctx.upstream,
+      ollamaClient: ctx.ollamaClient,
+      previouslyWarm: ctx.previouslyWarm,
+    },
   });
 }
 
-/** Runs native inner smevals report before scratch cleanup, ignoring missing runs. */
-async function _runInnerNativeReportSafe(options: {
+/** Marks an inner attempt faulted when native `smevals report` fails. */
+function _markInnerReportFault(attempt: Readonly<Attempt>): Attempt {
+  const invalidationReasons: ReasonCode[] = [
+    ...new Set<ReasonCode>([...attempt.invalidationReasons, "grader_failed"]),
+  ];
+  const gradeReasons: ReasonCode[] = [
+    ...new Set<ReasonCode>([
+      ...attempt.grade.reasonCodes.filter((code) => {
+        return code !== "ok";
+      }),
+      "grader_failed",
+    ]),
+  ];
+  return {
+    ...attempt,
+    valid: false,
+    invalidationReasons,
+    grade: {
+      ...attempt.grade,
+      verifierStatus: "error",
+      outcome: "fault",
+      timedPass: false,
+      complete: false,
+      reasonCodes: gradeReasons,
+    },
+  };
+}
+
+/** Runs native inner smevals report before scratch cleanup; surfaces failures as faults. */
+async function _runInnerNativeReport(options: {
   state: Readonly<ExecutionState>;
   slot: Readonly<Slot>;
   runsDir: string;
+  attempt: Readonly<Attempt>;
   execOptions: Readonly<ExecutePairsOptions>;
-}): Promise<void> {
+}): Promise<Attempt> {
+  const uvCacheDir = join(
+    options.state.stagedCacheDir,
+    "uv-tools",
+    "smevals-cache",
+  );
   const reportFn =
     options.execOptions.runInnerReport ??
     ((ctx: Readonly<InnerReportContext>) => {
       return runNativeSmevalsReport({
         evalDir: ctx.evalDir,
         runsDir: ctx.runsDir,
+        uvCacheDir: ctx.uvCacheDir,
+        uvPythonInstallDir: ctx.uvPythonInstallDir,
+        dockerHost: ctx.dockerHost,
+        toolPath: ctx.toolPath,
       });
     });
-  await reportFn({
-    evalDir: join(options.state.repoRoot, "evals", "magpie", "inner"),
-    runsDir: options.runsDir,
-    slot: options.slot,
-  }).catch(() => {});
+  try {
+    await reportFn({
+      evalDir: join(options.state.repoRoot, "evals", "magpie", "inner"),
+      runsDir: options.runsDir,
+      uvCacheDir,
+      uvPythonInstallDir: options.state.uvPythonInstallDir,
+      dockerHost: options.state.dockerHost,
+      toolPath: options.state.toolPath,
+      slot: options.slot,
+    });
+    return { ...options.attempt };
+  } catch {
+    return _markInnerReportFault(options.attempt);
+  }
+}
+
+/** Builds shared inner/outer slot execution context from current state. */
+function _buildSharedSlotContext(options: {
+  state: Readonly<ExecutionState>;
+  slot: Readonly<Slot>;
+  attemptGroup: number;
+  actualOrder: number;
+}) {
+  const { state, slot, attemptGroup, actualOrder } = options;
+  return {
+    slot,
+    campaignId: state.campaign.runId,
+    configId: state.armConfigIds[slot.arm],
+    attemptGroup,
+    actualOrder,
+    campaign: state.campaign,
+    stagedCacheDir: state.stagedCacheDir,
+    repoRoot: state.repoRoot,
+    campaignLock: state.lock,
+    upstream: state.upstream,
+    ollamaClient: state.ollamaClient,
+    previouslyWarm: state.previouslyWarm,
+    dockerHost: state.dockerHost,
+    uvPythonInstallDir: state.uvPythonInstallDir,
+    toolPath: state.toolPath,
+  };
 }
 
 /** Dispatches one inner or outer slot inside an already-allocated scratch dir. */
@@ -350,36 +519,41 @@ async function _dispatchTierSlot(options: {
   actualOrder: number;
   execOptions: Readonly<ExecutePairsOptions>;
 }): Promise<Attempt> {
-  const { state, slot, scratchDir, attemptGroup, actualOrder, execOptions } =
-    options;
-  const shared = {
-    slot,
-    campaignId: state.campaign.runId,
-    configId: state.armConfigIds[slot.arm],
-    attemptGroup,
-    actualOrder,
-    campaign: state.campaign,
-    stagedCacheDir: state.stagedCacheDir,
-    repoRoot: state.repoRoot,
-  };
+  const { state, slot, scratchDir, execOptions } = options;
+  const shared = _buildSharedSlotContext(options);
   if (slot.tier === "inner") {
-    const innerFn = execOptions.runInnerSlot ?? _defaultRunInnerSlot;
-    const attempt = await innerFn({ ...shared, runsDir: scratchDir });
-    await _runInnerNativeReportSafe({
+    const runsDir = join(scratchDir, "runs");
+    const containerWorkRoot = join(scratchDir, "container");
+    await Promise.all([
+      mkdir(runsDir, { mode: 0o700 }),
+      mkdir(containerWorkRoot, { mode: 0o700 }),
+    ]);
+    const innerCtx: InnerSlotExecContext = {
+      ...shared,
+      runsDir,
+      containerWorkRoot,
+    };
+    const attempt =
+      execOptions.runInnerSlot !== undefined
+        ? await execOptions.runInnerSlot(innerCtx)
+        : await _defaultRunInnerSlot(innerCtx, execOptions);
+    return _runInnerNativeReport({
       state,
       slot,
-      runsDir: scratchDir,
+      runsDir,
+      attempt,
       execOptions,
     });
-    return attempt;
   }
-  const outerFn = execOptions.runOuterSlot ?? _defaultRunOuterSlot;
-  return outerFn({
+  const outerCtx: OuterSlotExecContext = {
     ...shared,
     jobsDir: scratchDir,
     taskDir: join(state.stagedCacheDir, "tasks", slot.task),
     verifierReplayBundleDir: join(state.stagedCacheDir, "verifier"),
-  });
+  };
+  return execOptions.runOuterSlot !== undefined
+    ? execOptions.runOuterSlot(outerCtx)
+    : _defaultRunOuterSlot(outerCtx, execOptions);
 }
 
 /** Executes one inner or outer slot inside an owned scratch dir with cleanup. */
@@ -391,7 +565,7 @@ async function _executeOneSlot(options: {
 }): Promise<Attempt> {
   const { state, slot, attemptGroup, execOptions } = options;
   await assertMachineLockClearOrOwned(state.lockPath, state.lock);
-  await ensureModelResidency({
+  const preResidency = await ensureModelResidency({
     client: state.ollamaClient,
     previouslyWarm: state.previouslyWarm,
   });
@@ -405,7 +579,7 @@ async function _executeOneSlot(options: {
   const actualOrder = state.nextActualOrder;
   state.nextActualOrder += 1;
   try {
-    return await _dispatchTierSlot({
+    const attempt = await _dispatchTierSlot({
       state,
       slot,
       scratchDir,
@@ -413,6 +587,10 @@ async function _executeOneSlot(options: {
       actualOrder,
       execOptions,
     });
+    if (preResidency.reloaded && !attempt.reloaded) {
+      return { ...attempt, warmState: "reloaded", reloaded: true };
+    }
+    return attempt;
   } finally {
     await cleanupOwnedScratch({
       scratchDir,
@@ -691,18 +869,23 @@ async function _finalizeCampaignPhase(
   return summary;
 }
 
-/** Assembles mutable `ExecutionState` from a validated recovery snapshot. */
-function _createExecutionStateFromSnapshot(options: {
+type CreateExecutionStateInput = {
   snapshot: Readonly<RecoverySnapshot>;
   armConfigIds: Record<Arm, string>;
   slots: readonly Slot[];
+  upstream: URL;
   ollamaClient: Readonly<OllamaResidencyClient>;
   repoRoot: string;
   lockPath: string;
   lock: MachineLockHandle;
-  stagedCacheDir?: string;
-}): ExecutionState {
-  const { snapshot } = options;
+  execOptions: Readonly<ExecutePairsOptions>;
+};
+
+/** Assembles mutable `ExecutionState` from a validated recovery snapshot. */
+function _createExecutionStateFromSnapshot(
+  options: Readonly<CreateExecutionStateInput>,
+): ExecutionState {
+  const { snapshot, execOptions } = options;
   const maxOrder = snapshot.attempts.reduce((acc, row) => {
     return Math.max(acc, row.actualOrder);
   }, 0);
@@ -722,11 +905,15 @@ function _createExecutionStateFromSnapshot(options: {
     runtimeDir: snapshot.runtimeDir,
     canonicalOut: snapshot.canonicalOut,
     stagedCacheDir:
-      options.stagedCacheDir ?? join(snapshot.runtimeDir, "staged"),
+      execOptions.stagedCacheDir ?? join(snapshot.runtimeDir, "staged"),
     repoRoot: options.repoRoot,
     lockPath: options.lockPath,
     lock: options.lock,
+    upstream: options.upstream,
     ollamaClient: options.ollamaClient,
+    dockerHost: execOptions.dockerHost,
+    uvPythonInstallDir: execOptions.uvPythonInstallDir,
+    toolPath: execOptions.toolPath,
     activeScratchDirs: new Set(),
     previouslyWarm: false,
     nextActualOrder: maxOrder + 1,
@@ -740,6 +927,7 @@ async function _prepareExecutionState(
 ): Promise<ExecutionState> {
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const lockPath = options.lockPath ?? DEFAULT_LOCK_PATH;
+  const upstream = options.upstream ?? DEFAULT_UPSTREAM_URL;
   const initial = await readEvidence(options.out);
   const armConfigIds = _requireCalibratedArmConfigs(
     initial.campaign,
@@ -761,19 +949,17 @@ async function _prepareExecutionState(
       root: repoRoot,
     });
     const ollamaClient =
-      options.ollamaClient ??
-      (await _createPinnedOllamaClient(
-        options.upstream ?? DEFAULT_UPSTREAM_URL,
-      ));
+      options.ollamaClient ?? (await _createPinnedOllamaClient(upstream));
     return _createExecutionStateFromSnapshot({
       snapshot,
       armConfigIds,
       slots,
+      upstream,
       ollamaClient,
       repoRoot,
       lockPath,
       lock,
-      stagedCacheDir: options.stagedCacheDir,
+      execOptions: options,
     });
   } catch (error: unknown) {
     await lock.release().catch(() => {});

@@ -330,6 +330,7 @@ export type StageInputsOptions = {
   taskVerifier?: StagedTaskVerifier;
   controlRunner?: VerifierControlRunner;
   suiteControls?: Partial<StageL1SuiteControls>;
+  beforePersistCampaign?: (campaign: Readonly<Campaign>) => Promise<void>;
 };
 
 const VERIFY_TASK_JSON_SCHEMA = z.strictObject({
@@ -2199,6 +2200,9 @@ export async function stageInputs(
     runId: options.runId,
     revision: options.revision,
   });
+  if (options.beforePersistCampaign !== undefined) {
+    await options.beforePersistCampaign(campaign);
+  }
   await saveEvidence({
     out: options.out,
     inputs: canonicalInputs,

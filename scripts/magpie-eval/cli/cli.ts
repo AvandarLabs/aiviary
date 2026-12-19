@@ -1,25 +1,24 @@
-import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  realpath,
-  rename,
-  unlink,
-} from "node:fs/promises";
+import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { askIfMissing, Output, selectOption } from "@avandar/aiviary-core";
 import type { Question } from "@avandar/aiviary-core";
-import { z } from "zod";
 import { buildArmArgv } from "../barePi/barePi.ts";
-import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
-import { calibrate } from "../calibration/calibration.ts";
+import { canonicalizeJson } from "../baseline/baseline.ts";
+import {
+  calibrate,
+  EXPECTED_ACTIVE_CONTEXT,
+  runLiveL2Controls,
+} from "../calibration/calibration.ts";
+import type {
+  CalibrateOptions,
+  L2ControlVerification,
+  RunLiveL2ControlsOptions,
+} from "../calibration/calibration.ts";
 import { executePairs } from "../campaign/campaign.ts";
+import type { ExecutePairsOptions } from "../campaign/campaign.ts";
 import {
   assertCampaignPinsUnchanged,
   resolveSiblingRuntimeDir,
@@ -32,7 +31,6 @@ import {
 } from "../evidence/evidence.ts";
 import {
   buildCalibrationChildArgv,
-  RUN_ID_SCHEMA,
   SUMMARY_SCHEMA,
 } from "../evidence/schemas.ts";
 import type { Campaign, Resource } from "../evidence/schemas.ts";
@@ -50,39 +48,22 @@ import {
   buildSchedule,
 } from "../schedule/schedule.ts";
 import { stageInputs } from "../stage/stage.ts";
+import type { StageInputsOptions } from "../stage/stage.ts";
+import { parseEvalEnv } from "./env.ts";
+import type { EvalEnv } from "./env.ts";
+import { preparePrivateSiblingStagedCache } from "./stagedCache.ts";
+
+export { parseEvalEnv } from "./env.ts";
+export type { EvalEnv } from "./env.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
 const CLI_COMMAND = "pnpm magpie-eval" as const;
-const STAGED_CACHE_SUBDIRS = [
-  "tasks",
-  "verifier",
-  "runtime",
-  "uv-tools",
-] as const;
 
 const SAFE_READ_FLAGS =
   constants.O_RDONLY |
   (constants.O_NOFOLLOW ?? 0) |
   (constants.O_NONBLOCK ?? 0);
-
-const EXCLUSIVE_WRITE_FLAGS =
-  constants.O_CREAT |
-  constants.O_EXCL |
-  constants.O_WRONLY |
-  (constants.O_NOFOLLOW ?? 0);
-
-const STAGED_CACHE_MANIFEST_SCHEMA = z.strictObject({
-  schemaVersion: z.literal(1),
-  runId: RUN_ID_SCHEMA,
-  entries: z.record(
-    z.string().min(1),
-    z.strictObject({
-      sha256: z.string().regex(/^[0-9a-f]{64}$/),
-      bytes: z.number().int().min(0),
-    }),
-  ),
-});
 
 /** Ordered operator subcommands exposed by `pnpm magpie-eval`. */
 export const EVAL_COMMANDS = [
@@ -108,6 +89,7 @@ export type EvalRequest = {
 /** Injectable dependencies for testing and embedding `runEval`. */
 export type EvalCliDeps = {
   repoRoot?: string;
+  env?: Readonly<EvalEnv>;
   isInteractive?: boolean;
   writeStdout?: (text: string) => void;
   writeStderr?: (text: string) => void;
@@ -120,22 +102,15 @@ export type EvalCliDeps = {
     question: Readonly<Question>;
     isInteractive?: boolean;
   }) => Promise<string>;
-  stageInputs?: (options: {
-    inputs: string;
-    out: string;
-    repoRoot?: string;
-  }) => Promise<Campaign>;
+  stageInputs?: (options: Readonly<StageInputsOptions>) => Promise<Campaign>;
   calibrate?: (
     out: string,
-    options?: Readonly<{ root?: string }>,
+    options?: Readonly<CalibrateOptions>,
   ) => Promise<Resource[]>;
-  executePairs?: (options: {
-    out: string;
-    phase: "smoke" | "run";
-    repoRoot?: string;
-    stagedCacheDir?: string;
-    verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>;
-  }) => Promise<Summary>;
+  runL2Controls?: (
+    options?: Readonly<RunLiveL2ControlsOptions>,
+  ) => Promise<L2ControlVerification>;
+  executePairs?: (options: Readonly<ExecutePairsOptions>) => Promise<Summary>;
   verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>;
 };
 
@@ -399,172 +374,6 @@ async function _readRegularNoFollow(
   }
 }
 
-/** Writes `bytes` atomically (`0600` or executable) via exclusive temp + rename. */
-async function _writeAtomicFile(
-  dir: string,
-  name: string,
-  bytes: Uint8Array,
-  mode: number,
-): Promise<void> {
-  const target = join(dir, name);
-  const tmp = join(dir, `.tmp-${name}-${randomBytes(8).toString("hex")}`);
-  const handle = await open(tmp, EXCLUSIVE_WRITE_FLAGS, mode);
-  try {
-    await handle.writeFile(bytes);
-    await handle.sync();
-  } catch (error: unknown) {
-    await handle.close().catch(() => {});
-    await unlink(tmp).catch(() => {});
-    throw error;
-  }
-  await handle.close();
-  await rename(tmp, target);
-  await chmod(target, mode);
-}
-
-/** Copies one regular file into `dstDir` and records its logical hash entry. */
-async function _copyOneStagedFile(options: {
-  srcPath: string;
-  dstDir: string;
-  entryName: string;
-  logicalId: string;
-  entries: Record<string, { sha256: string; bytes: number }>;
-}): Promise<void> {
-  const { bytes, mode } = await _readRegularNoFollow(
-    options.srcPath,
-    options.logicalId,
-  );
-  const safeMode = (mode & 0o111) !== 0 ? 0o700 : 0o600;
-  await _writeAtomicFile(options.dstDir, options.entryName, bytes, safeMode);
-  options.entries[options.logicalId] = {
-    sha256: sha256Hex(bytes),
-    bytes: bytes.byteLength,
-  };
-}
-
-/** Copies one directory entry inside `_copySubtreeNoFollow`, rejecting symlinks. */
-async function _copyStagedDirEntry(options: {
-  srcDir: string;
-  dstDir: string;
-  logicalPrefix: string;
-  entryName: string;
-  isSymlink: boolean;
-  isDirectory: boolean;
-  isFile: boolean;
-  entries: Record<string, { sha256: string; bytes: number }>;
-}): Promise<void> {
-  const srcPath = join(options.srcDir, options.entryName);
-  const dstPath = join(options.dstDir, options.entryName);
-  const logicalId = `${options.logicalPrefix}/${options.entryName}`;
-  if (options.isSymlink) {
-    throw new Error(`Refusing symlink in staged input: ${logicalId}.`);
-  }
-  if (options.isDirectory) {
-    await _copySubtreeNoFollow({
-      srcDir: srcPath,
-      dstDir: dstPath,
-      logicalPrefix: logicalId,
-      entries: options.entries,
-    });
-    return;
-  }
-  if (!options.isFile) {
-    throw new Error(`Refusing non-regular staged input: ${logicalId}.`);
-  }
-  await _copyOneStagedFile({
-    srcPath,
-    dstDir: options.dstDir,
-    entryName: options.entryName,
-    logicalId,
-    entries: options.entries,
-  });
-}
-
-/** Recursively copies regular files under `srcDir` into `dstDir`, returning logical entries. */
-async function _copySubtreeNoFollow(options: {
-  srcDir: string;
-  dstDir: string;
-  logicalPrefix: string;
-  entries: Record<string, { sha256: string; bytes: number }>;
-}): Promise<void> {
-  const srcStats = await lstat(options.srcDir).catch((error: unknown) => {
-    return _errorCode(error) === "ENOENT" ? undefined : Promise.reject(error);
-  });
-  if (srcStats === undefined) {
-    return;
-  }
-  if (srcStats.isSymbolicLink() || !srcStats.isDirectory()) {
-    throw new Error(
-      `Staged input ${options.logicalPrefix} must be a regular directory.`,
-    );
-  }
-  await mkdir(options.dstDir, { recursive: true, mode: 0o700 });
-  const dirEntries = await readdir(options.srcDir, { withFileTypes: true });
-  const sorted = [...dirEntries].sort((left, right) => {
-    return left.name.localeCompare(right.name);
-  });
-  await sorted.reduce(async (previous, entry) => {
-    await previous;
-    await _copyStagedDirEntry({
-      srcDir: options.srcDir,
-      dstDir: options.dstDir,
-      logicalPrefix: options.logicalPrefix,
-      entryName: entry.name,
-      isSymlink: entry.isSymbolicLink(),
-      isDirectory: entry.isDirectory(),
-      isFile: entry.isFile(),
-      entries: options.entries,
-    });
-  }, Promise.resolve());
-}
-
-/**
- * Prepares the private sibling staged cache indexed strictly by campaign-relative
- * logical IDs, ensuring zero host `$INPUTS` path mapping is persisted anywhere.
- */
-async function _preparePrivateSiblingStagedCache(options: {
-  canonicalInputs: string;
-  canonicalOut: string;
-  runId: string;
-}): Promise<void> {
-  const runtimeDir = resolveSiblingRuntimeDir(options.canonicalOut);
-  const checkedRuntime = await assertSafeEvidencePath(
-    runtimeDir,
-    "sibling runtime cache",
-  );
-  if (!checkedRuntime.exists) {
-    await mkdir(checkedRuntime.canonical, { recursive: true, mode: 0o700 });
-  }
-  const stagedDir = join(checkedRuntime.canonical, "staged");
-  await mkdir(stagedDir, { recursive: true, mode: 0o700 });
-  const entries: Record<string, { sha256: string; bytes: number }> = {};
-  await STAGED_CACHE_SUBDIRS.reduce(async (previous, subdir) => {
-    await previous;
-    await _copySubtreeNoFollow({
-      srcDir: join(options.canonicalInputs, subdir),
-      dstDir: join(stagedDir, subdir),
-      logicalPrefix: subdir,
-      entries,
-    });
-  }, Promise.resolve());
-  const manifest = STAGED_CACHE_MANIFEST_SCHEMA.parse({
-    schemaVersion: 1,
-    runId: options.runId,
-    entries,
-  });
-  const serialized = `${JSON.stringify(manifest, undefined, 2)}\n`;
-  assertNoLeakedBytes(manifest, serialized, {
-    label: "staged-cache-manifest",
-    forbiddenPaths: [options.canonicalInputs, options.canonicalOut],
-  });
-  await _writeAtomicFile(
-    stagedDir,
-    "cache-manifest.json",
-    Buffer.from(serialized, "utf8"),
-    0o600,
-  );
-}
-
 /** Verifies arm wrapper/child argv templates inside `resources` match pinned contracts. */
 function _verifyPlannedResourceTemplates(resources: readonly Resource[]): void {
   resources.forEach((resource) => {
@@ -735,6 +544,9 @@ async function _resolveOperatorInputs(options: {
   }
   const { command } = cmdResult;
   if (command !== "stage" && request.inputs !== undefined) {
+    if (!isInteractive) {
+      reporter.rawStderr(buildEvalHelp());
+    }
     reporter.error(
       "--inputs is only accepted for stage",
       `Retry without --inputs: ${_buildAnsweringInvocation(command)}`,
@@ -766,6 +578,9 @@ async function _resolveOperatorInputs(options: {
         : undefined;
     return { ok: true, command, out, inputs };
   } catch (error: unknown) {
+    if (!isInteractive) {
+      reporter.rawStderr(buildEvalHelp());
+    }
     reporter.error(
       error instanceof Error ? error.message : String(error),
       `Retry with: ${_buildAnsweringInvocation(command)}`,
@@ -774,40 +589,104 @@ async function _resolveOperatorInputs(options: {
   }
 }
 
-/** Handles `stage` command (Task 19 + private sibling staged cache). */
+/** Rolls back persisted `gates.L1` to `"failed"` if post-stage cache prep fails. */
+async function _rollbackPersistedL1Gate(
+  canonicalOut: string,
+  campaign: Readonly<Campaign>,
+): Promise<void> {
+  await saveEvidence({
+    out: canonicalOut,
+    kind: "campaign",
+    value: {
+      ...campaign,
+      gates: { ...campaign.gates, L1: "failed" },
+    },
+  }).catch(() => {});
+}
+
+/** Handles `stage` command (Task 19 + private sibling staged cache before L1 persist). */
 async function _runStageCommand(options: {
   canonicalInputs: string;
   canonicalOut: string;
   repoRoot: string;
+  env: Readonly<EvalEnv>;
   deps: Readonly<EvalCliDeps>;
   reporter: Readonly<CliReporter>;
 }): Promise<number> {
-  const { canonicalInputs, canonicalOut, repoRoot, deps, reporter } = options;
+  const { canonicalInputs, canonicalOut, repoRoot, env, deps, reporter } =
+    options;
   reporter.progress("Staging and verifying offline M2 inputs and L1 controls");
+  let cachePrepared = false;
+  const prepareCache = async (runId: string): Promise<void> => {
+    reporter.verbose("Preparing private sibling staged cache by logical ID");
+    await preparePrivateSiblingStagedCache({
+      canonicalInputs,
+      canonicalOut,
+      runId,
+    });
+    cachePrepared = true;
+  };
   const campaign = await (deps.stageInputs ?? stageInputs)({
     inputs: canonicalInputs,
     out: canonicalOut,
     repoRoot,
+    upstream: env.ollamaUpstream,
+    dockerHost: env.dockerHost,
+    uvPythonInstallDir: env.uvPythonInstallDir,
+    beforePersistCampaign: async (stagedCampaign) => {
+      await prepareCache(stagedCampaign.runId);
+    },
   });
-  reporter.verbose("Preparing private sibling staged cache by logical ID");
-  await _preparePrivateSiblingStagedCache({
-    canonicalInputs,
-    canonicalOut,
-    runId: campaign.runId,
-  });
+  if (!cachePrepared) {
+    try {
+      await prepareCache(campaign.runId);
+    } catch (error: unknown) {
+      await _rollbackPersistedL1Gate(canonicalOut, campaign);
+      throw error;
+    }
+  }
   reporter.stdoutJson(campaign);
   reporter.success(`L1 stage passed (${campaign.runId}).`);
   return 0;
 }
 
-/** Handles `calibrate` command (Task 16) after enforcing L1 gate and pins. */
+/** Emits L2 calibration result on stdout only when `gates.L2` and `activeContext` passed. */
+function _reportCalibrateOutcome(options: {
+  updatedCampaign: Readonly<Campaign>;
+  resources: readonly Resource[];
+  reporter: Readonly<CliReporter>;
+}): number {
+  const { updatedCampaign, resources, reporter } = options;
+  if (
+    updatedCampaign.gates.L2 !== "passed" ||
+    updatedCampaign.activeContext !== EXPECTED_ACTIVE_CONTEXT
+  ) {
+    reporter.error(
+      `L2 calibration gate did not pass (gate=${updatedCampaign.gates.L2}, activeContext=${JSON.stringify(updatedCampaign.activeContext)}).`,
+      `Restore local Ollama/Docker prerequisites and retry: ${CLI_COMMAND} calibrate --out <dir>`,
+    );
+    return 1;
+  }
+  reporter.stdoutJson({
+    runId: updatedCampaign.runId,
+    calibrationId: updatedCampaign.calibrationId,
+    gates: updatedCampaign.gates,
+    resourceCount: resources.length,
+    resources,
+  });
+  reporter.success(`L2 calibration passed (${resources.length} resources).`);
+  return 0;
+}
+
+/** Handles `calibrate` command (Task 16) after enforcing L1 gate, L2 controls, and pins. */
 async function _runCalibrateCommand(options: {
   canonicalOut: string;
   repoRoot: string;
+  env: Readonly<EvalEnv>;
   deps: Readonly<EvalCliDeps>;
   reporter: Readonly<CliReporter>;
 }): Promise<number> {
-  const { canonicalOut, repoRoot, deps, reporter } = options;
+  const { canonicalOut, repoRoot, env, deps, reporter } = options;
   const loaded = await readEvidence(canonicalOut);
   if (loaded.campaign.gates.L1 !== "passed") {
     reporter.error(
@@ -822,21 +701,28 @@ async function _runCalibrateCommand(options: {
     deps.verifyRepoBaseline,
   );
   reporter.progress(
-    "Running 8-step ordered calibration and unmodified arm-B equivalence",
+    "Running L2 controls, 8-step ordered calibration, and unmodified arm-B equivalence",
   );
+  const runControls =
+    deps.runL2Controls !== undefined || deps.calibrate === undefined;
+  const l2Controls = runControls
+    ? await (deps.runL2Controls ?? runLiveL2Controls)({
+        root: repoRoot,
+        upstream: env.ollamaUpstream,
+        path: env.path,
+      })
+    : undefined;
   const resources = await (deps.calibrate ?? calibrate)(canonicalOut, {
     root: repoRoot,
+    upstream: env.ollamaUpstream,
+    l2Controls,
   });
   const updated = await readEvidence(canonicalOut);
-  reporter.stdoutJson({
-    runId: updated.campaign.runId,
-    calibrationId: updated.campaign.calibrationId,
-    gates: updated.campaign.gates,
-    resourceCount: resources.length,
+  return _reportCalibrateOutcome({
+    updatedCampaign: updated.campaign,
     resources,
+    reporter,
   });
-  reporter.success(`L2 calibration recorded (${resources.length} resources).`);
-  return 0;
 }
 
 /** Verifies prerequisite gates for `smoke` (L1+L2) or `run` (L1+L2+L3). */
@@ -869,15 +755,20 @@ function _checkPairsGates(
   return true;
 }
 
-/** Handles `smoke` or `run` command (Task 22) after verifying prerequisite gates. */
-async function _runPairsCommand(options: {
+type RunPairsCommandOptions = {
   phase: "smoke" | "run";
   canonicalOut: string;
   repoRoot: string;
+  env: Readonly<EvalEnv>;
   deps: Readonly<EvalCliDeps>;
   reporter: Readonly<CliReporter>;
-}): Promise<number> {
-  const { phase, canonicalOut, repoRoot, deps, reporter } = options;
+};
+
+/** Handles `smoke` or `run` command (Task 22) after verifying prerequisite gates. */
+async function _runPairsCommand(
+  options: Readonly<RunPairsCommandOptions>,
+): Promise<number> {
+  const { phase, canonicalOut, repoRoot, env, deps, reporter } = options;
   const loaded = await readEvidence(canonicalOut);
   if (!_checkPairsGates(loaded.campaign.gates, phase, reporter)) {
     return 1;
@@ -893,6 +784,9 @@ async function _runPairsCommand(options: {
     phase,
     repoRoot,
     stagedCacheDir,
+    upstream: env.ollamaUpstream,
+    dockerHost: env.dockerHost,
+    uvPythonInstallDir: env.uvPythonInstallDir,
     verifyRepoBaseline: deps.verifyRepoBaseline,
   });
   reporter.stdoutJson(summary);
@@ -979,6 +873,7 @@ async function _dispatchStageWithPathCheck(options: {
   inputs: string;
   canonicalOut: string;
   repoRoot: string;
+  env: Readonly<EvalEnv>;
   deps: Readonly<EvalCliDeps>;
   reporter: Readonly<CliReporter>;
 }): Promise<number> {
@@ -995,6 +890,7 @@ async function _dispatchStageWithPathCheck(options: {
     canonicalInputs: checkedInputs.canonical,
     canonicalOut: options.canonicalOut,
     repoRoot: options.repoRoot,
+    env: options.env,
     deps: options.deps,
     reporter: options.reporter,
   });
@@ -1006,10 +902,11 @@ async function _dispatchValidatedCommand(options: {
   out: string;
   inputs?: string;
   repoRoot: string;
+  env: Readonly<EvalEnv>;
   deps: Readonly<EvalCliDeps>;
   reporter: Readonly<CliReporter>;
 }): Promise<number> {
-  const { command, out, inputs, repoRoot, deps, reporter } = options;
+  const { command, out, inputs, repoRoot, env, deps, reporter } = options;
   const checkedOut = await assertSafeEvidencePath(
     out,
     "campaign output directory",
@@ -1017,6 +914,7 @@ async function _dispatchValidatedCommand(options: {
   const shared = {
     canonicalOut: checkedOut.canonical,
     repoRoot,
+    env,
     deps,
     reporter,
   };
@@ -1045,6 +943,7 @@ export async function runEval(
   request: Readonly<EvalRequest>,
   deps: Readonly<EvalCliDeps> = {},
 ): Promise<number> {
+  const env = deps.env ?? parseEvalEnv({});
   const reporter = _createReporter(request.verbose, deps);
   if (request.isHelp === true) {
     const writeOut =
@@ -1073,6 +972,7 @@ export async function runEval(
       out: resolved.out,
       inputs: resolved.inputs,
       repoRoot: deps.repoRoot ?? DEFAULT_REPO_ROOT,
+      env,
       deps,
       reporter,
     });
