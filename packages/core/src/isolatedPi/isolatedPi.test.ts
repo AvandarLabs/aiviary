@@ -4,10 +4,11 @@ import {
   readFile,
   readdir,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BirdBrand } from "../brand/brand.ts";
@@ -18,6 +19,7 @@ import {
   buildIsolatedArgs,
   buildIsolatedEnv,
   ISOLATED_COMMON_FLAGS,
+  runWithPrivateLaunch,
 } from "./isolatedPi.ts";
 
 const BRAND: BirdBrand = {
@@ -398,9 +400,39 @@ describe("runIsolatedPi", () => {
         writeModels: _writeFixedModels,
       }),
     ).rejects.toThrow();
+
+    const strayHome = join(root, "stray-home");
+    await mkdir(strayHome, { recursive: true });
+    await writeFile(join(strayHome, "stray.txt"), "occupied");
+    await expect(
+      runIsolatedPi({
+        home: strayHome,
+        cwd,
+        env: { PATH: process.env["PATH"] },
+        args: ["--mode", "json", "--print"],
+        lockedModel: LOCKED_MODEL,
+        writeModels: _writeFixedModels,
+      }),
+    ).rejects.toThrow(/occupied/i);
+
+    const realTarget = join(root, "real-target");
+    const linkParent = join(root, "link-parent");
+    await mkdir(realTarget, { recursive: true });
+    await symlink(realTarget, linkParent);
+    await expect(
+      runIsolatedPi({
+        home: join(linkParent, "nested", "eval-home"),
+        cwd,
+        env: { PATH: process.env["PATH"] },
+        args: ["--mode", "json", "--print"],
+        lockedModel: LOCKED_MODEL,
+        writeModels: _writeFixedModels,
+      }),
+    ).rejects.toThrow(/symlink/i);
+    expect(await readdir(realTarget)).toEqual([]);
   });
 
-  it("rejects session resume when target cwd contains the active configDir", async () => {
+  it("rejects foreign --session path before launch and cleans up private launch state", async () => {
     const root = await _makeTempDir("isolated-cfg-");
     const home = join(root, "wren-home");
     const cwd = join(root, "project");
@@ -431,6 +463,146 @@ describe("runIsolatedPi", () => {
     ).rejects.toThrow();
     const entries = await readdir(home);
     expect(entries).toEqual([]);
+  });
+
+  it("rejects session resume when target cwd contains the active configDir", async () => {
+    const root = await _makeTempDir("isolated-cfg-real-");
+    const home = join(root, "wren-home");
+    const cwd = join(root, "project");
+    const targetCwd = join(root, "target-project");
+    const sessionsDir = join(home, "agent", "sessions", "--target--");
+    const sessionFile = join(sessionsDir, "2026-12-18_collide.jsonl");
+    await mkdir(cwd, { recursive: true });
+    await mkdir(targetCwd, { recursive: true });
+    await mkdir(sessionsDir, { recursive: true });
+    await writeFile(
+      sessionFile,
+      `${JSON.stringify({ type: "session", id: "collide", cwd: targetCwd })}\n`,
+    );
+    await expect(
+      runIsolatedPi({
+        home,
+        cwd,
+        env: { PATH: process.env["PATH"] },
+        args: ["--session", sessionFile],
+        lockedModel: LOCKED_MODEL,
+        writeModels: async (agentDir) => {
+          const manifestPath = join(
+            dirname(agentDir),
+            "package",
+            "package.json",
+          );
+          const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+            piConfig: { configDir: string };
+          };
+          await mkdir(join(targetCwd, manifest.piConfig.configDir));
+          await _writeFixedModels(agentDir);
+        },
+        bird: {
+          brand: BRAND,
+          packageDir: join(root, "missing-pkg"),
+          version: "0.1.0",
+          extensionPaths: [],
+          lockedModel: LOCKED_MODEL,
+          isolation: {
+            writeModels: _writeFixedModels,
+            checkModel: async () => {
+              return { available: true as const };
+            },
+          },
+        },
+      }),
+    ).rejects.toThrow(/configDir collision/i);
+    expect(await readdir(home)).toEqual(["agent"]);
+  });
+
+  it("shields signals through setup and dispose and preserves primary errors", async () => {
+    const beforeCount = process.listenerCount("SIGTERM");
+    let listenerDuringDispose = 0;
+    let resolveDispose = (): void => {};
+    const disposePromise = new Promise<void>((resolvePromise) => {
+      resolveDispose = resolvePromise;
+    });
+    const fakeLaunch = {
+      root: "/tmp/fake-launch",
+      agentDir: "/tmp/fake-launch/agent",
+      packageDir: "/tmp/fake-launch/package",
+      dispose: async () => {
+        listenerDuringDispose = process.listenerCount("SIGTERM");
+        await disposePromise;
+      },
+    };
+    const runPromise = runWithPrivateLaunch({
+      createLaunch: async () => {
+        return fakeLaunch;
+      },
+      run: async (_launch, shield) => {
+        expect(process.listenerCount("SIGTERM")).toBe(beforeCount + 1);
+        process.emit("SIGTERM", "SIGTERM");
+        expect(shield.getSignal()).toBe("SIGTERM");
+        return 143;
+      },
+    });
+    await new Promise((resolvePromise) => {
+      setTimeout(resolvePromise, 10);
+    });
+    expect(listenerDuringDispose).toBe(beforeCount + 1);
+    resolveDispose();
+    expect(await runPromise).toBe(143);
+    expect(process.listenerCount("SIGTERM")).toBe(beforeCount);
+
+    await expect(
+      runWithPrivateLaunch({
+        createLaunch: async () => {
+          return {
+            ...fakeLaunch,
+            dispose: async () => {
+              throw new Error("dispose failure");
+            },
+          };
+        },
+        run: async () => {
+          throw new Error("primary launch failure");
+        },
+      }),
+    ).rejects.toThrow("primary launch failure");
+    expect(process.listenerCount("SIGTERM")).toBe(beforeCount);
+
+    await expect(
+      runWithPrivateLaunch({
+        createLaunch: async () => {
+          return {
+            ...fakeLaunch,
+            dispose: async () => {
+              throw new Error("dispose-only failure");
+            },
+          };
+        },
+        run: async () => {
+          return 0;
+        },
+      }),
+    ).rejects.toThrow("dispose-only failure");
+    expect(process.listenerCount("SIGTERM")).toBe(beforeCount);
+
+    const root = await _makeTempDir("isolated-sig-setup-");
+    const home = join(root, "wren-home");
+    const cwd = join(root, "project");
+    await mkdir(cwd, { recursive: true });
+    const setupCode = await runIsolatedPi({
+      home,
+      cwd,
+      env: { PATH: process.env["PATH"] },
+      args: ["--mode", "json", "--print"],
+      lockedModel: LOCKED_MODEL,
+      writeModels: async (agentDir) => {
+        await _writeFixedModels(agentDir);
+        process.emit("SIGTERM", "SIGTERM");
+      },
+    });
+    expect(setupCode).toBe(143);
+    expect(await readdir(home)).toEqual([]);
+    expect(process.listenerCount("SIGTERM")).toBe(beforeCount);
   });
 
   it("forwards signals and disposes private launch state when terminated", async () => {
@@ -503,7 +675,15 @@ describe("runIsolatedPi", () => {
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    let stopped = false;
+    const deadlineMs = Date.now() + 15000;
     const waitForReady = async (): Promise<void> => {
+      if (stopped) {
+        return;
+      }
+      if (Date.now() > deadlineMs) {
+        throw new Error("Timed out waiting for readyFile.");
+      }
       try {
         await readFile(readyFile, "utf8");
       } catch {
@@ -513,24 +693,35 @@ describe("runIsolatedPi", () => {
         await waitForReady();
       }
     };
-    await Promise.race([
-      waitForReady(),
-      new Promise((_resolvePromise, reject) => {
+    try {
+      await Promise.race([
+        waitForReady(),
+        new Promise((_resolvePromise, reject) => {
+          child.on("exit", (code, signal) => {
+            stopped = true;
+            reject(
+              new Error(`wrapper exited early: code=${code} signal=${signal}`),
+            );
+          });
+        }),
+      ]);
+      child.kill("SIGTERM");
+      const result = await new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>((resolvePromise) => {
         child.on("exit", (code, signal) => {
-          reject(
-            new Error(`wrapper exited early: code=${code} signal=${signal}`),
-          );
+          resolvePromise({ code, signal });
         });
-      }),
-    ]);
-    child.kill("SIGTERM");
-    const exitCode = await new Promise<number | null>((resolvePromise) => {
-      child.on("exit", (code) => {
-        resolvePromise(code);
       });
-    });
-    expect(exitCode).not.toBe(0);
-    const homeEntries = await readdir(home);
-    expect(homeEntries).toEqual([]);
+      expect(result.code === 143 || result.signal === "SIGTERM").toBe(true);
+      const homeEntries = await readdir(home);
+      expect(homeEntries).toEqual([]);
+    } finally {
+      stopped = true;
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }
   }, 20000);
 });

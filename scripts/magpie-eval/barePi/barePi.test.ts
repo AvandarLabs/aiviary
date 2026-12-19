@@ -7,6 +7,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -144,20 +145,72 @@ describe("buildArmArgv and evaluation helpers", () => {
     await mkdir(join(sessionHome, "agent", "sessions"), { recursive: true });
     await expect(assertUnoccupiedEvalHome(sessionHome)).rejects.toThrow();
 
+    const realAncestor = await _makeTempDir("bare-real-anc-");
+    const linkParent = await _makeTempDir("bare-link-parent-");
+    const linkAncestor = join(linkParent, "alias");
+    await symlink(realAncestor, linkAncestor);
+    await expect(
+      assertUnoccupiedEvalHome(join(linkAncestor, "child", "home")),
+    ).rejects.toThrow(/symlink/i);
+    expect(await readdir(realAncestor)).toEqual([]);
+
     expect(
       validateTaskStdinBytes(Buffer.from("Fix the bug.\n", "utf8")).toString(
         "utf8",
       ),
     ).toBe("Fix the bug.\n");
+    expect(
+      validateTaskStdinBytes(Buffer.alloc(1024 * 1024, 0x61)),
+    ).toHaveLength(1024 * 1024);
     expect(() => {
       return validateTaskStdinBytes(Buffer.from("", "utf8"));
     }).toThrow();
+    expect(() => {
+      return validateTaskStdinBytes(Buffer.from("   \n\t\r  ", "utf8"));
+    }).toThrow(/whitespace/i);
+    expect(() => {
+      return validateTaskStdinBytes(Buffer.alloc(1024 * 1024 + 1, 0x61));
+    }).toThrow(/1 MiB/i);
     expect(() => {
       return validateTaskStdinBytes(Buffer.from([0x61, 0x00, 0x62]));
     }).toThrow();
     expect(() => {
       return validateTaskStdinBytes(Buffer.from([0xff, 0xfe]));
     }).toThrow();
+  });
+
+  it("rejects invalid piped stdin in main.ts before spawning pi", async () => {
+    const root = await _makeTempDir("bare-stdin-");
+    const cwd = join(root, "app");
+    await mkdir(cwd, { recursive: true });
+    const badInputs: Array<{ label: string; bytes: Buffer }> = [
+      { label: "empty", bytes: Buffer.alloc(0) },
+      { label: "whitespace", bytes: Buffer.from("   \n\t ") },
+      { label: "oversized", bytes: Buffer.alloc(1024 * 1024 + 1, 0x61) },
+      { label: "nul", bytes: Buffer.from([0x61, 0x00, 0x62]) },
+      { label: "invalid-utf8", bytes: Buffer.from([0xff, 0xfe]) },
+    ];
+    await Promise.all(
+      badInputs.map(async ({ label, bytes }) => {
+        const evalHome = join(root, `home-${label}`);
+        const result = spawnSync(process.execPath, [BARE_MAIN], {
+          cwd,
+          env: {
+            PATH: EVAL_PATH,
+            HOME: "/nonexistent",
+            MAGPIE_EVAL_HOME: evalHome,
+          },
+          input: bytes,
+          timeout: 10000,
+        });
+        expect(result.status, `${label} should fail`).toBe(1);
+        expect(
+          await readdir(evalHome).catch(() => {
+            return [];
+          }),
+        ).toEqual([]);
+      }),
+    );
   });
 });
 

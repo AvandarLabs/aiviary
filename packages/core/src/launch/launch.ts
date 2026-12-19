@@ -278,6 +278,23 @@ export function resolvePiPackageRoot(): string {
   return _findPiPackage().root;
 }
 
+/** Termination signals shielded and forwarded to a pinned pi child process. */
+export const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = [
+  "SIGINT",
+  "SIGTERM",
+  "SIGHUP",
+];
+
+/** Active process-level signal shield spanning private launch setup and disposal. */
+export type SignalShield = {
+  /** Returns the first termination signal observed while shielded, if any. */
+  getSignal: () => NodeJS.Signals | undefined;
+  /** Registers a child-forwarding listener and returns its detach callback. */
+  attach: (onSignal: (signal: NodeJS.Signals) => void) => () => void;
+  /** Removes the underlying `process` signal listeners. */
+  detach: () => void;
+};
+
 /** Options for invoking a verified pinned pi distribution directly. */
 export type PinnedPiRunOptions = {
   pi: Readonly<PinnedPi>;
@@ -285,14 +302,56 @@ export type PinnedPiRunOptions = {
   env: Readonly<Record<string, string | undefined>>;
   cwd?: string;
   stdio?: "inherit" | "ignore";
+  /** Optional validated bytes piped to child stdin (switches stdin to `"pipe"`). */
+  stdinInput?: Uint8Array;
+  /** Optional outer signal shield kept active across setup and disposal. */
+  signalShield?: Readonly<SignalShield>;
 };
 
-/** Termination signals forwarded from the wrapper to the pinned pi child. */
-const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = [
-  "SIGINT",
-  "SIGTERM",
-  "SIGHUP",
-];
+/**
+ * Installs `SIGINT`, `SIGTERM`, and `SIGHUP` listeners that record the first
+ * received signal and forward signals to attached child handlers until detached.
+ *
+ * @returns Signal shield handle with `getSignal`, `attach`, and `detach`.
+ */
+export function createSignalShield(): SignalShield {
+  let receivedSignal: NodeJS.Signals | undefined;
+  let isDetached = false;
+  const subscribers = new Set<(signal: NodeJS.Signals) => void>();
+  const listeners = FORWARDED_SIGNALS.map((signal) => {
+    const onSignal = (): void => {
+      if (receivedSignal === undefined) {
+        receivedSignal = signal;
+      }
+      subscribers.forEach((subscriber) => {
+        subscriber(signal);
+      });
+    };
+    process.on(signal, onSignal);
+    return { signal, onSignal };
+  });
+  return {
+    getSignal: () => {
+      return receivedSignal;
+    },
+    attach: (subscriber) => {
+      subscribers.add(subscriber);
+      return () => {
+        subscribers.delete(subscriber);
+      };
+    },
+    detach: () => {
+      if (isDetached) {
+        return;
+      }
+      isDetached = true;
+      subscribers.clear();
+      listeners.forEach(({ signal, onSignal }) => {
+        process.off(signal, onSignal);
+      });
+    },
+  };
+}
 
 type SpawnPinnedOptions = {
   execPath: string;
@@ -301,44 +360,72 @@ type SpawnPinnedOptions = {
   env: Readonly<Record<string, string | undefined>>;
   cwd?: string;
   stdio: "inherit" | "ignore";
+  stdinInput?: Uint8Array;
+  signalShield?: Readonly<SignalShield>;
 };
 
-/** Spawns a pinned child, forwards termination signals, and waits for exit. */
+/** Writes `stdinInput` to a piped child stdin while guarding against early `EPIPE`. */
+function _writeOptionalStdin(
+  stdin: NodeJS.WritableStream | null,
+  stdinInput: Uint8Array | undefined,
+): void {
+  if (stdinInput !== undefined && stdin !== null) {
+    stdin.on("error", () => {});
+    stdin.end(stdinInput);
+  }
+}
+
+/** Sends `signal` to `child` when it has not yet exited, ignoring races. */
+function _forwardSignalToChild(
+  child: ReturnType<typeof spawn>,
+  signal: NodeJS.Signals,
+): void {
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill(signal);
+    } catch {
+      // Child may have exited before the signal was delivered.
+    }
+  }
+}
+
+/** Spawns a pinned child, writes optional stdin, forwards signals, and waits for exit. */
 function _spawnWithSignalForwarding(
   options: Readonly<SpawnPinnedOptions>,
 ): Promise<number> {
-  const { execPath, realCliPath, args, env, cwd, stdio } = options;
+  const { execPath, realCliPath, args, env, cwd, stdio, stdinInput } = options;
+  const ownsShield = options.signalShield === undefined;
+  const shield = options.signalShield ?? createSignalShield();
+  const pendingSignal = shield.getSignal();
+  if (pendingSignal !== undefined) {
+    if (ownsShield) {
+      shield.detach();
+    }
+    return Promise.resolve(signalToExitCode(pendingSignal));
+  }
   return new Promise((resolvePromise, reject) => {
     const child = spawn(execPath, [realCliPath, ...args], {
-      stdio,
+      stdio: stdinInput !== undefined ? ["pipe", "inherit", "inherit"] : stdio,
       env,
       cwd,
       shell: false,
     });
-    const listeners = FORWARDED_SIGNALS.map((signal) => {
-      const onSignal = (): void => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill(signal);
-          } catch {
-            // Child may have exited before the signal was delivered.
-          }
-        }
-      };
-      process.on(signal, onSignal);
-      return { signal, onSignal };
+    _writeOptionalStdin(child.stdin, stdinInput);
+    const detachChild = shield.attach((signal) => {
+      _forwardSignalToChild(child, signal);
     });
-    const detachListeners = (): void => {
-      listeners.forEach(({ signal, onSignal }) => {
-        process.off(signal, onSignal);
-      });
+    const cleanup = (): void => {
+      detachChild();
+      if (ownsShield) {
+        shield.detach();
+      }
     };
     child.on("error", (error) => {
-      detachListeners();
+      cleanup();
       reject(error);
     });
     child.on("exit", (code, signal) => {
-      detachListeners();
+      cleanup();
       resolvePromise(signal ? signalToExitCode(signal) : (code ?? 0));
     });
   });
@@ -388,6 +475,8 @@ export async function runPinnedPi(
     env,
     cwd,
     stdio,
+    stdinInput: options.stdinInput,
+    signalShield: options.signalShield,
   });
 }
 

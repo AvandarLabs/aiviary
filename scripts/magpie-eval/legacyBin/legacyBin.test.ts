@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import {
   mkdir,
@@ -181,18 +182,34 @@ describe("magpie-legacy independent bird discovery and isolation", () => {
     expect(existsSync(linkedPath)).toBe(false);
   }, 60000);
 
-  it("preserves exact SYSTEM.md addendum, vendor bytes, and independent package pins", async () => {
-    const exactFiles = [
-      "SYSTEM.md",
-      join("vendor", "LICENSE"),
-      join("vendor", "read-dir-redirect.ts"),
-      join("vendor", "repetition-loop-abort.ts"),
+  it("preserves exact pinned SYSTEM.md and vendor SHA-256 digests and independent package pins", async () => {
+    const pinnedDigests: Array<[string, string]> = [
+      [
+        "SYSTEM.md",
+        "da7862016e38afce748160a7ce51218cca8e86998c24811aefc300f70bf0a522",
+      ],
+      [
+        join("vendor", "LICENSE"),
+        "315763394315307da76869be4ac3cd02537dca13544fa7529c3f7911df6cd324",
+      ],
+      [
+        join("vendor", "read-dir-redirect.ts"),
+        "00ba30af0d4aad45145534ea892f7d2b61ee9ae32e572520f57be75a55fedbfe",
+      ],
+      [
+        join("vendor", "repetition-loop-abort.ts"),
+        "b32e5523fd74f3720535090b9bce0a748fa0c3e970099e5ffaa3b1aaed1dfcbd",
+      ],
     ];
     await Promise.all(
-      exactFiles.map(async (rel) => {
-        const currentBytes = await readFile(join(MAGPIE_DIR, rel));
+      pinnedDigests.map(async ([rel, expectedSha256]) => {
         const legacyBytes = await readFile(join(LEGACY_DIR, rel));
-        expect(legacyBytes, `${rel} bytes must match`).toEqual(currentBytes);
+        const actualSha256 = createHash("sha256")
+          .update(legacyBytes)
+          .digest("hex");
+        expect(actualSha256, `${rel} digest must match 6d53a52`).toBe(
+          expectedSha256,
+        );
       }),
     );
 

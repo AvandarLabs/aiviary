@@ -23,5 +23,6 @@ if (rawHome === "") {
     home,
     cwd: process.cwd(),
     isStdinTty: process.stdin.isTTY === true,
+    stdinStream: process.stdin,
   });
 }

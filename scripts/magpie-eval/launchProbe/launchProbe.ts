@@ -667,7 +667,14 @@ async function _startFakeOllama(options: {
 }): Promise<FakeOllamaServer> {
   const requests: CapturedRequest[] = [];
   const server: Server = createServer((req, res) => {
-    void _onFakeOllamaRequest({ req, res, requests, ...options });
+    void _onFakeOllamaRequest({ req, res, requests, ...options }).catch(() => {
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(500);
+        res.end("internal error");
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    });
   });
   await new Promise<void>((resolvePromise) => {
     server.listen(0, "127.0.0.1", resolvePromise);
@@ -977,42 +984,73 @@ function _driveRpcSession(
   child: ChildProcess,
   commands: readonly string[],
   responses: Array<Record<string, unknown>>,
-): (chunk: string) => void {
+): { onChunk: (chunk: string) => void; cleanup: () => void } {
   let buffer = "";
   let sentIndex = 0;
   let receivedForCurrent = false;
+  let isClosed = false;
+  let activeTimer: ReturnType<typeof setTimeout> | undefined;
+  child.stdin?.on("error", () => {});
+  const canWrite = (): boolean => {
+    return (
+      !isClosed &&
+      child.exitCode === null &&
+      child.signalCode === null &&
+      child.stdin !== null &&
+      !child.stdin.destroyed &&
+      !child.stdin.writableEnded
+    );
+  };
   const sendNext = (): void => {
+    activeTimer = undefined;
+    if (!canWrite() || child.stdin === null) {
+      return;
+    }
     if (sentIndex >= commands.length) {
-      child.stdin?.end();
+      child.stdin.end();
       return;
     }
     const next = commands[sentIndex];
     sentIndex += 1;
     receivedForCurrent = false;
-    child.stdin?.write(`${next}\n`);
+    child.stdin.write(`${next}\n`);
   };
-  setTimeout(sendNext, 150);
-  return (chunk: string) => {
-    buffer += chunk;
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    lines.forEach((line) => {
-      if (!line.trim().startsWith("{")) {
-        return;
-      }
-      try {
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        if (parsed["type"] === "response") {
-          responses.push(parsed);
-          if (!receivedForCurrent) {
-            receivedForCurrent = true;
-            setTimeout(sendNext, 50);
-          }
+  const schedule = (delayMs: number): void => {
+    if (isClosed) {
+      return;
+    }
+    clearTimeout(activeTimer);
+    activeTimer = setTimeout(sendNext, delayMs);
+  };
+  schedule(150);
+  return {
+    onChunk: (chunk: string) => {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      lines.forEach((line) => {
+        if (!line.trim().startsWith("{")) {
+          return;
         }
-      } catch {
-        // Ignore non-JSON output lines.
-      }
-    });
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          if (parsed["type"] === "response") {
+            responses.push(parsed);
+            if (!receivedForCurrent) {
+              receivedForCurrent = true;
+              schedule(50);
+            }
+          }
+        } catch {
+          // Ignore non-JSON output lines.
+        }
+      });
+    },
+    cleanup: () => {
+      isClosed = true;
+      clearTimeout(activeTimer);
+      activeTimer = undefined;
+    },
   };
 }
 
@@ -1034,7 +1072,7 @@ function _runObservedChild(options: Readonly<RunChildOptions>): Promise<{
     let stdout = "";
     let stderr = "";
     const rpcResponses: Array<Record<string, unknown>> = [];
-    const onRpcChunk =
+    const rpcDriver =
       options.rpcCommands !== undefined && options.rpcCommands.length > 0
         ? _driveRpcSession(child, options.rpcCommands, rpcResponses)
         : undefined;
@@ -1042,12 +1080,13 @@ function _runObservedChild(options: Readonly<RunChildOptions>): Promise<{
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       stdout += chunk;
-      onRpcChunk?.(chunk);
+      rpcDriver?.onChunk(chunk);
     });
     child.stderr.on("data", (chunk: string) => {
       stderr += chunk;
     });
-    if (onRpcChunk === undefined) {
+    if (rpcDriver === undefined) {
+      child.stdin.on("error", () => {});
       if (options.input !== undefined) {
         child.stdin.write(options.input);
       }
@@ -1064,18 +1103,22 @@ function _runObservedChild(options: Readonly<RunChildOptions>): Promise<{
             child.kill(options.signal ?? "SIGTERM");
           }, options.signalAfterMs)
         : undefined;
+    const cleanup = (): void => {
+      clearTimeout(signalTimer);
+      clearTimeout(timeoutTimer);
+      rpcDriver?.cleanup();
+    };
     const timeoutTimer = setTimeout(() => {
+      cleanup();
       child.kill("SIGKILL");
       reject(new Error(`probeLaunch timed out after ${options.timeoutMs}ms`));
     }, options.timeoutMs);
     child.on("error", (error) => {
-      clearTimeout(signalTimer);
-      clearTimeout(timeoutTimer);
+      cleanup();
       reject(error);
     });
-    child.on("exit", (exitCode, signal) => {
-      clearTimeout(signalTimer);
-      clearTimeout(timeoutTimer);
+    child.on("close", (exitCode, signal) => {
+      cleanup();
       resolvePromise({ exitCode, signal, stdout, stderr, rpcResponses });
     });
   });

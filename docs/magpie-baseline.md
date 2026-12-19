@@ -106,8 +106,11 @@ from either bird package:
   preexisting session or `launch/package` view can be reused, constructs a
   sterile environment (`buildSterileArmEnv()` with UTC, `C.UTF-8`, fixed
   `PATH`, `HOME=/nonexistent`, and `MAGPIE_LEGACY_HOME` for arm B only), and
-  provides `validateTaskStdinBytes()` for non-empty, NUL-free UTF-8 task bytes
-  up to 1 MiB. Outside containers, `main.ts` reads only the optional
+  provides `readBoundedStdin()` and `validateTaskStdinBytes()` to read piped
+  stdin bounded to 1 MiB + 1 byte, validate non-empty, non-whitespace, NUL-free
+  UTF-8 task bytes up to 1 MiB, and forward them via `runIsolatedPi()`'s
+  optional `stdinInput` (`stdio: ["pipe", "inherit", "inherit"]`). Outside
+  containers, `main.ts` reads only the optional
   `MAGPIE_EVAL_HOME` override (defaulting to `/run/m2/home`).
 - **Independent provider writer:** `writeBarePiModelsConfig()` exclusively
   writes arm A's Ollama-only `models.json` (`flag: "wx"`, mode `0600`) for

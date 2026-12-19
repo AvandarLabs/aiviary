@@ -1,20 +1,31 @@
 import { lstat, mkdir, readdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, normalize, parse, sep } from "node:path";
 import { resolveSessionArgs } from "../birdSessions/birdSessions.ts";
 import { BRAND_ENV_VAR_NAME, brandToEnvValue } from "../brand/brand.ts";
 import {
   parseIsolatedArgs,
   resolveLocalInputs,
 } from "../isolatedArgs/isolatedArgs.ts";
-import { BRANDING_EXTENSION_PATH, runPinnedPi } from "../launch/launch.ts";
-import type { BirdDefinition, BirdIsolation } from "../launch/launch.ts";
+import {
+  BRANDING_EXTENSION_PATH,
+  createSignalShield,
+  runPinnedPi,
+  signalToExitCode,
+} from "../launch/launch.ts";
+import type {
+  BirdDefinition,
+  BirdIsolation,
+  SignalShield,
+} from "../launch/launch.ts";
 import { resolvePinnedPi } from "../pinnedPi/pinnedPi.ts";
 import { buildPiTheme } from "../piTheme/piTheme.ts";
 import {
   createPrivateLaunch,
+  resolveSafeDirectory,
   verifyPrivateLaunchBeforeSpawn,
 } from "../privateLaunch/privateLaunch.ts";
+import type { PrivateLaunch } from "../privateLaunch/privateLaunch.ts";
 
 /** Fixed discovery-disabling flags passed to every isolated pi launch. */
 export const ISOLATED_COMMON_FLAGS = [
@@ -85,6 +96,8 @@ export type IsolatedOptions = {
   writeModels: (agentDir: string) => Promise<void>;
   /** Optional isolated bird whose explicit resources and brand are attached. */
   bird?: Readonly<IsolatedBirdDefinition>;
+  /** Optional validated bytes piped to child stdin (`stdio` switches stdin to `"pipe"`). */
+  stdinInput?: Uint8Array;
 };
 
 /** Options for constructing a sterile child environment from an allowlist. */
@@ -246,52 +259,90 @@ async function _initializePrivateState(
   );
 }
 
-/** Verifies an optional path does not exist (including as a dangling symlink). */
-async function _assertPathAbsent(
-  targetPath: string,
-  label: string,
-): Promise<void> {
-  try {
-    await lstat(targetPath);
-  } catch (error: unknown) {
-    if (_errorCode(error) === "ENOENT") {
-      return;
-    }
-    throw error;
-  }
-  throw new Error(
-    `Refusing occupied evaluation home: ${label} already exists at ${targetPath}.`,
+/** Returns ancestor prefixes from root down to `normalizedPath`, inclusive. */
+function _prefixesFromRoot(normalizedPath: string): string[] {
+  const { root } = parse(normalizedPath);
+  const parts = normalizedPath
+    .slice(root.length)
+    .split(sep)
+    .filter((part) => {
+      return part.length > 0;
+    });
+  return parts.reduce<string[]>(
+    (acc, part) => {
+      return [...acc, join(acc[acc.length - 1] ?? root, part)];
+    },
+    [root],
   );
 }
 
-/** Rejects birdless runs when `home` already contains launch or session state. */
-async function _assertFreshEvaluationHome(home: string): Promise<void> {
-  let homeStats;
+/** Finds the deepest index in `prefixes` that exists on disk without following links. */
+async function _findLastExistingPrefixIndex(
+  prefixes: readonly string[],
+  index = 1,
+): Promise<number> {
+  const prefix = prefixes[index];
+  if (prefix === undefined) {
+    return prefixes.length - 1;
+  }
   try {
-    homeStats = await lstat(home);
+    await lstat(prefix);
+    return _findLastExistingPrefixIndex(prefixes, index + 1);
   } catch (error: unknown) {
-    if (_errorCode(error) === "ENOENT") {
-      return;
+    const code = _errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return index - 1;
     }
     throw error;
   }
-  if (homeStats.isSymbolicLink() || !homeStats.isDirectory()) {
-    throw new Error(`Evaluation home must be a real directory: ${home}`);
+}
+
+/** Validates existing ancestors of `home` without creating dirs; returns canonical `home` if present. */
+async function _resolveExistingHomeSafely(
+  home: string,
+): Promise<string | undefined> {
+  if (home === "" || home.includes("\0") || !isAbsolute(home)) {
+    throw new Error("evaluation home must be a clean absolute path.");
   }
-  const entries = await readdir(home);
-  const existingLaunch = entries.find((entry) => {
-    return entry === "launch" || entry.startsWith("launch-");
-  });
-  if (existingLaunch !== undefined) {
+  if (home.split(/[/\\]/).includes("..")) {
     throw new Error(
-      `Refusing occupied evaluation home: ${existingLaunch} already exists in ${home}.`,
+      "evaluation home must not contain parent traversal segments.",
     );
   }
-  await _assertPathAbsent(join(home, "agent", "sessions"), "agent/sessions");
-  await _assertPathAbsent(
-    join(home, "agent", "models.json"),
-    "agent/models.json",
-  );
+  const normalized = normalize(home);
+  const { root } = parse(normalized);
+  if (normalized === root) {
+    throw new Error("evaluation home must not be the filesystem root.");
+  }
+  const trimmed = normalized.endsWith(sep)
+    ? normalized.slice(0, -sep.length)
+    : normalized;
+  const prefixes = _prefixesFromRoot(trimmed);
+  const lastIndex = await _findLastExistingPrefixIndex(prefixes);
+  const deepest = prefixes[lastIndex] ?? root;
+  if (deepest === root) {
+    return undefined;
+  }
+  const canonical = await resolveSafeDirectory({
+    path: deepest,
+    label: "evaluation home",
+    createMissing: false,
+  });
+  return lastIndex === prefixes.length - 1 ? canonical : undefined;
+}
+
+/** Rejects birdless runs when `home` traverses a symlink or is non-empty. */
+async function _assertFreshEvaluationHome(home: string): Promise<void> {
+  const canonicalHome = await _resolveExistingHomeSafely(home);
+  if (canonicalHome === undefined) {
+    return;
+  }
+  const entries = await readdir(canonicalHome);
+  if (entries.length > 0) {
+    throw new Error(
+      `Refusing occupied evaluation home: ${entries[0]} already exists in ${home}.`,
+    );
+  }
 }
 
 /** Asserts birdless invocations pass only `--mode json --print`. */
@@ -370,6 +421,74 @@ function _assertMatchingLockedModel(
   }
 }
 
+/** Options for running a callback inside a signal-shielded private launch. */
+export type RunWithPrivateLaunchOptions = {
+  createLaunch: () => Promise<PrivateLaunch>;
+  run: (
+    launch: Readonly<PrivateLaunch>,
+    shield: Readonly<SignalShield>,
+  ) => Promise<number>;
+};
+
+/** Executes `run` and disposes `launch` without letting disposal mask primary errors. */
+async function _executeAndDispose(
+  launch: Readonly<PrivateLaunch>,
+  shield: Readonly<SignalShield>,
+  run: RunWithPrivateLaunchOptions["run"],
+): Promise<number> {
+  let exitCode = 0;
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  let disposeError: unknown;
+  let hasDisposeError = false;
+  try {
+    const early = shield.getSignal();
+    exitCode =
+      early !== undefined ? signalToExitCode(early) : await run(launch, shield);
+  } catch (error: unknown) {
+    primaryError = error;
+    hasPrimaryError = true;
+  } finally {
+    try {
+      await launch.dispose();
+    } catch (error: unknown) {
+      disposeError = error;
+      hasDisposeError = true;
+    }
+  }
+  if (hasPrimaryError) {
+    throw primaryError;
+  }
+  if (hasDisposeError) {
+    throw disposeError;
+  }
+  return exitCode;
+}
+
+/**
+ * Keeps `SIGINT`/`SIGTERM`/`SIGHUP` shielding active from `createLaunch()`
+ * through completion of `launch.dispose()`, preserving any primary error over
+ * a disposal failure.
+ *
+ * @param options Factory for the private launch and the shielded body callback.
+ * @returns Exit code returned by `run` or `128 + signal` when interrupted early.
+ */
+export async function runWithPrivateLaunch(
+  options: Readonly<RunWithPrivateLaunchOptions>,
+): Promise<number> {
+  const shield = createSignalShield();
+  try {
+    const early = shield.getSignal();
+    if (early !== undefined) {
+      return signalToExitCode(early);
+    }
+    const launch = await options.createLaunch();
+    return await _executeAndDispose(launch, shield, options.run);
+  } finally {
+    shield.detach();
+  }
+}
+
 /**
  * Runs the pinned pi engine's `--help` inside a fresh private package view
  * without invoking model readiness, writing `models.json`, or using network.
@@ -382,26 +501,33 @@ export async function runIsolatedEngineHelp(
 ): Promise<number> {
   const { home, cwd, env, bird } = options;
   const pi = await resolvePinnedPi();
-  const launch = await createPrivateLaunch({ home, cwd, pi });
-  try {
-    await _initializePrivateState(launch.root, launch.agentDir);
-    const childEnv = buildIsolatedEnv({
-      launchRoot: launch.root,
-      agentDir: launch.agentDir,
-      packageDir: launch.packageDir,
-      env,
-      bird,
-    });
-    await verifyPrivateLaunchBeforeSpawn({ launch, cwd, pi });
-    return await runPinnedPi({
-      pi,
-      args: [...ISOLATED_COMMON_FLAGS, "--help"],
-      env: childEnv,
-      cwd,
-    });
-  } finally {
-    await launch.dispose();
-  }
+  return runWithPrivateLaunch({
+    createLaunch: () => {
+      return createPrivateLaunch({ home, cwd, pi });
+    },
+    run: async (launch, shield) => {
+      await _initializePrivateState(launch.root, launch.agentDir);
+      const childEnv = buildIsolatedEnv({
+        launchRoot: launch.root,
+        agentDir: launch.agentDir,
+        packageDir: launch.packageDir,
+        env,
+        bird,
+      });
+      await verifyPrivateLaunchBeforeSpawn({ launch, cwd, pi });
+      const early = shield.getSignal();
+      if (early !== undefined) {
+        return signalToExitCode(early);
+      }
+      return runPinnedPi({
+        pi,
+        args: [...ISOLATED_COMMON_FLAGS, "--help"],
+        env: childEnv,
+        cwd,
+        signalShield: shield,
+      });
+    },
+  });
 }
 
 type PreparedInvocation = {
@@ -460,6 +586,57 @@ async function _prepareInvocation(
   };
 }
 
+type RunInLaunchOptions = {
+  options: Readonly<LaunchPreparedIsolatedOptions>;
+  pi: Readonly<Awaited<ReturnType<typeof resolvePinnedPi>>>;
+  launch: Readonly<PrivateLaunch>;
+  shield: Readonly<SignalShield>;
+};
+
+/** Populates state, checks for early signals, verifies the view, and runs pi. */
+async function _runInsidePrivateLaunch(
+  params: Readonly<RunInLaunchOptions>,
+): Promise<number> {
+  const { options, pi, launch, shield } = params;
+  const { home, cwd, env, parsedArgs, lockedModel, writeModels, bird } =
+    options;
+  if (bird === undefined && basename(launch.root) !== "launch") {
+    throw new Error(
+      `Refusing fallback launch directory in evaluation mode: ${launch.root}`,
+    );
+  }
+  await _initializePrivateState(launch.root, launch.agentDir);
+  await writeModels(launch.agentDir);
+  const afterModels = shield.getSignal();
+  if (afterModels !== undefined) {
+    return signalToExitCode(afterModels);
+  }
+  const invocation = await _prepareInvocation({
+    home,
+    cwd,
+    env,
+    parsedArgs,
+    lockedModel,
+    launchRoot: launch.root,
+    agentDir: launch.agentDir,
+    packageDir: launch.packageDir,
+    bird,
+  });
+  await verifyPrivateLaunchBeforeSpawn({ launch, cwd, pi });
+  const beforeSpawn = shield.getSignal();
+  if (beforeSpawn !== undefined) {
+    return signalToExitCode(beforeSpawn);
+  }
+  return runPinnedPi({
+    pi,
+    args: invocation.args,
+    env: invocation.env,
+    cwd,
+    stdinInput: options.stdinInput,
+    signalShield: shield,
+  });
+}
+
 /**
  * Executes an isolated pinned pi launch after its arguments have already been
  * parsed by `parseIsolatedArgs` (used by `runBird` to parse once).
@@ -470,45 +647,21 @@ async function _prepareInvocation(
 export async function launchPreparedIsolatedPi(
   options: Readonly<LaunchPreparedIsolatedOptions>,
 ): Promise<number> {
-  const { home, cwd, env, parsedArgs, lockedModel, writeModels, bird } =
-    options;
-  if (bird === undefined) {
-    _assertBareEvalArgs(parsedArgs);
-    await _assertFreshEvaluationHome(home);
+  if (options.bird === undefined) {
+    _assertBareEvalArgs(options.parsedArgs);
+    await _assertFreshEvaluationHome(options.home);
   } else {
-    _assertMatchingLockedModel(lockedModel, bird);
+    _assertMatchingLockedModel(options.lockedModel, options.bird);
   }
   const pi = await resolvePinnedPi();
-  const launch = await createPrivateLaunch({ home, cwd, pi });
-  try {
-    if (bird === undefined && basename(launch.root) !== "launch") {
-      throw new Error(
-        `Refusing fallback launch directory in evaluation mode: ${launch.root}`,
-      );
-    }
-    await _initializePrivateState(launch.root, launch.agentDir);
-    await writeModels(launch.agentDir);
-    const invocation = await _prepareInvocation({
-      home,
-      cwd,
-      env,
-      parsedArgs,
-      lockedModel,
-      launchRoot: launch.root,
-      agentDir: launch.agentDir,
-      packageDir: launch.packageDir,
-      bird,
-    });
-    await verifyPrivateLaunchBeforeSpawn({ launch, cwd, pi });
-    return await runPinnedPi({
-      pi,
-      args: invocation.args,
-      env: invocation.env,
-      cwd,
-    });
-  } finally {
-    await launch.dispose();
-  }
+  return runWithPrivateLaunch({
+    createLaunch: () => {
+      return createPrivateLaunch({ home: options.home, cwd: options.cwd, pi });
+    },
+    run: (launch, shield) => {
+      return _runInsidePrivateLaunch({ options, pi, launch, shield });
+    },
+  });
 }
 
 /**
