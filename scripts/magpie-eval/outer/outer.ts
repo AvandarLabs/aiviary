@@ -1335,8 +1335,12 @@ function _extractReconciledReward(
 function _validateTrialIdentity(
   trialResult: Readonly<TrialResultRecord>,
   slot: Readonly<Slot>,
+  expectedHarborRef: string,
 ): ReasonCode | undefined {
-  if (trialResult.task_name !== slot.task) {
+  if (
+    trialResult.task_name !== slot.task &&
+    trialResult.task_name !== expectedHarborRef
+  ) {
     return "pin_mismatch";
   }
   if (
@@ -1402,6 +1406,7 @@ async function _readNativeTrialEvidence(
   jobsDir: string,
   jobName: string,
   slot: Readonly<Slot>,
+  expectedHarborRef: string,
 ): Promise<NativeTrialEvidence> {
   const nativeRunId = `harbor-${sha256Hex(jobName).slice(0, 16)}`;
   const trialDir = await _findSingleTrialDir(jobsDir, jobName);
@@ -1426,7 +1431,7 @@ async function _readNativeTrialEvidence(
     identityFault:
       trialResult === undefined
         ? undefined
-        : _validateTrialIdentity(trialResult, slot),
+        : _validateTrialIdentity(trialResult, slot, expectedHarborRef),
     exceptionType,
     nativeAgentTimeout: exceptionType === "AgentTimeoutError",
     verifierTimeout: exceptionType === "VerifierTimeoutError",
@@ -1915,7 +1920,12 @@ async function _validateOuterPaths(options: Readonly<RunOuterOptions>) {
     );
   }
   const repoRoot = await realpath(options.repoRoot ?? DEFAULT_REPO_ROOT);
-  loadOuterTasks(repoRoot);
+  const outerTask = loadOuterTasks(repoRoot).tasks.find((task) => {
+    return task.id === slot.task;
+  });
+  if (outerTask === undefined) {
+    throw new Error(`Outer slot references unknown outer task '${slot.task}'.`);
+  }
   const outerDir = join(repoRoot, "evals", "magpie", "outer");
   const jobConfigPath = options.jobConfigPath ?? join(outerDir, "job.yaml");
   const composePath = options.composePath ?? join(outerDir, "compose.yaml");
@@ -1932,6 +1942,7 @@ async function _validateOuterPaths(options: Readonly<RunOuterOptions>) {
   }
   return {
     slot,
+    expectedHarborRef: outerTask.harborRef,
     jobName,
     repoRoot,
     outerDir,
@@ -2199,6 +2210,7 @@ export async function runOuter(
       prep.canonicalJobs,
       prep.jobName,
       prep.slot,
+      prep.expectedHarborRef,
     );
     const nativeTimeout =
       trial.nativeAgentTimeout || dispatched.nativeCancelled;

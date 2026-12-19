@@ -545,7 +545,9 @@ chmod 0755 /app`, preserving original input files, modes, and verifier
   Harbor's timed `"run"` entry and passes an absolute monotonic `deadlineNs`
   into `runSlot` (never resetting stale starts to the current clock). Requires
   exactly one trial directory and a validated terminal `result.json` matching
-  the expected task, arm, model, and `"magpie-harbor"` identity, reconciling
+  the expected task (either the slot task ID or its pinned `harborRef` such as
+  `terminal-bench/<task>` written by Harbor `0.30.0`), arm, model, and
+  `"magpie-harbor"` identity, reconciling
   native process exit status/signal, typed Harbor exceptions, `result.json`
   vs `verifier/reward.txt` agreement, and CTRF or anchored pytest summary
   counts (`parseVerifierTestCounts`). Preserves a measured `AgentTimeoutError`
