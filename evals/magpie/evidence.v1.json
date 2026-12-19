@@ -132,7 +132,15 @@
       "completedPairs",
       "expectedPairs",
       "summarySha256",
-      "reasonCodes"
+      "reasonCodes",
+      "status",
+      "exitCode",
+      "missingSlots",
+      "invalidGroups",
+      "partialCounts",
+      "tiers",
+      "descriptiveOnly",
+      "scopeNotice"
     ]
   },
   "forbiddenContentClasses": [

@@ -1,0 +1,638 @@
+import { ATTEMPT_SCHEMA } from "../evidence/schemas.ts";
+import type { Attempt, ReasonCode } from "../evidence/schemas.ts";
+import { INNER_FIXTURE_IDS } from "../fixtures/fixtures.ts";
+import { OUTER_TASK_IDS } from "../schedule/schedule.ts";
+import type { TaskId, Tier } from "../schedule/schedule.ts";
+
+/** Pinned xorshift32 seed used independently for each tier. */
+export const BOOTSTRAP_SEED = 20261218 as const;
+
+/** Number of clustered bootstrap resamples per tier. */
+export const BOOTSTRAP_DRAWS = 10000 as const;
+
+const UINT32_MODULO = 4294967296;
+const LOWER_QUANTILE = 0.025;
+const UPPER_QUANTILE = 0.975;
+
+/** Enumerated metric identifier for a descriptive 95% bootstrap interval. */
+export type IntervalMetric =
+  | "passRateDeltaPp"
+  | "wallMsDelta"
+  | "wallMsRelativePct"
+  | "requestedCallsDelta"
+  | "requestedCallsRelativePct"
+  | "outputTokensDelta"
+  | "outputTokensRelativePct";
+
+/** Descriptive 95% clustered bootstrap interval for one tier and metric. */
+export type Interval = {
+  tier: Tier;
+  metric: IntervalMetric;
+  seed: typeof BOOTSTRAP_SEED;
+  draws: typeof BOOTSTRAP_DRAWS;
+  usableDraws: number;
+  contributingTasks: number;
+  lower: number;
+  upper: number;
+};
+
+/** Metadata explaining why a bootstrap interval was omitted for a metric. */
+export type OmittedInterval = {
+  tier: Tier;
+  metric: IntervalMetric;
+  contributingTasks: number;
+  usableDraws: number;
+  reason: "insufficient_source_tasks" | "no_usable_draws";
+};
+
+/** Recomputed per-attempt timed pass and diagnostic classifications. */
+export type AttemptOutcome = {
+  timedPass: boolean;
+  successAfterTimeout: boolean;
+  timeout: boolean;
+  guardAbort: boolean;
+  verifierPassed: boolean;
+};
+
+/** Validated matched pair normalized to arm A (`bare-pi`) and arm B (`magpie-legacy`). */
+export type NormalizedPair = {
+  pairId: string;
+  tier: Tier;
+  task: TaskId;
+  digest: string;
+  round: 1 | 2;
+  pairOrder: "AB" | "BA";
+  attemptGroup: number;
+  aTimedPass: boolean;
+  bTimedPass: boolean;
+  aSuccessAfterTimeout: boolean;
+  bSuccessAfterTimeout: boolean;
+  aTimeout: boolean;
+  bTimeout: boolean;
+  aGuardAbort: boolean;
+  bGuardAbort: boolean;
+  jointSolve: boolean;
+  wallMsA: number;
+  wallMsB: number;
+  requestedCallsA: number;
+  requestedCallsB: number;
+  outputTokensA: number;
+  outputTokensB: number;
+  firstPromptTokensA: number;
+  firstPromptTokensB: number;
+};
+
+type MetricDrawBuckets = Record<IntervalMetric, number[]>;
+
+const ALL_INTERVAL_METRICS: readonly IntervalMetric[] = [
+  "passRateDeltaPp",
+  "wallMsDelta",
+  "wallMsRelativePct",
+  "requestedCallsDelta",
+  "requestedCallsRelativePct",
+  "outputTokensDelta",
+  "outputTokensRelativePct",
+];
+
+/** Normalizes IEEE-754 negative zero to positive zero for stable JSON bytes. */
+function _cleanZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
+/**
+ * Advances one xorshift32 state using unsigned shifts 13 left, 17 right, and
+ * 5 left with XOR in sequence.
+ *
+ * @param state Current 32-bit unsigned PRNG state.
+ * @returns Next 32-bit unsigned state in `[0, 2^32 - 1]`.
+ */
+export function xorshift32Step(state: number): number {
+  let value = state >>> 0;
+  value = (value ^ (value << 13)) >>> 0;
+  value = (value ^ (value >>> 17)) >>> 0;
+  value = (value ^ (value << 5)) >>> 0;
+  return value;
+}
+
+/**
+ * Recomputes timed pass and diagnostic flags directly from execution and grade
+ * fields without trusting a precomputed boolean alone.
+ *
+ * @param row Validated attempt record.
+ * @returns Recomputed outcome flags.
+ */
+export function evaluateAttemptOutcome(row: Readonly<Attempt>): AttemptOutcome {
+  const timeout =
+    row.execution.supervisorTimeout || row.execution.nativeTimeout;
+  const innerFailedClear =
+    row.slot.tier === "outer" ||
+    row.grade.failed.status !== "observed" ||
+    row.grade.failed.value === 0;
+  const verifierPassed =
+    row.grade.complete &&
+    row.grade.outcome === "pass" &&
+    row.grade.verifierStatus === "passed" &&
+    row.grade.reward === 1 &&
+    innerFailedClear;
+  const withinBudget = row.elapsedMs <= row.slot.agentSeconds * 1000;
+  const cleanStop =
+    row.execution.exitCode === 0 &&
+    row.execution.signal === null &&
+    row.execution.terminalReason === "normal_stop" &&
+    !timeout &&
+    withinBudget &&
+    row.execution.coverage === "complete";
+  return {
+    timedPass: cleanStop && verifierPassed,
+    successAfterTimeout: timeout && verifierPassed,
+    timeout,
+    guardAbort: row.execution.terminalReason === "guard_abort",
+    verifierPassed,
+  };
+}
+
+/**
+ * Checks whether a single attempt row carries complete valid execution and
+ * grading telemetry suitable for paired reduction.
+ *
+ * @param row Candidate attempt row.
+ * @returns `true` iff the row is valid and complete.
+ */
+export function isCompleteMeasuredRow(row: Readonly<Attempt>): boolean {
+  const { execution, grade } = row;
+  return (
+    row.valid &&
+    row.invalidationReasons.length === 0 &&
+    execution.coverage === "complete" &&
+    execution.counterSource !== "none" &&
+    execution.requestedCalls.status === "observed" &&
+    execution.outputTokens.status === "observed" &&
+    execution.firstPromptTokens.status === "observed" &&
+    grade.complete &&
+    grade.verifierStatus !== "missing" &&
+    grade.verifierStatus !== "skipped" &&
+    grade.verifierStatus !== "error" &&
+    grade.outcome !== "incomplete" &&
+    grade.outcome !== "fault"
+  );
+}
+
+/** Collects safe invalidation reason codes explaining why one row is unusable. */
+function _collectRowFaults(row: Readonly<Attempt>): ReasonCode[] {
+  const reasons = new Set<ReasonCode>(row.invalidationReasons);
+  if (
+    row.execution.coverage !== "complete" ||
+    row.execution.counterSource === "none" ||
+    row.execution.requestedCalls.status !== "observed" ||
+    row.execution.outputTokens.status !== "observed" ||
+    row.execution.firstPromptTokens.status !== "observed"
+  ) {
+    reasons.add("accounting_incomplete");
+  }
+  if (!row.grade.complete) {
+    row.grade.reasonCodes.forEach((code) => {
+      if (code !== "ok") {
+        reasons.add(code);
+      }
+    });
+    if (reasons.size === 0) {
+      reasons.add("missing_grade");
+    }
+  }
+  if (!row.valid && reasons.size === 0) {
+    reasons.add("unknown_fault");
+  }
+  return [...reasons];
+}
+
+/** Verifies two arm rows match on campaign, slot contract, inputs, and order. */
+function _pairPinsAndOrderMatch(
+  rowA: Readonly<Attempt>,
+  rowB: Readonly<Attempt>,
+): boolean {
+  const sA = rowA.slot;
+  const sB = rowB.slot;
+  const orderMatches =
+    sA.pairOrder === "AB"
+      ? rowB.actualOrder === rowA.actualOrder + 1
+      : rowA.actualOrder === rowB.actualOrder + 1;
+  return (
+    orderMatches &&
+    rowA.campaignId === rowB.campaignId &&
+    rowA.attemptGroup === rowB.attemptGroup &&
+    rowA.fixtureOrInstructionHash === rowB.fixtureOrInstructionHash &&
+    rowA.verifierHash === rowB.verifierHash &&
+    rowA.taskBytes === rowB.taskBytes &&
+    sA.commonId === sB.commonId &&
+    sA.tier === sB.tier &&
+    sA.task === sB.task &&
+    sA.digest === sB.digest &&
+    sA.round === sB.round &&
+    sA.pairId === sB.pairId &&
+    sA.pairOrder === sB.pairOrder &&
+    sA.agentSeconds === sB.agentSeconds &&
+    sA.verifierSeconds === sB.verifierSeconds &&
+    sA.model === sB.model &&
+    sA.clock === sB.clock &&
+    sA.runtime === sB.runtime &&
+    sA.smoke === sB.smoke
+  );
+}
+
+/** Extracts the numeric value of an observed counter, returning 0 otherwise. */
+function _observedValue(
+  counter: Attempt["execution"]["requestedCalls"],
+): number {
+  return counter.status === "observed" ? counter.value : 0;
+}
+
+/** Converts two validated matching arm rows into one `NormalizedPair`. */
+function _buildNormalizedPair(
+  rowA: Readonly<Attempt>,
+  rowB: Readonly<Attempt>,
+): NormalizedPair {
+  const outA = evaluateAttemptOutcome(rowA);
+  const outB = evaluateAttemptOutcome(rowB);
+  return {
+    pairId: rowA.slot.pairId,
+    tier: rowA.slot.tier,
+    task: rowA.slot.task,
+    digest: rowA.slot.digest,
+    round: rowA.slot.round,
+    pairOrder: rowA.slot.pairOrder,
+    attemptGroup: rowA.attemptGroup,
+    aTimedPass: outA.timedPass,
+    bTimedPass: outB.timedPass,
+    aSuccessAfterTimeout: outA.successAfterTimeout,
+    bSuccessAfterTimeout: outB.successAfterTimeout,
+    aTimeout: outA.timeout,
+    bTimeout: outB.timeout,
+    aGuardAbort: outA.guardAbort,
+    bGuardAbort: outB.guardAbort,
+    jointSolve: outA.timedPass && outB.timedPass,
+    wallMsA: rowA.elapsedMs,
+    wallMsB: rowB.elapsedMs,
+    requestedCallsA: _observedValue(rowA.execution.requestedCalls),
+    requestedCallsB: _observedValue(rowB.execution.requestedCalls),
+    outputTokensA: _observedValue(rowA.execution.outputTokens),
+    outputTokensB: _observedValue(rowB.execution.outputTokens),
+    firstPromptTokensA: _observedValue(rowA.execution.firstPromptTokens),
+    firstPromptTokensB: _observedValue(rowB.execution.firstPromptTokens),
+  };
+}
+
+/**
+ * Validates one candidate attempt-group's rows and converts them into a
+ * normalized pair when both arms exist once with complete matching evidence.
+ *
+ * @param pairRows Rows belonging to one `(pairId, attemptGroup)`.
+ * @returns Validated `NormalizedPair` or safe fault reason codes.
+ */
+export function normalizePairRows(
+  pairRows: readonly Attempt[],
+): { ok: true; pair: NormalizedPair } | { ok: false; reasons: ReasonCode[] } {
+  const armARows = pairRows.filter((row) => {
+    return row.slot.arm === "bare-pi";
+  });
+  const armBRows = pairRows.filter((row) => {
+    return row.slot.arm === "magpie-legacy";
+  });
+  const reasons = new Set<ReasonCode>();
+  pairRows.forEach((row) => {
+    _collectRowFaults(row).forEach((code) => {
+      reasons.add(code);
+    });
+  });
+  if (armARows.length > 1 || armBRows.length > 1) {
+    reasons.add("pin_mismatch");
+  }
+  if (armARows.length !== 1 || armBRows.length !== 1) {
+    reasons.add("pair_incomplete");
+    return { ok: false, reasons: [...reasons] };
+  }
+  const rowA = armARows[0]!;
+  const rowB = armBRows[0]!;
+  if (!isCompleteMeasuredRow(rowA) || !isCompleteMeasuredRow(rowB)) {
+    if (reasons.size === 0) {
+      reasons.add("accounting_incomplete");
+    }
+    return { ok: false, reasons: [...reasons] };
+  }
+  if (!_pairPinsAndOrderMatch(rowA, rowB)) {
+    reasons.add("pin_mismatch");
+    return { ok: false, reasons: [...reasons] };
+  }
+  return { ok: true, pair: _buildNormalizedPair(rowA, rowB) };
+}
+
+/** Computes linear interpolation percentile at `(n - 1) * prob` on sorted data. */
+function _linearPercentile(sorted: readonly number[], prob: number): number {
+  if (sorted.length === 1) {
+    return _cleanZero(sorted[0]!);
+  }
+  const position = (sorted.length - 1) * prob;
+  const lowIndex = Math.floor(position);
+  const highIndex = Math.ceil(position);
+  const weight = position - lowIndex;
+  const lowValue = sorted[lowIndex]!;
+  const highValue = sorted[highIndex]!;
+  return _cleanZero(lowValue + (highValue - lowValue) * weight);
+}
+
+/** Appends one efficiency metric's delta and nonzero-A relative % for a draw. */
+function _pushJointMetric(options: {
+  sumA: number;
+  sumB: number;
+  count: number;
+  deltaKey: IntervalMetric;
+  relKey: IntervalMetric;
+  buckets: MetricDrawBuckets;
+}): void {
+  const meanA = options.sumA / options.count;
+  const meanB = options.sumB / options.count;
+  const delta = meanB - meanA;
+  options.buckets[options.deltaKey].push(_cleanZero(delta));
+  if (meanA > 0) {
+    options.buckets[options.relKey].push(_cleanZero((delta / meanA) * 100));
+  }
+}
+
+/** Records one draw's joint-solve efficiency stats into `buckets`. */
+function _recordJointDrawStats(
+  jointPairs: readonly NormalizedPair[],
+  buckets: MetricDrawBuckets,
+): void {
+  const count = jointPairs.length;
+  if (count === 0) {
+    return;
+  }
+  const totals = jointPairs.reduce(
+    (acc, pair) => {
+      return {
+        wallA: acc.wallA + pair.wallMsA,
+        wallB: acc.wallB + pair.wallMsB,
+        callsA: acc.callsA + pair.requestedCallsA,
+        callsB: acc.callsB + pair.requestedCallsB,
+        tokensA: acc.tokensA + pair.outputTokensA,
+        tokensB: acc.tokensB + pair.outputTokensB,
+      };
+    },
+    { wallA: 0, wallB: 0, callsA: 0, callsB: 0, tokensA: 0, tokensB: 0 },
+  );
+  const specs: ReadonlyArray<
+    readonly [number, number, IntervalMetric, IntervalMetric]
+  > = [
+    [totals.wallA, totals.wallB, "wallMsDelta", "wallMsRelativePct"],
+    [
+      totals.callsA,
+      totals.callsB,
+      "requestedCallsDelta",
+      "requestedCallsRelativePct",
+    ],
+    [
+      totals.tokensA,
+      totals.tokensB,
+      "outputTokensDelta",
+      "outputTokensRelativePct",
+    ],
+  ];
+  specs.forEach(([sumA, sumB, deltaKey, relKey]) => {
+    _pushJointMetric({ sumA, sumB, count, deltaKey, relKey, buckets });
+  });
+}
+
+/** Executes 10,000 clustered draws for one tier's task buckets. */
+function _runTierBootstrapDraws(
+  taskBuckets: ReadonlyArray<{ task: TaskId; pairs: NormalizedPair[] }>,
+  computeJoint: boolean,
+): MetricDrawBuckets {
+  const buckets: MetricDrawBuckets = {
+    passRateDeltaPp: [],
+    wallMsDelta: [],
+    wallMsRelativePct: [],
+    requestedCallsDelta: [],
+    requestedCallsRelativePct: [],
+    outputTokensDelta: [],
+    outputTokensRelativePct: [],
+  };
+  const taskCount = taskBuckets.length;
+  let state = BOOTSTRAP_SEED >>> 0;
+  Array.from({ length: BOOTSTRAP_DRAWS }).forEach(() => {
+    const sampled: NormalizedPair[] = [];
+    Array.from({ length: taskCount }).forEach(() => {
+      state = xorshift32Step(state);
+      const index = Math.floor((state / UINT32_MODULO) * taskCount);
+      const bucket = taskBuckets[index]!;
+      bucket.pairs.forEach((pair) => {
+        sampled.push(pair);
+      });
+    });
+    const aPass = sampled.filter((pair) => {
+      return pair.aTimedPass;
+    }).length;
+    const bPass = sampled.filter((pair) => {
+      return pair.bTimedPass;
+    }).length;
+    buckets.passRateDeltaPp.push(
+      _cleanZero(((bPass - aPass) / sampled.length) * 100),
+    );
+    if (computeJoint) {
+      const joint = sampled.filter((pair) => {
+        return pair.jointSolve;
+      });
+      _recordJointDrawStats(joint, buckets);
+    }
+  });
+  return buckets;
+}
+
+/** Groups one tier's valid pairs by task ID in canonical schedule order. */
+function _buildOrderedTaskBuckets(
+  tier: Tier,
+  pairs: readonly NormalizedPair[],
+): Array<{ task: TaskId; pairs: NormalizedPair[] }> {
+  const canonicalOrder: readonly TaskId[] =
+    tier === "inner" ? INNER_FIXTURE_IDS : OUTER_TASK_IDS;
+  return canonicalOrder
+    .map((task) => {
+      return {
+        task,
+        pairs: pairs.filter((pair) => {
+          return pair.task === task;
+        }),
+      };
+    })
+    .filter((entry) => {
+      return entry.pairs.length > 0;
+    });
+}
+
+/** Builds either a computed `Interval` or an `OmittedInterval` for one metric. */
+function _buildMetricInterval(options: {
+  tier: Tier;
+  metric: IntervalMetric;
+  values: readonly number[];
+  contributingTasks: number;
+}): { interval?: Interval; omitted?: OmittedInterval } {
+  const { tier, metric, values, contributingTasks } = options;
+  if (contributingTasks < 2) {
+    return {
+      omitted: {
+        tier,
+        metric,
+        contributingTasks,
+        usableDraws: values.length,
+        reason: "insufficient_source_tasks",
+      },
+    };
+  }
+  if (values.length === 0) {
+    return {
+      omitted: {
+        tier,
+        metric,
+        contributingTasks,
+        usableDraws: 0,
+        reason: "no_usable_draws",
+      },
+    };
+  }
+  const sorted = [...values].sort((left, right) => {
+    return left - right;
+  });
+  return {
+    interval: {
+      tier,
+      metric,
+      seed: BOOTSTRAP_SEED,
+      draws: BOOTSTRAP_DRAWS,
+      usableDraws: sorted.length,
+      contributingTasks,
+      lower: _linearPercentile(sorted, LOWER_QUANTILE),
+      upper: _linearPercentile(sorted, UPPER_QUANTILE),
+    },
+  };
+}
+
+/** Summarizes draw buckets into intervals and omitted-interval explanations. */
+function _summarizeBuckets(options: {
+  tier: Tier;
+  buckets: Readonly<MetricDrawBuckets>;
+  passTasks: number;
+  jointTasks: number;
+}): { intervals: Interval[]; omittedIntervals: OmittedInterval[] } {
+  const intervals: Interval[] = [];
+  const omittedIntervals: OmittedInterval[] = [];
+  ALL_INTERVAL_METRICS.forEach((metric) => {
+    const contributingTasks =
+      metric === "passRateDeltaPp" ? options.passTasks : options.jointTasks;
+    const entry = _buildMetricInterval({
+      tier: options.tier,
+      metric,
+      values: options.buckets[metric],
+      contributingTasks,
+    });
+    if (entry.interval !== undefined) {
+      intervals.push(entry.interval);
+    } else if (entry.omitted !== undefined) {
+      omittedIntervals.push(entry.omitted);
+    }
+  });
+  return { intervals, omittedIntervals };
+}
+
+/**
+ * Computes clustered 95% bootstrap intervals for one tier's validated pairs
+ * using xorshift32 seed 20261218 over 10,000 draws, omitting metrics with
+ * fewer than two contributing source tasks.
+ *
+ * @param tier Evaluation tier (`"inner"` or `"outer"`).
+ * @param pairs Validated pairs belonging to `tier`.
+ * @returns Computed intervals and omitted-interval metadata.
+ */
+export function computeTierBootstrap(
+  tier: Tier,
+  pairs: readonly NormalizedPair[],
+): { intervals: Interval[]; omittedIntervals: OmittedInterval[] } {
+  const taskBuckets = _buildOrderedTaskBuckets(tier, pairs);
+  const passTasks = taskBuckets.length;
+  const jointTasks = taskBuckets.filter((bucket) => {
+    return bucket.pairs.some((pair) => {
+      return pair.jointSolve;
+    });
+  }).length;
+  if (passTasks < 2) {
+    return {
+      intervals: [],
+      omittedIntervals: ALL_INTERVAL_METRICS.map((metric) => {
+        return {
+          tier,
+          metric,
+          contributingTasks:
+            metric === "passRateDeltaPp" ? passTasks : jointTasks,
+          usableDraws: 0,
+          reason: "insufficient_source_tasks",
+        };
+      }),
+    };
+  }
+  const buckets = _runTierBootstrapDraws(taskBuckets, jointTasks >= 2);
+  return _summarizeBuckets({ tier, buckets, passTasks, jointTasks });
+}
+
+/** Extracts uniquely valid normalized pairs from standalone `Attempt[]` rows. */
+function _extractValidPairsFromRows(
+  rows: readonly Attempt[],
+): NormalizedPair[] {
+  const validated = rows.map((row) => {
+    return ATTEMPT_SCHEMA.parse(row);
+  });
+  const byGroup = new Map<string, Attempt[]>();
+  validated.forEach((row) => {
+    const key = `${row.campaignId}::${row.slot.pairId}::${row.attemptGroup}`;
+    const existing = byGroup.get(key) ?? [];
+    existing.push(row);
+    byGroup.set(key, existing);
+  });
+  const validByPair = new Map<string, NormalizedPair[]>();
+  byGroup.forEach((groupRows) => {
+    const normalized = normalizePairRows(groupRows);
+    if (normalized.ok) {
+      const list = validByPair.get(normalized.pair.pairId) ?? [];
+      list.push(normalized.pair);
+      validByPair.set(normalized.pair.pairId, list);
+    }
+  });
+  const uniquePairs: NormalizedPair[] = [];
+  validByPair.forEach((list) => {
+    if (list.length === 1) {
+      uniquePairs.push(list[0]!);
+    }
+  });
+  return uniquePairs;
+}
+
+/**
+ * Computes descriptive 95% clustered bootstrap intervals across validated
+ * pairs per tier (`inner`, then `outer`), resetting xorshift32 seed 20261218
+ * independently for each tier and omitting metrics with under two source tasks.
+ *
+ * @param rows Validated `Attempt` rows.
+ * @returns Descriptive 95% `Interval[]` across both tiers.
+ */
+export function bootstrap(rows: readonly Attempt[]): Interval[] {
+  const pairs = _extractValidPairsFromRows(rows);
+  const inner = computeTierBootstrap(
+    "inner",
+    pairs.filter((pair) => {
+      return pair.tier === "inner";
+    }),
+  );
+  const outer = computeTierBootstrap(
+    "outer",
+    pairs.filter((pair) => {
+      return pair.tier === "outer";
+    }),
+  );
+  return [...inner.intervals, ...outer.intervals];
+}

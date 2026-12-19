@@ -478,3 +478,49 @@ in-container control paths:
 ```sh
 uv run --offline --no-project --with harbor==0.30.0 python -B -m unittest discover -s evals/magpie/outer -p test_magpie_harbor.py
 ```
+
+## Paired reduction and clustered uncertainty (D10)
+
+`scripts/magpie-eval/report/report.ts` and
+`scripts/magpie-eval/report/bootstrap.ts` derive deterministic, schema-validated
+summaries solely from persisted sanitized evidence (`campaign.json`,
+`resources.json`, `attempts.jsonl`) without contacting models or graders:
+
+- **Strict pair matching (`buildReport`, `normalizePairRows`):** Validates
+  campaign, resource, and attempt schemas, enforces `campaign.scheduleId` and
+  per-arm `configId` pins, matches each `(pairId, attemptGroup)` on campaign,
+  tier, task digest, round, common contract, paired `fixtureOrInstructionHash`,
+  `verifierHash`, `taskBytes`, canonical `pairOrder` (`AB`/`BA` adjacency), and
+  complete execution/grade evidence. Rejects duplicate arm rows and duplicate
+  valid attempt groups (never selecting best-of). Infrastructure, pin, order,
+  duplicate, or missing-slot faults yield explicit `missingSlots`,
+  `invalidGroups`, `partialCounts`, safe `reasonCodes`, `complete: false`, and
+  `exitCode: 1`.
+- **Timed pass vs diagnostic outcome (`evaluateAttemptOutcome`):** Recomputes
+  `timedPass` directly from `exitCode === 0`, `signal === null`,
+  `terminalReason === "normal_stop"`, neither timeout flag,
+  `elapsedMs <= agentSeconds * 1000`, `coverage === "complete"`, and passing
+  independent grade (`reward === 1`). Measured failures, guard aborts, and
+  timeouts stay in the denominator; verifier pass after timeout is counted
+  separately under `successAfterTimeout`. A complete 11-pair campaign (8 inner,
+  3 outer per arm) with zero wins exits `0` (`complete: true`).
+- **Per-tier reporting and joint-solve efficiency:** Reports `inner` and
+  `outer` separately with per-pair raw observations, timed passes over
+  attempts, timeouts, paired wins/losses/both/neither, and `B - A` pass-rate
+  delta in percentage points. Computes wall ms, requested tool calls, and
+  output token means, signed `B - A` paired differences, magnitudes, per-pair
+  points, and relative percentage change against a nonzero A mean strictly on
+  jointly solved pairs (marking efficiency unavailable at zero joint solves and
+  relative change `null` when A mean is zero).
+- **Deterministic clustered bootstrap (`bootstrap`, `computeTierBootstrap`):**
+  Resets `xorshift32` to pinned seed `20261218` independently per tier using
+  unsigned shifts `13` left, `17` right, and `5` left with XOR in sequence,
+  normalizing by `2^32` and flooring times the tier task count over `10000`
+  draws. Each draw samples as many task IDs as that tier contains with
+  replacement in canonical schedule order, retaining both arms and all rounds
+  with multiplicity. Sorts usable draw values and linearly interpolates at
+  `(n - 1) * 0.025` and `(n - 1) * 0.975`, reporting `usableDraws` and omitting
+  intervals with fewer than two contributing source tasks (`scopeNotice`
+  explicitly marks outputs descriptive with no general advantage or leaderboard
+  claim). `summarySha256` pins deterministic canonical JSON bytes across input
+  row reorderings.
