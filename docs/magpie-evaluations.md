@@ -245,3 +245,40 @@ byte and first-request server token overhead without touching scored launchers:
   and tool calls on both arms, and `vcc_recall` from an on-disk legacy session
   (strictly excluded from scores). Scored attempts reuse `measureInitial()` to
   record task bytes and paired overhead inputs separately from calibration.
+
+## Offline inner snapshot and grading (D8)
+
+`scripts/magpie-eval/innerGrade/innerGrade.ts`,
+`evals/magpie/inner/graders/default.yaml`, and executable
+`evals/magpie/inner/graders/check.mjs` snapshot confirmed-stopped inner task
+containers and grade them offline without ever executing submissions on the
+host:
+
+- **Scope-enforced snapshot (`snapshotFixture`):** Confirms container shutdown
+  via `stopSlot()` before inspecting `/app` without following links (`lstat`
+  and `O_NOFOLLOW`). Compares the full tree against Task 10's `publicTree`
+  inventory, rejecting path escapes, symlinks, special files, hard links
+  (`nlink > 1` or duplicate `(dev, ino)` aliases), added or removed files, mode
+  changes (including on the editable file), and edits to non-editable files.
+  Persists either an explicit scope-failure record or only the validated
+  non-executable (`0600`) regular bytes of the single editable file inside
+  private `0700` `.magpie-snapshot` scratch under `runDir`.
+- **Fresh offline grading container (`gradeFixture`):** Verifies snapshot
+  metadata and SHA-256 bytes, reconstructs a fresh workspace from Task 10's
+  verified public fixture plus the validated submission bytes, and introduces
+  `evals/magpie/inner/hidden/<id>.test.mjs` only inside a fresh read-only,
+  `--network none`, `--cap-drop ALL`, `no-new-privileges:true`, UID `10001`
+  grading container under one `60 s` ceiling. Validates exact `node --test` TAP
+  collection and suite counts against each fixture's expected public + hidden
+  totals, distinguishing a hanging submission (measured loss: `complete: true`,
+  `reward: 0`, `verifierStatus: "timeout"`, `score: 0`) from broken grader
+  images, launcher failures, or zero/partial test collection (incomplete:
+  `complete: false`, `outcome: "incomplete"`, `reward: null`, unscored).
+- **Native smevals grader (`default.yaml`, `check.mjs`):** Declares
+  `name: default`, one required check `./check.mjs`, and
+  `scoring.pass_threshold: 1.0`. The no-argument executable wrapper imports
+  `innerGrade.ts` directly via its relative `.ts` path, validates
+  `SMEVALS_RUN_DIR` and `SMEVALS_TASK` (and optional `SMEVALS_TASK_FIXTURE`),
+  writes zero submission bytes into the grade workspace, emits only safe JSON
+  (`score` 0/1 when complete, numeric/boolean `metrics`, safe reason `tags`),
+  and exits `0` only on a verified pass.
