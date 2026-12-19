@@ -1,0 +1,149 @@
+{
+  "schemaVersion": 1,
+  "commonId": "e4e0b8d8105cfc3fdf25e75fab3056dd0fa7097ce3e36c9c428522f4e761abba",
+  "common": {
+    "engine": {
+      "name": "@earendil-works/pi-coding-agent",
+      "version": "1.8.0",
+      "binRelPath": "dist/bundle/cli.js",
+      "resolvedWorkspaceRelPath": "node_modules/.pnpm/@earendil-works+pi-coding-agent@1.8.0_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.22.1_zod@4.1.12/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+    },
+    "model": "ollama/inkling-2-mini-128k",
+    "evalNodePath": "/opt/m2/bin/node",
+    "evalWorkspaceRoot": "/opt/m2/workspace",
+    "evalHomeDir": "/run/m2/home",
+    "evalCwd": "/app",
+    "evalPath": "/opt/m2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "sessionDir": "/run/m2/home/agent/sessions/--app--",
+    "commonFlags": [
+      "--offline",
+      "--no-approve",
+      "--no-skills",
+      "--no-extensions",
+      "--no-mcp",
+      "--no-prompt-templates",
+      "--no-themes",
+      "--no-context-files"
+    ],
+    "fixedFlags": [
+      "--model",
+      "ollama/inkling-2-mini-128k",
+      "--models",
+      "ollama/inkling-2-mini-128k"
+    ],
+    "outputFlags": [
+      "--session-dir",
+      "/run/m2/home/agent/sessions/--app--",
+      "--mode",
+      "json",
+      "--print"
+    ],
+    "providerConfig": {
+      "providers": {
+        "ollama": {
+          "baseUrl": "http://localhost:11434/v1",
+          "api": "openai-completions",
+          "apiKey": "ollama",
+          "models": [
+            {
+              "id": "inkling-2-mini-128k",
+              "name": "inkling-2-mini-128k",
+              "input": ["text"],
+              "contextWindow": 131072,
+              "maxTokens": 32768,
+              "compat": {
+                "maxTokensField": "max_tokens"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "settings": {
+      "enableAnalytics": false
+    },
+    "requestDefaults": {
+      "model": "inkling-2-mini-128k",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "store": false,
+      "max_tokens": 32768
+    },
+    "requestOmissions": [
+      "frequency_penalty",
+      "logit_bias",
+      "max_completion_tokens",
+      "n",
+      "presence_penalty",
+      "reasoning",
+      "reasoning_effort",
+      "response_format",
+      "seed",
+      "stop",
+      "temperature",
+      "thinking",
+      "tool_choice",
+      "top_k",
+      "top_p"
+    ],
+    "emptySets": {
+      "skills": [],
+      "promptTemplates": [],
+      "mcp": [],
+      "extraPlugins": [],
+      "projectInstructions": [],
+      "personalInstructions": []
+    },
+    "sharedCoreClosure": {
+      "packages/core/extensions/branding.ts": "3398312710618e1ad71dc84e1734c6ed38b3a7bc3f3b2f297d2b16e4424b047e",
+      "packages/core/package.json": "a9d957791b4105b4087e8fc845c91d3c5568beb2feac051693cb895adb5a85aa",
+      "packages/core/src/birdSessions/birdSessions.ts": "b90697cd0e2073f3480a52f95170937afa4fa150c75c4ee4a15bcaf7121e5b0d",
+      "packages/core/src/brand/brand.ts": "1d906cfedc74052771aa2541f597870fa8b3804a6fb6bf70e8b159e5bf66f335",
+      "packages/core/src/header/header.ts": "d9d7ec9bd3c0324518d057d924049c6b995230f80745bc4e7a52fa83586c026f",
+      "packages/core/src/home/home.ts": "63ae62e24c39d776966a340e78f8863e6b89df14455716e11eeddbbdffa9d0d0",
+      "packages/core/src/index.ts": "d6ae47262dd32d0469b6a9c540067220162f75e68761e606136b42239baa797c",
+      "packages/core/src/isolatedArgs/isolatedArgs.ts": "f9b89d048d3337745a41e7a568d4f9f92037dfa41b2d44ed01257a7cdaf8ef28",
+      "packages/core/src/isolatedPi/isolatedPi.ts": "ee95615960c6fb3abb5e2d1e602134ec0fa8cfb0e4434719c061f5aeb47e5c4e",
+      "packages/core/src/launch/launch.ts": "d194ccc06fd97a6127da9c73cff9d880eee83f1286152951615be215da1bbd8c",
+      "packages/core/src/output/output.ts": "82577559f8e9cba809b1c9d19f469b91f6ba9e54d4edd037c67349c404fb5191",
+      "packages/core/src/piTheme/piTheme.ts": "f9a77b6931e5088e54cab6c4516b4fd0226917622109d0d2ece975bbe6e964e5",
+      "packages/core/src/pinnedPi/integrity.json": "eeb28af981d8754d65ca9a5fb93184f8bc8a354b126d5f73b09e3b4f00435090",
+      "packages/core/src/pinnedPi/pinnedPi.ts": "f835d2aa1df1cdda28846f96ffee763af94579924ff03d1dc748aecf6b18bced",
+      "packages/core/src/privateLaunch/privateLaunch.ts": "6a7ca6d144275797873252df4d9b039795e4055b1fa39eb129fed8a236b0a750",
+      "packages/core/src/prompt/prompt.ts": "97dd7854adb5a7362059a50d9c14e27a918fdf6ced839a7c70132a6e81d8f89f",
+      "packages/core/src/runBird/runBird.ts": "1c62801d0b7c97df16a6efefbbfbe210ccd885b8edab0481fcd17a822aa045b5",
+      "packages/core/src/select/select.ts": "a523f4a3e8922ef224d06319156ce4bd88495f7944007da63d2324a427c2baf6",
+      "packages/core/src/setup/setup.ts": "8a82f34aedcb779df5c09bfb4d7e0974ca8b683598cfd2ea6a1c772cc9f14af3",
+      "packages/core/src/theme/theme.ts": "19e8240cd4bf206324d0f27b2dc1d364b5252ddae4ec082f3798ac585ed6b8d6"
+    },
+    "sharedCoreClosureSha256": "5e7d336e5411fb060ccdbd431abc59155bd4af35d59587a24797754d35e1b709"
+  },
+  "arms": {
+    "bare-pi": {
+      "manifestPath": "evals/magpie/bare-pi.v1.json",
+      "goldenPath": "evals/magpie/goldens/bare-pi.v1.json",
+      "id": "42d8f6a192c53175dc1f61723e860a67ff7ece3915f0ca93e1a024917df1fcc3",
+      "wireGoldenSha256": "e9f2ff10e4e4eba873ab808ecdbfb55a85f8df659f5c00d29a53fa0795f62023"
+    },
+    "magpie-legacy": {
+      "manifestPath": "birds/magpie-legacy/baseline.v1.json",
+      "goldenPath": "evals/magpie/goldens/magpie-legacy.v1.json",
+      "id": "addf47f4ab1e120e4af40c2729635e4fa26de884b203e41801562a974dce942c",
+      "wireGoldenSha256": "8f22e1046b7f4afd92c6bfcfbb16cb560a592b433670c285ff54741415686390"
+    }
+  },
+  "initialParityCheck": {
+    "sourceSha": "6d53a52441eaafd565f6f7297b23d3a5fb84f06d",
+    "status": "verified",
+    "normalizedWireSha256": "8f22e1046b7f4afd92c6bfcfbb16cb560a592b433670c285ff54741415686390",
+    "declaredDifferences": [
+      "bird command identity (magpie vs magpie-legacy)",
+      "bird home (~/.magpie vs ~/.magpie-legacy) and env prefix (MAGPIE_ vs MAGPIE_LEGACY_)",
+      "AIVIARY_BRAND displayName, tagline, banner, and workingMessage",
+      "generated theme filename and --use-theme value",
+      "package directory path under birds/"
+    ]
+  }
+}

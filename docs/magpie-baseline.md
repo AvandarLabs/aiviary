@@ -121,3 +121,59 @@ from either bird package:
   zero extensions/branding, exact argv, PATH decoy rejection, corrupt bin
   digest rejection, occupied-home retry rejection, real sessions for both arms,
   and runs `magpie-legacy` through the full Task 6 isolation matrix.
+
+## Sealed manifests and wire goldens
+
+`scripts/magpie-eval/baseline/baseline.ts` seals both arms and their wire
+contracts against source, resource-order, dependency, and semantic drift using
+deterministic canonical JSON SHA-256 digests, catalog `zod` (`4.1.12`), and
+direct locked `yaml` (`2.9.0`) added to the root `devDependencies` importer:
+
+- **Committed artifacts:**
+  - `evals/magpie/bare-pi.v1.json` (arm A manifest)
+  - `birds/magpie-legacy/baseline.v1.json` (arm B manifest, pinned to source
+    commit `6d53a52441eaafd565f6f7297b23d3a5fb84f06d`)
+  - `evals/magpie/comparison.v1.json` (binds both arm IDs, `commonId`, shared
+    common parameters, and the recorded initial `magpie` vs `magpie-legacy`
+    wire parity check)
+  - `evals/magpie/goldens/bare-pi.v1.json` and
+    `evals/magpie/goldens/magpie-legacy.v1.json` (hashes and UTF-8 byte counts
+    only; no raw prompt text, tool descriptions, or personal paths)
+- **What `verifyBaseline(root)` checks:** Validates all five JSON files and
+  `pnpm-lock.yaml` strictly without following symlinks, hashes owned runtime
+  inputs (`scripts/magpie-eval/barePi` for A; `birds/magpie-legacy` excluding
+  `baseline.v1.json`, `*.test.ts`, `tsconfig.json`, `vitest.config.ts`, and
+  non-`SYSTEM.md` Markdown files for B), hashes the shared `packages/core`
+  runtime tree (excluding tests, docs, and config), rejects unexpected extra
+  files and symlinks, hashes every package in the transitive lockfile closure
+  (recording SHA-512 SRI plus peer and optional resolution for
+  `packages/core` and `birds/magpie-legacy` only), verifies `@sting8k/pi-vcc`
+  per-file digests and confirms `import.meta.resolve("@sting8k/pi-vcc")` inside
+  `birds/magpie-legacy` resolves to the pinned `index.ts`, and asserts exact
+  equality of normalized container wrapper/child argv, sterile environments,
+  ordered extensions, guard/VCC defaults, empty sets, common parameters, and
+  golden hashes. Root `package.json` scripts and evaluation tooling are hashed
+  separately at campaign creation so adding the `magpie-eval` operator entry
+  does not invalidate either arm.
+- **What `assertWire({ arm, request })` checks:** Validates an outgoing
+  `POST /v1/chat/completions` payload strictly against the committed arm golden
+  before forwarding a scored request: exact top-level request keys and
+  defaults, absent omitted sampling/reasoning fields, ordered system prompt
+  sections (`preamble`, `tools`, `rules`, `docs`, optional `addendum`, `cwd`,
+  and any `remaining`), absence of `.pi-isolated-<hex>` leakage, and exact
+  ordered tool definitions and hashes. Only declared `packageDir` (inside
+  `<docs>`) and `cwd` (inside `<cwd>`) path substitutions are normalized to
+  `/run/m2/home/launch/package` and `/app`; task prompt bytes and subsequent
+  conversation turns remain separate.
+- **Evolution policy:** Initial `magpie` vs `magpie-legacy` parity is recorded
+  once at freeze time; thereafter `magpie-legacy` is compared strictly against
+  its fixed manifest and wire golden. When `@avandar/aiviary-core` evolves,
+  retain compatible isolated launch behavior for both reference arms; if a
+  shared or baseline change is genuinely required, review a new baseline
+  identity and start a fresh comparison dataset. Never refresh manifests or
+  wire goldens automatically or from benchmark scores.
+- **Ordinary launch independence:** Neither `birds/magpie` nor
+  `birds/magpie-legacy` reads any evaluation manifest or imports from
+  `scripts/magpie-eval/`. Run `verifyBaseline(root)` before every evaluation
+  launch (including controls), keeping ordinary `magpie-legacy` usage
+  independent.

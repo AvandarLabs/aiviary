@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "arm": "magpie-legacy",
+  "substitutions": {
+    "packageDir": "/run/m2/home/launch/package",
+    "cwd": "/app"
+  },
+  "requestFields": {
+    "model": "inkling-2-mini-128k",
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "store": false,
+    "max_tokens": 32768
+  },
+  "omittedFields": [
+    "frequency_penalty",
+    "logit_bias",
+    "max_completion_tokens",
+    "n",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "stop",
+    "temperature",
+    "thinking",
+    "tool_choice",
+    "top_k",
+    "top_p"
+  ],
+  "systemRole": "system",
+  "systemPrompt": {
+    "sha256": "7db0b782e5e189385b78365973f30d7cd4b265042716de3c04091816c2fac006",
+    "bytes": 2619,
+    "sections": [
+      {
+        "name": "preamble",
+        "sha256": "52b86ec55caba7168f91b679de867d700924bf2641d661550566408fd6a59e48",
+        "bytes": 126
+      },
+      {
+        "name": "tools",
+        "sha256": "916f6fa0e1d4704517a6501bea208507fcbf8ae933e94812427288372a781e95",
+        "bytes": 520
+      },
+      {
+        "name": "rules",
+        "sha256": "bf9668cf4d172444d3c18f52f0ef12d3b133b479a981b7990a2c0d50236b7893",
+        "bytes": 589
+      },
+      {
+        "name": "docs",
+        "sha256": "989da7d25ebc8e17bb95e82f3f08b13d9d18d23a8a98cdbebc993246a1bc06e9",
+        "bytes": 1134
+      },
+      {
+        "name": "addendum",
+        "sha256": "0516025f69ec51b1fd13587322c3515547185946b601d5204136ca3e3c6743c1",
+        "bytes": 223
+      },
+      {
+        "name": "cwd",
+        "sha256": "61e50431a85833fb3f311b4c3d576b39c85d2dacd9e2d96d4f803f0d12f7dc12",
+        "bytes": 17
+      }
+    ]
+  },
+  "tools": [
+    {
+      "name": "read",
+      "sha256": "6d64790b3287d3f4cba0f79cf1360b2ee2f707b6f263acc99793ab7ed45083bf",
+      "bytes": 684
+    },
+    {
+      "name": "bash",
+      "sha256": "4ef5b35395e8258cd960b902307fef05660ddbf39c97114d8bdde15a7076074f",
+      "bytes": 543
+    },
+    {
+      "name": "edit",
+      "sha256": "9292fca7c7e78c663f4745c726b4e9e9e835ed11765f355b8609ec7e9d2034a0",
+      "bytes": 1179
+    },
+    {
+      "name": "write",
+      "sha256": "01fc472a2d7cd4a1d93c51050ba1ea2eca9129e91bbec81031c0954b75fdbd0f",
+      "bytes": 430
+    },
+    {
+      "name": "vcc_recall",
+      "sha256": "db7ee921cbe0a7cffa9860686d0a5f29e6d94e6f87aa0a8bf63574a25fbf0e4e",
+      "bytes": 2424
+    }
+  ],
+  "userMessageRole": "user"
+}
