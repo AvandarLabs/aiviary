@@ -11,13 +11,14 @@ import {
   calibrate,
   EXPECTED_ACTIVE_CONTEXT,
   EXPECTED_MODEL_DIGEST,
+  observeInstalledModelMetadata,
   observeLoadedModelMetadata,
   runLiveL2Controls,
 } from "../calibration/calibration.ts";
 import type {
   CalibrateOptions,
+  InstalledModelMetadata,
   L2ControlVerification,
-  LoadedModelMetadata,
   RunLiveL2ControlsOptions,
 } from "../calibration/calibration.ts";
 import { executePairs } from "../campaign/campaign.ts";
@@ -117,7 +118,7 @@ export type EvalCliDeps = {
   runL2Controls?: (
     options?: Readonly<RunLiveL2ControlsOptions>,
   ) => Promise<L2ControlVerification>;
-  observeLoadedModel?: (upstream?: URL) => Promise<LoadedModelMetadata>;
+  observeLoadedModel?: (upstream?: URL) => Promise<InstalledModelMetadata>;
   executePairs?: (options: Readonly<ExecutePairsOptions>) => Promise<Summary>;
   verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>;
 };
@@ -788,10 +789,31 @@ function _reportCalibrateOutcome(options: {
   return 0;
 }
 
-/** Verifies loaded Ollama digest and `131072` active context. */
+/** Pre-checks installed digest and rejects wrong context only if loaded. */
+async function _assertPrecheckModelReady(
+  upstream: URL,
+  observeModel: (upstream?: URL) => Promise<InstalledModelMetadata>,
+): Promise<void> {
+  const observed = await observeModel(upstream);
+  if (observed.modelDigest !== EXPECTED_MODEL_DIGEST) {
+    throw new Error(
+      `L2 model digest mismatch: expected ${EXPECTED_MODEL_DIGEST}, got ${observed.modelDigest}.`,
+    );
+  }
+  if (
+    observed.activeContext !== undefined &&
+    observed.activeContext !== EXPECTED_ACTIVE_CONTEXT
+  ) {
+    throw new Error(
+      `L2 active context mismatch: expected ${EXPECTED_ACTIVE_CONTEXT}, got ${observed.activeContext}.`,
+    );
+  }
+}
+
+/** Verifies loaded Ollama digest and `131072` active context after probes. */
 async function _assertLoadedModelReady(
   upstream: URL,
-  observeModel: (upstream?: URL) => Promise<LoadedModelMetadata>,
+  observeModel: (upstream?: URL) => Promise<InstalledModelMetadata>,
 ): Promise<void> {
   const observed = await observeModel(upstream);
   if (observed.modelDigest !== EXPECTED_MODEL_DIGEST) {
@@ -801,12 +823,12 @@ async function _assertLoadedModelReady(
   }
   if (observed.activeContext !== EXPECTED_ACTIVE_CONTEXT) {
     throw new Error(
-      `L2 active context mismatch: expected ${EXPECTED_ACTIVE_CONTEXT}, got ${observed.activeContext}.`,
+      `L2 active context mismatch: expected ${EXPECTED_ACTIVE_CONTEXT}, got ${String(observed.activeContext)}.`,
     );
   }
 }
 
-/** Executes calibration with pre-check and post-calibration L2 controls. */
+/** Executes calibration with cold-safe pre-check and strict post-check. */
 async function _executeCalibrationWithChecks(
   options: Readonly<RunCalibrateCommandOptions>,
 ): Promise<Resource[]> {
@@ -814,9 +836,11 @@ async function _executeCalibrationWithChecks(
   const shouldObserve =
     deps.observeLoadedModel !== undefined ||
     (deps.calibrate === undefined && deps.runL2Controls === undefined);
-  const observeModel = deps.observeLoadedModel ?? observeLoadedModelMetadata;
   if (shouldObserve) {
-    await _assertLoadedModelReady(env.ollamaUpstream, observeModel);
+    await _assertPrecheckModelReady(
+      env.ollamaUpstream,
+      deps.observeLoadedModel ?? observeInstalledModelMetadata,
+    );
   }
   const controlOpts = {
     root: repoRoot,
@@ -840,8 +864,11 @@ async function _executeCalibrationWithChecks(
               ? await deps.runL2Controls(controlOpts)
               : undefined,
         });
-  if (deps.observeLoadedModel !== undefined) {
-    await _assertLoadedModelReady(env.ollamaUpstream, observeModel);
+  if (shouldObserve) {
+    await _assertLoadedModelReady(
+      env.ollamaUpstream,
+      deps.observeLoadedModel ?? observeLoadedModelMetadata,
+    );
   }
   return resources;
 }

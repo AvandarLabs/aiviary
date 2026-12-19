@@ -996,6 +996,8 @@ describe("stage offline runtime and verifier replay", () => {
     expect(prepText).toContain("uv python install");
     expect(prepText).toContain("uv-smevals");
     expect(prepText).toContain("uv-harbor");
+    expect(prepText).toContain("environments-v*");
+    expect(prepText).toContain("uv cache prune");
     expect(prepText).toContain("pnpm@${PNPM_VERSION}");
     expect(prepText).not.toContain("corepack");
     expect(prepText).not.toContain("/run/m2/verifier-replay/verifier/");

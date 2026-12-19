@@ -233,13 +233,17 @@ docker run --rm --platform "$PLATFORM" \
   sh -c 'set -eu; pip download --dest /out-wheels pytest==8.4.1 pytest-json-ctrf==0.3.5 pandas==2.3.3 pyarrow==22.0.0 >/dev/null'
 
 # 8. Warm offline uv tools (smevals@0.2.0 and harbor@0.30.0) in separate isolated
-#    caches without pulling models or archiving the host ambient uv cache.
+#    caches without pulling models, host ambient caches, or ephemeral venvs.
 mkdir -p "$TMP_STAGE/uv-smevals" "$TMP_STAGE/uv-harbor"
 chmod 0700 "$TMP_STAGE/uv-smevals" "$TMP_STAGE/uv-harbor"
 UV_CACHE_DIR="$TMP_STAGE/uv-smevals" uvx smevals@0.2.0 --version >/dev/null
-tar -cf "$INPUTS/uv-tools/smevals-0.2.0.tar" -C "$TMP_STAGE/uv-smevals" .
+rm -rf "$TMP_STAGE/uv-smevals"/environments-v*
+UV_CACHE_DIR="$TMP_STAGE/uv-smevals" uv cache prune --no-config -q >/dev/null
+COPYFILE_DISABLE=1 tar -cf "$INPUTS/uv-tools/smevals-0.2.0.tar" -C "$TMP_STAGE/uv-smevals" .
 UV_CACHE_DIR="$TMP_STAGE/uv-harbor" uvx harbor@0.30.0 --version >/dev/null
-tar -cf "$INPUTS/uv-tools/harbor-0.30.0.tar" -C "$TMP_STAGE/uv-harbor" .
+rm -rf "$TMP_STAGE/uv-harbor"/environments-v*
+UV_CACHE_DIR="$TMP_STAGE/uv-harbor" uv cache prune --no-config -q >/dev/null
+COPYFILE_DISABLE=1 tar -cf "$INPUTS/uv-tools/harbor-0.30.0.tar" -C "$TMP_STAGE/uv-harbor" .
 
 # 9. Record observed SHA-256 digests, replay-manifest.json, and resolved stage.v1.json.
 python3 -B - "$INPUTS" "$PLATFORM" "$DOCKER_CONTEXT" "$UV_TRIPLE" <<'PY'

@@ -1661,12 +1661,15 @@ export async function calibrate(
 
 export {
   assertExpectedLoadedModel,
+  assertExpectedModelPrecheck,
+  observeInstalledModelMetadata,
   observeLoadedModelMetadata,
   runLiveL2Controls,
   verifyObserveLogLocalRoutes,
 } from "./l2Controls.ts";
 export type {
   AssertExpectedLoadedModelOptions,
+  InstalledModelMetadata,
   LoadedModelMetadata,
   RunLiveL2ControlsOptions,
 } from "./l2Controls.ts";

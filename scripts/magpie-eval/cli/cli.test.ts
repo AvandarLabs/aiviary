@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   chmod,
   lstat,
@@ -1715,4 +1717,408 @@ describe("magpie-eval CLI commands and offline replay", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("allows cold Ollama (/api/ps initially empty) in calibrate and enforces post-calibration digest and 131072 context", async () => {
+    const pins = await _getPins();
+    const expectedDigest =
+      "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0";
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-cold-ollama-")),
+    );
+    const out = join(sandbox, "campaign");
+
+    const fakeCalibrate = async (targetOut: string): Promise<Resource[]> => {
+      const resources = _makeResources(pins);
+      const existing = await readEvidence(targetOut);
+      await saveEvidence({
+        out: targetOut,
+        kind: "resources",
+        value: resources,
+      });
+      await saveEvidence({
+        out: targetOut,
+        kind: "campaign",
+        value: {
+          ...existing.campaign,
+          calibrationId: HEX_C,
+          activeContext: 131072,
+          gates: { ...existing.campaign.gates, L2: "passed" },
+        },
+      });
+      return resources;
+    };
+
+    try {
+      await saveEvidence({
+        out,
+        kind: "campaign",
+        value: _makeCampaign(pins, {
+          L1: "passed",
+          L2: "pending",
+          L3: "pending",
+          L4: "pending",
+          L5: "pending",
+        }),
+      });
+
+      // 1. Cold Ollama pre-check (activeContext: undefined) allows calibration to run,
+      //    and post-calibration loaded 131072 succeeds!
+      let probeRan = false;
+      const okStreams = _captureStreams();
+      const okCode = await runEval(parseEvalArgs(["calibrate", "--out", out]), {
+        repoRoot: REPO_ROOT,
+        isInteractive: false,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        observeLoadedModel: async () => {
+          return probeRan
+            ? { modelDigest: expectedDigest, activeContext: 131072 }
+            : { modelDigest: expectedDigest, activeContext: undefined };
+        },
+        calibrate: async (targetOut) => {
+          probeRan = true;
+          return fakeCalibrate(targetOut);
+        },
+        ...okStreams,
+      });
+      expect(okCode, okStreams.stderr.join("")).toBe(0);
+      expect(probeRan).toBe(true);
+
+      // 2. Post-calibration still unloaded (activeContext: undefined) MUST reject!
+      const stillColdStreams = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["calibrate", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          observeLoadedModel: async () => {
+            return { modelDigest: expectedDigest, activeContext: undefined };
+          },
+          calibrate: fakeCalibrate,
+          ...stillColdStreams,
+        }),
+      ).toBe(1);
+      expect(stillColdStreams.stderr.join("")).toMatch(/active context/i);
+
+      // 3. Post-calibration mismatched context (32768) MUST reject!
+      let probeRanBadCtx = false;
+      const badPostCtxStreams = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["calibrate", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          observeLoadedModel: async () => {
+            return probeRanBadCtx
+              ? { modelDigest: expectedDigest, activeContext: 32768 }
+              : { modelDigest: expectedDigest, activeContext: undefined };
+          },
+          calibrate: async (targetOut) => {
+            probeRanBadCtx = true;
+            return fakeCalibrate(targetOut);
+          },
+          ...badPostCtxStreams,
+        }),
+      ).toBe(1);
+      expect(probeRanBadCtx).toBe(true);
+      expect(badPostCtxStreams.stderr.join("")).toMatch(/active context/i);
+
+      // 4. Cold Ollama with wrong /api/tags digest MUST fail early BEFORE calibrate runs!
+      let calCallsOnBadDigest = 0;
+      const badDigestStreams = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["calibrate", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          observeLoadedModel: async () => {
+            return { modelDigest: DIG_B, activeContext: undefined };
+          },
+          calibrate: async (targetOut) => {
+            calCallsOnBadDigest += 1;
+            return fakeCalibrate(targetOut);
+          },
+          ...badDigestStreams,
+        }),
+      ).toBe(1);
+      expect(calCallsOnBadDigest).toBe(0);
+      expect(badDigestStreams.stderr.join("")).toMatch(/digest/i);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("stages real uvx-populated uv-tools caches (pruned and unpruned) cleanly for uvx --offline while keeping strict tar-slip and workspace symlink safety", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-uv-tools-real-")),
+    );
+    const siteDir = join(sandbox, "pypi-site");
+    const pkgDir = join(siteDir, "simple", "magpietool");
+    const inputs = join(sandbox, "inputs");
+    const out = join(sandbox, "campaign");
+    const warmUnpruned = join(sandbox, "warm-unpruned");
+    const warmPruned = join(sandbox, "warm-pruned");
+    const emptyHome = join(sandbox, "empty-home");
+    const whlName = "magpietool-0.1.0-py3-none-any.whl";
+
+    await mkdir(pkgDir, { recursive: true, mode: 0o700 });
+    await mkdir(join(inputs, "uv-tools"), { recursive: true, mode: 0o700 });
+    await mkdir(join(inputs, "runtime"), { recursive: true, mode: 0o700 });
+    await mkdir(warmUnpruned, { recursive: true, mode: 0o700 });
+    await mkdir(warmPruned, { recursive: true, mode: 0o700 });
+    await mkdir(emptyHome, { recursive: true, mode: 0o700 });
+
+    // Build a real pure-Python wheel and serve it over a local PEP 503 simple index.
+    await execFileAsync("python3", [
+      "-c",
+      [
+        "import sys, zipfile",
+        "with zipfile.ZipFile(sys.argv[1], 'w') as zf:",
+        "  zf.writestr('magpietool/__init__.py', 'def main():\\n    print(\"magpietool 0.1.0\")\\n')",
+        "  zf.writestr('magpietool-0.1.0.dist-info/METADATA', 'Metadata-Version: 2.1\\nName: magpietool\\nVersion: 0.1.0\\n')",
+        "  zf.writestr('magpietool-0.1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')",
+        "  zf.writestr('magpietool-0.1.0.dist-info/entry_points.txt', '[console_scripts]\\nmagpietool = magpietool:main\\n')",
+        "  zf.writestr('magpietool-0.1.0.dist-info/RECORD', '')",
+      ].join("\n"),
+      join(pkgDir, whlName),
+    ]);
+    await writeFile(
+      join(pkgDir, "index.html"),
+      `<html><body><a href="${whlName}">${whlName}</a></body></html>\n`,
+    );
+
+    const pypiServer = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        const reqPath = (req.url ?? "/").split("?")[0] ?? "/";
+        const rel = reqPath.replace(/^\/+/, "");
+        const target =
+          rel === "simple/magpietool" || rel === "simple/magpietool/"
+            ? join(pkgDir, "index.html")
+            : rel === `simple/magpietool/${whlName}`
+              ? join(pkgDir, whlName)
+              : undefined;
+        if (target === undefined) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        readFile(target)
+          .then((bytes) => {
+            res.writeHead(200, {
+              "content-type": target.endsWith(".html")
+                ? "text/html"
+                : "application/octet-stream",
+            });
+            res.end(bytes);
+          })
+          .catch(() => {
+            res.writeHead(500);
+            res.end();
+          });
+      },
+    );
+    await new Promise<void>((resolveListen) => {
+      pypiServer.listen(0, "127.0.0.1", () => {
+        resolveListen();
+      });
+    });
+    const addr = pypiServer.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    const indexUrl = `http://127.0.0.1:${addr.port}/simple/`;
+
+    try {
+      const baseUvEnv = {
+        HOME: emptyHome,
+        PATH: process.env["PATH"] ?? EVAL_PATH,
+        UV_NO_CONFIG: "1",
+        UV_PYTHON_DOWNLOADS: "never",
+      };
+
+      // 1. Warm real uvx caches (unpruned in warmUnpruned, pruned in warmPruned like prepare.sh).
+      await execFileAsync(
+        "uvx",
+        ["--default-index", indexUrl, "magpietool@0.1.0"],
+        { env: { ...baseUvEnv, UV_CACHE_DIR: warmUnpruned } },
+      );
+      await execFileAsync(
+        "uvx",
+        ["--default-index", indexUrl, "magpietool@0.1.0"],
+        { env: { ...baseUvEnv, UV_CACHE_DIR: warmPruned } },
+      );
+      // Verify the unpruned cache genuinely contains an absolute archive-v0/*/bin/python symlink.
+      const { stdout: absLinksRaw } = await execFileAsync("python3", [
+        "-c",
+        [
+          "import os, sys",
+          "hits = []",
+          "for r, ds, fs in os.walk(sys.argv[1], followlinks=False):",
+          "  for n in ds + fs:",
+          "    p = os.path.join(r, n)",
+          "    if os.path.islink(p) and os.readlink(p).startswith('/'):",
+          "      hits.append(os.path.relpath(p, sys.argv[1]))",
+          "print('\\n'.join(hits))",
+        ].join("\n"),
+        warmUnpruned,
+      ]);
+      expect(absLinksRaw.trim()).toMatch(/^archive-v\d+\/[^/]+\/bin\/python/);
+
+      // Prune ephemeral environments-v* in warmPruned (matching prepare.sh).
+      await rm(join(warmPruned, "environments-v2"), {
+        recursive: true,
+        force: true,
+      });
+      await execFileAsync("uv", ["cache", "prune", "--no-config", "-q"], {
+        env: { ...baseUvEnv, UV_CACHE_DIR: warmPruned },
+      });
+
+      // Shut down the local index server so all subsequent invocations are strictly offline!
+      await new Promise<void>((resolveClose) => {
+        pypiServer.closeAllConnections();
+        pypiServer.close(() => {
+          resolveClose();
+        });
+      });
+
+      const smevalsTar = join(inputs, "uv-tools", "smevals-0.2.0.tar");
+      const harborTar = join(inputs, "uv-tools", "harbor-0.30.0.tar");
+      await execFileAsync("tar", ["-cf", smevalsTar, "-C", warmUnpruned, "."], {
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+      });
+      await execFileAsync("tar", ["-cf", harborTar, "-C", warmPruned, "."], {
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+      });
+      // Delete warm staging directories before staging & offline runs (matching prepare.sh trap).
+      await rm(warmUnpruned, { recursive: true, force: true });
+      await rm(warmPruned, { recursive: true, force: true });
+
+      const expectedArchiveSha256 = {
+        "uv-tools/smevals-0.2.0.tar": sha256Hex(await readFile(smevalsTar)),
+        "uv-tools/harbor-0.30.0.tar": sha256Hex(await readFile(harborTar)),
+      };
+
+      // 2. Both unpruned and pruned real uvx tarballs MUST stage cleanly!
+      await preparePrivateSiblingStagedCache({
+        canonicalInputs: inputs,
+        canonicalOut: out,
+        runId: "run-uvreal1",
+        expectedArchiveSha256,
+      });
+
+      const stagedDir = join(resolveSiblingRuntimeDir(out), "staged");
+      const unprunedCacheDir = join(stagedDir, "uv-tools", "smevals-cache");
+      const prunedCacheDir = join(stagedDir, "uv-tools", "harbor-cache");
+
+      // 3. Both extracted sibling caches MUST run `uvx --offline` against the dead index URL!
+      const offlineUnpruned = await execFileAsync(
+        "uvx",
+        ["--offline", "--default-index", indexUrl, "magpietool@0.1.0"],
+        {
+          env: {
+            ...baseUvEnv,
+            UV_OFFLINE: "1",
+            UV_CACHE_DIR: unprunedCacheDir,
+          },
+        },
+      );
+      expect(offlineUnpruned.stdout.trim()).toBe("magpietool 0.1.0");
+
+      const offlinePruned = await execFileAsync(
+        "uvx",
+        ["--offline", "--default-index", indexUrl, "magpietool@0.1.0"],
+        {
+          env: {
+            ...baseUvEnv,
+            UV_OFFLINE: "1",
+            UV_CACHE_DIR: prunedCacheDir,
+          },
+        },
+      );
+      expect(offlinePruned.stdout.trim()).toBe("magpietool 0.1.0");
+
+      // 4. Container-mounted runtime/workspace.tar.gz MUST STILL reject even archive-v0/*/bin/python absolute symlinks!
+      const wsTar = join(inputs, "runtime", "workspace.tar.gz");
+      await execFileAsync("python3", [
+        "-c",
+        [
+          "import sys, tarfile",
+          "with tarfile.open(sys.argv[1], 'w:gz') as tf:",
+          "  info = tarfile.TarInfo('archive-v0/abc123/bin/python')",
+          "  info.type = tarfile.SYMTYPE",
+          "  info.linkname = '/usr/bin/python3'",
+          "  tf.addfile(info)",
+        ].join("\n"),
+        wsTar,
+      ]);
+      await expect(
+        preparePrivateSiblingStagedCache({
+          canonicalInputs: inputs,
+          canonicalOut: out,
+          runId: "run-uvreal1",
+          expectedArchiveSha256: {
+            ...expectedArchiveSha256,
+            "runtime/workspace.tar.gz": sha256Hex(await readFile(wsTar)),
+          },
+        }),
+      ).rejects.toThrow(/unsafe symlink|escape/i);
+      await rm(wsTar, { force: true });
+
+      // 5. uv-tools/*.tar MUST STILL reject unsafe symlinks and tar-slip writes through symlinks!
+      const badUvCases: ReadonlyArray<readonly [string, string]> = [
+        [
+          "non-python target",
+          "i=tarfile.TarInfo('archive-v0/id1/bin/python'); i.type=tarfile.SYMTYPE; i.linkname='/etc/passwd'; tf.addfile(i)",
+        ],
+        [
+          "dotdot in absolute target",
+          "i=tarfile.TarInfo('archive-v0/id1/bin/python'); i.type=tarfile.SYMTYPE; i.linkname='/usr/bin/../etc/python3'; tf.addfile(i)",
+        ],
+        [
+          "disallowed member location",
+          "i=tarfile.TarInfo('wheels-v8/evil'); i.type=tarfile.SYMTYPE; i.linkname='/usr/bin/python3'; tf.addfile(i)",
+        ],
+        [
+          "write through allowed python symlink",
+          "import io; i=tarfile.TarInfo('archive-v0/id1/bin/python'); i.type=tarfile.SYMTYPE; i.linkname='/usr/bin/python3'; tf.addfile(i); f=tarfile.TarInfo('archive-v0/id1/bin/python/pwn'); f.size=3; tf.addfile(f, io.BytesIO(b'pwn'))",
+        ],
+        [
+          "overwrite allowed python symlink",
+          "import io; i=tarfile.TarInfo('archive-v0/id1/bin/python'); i.type=tarfile.SYMTYPE; i.linkname='/usr/bin/python3'; tf.addfile(i); f=tarfile.TarInfo('archive-v0/id1/bin/python'); f.size=3; tf.addfile(f, io.BytesIO(b'pwn'))",
+        ],
+        [
+          "relative escape symlink",
+          "i=tarfile.TarInfo('archive-v0/id1/link'); i.type=tarfile.SYMTYPE; i.linkname='../../../outside'; tf.addfile(i)",
+        ],
+      ];
+      await badUvCases.reduce(async (previous, [_name, snippet]) => {
+        await previous;
+        await execFileAsync("python3", [
+          "-c",
+          `import sys, tarfile\nwith tarfile.open(sys.argv[1], 'w') as tf:\n  ${snippet}\n`,
+          smevalsTar,
+        ]);
+        await expect(
+          preparePrivateSiblingStagedCache({
+            canonicalInputs: inputs,
+            canonicalOut: out,
+            runId: "run-uvreal1",
+            expectedArchiveSha256: {
+              ...expectedArchiveSha256,
+              "uv-tools/smevals-0.2.0.tar": sha256Hex(
+                await readFile(smevalsTar),
+              ),
+            },
+          }),
+        ).rejects.toThrow(/symlink|unsafe|escape|travers/i);
+      }, Promise.resolve());
+    } finally {
+      await new Promise<void>((resolveClose) => {
+        pypiServer.closeAllConnections();
+        pypiServer.close(() => {
+          resolveClose();
+        });
+      }).catch(() => {});
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

@@ -90,6 +90,12 @@ export type LoadedModelMetadata = {
   activeContext: number;
 };
 
+/** Observed installed Ollama model digest and optional loaded active context. */
+export type InstalledModelMetadata = {
+  modelDigest: string;
+  activeContext?: number;
+};
+
 /** Options accepted by `assertExpectedLoadedModel`. */
 export type AssertExpectedLoadedModelOptions = {
   upstream?: URL;
@@ -215,15 +221,16 @@ async function _fetchPinnedOllamaList(
 }
 
 /**
- * Observes the pinned model digest and loaded active context length from local
- * Ollama `/api/tags` and `/api/ps`.
+ * Observes the installed pinned model digest from `/api/tags` and, when the
+ * model is currently loaded in `/api/ps`, its active `context_length` (after
+ * checking `/api/ps` digest agreement).
  *
  * @param upstream Local Ollama origin URL.
- * @returns Normalized `modelDigest` and loaded `activeContext`.
+ * @returns Normalized `modelDigest` and optional loaded `activeContext`.
  */
-export async function observeLoadedModelMetadata(
+export async function observeInstalledModelMetadata(
   upstream: URL = DEFAULT_UPSTREAM,
-): Promise<LoadedModelMetadata> {
+): Promise<InstalledModelMetadata> {
   const pinned = await resolveLocalUpstream(upstream);
   const host = pinned.family === 6 ? `[${pinned.address}]` : pinned.address;
   const baseUrl = `http://${host}:${pinned.port}`;
@@ -234,32 +241,80 @@ export async function observeLoadedModelMetadata(
   const tagEntry = tags.models.find((item) => {
     return _matchesPinnedModel(item.name);
   });
-  const psEntry = ps.models.find((item) => {
-    return _matchesPinnedModel(item.name);
-  });
   if (tagEntry === undefined || tagEntry.digest === undefined) {
     throw new Error(
       `Pinned local model ${PINNED_MODEL_ID} digest missing from Ollama /api/tags.`,
     );
   }
-  if (psEntry === undefined || psEntry.context_length === undefined) {
-    throw new Error(
-      `Pinned local model ${PINNED_MODEL_ID} is not loaded with active context_length in Ollama /api/ps.`,
-    );
-  }
   const tagDigest = _normalizeModelDigest(tagEntry.digest);
-  if (psEntry.digest !== undefined) {
+  const psEntry = ps.models.find((item) => {
+    return _matchesPinnedModel(item.name);
+  });
+  if (psEntry?.digest !== undefined) {
     const psDigest = _normalizeModelDigest(psEntry.digest);
     if (psDigest !== tagDigest) {
       throw new Error("Ollama /api/ps digest disagrees with /api/tags digest.");
     }
   }
-  return { modelDigest: tagDigest, activeContext: psEntry.context_length };
+  return { modelDigest: tagDigest, activeContext: psEntry?.context_length };
+}
+
+/**
+ * Observes the pinned model digest and loaded active context length from local
+ * Ollama `/api/tags` and `/api/ps`.
+ *
+ * @param upstream Local Ollama origin URL.
+ * @returns Normalized `modelDigest` and loaded `activeContext`.
+ */
+export async function observeLoadedModelMetadata(
+  upstream: URL = DEFAULT_UPSTREAM,
+): Promise<LoadedModelMetadata> {
+  const installed = await observeInstalledModelMetadata(upstream);
+  if (installed.activeContext === undefined) {
+    throw new Error(
+      `Pinned local model ${PINNED_MODEL_ID} is not loaded with active context_length in Ollama /api/ps.`,
+    );
+  }
+  return {
+    modelDigest: installed.modelDigest,
+    activeContext: installed.activeContext,
+  };
+}
+
+/**
+ * Pre-checks installed local Ollama model digest via `/api/tags` and fails
+ * early on active context mismatch only if `/api/ps` already lists the model.
+ *
+ * @param options Optional upstream URL and expected digest/context pins.
+ * @returns Observed `InstalledModelMetadata` (allowing cold `/api/ps`).
+ */
+export async function assertExpectedModelPrecheck(
+  options: Readonly<AssertExpectedLoadedModelOptions> = {},
+): Promise<InstalledModelMetadata> {
+  const expectedDigest =
+    options.expectedModelDigest ?? DEFAULT_EXPECTED_MODEL_DIGEST;
+  const expectedContext =
+    options.expectedActiveContext ?? DEFAULT_EXPECTED_ACTIVE_CONTEXT;
+  const observed = await observeInstalledModelMetadata(options.upstream);
+  if (observed.modelDigest !== expectedDigest) {
+    throw new Error(
+      `L2 model digest mismatch: expected ${expectedDigest}, got ${observed.modelDigest}.`,
+    );
+  }
+  if (
+    observed.activeContext !== undefined &&
+    observed.activeContext !== expectedContext
+  ) {
+    throw new Error(
+      `L2 active context mismatch: expected ${expectedContext}, got ${observed.activeContext}.`,
+    );
+  }
+  return observed;
 }
 
 /**
  * Verifies local Ollama has the exact expected model digest and active context
- * loaded before or after live calibration probes.
+ * loaded after live calibration probes.
  *
  * @param options Optional upstream URL and expected digest/context pins.
  * @returns Verified `LoadedModelMetadata`.
@@ -776,10 +831,11 @@ function _buildL2ControlVerification(
 
 /**
  * Executes live L2 calibration controls strictly excluded from scored rows:
- * pre-checks pinned model digest and `131072` active context before live
- * probes, enforces local-only routes via `observe.jsonl`, verifies disposable
- * edit/tool calls on both arms and on-disk `vcc_recall` on `magpie-legacy`,
- * and re-verifies pinned model digest and active context after probing.
+ * pre-checks installed `/api/tags` digest (rejecting mismatched `/api/ps` only
+ * when already loaded, allowing cold Ollama before probes), enforces local-only
+ * routes via `observe.jsonl`, verifies disposable edit/tool calls on both arms
+ * and on-disk `vcc_recall` on `magpie-legacy`, and enforces mandatory `/api/ps`
+ * residency with exact model digest and `131072` active context after probing.
  *
  * @param options Optional repo root, upstream URL, PATH, and resource limits.
  * @returns Observed `L2ControlVerification` for `calibrate()`.
@@ -797,7 +853,7 @@ export async function runLiveL2Controls(
     maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
   };
   await resolveLocalUpstream(upstream);
-  await assertExpectedLoadedModel({
+  await assertExpectedModelPrecheck({
     upstream,
     expectedModelDigest: options.expectedModelDigest,
     expectedActiveContext: options.expectedActiveContext,
@@ -812,6 +868,10 @@ export async function runLiveL2Controls(
     arm: "magpie-legacy",
     prompt: LEGACY_EDIT_AND_RECALL_PROMPT,
   });
-  const metadata = await observeLoadedModelMetadata(upstream);
+  const metadata = await assertExpectedLoadedModel({
+    upstream,
+    expectedModelDigest: options.expectedModelDigest,
+    expectedActiveContext: options.expectedActiveContext,
+  });
   return _buildL2ControlVerification(bare, legacy, metadata);
 }

@@ -18,6 +18,11 @@ import {
   EVAL_CWD,
   EVAL_HOME_DIR,
 } from "../barePi/barePi.ts";
+import {
+  computeCampaignCleanInputHashes,
+  computeCampaignSourceHashes,
+} from "../campaign/recovery.ts";
+import { parseEvalArgs, parseEvalEnv, runEval } from "../cli/cli.ts";
 import { readEvidence, saveEvidence } from "../evidence/evidence.ts";
 import {
   CALIBRATION_PROBE_LABELS,
@@ -898,6 +903,329 @@ describe("ordered prompt and tool overhead calibration", () => {
       });
     }
   }, 60_000);
+
+  it("allows cold Ollama (/api/ps initially empty) before probes and enforces post-probe /api/ps digest and 131072 context", async () => {
+    const manifest = await loadCalibrationManifest(REPO_ROOT);
+    let isLoaded = false;
+    let tagsDigest = EXPECTED_MODEL_DIGEST.slice("sha256:".length);
+    let psDigest = EXPECTED_MODEL_DIGEST.slice("sha256:".length);
+    let psContextLength: number = EXPECTED_ACTIVE_CONTEXT;
+    let stayColdAfterChat = false;
+    let coldPsChecksBeforeChat = 0;
+    let chatRequestCount = 0;
+
+    const upstream = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        req.on("end", () => {
+          if (req.url === "/api/tags") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [
+                  {
+                    name: "inkling-2-mini-128k:latest",
+                    digest: tagsDigest,
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          if (req.url === "/api/ps") {
+            if (!isLoaded && chatRequestCount === 0) {
+              coldPsChecksBeforeChat += 1;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: isLoaded
+                  ? [
+                      {
+                        name: "inkling-2-mini-128k:latest",
+                        digest: psDigest,
+                        context_length: psContextLength,
+                      },
+                    ]
+                  : [],
+              }),
+            );
+            return;
+          }
+          chatRequestCount += 1;
+          if (!stayColdAfterChat) {
+            isLoaded = true;
+          }
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            messages: Array<{ role: string; content?: unknown }>;
+            tools?: Array<{ function?: { name?: string } }>;
+          };
+          const userMsg = JSON.stringify(body.messages[1]?.content ?? "");
+          const hasVcc = (body.tools ?? []).some((tool) => {
+            return tool.function?.name === "vcc_recall";
+          });
+          const toolResults = body.messages.filter((msg) => {
+            return msg.role === "tool";
+          }).length;
+          const sendSse = (
+            delta: Record<string, unknown>,
+            finishReason: string,
+            promptTokens: number,
+            completionTokens: number,
+          ): void => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [{ index: 0, delta, finish_reason: null }],
+              })}\n\n`,
+            );
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+                usage: {
+                  prompt_tokens: promptTokens,
+                  completion_tokens: completionTokens,
+                },
+              })}\n\n`,
+            );
+            res.end("data: [DONE]\n\n");
+          };
+          if (!userMsg.includes("note.txt")) {
+            const sysMsg = JSON.stringify(body.messages[0]?.content ?? "");
+            const promptTokens = hasVcc
+              ? sysMsg.includes("<addendum>")
+                ? 30
+                : 25
+              : 20;
+            sendSse(
+              { role: "assistant", content: "OK" },
+              "stop",
+              promptTokens,
+              1,
+            );
+            return;
+          }
+          if (toolResults === 0) {
+            sendSse(
+              {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_edit_cold",
+                    type: "function",
+                    function: {
+                      name: "edit",
+                      arguments: JSON.stringify({
+                        path: "note.txt",
+                        edits: [
+                          { oldText: "STATUS=PENDING", newText: "STATUS=DONE" },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+              "tool_calls",
+              40,
+              15,
+            );
+            return;
+          }
+          if (hasVcc && toolResults === 1) {
+            sendSse(
+              {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_recall_cold",
+                    type: "function",
+                    function: {
+                      name: "vcc_recall",
+                      arguments: JSON.stringify({ mode: "touched" }),
+                    },
+                  },
+                ],
+              },
+              "tool_calls",
+              55,
+              12,
+            );
+            return;
+          }
+          sendSse({ role: "assistant", content: "OK" }, "stop", 70, 4);
+        });
+      },
+    );
+    await new Promise<void>((resolvePromise) => {
+      upstream.listen(0, "127.0.0.1", () => {
+        resolvePromise();
+      });
+    });
+    const addr = upstream.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    const upstreamUrl = new URL(`http://127.0.0.1:${addr.port}`);
+    try {
+      // 1. Cold Ollama (/api/ps = []) with matching /api/tags digest loads on probe and passes.
+      const observed = await runLiveL2Controls({
+        root: REPO_ROOT,
+        upstream: upstreamUrl,
+        path: process.env["PATH"],
+      });
+      expect(coldPsChecksBeforeChat).toBeGreaterThanOrEqual(1);
+      expect(isLoaded).toBe(true);
+      expect(observed.modelDigest).toBe(EXPECTED_MODEL_DIGEST);
+      expect(observed.activeContext).toBe(EXPECTED_ACTIVE_CONTEXT);
+      expect(() => {
+        verifyL2Controls(observed, manifest);
+      }).not.toThrow();
+
+      // 2. Cold Ollama with mismatched /api/tags digest fails EARLY with zero chat calls.
+      isLoaded = false;
+      tagsDigest = "f".repeat(64);
+      const chatsBeforeBadTags = chatRequestCount;
+      await expect(
+        runLiveL2Controls({
+          root: REPO_ROOT,
+          upstream: upstreamUrl,
+          path: process.env["PATH"],
+        }),
+      ).rejects.toThrow(/digest/i);
+      expect(chatRequestCount).toBe(chatsBeforeBadTags);
+      tagsDigest = EXPECTED_MODEL_DIGEST.slice("sha256:".length);
+
+      // 3. Cold Ollama that loads with wrong active context (32768) rejects AFTER probes.
+      isLoaded = false;
+      psContextLength = 32768;
+      await expect(
+        runLiveL2Controls({
+          root: REPO_ROOT,
+          upstream: upstreamUrl,
+          path: process.env["PATH"],
+        }),
+      ).rejects.toThrow(/active context/i);
+      psContextLength = EXPECTED_ACTIVE_CONTEXT;
+
+      // 4. Cold Ollama that loads with mismatched /api/ps digest rejects AFTER probes.
+      isLoaded = false;
+      psDigest = "e".repeat(64);
+      await expect(
+        runLiveL2Controls({
+          root: REPO_ROOT,
+          upstream: upstreamUrl,
+          path: process.env["PATH"],
+        }),
+      ).rejects.toThrow(/digest/i);
+      psDigest = EXPECTED_MODEL_DIGEST.slice("sha256:".length);
+
+      // 5. Cold Ollama that remains unloaded (/api/ps = []) after probes rejects.
+      isLoaded = false;
+      stayColdAfterChat = true;
+      await expect(
+        runLiveL2Controls({
+          root: REPO_ROOT,
+          upstream: upstreamUrl,
+          path: process.env["PATH"],
+        }),
+      ).rejects.toThrow(/not loaded|\/api\/ps/i);
+
+      // 6. Full production `runEval(["calibrate", ...])` path succeeds on cold Ollama
+      //    (/api/ps initially [] -> loads with 131072 during probes) and rejects
+      //    mismatched post-calibration context without promoting gates.L2.
+      stayColdAfterChat = false;
+      isLoaded = false;
+      psContextLength = EXPECTED_ACTIVE_CONTEXT;
+      psDigest = EXPECTED_MODEL_DIGEST.slice("sha256:".length);
+      tagsDigest = EXPECTED_MODEL_DIGEST.slice("sha256:".length);
+      coldPsChecksBeforeChat = 0;
+      chatRequestCount = 0;
+      const [cleanInputHashes, sourceHashes] = await Promise.all([
+        computeCampaignCleanInputHashes(REPO_ROOT),
+        computeCampaignSourceHashes(REPO_ROOT),
+      ]);
+      const baseCampaign = {
+        ..._makeCampaign(manifest.commonId),
+        cleanInputHashes,
+        sourceHashes,
+      };
+      const coldCliOut = join(probeRoot, "campaign-cli-cold-ok");
+      await saveEvidence({
+        out: coldCliOut,
+        kind: "campaign",
+        value: baseCampaign,
+      });
+      const coldEnv = parseEvalEnv({
+        MAGPIE_OLLAMA_UPSTREAM: upstreamUrl.origin,
+        PATH: process.env["PATH"],
+      });
+      const cliOkStderr: string[] = [];
+      const cliOkCode = await runEval(
+        parseEvalArgs(["calibrate", "--out", coldCliOut]),
+        {
+          repoRoot: REPO_ROOT,
+          env: coldEnv,
+          isInteractive: false,
+          verifyRepoBaseline: async () => {
+            return { commonId: manifest.commonId };
+          },
+          writeStdout: () => {},
+          writeStderr: (text) => {
+            cliOkStderr.push(text);
+          },
+        },
+      );
+      expect(cliOkCode, cliOkStderr.join("")).toBe(0);
+      expect(coldPsChecksBeforeChat).toBeGreaterThanOrEqual(1);
+      expect(isLoaded).toBe(true);
+      const afterCliOk = await readEvidence(coldCliOut);
+      expect(afterCliOk.campaign.gates.L2).toBe("passed");
+      expect(afterCliOk.campaign.activeContext).toBe(EXPECTED_ACTIVE_CONTEXT);
+
+      // Mismatched post-calibration context fails without promoting gates.L2.
+      const coldCliBadOut = join(probeRoot, "campaign-cli-cold-bad");
+      await saveEvidence({
+        out: coldCliBadOut,
+        kind: "campaign",
+        value: baseCampaign,
+      });
+      isLoaded = false;
+      psContextLength = 32768;
+      const cliBadStderr: string[] = [];
+      const cliBadCode = await runEval(
+        parseEvalArgs(["calibrate", "--out", coldCliBadOut]),
+        {
+          repoRoot: REPO_ROOT,
+          env: coldEnv,
+          isInteractive: false,
+          verifyRepoBaseline: async () => {
+            return { commonId: manifest.commonId };
+          },
+          writeStdout: () => {},
+          writeStderr: (text) => {
+            cliBadStderr.push(text);
+          },
+        },
+      );
+      expect(cliBadCode).toBe(1);
+      expect(cliBadStderr.join("")).toMatch(/active context/i);
+      expect((await readEvidence(coldCliBadOut)).campaign.gates.L2).toBe(
+        "pending",
+      );
+    } finally {
+      await new Promise<void>((resolvePromise) => {
+        upstream.closeAllConnections();
+        upstream.close(() => {
+          resolvePromise();
+        });
+      });
+    }
+  }, 120_000);
 
   it("detects blocked outbound connections, enforces child exit/timeout/stdout caps, and runs collectL2Controls after calibration probes", async () => {
     // 1. Direct observe.jsonl route verification checks.

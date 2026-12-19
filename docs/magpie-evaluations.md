@@ -348,8 +348,9 @@ from strictly offline L1 verification:
   verifies the tarball SHA-256 without walking pnpm `node_modules` symlinks),
   inner and supervisor images (recording `raw.Id` consistently across
   `docker image load` and normalizing `parseDockerImageInspectJson` to `Id`
-  whether `RepoDigests` is populated or empty), isolated offline uv tool caches (`smevals@0.2.0`,
-  `harbor@0.30.0`), and grading-only verifier assets (filtering virtual apt
+  whether `RepoDigests` is populated or empty), isolated offline uv tool caches
+  (`smevals@0.2.0`, `harbor@0.30.0`, pruning ephemeral `environments-v*` venvs
+  with `uv cache prune` before archiving), and grading-only verifier assets (filtering virtual apt
   packages via `apt-cache` and packaging standalone Python `3.13` via
   `uv python install`) without mounting developer checkouts, personal homes,
   Docker sockets, solutions, or hidden inputs into worker mounts. The
@@ -633,26 +634,33 @@ pnpm magpie-eval report --out "$campaign" [--verbose]
 "passed"` is persisted, copying verified assets indexed solely by logical IDs
   (`tasks/<id>`, `verifier`, `runtime`, `uv-tools`), verifying copied archive
   SHA-256 digests and inspecting tar entries via `tar -tf`/`-tvf` against
-  absolute paths, `..` traversal, and symlink escapes before extracting
-  `runtime/workspace.tar.gz` and `uv-tools/*.tar` with `--no-same-owner`,
-  masking container-readable permissions (`0755` dirs/executables, `0644` files)
-  on container-mounted trees (`runtime`, `tasks`, `verifier`) while keeping
-  private evidence and sibling runtime root `0700`/`0600`, and running
-  `assertNoLeakedBytes` against both host roots before atomic swap. `smoke` and
-  `run` call `verifyPrivateSiblingStagedCache()` at preflight to validate
+  absolute paths, `..` traversal, symlink overwrites/traversals, and symlink
+  escapes (enforcing strict relative-only symlinks on container-mounted
+  `runtime/workspace.tar.gz`, while permitting only normalized host Python
+  interpreter symlinks at `archive-v*/<id>/bin/python*` inside private `0700`
+  host `uv-tools/*.tar` caches) before extracting `runtime/workspace.tar.gz` and
+  `uv-tools/*.tar` with `--no-same-owner`, masking container-readable
+  permissions (`0755` dirs/executables, `0644` files) on container-mounted trees
+  (`runtime`, `tasks`, `verifier`) while keeping private evidence and sibling
+  runtime root `0700`/`0600`, and running `assertNoLeakedBytes` against both
+  host roots before atomic swap. `smoke` and `run` call
+  `verifyPrivateSiblingStagedCache()` at preflight to validate
   `cache-manifest.json` (`runId`, leak scan, and every entry hash) before
   dispatching any slot.
 - **Live L2 calibration wiring (`calibrate`, `runLiveL2Controls`):** Pre-checks
-  the pinned model digest and loaded `131072` `context_length` via `/api/tags`
-  and `/api/ps` before spending live probes, runs `calibrate()`'s 8 ordered
-  steps plus unmodified legacy equivalence, then runs `runLiveL2Controls()`
-  (attaching `observe.mjs` unconditionally and parsing `observe.jsonl` with Zod
-  to prove zero blocked outbound connections, bounding child runtime and stdout
-  size, requiring `exitCode === 0` and `coverage === "complete"`, validating pi
-  JSONL events with Zod, verifying real disposable edit/tool calls on
-  unmodified `bare-pi` and `magpie-legacy` plus on-disk `vcc_recall`, and
-  re-verifying the pinned model digest and loaded `131072` `context_length`
-  after calibration), verifies persisted `gates.L2 === "passed"` and
+  the installed pinned model digest via `/api/tags` (always available on a cold
+  Ollama server) and fails early on digest or `context_length` mismatch only if
+  `/api/ps` already lists the model as loaded without rejecting a cold/empty
+  `/api/ps`, runs `calibrate()`'s 8 ordered steps plus unmodified legacy
+  equivalence, then runs `runLiveL2Controls()` (attaching `observe.mjs`
+  unconditionally and parsing `observe.jsonl` with Zod to prove zero blocked
+  outbound connections, bounding child runtime and stdout size, requiring
+  `exitCode === 0` and `coverage === "complete"`, validating pi JSONL events
+  with Zod, verifying real disposable edit/tool calls on unmodified `bare-pi`
+  and `magpie-legacy` plus on-disk `vcc_recall`, and enforcing mandatory
+  post-probe `/api/ps` residency with exact pinned model digest and `131072`
+  active `context_length`), re-verifies loaded `/api/ps` residency and `131072`
+  context after calibration, verifies persisted `gates.L2 === "passed"` and
   `activeContext === 131072`, and exits `1` if L2 did not pass.
 - **Logical path expansion:** Persisted records and reproduction templates use
   only `$INPUTS`, `$SCRATCH`, and `$CAMPAIGN`, expanded at runtime via

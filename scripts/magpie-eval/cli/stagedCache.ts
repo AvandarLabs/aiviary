@@ -41,6 +41,9 @@ const FILE_BATCH_CONCURRENCY = 16;
 const DIR_BATCH_CONCURRENCY = 4;
 const TAR_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const ALLOWED_TAR_ENTRY_TYPES = new Set(["-", "d", "l", "h"]);
+const UV_ARCHIVE_PYTHON_MEMBER_RE =
+  /^archive-v\d+\/[^/]+\/bin\/python(?:\d+(?:\.\d+)*t?)?$/;
+const PYTHON_BIN_NAME_RE = /^python(?:\d+(?:\.\d+)*t?)?$/;
 
 const UV_TOOL_EXTRACTIONS: ReadonlyArray<readonly [string, string]> = [
   ["smevals-0.2.0.tar", "smevals-cache"],
@@ -150,6 +153,49 @@ type VerifiedArchiveExtractOptions = {
   gzip: boolean;
   entries: Readonly<CacheEntryMap>;
   expectedArchiveSha256?: Readonly<Record<string, string>>;
+};
+
+type SafeSymlinkOptions = {
+  memberNormalized: string;
+  linkTarget: string;
+  label: string;
+  allowHostUvPythonSymlinks: boolean;
+};
+
+type ValidateVerboseTarEntryOptions = {
+  rawMember: string;
+  verboseLine: string;
+  symlinkPaths: Set<string>;
+  label: string;
+  allowHostUvPythonSymlinks: boolean;
+};
+
+type ExtractTarLinkTargetOptions = {
+  verboseLine: string;
+  marker: string;
+  kind: "symlink" | "hardlink";
+  label: string;
+};
+
+type InspectTarArchiveOptions = {
+  archivePath: string;
+  gzip: boolean;
+  label: string;
+  allowHostUvPythonSymlinks: boolean;
+};
+
+type HardenExtractedTreeOptions = {
+  dirPath: string;
+  relPosix: string;
+  maskContainerReadable: boolean;
+  allowHostUvPythonSymlinks: boolean;
+  label: string;
+};
+
+type ArchiveExtractPolicy = {
+  destMode: number;
+  maskContainerReadable: boolean;
+  allowHostUvPythonSymlinks: boolean;
 };
 
 /** Extracts an errno code from an unknown filesystem error. */
@@ -370,19 +416,42 @@ function _normalizeSafeArchiveMember(rawPath: string, label: string): string {
   return cleaned.join("/");
 }
 
-/** Rejects a symlink target that is absolute or escapes the archive root. */
-function _assertSafeSymlinkTarget(
+/** Returns true iff a uv-tools symlink targets a normalized Python binary. */
+function _isAllowedHostUvPythonSymlink(
   memberNormalized: string,
   linkTarget: string,
-  label: string,
-): void {
+): boolean {
+  if (!UV_ARCHIVE_PYTHON_MEMBER_RE.test(memberNormalized)) {
+    return false;
+  }
+  if (!linkTarget.startsWith("/") || linkTarget.endsWith("/")) {
+    return false;
+  }
+  if (posix.normalize(linkTarget) !== linkTarget) {
+    return false;
+  }
+  return PYTHON_BIN_NAME_RE.test(posix.basename(linkTarget));
+}
+
+/** Rejects unsafe symlink targets; allows scoped uv host Python links only. */
+function _assertSafeSymlinkTarget(options: Readonly<SafeSymlinkOptions>): void {
+  const { memberNormalized, linkTarget, label, allowHostUvPythonSymlinks } =
+    options;
   if (
     linkTarget === "" ||
     linkTarget.includes("\0") ||
     linkTarget.includes("\r") ||
-    linkTarget.includes("\\") ||
-    linkTarget.startsWith("/")
+    linkTarget.includes("\\")
   ) {
+    throw new Error(`Refusing unsafe symlink escape in ${label}.`);
+  }
+  if (linkTarget.startsWith("/")) {
+    if (
+      allowHostUvPythonSymlinks &&
+      _isAllowedHostUvPythonSymlink(memberNormalized, linkTarget)
+    ) {
+      return;
+    }
     throw new Error(`Refusing unsafe symlink escape in ${label}.`);
   }
   const parentDir =
@@ -397,12 +466,15 @@ function _assertSafeSymlinkTarget(
   }
 }
 
-/** Checks that no ancestor directory of `normalized` is a prior symlink. */
+/** Checks that `normalized` neither overwrites nor traverses a prior symlink. */
 function _assertNoSymlinkAncestor(
   normalized: string,
   symlinkPaths: ReadonlySet<string>,
   label: string,
 ): void {
+  if (symlinkPaths.has(normalized)) {
+    throw new Error(`Refusing archive member overwriting symlink in ${label}.`);
+  }
   const parts = normalized.split("/");
   parts.slice(0, -1).forEach((_segment, index) => {
     const prefix = parts.slice(0, index + 1).join("/");
@@ -414,13 +486,24 @@ function _assertNoSymlinkAncestor(
   });
 }
 
+/** Extracts a symlink or hardlink target from one `tar -tvf` entry line. */
+function _extractTarLinkTarget(
+  options: Readonly<ExtractTarLinkTargetOptions>,
+): string {
+  const markerIndex = options.verboseLine.indexOf(options.marker);
+  if (markerIndex === -1) {
+    throw new Error(
+      `Unable to verify ${options.kind} target in ${options.label}.`,
+    );
+  }
+  return options.verboseLine.slice(markerIndex + options.marker.length);
+}
+
 /** Validates one `tar -tvf` entry line against its corresponding `-tf` path. */
 function _validateVerboseTarEntry(
-  rawMember: string,
-  verboseLine: string,
-  symlinkPaths: Set<string>,
-  label: string,
+  options: Readonly<ValidateVerboseTarEntryOptions>,
 ): void {
+  const { rawMember, verboseLine, symlinkPaths, label } = options;
   const normalized = _normalizeSafeArchiveMember(rawMember, label);
   const entryType = verboseLine.charAt(0);
   if (!ALLOWED_TAR_ENTRY_TYPES.has(entryType)) {
@@ -430,42 +513,48 @@ function _validateVerboseTarEntry(
     _assertNoSymlinkAncestor(normalized, symlinkPaths, label);
   }
   if (entryType === "l") {
-    const marker = `${rawMember} -> `;
-    const markerIndex = verboseLine.indexOf(marker);
-    if (markerIndex === -1) {
-      throw new Error(`Unable to verify symlink target in ${label}.`);
-    }
-    const target = verboseLine.slice(markerIndex + marker.length);
-    _assertSafeSymlinkTarget(normalized, target, label);
+    const linkTarget = _extractTarLinkTarget({
+      verboseLine,
+      marker: `${rawMember} -> `,
+      kind: "symlink",
+      label,
+    });
+    _assertSafeSymlinkTarget({
+      memberNormalized: normalized,
+      linkTarget,
+      label,
+      allowHostUvPythonSymlinks: options.allowHostUvPythonSymlinks,
+    });
     if (normalized !== "") {
       symlinkPaths.add(normalized);
     }
     return;
   }
   if (entryType === "h") {
-    const marker = `${rawMember} link to `;
-    const markerIndex = verboseLine.indexOf(marker);
-    if (markerIndex === -1) {
-      throw new Error(`Unable to verify hardlink target in ${label}.`);
+    const target = _extractTarLinkTarget({
+      verboseLine,
+      marker: `${rawMember} link to `,
+      kind: "hardlink",
+      label,
+    });
+    const normalizedTarget = _normalizeSafeArchiveMember(target, label);
+    if (normalizedTarget !== "") {
+      _assertNoSymlinkAncestor(normalizedTarget, symlinkPaths, label);
     }
-    const target = verboseLine.slice(markerIndex + marker.length);
-    _normalizeSafeArchiveMember(target, label);
   }
 }
 
 /** Inspects tar entries via `tar -tf` and `tar -tvf` before extraction. */
 async function _inspectTarArchiveSafety(
-  archivePath: string,
-  gzip: boolean,
-  label: string,
+  options: Readonly<InspectTarArchiveOptions>,
 ): Promise<void> {
-  const listFlag = gzip ? "-tzf" : "-tf";
-  const verboseFlag = gzip ? "-tzvf" : "-tvf";
+  const listFlag = options.gzip ? "-tzf" : "-tf";
+  const verboseFlag = options.gzip ? "-tzvf" : "-tvf";
   const [listOut, verboseOut] = await Promise.all([
-    execFileAsync("tar", [listFlag, archivePath], {
+    execFileAsync("tar", [listFlag, options.archivePath], {
       maxBuffer: TAR_MAX_BUFFER_BYTES,
     }),
-    execFileAsync("tar", [verboseFlag, archivePath], {
+    execFileAsync("tar", [verboseFlag, options.archivePath], {
       maxBuffer: TAR_MAX_BUFFER_BYTES,
     }),
   ]);
@@ -476,16 +565,19 @@ async function _inspectTarArchiveSafety(
     return line !== "";
   });
   if (memberLines.length !== verboseLines.length) {
-    throw new Error(`Tar entry count mismatch while inspecting ${label}.`);
+    throw new Error(
+      `Tar entry count mismatch while inspecting ${options.label}.`,
+    );
   }
   const symlinkPaths = new Set<string>();
   memberLines.forEach((rawMember, index) => {
-    _validateVerboseTarEntry(
+    _validateVerboseTarEntry({
       rawMember,
-      verboseLines[index]!,
+      verboseLine: verboseLines[index]!,
       symlinkPaths,
-      label,
-    );
+      label: options.label,
+      allowHostUvPythonSymlinks: options.allowHostUvPythonSymlinks,
+    });
   });
 }
 
@@ -514,12 +606,9 @@ async function _verifyCopiedArchiveSha256(
 
 /** Recursively hardens child entries of an extracted directory in batches. */
 async function _hardenDirectoryChildren(
-  dirPath: string,
-  relPosix: string,
-  maskContainerReadable: boolean,
-  label: string,
+  options: Readonly<HardenExtractedTreeOptions>,
 ): Promise<void> {
-  const children = await readdir(dirPath, { withFileTypes: true });
+  const children = await readdir(options.dirPath, { withFileTypes: true });
   const childDirs = children.filter((child) => {
     return child.isDirectory();
   });
@@ -527,75 +616,72 @@ async function _hardenDirectoryChildren(
     return !child.isDirectory();
   });
   const nextRel = (name: string): string => {
-    return relPosix === "" ? name : `${relPosix}/${name}`;
+    return options.relPosix === "" ? name : `${options.relPosix}/${name}`;
   };
   await _runInBatches(childNonDirs, FILE_BATCH_CONCURRENCY, (child) => {
-    return _hardenExtractedTree(
-      join(dirPath, child.name),
-      nextRel(child.name),
-      maskContainerReadable,
-      label,
-    );
+    return _hardenExtractedTree({
+      ...options,
+      dirPath: join(options.dirPath, child.name),
+      relPosix: nextRel(child.name),
+    });
   });
   await _runInBatches(childDirs, DIR_BATCH_CONCURRENCY, (child) => {
-    return _hardenExtractedTree(
-      join(dirPath, child.name),
-      nextRel(child.name),
-      maskContainerReadable,
-      label,
-    );
+    return _hardenExtractedTree({
+      ...options,
+      dirPath: join(options.dirPath, child.name),
+      relPosix: nextRel(child.name),
+    });
   });
 }
 
 /** Checks symlink safety and optionally masks permissions with concurrency. */
 async function _hardenExtractedTree(
-  dirPath: string,
-  relPosix: string,
-  maskContainerReadable: boolean,
-  label: string,
+  options: Readonly<HardenExtractedTreeOptions>,
 ): Promise<void> {
-  const stats = await lstat(dirPath);
+  const stats = await lstat(options.dirPath);
   if (stats.isSymbolicLink()) {
-    const linkTarget = await readlink(dirPath);
-    _assertSafeSymlinkTarget(relPosix, linkTarget, label);
+    const linkTarget = await readlink(options.dirPath);
+    _assertSafeSymlinkTarget({
+      memberNormalized: options.relPosix,
+      linkTarget,
+      label: options.label,
+      allowHostUvPythonSymlinks: options.allowHostUvPythonSymlinks,
+    });
     return;
   }
   if (stats.isFile()) {
-    if (maskContainerReadable) {
+    if (options.maskContainerReadable) {
       const mode = stats.mode & 0o777;
-      await chmod(dirPath, (mode & 0o111) !== 0 ? 0o755 : 0o644);
+      await chmod(options.dirPath, (mode & 0o111) !== 0 ? 0o755 : 0o644);
     }
     return;
   }
   if (!stats.isDirectory()) {
-    throw new Error(`Refusing non-regular extracted entry in ${label}.`);
+    throw new Error(
+      `Refusing non-regular extracted entry in ${options.label}.`,
+    );
   }
-  if (maskContainerReadable) {
-    await chmod(dirPath, 0o755);
+  if (options.maskContainerReadable) {
+    await chmod(options.dirPath, 0o755);
   }
-  await _hardenDirectoryChildren(
-    dirPath,
-    relPosix,
-    maskContainerReadable,
-    label,
-  );
+  await _hardenDirectoryChildren(options);
 }
 
 /** Verifies archive digest and tar entries, then extracts safely. */
 async function _extractVerifiedArchive(
   options: Readonly<VerifiedArchiveExtractOptions>,
-  destMode: number,
-  maskContainerReadable: boolean,
+  policy: Readonly<ArchiveExtractPolicy>,
 ): Promise<void> {
   await _verifyCopiedArchiveSha256(options);
-  await _inspectTarArchiveSafety(
-    options.archivePath,
-    options.gzip,
-    options.logicalId,
-  );
+  await _inspectTarArchiveSafety({
+    archivePath: options.archivePath,
+    gzip: options.gzip,
+    label: options.logicalId,
+    allowHostUvPythonSymlinks: policy.allowHostUvPythonSymlinks,
+  });
   await rm(options.destDir, { recursive: true, force: true });
-  await mkdir(options.destDir, { recursive: true, mode: destMode });
-  await chmod(options.destDir, destMode);
+  await mkdir(options.destDir, { recursive: true, mode: policy.destMode });
+  await chmod(options.destDir, policy.destMode);
   const extractFlag = options.gzip ? "-xzf" : "-xf";
   await execFileAsync("tar", [
     "--no-same-owner",
@@ -604,13 +690,14 @@ async function _extractVerifiedArchive(
     "-C",
     options.destDir,
   ]);
-  await _hardenExtractedTree(
-    options.destDir,
-    "",
-    maskContainerReadable,
-    options.logicalId,
-  );
-  await chmod(options.destDir, destMode);
+  await _hardenExtractedTree({
+    dirPath: options.destDir,
+    relPosix: "",
+    maskContainerReadable: policy.maskContainerReadable,
+    allowHostUvPythonSymlinks: policy.allowHostUvPythonSymlinks,
+    label: options.logicalId,
+  });
+  await chmod(options.destDir, policy.destMode);
 }
 
 /** Extracts verified `runtime/workspace.tar.gz` with masked `0o755`/`0o644`. */
@@ -632,8 +719,11 @@ async function _extractVerifiedRuntimeWorkspace(
       entries,
       expectedArchiveSha256,
     },
-    0o755,
-    true,
+    {
+      destMode: 0o755,
+      maskContainerReadable: true,
+      allowHostUvPythonSymlinks: false,
+    },
   );
 }
 
@@ -658,8 +748,11 @@ async function _extractVerifiedUvToolCaches(
         entries,
         expectedArchiveSha256,
       },
-      0o700,
-      false,
+      {
+        destMode: 0o700,
+        maskContainerReadable: false,
+        allowHostUvPythonSymlinks: true,
+      },
     );
   }, Promise.resolve());
 }
