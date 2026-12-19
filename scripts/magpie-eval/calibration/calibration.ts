@@ -220,6 +220,7 @@ export type CalibrateOptions = {
   runProbe?: CalibrationProbeRunner;
   execProbe?: DefaultCalibrationProbeExecutor;
   l2Controls?: Readonly<L2ControlVerification>;
+  collectL2Controls?: () => Promise<L2ControlVerification>;
   persist?: boolean;
 };
 
@@ -1640,19 +1641,32 @@ export async function calibrate(
     unmodifiedLegacy,
     root,
   });
-  if (options.l2Controls !== undefined) {
-    verifyL2Controls(options.l2Controls, manifest);
+  const resolvedL2Controls =
+    options.collectL2Controls !== undefined
+      ? await options.collectL2Controls()
+      : options.l2Controls;
+  if (resolvedL2Controls !== undefined) {
+    verifyL2Controls(resolvedL2Controls, manifest);
   }
   if (options.persist !== false) {
     await _persistCalibrationEvidence({
       out,
       manifest,
       reconciled,
-      l2Controls: options.l2Controls,
+      l2Controls: resolvedL2Controls,
     });
   }
   return reconciled.resources;
 }
 
-export { runLiveL2Controls } from "./l2Controls.ts";
-export type { RunLiveL2ControlsOptions } from "./l2Controls.ts";
+export {
+  assertExpectedLoadedModel,
+  observeLoadedModelMetadata,
+  runLiveL2Controls,
+  verifyObserveLogLocalRoutes,
+} from "./l2Controls.ts";
+export type {
+  AssertExpectedLoadedModelOptions,
+  LoadedModelMetadata,
+  RunLiveL2ControlsOptions,
+} from "./l2Controls.ts";

@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   lstat,
   mkdir,
@@ -46,6 +48,7 @@ import {
   provisionInnerContainer,
 } from "./innerContainer.ts";
 import {
+  assertCampaignPinsUnchanged,
   computeCampaignCleanInputHashes,
   computeCampaignSourceHashes,
   recoverCampaign,
@@ -285,6 +288,16 @@ async function _seedCalibratedCampaign(options: {
       buildResource("magpie-legacy", baseline.legacyId),
     ],
   });
+  const canonicalOut = await realpath(options.out);
+  const runtimeDir = resolveSiblingRuntimeDir(canonicalOut);
+  const stagedDir = join(runtimeDir, "staged");
+  await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+  await mkdir(stagedDir, { recursive: true, mode: 0o755 });
+  await writeFile(
+    join(stagedDir, "cache-manifest.json"),
+    `${JSON.stringify({ schemaVersion: 1, runId: campaign.runId, entries: {} }, undefined, 2)}\n`,
+    { mode: 0o600 },
+  );
   return {
     campaign,
     bareId: baseline.bareId,
@@ -1194,6 +1207,9 @@ describe("campaign recovery and pair execution orchestration", () => {
               if (inv.argv.includes("ps") && inv.argv.includes("task")) {
                 return { stdout: "task-cid-001\n", stderr: "" };
               }
+              if (inv.argv.includes("inspect")) {
+                return { stdout: "true\n", stderr: "" };
+              }
               return { stdout: "", stderr: "" };
             },
           });
@@ -1439,6 +1455,546 @@ describe("campaign recovery and pair execution orchestration", () => {
         },
       });
       expect(realRunSlotRan).toBe(true);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("fails closed on omitted sourceHashes, sanitizes tampered pair-markers errors, and rejects conflicting arm configIds with zero attempts", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-rec-hardening-")),
+    );
+    const out = join(sandbox, "campaign");
+    const lockPath = join(sandbox, "machine.lock");
+    try {
+      const { campaign } = await _seedCalibratedCampaign({ out });
+
+      // I4: omitted sourceHashes MUST fail closed (never silently skip).
+      const withoutSourceHashes = { ...campaign };
+      delete withoutSourceHashes.sourceHashes;
+      await expect(
+        assertCampaignPinsUnchanged(
+          withoutSourceHashes,
+          REPO_ROOT,
+          _verifyCachedBaseline,
+        ),
+      ).rejects.toThrow(/sourceHashes|pin/i);
+      await saveEvidence({
+        out,
+        kind: "campaign",
+        value: withoutSourceHashes,
+      });
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/sourceHashes|pin/i);
+
+      // Restore valid campaign for I5 and M5 checks.
+      await saveEvidence({ out, kind: "campaign", value: campaign });
+
+      // I5: tampered pair-markers.json with unknown secret key/value must NOT leak to error.
+      const runtimeDir = resolveSiblingRuntimeDir(out);
+      await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+      const markerPath = join(runtimeDir, "pair-markers.json");
+      await writeFile(
+        markerPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: campaign.runId,
+          completedPairs: {},
+          invalidGroups: {},
+          LEAKED_KEY_9911: "SECRET_VALUE_8822",
+        }),
+        { mode: 0o600 },
+      );
+      let unknownKeyErr = "";
+      try {
+        await recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        });
+      } catch (error: unknown) {
+        unknownKeyErr = error instanceof Error ? error.message : String(error);
+      }
+      expect(unknownKeyErr).toMatch(/pair-markers\.json|unknown_key/i);
+      expect(unknownKeyErr).not.toContain("LEAKED_KEY_9911");
+      expect(unknownKeyErr).not.toContain("SECRET_VALUE_8822");
+
+      // I5: corrupt JSON pair-markers.json must NOT leak raw JSON token/secret.
+      await writeFile(markerPath, '{ "bad": "CORRUPT_SECRET_7733"', {
+        mode: 0o600,
+      });
+      let corruptJsonErr = "";
+      try {
+        await recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        });
+      } catch (error: unknown) {
+        corruptJsonErr = error instanceof Error ? error.message : String(error);
+      }
+      expect(corruptJsonErr).toMatch(/invalid json/i);
+      expect(corruptJsonErr).not.toContain("CORRUPT_SECRET_7733");
+      await rm(markerPath, { force: true });
+
+      // M5: conflicting arm configId entries in resources.json fail even when attempts.length === 0.
+      const loaded = await readEvidence(out);
+      const bareResource = loaded.resources.find((item) => {
+        return item.arm === "bare-pi";
+      })!;
+      await saveEvidence({
+        out,
+        kind: "resources",
+        value: [
+          ...loaded.resources,
+          { ...bareResource, configId: "f".repeat(64) },
+        ],
+      });
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/conflicting.*configId/i);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("handles signal-triggered teardown in order, keeps lock on failed teardown, verifies staged cache, polls task loopback, retries EADDRINUSE, validates Ollama JSON with Zod, and preserves primary error", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-batch6-fixes-")),
+    );
+    const seedValidCache = async (
+      outDir: string,
+      runId: string,
+    ): Promise<string> => {
+      const runtimeDir = resolveSiblingRuntimeDir(outDir);
+      const stagedDir = join(runtimeDir, "staged");
+      await mkdir(stagedDir, { recursive: true, mode: 0o755 });
+      await writeFile(
+        join(stagedDir, "cache-manifest.json"),
+        `${JSON.stringify({ schemaVersion: 1, runId, entries: {} }, undefined, 2)}\n`,
+        { mode: 0o600 },
+      );
+      return stagedDir;
+    };
+
+    try {
+      // I1: SIGINT stops active container stack BEFORE deleting scratch,
+      // latches against concurrent SIGTERM, and releases lock once confirmed.
+      const outSigOk = join(sandbox, "campaign-sig-ok");
+      const lockSigOk = join(sandbox, "sig-ok.lock");
+      const { campaign: sigCampaign } = await _seedCalibratedCampaign({
+        out: outSigOk,
+      });
+      await seedValidCache(outSigOk, sigCampaign.runId);
+      const events: string[] = [];
+      let releaseTeardown: (() => void) | undefined;
+      const signalExitCalled: NodeJS.Signals[] = [];
+      let scratchDirSeen = "";
+      let abortSlot: ((error: Error) => void) | undefined;
+
+      const sigDonePromise = new Promise<void>((resolveDone) => {
+        const runPromise = executePairs({
+          out: outSigOk,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockSigOk,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          onSignalExit: (sig) => {
+            signalExitCalled.push(sig);
+            events.push(`exit:${sig}`);
+            abortSlot?.(new Error("interrupted"));
+            resolveDone();
+          },
+          provisionInnerContainer: async (opts) => {
+            scratchDirSeen = dirname(opts.workRoot);
+            return {
+              containerId: "sig-cid-1",
+              containerWorkDir: join(opts.workRoot, "fixture-public"),
+              relayPort: 19001,
+              relayAuthToken: "a".repeat(48),
+              projectName: "magpie-inner-sig",
+              syncFixtureToContainer: async () => {},
+              cleanup: async () => {
+                events.push("cleanup-start");
+                // Scratch directory MUST still exist while container cleanup runs!
+                const scratchExists = await lstat(scratchDirSeen)
+                  .then(() => {
+                    return true;
+                  })
+                  .catch(() => {
+                    return false;
+                  });
+                events.push(`scratch-during-cleanup:${String(scratchExists)}`);
+                await new Promise<void>((resolveWait) => {
+                  releaseTeardown = resolveWait;
+                });
+                events.push("cleanup-end");
+              },
+            };
+          },
+          invokeRunInner: () => {
+            return new Promise<Attempt>((_resolve, reject) => {
+              abortSlot = reject;
+              // Trigger SIGINT, then immediately trigger SIGTERM to verify re-entrancy latch.
+              queueMicrotask(() => {
+                process.emit("SIGINT", "SIGINT");
+                process.emit("SIGTERM", "SIGTERM");
+                setTimeout(() => {
+                  releaseTeardown?.();
+                }, 20);
+              });
+            });
+          },
+        });
+        runPromise.catch(() => {});
+      });
+
+      await sigDonePromise;
+      expect(signalExitCalled).toEqual(["SIGINT"]);
+      expect(events).toEqual([
+        "cleanup-start",
+        "scratch-during-cleanup:true",
+        "cleanup-end",
+        "exit:SIGINT",
+      ]);
+      // Scratch dir removed and machine lock released after confirmed teardown!
+      await expect(lstat(scratchDirSeen)).rejects.toThrow();
+      await expect(lstat(lockSigOk)).rejects.toThrow();
+
+      // I1 failure path: if container teardown fails on SIGINT, lock MUST remain on disk!
+      const outSigFail = join(sandbox, "campaign-sig-fail");
+      const lockSigFail = join(sandbox, "sig-fail.lock");
+      const { campaign: sigFailCampaign } = await _seedCalibratedCampaign({
+        out: outSigFail,
+      });
+      await seedValidCache(outSigFail, sigFailCampaign.runId);
+      let abortFailSlot: ((error: Error) => void) | undefined;
+      await new Promise<void>((resolveDone) => {
+        const runPromise = executePairs({
+          out: outSigFail,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockSigFail,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          onSignalExit: () => {
+            abortFailSlot?.(new Error("interrupted"));
+            resolveDone();
+          },
+          provisionInnerContainer: async (opts) => {
+            return {
+              containerId: "sig-cid-fail",
+              containerWorkDir: join(opts.workRoot, "fixture-public"),
+              relayPort: 19002,
+              relayAuthToken: "b".repeat(48),
+              projectName: "magpie-inner-sigfail",
+              syncFixtureToContainer: async () => {},
+              cleanup: async () => {
+                throw new Error("docker daemon hung during teardown");
+              },
+            };
+          },
+          invokeRunInner: () => {
+            return new Promise<Attempt>((_resolve, reject) => {
+              abortFailSlot = reject;
+              queueMicrotask(() => {
+                process.emit("SIGINT", "SIGINT");
+              });
+            });
+          },
+        });
+        runPromise.catch(() => {});
+      });
+      // Lock MUST still exist because teardown failed!
+      expect((await lstat(lockSigFail)).isFile()).toBe(true);
+      await rm(lockSigFail, { force: true });
+
+      // I3: missing cache-manifest.json fails executePairs BEFORE dispatching any slot.
+      const outNoCache = join(sandbox, "campaign-no-cache");
+      const lockNoCache = join(sandbox, "no-cache.lock");
+      await _seedCalibratedCampaign({ out: outNoCache });
+      await rm(resolveSiblingRuntimeDir(outNoCache), {
+        recursive: true,
+        force: true,
+      });
+      let dispatchedSlots = 0;
+      await expect(
+        executePairs({
+          out: outNoCache,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockNoCache,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          runInnerSlot: async (ctx) => {
+            dispatchedSlots += 1;
+            return _buildSyntheticAttempt({
+              campaignId: ctx.campaignId,
+              slot: ctx.slot,
+              configId: ctx.configId,
+              attemptGroup: ctx.attemptGroup,
+              actualOrder: ctx.actualOrder,
+              mode: "pass",
+            });
+          },
+        }),
+      ).rejects.toThrow(/staged cache|cache-manifest/i);
+      expect(dispatchedSlots).toBe(0);
+
+      // I6: provisionInnerContainer polls task health + 127.0.0.1:11434 and bails early on exited task.
+      const workDirExit = join(sandbox, "work-exit");
+      await mkdir(workDirExit, { recursive: true, mode: 0o700 });
+      const { campaign: ctrCampaign } = await _seedCalibratedCampaign({
+        out: join(sandbox, "campaign-ctr"),
+      });
+      const firstInnerSlot = buildSchedule(ctrCampaign.contractId, {
+        root: REPO_ROOT,
+      })[0]!;
+      let exitDownCalled = 0;
+      const startMs = Date.now();
+      await expect(
+        provisionInnerContainer({
+          slot: firstInnerSlot,
+          campaign: ctrCampaign,
+          stagedCacheDir: join(sandbox, "staged-unused"),
+          repoRoot: REPO_ROOT,
+          workRoot: workDirExit,
+          upstream: new URL("http://127.0.0.1:11434"),
+          execCommand: async (inv) => {
+            if (inv.argv.includes("ps") && inv.argv.includes("supervisor")) {
+              return { stdout: "sup-cid-exit\n", stderr: "" };
+            }
+            if (inv.argv.includes("ps") && inv.argv.includes("task")) {
+              return { stdout: "task-cid-exit\n", stderr: "" };
+            }
+            if (inv.argv.includes("inspect")) {
+              return { stdout: "false\n", stderr: "" };
+            }
+            if (inv.argv.includes("down")) {
+              exitDownCalled += 1;
+            }
+            return { stdout: "", stderr: "" };
+          },
+        }),
+      ).rejects.toThrow(/exited|not running/i);
+      expect(Date.now() - startMs).toBeLessThan(3_000);
+      expect(exitDownCalled).toBe(1);
+
+      // I6: task loopback probe retries ECONNREFUSED until 127.0.0.1:11434 binds.
+      const workDirRetry = join(sandbox, "work-retry");
+      await mkdir(workDirRetry, { recursive: true, mode: 0o700 });
+      let taskLoopbackChecks = 0;
+      const readyHandle = await provisionInnerContainer({
+        slot: firstInnerSlot,
+        campaign: ctrCampaign,
+        stagedCacheDir: join(sandbox, "staged-unused"),
+        repoRoot: REPO_ROOT,
+        workRoot: workDirRetry,
+        upstream: new URL("http://127.0.0.1:11434"),
+        execCommand: async (inv) => {
+          if (inv.argv.includes("ps") && inv.argv.includes("supervisor")) {
+            return { stdout: "sup-cid-retry\n", stderr: "" };
+          }
+          if (inv.argv.includes("ps") && inv.argv.includes("task")) {
+            return { stdout: "task-cid-retry\n", stderr: "" };
+          }
+          if (inv.argv.includes("inspect")) {
+            return { stdout: "true\n", stderr: "" };
+          }
+          if (
+            inv.argv.includes("exec") &&
+            inv.argv.includes("task-cid-retry")
+          ) {
+            taskLoopbackChecks += 1;
+            if (taskLoopbackChecks === 1) {
+              throw new Error("ECONNREFUSED");
+            }
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      expect(taskLoopbackChecks).toBe(2);
+      await readyHandle.cleanup();
+
+      // I6 + M4: _defaultRunInnerSlot retries EADDRINUSE on startup, AND preserves primary error over cleanup error!
+      const outRetryPort = join(sandbox, "campaign-eaddrinuse");
+      const lockRetryPort = join(sandbox, "eaddrinuse.lock");
+      const { campaign: retryCampaign } = await _seedCalibratedCampaign({
+        out: outRetryPort,
+      });
+      await seedValidCache(outRetryPort, retryCampaign.runId);
+      let provisionCount = 0;
+      let retryCleanupCount = 0;
+      const summaryRetry = await executePairs({
+        out: outRetryPort,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath: lockRetryPort,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        provisionInnerContainer: async (opts) => {
+          provisionCount += 1;
+          const idx = provisionCount;
+          return {
+            containerId: `cid-retry-${idx}`,
+            containerWorkDir: join(opts.workRoot, `fixture-${idx}`),
+            relayPort: 20_000 + idx,
+            relayAuthToken: "c".repeat(48),
+            projectName: `magpie-inner-r-${idx}`,
+            syncFixtureToContainer: async () => {},
+            cleanup: async () => {
+              retryCleanupCount += 1;
+            },
+          };
+        },
+        invokeRunInner: async (innerOpts) => {
+          if (provisionCount === 1) {
+            throw Object.assign(new Error("listen EADDRINUSE"), {
+              code: "EADDRINUSE",
+            });
+          }
+          return _buildSyntheticAttempt({
+            campaignId: innerOpts.campaignId!,
+            slot: innerOpts.slot,
+            configId: innerOpts.configId!,
+            attemptGroup: innerOpts.attemptGroup!,
+            actualOrder: innerOpts.actualOrder!,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        invokeRunOuter: async (outerOpts) => {
+          return _buildSyntheticAttempt({
+            campaignId: outerOpts.campaignId!,
+            slot: outerOpts.slot,
+            configId: outerOpts.configId!,
+            attemptGroup: outerOpts.attemptGroup!,
+            actualOrder: outerOpts.actualOrder!,
+            mode: "pass",
+          });
+        },
+      });
+      expect(summaryRetry.completedPairs).toBe(2);
+      // 2 inner slots + 1 retry on EADDRINUSE = 3 provisions and 3 cleanups!
+      expect(provisionCount).toBe(3);
+      expect(retryCleanupCount).toBe(3);
+
+      // M4: primary invokeRunInner error is NOT masked when cleanup() also throws.
+      const outMask = join(sandbox, "campaign-mask");
+      const lockMask = join(sandbox, "mask.lock");
+      const { campaign: maskCampaign } = await _seedCalibratedCampaign({
+        out: outMask,
+      });
+      await seedValidCache(outMask, maskCampaign.runId);
+      await expect(
+        executePairs({
+          out: outMask,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockMask,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          provisionInnerContainer: async (opts) => {
+            return {
+              containerId: "cid-mask",
+              containerWorkDir: join(opts.workRoot, "fixture-mask"),
+              relayPort: 21_000,
+              relayAuthToken: "d".repeat(48),
+              projectName: "magpie-inner-mask",
+              syncFixtureToContainer: async () => {},
+              cleanup: async () => {
+                throw new Error("secondary cleanup error");
+              },
+            };
+          },
+          invokeRunInner: async () => {
+            throw new Error("primary inner error");
+          },
+        }),
+      ).rejects.toThrow("primary inner error");
+
+      // I7: _createPinnedOllamaClient validates /api/tags JSON via Zod.
+      const badOllama = createServer(
+        (_req: IncomingMessage, res: ServerResponse) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ models: [{ name: 12345 }] }));
+        },
+      );
+      await new Promise<void>((resolveListen) => {
+        badOllama.listen(0, "127.0.0.1", () => {
+          resolveListen();
+        });
+      });
+      const badAddr = badOllama.address();
+      if (badAddr === null || typeof badAddr === "string") {
+        throw new Error("Expected TCP address.");
+      }
+      try {
+        const outBadOllama = join(sandbox, "campaign-bad-ollama");
+        const lockBadOllama = join(sandbox, "bad-ollama.lock");
+        const { campaign: badOllamaCampaign } = await _seedCalibratedCampaign({
+          out: outBadOllama,
+        });
+        await seedValidCache(outBadOllama, badOllamaCampaign.runId);
+        await expect(
+          executePairs({
+            out: outBadOllama,
+            phase: "smoke",
+            repoRoot: REPO_ROOT,
+            lockPath: lockBadOllama,
+            upstream: new URL(`http://127.0.0.1:${badAddr.port}`),
+            verifyRepoBaseline: _verifyCachedBaseline,
+          }),
+        ).rejects.toThrow(/invalid ollama/i);
+      } finally {
+        await new Promise<void>((resolveClose) => {
+          badOllama.close(() => {
+            resolveClose();
+          });
+        });
+      }
+
+      // M5: conflicting arm configId entries in resources.json fail executePairs before any slot.
+      const outConflict = join(sandbox, "campaign-conflict");
+      const lockConflict = join(sandbox, "conflict.lock");
+      const { campaign: conflictCampaign } = await _seedCalibratedCampaign({
+        out: outConflict,
+      });
+      await seedValidCache(outConflict, conflictCampaign.runId);
+      const conflictLoaded = await readEvidence(outConflict);
+      const bareRes = conflictLoaded.resources.find((item) => {
+        return item.arm === "bare-pi";
+      })!;
+      await saveEvidence({
+        out: outConflict,
+        kind: "resources",
+        value: [
+          ...conflictLoaded.resources,
+          { ...bareRes, configId: "e".repeat(64) },
+        ],
+      });
+      await expect(
+        executePairs({
+          out: outConflict,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockConflict,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+        }),
+      ).rejects.toThrow(/conflicting.*configId/i);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

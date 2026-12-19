@@ -5,7 +5,7 @@ import { z } from "zod";
 const DEFAULT_OLLAMA_UPSTREAM = "http://127.0.0.1:11434" as const;
 const DOCKER_HOST_RE = /^(?:unix|tcp|http|https|ssh|fd|npipe):\/\/[^\0\r\n]+$/;
 
-/** Environment variable names forbidden as operator overrides on `magpie-eval`. */
+/** Environment variable names forbidden as overrides on `magpie-eval`. */
 export const DISALLOWED_EVAL_ENV_KEYS = [
   "MAGPIE_MODEL",
   "MAGPIE_EVAL_MODEL",
@@ -44,13 +44,13 @@ function _isAllowedLocalHostLiteral(rawHost: string): boolean {
   if (isIP(bare) !== 4) {
     return false;
   }
-  const parts = bare.split(".").map(Number);
-  const [a = -1, b = -1] = parts;
+  const octets = bare.split(".").map(Number);
+  const [firstOctet = -1, secondOctet = -1] = octets;
   return (
-    a === 127 ||
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
+    firstOctet === 127 ||
+    firstOctet === 10 ||
+    (firstOctet === 172 && secondOctet >= 16 && secondOctet <= 31) ||
+    (firstOctet === 192 && secondOctet === 168)
   );
 }
 
@@ -59,9 +59,10 @@ function _parseLocalUpstreamUrl(raw: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(raw);
-  } catch {
+  } catch (error: unknown) {
     throw new Error(
       "MAGPIE_OLLAMA_UPSTREAM must be a valid local http:// URL.",
+      { cause: error },
     );
   }
   if (
@@ -124,7 +125,7 @@ const EVAL_ENV_INPUT_SCHEMA = z.strictObject({
     .optional(),
 });
 
-/** Normalizes an optional env value, converting empty/whitespace to undefined. */
+/** Normalizes an optional env value, turning empty/whitespace to undefined. */
 function _trimmedOptional(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
@@ -149,9 +150,9 @@ function _assertNoDisallowedEnvOverrides(
 }
 
 /**
- * Validates operator environment variables once at the CLI entry boundary using
- * Zod, rejecting disallowed model/task/tier/gate overrides and invalid paths
- * or non-local upstream URLs.
+ * Validates operator environment variables once at the CLI entry boundary
+ * using Zod, rejecting disallowed model/task/tier/gate overrides and invalid
+ * paths or non-local upstream URLs.
  *
  * @param rawEnv Raw process environment record.
  * @returns Validated `EvalEnv` object to pass down to `runEval`.

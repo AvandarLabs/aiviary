@@ -181,8 +181,15 @@ function _errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-/** Formats a safe Zod validation error without echoing any received value or key. */
-function _formatSafeZodError(label: string, error: z.ZodError): string {
+/**
+ * Formats a safe Zod validation error without echoing received values or
+ * unknown key names.
+ *
+ * @param label Fixed label naming the validated document.
+ * @param error Zod validation error to sanitize.
+ * @returns Sanitized error string containing only safe path and code.
+ */
+export function formatSafeZodError(label: string, error: z.ZodError): string {
   const first = error.issues[0];
   if (first === undefined) {
     return `Evidence validation failed for ${label} (invalid_schema).`;
@@ -212,9 +219,32 @@ function _parseStrictSafe<T>(
 ): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
-    throw new Error(_formatSafeZodError(label, parsed.error));
+    throw new Error(formatSafeZodError(label, parsed.error));
   }
   return parsed.data;
+}
+
+/**
+ * Parses UTF-8 JSON and validates it against `schema` without leaking raw
+ * syntax excerpts, received values, or unknown key names.
+ *
+ * @param rawText Raw UTF-8 JSON text.
+ * @param schema Strict Zod schema.
+ * @param label Fixed safe label for diagnostics.
+ * @returns Validated value of type `T`.
+ */
+export function parseJsonStrictSafe<T>(
+  rawText: string,
+  schema: z.ZodType<T>,
+  label: string,
+): T {
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Invalid JSON in ${label}.`);
+  }
+  return _parseStrictSafe(schema, parsedJson, label);
 }
 
 /** Returns true when `text` contains any forbidden ASCII control character. */

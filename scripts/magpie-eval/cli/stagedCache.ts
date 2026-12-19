@@ -7,12 +7,13 @@ import {
   mkdir,
   open,
   readdir,
+  readlink,
   realpath,
   rename,
   rm,
   unlink,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { sha256Hex } from "../baseline/baseline.ts";
@@ -20,6 +21,8 @@ import { resolveSiblingRuntimeDir } from "../campaign/recovery.ts";
 import {
   assertNoLeakedBytes,
   assertSafeEvidencePath,
+  formatSafeZodError,
+  parseJsonStrictSafe,
 } from "../evidence/evidence.ts";
 import { RUN_ID_SCHEMA } from "../evidence/schemas.ts";
 
@@ -32,6 +35,12 @@ const STAGED_CACHE_SUBDIRS = [
   "runtime",
   "uv-tools",
 ] as const;
+const ALLOWED_STAGED_SUBDIR_SET = new Set<string>(STAGED_CACHE_SUBDIRS);
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const FILE_BATCH_CONCURRENCY = 16;
+const DIR_BATCH_CONCURRENCY = 4;
+const TAR_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+const ALLOWED_TAR_ENTRY_TYPES = new Set(["-", "d", "l", "h"]);
 
 const UV_TOOL_EXTRACTIONS: ReadonlyArray<readonly [string, string]> = [
   ["smevals-0.2.0.tar", "smevals-cache"],
@@ -55,13 +64,93 @@ const STAGED_CACHE_MANIFEST_SCHEMA = z.strictObject({
   entries: z.record(
     z.string().min(1),
     z.strictObject({
-      sha256: z.string().regex(/^[0-9a-f]{64}$/),
+      sha256: z.string().regex(SHA256_RE),
       bytes: z.number().int().min(0),
     }),
   ),
 });
 
+/** Validated schema of `<runtimeDir>/staged/cache-manifest.json`. */
+export type StagedCacheManifest = z.infer<typeof STAGED_CACHE_MANIFEST_SCHEMA>;
+
+/** Options accepted by `preparePrivateSiblingStagedCache`. */
+export type PreparePrivateSiblingStagedCacheOptions = {
+  canonicalInputs: string;
+  canonicalOut: string;
+  runId: string;
+  expectedArchiveSha256?: Readonly<Record<string, string>>;
+};
+
+/** Options accepted by `verifyPrivateSiblingStagedCache`. */
+export type VerifyPrivateSiblingStagedCacheOptions = {
+  stagedCacheDir: string;
+  expectedRunId: string;
+  canonicalOut?: string;
+};
+
 type CacheEntryMap = Record<string, { sha256: string; bytes: number }>;
+
+type WriteAtomicFileOptions = {
+  dir: string;
+  name: string;
+  bytes: Uint8Array;
+  mode: number;
+};
+
+type CopyOneStagedFileOptions = {
+  srcPath: string;
+  dstDir: string;
+  entryName: string;
+  logicalId: string;
+  containerReadable: boolean;
+  entries: CacheEntryMap;
+};
+
+type CopyStagedDirEntryOptions = {
+  srcDir: string;
+  dstDir: string;
+  logicalPrefix: string;
+  entryName: string;
+  isSymlink: boolean;
+  isDirectory: boolean;
+  isFile: boolean;
+  containerReadable: boolean;
+  skipTopLevelNames?: ReadonlySet<string>;
+  entries: CacheEntryMap;
+};
+
+type CopySubtreeOptions = {
+  srcDir: string;
+  dstDir: string;
+  logicalPrefix: string;
+  containerReadable: boolean;
+  skipTopLevelNames?: ReadonlySet<string>;
+  entries: CacheEntryMap;
+};
+
+type PopulateTempStagedCacheOptions = {
+  canonicalInputs: string;
+  tmpStaged: string;
+  entries: CacheEntryMap;
+  expectedArchiveSha256?: Readonly<Record<string, string>>;
+};
+
+type WriteValidatedCacheManifestOptions = {
+  tmpStaged: string;
+  runId: string;
+  entries: CacheEntryMap;
+  canonicalInputs: string;
+  canonicalOut: string;
+};
+
+type VerifiedArchiveExtractOptions = {
+  archivePath: string;
+  destDir: string;
+  logicalId: string;
+  gzip: boolean;
+  entries: Readonly<CacheEntryMap>;
+  expectedArchiveSha256?: Readonly<Record<string, string>>;
+};
 
 /** Extracts an errno code from an unknown filesystem error. */
 function _errorCode(error: unknown): string | undefined {
@@ -72,7 +161,24 @@ function _errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-/** Reads a verified non-symlink regular file safely without reopening its path. */
+/** Runs `worker` over `items` in bounded-concurrency batches. */
+async function _runInBatches<T>(
+  items: readonly T[],
+  batchSize: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  const chunkCount = Math.ceil(items.length / batchSize);
+  await Array.from({ length: chunkCount }).reduce<Promise<void>>(
+    async (previous, _unused, chunkIndex) => {
+      await previous;
+      const start = chunkIndex * batchSize;
+      await Promise.all(items.slice(start, start + batchSize).map(worker));
+    },
+    Promise.resolve(),
+  );
+}
+
+/** Reads a non-symlink regular file safely without reopening its path. */
 async function _readRegularNoFollow(
   filePath: string,
   label: string,
@@ -102,16 +208,16 @@ async function _readRegularNoFollow(
 
 /** Writes `bytes` atomically via exclusive temp + sync + rename + chmod. */
 async function _writeAtomicFile(
-  dir: string,
-  name: string,
-  bytes: Uint8Array,
-  mode: number,
+  options: Readonly<WriteAtomicFileOptions>,
 ): Promise<void> {
-  const target = join(dir, name);
-  const tmp = join(dir, `.tmp-${name}-${randomBytes(8).toString("hex")}`);
-  const handle = await open(tmp, EXCLUSIVE_WRITE_FLAGS, mode);
+  const target = join(options.dir, options.name);
+  const tmp = join(
+    options.dir,
+    `.tmp-${options.name}-${randomBytes(8).toString("hex")}`,
+  );
+  const handle = await open(tmp, EXCLUSIVE_WRITE_FLAGS, options.mode);
   try {
-    await handle.writeFile(bytes);
+    await handle.writeFile(options.bytes);
     await handle.sync();
   } catch (error: unknown) {
     await handle.close().catch(() => {});
@@ -120,7 +226,7 @@ async function _writeAtomicFile(
   }
   await handle.close();
   await rename(tmp, target);
-  await chmod(target, mode);
+  await chmod(target, options.mode);
 }
 
 /** Checks whether `filePath` exists as a regular non-symlink file. */
@@ -137,14 +243,9 @@ async function _isRegularFileNoFollow(filePath: string): Promise<boolean> {
 }
 
 /** Copies one regular file into `dstDir` and records its logical hash entry. */
-async function _copyOneStagedFile(options: {
-  srcPath: string;
-  dstDir: string;
-  entryName: string;
-  logicalId: string;
-  containerReadable: boolean;
-  entries: CacheEntryMap;
-}): Promise<void> {
+async function _copyOneStagedFile(
+  options: Readonly<CopyOneStagedFileOptions>,
+): Promise<void> {
   const { bytes, mode } = await _readRegularNoFollow(
     options.srcPath,
     options.logicalId,
@@ -157,26 +258,22 @@ async function _copyOneStagedFile(options: {
     : isExec
       ? 0o700
       : 0o600;
-  await _writeAtomicFile(options.dstDir, options.entryName, bytes, safeMode);
+  await _writeAtomicFile({
+    dir: options.dstDir,
+    name: options.entryName,
+    bytes,
+    mode: safeMode,
+  });
   options.entries[options.logicalId] = {
     sha256: sha256Hex(bytes),
     bytes: bytes.byteLength,
   };
 }
 
-/** Copies one directory entry inside `_copySubtreeNoFollow`, rejecting symlinks. */
-async function _copyStagedDirEntry(options: {
-  srcDir: string;
-  dstDir: string;
-  logicalPrefix: string;
-  entryName: string;
-  isSymlink: boolean;
-  isDirectory: boolean;
-  isFile: boolean;
-  containerReadable: boolean;
-  skipTopLevelNames?: ReadonlySet<string>;
-  entries: CacheEntryMap;
-}): Promise<void> {
+/** Copies one directory entry inside `_copySubtreeNoFollow`. */
+async function _copyStagedDirEntry(
+  options: Readonly<CopyStagedDirEntryOptions>,
+): Promise<void> {
   if (options.skipTopLevelNames?.has(options.entryName) === true) {
     return;
   }
@@ -209,15 +306,10 @@ async function _copyStagedDirEntry(options: {
   });
 }
 
-/** Recursively copies regular files under `srcDir` into `dstDir`, returning logical entries. */
-async function _copySubtreeNoFollow(options: {
-  srcDir: string;
-  dstDir: string;
-  logicalPrefix: string;
-  containerReadable: boolean;
-  skipTopLevelNames?: ReadonlySet<string>;
-  entries: CacheEntryMap;
-}): Promise<void> {
+/** Recursively copies regular files under `srcDir` into `dstDir`. */
+async function _copySubtreeNoFollow(
+  options: Readonly<CopySubtreeOptions>,
+): Promise<void> {
   const srcStats = await lstat(options.srcDir).catch((error: unknown) => {
     return _errorCode(error) === "ENOENT" ? undefined : Promise.reject(error);
   });
@@ -253,66 +345,344 @@ async function _copySubtreeNoFollow(options: {
   }, Promise.resolve());
 }
 
-/** Enforces `a+rX` permissions recursively without following symlinks. */
-async function _ensureTreeContainerReadable(dirPath: string): Promise<void> {
-  const stats = await lstat(dirPath);
-  if (stats.isSymbolicLink()) {
-    return;
+/** Normalizes and validates one relative archive member path. */
+function _normalizeSafeArchiveMember(rawPath: string, label: string): string {
+  if (
+    rawPath === "" ||
+    rawPath.includes("\0") ||
+    rawPath.includes("\r") ||
+    rawPath.includes("\\")
+  ) {
+    throw new Error(`Unsafe archive member path in ${label}.`);
   }
-  if (stats.isDirectory()) {
-    await chmod(dirPath, (stats.mode & 0o777) | 0o755);
-    const children = await readdir(dirPath, { withFileTypes: true });
-    await children.reduce(async (previous, child) => {
-      await previous;
-      await _ensureTreeContainerReadable(join(dirPath, child.name));
-    }, Promise.resolve());
-    return;
+  if (rawPath.startsWith("/")) {
+    throw new Error(`Refusing absolute archive member path in ${label}.`);
   }
-  if (stats.isFile()) {
-    const mode = stats.mode & 0o777;
-    const readableMode = (mode & 0o111) !== 0 ? mode | 0o555 : mode | 0o444;
-    await chmod(dirPath, readableMode);
+  const segments = rawPath.split("/").filter((segment) => {
+    return segment !== "";
+  });
+  if (segments.includes("..")) {
+    throw new Error(`Refusing archive path traversal in ${label}.`);
+  }
+  const cleaned = segments.filter((segment) => {
+    return segment !== ".";
+  });
+  return cleaned.join("/");
+}
+
+/** Rejects a symlink target that is absolute or escapes the archive root. */
+function _assertSafeSymlinkTarget(
+  memberNormalized: string,
+  linkTarget: string,
+  label: string,
+): void {
+  if (
+    linkTarget === "" ||
+    linkTarget.includes("\0") ||
+    linkTarget.includes("\r") ||
+    linkTarget.includes("\\") ||
+    linkTarget.startsWith("/")
+  ) {
+    throw new Error(`Refusing unsafe symlink escape in ${label}.`);
+  }
+  const parentDir =
+    memberNormalized === "" ? "." : posix.dirname(memberNormalized);
+  const resolvedTarget = posix.normalize(posix.join(parentDir, linkTarget));
+  if (
+    resolvedTarget === ".." ||
+    resolvedTarget.startsWith("../") ||
+    resolvedTarget.startsWith("/")
+  ) {
+    throw new Error(`Refusing symlink traversal escape in ${label}.`);
   }
 }
 
-/** Extracts verified `runtime/workspace.tar.gz` into `runtime/workspace` (`0o755`/`a+rX`). */
+/** Checks that no ancestor directory of `normalized` is a prior symlink. */
+function _assertNoSymlinkAncestor(
+  normalized: string,
+  symlinkPaths: ReadonlySet<string>,
+  label: string,
+): void {
+  const parts = normalized.split("/");
+  parts.slice(0, -1).forEach((_segment, index) => {
+    const prefix = parts.slice(0, index + 1).join("/");
+    if (symlinkPaths.has(prefix)) {
+      throw new Error(
+        `Refusing archive member traversing symlink in ${label}.`,
+      );
+    }
+  });
+}
+
+/** Validates one `tar -tvf` entry line against its corresponding `-tf` path. */
+function _validateVerboseTarEntry(
+  rawMember: string,
+  verboseLine: string,
+  symlinkPaths: Set<string>,
+  label: string,
+): void {
+  const normalized = _normalizeSafeArchiveMember(rawMember, label);
+  const entryType = verboseLine.charAt(0);
+  if (!ALLOWED_TAR_ENTRY_TYPES.has(entryType)) {
+    throw new Error(`Refusing unsupported tar entry type in ${label}.`);
+  }
+  if (normalized !== "") {
+    _assertNoSymlinkAncestor(normalized, symlinkPaths, label);
+  }
+  if (entryType === "l") {
+    const marker = `${rawMember} -> `;
+    const markerIndex = verboseLine.indexOf(marker);
+    if (markerIndex === -1) {
+      throw new Error(`Unable to verify symlink target in ${label}.`);
+    }
+    const target = verboseLine.slice(markerIndex + marker.length);
+    _assertSafeSymlinkTarget(normalized, target, label);
+    if (normalized !== "") {
+      symlinkPaths.add(normalized);
+    }
+    return;
+  }
+  if (entryType === "h") {
+    const marker = `${rawMember} link to `;
+    const markerIndex = verboseLine.indexOf(marker);
+    if (markerIndex === -1) {
+      throw new Error(`Unable to verify hardlink target in ${label}.`);
+    }
+    const target = verboseLine.slice(markerIndex + marker.length);
+    _normalizeSafeArchiveMember(target, label);
+  }
+}
+
+/** Inspects tar entries via `tar -tf` and `tar -tvf` before extraction. */
+async function _inspectTarArchiveSafety(
+  archivePath: string,
+  gzip: boolean,
+  label: string,
+): Promise<void> {
+  const listFlag = gzip ? "-tzf" : "-tf";
+  const verboseFlag = gzip ? "-tzvf" : "-tvf";
+  const [listOut, verboseOut] = await Promise.all([
+    execFileAsync("tar", [listFlag, archivePath], {
+      maxBuffer: TAR_MAX_BUFFER_BYTES,
+    }),
+    execFileAsync("tar", [verboseFlag, archivePath], {
+      maxBuffer: TAR_MAX_BUFFER_BYTES,
+    }),
+  ]);
+  const memberLines = listOut.stdout.split("\n").filter((line) => {
+    return line !== "";
+  });
+  const verboseLines = verboseOut.stdout.split("\n").filter((line) => {
+    return line !== "";
+  });
+  if (memberLines.length !== verboseLines.length) {
+    throw new Error(`Tar entry count mismatch while inspecting ${label}.`);
+  }
+  const symlinkPaths = new Set<string>();
+  memberLines.forEach((rawMember, index) => {
+    _validateVerboseTarEntry(
+      rawMember,
+      verboseLines[index]!,
+      symlinkPaths,
+      label,
+    );
+  });
+}
+
+/** Verifies copied archive bytes against expected `stage.v1.json` SHA-256. */
+async function _verifyCopiedArchiveSha256(
+  options: Readonly<VerifiedArchiveExtractOptions>,
+): Promise<void> {
+  const expectedDigest = options.expectedArchiveSha256?.[options.logicalId];
+  if (expectedDigest === undefined || !SHA256_RE.test(expectedDigest)) {
+    throw new Error(
+      `Missing expected SHA-256 digest for staged archive ${options.logicalId}.`,
+    );
+  }
+  const { bytes } = await _readRegularNoFollow(
+    options.archivePath,
+    options.logicalId,
+  );
+  const actualDigest = sha256Hex(bytes);
+  const recordedDigest = options.entries[options.logicalId]?.sha256;
+  if (actualDigest !== expectedDigest || recordedDigest !== expectedDigest) {
+    throw new Error(
+      `Staged archive SHA-256 mismatch for ${options.logicalId}.`,
+    );
+  }
+}
+
+/** Recursively hardens child entries of an extracted directory in batches. */
+async function _hardenDirectoryChildren(
+  dirPath: string,
+  relPosix: string,
+  maskContainerReadable: boolean,
+  label: string,
+): Promise<void> {
+  const children = await readdir(dirPath, { withFileTypes: true });
+  const childDirs = children.filter((child) => {
+    return child.isDirectory();
+  });
+  const childNonDirs = children.filter((child) => {
+    return !child.isDirectory();
+  });
+  const nextRel = (name: string): string => {
+    return relPosix === "" ? name : `${relPosix}/${name}`;
+  };
+  await _runInBatches(childNonDirs, FILE_BATCH_CONCURRENCY, (child) => {
+    return _hardenExtractedTree(
+      join(dirPath, child.name),
+      nextRel(child.name),
+      maskContainerReadable,
+      label,
+    );
+  });
+  await _runInBatches(childDirs, DIR_BATCH_CONCURRENCY, (child) => {
+    return _hardenExtractedTree(
+      join(dirPath, child.name),
+      nextRel(child.name),
+      maskContainerReadable,
+      label,
+    );
+  });
+}
+
+/** Checks symlink safety and optionally masks permissions with concurrency. */
+async function _hardenExtractedTree(
+  dirPath: string,
+  relPosix: string,
+  maskContainerReadable: boolean,
+  label: string,
+): Promise<void> {
+  const stats = await lstat(dirPath);
+  if (stats.isSymbolicLink()) {
+    const linkTarget = await readlink(dirPath);
+    _assertSafeSymlinkTarget(relPosix, linkTarget, label);
+    return;
+  }
+  if (stats.isFile()) {
+    if (maskContainerReadable) {
+      const mode = stats.mode & 0o777;
+      await chmod(dirPath, (mode & 0o111) !== 0 ? 0o755 : 0o644);
+    }
+    return;
+  }
+  if (!stats.isDirectory()) {
+    throw new Error(`Refusing non-regular extracted entry in ${label}.`);
+  }
+  if (maskContainerReadable) {
+    await chmod(dirPath, 0o755);
+  }
+  await _hardenDirectoryChildren(
+    dirPath,
+    relPosix,
+    maskContainerReadable,
+    label,
+  );
+}
+
+/** Verifies archive digest and tar entries, then extracts safely. */
+async function _extractVerifiedArchive(
+  options: Readonly<VerifiedArchiveExtractOptions>,
+  destMode: number,
+  maskContainerReadable: boolean,
+): Promise<void> {
+  await _verifyCopiedArchiveSha256(options);
+  await _inspectTarArchiveSafety(
+    options.archivePath,
+    options.gzip,
+    options.logicalId,
+  );
+  await rm(options.destDir, { recursive: true, force: true });
+  await mkdir(options.destDir, { recursive: true, mode: destMode });
+  await chmod(options.destDir, destMode);
+  const extractFlag = options.gzip ? "-xzf" : "-xf";
+  await execFileAsync("tar", [
+    "--no-same-owner",
+    extractFlag,
+    options.archivePath,
+    "-C",
+    options.destDir,
+  ]);
+  await _hardenExtractedTree(
+    options.destDir,
+    "",
+    maskContainerReadable,
+    options.logicalId,
+  );
+  await chmod(options.destDir, destMode);
+}
+
+/** Extracts verified `runtime/workspace.tar.gz` with masked `0o755`/`0o644`. */
 async function _extractVerifiedRuntimeWorkspace(
   stagedDir: string,
+  entries: Readonly<CacheEntryMap>,
+  expectedArchiveSha256?: Readonly<Record<string, string>>,
 ): Promise<void> {
   const archivePath = join(stagedDir, "runtime", "workspace.tar.gz");
   if (!(await _isRegularFileNoFollow(archivePath))) {
     return;
   }
-  const destDir = join(stagedDir, "runtime", "workspace");
-  await rm(destDir, { recursive: true, force: true });
-  await mkdir(destDir, { recursive: true, mode: 0o755 });
-  await execFileAsync("tar", ["-xzf", archivePath, "-C", destDir]);
-  await _ensureTreeContainerReadable(destDir);
-  await chmod(destDir, 0o755);
+  await _extractVerifiedArchive(
+    {
+      archivePath,
+      destDir: join(stagedDir, "runtime", "workspace"),
+      logicalId: "runtime/workspace.tar.gz",
+      gzip: true,
+      entries,
+      expectedArchiveSha256,
+    },
+    0o755,
+    true,
+  );
 }
 
-/** Extracts verified `uv-tools/*.tar` archives into `smevals-cache` / `harbor-cache`. */
-async function _extractVerifiedUvToolCaches(stagedDir: string): Promise<void> {
+/** Extracts verified `uv-tools/*.tar` archives into private cache dirs. */
+async function _extractVerifiedUvToolCaches(
+  stagedDir: string,
+  entries: Readonly<CacheEntryMap>,
+  expectedArchiveSha256?: Readonly<Record<string, string>>,
+): Promise<void> {
   await UV_TOOL_EXTRACTIONS.reduce(async (previous, [tarName, cacheName]) => {
     await previous;
     const archivePath = join(stagedDir, "uv-tools", tarName);
     if (!(await _isRegularFileNoFollow(archivePath))) {
       return;
     }
-    const cacheDir = join(stagedDir, "uv-tools", cacheName);
-    await rm(cacheDir, { recursive: true, force: true });
-    await mkdir(cacheDir, { recursive: true, mode: 0o700 });
-    await chmod(cacheDir, 0o700);
-    await execFileAsync("tar", ["-xf", archivePath, "-C", cacheDir]);
+    await _extractVerifiedArchive(
+      {
+        archivePath,
+        destDir: join(stagedDir, "uv-tools", cacheName),
+        logicalId: `uv-tools/${tarName}`,
+        gzip: false,
+        entries,
+        expectedArchiveSha256,
+      },
+      0o700,
+      false,
+    );
   }, Promise.resolve());
 }
 
-/** Populates all staged subdirectories into `tmpStaged` and extracts verified archives. */
-async function _populateTempStagedCache(options: {
-  canonicalInputs: string;
-  tmpStaged: string;
-  entries: CacheEntryMap;
-}): Promise<void> {
+/** Asserts every expected archive digest corresponds to a copied archive. */
+function _assertExpectedArchivesPresent(
+  entries: Readonly<CacheEntryMap>,
+  expectedArchiveSha256?: Readonly<Record<string, string>>,
+): void {
+  if (expectedArchiveSha256 === undefined) {
+    return;
+  }
+  Object.keys(expectedArchiveSha256).forEach((logicalId) => {
+    if (entries[logicalId] === undefined) {
+      throw new Error(`Expected staged archive missing: ${logicalId}.`);
+    }
+  });
+}
+
+/** Populates staged subdirs into `tmpStaged` and extracts verified archives. */
+async function _populateTempStagedCache(
+  options: Readonly<PopulateTempStagedCacheOptions>,
+): Promise<void> {
   const hasWorkspaceArchive = await _isRegularFileNoFollow(
     join(options.canonicalInputs, "runtime", "workspace.tar.gz"),
   );
@@ -331,8 +701,20 @@ async function _populateTempStagedCache(options: {
       entries: options.entries,
     });
   }, Promise.resolve());
-  await _extractVerifiedRuntimeWorkspace(options.tmpStaged);
-  await _extractVerifiedUvToolCaches(options.tmpStaged);
+  _assertExpectedArchivesPresent(
+    options.entries,
+    options.expectedArchiveSha256,
+  );
+  await _extractVerifiedRuntimeWorkspace(
+    options.tmpStaged,
+    options.entries,
+    options.expectedArchiveSha256,
+  );
+  await _extractVerifiedUvToolCaches(
+    options.tmpStaged,
+    options.entries,
+    options.expectedArchiveSha256,
+  );
 }
 
 /** Atomically replaces `<runtimeDir>/staged` with validated `tmpStaged`. */
@@ -368,46 +750,69 @@ async function _swapStagedDirAtomic(
   }
 }
 
-/** Validates and atomically writes `cache-manifest.json` (`0o600`) with leak check. */
-async function _writeValidatedCacheManifest(options: {
-  tmpStaged: string;
-  runId: string;
-  entries: CacheEntryMap;
-  canonicalInputs: string;
-  canonicalOut: string;
-}): Promise<void> {
-  const manifest = STAGED_CACHE_MANIFEST_SCHEMA.parse({
+/** Validates and writes `cache-manifest.json` (`0o600`) with leak check. */
+async function _writeValidatedCacheManifest(
+  options: Readonly<WriteValidatedCacheManifestOptions>,
+): Promise<void> {
+  const checked = STAGED_CACHE_MANIFEST_SCHEMA.safeParse({
     schemaVersion: 1,
     runId: options.runId,
     entries: options.entries,
   });
+  if (!checked.success) {
+    throw new Error(formatSafeZodError("cache-manifest.json", checked.error));
+  }
+  const manifest = checked.data;
   const serialized = `${JSON.stringify(manifest, undefined, 2)}\n`;
   assertNoLeakedBytes(manifest, serialized, {
     label: "staged-cache-manifest",
     forbiddenPaths: [options.canonicalInputs, options.canonicalOut],
   });
-  await _writeAtomicFile(
-    options.tmpStaged,
-    "cache-manifest.json",
-    Buffer.from(serialized, "utf8"),
-    0o600,
-  );
+  await _writeAtomicFile({
+    dir: options.tmpStaged,
+    name: "cache-manifest.json",
+    bytes: Buffer.from(serialized, "utf8"),
+    mode: 0o600,
+  });
+}
+
+/** Validates that a manifest entry key stays inside an allowed subdir. */
+function _parseSafeManifestLogicalId(logicalId: string): string[] {
+  if (
+    logicalId === "" ||
+    logicalId.startsWith("/") ||
+    logicalId.includes("\\") ||
+    logicalId.includes("\0")
+  ) {
+    throw new Error("Invalid staged cache manifest entry path.");
+  }
+  const segments = logicalId.split("/");
+  if (
+    segments.length < 2 ||
+    segments.some((segment) => {
+      return segment === "" || segment === "." || segment === "..";
+    })
+  ) {
+    throw new Error("Invalid staged cache manifest entry segments.");
+  }
+  if (!ALLOWED_STAGED_SUBDIR_SET.has(segments[0]!)) {
+    throw new Error("Disallowed staged cache manifest subdirectory.");
+  }
+  return segments;
 }
 
 /**
  * Prepares the private sibling staged cache indexed strictly by
- * campaign-relative logical IDs, extracting verified `runtime/workspace.tar.gz`
- * and `uv-tools/*.tar` caches with container-readable permissions on runtime
- * mounts (`0o755`/`a+rX`) while keeping the sibling root and manifest private
- * (`0o700`/`0o600`) and persisting zero host `$INPUTS` path mappings.
+ * campaign-relative logical IDs, verifying archive SHA-256 digests and tar
+ * member safety before extracting `runtime/workspace.tar.gz` and
+ * `uv-tools/*.tar` with `--no-same-owner`, masking container-readable
+ * permissions (`0o755`/`0o644`), and persisting zero host `$INPUTS` mappings.
  *
- * @param options Canonical inputs dir, canonical out dir, and campaign `runId`.
+ * @param options Canonical inputs/out dirs, `runId`, and archive digests.
  */
-export async function preparePrivateSiblingStagedCache(options: {
-  canonicalInputs: string;
-  canonicalOut: string;
-  runId: string;
-}): Promise<void> {
+export async function preparePrivateSiblingStagedCache(
+  options: Readonly<PreparePrivateSiblingStagedCacheOptions>,
+): Promise<void> {
   const runtimeDir = resolveSiblingRuntimeDir(options.canonicalOut);
   const checkedRuntime = await assertSafeEvidencePath(
     runtimeDir,
@@ -429,6 +834,7 @@ export async function preparePrivateSiblingStagedCache(options: {
       canonicalInputs: options.canonicalInputs,
       tmpStaged,
       entries,
+      expectedArchiveSha256: options.expectedArchiveSha256,
     });
     await _writeValidatedCacheManifest({
       tmpStaged,
@@ -442,4 +848,66 @@ export async function preparePrivateSiblingStagedCache(options: {
     await rm(tmpStaged, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
+}
+
+/** Verifies every entry recorded in `manifest` matches its file on disk. */
+async function _verifyStagedCacheEntries(
+  canonicalStaged: string,
+  entries: Readonly<CacheEntryMap>,
+): Promise<void> {
+  const entryList = Object.entries(entries);
+  await _runInBatches(entryList, FILE_BATCH_CONCURRENCY, async ([id, meta]) => {
+    const segments = _parseSafeManifestLogicalId(id);
+    const { bytes } = await _readRegularNoFollow(
+      join(canonicalStaged, ...segments),
+      `staged cache entry ${id}`,
+    );
+    if (bytes.byteLength !== meta.bytes || sha256Hex(bytes) !== meta.sha256) {
+      throw new Error(`Staged cache entry hash mismatch: ${id}.`);
+    }
+  });
+}
+
+/**
+ * Verifies `<stagedCacheDir>/cache-manifest.json` (`schemaVersion`, `runId`,
+ * leak scan, and every entry's regular-file byte length and SHA-256 digest)
+ * before `smoke` or `run` dispatches any slot.
+ *
+ * @param options Staged cache dir, expected `runId`, and optional `out`.
+ * @returns Validated `StagedCacheManifest`.
+ */
+export async function verifyPrivateSiblingStagedCache(
+  options: Readonly<VerifyPrivateSiblingStagedCacheOptions>,
+): Promise<StagedCacheManifest> {
+  const checked = await assertSafeEvidencePath(
+    options.stagedCacheDir,
+    "staged cache directory",
+  );
+  if (!checked.exists) {
+    throw new Error(
+      "Missing private sibling staged cache; run `pnpm magpie-eval stage` first.",
+    );
+  }
+  const { bytes: manifestBytes } = await _readRegularNoFollow(
+    join(checked.canonical, "cache-manifest.json"),
+    "cache-manifest.json",
+  );
+  const manifest = parseJsonStrictSafe(
+    manifestBytes.toString("utf8"),
+    STAGED_CACHE_MANIFEST_SCHEMA,
+    "cache-manifest.json",
+  );
+  if (options.canonicalOut !== undefined) {
+    assertNoLeakedBytes(manifest, manifestBytes, {
+      label: "staged-cache-manifest",
+      forbiddenPaths: [options.canonicalOut],
+    });
+  }
+  if (manifest.runId !== options.expectedRunId) {
+    throw new Error(
+      "Staged cache cache-manifest.json runId does not match campaign.json.",
+    );
+  }
+  await _verifyStagedCacheEntries(checked.canonical, manifest.entries);
+  return manifest;
 }

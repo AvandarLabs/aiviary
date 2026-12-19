@@ -19,6 +19,8 @@ import { loadCalibrationManifest } from "../calibration/calibration.ts";
 import {
   assertSafeEvidencePath,
   cleanupOwnedScratch,
+  formatSafeZodError,
+  parseJsonStrictSafe,
   readEvidence,
   saveEvidence,
 } from "../evidence/evidence.ts";
@@ -158,7 +160,7 @@ function _errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-/** Reads an existing non-symlink regular file safely without reopening its path. */
+/** Reads an existing non-symlink regular file without reopening its path. */
 async function _readRegularNoFollow(
   filePath: string,
   label: string,
@@ -200,7 +202,7 @@ export function resolveSiblingRuntimeDir(canonicalOut: string): string {
   );
 }
 
-/** Hashes a fixed list of repo-relative regular files into one combined SHA-256. */
+/** Hashes repo-relative regular files into one combined SHA-256 digest. */
 async function _hashFileList(
   realRoot: string,
   relPaths: readonly string[],
@@ -304,12 +306,13 @@ export async function computeCampaignSourceHashes(
 }
 
 /**
- * Verifies baseline, schedule, calibration, `cleanInputHashes`, and optional
+ * Verifies baseline, schedule, calibration, `cleanInputHashes`, and required
  * `sourceHashes` against current repo state without silently resealing.
  *
  * @param campaign Persisted campaign manifest to verify.
  * @param repoRoot Optional repository root path.
- * @param verifyRepoBaseline Optional baseline/calibration verifier (defaults to `loadCalibrationManifest`).
+ * @param verifyRepoBaseline Optional baseline/calibration verifier
+ *   (defaults to `loadCalibrationManifest`).
  */
 export async function assertCampaignPinsUnchanged(
   campaign: Readonly<Campaign>,
@@ -342,8 +345,12 @@ export async function assertCampaignPinsUnchanged(
       "Campaign cleanInputHashes pin drift detected; changed measurement code or inputs require a new campaign.",
     );
   }
+  if (campaign.sourceHashes === undefined) {
+    throw new Error(
+      "Campaign sourceHashes pin missing; missing source hashes require a new campaign.",
+    );
+  }
   if (
-    campaign.sourceHashes !== undefined &&
     canonicalizeJson(sourceHashes) !== canonicalizeJson(campaign.sourceHashes)
   ) {
     throw new Error(
@@ -352,7 +359,7 @@ export async function assertCampaignPinsUnchanged(
   }
 }
 
-/** Reads and parses a regular lock file payload, throwing actionable stale-lock errors. */
+/** Reads a regular lock payload, throwing actionable stale-lock errors. */
 async function _readLockPayload(
   lockPath: string,
 ): Promise<z.infer<typeof LOCK_PAYLOAD_SCHEMA>> {
@@ -447,7 +454,7 @@ export function hasActualHarborVerifierExecution(
   });
 }
 
-/** Ensures private `0700` directory exists safely outside Git with no symlinks. */
+/** Ensures a private `0700` dir exists safely outside Git with no symlinks. */
 async function _ensurePrivateDir(
   dirPath: string,
   label: string,
@@ -466,39 +473,15 @@ async function _ensurePrivateDir(
   return checked.canonical;
 }
 
-/**
- * Atomically writes `pair-markers.json` (`0600`, exclusive temp + fsync + rename)
- * inside `runtimeDir`.
- *
- * @param runtimeDir Private sibling runtime directory.
- * @param markers Validated pair markers payload.
- */
-export async function writePairMarkersAtomic(
-  runtimeDir: string,
-  markers: Readonly<PairMarkersFile>,
+/** Writes `bytes` to `targetPath` via exclusive temp, fsync, and rename. */
+async function _writePrivateFileAtomic(
+  canonicalDir: string,
+  targetPath: string,
+  bytes: Uint8Array,
 ): Promise<void> {
-  const validated = PAIR_MARKERS_SCHEMA.parse(markers);
-  const canonicalRuntime = await _ensurePrivateDir(
-    runtimeDir,
-    "campaign runtime directory",
-  );
-  const targetPath = join(canonicalRuntime, "pair-markers.json");
-  const existing = await lstat(targetPath).catch((error: unknown) => {
-    return _errorCode(error) === "ENOENT" ? undefined : Promise.reject(error);
-  });
-  if (
-    existing !== undefined &&
-    (existing.isSymbolicLink() || !existing.isFile())
-  ) {
-    throw new Error("Refusing to overwrite non-regular pair-markers.json.");
-  }
   const tmpPath = join(
-    canonicalRuntime,
+    canonicalDir,
     `.tmp-markers-${randomBytes(12).toString("hex")}`,
-  );
-  const bytes = Buffer.from(
-    `${JSON.stringify(validated, undefined, 2)}\n`,
-    "utf8",
   );
   const handle = await open(tmpPath, EXCLUSIVE_WRITE_FLAGS, 0o600);
   try {
@@ -518,6 +501,42 @@ export async function writePairMarkersAtomic(
   }
 }
 
+/**
+ * Atomically writes `pair-markers.json` (`0600`, exclusive temp + fsync +
+ * rename) inside `runtimeDir`.
+ *
+ * @param runtimeDir Private sibling runtime directory.
+ * @param markers Validated pair markers payload.
+ */
+export async function writePairMarkersAtomic(
+  runtimeDir: string,
+  markers: Readonly<PairMarkersFile>,
+): Promise<void> {
+  const checked = PAIR_MARKERS_SCHEMA.safeParse(markers);
+  if (!checked.success) {
+    throw new Error(formatSafeZodError("pair-markers.json", checked.error));
+  }
+  const canonicalRuntime = await _ensurePrivateDir(
+    runtimeDir,
+    "campaign runtime directory",
+  );
+  const targetPath = join(canonicalRuntime, "pair-markers.json");
+  const existing = await lstat(targetPath).catch((error: unknown) => {
+    return _errorCode(error) === "ENOENT" ? undefined : Promise.reject(error);
+  });
+  if (
+    existing !== undefined &&
+    (existing.isSymbolicLink() || !existing.isFile())
+  ) {
+    throw new Error("Refusing to overwrite non-regular pair-markers.json.");
+  }
+  const bytes = Buffer.from(
+    `${JSON.stringify(checked.data, undefined, 2)}\n`,
+    "utf8",
+  );
+  await _writePrivateFileAtomic(canonicalRuntime, targetPath, bytes);
+}
+
 /** Reads optional `pair-markers.json` from `runtimeDir`, validating runId. */
 async function _readOptionalPairMarkers(
   runtimeDir: string,
@@ -533,7 +552,11 @@ async function _readOptionalPairMarkers(
     }
     throw error;
   }
-  const parsed = PAIR_MARKERS_SCHEMA.parse(JSON.parse(bytes.toString("utf8")));
+  const parsed = parseJsonStrictSafe(
+    bytes.toString("utf8"),
+    PAIR_MARKERS_SCHEMA,
+    "pair-markers.json",
+  );
   if (parsed.runId !== runId) {
     throw new Error("pair-markers.json runId does not match campaign.json.");
   }
@@ -547,11 +570,13 @@ async function _readOptionalPairMarkers(
  *
  * @param options Sibling runtime directory, campaign `runId`, and `out`.
  */
-export async function cleanupOwnedScratchTree(options: {
-  runtimeDir: string;
-  runId: string;
-  out: string;
-}): Promise<void> {
+export async function cleanupOwnedScratchTree(
+  options: Readonly<{
+    runtimeDir: string;
+    runId: string;
+    out: string;
+  }>,
+): Promise<void> {
   const scratchRoot = join(options.runtimeDir, "scratch");
   let stats;
   try {
@@ -589,8 +614,14 @@ function _computePairSha256(rows: readonly Attempt[]): string {
   return sha256Hex(canonicalizeJson(ordered));
 }
 
-/** Extracts unambiguous expected arm `configId` lookup from `resources`. */
-function _expectedArmConfigs(
+/**
+ * Extracts unambiguous expected arm `configId` pins from `resources`, throwing
+ * if either arm contains conflicting calibrated `configId` entries.
+ *
+ * @param resources Persisted calibration resources.
+ * @returns Unique expected `configId` per arm when present.
+ */
+export function resolveExpectedArmConfigs(
   resources: readonly Resource[],
 ): Partial<Record<Arm, string>> {
   const seen: Record<Arm, Set<string>> = {
@@ -622,13 +653,18 @@ function _expectedArmConfigs(
   };
 }
 
-/** Asserts every persisted row matches campaign, schedule, and config pins. */
-function _assertPersistedAttemptPins(options: {
+type AssertPersistedAttemptPinsOptions = {
   attempts: readonly Attempt[];
   campaign: Readonly<Campaign>;
   resources: readonly Resource[];
   expectedSlots: readonly Slot[];
-}): void {
+};
+
+/** Asserts every persisted row matches campaign, schedule, and config pins. */
+function _assertPersistedAttemptPins(
+  options: Readonly<AssertPersistedAttemptPinsOptions>,
+): void {
+  const armConfigs = resolveExpectedArmConfigs(options.resources);
   if (options.attempts.length === 0) {
     return;
   }
@@ -637,7 +673,6 @@ function _assertPersistedAttemptPins(options: {
       return [`${slot.pairId}::${slot.arm}`, slot] as const;
     }),
   );
-  const armConfigs = _expectedArmConfigs(options.resources);
   if (
     armConfigs["bare-pi"] === undefined ||
     armConfigs["magpie-legacy"] === undefined
@@ -675,7 +710,7 @@ type RecoveredGroupMaps = {
   nextMarkers: PairMarkersFile;
 };
 
-/** Verifies any previously persisted pair markers still match `attempts.jsonl`. */
+/** Verifies previously persisted pair markers still match `attempts.jsonl`. */
 function _assertExistingMarkersIntact(
   existingMarkers: Readonly<PairMarkersFile> | undefined,
   completedMarkers: Readonly<PairMarkersFile["completedPairs"]>,
@@ -717,15 +752,16 @@ function _recordInvalidGroup(
   pairId: string,
   group: number,
 ): void {
-  const next = [...(invalidGroupsByPair.get(pairId) ?? []), group].sort(
-    (left, right) => {
-      return left - right;
-    },
-  );
-  invalidGroupsByPair.set(pairId, next);
+  const updatedGroups = [
+    ...(invalidGroupsByPair.get(pairId) ?? []),
+    group,
+  ].sort((left, right) => {
+    return left - right;
+  });
+  invalidGroupsByPair.set(pairId, updatedGroups);
 }
 
-/** Groups persisted attempts and atomically reconciles valid vs invalid groups. */
+/** Groups persisted attempts and reconciles valid vs invalid groups. */
 function _reconcileAttemptGroups(options: {
   runId: string;
   attempts: readonly Attempt[];
@@ -810,7 +846,7 @@ type PersistRecoveryOptions = {
   repoRoot: string;
 };
 
-/** Persists atomically recovered markers, summary, and promoted campaign gates. */
+/** Persists recovered markers, summary, and promoted campaign gates. */
 async function _persistRecoveryUpdates(
   options: Readonly<PersistRecoveryOptions>,
 ): Promise<{ campaign: Campaign; summary: Summary }> {

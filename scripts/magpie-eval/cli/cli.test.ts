@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -15,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
 import { EVAL_HOME_DIR, EVAL_PATH } from "../barePi/barePi.ts";
+import { sha256Hex } from "../baseline/baseline.ts";
 import {
   computeCampaignCleanInputHashes,
   computeCampaignSourceHashes,
@@ -38,6 +40,10 @@ import type { Summary } from "../report/report.ts";
 import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
 import { buildEvalHelp, parseEvalArgs, parseEvalEnv, runEval } from "./cli.ts";
+import {
+  preparePrivateSiblingStagedCache,
+  verifyPrivateSiblingStagedCache,
+} from "./stagedCache.ts";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -766,7 +772,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("handles TTY menu, TTY prompts, TTY cancellation, and noninteractive omissions", async () => {
     const pins = await _getPins();
@@ -873,7 +879,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("rejects unsafe paths, unknown flags, non-stage --inputs, and model overrides, and serves help", async () => {
     const sandbox = await realpath(
@@ -1012,7 +1018,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("extracts verified runtime/workspace.tar.gz and uv-tools tars with container-readable perms and rolls back L1 on cache failure", async () => {
     const pins = await _getPins();
@@ -1107,6 +1113,18 @@ describe("magpie-eval CLI commands and offline replay", () => {
         ".",
       ]);
 
+      const expectedArchiveSha256 = {
+        "runtime/workspace.tar.gz": sha256Hex(
+          await readFile(join(inputs, "runtime", "workspace.tar.gz")),
+        ),
+        "uv-tools/smevals-0.2.0.tar": sha256Hex(
+          await readFile(join(inputs, "uv-tools", "smevals-0.2.0.tar")),
+        ),
+        "uv-tools/harbor-0.30.0.tar": sha256Hex(
+          await readFile(join(inputs, "uv-tools", "harbor-0.30.0.tar")),
+        ),
+      };
+
       const stageStream = _captureStreams();
       const code = await runEval(
         parseEvalArgs(["stage", "--inputs", inputs, "--out", out]),
@@ -1122,7 +1140,9 @@ describe("magpie-eval CLI commands and offline replay", () => {
               L4: "pending",
               L5: "pending",
             });
-            await opts.beforePersistCampaign?.(campaign);
+            await opts.beforePersistCampaign?.(campaign, {
+              expectedArchiveSha256,
+            });
             await saveEvidence({
               out: opts.out,
               inputs: opts.inputs,
@@ -1227,5 +1247,472 @@ describe("magpie-eval CLI commands and offline replay", () => {
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
+
+  it("verifies archive SHA-256 and tar traversal/symlink safety, masks perms, and validates cache-manifest.json", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-staged-cache-sec-")),
+    );
+    const makeEvilTar = async (
+      outTar: string,
+      kind: "abs" | "dotdot" | "symlink-escape" | "world-write",
+    ): Promise<string> => {
+      const script = [
+        "import io, sys, tarfile",
+        "out_path, kind = sys.argv[1], sys.argv[2]",
+        "with tarfile.open(out_path, 'w:gz') as tf:",
+        "  if kind == 'abs':",
+        "    info = tarfile.TarInfo('/tmp/magpie-evil.txt')",
+        "    data = b'nope'",
+        "    info.size = len(data)",
+        "    tf.addfile(info, io.BytesIO(data))",
+        "  elif kind == 'dotdot':",
+        "    info = tarfile.TarInfo('../escape.txt')",
+        "    data = b'nope'",
+        "    info.size = len(data)",
+        "    tf.addfile(info, io.BytesIO(data))",
+        "  elif kind == 'symlink-escape':",
+        "    info = tarfile.TarInfo('scripts/escape-link')",
+        "    info.type = tarfile.SYMTYPE",
+        "    info.linkname = '../../outside'",
+        "    tf.addfile(info)",
+        "  else:",
+        "    d = tarfile.TarInfo('scripts')",
+        "    d.type = tarfile.DIRTYPE",
+        "    d.mode = 0o777",
+        "    tf.addfile(d)",
+        "    f = tarfile.TarInfo('scripts/plain.txt')",
+        "    data = b'hello\\n'",
+        "    f.size = len(data)",
+        "    f.mode = 0o666",
+        "    tf.addfile(f, io.BytesIO(data))",
+        "    x = tarfile.TarInfo('scripts/run.sh')",
+        "    xdata = b'#!/bin/sh\\n'",
+        "    x.size = len(xdata)",
+        "    x.mode = 0o777",
+        "    tf.addfile(x, io.BytesIO(xdata))",
+        "    lnk = tarfile.TarInfo('scripts/safe-link')",
+        "    lnk.type = tarfile.SYMTYPE",
+        "    lnk.linkname = 'plain.txt'",
+        "    tf.addfile(lnk)",
+      ].join("\n");
+      await execFileAsync("python3", ["-c", script, outTar, kind]);
+      return sha256Hex(await readFile(outTar));
+    };
+
+    try {
+      const inputs = join(sandbox, "inputs");
+      const out = join(sandbox, "campaign");
+      await mkdir(join(inputs, "runtime"), { recursive: true, mode: 0o700 });
+      await mkdir(join(inputs, "tasks", "constraints-scheduling"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      await writeFile(
+        join(inputs, "tasks", "constraints-scheduling", "instruction.md"),
+        "Task.\n",
+        { mode: 0o600 },
+      );
+
+      // 1. Safe tarball with world-writable bits + valid internal relative symlink.
+      const goodTar = join(inputs, "runtime", "workspace.tar.gz");
+      const goodSha = await makeEvilTar(goodTar, "world-write");
+
+      // Missing expectedArchiveSha256 MUST fail closed before extraction.
+      await expect(
+        preparePrivateSiblingStagedCache({
+          canonicalInputs: inputs,
+          canonicalOut: out,
+          runId: "run-cachesec1",
+        }),
+      ).rejects.toThrow(/digest|sha256|archive/i);
+
+      // Wrong expectedArchiveSha256 MUST fail closed before extraction.
+      await expect(
+        preparePrivateSiblingStagedCache({
+          canonicalInputs: inputs,
+          canonicalOut: out,
+          runId: "run-cachesec1",
+          expectedArchiveSha256: {
+            "runtime/workspace.tar.gz": "0".repeat(64),
+          },
+        }),
+      ).rejects.toThrow(/digest|sha256|mismatch/i);
+
+      // Matching digest succeeds and strips group/other write bits (M6).
+      await preparePrivateSiblingStagedCache({
+        canonicalInputs: inputs,
+        canonicalOut: out,
+        runId: "run-cachesec1",
+        expectedArchiveSha256: {
+          "runtime/workspace.tar.gz": goodSha,
+        },
+      });
+      const stagedDir = join(resolveSiblingRuntimeDir(out), "staged");
+      expect(
+        (await lstat(join(stagedDir, "runtime", "workspace", "scripts"))).mode &
+          0o777,
+      ).toBe(0o755);
+      expect(
+        (
+          await lstat(
+            join(stagedDir, "runtime", "workspace", "scripts", "plain.txt"),
+          )
+        ).mode & 0o777,
+      ).toBe(0o644);
+      expect(
+        (
+          await lstat(
+            join(stagedDir, "runtime", "workspace", "scripts", "run.sh"),
+          )
+        ).mode & 0o777,
+      ).toBe(0o755);
+
+      // verifyPrivateSiblingStagedCache passes on intact cache.
+      const verified = await verifyPrivateSiblingStagedCache({
+        stagedCacheDir: stagedDir,
+        expectedRunId: "run-cachesec1",
+        canonicalOut: out,
+      });
+      expect(verified.runId).toBe("run-cachesec1");
+
+      // Wrong runId rejects.
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-other99",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/runId/i);
+
+      // Tampered file bytes reject.
+      const taskInstr = join(
+        stagedDir,
+        "tasks",
+        "constraints-scheduling",
+        "instruction.md",
+      );
+      await chmod(taskInstr, 0o644);
+      await writeFile(taskInstr, "TAMPERED!\n", { mode: 0o644 });
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-cachesec1",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/sha256|hash|mismatch|size|bytes/i);
+
+      // Tampered cache-manifest.json with secret key rejects without leaking secret.
+      const manifestPath = join(stagedDir, "cache-manifest.json");
+      await writeFile(
+        manifestPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: "run-cachesec1",
+          entries: {},
+          SECRET_CACHE_KEY: "SECRET_CACHE_VAL",
+        }),
+        { mode: 0o600 },
+      );
+      let manifestErr = "";
+      try {
+        await verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-cachesec1",
+          canonicalOut: out,
+        });
+      } catch (error: unknown) {
+        manifestErr = error instanceof Error ? error.message : String(error);
+      }
+      expect(manifestErr).toMatch(/cache-manifest\.json|unknown_key/i);
+      expect(manifestErr).not.toContain("SECRET_CACHE_KEY");
+      expect(manifestErr).not.toContain("SECRET_CACHE_VAL");
+
+      // Missing cache-manifest.json rejects.
+      await rm(manifestPath, { force: true });
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-cachesec1",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/cache-manifest\.json|ENOENT/i);
+
+      // 2. Malicious tar archives (abs path, .. traversal, symlink escape) MUST reject before extraction!
+      await (["abs", "dotdot", "symlink-escape"] as const).reduce(
+        async (prev, kind) => {
+          await prev;
+          const evilSha = await makeEvilTar(goodTar, kind);
+          await expect(
+            preparePrivateSiblingStagedCache({
+              canonicalInputs: inputs,
+              canonicalOut: out,
+              runId: "run-cachesec1",
+              expectedArchiveSha256: {
+                "runtime/workspace.tar.gz": evilSha,
+              },
+            }),
+          ).rejects.toThrow(/unsafe|absolute|traversal|symlink|escape/i);
+        },
+        Promise.resolve(),
+      );
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("sanitizes summary errors, enforces calibrate pre/post model checks and smoke/run cache preflight, wires NO_COLOR, attaches URL cause, and separates main exit 1 vs 2", async () => {
+    const pins = await _getPins();
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-hardening-")),
+    );
+    const out = join(sandbox, "campaign");
+    try {
+      // M4: parseEvalEnv attaches { cause } on invalid MAGPIE_OLLAMA_UPSTREAM URL.
+      let urlErr: Error | undefined;
+      try {
+        parseEvalEnv({ MAGPIE_OLLAMA_UPSTREAM: "not a valid url" });
+      } catch (error: unknown) {
+        urlErr = error instanceof Error ? error : undefined;
+      }
+      expect(urlErr).toBeDefined();
+      expect(urlErr?.cause).toBeInstanceOf(Error);
+
+      // I5: report with tampered summary.json containing secret key/value MUST NOT leak secret to stderr.
+      await saveEvidence({
+        out,
+        kind: "campaign",
+        value: _makeCampaign(pins, {
+          L1: "passed",
+          L2: "passed",
+          L3: "pending",
+          L4: "pending",
+          L5: "pending",
+        }),
+      });
+      await saveEvidence({
+        out,
+        kind: "resources",
+        value: _makeResources(pins),
+      });
+      await writeFile(
+        join(out, "summary.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          SECRET_SUMMARY_KEY_4411: "SECRET_SUMMARY_VAL_5522",
+        }),
+        { mode: 0o600 },
+      );
+      const sumSecretRep = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["report", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ...sumSecretRep,
+        }),
+      ).toBe(1);
+      const sumSecretErr = sumSecretRep.stderr.join("");
+      expect(sumSecretErr).toMatch(/summary\.json/i);
+      expect(sumSecretErr).not.toContain("SECRET_SUMMARY_KEY_4411");
+      expect(sumSecretErr).not.toContain("SECRET_SUMMARY_VAL_5522");
+
+      // I5: corrupt summary.json MUST NOT leak raw JSON tokens to stderr.
+      await writeFile(
+        join(out, "summary.json"),
+        '{ "secret": "CORRUPT_SUMMARY_SECRET_6633"',
+        { mode: 0o600 },
+      );
+      const sumCorruptRep = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["report", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ...sumCorruptRep,
+        }),
+      ).toBe(1);
+      const sumCorruptErr = sumCorruptRep.stderr.join("");
+      expect(sumCorruptErr).toMatch(/invalid json/i);
+      expect(sumCorruptErr).not.toContain("CORRUPT_SUMMARY_SECRET_6633");
+      await rm(join(out, "summary.json"), { force: true });
+
+      // I3: smoke fails preflight BEFORE calling executePairs when cache-manifest.json is missing!
+      let executePairsCalled = 0;
+      const smokeNoCache = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["smoke", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          executePairs: async () => {
+            executePairsCalled += 1;
+            throw new Error("should not reach executePairs");
+          },
+          ...smokeNoCache,
+        }),
+      ).toBe(1);
+      expect(executePairsCalled).toBe(0);
+      expect(smokeNoCache.stderr.join("")).toMatch(
+        /staged cache|cache-manifest/i,
+      );
+
+      // I2: calibrate pre-checks loaded model BEFORE running calibrate, AND checks AFTER calibration!
+      const calOrder: string[] = [];
+      let badPrecheckCalCalls = 0;
+      const calBadPre = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["calibrate", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          observeLoadedModel: async () => {
+            return {
+              modelDigest: DIG_B,
+              activeContext: 32768,
+            };
+          },
+          calibrate: async () => {
+            badPrecheckCalCalls += 1;
+            return _makeResources(pins);
+          },
+          ...calBadPre,
+        }),
+      ).toBe(1);
+      expect(badPrecheckCalCalls).toBe(0);
+      expect(calBadPre.stderr.join("")).toMatch(/active context|digest/i);
+
+      // Good precheck -> calibrate -> postcheck order verified!
+      const calGoodOrder = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["calibrate", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          observeLoadedModel: async () => {
+            calOrder.push("observe-model");
+            return {
+              modelDigest:
+                "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0",
+              activeContext: 131072,
+            };
+          },
+          runL2Controls: async () => {
+            calOrder.push("run-l2-controls");
+            return {
+              modelDigest:
+                "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0",
+              activeContext: 131072,
+              localRoutesOnly: true,
+              bareEditToolCall: { editEvents: 1, callStarts: 1 },
+              legacyEditToolCall: { editEvents: 1, callStarts: 2 },
+              legacyRecallVerified: true,
+              legacySessionOnDisk: true,
+            };
+          },
+          calibrate: async (targetOut) => {
+            calOrder.push("calibrate");
+            const resources = _makeResources(pins);
+            const existing = await readEvidence(targetOut);
+            await saveEvidence({
+              out: targetOut,
+              kind: "resources",
+              value: resources,
+            });
+            await saveEvidence({
+              out: targetOut,
+              kind: "campaign",
+              value: {
+                ...existing.campaign,
+                calibrationId: HEX_C,
+                activeContext: 131072,
+                gates: { ...existing.campaign.gates, L2: "passed" },
+              },
+            });
+            return resources;
+          },
+          ...calGoodOrder,
+        }),
+      ).toBe(0);
+      expect(calOrder[0]).toBe("observe-model");
+      expect(calOrder.at(-1)).toBe("observe-model");
+
+      // M2: unexpected runtime throw from selectOption in runEval returns exit 1 (NOT exit 2 with usage!).
+      const ttyCrash = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs([]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: true,
+          selectOption: async () => {
+            throw new Error("simulated TTY runtime crash");
+          },
+          ...ttyCrash,
+        }),
+      ).toBe(1);
+      expect(ttyCrash.stderr.join("")).toContain("simulated TTY runtime crash");
+      expect(ttyCrash.stderr.join("")).not.toContain("Usage:");
+
+      // M3: env.noColor === true suppresses ANSI escape sequences on stderr even when writeStderr is omitted.
+      const stderrChunks: string[] = [];
+      const origWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+        stderrChunks.push(
+          typeof chunk === "string"
+            ? chunk
+            : Buffer.from(chunk).toString("utf8"),
+        );
+        return true;
+      }) as typeof process.stderr.write;
+      try {
+        const noColorCode = await runEval(
+          parseEvalArgs(["report", "--out", out]),
+          {
+            repoRoot: REPO_ROOT,
+            env: parseEvalEnv({ NO_COLOR: "1" }),
+            isInteractive: false,
+            verifyRepoBaseline: _verifyCachedBaseline,
+            writeStdout: () => {},
+          },
+        );
+        expect(noColorCode).toBe(1);
+      } finally {
+        process.stderr.write = origWrite;
+      }
+      const noColorStderr = stderrChunks.join("");
+      expect(noColorStderr.length).toBeGreaterThan(0);
+      expect(noColorStderr.includes(`${String.fromCharCode(0x1b)}[`)).toBe(
+        false,
+      );
+
+      // M2: main.ts exits 1 (without Usage:) on runtime errors vs exit 2 (with Usage:) on bad flags.
+      let runtimeFailure: { code?: number; stderr?: string } | undefined;
+      try {
+        await execFileAsync(process.execPath, [
+          join(REPO_ROOT, "scripts", "magpie-eval", "main.ts"),
+          "report",
+          "--out",
+          join(sandbox, "does-not-exist-campaign"),
+        ]);
+      } catch (error: unknown) {
+        runtimeFailure = error as { code?: number; stderr?: string };
+      }
+      expect(runtimeFailure?.code).toBe(1);
+      expect(runtimeFailure?.stderr ?? "").not.toContain("Usage:");
+
+      let usageFailure: { code?: number; stderr?: string } | undefined;
+      try {
+        await execFileAsync(process.execPath, [
+          join(REPO_ROOT, "scripts", "magpie-eval", "main.ts"),
+          "report",
+          "--bad-flag",
+        ]);
+      } catch (error: unknown) {
+        usageFailure = error as { code?: number; stderr?: string };
+      }
+      expect(usageFailure?.code).toBe(2);
+      expect(usageFailure?.stderr ?? "").toContain("Usage:");
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

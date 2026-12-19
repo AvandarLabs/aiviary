@@ -311,6 +311,11 @@ export type ClassifyVerifierControlOptions = VerifierControlOutcome & {
   expectedTestShSha256: string;
 };
 
+/** Context passed to `beforePersistCampaign` with verified archive digests. */
+export type BeforePersistCampaignContext = {
+  expectedArchiveSha256: Readonly<Record<string, string>>;
+};
+
 /** Options accepted by `stageInputs`. */
 export type StageInputsOptions = {
   inputs: string;
@@ -330,7 +335,10 @@ export type StageInputsOptions = {
   taskVerifier?: StagedTaskVerifier;
   controlRunner?: VerifierControlRunner;
   suiteControls?: Partial<StageL1SuiteControls>;
-  beforePersistCampaign?: (campaign: Readonly<Campaign>) => Promise<void>;
+  beforePersistCampaign?: (
+    campaign: Readonly<Campaign>,
+    context?: Readonly<BeforePersistCampaignContext>,
+  ) => Promise<void>;
 };
 
 const VERIFY_TASK_JSON_SCHEMA = z.strictObject({
@@ -2201,7 +2209,14 @@ export async function stageInputs(
     revision: options.revision,
   });
   if (options.beforePersistCampaign !== undefined) {
-    await options.beforePersistCampaign(campaign);
+    await options.beforePersistCampaign(campaign, {
+      expectedArchiveSha256: {
+        [manifest.runtime.workspaceArchivePath]:
+          manifest.runtime.workspaceArchiveSha256,
+        [manifest.uvTools.smevals.file]: manifest.uvTools.smevals.sha256,
+        [manifest.uvTools.harbor.file]: manifest.uvTools.harbor.sha256,
+      },
+    });
   }
   await saveEvidence({
     out: options.out,

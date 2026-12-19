@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import {
   lstat,
   mkdir,
@@ -20,6 +21,7 @@ import {
 } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
 import { createMeter } from "../meter/meter.ts";
+import type { ProcessExitInfo } from "../meter/meter.ts";
 import { resolveLocalUpstream, startRelay } from "../relay/relay.ts";
 import type { L2ControlVerification } from "./calibration.ts";
 
@@ -27,6 +29,12 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
 const DEFAULT_UPSTREAM = new URL("http://127.0.0.1:11434");
 const PINNED_MODEL_ID = BARE_PI_LOCKED_MODEL.id;
+const DEFAULT_EXPECTED_MODEL_DIGEST =
+  "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0" as const;
+const DEFAULT_EXPECTED_ACTIVE_CONTEXT = 131072 as const;
+const DEFAULT_CONTROL_TIMEOUT_MS = 120_000 as const;
+const DEFAULT_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
+const KILL_GRACE_MS = 2_000 as const;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const CONTROL_NOTE_FILE = "note.txt" as const;
@@ -49,11 +57,121 @@ const OLLAMA_LIST_RESPONSE_SCHEMA = z.looseObject({
   models: z.array(OLLAMA_MODEL_ENTRY_SCHEMA),
 });
 
+const OBSERVE_LOG_RECORD_SCHEMA = z.looseObject({
+  kind: z.string().min(1),
+  blocked: z.boolean().optional(),
+  redirectedToFake: z.boolean().optional(),
+});
+
+const PI_TOOL_RESULT_PART_SCHEMA = z.looseObject({
+  text: z.string().optional(),
+});
+
+const PI_TOOL_RESULT_OBJECT_SCHEMA = z.looseObject({
+  content: z.array(PI_TOOL_RESULT_PART_SCHEMA).optional(),
+});
+
+const PI_TOOL_RESULT_SCHEMA = z.union([
+  z.string(),
+  PI_TOOL_RESULT_OBJECT_SCHEMA,
+]);
+
+const PI_JSONL_EVENT_SCHEMA = z.looseObject({
+  type: z.string().min(1),
+  toolCallId: z.string().optional(),
+  toolName: z.string().optional(),
+  isError: z.boolean().optional(),
+  result: z.unknown().optional(),
+});
+
+/** Observed pinned Ollama model digest and loaded active context length. */
+export type LoadedModelMetadata = {
+  modelDigest: string;
+  activeContext: number;
+};
+
+/** Options accepted by `assertExpectedLoadedModel`. */
+export type AssertExpectedLoadedModelOptions = {
+  upstream?: URL;
+  expectedModelDigest?: string;
+  expectedActiveContext?: number;
+};
+
 /** Options accepted by `runLiveL2Controls`. */
 export type RunLiveL2ControlsOptions = {
   root?: string;
   upstream?: URL;
   path?: string;
+  expectedModelDigest?: string;
+  expectedActiveContext?: number;
+  timeoutMs?: number;
+  maxStdoutBytes?: number;
+};
+
+type ArmControlProcessSpecOptions = {
+  arm: Arm;
+  root: string;
+  probeDir: string;
+  homeDir: string;
+  relayUrl: URL;
+  path?: string;
+};
+
+type SpawnArmControlChildOptions = {
+  arm: Arm;
+  root: string;
+  probeDir: string;
+  homeDir: string;
+  cwd: string;
+  relayUrl: URL;
+  prompt: string;
+  path?: string;
+  timeoutMs: number;
+  maxStdoutBytes: number;
+};
+
+type SpawnedArmControlResult = {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  stdoutExceeded: boolean;
+  stdoutLines: string[];
+};
+
+type StartL2ControlRelayOptions = {
+  upstream: URL;
+  arm: Arm;
+  root: string;
+  packageDir: string;
+  cwd: string;
+  meter: ReturnType<typeof createMeter>;
+};
+
+type EvaluateArmControlOutcomeOptions = {
+  arm: Arm;
+  probeDir: string;
+  cwd: string;
+  homeDir: string;
+  child: Readonly<SpawnedArmControlResult>;
+  meter: ReturnType<typeof createMeter>;
+};
+
+type ArmControlOutcome = {
+  editEvents: number;
+  callStarts: number;
+  recallVerified: boolean;
+  sessionOnDisk: boolean;
+  localRoutesOnly: boolean;
+};
+
+type DisposableArmControlOptions = {
+  arm: Arm;
+  root: string;
+  upstream: URL;
+  prompt: string;
+  path?: string;
+  timeoutMs: number;
+  maxStdoutBytes: number;
 };
 
 /** Returns true iff `name` matches the pinned local model tag. */
@@ -85,13 +203,27 @@ async function _fetchPinnedOllamaList(
   if (!res.ok) {
     throw new Error(`Local Ollama ${path} returned HTTP ${res.status}.`);
   }
-  return OLLAMA_LIST_RESPONSE_SCHEMA.parse(await res.json());
+  let payload: unknown;
+  try {
+    payload = await res.json();
+  } catch (error: unknown) {
+    throw new Error(`Invalid JSON returned by local Ollama ${path}.`, {
+      cause: error,
+    });
+  }
+  return OLLAMA_LIST_RESPONSE_SCHEMA.parse(payload);
 }
 
-/** Observes pinned model digest and loaded active context from `/api/tags` and `/api/ps`. */
-async function _observeLoadedModelMetadata(
-  upstream: URL,
-): Promise<{ modelDigest: string; activeContext: number }> {
+/**
+ * Observes the pinned model digest and loaded active context length from local
+ * Ollama `/api/tags` and `/api/ps`.
+ *
+ * @param upstream Local Ollama origin URL.
+ * @returns Normalized `modelDigest` and loaded `activeContext`.
+ */
+export async function observeLoadedModelMetadata(
+  upstream: URL = DEFAULT_UPSTREAM,
+): Promise<LoadedModelMetadata> {
   const pinned = await resolveLocalUpstream(upstream);
   const host = pinned.family === 6 ? `[${pinned.address}]` : pinned.address;
   const baseUrl = `http://${host}:${pinned.port}`;
@@ -125,7 +257,81 @@ async function _observeLoadedModelMetadata(
   return { modelDigest: tagDigest, activeContext: psEntry.context_length };
 }
 
-/** Builds `--import` specifier for `observe.mjs` to route `localhost:11434` to `relayPort`. */
+/**
+ * Verifies local Ollama has the exact expected model digest and active context
+ * loaded before or after live calibration probes.
+ *
+ * @param options Optional upstream URL and expected digest/context pins.
+ * @returns Verified `LoadedModelMetadata`.
+ */
+export async function assertExpectedLoadedModel(
+  options: Readonly<AssertExpectedLoadedModelOptions> = {},
+): Promise<LoadedModelMetadata> {
+  const expectedDigest =
+    options.expectedModelDigest ?? DEFAULT_EXPECTED_MODEL_DIGEST;
+  const expectedContext =
+    options.expectedActiveContext ?? DEFAULT_EXPECTED_ACTIVE_CONTEXT;
+  const observed = await observeLoadedModelMetadata(options.upstream);
+  if (observed.modelDigest !== expectedDigest) {
+    throw new Error(
+      `L2 model digest mismatch: expected ${expectedDigest}, got ${observed.modelDigest}.`,
+    );
+  }
+  if (observed.activeContext !== expectedContext) {
+    throw new Error(
+      `L2 active context mismatch: expected ${expectedContext}, got ${observed.activeContext}.`,
+    );
+  }
+  return observed;
+}
+
+/**
+ * Validates an `observe.jsonl` log using Zod, returning `true` only when
+ * `observe.mjs` loaded (`ready` event), every line is valid JSON, and zero
+ * blocked outbound connection records occurred.
+ *
+ * @param logText UTF-8 text of `observe.jsonl`.
+ * @returns `true` iff local-only routing was proven with zero blocked calls.
+ */
+export function verifyObserveLogLocalRoutes(logText: string): boolean {
+  const lines = logText
+    .split("\n")
+    .map((line) => {
+      return line.trim();
+    })
+    .filter((line) => {
+      return line !== "";
+    });
+  if (lines.length === 0) {
+    return false;
+  }
+  let sawReady = false;
+  let sawBlocked = false;
+  let sawMalformed = false;
+  lines.forEach((line) => {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(line);
+    } catch {
+      sawMalformed = true;
+      return;
+    }
+    const parsed = OBSERVE_LOG_RECORD_SCHEMA.safeParse(parsedJson);
+    if (!parsed.success) {
+      sawMalformed = true;
+      return;
+    }
+    if (parsed.data.kind === "ready") {
+      sawReady = true;
+    }
+    if (parsed.data.kind === "connection" && parsed.data.blocked === true) {
+      sawBlocked = true;
+    }
+  });
+  return sawReady && !sawBlocked && !sawMalformed;
+}
+
+/** Builds `--import` URL for `observe.mjs` routing Ollama to `relayPort`. */
 function _buildRelayRedirectImport(
   root: string,
   probeDir: string,
@@ -154,15 +360,10 @@ function _buildRelayRedirectImport(
   return url.href;
 }
 
-/** Builds argv and sterile env for spawning an unmodified L2 control arm wrapper. */
-function _buildArmControlProcessSpec(options: {
-  arm: Arm;
-  root: string;
-  probeDir: string;
-  homeDir: string;
-  relayUrl: URL;
-  path?: string;
-}): { argv: string[]; env: Record<string, string> } {
+/** Builds argv and sterile env for spawning an unmodified L2 control arm. */
+function _buildArmControlProcessSpec(
+  options: Readonly<ArmControlProcessSpecOptions>,
+): { argv: string[]; env: Record<string, string> } {
   const entry =
     options.arm === "bare-pi"
       ? join(options.root, "scripts", "magpie-eval", "barePi", "main.ts")
@@ -170,13 +371,10 @@ function _buildArmControlProcessSpec(options: {
   const armArgs =
     options.arm === "bare-pi" ? [] : ["--mode", "json", "--print"];
   const relayPort = Number(options.relayUrl.port || "11434");
-  const importArgs =
-    relayPort === 11434
-      ? []
-      : [
-          "--import",
-          _buildRelayRedirectImport(options.root, options.probeDir, relayPort),
-        ];
+  const importArgs = [
+    "--import",
+    _buildRelayRedirectImport(options.root, options.probeDir, relayPort),
+  ];
   const env = buildSterileArmEnv({
     arm: options.arm,
     home: options.homeDir,
@@ -185,65 +383,131 @@ function _buildArmControlProcessSpec(options: {
   return { argv: [...importArgs, entry, ...armArgs], env };
 }
 
-/** Spawns an unmodified evaluation arm wrapper against `relayUrl` and collects stdout lines. */
-function _spawnArmControlChild(options: {
-  arm: Arm;
-  root: string;
-  probeDir: string;
-  homeDir: string;
-  cwd: string;
-  relayUrl: URL;
-  prompt: string;
-  path?: string;
-}): Promise<{ exitCode: number | null; stdoutLines: string[] }> {
-  const { argv, env } = _buildArmControlProcessSpec(options);
+/** Terminates a child via `SIGTERM`, escalating to `SIGKILL` after grace. */
+function _terminateControlChild(child: ChildProcess): NodeJS.Timeout {
+  child.kill("SIGTERM");
+  const escalation = setTimeout(() => {
+    child.kill("SIGKILL");
+  }, KILL_GRACE_MS);
+  escalation.unref();
+  return escalation;
+}
+
+/** Creates bounded timeout and kill escalation controls for a child process. */
+function _createChildGuard(
+  child: ChildProcess,
+  timeoutMs: number,
+): {
+  stopChild: () => void;
+  clearTimers: () => void;
+  didTimeout: () => boolean;
+} {
+  let timedOut = false;
+  let killTimer: NodeJS.Timeout | undefined;
+  const stopChild = (): void => {
+    if (killTimer === undefined) {
+      killTimer = _terminateControlChild(child);
+    }
+  };
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    stopChild();
+  }, timeoutMs);
+  timeoutHandle.unref();
+  return {
+    stopChild,
+    clearTimers: () => {
+      clearTimeout(timeoutHandle);
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+      }
+    },
+    didTimeout: () => {
+      return timedOut;
+    },
+  };
+}
+
+/** Attaches bounded timeout, stdout cap, and close handlers to `child`. */
+function _collectControlChildResult(
+  child: ChildProcess,
+  options: Readonly<{
+    prompt: string;
+    timeoutMs: number;
+    maxStdoutBytes: number;
+  }>,
+): Promise<SpawnedArmControlResult> {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, argv, {
-      cwd: options.cwd,
-      env: { ...env },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
     const chunks: Buffer[] = [];
-    child.stdout.on("data", (chunk: Buffer) => {
+    let stdoutBytes = 0;
+    let stdoutExceeded = false;
+    const guard = _createChildGuard(child, options.timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdoutExceeded) {
+        return;
+      }
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > options.maxStdoutBytes) {
+        stdoutExceeded = true;
+        guard.stopChild();
+        return;
+      }
       chunks.push(chunk);
     });
-    child.stderr.resume();
-    child.once("error", reject);
-    child.stdin.on("error", () => {});
-    child.stdin.end(Buffer.from(options.prompt, "utf8"));
-    child.once("close", (code) => {
+    child.stderr?.resume();
+    child.once("error", (error) => {
+      guard.clearTimers();
+      reject(error);
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(Buffer.from(options.prompt, "utf8"));
+    child.once("close", (code, signal) => {
+      guard.clearTimers();
       resolvePromise({
         exitCode: code,
+        signal,
+        timedOut: guard.didTimeout(),
+        stdoutExceeded,
         stdoutLines: Buffer.concat(chunks).toString("utf8").split("\n"),
       });
     });
   });
 }
 
-/** Extracts text snippets from a pi `tool_execution_end` result object. */
+/** Spawns an unmodified arm wrapper with bounded timeout and stdout cap. */
+function _spawnArmControlChild(
+  options: Readonly<SpawnArmControlChildOptions>,
+): Promise<SpawnedArmControlResult> {
+  const { argv, env } = _buildArmControlProcessSpec(options);
+  const child = spawn(process.execPath, argv, {
+    cwd: options.cwd,
+    env: { ...env },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  return _collectControlChildResult(child, {
+    prompt: options.prompt,
+    timeoutMs: options.timeoutMs,
+    maxStdoutBytes: options.maxStdoutBytes,
+  });
+}
+
+/** Extracts text snippets from a Zod-validated pi `tool_execution_end`. */
 function _extractToolResultText(result: unknown): string {
-  if (typeof result === "string") {
-    return result;
-  }
-  if (typeof result !== "object" || result === null) {
+  const parsed = PI_TOOL_RESULT_SCHEMA.safeParse(result);
+  if (!parsed.success) {
     return "";
   }
-  const content = (result as { content?: unknown }).content;
-  if (!Array.isArray(content)) {
-    return "";
+  if (typeof parsed.data === "string") {
+    return parsed.data;
   }
-  return content
+  return (parsed.data.content ?? [])
     .map((part) => {
-      return typeof part === "object" &&
-        part !== null &&
-        typeof (part as { text?: unknown }).text === "string"
-        ? (part as { text: string }).text
-        : "";
+      return part.text ?? "";
     })
     .join("\n");
 }
 
-/** Checks stdout pi JSONL lines for a successful on-disk `vcc_recall` execution. */
+/** Checks Zod-validated pi JSONL lines for on-disk `vcc_recall` success. */
 function _didObserveSuccessfulVccRecall(lines: readonly string[]): boolean {
   const recallIds = new Set<string>();
   let verified = false;
@@ -252,32 +516,32 @@ function _didObserveSuccessfulVccRecall(lines: readonly string[]): boolean {
     if (trimmed === "") {
       return;
     }
-    let parsed: unknown;
+    let parsedJson: unknown;
     try {
-      parsed = JSON.parse(trimmed);
+      parsedJson = JSON.parse(trimmed);
     } catch {
       return;
     }
-    if (typeof parsed !== "object" || parsed === null) {
+    const checked = PI_JSONL_EVENT_SCHEMA.safeParse(parsedJson);
+    if (!checked.success) {
       return;
     }
-    const event = parsed as Record<string, unknown>;
-    const callId =
-      typeof event["toolCallId"] === "string" ? event["toolCallId"] : "";
+    const event = checked.data;
+    const callId = event.toolCallId ?? "";
     if (
-      event["type"] === "tool_execution_start" &&
-      event["toolName"] === "vcc_recall" &&
+      event.type === "tool_execution_start" &&
+      event.toolName === "vcc_recall" &&
       callId !== ""
     ) {
       recallIds.add(callId);
       return;
     }
     if (
-      event["type"] === "tool_execution_end" &&
-      (event["toolName"] === "vcc_recall" || recallIds.has(callId)) &&
-      event["isError"] !== true
+      event.type === "tool_execution_end" &&
+      (event.toolName === "vcc_recall" || recallIds.has(callId)) &&
+      event.isError !== true
     ) {
-      const text = _extractToolResultText(event["result"]);
+      const text = _extractToolResultText(event.result);
       if (text.trim() !== "" && !text.includes("No session file available.")) {
         verified = true;
       }
@@ -286,7 +550,7 @@ function _didObserveSuccessfulVccRecall(lines: readonly string[]): boolean {
   return verified;
 }
 
-/** Recursively checks whether `dirPath` holds at least one non-empty `.jsonl` file. */
+/** Recursively checks whether `dirPath` holds a non-empty `.jsonl` file. */
 async function _hasNonEmptySessionJsonl(dirPath: string): Promise<boolean> {
   let entries;
   try {
@@ -313,22 +577,10 @@ async function _hasNonEmptySessionJsonl(dirPath: string): Promise<boolean> {
   return flags.some(Boolean);
 }
 
-type ArmControlOutcome = {
-  editEvents: number;
-  callStarts: number;
-  recallVerified: boolean;
-  sessionOnDisk: boolean;
-};
-
 /** Starts a relay bound to `meter` for one disposable L2 control arm run. */
-function _startL2ControlRelay(options: {
-  upstream: URL;
-  arm: Arm;
-  root: string;
-  packageDir: string;
-  cwd: string;
-  meter: ReturnType<typeof createMeter>;
-}): ReturnType<typeof startRelay> {
+function _startL2ControlRelay(
+  options: Readonly<StartL2ControlRelayOptions>,
+): ReturnType<typeof startRelay> {
   return startRelay({
     upstream: options.upstream,
     arm: options.arm,
@@ -349,48 +601,88 @@ function _startL2ControlRelay(options: {
   });
 }
 
-/** Reconciles meter telemetry, edited file, disk session, and recall outcome. */
-async function _evaluateArmControlOutcome(options: {
-  arm: Arm;
-  cwd: string;
-  homeDir: string;
-  child: Readonly<{ exitCode: number | null; stdoutLines: string[] }>;
-  meter: ReturnType<typeof createMeter>;
-}): Promise<ArmControlOutcome> {
+/** Reads `observe.jsonl` inside `probeDir` and verifies local-only routes. */
+async function _readAndVerifyProbeRoutes(probeDir: string): Promise<boolean> {
+  try {
+    const rawLog = await readFile(join(probeDir, "observe.jsonl"), "utf8");
+    return verifyObserveLogLocalRoutes(rawLog);
+  } catch {
+    return false;
+  }
+}
+
+/** Returns true iff child exited cleanly with complete meter coverage. */
+function _isCleanControlExecution(
+  child: Readonly<SpawnedArmControlResult>,
+  coverage: string,
+): boolean {
+  return (
+    child.exitCode === 0 &&
+    child.signal === null &&
+    !child.timedOut &&
+    !child.stdoutExceeded &&
+    coverage === "complete"
+  );
+}
+
+/** Narrows a Node child exit signal to an allowlisted meter signal. */
+function _toMeterSignal(
+  signal: NodeJS.Signals | null,
+): ProcessExitInfo["signal"] {
+  if (
+    signal === "SIGABRT" ||
+    signal === "SIGHUP" ||
+    signal === "SIGINT" ||
+    signal === "SIGKILL" ||
+    signal === "SIGTERM"
+  ) {
+    return signal;
+  }
+  return null;
+}
+
+/** Reconciles meter telemetry, route log, edited file, and recall outcome. */
+async function _evaluateArmControlOutcome(
+  options: Readonly<EvaluateArmControlOutcomeOptions>,
+): Promise<ArmControlOutcome> {
   options.child.stdoutLines.forEach((line) => {
     options.meter.event(line);
   });
   options.meter.recordProcessExit({
     exitCode: options.child.exitCode,
-    signal: null,
-    supervisorTimeout: false,
+    signal: _toMeterSignal(options.child.signal),
+    supervisorTimeout: options.child.timedOut,
     nativeTimeout: false,
-    stopConfirmed: true,
+    stopConfirmed: !options.child.timedOut && !options.child.stdoutExceeded,
   });
   const execution = options.meter.finish();
-  const noteAfter = await readFile(
-    join(options.cwd, CONTROL_NOTE_FILE),
-    "utf8",
-  );
+  const [noteAfter, sessionOnDisk, localRoutesOnly] = await Promise.all([
+    readFile(join(options.cwd, CONTROL_NOTE_FILE), "utf8"),
+    _hasNonEmptySessionJsonl(join(options.homeDir, "agent", "sessions")),
+    _readAndVerifyProbeRoutes(options.probeDir),
+  ]);
+  const clean = _isCleanControlExecution(options.child, execution.coverage);
   const fileEdited =
+    clean &&
     noteAfter.includes(CONTROL_NOTE_EXPECTED) &&
     !noteAfter.includes("STATUS=PENDING");
-  const editEvents =
-    fileEdited && execution.editEvents.status === "observed"
-      ? execution.editEvents.value
-      : 0;
-  const callStarts =
-    fileEdited && execution.callStarts.status === "observed"
-      ? execution.callStarts.value
-      : 0;
-  const sessionOnDisk = await _hasNonEmptySessionJsonl(
-    join(options.homeDir, "agent", "sessions"),
-  );
-  const recallVerified =
-    options.arm === "magpie-legacy" &&
-    sessionOnDisk &&
-    _didObserveSuccessfulVccRecall(options.child.stdoutLines);
-  return { editEvents, callStarts, recallVerified, sessionOnDisk };
+  return {
+    editEvents:
+      fileEdited && execution.editEvents.status === "observed"
+        ? execution.editEvents.value
+        : 0,
+    callStarts:
+      fileEdited && execution.callStarts.status === "observed"
+        ? execution.callStarts.value
+        : 0,
+    recallVerified:
+      clean &&
+      options.arm === "magpie-legacy" &&
+      sessionOnDisk &&
+      _didObserveSuccessfulVccRecall(options.child.stdoutLines),
+    sessionOnDisk,
+    localRoutesOnly,
+  };
 }
 
 /** Creates a fresh private disposable workspace seeded with `note.txt`. */
@@ -418,89 +710,57 @@ async function _createDisposableControlWorkspace(arm: Arm): Promise<{
   };
 }
 
-type DisposableArmControlOptions = {
-  arm: Arm;
-  root: string;
-  upstream: URL;
-  prompt: string;
-  path?: string;
-};
-
-/** Evaluates one arm's disposable edit/tool/recall run against a local relay. */
+/** Evaluates one arm's disposable edit/tool/recall run against local relay. */
 async function _runDisposableArmControl(
   options: Readonly<DisposableArmControlOptions>,
 ): Promise<ArmControlOutcome> {
-  const ws = await _createDisposableControlWorkspace(options.arm);
+  const workspace = await _createDisposableControlWorkspace(options.arm);
   let relay: Awaited<ReturnType<typeof startRelay>> | undefined;
   try {
     const meter = createMeter(options.arm, {
-      packageDir: ws.packageDir,
-      cwd: ws.cwd,
+      packageDir: workspace.packageDir,
+      cwd: workspace.cwd,
     });
     relay = await _startL2ControlRelay({
       upstream: options.upstream,
       arm: options.arm,
       root: options.root,
-      packageDir: ws.packageDir,
-      cwd: ws.cwd,
+      packageDir: workspace.packageDir,
+      cwd: workspace.cwd,
       meter,
     });
     const child = await _spawnArmControlChild({
       ...options,
-      probeDir: ws.probeDir,
-      homeDir: ws.homeDir,
-      cwd: ws.cwd,
+      probeDir: workspace.probeDir,
+      homeDir: workspace.homeDir,
+      cwd: workspace.cwd,
       relayUrl: relay.url!,
     });
     await relay.drain();
     return await _evaluateArmControlOutcome({
       arm: options.arm,
-      cwd: ws.cwd,
-      homeDir: ws.homeDir,
+      probeDir: workspace.probeDir,
+      cwd: workspace.cwd,
+      homeDir: workspace.homeDir,
       child,
       meter,
     });
   } finally {
     await relay?.close();
-    await rm(ws.probeDir, { recursive: true, force: true });
+    await rm(workspace.probeDir, { recursive: true, force: true });
   }
 }
 
-/**
- * Executes live L2 calibration controls strictly excluded from scored attempts:
- * local-only route verification, real disposable edit/tool calls on both
- * `bare-pi` and `magpie-legacy`, on-disk `vcc_recall` on `magpie-legacy`, and
- * exact pinned model digest plus loaded `131072` active context verification.
- *
- * @param options Optional repo root, local upstream URL, and tool PATH.
- * @returns Observed `L2ControlVerification` ready for `calibrate(..., { l2Controls })`.
- */
-export async function runLiveL2Controls(
-  options: Readonly<RunLiveL2ControlsOptions> = {},
-): Promise<L2ControlVerification> {
-  const root = await realpath(options.root ?? DEFAULT_REPO_ROOT);
-  const upstream = options.upstream ?? DEFAULT_UPSTREAM;
-  await resolveLocalUpstream(upstream);
-  const bare = await _runDisposableArmControl({
-    arm: "bare-pi",
-    root,
-    upstream,
-    prompt: BARE_EDIT_PROMPT,
-    path: options.path,
-  });
-  const legacy = await _runDisposableArmControl({
-    arm: "magpie-legacy",
-    root,
-    upstream,
-    prompt: LEGACY_EDIT_AND_RECALL_PROMPT,
-    path: options.path,
-  });
-  const { modelDigest, activeContext } =
-    await _observeLoadedModelMetadata(upstream);
+/** Assembles `L2ControlVerification` from arm outcomes and model metadata. */
+function _buildL2ControlVerification(
+  bare: Readonly<ArmControlOutcome>,
+  legacy: Readonly<ArmControlOutcome>,
+  metadata: Readonly<LoadedModelMetadata>,
+): L2ControlVerification {
   return {
-    modelDigest,
-    activeContext,
-    localRoutesOnly: true,
+    modelDigest: metadata.modelDigest,
+    activeContext: metadata.activeContext,
+    localRoutesOnly: bare.localRoutesOnly && legacy.localRoutesOnly,
     bareEditToolCall: {
       editEvents: bare.editEvents,
       callStarts: bare.callStarts,
@@ -512,4 +772,46 @@ export async function runLiveL2Controls(
     legacyRecallVerified: legacy.recallVerified,
     legacySessionOnDisk: legacy.sessionOnDisk,
   };
+}
+
+/**
+ * Executes live L2 calibration controls strictly excluded from scored rows:
+ * pre-checks pinned model digest and `131072` active context before live
+ * probes, enforces local-only routes via `observe.jsonl`, verifies disposable
+ * edit/tool calls on both arms and on-disk `vcc_recall` on `magpie-legacy`,
+ * and re-verifies pinned model digest and active context after probing.
+ *
+ * @param options Optional repo root, upstream URL, PATH, and resource limits.
+ * @returns Observed `L2ControlVerification` for `calibrate()`.
+ */
+export async function runLiveL2Controls(
+  options: Readonly<RunLiveL2ControlsOptions> = {},
+): Promise<L2ControlVerification> {
+  const root = await realpath(options.root ?? DEFAULT_REPO_ROOT);
+  const upstream = options.upstream ?? DEFAULT_UPSTREAM;
+  const shared = {
+    root,
+    upstream,
+    path: options.path,
+    timeoutMs: options.timeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS,
+    maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
+  };
+  await resolveLocalUpstream(upstream);
+  await assertExpectedLoadedModel({
+    upstream,
+    expectedModelDigest: options.expectedModelDigest,
+    expectedActiveContext: options.expectedActiveContext,
+  });
+  const bare = await _runDisposableArmControl({
+    ...shared,
+    arm: "bare-pi",
+    prompt: BARE_EDIT_PROMPT,
+  });
+  const legacy = await _runDisposableArmControl({
+    ...shared,
+    arm: "magpie-legacy",
+    prompt: LEGACY_EDIT_AND_RECALL_PROMPT,
+  });
+  const metadata = await observeLoadedModelMetadata(upstream);
+  return _buildL2ControlVerification(bare, legacy, metadata);
 }

@@ -10,11 +10,14 @@ import { canonicalizeJson } from "../baseline/baseline.ts";
 import {
   calibrate,
   EXPECTED_ACTIVE_CONTEXT,
+  EXPECTED_MODEL_DIGEST,
+  observeLoadedModelMetadata,
   runLiveL2Controls,
 } from "../calibration/calibration.ts";
 import type {
   CalibrateOptions,
   L2ControlVerification,
+  LoadedModelMetadata,
   RunLiveL2ControlsOptions,
 } from "../calibration/calibration.ts";
 import { executePairs } from "../campaign/campaign.ts";
@@ -26,6 +29,7 @@ import {
 import {
   assertNoLeakedBytes,
   assertSafeEvidencePath,
+  parseJsonStrictSafe,
   readEvidence,
   saveEvidence,
 } from "../evidence/evidence.ts";
@@ -51,7 +55,10 @@ import { stageInputs } from "../stage/stage.ts";
 import type { StageInputsOptions } from "../stage/stage.ts";
 import { parseEvalEnv } from "./env.ts";
 import type { EvalEnv } from "./env.ts";
-import { preparePrivateSiblingStagedCache } from "./stagedCache.ts";
+import {
+  preparePrivateSiblingStagedCache,
+  verifyPrivateSiblingStagedCache,
+} from "./stagedCache.ts";
 
 export { parseEvalEnv } from "./env.ts";
 export type { EvalEnv } from "./env.ts";
@@ -110,6 +117,7 @@ export type EvalCliDeps = {
   runL2Controls?: (
     options?: Readonly<RunLiveL2ControlsOptions>,
   ) => Promise<L2ControlVerification>;
+  observeLoadedModel?: (upstream?: URL) => Promise<LoadedModelMetadata>;
   executePairs?: (options: Readonly<ExecutePairsOptions>) => Promise<Summary>;
   verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>;
 };
@@ -123,12 +131,97 @@ type CliReporter = {
   stdoutJson: (value: unknown) => void;
 };
 
+type ValidateParsedArgsOptions = {
+  positionals: readonly string[];
+  inputs: string | undefined;
+  out: string | undefined;
+  verbose: boolean;
+};
+
+type ResolveCommandOptions = {
+  given: EvalCommand | undefined;
+  isInteractive: boolean;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
+type PromptRequiredPathsOptions = {
+  command: EvalCommand;
+  request: Readonly<EvalRequest>;
+  isInteractive: boolean;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
+type ResolveOperatorInputsOptions = {
+  request: Readonly<EvalRequest>;
+  isInteractive: boolean;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
+type ResolvedOperatorInputs =
+  | { ok: true; command: EvalCommand; out: string; inputs?: string }
+  | { ok: false; exitCode: number };
+
+type RunStageCommandOptions = {
+  canonicalInputs: string;
+  canonicalOut: string;
+  repoRoot: string;
+  env: Readonly<EvalEnv>;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
+type RunCalibrateCommandOptions = {
+  canonicalOut: string;
+  repoRoot: string;
+  env: Readonly<EvalEnv>;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
+type RunPairsCommandOptions = {
+  phase: "smoke" | "run";
+  canonicalOut: string;
+  repoRoot: string;
+  env: Readonly<EvalEnv>;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
+type RunReportCommandOptions = {
+  canonicalOut: string;
+  repoRoot: string;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
+type DispatchStageOptions = {
+  inputs: string;
+  canonicalOut: string;
+  repoRoot: string;
+  env: Readonly<EvalEnv>;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
+type DispatchValidatedCommandOptions = {
+  command: EvalCommand;
+  out: string;
+  inputs?: string;
+  repoRoot: string;
+  env: Readonly<EvalEnv>;
+  deps: Readonly<EvalCliDeps>;
+  reporter: Readonly<CliReporter>;
+};
+
 /** Returns true when `value` is one of the 5 allowed operator subcommands. */
 function _isEvalCommand(value: string): value is EvalCommand {
   return (EVAL_COMMANDS as readonly string[]).includes(value);
 }
 
-/** Rejects model, task, or tier overrides explicitly before strict `parseArgs`. */
+/** Rejects model, task, or tier overrides before strict `parseArgs`. */
 function _rejectForbiddenOverrides(argv: readonly string[]): void {
   const delimiter = argv.indexOf("--");
   const flagSlice = delimiter === -1 ? argv : argv.slice(0, delimiter);
@@ -156,12 +249,9 @@ function _rejectForbiddenOverrides(argv: readonly string[]): void {
 }
 
 /** Validates positional command and flag combinations from `parseArgs`. */
-function _validateParsedArgs(options: {
-  positionals: readonly string[];
-  inputs: string | undefined;
-  out: string | undefined;
-  verbose: boolean;
-}): EvalRequest {
+function _validateParsedArgs(
+  options: Readonly<ValidateParsedArgsOptions>,
+): EvalRequest {
   const [rawCommand, ...extra] = options.positionals;
   if (rawCommand !== undefined && !_isEvalCommand(rawCommand)) {
     throw new Error(
@@ -262,22 +352,28 @@ Examples:
 `;
 }
 
-/** Creates a stderr emission helper honoring `deps.writeStderr` or core `Output`. */
+/** Creates a stderr emitter honoring `writeStderr`, `noColor`, and `Output`. */
 function _createStderrEmitter(
-  writeErr?: (text: string) => void,
+  writeErr: ((text: string) => void) | undefined,
+  noColor: boolean,
 ): (plain: string, fallback: () => void) => void {
   return (plain, fallback) => {
     if (writeErr !== undefined) {
       writeErr(plain);
       return;
     }
+    if (noColor) {
+      process.stderr.write(plain);
+      return;
+    }
     fallback();
   };
 }
 
-/** Builds a stderr/stdout reporter honoring core `Output` and test stream capture. */
+/** Builds a stderr/stdout reporter honoring `Output`, `noColor`, and tests. */
 function _createReporter(
   verbose: boolean,
+  noColor: boolean,
   deps: Readonly<EvalCliDeps>,
 ): CliReporter {
   const writeOut =
@@ -285,7 +381,7 @@ function _createReporter(
     ((text: string) => {
       process.stdout.write(text);
     });
-  const emit = _createStderrEmitter(deps.writeStderr);
+  const emit = _createStderrEmitter(deps.writeStderr, noColor);
   return {
     progress: (msg) => {
       emit(`... ${msg}\n`, () => {
@@ -320,7 +416,7 @@ function _createReporter(
   };
 }
 
-/** Formats the exact answering CLI invocation for a command and missing flag. */
+/** Formats the exact answering CLI invocation for a command. */
 function _buildAnsweringInvocation(command: EvalCommand): string {
   if (command === "stage") {
     return `${CLI_COMMAND} stage --inputs <dir> --out <dir>`;
@@ -346,7 +442,7 @@ function _errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-/** Reads a verified non-symlink regular file safely without reopening its path. */
+/** Reads a non-symlink regular file safely without reopening its path. */
 async function _readRegularNoFollow(
   filePath: string,
   label: string,
@@ -374,7 +470,7 @@ async function _readRegularNoFollow(
   }
 }
 
-/** Verifies arm wrapper/child argv templates inside `resources` match pinned contracts. */
+/** Verifies arm wrapper/child argv templates inside `resources`. */
 function _verifyPlannedResourceTemplates(resources: readonly Resource[]): void {
   resources.forEach((resource) => {
     const expectedWrapper = buildArmArgv(resource.arm);
@@ -400,7 +496,7 @@ function _verifyPlannedResourceTemplates(resources: readonly Resource[]): void {
   });
 }
 
-/** Reconstructs planned commands and fresh schedule offline without launching slots. */
+/** Reconstructs planned commands and schedule offline without running slots. */
 function _verifyPlannedCommandsOffline(options: {
   campaign: Readonly<Campaign>;
   resources: readonly Resource[];
@@ -447,7 +543,7 @@ function _verifyPlannedCommandsOffline(options: {
   _verifyPlannedResourceTemplates(options.resources);
 }
 
-/** Verifies existing `summary.json` matches regenerated bytes or persists it if absent. */
+/** Verifies existing `summary.json` bytes or saves it when absent. */
 async function _verifyOrSaveSummaryBytes(
   canonicalOut: string,
   summary: Readonly<Summary>,
@@ -467,7 +563,11 @@ async function _verifyOrSaveSummaryBytes(
     return;
   }
   const actualText = existing.bytes.toString("utf8");
-  const parsed = SUMMARY_SCHEMA.parse(JSON.parse(actualText));
+  const parsed = parseJsonStrictSafe(
+    actualText,
+    SUMMARY_SCHEMA,
+    "summary.json",
+  );
   assertNoLeakedBytes(parsed, existing.bytes, {
     label: "summary",
     forbiddenPaths: [canonicalOut],
@@ -482,13 +582,10 @@ async function _verifyOrSaveSummaryBytes(
   }
 }
 
-/** Resolves the operator command via interactive TTY menu or fails noninteractively. */
-async function _resolveCommand(options: {
-  given: EvalCommand | undefined;
-  isInteractive: boolean;
-  deps: Readonly<EvalCliDeps>;
-  reporter: Readonly<CliReporter>;
-}): Promise<
+/** Resolves the operator command via TTY menu or fails noninteractively. */
+async function _resolveCommand(
+  options: Readonly<ResolveCommandOptions>,
+): Promise<
   { ok: true; command: EvalCommand } | { ok: false; exitCode: number }
 > {
   if (options.given !== undefined) {
@@ -502,57 +599,39 @@ async function _resolveCommand(options: {
     );
     return { ok: false, exitCode: 2 };
   }
-  const picked = await (options.deps.selectOption ?? selectOption)({
-    title: "Select a magpie-eval command:",
-    labels: [
-      "stage: verify offline runtime, tasks, images, and L1 controls",
-      "calibrate: measure 8-step overhead and verify L2 controls",
-      "smoke: run L3 inner then outer smoke pairs",
-      "run: execute remaining scheduled pairs serially (L4)",
-      "report: verify pins and replay summary offline (L5)",
-    ],
-  });
-  if (picked === undefined) {
+  try {
+    const picked = await (options.deps.selectOption ?? selectOption)({
+      title: "Select a magpie-eval command:",
+      labels: [
+        "stage: verify offline runtime, tasks, images, and L1 controls",
+        "calibrate: measure 8-step overhead and verify L2 controls",
+        "smoke: run L3 inner then outer smoke pairs",
+        "run: execute remaining scheduled pairs serially (L4)",
+        "report: verify pins and replay summary offline (L5)",
+      ],
+    });
+    if (picked === undefined) {
+      options.reporter.error(
+        "cancelled",
+        `Run ${CLI_COMMAND} --help for CLI flags.`,
+      );
+      return { ok: false, exitCode: 1 };
+    }
+    return { ok: true, command: EVAL_COMMANDS[picked]! };
+  } catch (error: unknown) {
     options.reporter.error(
-      "cancelled",
-      `Run ${CLI_COMMAND} --help for CLI flags.`,
+      error instanceof Error ? error.message : String(error),
+      `Retry non-interactively: ${CLI_COMMAND} <command> --out <dir>`,
     );
     return { ok: false, exitCode: 1 };
   }
-  return { ok: true, command: EVAL_COMMANDS[picked]! };
 }
 
-/** Prompts or fails cleanly to resolve `command`, `out`, and (for stage) `inputs`. */
-async function _resolveOperatorInputs(options: {
-  request: Readonly<EvalRequest>;
-  isInteractive: boolean;
-  deps: Readonly<EvalCliDeps>;
-  reporter: Readonly<CliReporter>;
-}): Promise<
-  | { ok: true; command: EvalCommand; out: string; inputs?: string }
-  | { ok: false; exitCode: number }
-> {
-  const { request, isInteractive, deps, reporter } = options;
-  const cmdResult = await _resolveCommand({
-    given: request.command,
-    isInteractive,
-    deps,
-    reporter,
-  });
-  if (!cmdResult.ok) {
-    return cmdResult;
-  }
-  const { command } = cmdResult;
-  if (command !== "stage" && request.inputs !== undefined) {
-    if (!isInteractive) {
-      reporter.rawStderr(buildEvalHelp());
-    }
-    reporter.error(
-      "--inputs is only accepted for stage",
-      `Retry without --inputs: ${_buildAnsweringInvocation(command)}`,
-    );
-    return { ok: false, exitCode: 2 };
-  }
+/** Prompts for or validates required `--out` and (for `stage`) `--inputs`. */
+async function _promptRequiredPaths(
+  options: Readonly<PromptRequiredPathsOptions>,
+): Promise<ResolvedOperatorInputs> {
+  const { command, request, isInteractive, deps, reporter } = options;
   const ask = deps.askIfMissing ?? askIfMissing;
   try {
     const out = await ask({
@@ -589,7 +668,41 @@ async function _resolveOperatorInputs(options: {
   }
 }
 
-/** Rolls back persisted `gates.L1` to `"failed"` if post-stage cache prep fails. */
+/** Resolves `command`, `--out`, and (for `stage`) `--inputs` cleanly. */
+async function _resolveOperatorInputs(
+  options: Readonly<ResolveOperatorInputsOptions>,
+): Promise<ResolvedOperatorInputs> {
+  const { request, isInteractive, deps, reporter } = options;
+  const cmdResult = await _resolveCommand({
+    given: request.command,
+    isInteractive,
+    deps,
+    reporter,
+  });
+  if (!cmdResult.ok) {
+    return cmdResult;
+  }
+  const { command } = cmdResult;
+  if (command !== "stage" && request.inputs !== undefined) {
+    if (!isInteractive) {
+      reporter.rawStderr(buildEvalHelp());
+    }
+    reporter.error(
+      "--inputs is only accepted for stage",
+      `Retry without --inputs: ${_buildAnsweringInvocation(command)}`,
+    );
+    return { ok: false, exitCode: 2 };
+  }
+  return _promptRequiredPaths({
+    command,
+    request,
+    isInteractive,
+    deps,
+    reporter,
+  });
+}
+
+/** Rolls back `gates.L1` to `"failed"` if post-stage cache prep fails. */
 async function _rollbackPersistedL1Gate(
   canonicalOut: string,
   campaign: Readonly<Campaign>,
@@ -604,25 +717,24 @@ async function _rollbackPersistedL1Gate(
   }).catch(() => {});
 }
 
-/** Handles `stage` command (Task 19 + private sibling staged cache before L1 persist). */
-async function _runStageCommand(options: {
-  canonicalInputs: string;
-  canonicalOut: string;
-  repoRoot: string;
-  env: Readonly<EvalEnv>;
-  deps: Readonly<EvalCliDeps>;
-  reporter: Readonly<CliReporter>;
-}): Promise<number> {
+/** Handles `stage` command (Task 19 + sibling staged cache before L1 save). */
+async function _runStageCommand(
+  options: Readonly<RunStageCommandOptions>,
+): Promise<number> {
   const { canonicalInputs, canonicalOut, repoRoot, env, deps, reporter } =
     options;
   reporter.progress("Staging and verifying offline M2 inputs and L1 controls");
   let cachePrepared = false;
-  const prepareCache = async (runId: string): Promise<void> => {
+  const prepareCache = async (
+    runId: string,
+    expectedArchiveSha256?: Readonly<Record<string, string>>,
+  ): Promise<void> => {
     reporter.verbose("Preparing private sibling staged cache by logical ID");
     await preparePrivateSiblingStagedCache({
       canonicalInputs,
       canonicalOut,
       runId,
+      expectedArchiveSha256,
     });
     cachePrepared = true;
   };
@@ -633,24 +745,22 @@ async function _runStageCommand(options: {
     upstream: env.ollamaUpstream,
     dockerHost: env.dockerHost,
     uvPythonInstallDir: env.uvPythonInstallDir,
-    beforePersistCampaign: async (stagedCampaign) => {
-      await prepareCache(stagedCampaign.runId);
+    beforePersistCampaign: async (staged, context) => {
+      await prepareCache(staged.runId, context?.expectedArchiveSha256);
     },
   });
   if (!cachePrepared) {
-    try {
-      await prepareCache(campaign.runId);
-    } catch (error: unknown) {
+    await prepareCache(campaign.runId).catch(async (error: unknown) => {
       await _rollbackPersistedL1Gate(canonicalOut, campaign);
       throw error;
-    }
+    });
   }
   reporter.stdoutJson(campaign);
   reporter.success(`L1 stage passed (${campaign.runId}).`);
   return 0;
 }
 
-/** Emits L2 calibration result on stdout only when `gates.L2` and `activeContext` passed. */
+/** Emits L2 calibration output only when `gates.L2` and context passed. */
 function _reportCalibrateOutcome(options: {
   updatedCampaign: Readonly<Campaign>;
   resources: readonly Resource[];
@@ -678,15 +788,69 @@ function _reportCalibrateOutcome(options: {
   return 0;
 }
 
-/** Handles `calibrate` command (Task 16) after enforcing L1 gate, L2 controls, and pins. */
-async function _runCalibrateCommand(options: {
-  canonicalOut: string;
-  repoRoot: string;
-  env: Readonly<EvalEnv>;
-  deps: Readonly<EvalCliDeps>;
-  reporter: Readonly<CliReporter>;
-}): Promise<number> {
-  const { canonicalOut, repoRoot, env, deps, reporter } = options;
+/** Verifies loaded Ollama digest and `131072` active context. */
+async function _assertLoadedModelReady(
+  upstream: URL,
+  observeModel: (upstream?: URL) => Promise<LoadedModelMetadata>,
+): Promise<void> {
+  const observed = await observeModel(upstream);
+  if (observed.modelDigest !== EXPECTED_MODEL_DIGEST) {
+    throw new Error(
+      `L2 model digest mismatch: expected ${EXPECTED_MODEL_DIGEST}, got ${observed.modelDigest}.`,
+    );
+  }
+  if (observed.activeContext !== EXPECTED_ACTIVE_CONTEXT) {
+    throw new Error(
+      `L2 active context mismatch: expected ${EXPECTED_ACTIVE_CONTEXT}, got ${observed.activeContext}.`,
+    );
+  }
+}
+
+/** Executes calibration with pre-check and post-calibration L2 controls. */
+async function _executeCalibrationWithChecks(
+  options: Readonly<RunCalibrateCommandOptions>,
+): Promise<Resource[]> {
+  const { canonicalOut, repoRoot, env, deps } = options;
+  const shouldObserve =
+    deps.observeLoadedModel !== undefined ||
+    (deps.calibrate === undefined && deps.runL2Controls === undefined);
+  const observeModel = deps.observeLoadedModel ?? observeLoadedModelMetadata;
+  if (shouldObserve) {
+    await _assertLoadedModelReady(env.ollamaUpstream, observeModel);
+  }
+  const controlOpts = {
+    root: repoRoot,
+    upstream: env.ollamaUpstream,
+    path: env.path,
+  };
+  const resources =
+    deps.calibrate === undefined
+      ? await calibrate(canonicalOut, {
+          root: repoRoot,
+          upstream: env.ollamaUpstream,
+          collectL2Controls: () => {
+            return (deps.runL2Controls ?? runLiveL2Controls)(controlOpts);
+          },
+        })
+      : await deps.calibrate(canonicalOut, {
+          root: repoRoot,
+          upstream: env.ollamaUpstream,
+          l2Controls:
+            deps.runL2Controls !== undefined
+              ? await deps.runL2Controls(controlOpts)
+              : undefined,
+        });
+  if (deps.observeLoadedModel !== undefined) {
+    await _assertLoadedModelReady(env.ollamaUpstream, observeModel);
+  }
+  return resources;
+}
+
+/** Handles `calibrate` command after enforcing L1 gate, pins, and L2. */
+async function _runCalibrateCommand(
+  options: Readonly<RunCalibrateCommandOptions>,
+): Promise<number> {
+  const { canonicalOut, repoRoot, deps, reporter } = options;
   const loaded = await readEvidence(canonicalOut);
   if (loaded.campaign.gates.L1 !== "passed") {
     reporter.error(
@@ -701,22 +865,9 @@ async function _runCalibrateCommand(options: {
     deps.verifyRepoBaseline,
   );
   reporter.progress(
-    "Running L2 controls, 8-step ordered calibration, and unmodified arm-B equivalence",
+    "Running 8-step ordered calibration, unmodified arm-B equivalence, and L2 controls",
   );
-  const runControls =
-    deps.runL2Controls !== undefined || deps.calibrate === undefined;
-  const l2Controls = runControls
-    ? await (deps.runL2Controls ?? runLiveL2Controls)({
-        root: repoRoot,
-        upstream: env.ollamaUpstream,
-        path: env.path,
-      })
-    : undefined;
-  const resources = await (deps.calibrate ?? calibrate)(canonicalOut, {
-    root: repoRoot,
-    upstream: env.ollamaUpstream,
-    l2Controls,
-  });
+  const resources = await _executeCalibrationWithChecks(options);
   const updated = await readEvidence(canonicalOut);
   return _reportCalibrateOutcome({
     updatedCampaign: updated.campaign,
@@ -755,16 +906,31 @@ function _checkPairsGates(
   return true;
 }
 
-type RunPairsCommandOptions = {
-  phase: "smoke" | "run";
-  canonicalOut: string;
-  repoRoot: string;
-  env: Readonly<EvalEnv>;
-  deps: Readonly<EvalCliDeps>;
-  reporter: Readonly<CliReporter>;
-};
+/** Reports the final exit code and stderr status for `smoke` or `run`. */
+function _reportPairsOutcome(
+  phase: "smoke" | "run",
+  afterCampaign: Readonly<Campaign>,
+  summary: Readonly<Summary>,
+  reporter: Readonly<CliReporter>,
+): number {
+  const succeeded =
+    phase === "smoke"
+      ? afterCampaign.gates.L3 === "passed" && summary.completedPairs >= 2
+      : summary.complete && afterCampaign.gates.L4 === "passed";
+  if (!succeeded) {
+    reporter.error(
+      `${phase} finished incomplete (${summary.completedPairs}/11 pairs; reasons: ${summary.reasonCodes.join(", ")}).`,
+      `Repair the fault and retry: ${CLI_COMMAND} ${phase} --out <dir>`,
+    );
+    return 1;
+  }
+  reporter.success(
+    `${phase} succeeded (${summary.completedPairs}/11 valid pairs).`,
+  );
+  return 0;
+}
 
-/** Handles `smoke` or `run` command (Task 22) after verifying prerequisite gates. */
+/** Handles `smoke` or `run` command after verifying gates and staged cache. */
 async function _runPairsCommand(
   options: Readonly<RunPairsCommandOptions>,
 ): Promise<number> {
@@ -773,12 +939,17 @@ async function _runPairsCommand(
   if (!_checkPairsGates(loaded.campaign.gates, phase, reporter)) {
     return 1;
   }
+  const stagedCacheDir = join(resolveSiblingRuntimeDir(canonicalOut), "staged");
+  await verifyPrivateSiblingStagedCache({
+    stagedCacheDir,
+    expectedRunId: loaded.campaign.runId,
+    canonicalOut,
+  });
   reporter.progress(
     phase === "smoke"
       ? "Executing L3 inner then outer smoke pairs"
       : "Executing remaining scheduled M2 pairs serially",
   );
-  const stagedCacheDir = join(resolveSiblingRuntimeDir(canonicalOut), "staged");
   const summary = await (deps.executePairs ?? executePairs)({
     out: canonicalOut,
     phase,
@@ -791,21 +962,7 @@ async function _runPairsCommand(
   });
   reporter.stdoutJson(summary);
   const after = await readEvidence(canonicalOut);
-  const succeeded =
-    phase === "smoke"
-      ? after.campaign.gates.L3 === "passed" && summary.completedPairs >= 2
-      : summary.complete && after.campaign.gates.L4 === "passed";
-  if (!succeeded) {
-    reporter.error(
-      `${phase} finished incomplete (${summary.completedPairs}/11 pairs; reasons: ${summary.reasonCodes.join(", ")}).`,
-      `Repair the fault and retry: ${CLI_COMMAND} ${phase} --out <dir>`,
-    );
-    return 1;
-  }
-  reporter.success(
-    `${phase} succeeded (${summary.completedPairs}/11 valid pairs).`,
-  );
-  return 0;
+  return _reportPairsOutcome(phase, after.campaign, summary, reporter);
 }
 
 /** Promotes L5 gate when offline replay verifies a completed L4 campaign. */
@@ -827,13 +984,10 @@ async function _promoteL5IfComplete(
   }
 }
 
-/** Handles `report` command (Task 21) offline with zero model or grader calls. */
-async function _runReportCommand(options: {
-  canonicalOut: string;
-  repoRoot: string;
-  deps: Readonly<EvalCliDeps>;
-  reporter: Readonly<CliReporter>;
-}): Promise<number> {
+/** Handles `report` command offline with zero model or grader calls. */
+async function _runReportCommand(
+  options: Readonly<RunReportCommandOptions>,
+): Promise<number> {
   const { canonicalOut, repoRoot, deps, reporter } = options;
   reporter.progress(
     "Verifying versioned source hashes, planned commands, and replaying summary offline",
@@ -869,14 +1023,9 @@ async function _runReportCommand(options: {
 }
 
 /** Validates `--inputs` against `--out` and invokes `_runStageCommand`. */
-async function _dispatchStageWithPathCheck(options: {
-  inputs: string;
-  canonicalOut: string;
-  repoRoot: string;
-  env: Readonly<EvalEnv>;
-  deps: Readonly<EvalCliDeps>;
-  reporter: Readonly<CliReporter>;
-}): Promise<number> {
+async function _dispatchStageWithPathCheck(
+  options: Readonly<DispatchStageOptions>,
+): Promise<number> {
   const checkedInputs = await assertSafeEvidencePath(
     options.inputs,
     "staged inputs directory",
@@ -897,15 +1046,9 @@ async function _dispatchStageWithPathCheck(options: {
 }
 
 /** Dispatches one validated command after checking safe non-Git paths. */
-async function _dispatchValidatedCommand(options: {
-  command: EvalCommand;
-  out: string;
-  inputs?: string;
-  repoRoot: string;
-  env: Readonly<EvalEnv>;
-  deps: Readonly<EvalCliDeps>;
-  reporter: Readonly<CliReporter>;
-}): Promise<number> {
+async function _dispatchValidatedCommand(
+  options: Readonly<DispatchValidatedCommandOptions>,
+): Promise<number> {
   const { command, out, inputs, repoRoot, env, deps, reporter } = options;
   const checkedOut = await assertSafeEvidencePath(
     out,
@@ -944,7 +1087,7 @@ export async function runEval(
   deps: Readonly<EvalCliDeps> = {},
 ): Promise<number> {
   const env = deps.env ?? parseEvalEnv({});
-  const reporter = _createReporter(request.verbose, deps);
+  const reporter = _createReporter(request.verbose, env.noColor, deps);
   if (request.isHelp === true) {
     const writeOut =
       deps.writeStdout ??

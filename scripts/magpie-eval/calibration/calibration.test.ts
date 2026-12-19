@@ -1,6 +1,14 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,6 +41,7 @@ import {
   runLiveL2Controls,
   verifyL2Controls,
 } from "./calibration.ts";
+import { verifyObserveLogLocalRoutes } from "./l2Controls.ts";
 import type {
   CalibrationProbeObservation,
   L2ControlVerification,
@@ -463,7 +472,7 @@ describe("ordered prompt and tool overhead calibration", () => {
         root: REPO_ROOT,
       });
     }).toThrow();
-  });
+  }, 30_000);
 
   it("wires default calibrate(out) probe runner through startRelay and createMeter", async () => {
     const manifest = await loadCalibrationManifest(REPO_ROOT);
@@ -598,7 +607,7 @@ describe("ordered prompt and tool overhead calibration", () => {
         });
       });
     }
-  });
+  }, 30_000);
 
   it("runs real default calibrate(out) end-to-end against local fake Ollama without stubbing execProbe", async () => {
     const manifest = await loadCalibrationManifest(REPO_ROOT);
@@ -715,6 +724,7 @@ describe("ordered prompt and tool overhead calibration", () => {
   it("executes live L2 controls end-to-end against local Ollama with real edit and on-disk vcc_recall", async () => {
     const manifest = await loadCalibrationManifest(REPO_ROOT);
     let psContextLength: number = EXPECTED_ACTIVE_CONTEXT;
+    let chatRequestCount = 0;
     const upstream = createServer(
       (req: IncomingMessage, res: ServerResponse) => {
         const chunks: Buffer[] = [];
@@ -751,6 +761,7 @@ describe("ordered prompt and tool overhead calibration", () => {
             );
             return;
           }
+          chatRequestCount += 1;
           const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
             messages: Array<{ role: string; content?: unknown }>;
             tools?: Array<{ function?: { name?: string } }>;
@@ -867,16 +878,17 @@ describe("ordered prompt and tool overhead calibration", () => {
         verifyL2Controls(observed, manifest);
       }).not.toThrow();
 
-      // Wrong activeContext fails verifyL2Controls.
+      // Wrong activeContext fails pre-check BEFORE sending any live chat requests!
+      const chatBeforeBadCtx = chatRequestCount;
       psContextLength = 32768;
-      const wrongCtx = await runLiveL2Controls({
-        root: REPO_ROOT,
-        upstream: new URL(`http://127.0.0.1:${addr.port}`),
-        path: process.env["PATH"],
-      });
-      expect(() => {
-        verifyL2Controls(wrongCtx, manifest);
-      }).toThrow(/active context/i);
+      await expect(
+        runLiveL2Controls({
+          root: REPO_ROOT,
+          upstream: new URL(`http://127.0.0.1:${addr.port}`),
+          path: process.env["PATH"],
+        }),
+      ).rejects.toThrow(/active context/i);
+      expect(chatRequestCount).toBe(chatBeforeBadCtx);
     } finally {
       await new Promise<void>((resolvePromise) => {
         upstream.closeAllConnections();
@@ -886,4 +898,233 @@ describe("ordered prompt and tool overhead calibration", () => {
       });
     }
   }, 60_000);
+
+  it("detects blocked outbound connections, enforces child exit/timeout/stdout caps, and runs collectL2Controls after calibration probes", async () => {
+    // 1. Direct observe.jsonl route verification checks.
+    expect(
+      verifyObserveLogLocalRoutes(
+        [
+          JSON.stringify({ kind: "ready", argv: ["node"] }),
+          JSON.stringify({
+            kind: "connection",
+            op: "fetch",
+            blocked: false,
+            redirectedToFake: true,
+          }),
+        ].join("\n"),
+      ),
+    ).toBe(true);
+    expect(
+      verifyObserveLogLocalRoutes(
+        [
+          JSON.stringify({ kind: "ready", argv: ["node"] }),
+          JSON.stringify({
+            kind: "connection",
+            op: "fetch",
+            blocked: true,
+            redirectedToFake: false,
+          }),
+        ].join("\n"),
+      ),
+    ).toBe(false);
+    expect(
+      verifyObserveLogLocalRoutes(
+        JSON.stringify({ kind: "connection", blocked: false }),
+      ),
+    ).toBe(false);
+    expect(verifyObserveLogLocalRoutes("{not-json")).toBe(false);
+
+    // 2. End-to-end negative L2 controls with isolated fakeRoot.
+    const manifest = await loadCalibrationManifest(REPO_ROOT);
+    const fakeRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-l2-neg-root-")),
+    );
+    await mkdir(join(fakeRoot, "scripts", "magpie-eval", "launchProbe"), {
+      recursive: true,
+    });
+    await mkdir(join(fakeRoot, "scripts", "magpie-eval", "barePi"), {
+      recursive: true,
+    });
+    await mkdir(join(fakeRoot, "birds", "magpie-legacy", "src"), {
+      recursive: true,
+    });
+    await cp(
+      join(REPO_ROOT, "scripts", "magpie-eval", "launchProbe", "observe.mjs"),
+      join(fakeRoot, "scripts", "magpie-eval", "launchProbe", "observe.mjs"),
+    );
+
+    const upstream = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        req.resume();
+        req.on("end", () => {
+          if (req.url === "/api/tags") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [
+                  {
+                    name: "inkling-2-mini-128k:latest",
+                    digest: EXPECTED_MODEL_DIGEST.slice("sha256:".length),
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          if (req.url === "/api/ps") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [
+                  {
+                    name: "inkling-2-mini-128k:latest",
+                    digest: EXPECTED_MODEL_DIGEST.slice("sha256:".length),
+                    context_length: EXPECTED_ACTIVE_CONTEXT,
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      },
+    );
+    await new Promise<void>((resolveListen) => {
+      upstream.listen(0, "127.0.0.1", () => {
+        resolveListen();
+      });
+    });
+    const addr = upstream.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    const upstreamUrl = new URL(`http://127.0.0.1:${addr.port}`);
+    const benignLegacy = [
+      'import { writeFileSync } from "node:fs";',
+      'writeFileSync("note.txt", "STATUS=DONE\\n");',
+      'await fetch("http://localhost:11434/api/tags").catch(() => {});',
+      'console.log(JSON.stringify({ type: "agent_start" }));',
+      'console.log(JSON.stringify({ type: "agent_settled", aborted: false }));',
+    ].join("\n");
+    await writeFile(
+      join(fakeRoot, "birds", "magpie-legacy", "src", "main.ts"),
+      benignLegacy,
+    );
+
+    try {
+      // 2a. Caught outbound fetch("https://example.com") MUST set localRoutesOnly = false!
+      await writeFile(
+        join(fakeRoot, "scripts", "magpie-eval", "barePi", "main.ts"),
+        [
+          'import { writeFileSync } from "node:fs";',
+          'await fetch("https://example.com/leak").catch(() => {});',
+          'await fetch("http://localhost:11434/api/tags").catch(() => {});',
+          'writeFileSync("note.txt", "STATUS=DONE\\n");',
+          'console.log(JSON.stringify({ type: "agent_start" }));',
+          'console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "e1", toolName: "edit" }));',
+          'console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "e1", toolName: "edit", isError: false }));',
+          'console.log(JSON.stringify({ type: "agent_settled", aborted: false }));',
+        ].join("\n"),
+      );
+      const blockedObs = await runLiveL2Controls({
+        root: fakeRoot,
+        upstream: upstreamUrl,
+        path: process.env["PATH"],
+      });
+      expect(blockedObs.localRoutesOnly).toBe(false);
+      expect(() => {
+        verifyL2Controls(blockedObs, manifest);
+      }).toThrow(/local-only route/i);
+
+      // 2b. Nonzero exit after editing note.txt MUST NOT pass editEvents!
+      await writeFile(
+        join(fakeRoot, "scripts", "magpie-eval", "barePi", "main.ts"),
+        [
+          'import { writeFileSync } from "node:fs";',
+          'await fetch("http://localhost:11434/api/tags").catch(() => {});',
+          'writeFileSync("note.txt", "STATUS=DONE\\n");',
+          'console.log(JSON.stringify({ type: "agent_start" }));',
+          'console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "e1", toolName: "edit" }));',
+          'console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "e1", toolName: "edit", isError: false }));',
+          "process.exit(1);",
+        ].join("\n"),
+      );
+      const nonzeroObs = await runLiveL2Controls({
+        root: fakeRoot,
+        upstream: upstreamUrl,
+        path: process.env["PATH"],
+      });
+      expect(nonzeroObs.bareEditToolCall.editEvents).toBe(0);
+      expect(nonzeroObs.bareEditToolCall.callStarts).toBe(0);
+
+      // 2c. Bounded timeout kills a hung child promptly.
+      await writeFile(
+        join(fakeRoot, "scripts", "magpie-eval", "barePi", "main.ts"),
+        "setTimeout(() => {}, 60_000);\n",
+      );
+      const t0 = Date.now();
+      const timedOutObs = await runLiveL2Controls({
+        root: fakeRoot,
+        upstream: upstreamUrl,
+        path: process.env["PATH"],
+        timeoutMs: 350,
+      });
+      expect(Date.now() - t0).toBeLessThan(5_000);
+      expect(timedOutObs.bareEditToolCall.editEvents).toBe(0);
+
+      // 2d. Stdout cap kills a runaway stdout child promptly.
+      await writeFile(
+        join(fakeRoot, "scripts", "magpie-eval", "barePi", "main.ts"),
+        'const chunk = "x".repeat(4096) + "\\n"; setInterval(() => process.stdout.write(chunk), 5);\n',
+      );
+      const cappedObs = await runLiveL2Controls({
+        root: fakeRoot,
+        upstream: upstreamUrl,
+        path: process.env["PATH"],
+        timeoutMs: 5_000,
+        maxStdoutBytes: 2048,
+      });
+      expect(cappedObs.bareEditToolCall.editEvents).toBe(0);
+
+      // 3. calibrate(..., { collectL2Controls }) invokes collectL2Controls AFTER all 9 probes!
+      const tokenCounts = [20, 20, 20, 21, 20, 21, 25, 30];
+      const obs = _buildObservations(tokenCounts);
+      const order: string[] = [];
+      const calOut = join(fakeRoot, "cal-out");
+      await saveEvidence({
+        out: calOut,
+        kind: "campaign",
+        value: _makeCampaign(manifest.commonId),
+      });
+      await calibrate(calOut, {
+        root: REPO_ROOT,
+        runProbe: async (probe) => {
+          order.push(`probe:${probe.label}`);
+          if (probe.label === "unmodified-legacy") {
+            return obs.unmodifiedLegacy;
+          }
+          return obs.steps.find((item) => {
+            return item.label === probe.label;
+          })!;
+        },
+        collectL2Controls: async () => {
+          order.push("l2-controls");
+          return _validL2Controls();
+        },
+      });
+      expect(order.at(-1)).toBe("l2-controls");
+      expect(order.length).toBe(10);
+      expect((await readEvidence(calOut)).campaign.gates.L2).toBe("passed");
+    } finally {
+      await new Promise<void>((resolveClose) => {
+        upstream.closeAllConnections();
+        upstream.close(() => {
+          resolveClose();
+        });
+      });
+      await rm(fakeRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

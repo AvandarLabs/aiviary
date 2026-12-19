@@ -31,27 +31,47 @@ const execFileAsync = promisify(execFile);
 const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const RELAY_SOCKET_POLL_MS = 100;
 const RELAY_SOCKET_TIMEOUT_MS = 10_000;
+const TASK_READY_TIMEOUT_MS = 10_000;
+const MAX_PORT_BIND_ATTEMPTS = 5;
 
 const SAFE_READ_FLAGS =
   constants.O_RDONLY |
   (constants.O_NOFOLLOW ?? 0) |
   (constants.O_NONBLOCK ?? 0);
 
+/** Invocation payload passed to an inner Compose command runner. */
+export type InnerContainerCommandInvocation = {
+  command: string;
+  argv: readonly string[];
+  env: Readonly<Record<string, string>>;
+  input?: Buffer;
+};
+
 /** Injectable process execution runner for inner Compose provisioning. */
 export type InnerContainerExecRunner = (
-  invocation: Readonly<{
-    command: string;
-    argv: readonly string[];
-    env: Readonly<Record<string, string>>;
-    input?: Buffer;
-  }>,
+  invocation: Readonly<InnerContainerCommandInvocation>,
 ) => Promise<{ stdout: string; stderr: string }>;
 
-/** Context passed when copying a verified staged public fixture into `/app`. */
+/** Context passed when copying a verified public fixture into `/app`. */
 export type SyncFixtureToContainerContext = {
   fixture: Readonly<Fixture>;
   stagedHostDir: string;
   containerId: string;
+};
+
+/** Options accepted by `buildInnerComposeEnv`. */
+export type BuildInnerComposeEnvOptions = {
+  composeHome: string;
+  taskImage: string;
+  supervisorImage: string;
+  stagedRuntime: string;
+  stagedNode: string;
+  arm: Slot["arm"];
+  upstreamOrigin: string;
+  relayPort: number;
+  relayAuthToken: string;
+  dockerHost?: string;
+  toolPath?: string;
 };
 
 /** Options accepted by `provisionInnerContainer`. */
@@ -68,7 +88,7 @@ export type ProvisionInnerContainerOptions = {
   execCommand?: InnerContainerExecRunner;
 };
 
-/** Running isolated inner container stack handle returned by `provisionInnerContainer`. */
+/** Running isolated inner stack handle from `provisionInnerContainer`. */
 export type ProvisionedInnerContainer = {
   containerId: string;
   containerWorkDir: string;
@@ -78,6 +98,54 @@ export type ProvisionedInnerContainer = {
   syncFixtureToContainer: (
     context: Readonly<SyncFixtureToContainerContext>,
   ) => Promise<void>;
+  cleanup: () => Promise<void>;
+};
+
+type PortReservation = {
+  port: number;
+  release: () => Promise<void>;
+};
+
+type WaitForSupervisorSocketOptions = {
+  supervisorId: string;
+  env: Readonly<Record<string, string>>;
+  execCommand: InnerContainerExecRunner;
+  deadlineMs: number;
+};
+
+type WaitForTaskLoopbackOptions = {
+  taskId: string;
+  env: Readonly<Record<string, string>>;
+  execCommand: InnerContainerExecRunner;
+  deadlineMs: number;
+};
+
+type CreateInnerCleanupOptions = {
+  composeBaseArgs: readonly string[];
+  env: Readonly<Record<string, string>>;
+  composeHome: string;
+  execCommand: InnerContainerExecRunner;
+};
+
+type ComposeArgsAndEnvOptions = {
+  provisionOptions: Readonly<ProvisionInnerContainerOptions>;
+  realRepo: string;
+  composeHome: string;
+  overridePath: string;
+  projectName: string;
+  relayPort: number;
+  relayAuthToken: string;
+  dockerHost?: string;
+};
+
+type InnerComposeSetupContext = {
+  realWork: string;
+  relayPort: number;
+  releasePortReservation: () => Promise<void>;
+  relayAuthToken: string;
+  projectName: string;
+  composeBaseArgs: string[];
+  env: Record<string, string>;
   cleanup: () => Promise<void>;
 };
 
@@ -106,10 +174,20 @@ const CONTAINER_POPULATE_FIXTURE_SCRIPT = [
   "}",
 ].join("\n");
 
+const TASK_LOOPBACK_PROBE_SCRIPT = [
+  "const net = require('node:net');",
+  "const sock = net.connect(11434, '127.0.0.1');",
+  "sock.setTimeout(500);",
+  "sock.once('connect', () => { sock.destroy(); process.exit(0); });",
+  "sock.once('timeout', () => { sock.destroy(); process.exit(1); });",
+  "sock.once('error', () => { sock.destroy(); process.exit(1); });",
+].join("\n");
+
 /**
- * Builds the per-slot Compose override YAML pairing `evals/magpie/runtime/compose.yaml`
- * with the authenticated `supervisor` forwarder, `task` loopback forwarder,
- * `pull_policy: never`, and UID-10001-owned `/app` tmpfs.
+ * Builds the per-slot Compose override YAML pairing
+ * `evals/magpie/runtime/compose.yaml` with the authenticated `supervisor`
+ * forwarder, `task` loopback forwarder, `pull_policy: never`, and
+ * UID-10001-owned `/app` tmpfs.
  *
  * @returns Deterministic Compose override YAML string.
  */
@@ -157,19 +235,7 @@ export function buildInnerComposeOverrideYaml(): string {
  * @returns Clean environment record (never exposing host credentials).
  */
 export function buildInnerComposeEnv(
-  options: Readonly<{
-    composeHome: string;
-    taskImage: string;
-    supervisorImage: string;
-    stagedRuntime: string;
-    stagedNode: string;
-    arm: Slot["arm"];
-    upstreamOrigin: string;
-    relayPort: number;
-    relayAuthToken: string;
-    dockerHost?: string;
-    toolPath?: string;
-  }>,
+  options: Readonly<BuildInnerComposeEnvOptions>,
 ): Record<string, string> {
   const env: Record<string, string> = {
     HOME: options.composeHome,
@@ -192,7 +258,7 @@ export function buildInnerComposeEnv(
   return env;
 }
 
-/** Reads one verified regular file without following symlinks and checks SHA-256. */
+/** Reads one regular file without following symlinks and checks SHA-256. */
 async function _readVerifiedFixtureFile(
   stagedHostDir: string,
   entry: Readonly<Extract<TreeEntryDigest, { type: "file" }>>,
@@ -260,14 +326,9 @@ export async function buildInnerFixtureSyncPayload(
   return Buffer.from(JSON.stringify({ entries: [...dirs, ...files] }), "utf8");
 }
 
-/** Executes one host command without a shell, optionally writing stdin bytes. */
+/** Executes one host command without a shell, optionally writing stdin. */
 function _defaultExecCommand(
-  invocation: Readonly<{
-    command: string;
-    argv: readonly string[];
-    env: Readonly<Record<string, string>>;
-    input?: Buffer;
-  }>,
+  invocation: Readonly<InnerContainerCommandInvocation>,
 ): Promise<{ stdout: string; stderr: string }> {
   if (invocation.input === undefined) {
     return execFileAsync(invocation.command, [...invocation.argv], {
@@ -305,32 +366,58 @@ function _defaultExecCommand(
   });
 }
 
-/** Allocates a free host TCP port on `0.0.0.0` for the per-slot inner relay. */
-async function _reserveEphemeralPort(): Promise<number> {
-  const probe = createServer();
-  try {
-    await new Promise<void>((resolvePromise, reject) => {
-      probe.once("error", reject);
-      probe.listen(0, "0.0.0.0", () => {
-        probe.off("error", reject);
-        resolvePromise();
-      });
-    });
-    const addr = probe.address();
-    if (addr === null || typeof addr === "string") {
-      throw new Error("Failed to allocate host TCP port for inner relay.");
-    }
-    return addr.port;
-  } finally {
-    await new Promise<void>((resolvePromise) => {
-      probe.close(() => {
-        resolvePromise();
-      });
-    });
+/** Extracts an errno code from an unknown error object. */
+function _errorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
   }
+  return undefined;
 }
 
-/** Resolves host Docker socket and Compose CLI plugin for live inner stacks. */
+/** Binds and holds an ephemeral TCP port on `0.0.0.0` until `release()`. */
+async function _holdEphemeralPort(attempt = 1): Promise<PortReservation> {
+  const holder = createServer();
+  try {
+    await new Promise<void>((resolvePromise, reject) => {
+      holder.once("error", reject);
+      holder.listen(0, "0.0.0.0", () => {
+        holder.off("error", reject);
+        resolvePromise();
+      });
+    });
+  } catch (error: unknown) {
+    holder.close();
+    if (
+      _errorCode(error) === "EADDRINUSE" &&
+      attempt < MAX_PORT_BIND_ATTEMPTS
+    ) {
+      return _holdEphemeralPort(attempt + 1);
+    }
+    throw error;
+  }
+  const address = holder.address();
+  if (address === null || typeof address === "string") {
+    holder.close();
+    throw new Error("Failed to allocate host TCP port for inner relay.");
+  }
+  let releasePromise: Promise<void> | undefined;
+  return {
+    port: address.port,
+    release: () => {
+      if (releasePromise === undefined) {
+        releasePromise = new Promise<void>((resolveClose) => {
+          holder.close(() => {
+            resolveClose();
+          });
+        });
+      }
+      return releasePromise;
+    },
+  };
+}
+
+/** Resolves host Docker socket and Compose CLI plugin for live stacks. */
 async function _resolveInnerHostDockerTools(
   options: Readonly<ProvisionInnerContainerOptions>,
 ): Promise<{ dockerHost?: string; composePluginPath?: string }> {
@@ -352,13 +439,24 @@ async function _resolveInnerHostDockerTools(
   return { dockerHost, composePluginPath };
 }
 
-/** Polls supervisor container until `/run/m2/relay/slot.sock` exists as a socket. */
-async function _waitForSupervisorSocket(options: {
-  supervisorId: string;
-  env: Readonly<Record<string, string>>;
-  execCommand: InnerContainerExecRunner;
-  deadlineMs: number;
-}): Promise<void> {
+/** Checks via `docker inspect` whether `containerId` is still running. */
+async function _isContainerRunning(
+  containerId: string,
+  env: Readonly<Record<string, string>>,
+  execCommand: InnerContainerExecRunner,
+): Promise<boolean> {
+  const inspected = await execCommand({
+    command: "docker",
+    argv: ["inspect", "--format", "{{.State.Running}}", containerId],
+    env,
+  });
+  return inspected.stdout.trim() === "true";
+}
+
+/** Polls supervisor until `/run/m2/relay/slot.sock` exists as a socket. */
+async function _waitForSupervisorSocket(
+  options: Readonly<WaitForSupervisorSocketOptions>,
+): Promise<void> {
   try {
     await options.execCommand({
       command: "docker",
@@ -375,6 +473,19 @@ async function _waitForSupervisorSocket(options: {
     });
     return;
   } catch (error: unknown) {
+    const running = await _isContainerRunning(
+      options.supervisorId,
+      options.env,
+      options.execCommand,
+    ).catch(() => {
+      return false;
+    });
+    if (!running) {
+      throw new Error(
+        "Inner supervisor container exited before relay socket became ready.",
+        { cause: error },
+      );
+    }
     if (Date.now() >= options.deadlineMs) {
       throw new Error(
         "Inner supervisor relay socket did not become ready in time.",
@@ -388,7 +499,50 @@ async function _waitForSupervisorSocket(options: {
   return _waitForSupervisorSocket(options);
 }
 
-/** Extracts and validates a single Docker container ID from `compose ps -q`. */
+/** Polls `task` container health and `127.0.0.1:11434` loopback readiness. */
+async function _waitForTaskLoopbackReady(
+  options: Readonly<WaitForTaskLoopbackOptions>,
+): Promise<void> {
+  const running = await _isContainerRunning(
+    options.taskId,
+    options.env,
+    options.execCommand,
+  );
+  if (!running) {
+    throw new Error(
+      "Inner task container exited before loopback 127.0.0.1:11434 became ready.",
+    );
+  }
+  try {
+    await options.execCommand({
+      command: "docker",
+      argv: [
+        "exec",
+        "-u",
+        "10002:10002",
+        options.taskId,
+        EVAL_NODE_PATH,
+        "-e",
+        TASK_LOOPBACK_PROBE_SCRIPT,
+      ],
+      env: options.env,
+    });
+    return;
+  } catch (error: unknown) {
+    if (Date.now() >= options.deadlineMs) {
+      throw new Error(
+        "Inner task loopback 127.0.0.1:11434 did not become ready in time.",
+        { cause: error },
+      );
+    }
+  }
+  await new Promise<void>((resolveWait) => {
+    setTimeout(resolveWait, RELAY_SOCKET_POLL_MS);
+  });
+  return _waitForTaskLoopbackReady(options);
+}
+
+/** Extracts and validates a Docker container ID from `compose ps -q`. */
 function _parseComposeContainerId(stdout: string, service: string): string {
   const containerId = stdout.trim().split(/\s+/)[0] ?? "";
   if (!CONTAINER_ID_RE.test(containerId)) {
@@ -399,7 +553,7 @@ function _parseComposeContainerId(stdout: string, service: string): string {
   return containerId;
 }
 
-/** Starts `supervisor`, waits for socket, starts `task`, and returns task container ID. */
+/** Starts `supervisor`, awaits socket, starts `task`, and awaits loopback. */
 async function _startInnerComposeServices(options: {
   composeBaseArgs: readonly string[];
   env: Readonly<Record<string, string>>;
@@ -433,7 +587,14 @@ async function _startInnerComposeServices(options: {
     argv: [...composeBaseArgs, "ps", "-q", "task"],
     env,
   });
-  return _parseComposeContainerId(taskPs.stdout, "task");
+  const taskId = _parseComposeContainerId(taskPs.stdout, "task");
+  await _waitForTaskLoopbackReady({
+    taskId,
+    env,
+    execCommand,
+    deadlineMs: Date.now() + TASK_READY_TIMEOUT_MS,
+  });
+  return taskId;
 }
 
 /** Writes private `composeHome` and override YAML under `workRoot`. */
@@ -456,30 +617,34 @@ async function _prepareInnerComposeFiles(options: {
   return { composeHome, overridePath };
 }
 
-/** Creates the idempotent Compose teardown callback removing containers and volumes. */
-function _createInnerCleanup(options: {
-  composeBaseArgs: readonly string[];
-  env: Readonly<Record<string, string>>;
-  composeHome: string;
-  execCommand: InnerContainerExecRunner;
-}): () => Promise<void> {
-  let cleaned = false;
-  return async () => {
-    if (cleaned) {
-      return;
+/** Creates an idempotent shared-promise Compose teardown callback. */
+function _createInnerCleanup(
+  options: Readonly<CreateInnerCleanupOptions>,
+): () => Promise<void> {
+  let cleanupPromise: Promise<void> | undefined;
+  return () => {
+    if (cleanupPromise === undefined) {
+      cleanupPromise = (async () => {
+        try {
+          await options.execCommand({
+            command: "docker",
+            argv: [
+              ...options.composeBaseArgs,
+              "down",
+              "-v",
+              "--remove-orphans",
+            ],
+            env: options.env,
+          });
+        } finally {
+          await rm(options.composeHome, {
+            recursive: true,
+            force: true,
+          }).catch(() => {});
+        }
+      })();
     }
-    cleaned = true;
-    try {
-      await options.execCommand({
-        command: "docker",
-        argv: [...options.composeBaseArgs, "down", "-v", "--remove-orphans"],
-        env: options.env,
-      });
-    } finally {
-      await rm(options.composeHome, { recursive: true, force: true }).catch(
-        () => {},
-      );
-    }
+    return cleanupPromise;
   };
 }
 
@@ -511,17 +676,6 @@ function _createFixtureSyncCallback(
     });
   };
 }
-
-type ComposeArgsAndEnvOptions = {
-  provisionOptions: Readonly<ProvisionInnerContainerOptions>;
-  realRepo: string;
-  composeHome: string;
-  overridePath: string;
-  projectName: string;
-  relayPort: number;
-  relayAuthToken: string;
-  dockerHost?: string;
-};
 
 /** Builds Compose base args and sterile env for one inner slot stack. */
 function _buildComposeInvocationArgsAndEnv(
@@ -564,58 +718,91 @@ function _buildComposeInvocationArgsAndEnv(
   return { composeBaseArgs, env };
 }
 
-/** Prepares validated Compose paths, sterile env, and cleanup callback. */
+type AssembleInnerComposeContextOptions = {
+  provisionOptions: Readonly<ProvisionInnerContainerOptions>;
+  realRepo: string;
+  realWork: string;
+  composeHome: string;
+  overridePath: string;
+  portHold: Readonly<PortReservation>;
+  dockerHost?: string;
+  execCommand: InnerContainerExecRunner;
+};
+
+/** Assembles `InnerComposeSetupContext` once files and port hold exist. */
+function _assembleInnerComposeContext(
+  options: Readonly<AssembleInnerComposeContextOptions>,
+): InnerComposeSetupContext {
+  const relayAuthToken = randomBytes(24).toString("hex");
+  const projectName = `magpie-inner-${randomBytes(6).toString("hex")}`;
+  const { composeBaseArgs, env } = _buildComposeInvocationArgsAndEnv({
+    provisionOptions: options.provisionOptions,
+    realRepo: options.realRepo,
+    composeHome: options.composeHome,
+    overridePath: options.overridePath,
+    projectName,
+    relayPort: options.portHold.port,
+    relayAuthToken,
+    dockerHost: options.dockerHost,
+  });
+  return {
+    realWork: options.realWork,
+    relayPort: options.portHold.port,
+    releasePortReservation: options.portHold.release,
+    relayAuthToken,
+    projectName,
+    composeBaseArgs,
+    env,
+    cleanup: _createInnerCleanup({
+      composeBaseArgs,
+      env,
+      composeHome: options.composeHome,
+      execCommand: options.execCommand,
+    }),
+  };
+}
+
+/** Prepares validated Compose paths, port hold, sterile env, and cleanup. */
 async function _setupInnerComposeContext(
   options: Readonly<ProvisionInnerContainerOptions>,
   execCommand: InnerContainerExecRunner,
-) {
-  const [tools, relayPort, realRepo, realWork] = await Promise.all([
+): Promise<InnerComposeSetupContext> {
+  const [tools, portHold, realRepo, realWork] = await Promise.all([
     _resolveInnerHostDockerTools(options),
-    _reserveEphemeralPort(),
+    _holdEphemeralPort(),
     realpath(options.repoRoot),
     realpath(options.workRoot),
   ]);
-  const relayAuthToken = randomBytes(24).toString("hex");
-  const projectName = `magpie-inner-${randomBytes(6).toString("hex")}`;
-  const { composeHome, overridePath } = await _prepareInnerComposeFiles({
-    workRoot: realWork,
-    composePluginPath: tools.composePluginPath,
-  });
-  const { composeBaseArgs, env } = _buildComposeInvocationArgsAndEnv({
-    provisionOptions: options,
-    realRepo,
-    composeHome,
-    overridePath,
-    projectName,
-    relayPort,
-    relayAuthToken,
-    dockerHost: tools.dockerHost,
-  });
-  const cleanup = _createInnerCleanup({
-    composeBaseArgs,
-    env,
-    composeHome,
-    execCommand,
-  });
-  return {
-    realWork,
-    relayPort,
-    relayAuthToken,
-    projectName,
-    composeBaseArgs,
-    env,
-    cleanup,
-  };
+  try {
+    const { composeHome, overridePath } = await _prepareInnerComposeFiles({
+      workRoot: realWork,
+      composePluginPath: tools.composePluginPath,
+    });
+    return _assembleInnerComposeContext({
+      provisionOptions: options,
+      realRepo,
+      realWork,
+      composeHome,
+      overridePath,
+      portHold,
+      dockerHost: tools.dockerHost,
+      execCommand,
+    });
+  } catch (error: unknown) {
+    await portHold.release().catch(() => {});
+    throw error;
+  }
 }
 
 /**
  * Provisions a fresh, isolated inner container stack via
  * `evals/magpie/runtime/compose.yaml`, pinned `innerImage`/`supervisorImage`,
- * and read-only staged runtime mounts, returning its `containerId`,
- * `containerWorkDir`, authenticated relay config, public fixture copy helper,
- * and guaranteed teardown `cleanup()`.
+ * and read-only staged runtime mounts, holding the ephemeral relay port across
+ * Compose startup, verifying `task` liveness and `127.0.0.1:11434` readiness,
+ * and returning `containerId`, `containerWorkDir`, relay config, fixture sync
+ * helper, and guaranteed teardown `cleanup()`.
  *
- * @param options Slot, campaign pins, staged cache, repo root, work root, upstream.
+ * @param options Slot, campaign pins, staged cache, repo root, work root.
  * @returns Running `ProvisionedInnerContainer` handle.
  */
 export async function provisionInnerContainer(
@@ -630,6 +817,7 @@ export async function provisionInnerContainer(
       env: ctx.env,
       execCommand,
     });
+    await ctx.releasePortReservation();
     return {
       containerId,
       containerWorkDir: join(ctx.realWork, "fixture-public"),
@@ -640,6 +828,7 @@ export async function provisionInnerContainer(
       cleanup: ctx.cleanup,
     };
   } catch (error: unknown) {
+    await ctx.releasePortReservation().catch(() => {});
     await ctx.cleanup().catch(() => {});
     throw error;
   }

@@ -2,9 +2,11 @@ import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import { BARE_PI_LOCKED_MODEL } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
 import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
+import { verifyPrivateSiblingStagedCache } from "../cli/stagedCache.ts";
 import {
   cleanupOwnedScratch,
   createOwnedScratch,
@@ -47,6 +49,7 @@ import {
   assertMachineLockClearOrOwned,
   hasActualHarborVerifierExecution,
   inspectAndRecoverCampaign,
+  resolveExpectedArmConfigs,
   SMOKE_INNER_PAIR_ID,
   SMOKE_OUTER_PAIR_ID,
   writePairMarkersAtomic,
@@ -58,12 +61,21 @@ const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
 const DEFAULT_LOCK_PATH = join(tmpdir(), "avandar-magpie-m2-machine.lock");
 const DEFAULT_UPSTREAM_URL = new URL("http://127.0.0.1:11434");
 const PINNED_MODEL_ID = BARE_PI_LOCKED_MODEL.id;
+const MAX_INNER_PORT_RETRY_ATTEMPTS = 3;
 
-/** Context supplied to an inner slot executor callback. */
-export type InnerSlotExecContext = {
+const OLLAMA_MODEL_ENTRY_SCHEMA = z.looseObject({
+  name: z.string().min(1),
+});
+
+const OLLAMA_LIST_RESPONSE_SCHEMA = z.looseObject({
+  models: z.array(OLLAMA_MODEL_ENTRY_SCHEMA),
+});
+
+/** Teardown callback registered while a container stack or child is active. */
+export type ActiveSlotTeardown = () => Promise<void>;
+
+type SharedSlotExecContext = {
   slot: Readonly<Slot>;
-  runsDir: string;
-  containerWorkRoot: string;
   campaignId: string;
   configId: string;
   attemptGroup: number;
@@ -78,31 +90,24 @@ export type InnerSlotExecContext = {
   dockerHost?: string;
   uvPythonInstallDir?: string;
   toolPath?: string;
+  signal: AbortSignal;
+  registerTeardown: (teardown: ActiveSlotTeardown) => () => void;
+};
+
+/** Context supplied to an inner slot executor callback. */
+export type InnerSlotExecContext = SharedSlotExecContext & {
+  runsDir: string;
+  containerWorkRoot: string;
 };
 
 /** Context supplied to an outer slot executor callback. */
-export type OuterSlotExecContext = {
-  slot: Readonly<Slot>;
+export type OuterSlotExecContext = SharedSlotExecContext & {
   jobsDir: string;
   taskDir: string;
   verifierReplayBundleDir: string;
-  campaignId: string;
-  configId: string;
-  attemptGroup: number;
-  actualOrder: number;
-  campaign: Readonly<Campaign>;
-  stagedCacheDir: string;
-  repoRoot: string;
-  campaignLock: MachineLockHandle;
-  upstream: URL;
-  ollamaClient: Readonly<OllamaResidencyClient>;
-  previouslyWarm: boolean;
-  dockerHost?: string;
-  uvPythonInstallDir?: string;
-  toolPath?: string;
 };
 
-/** Context supplied to a native inner report callback before scratch cleanup. */
+/** Context supplied to a native inner report callback before cleanup. */
 export type InnerReportContext = {
   evalDir: string;
   runsDir: string;
@@ -138,6 +143,7 @@ export type ExecutePairsOptions = {
   afterSlotPersisted?: (attempt: Readonly<Attempt>) => void | Promise<void>;
   onPairCommitted?: (pairId: string) => void | Promise<void>;
   verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>;
+  onSignalExit?: (signal: NodeJS.Signals) => void;
 };
 
 type ExecutionState = {
@@ -161,26 +167,108 @@ type ExecutionState = {
   uvPythonInstallDir?: string;
   toolPath?: string;
   activeScratchDirs: Set<string>;
+  activeTeardowns: Set<ActiveSlotTeardown>;
+  abortController: AbortController;
+  signalHandlingStarted: boolean;
+  teardownFailed: boolean;
+  lockReleased: boolean;
+  signalCleanupPromise?: Promise<void>;
   previouslyWarm: boolean;
   nextActualOrder: number;
   halted: boolean;
 };
 
-/** Extracts model names from Ollama `/api/tags` or `/api/ps` JSON. */
-function _extractOllamaNames(payload: unknown): string[] {
-  const models = (payload as { models?: unknown })?.models;
-  if (!Array.isArray(models)) {
-    return [];
+type RunInnerNativeReportOptions = {
+  state: Readonly<ExecutionState>;
+  slot: Readonly<Slot>;
+  runsDir: string;
+  attempt: Readonly<Attempt>;
+  execOptions: Readonly<ExecutePairsOptions>;
+};
+
+type BuildSharedSlotContextOptions = {
+  state: ExecutionState;
+  slot: Readonly<Slot>;
+  attemptGroup: number;
+  actualOrder: number;
+};
+
+type DispatchTierSlotOptions = {
+  state: ExecutionState;
+  slot: Readonly<Slot>;
+  scratchDir: string;
+  attemptGroup: number;
+  actualOrder: number;
+  execOptions: Readonly<ExecutePairsOptions>;
+};
+
+type ExecuteOneSlotOptions = {
+  state: ExecutionState;
+  slot: Readonly<Slot>;
+  attemptGroup: number;
+  execOptions: Readonly<ExecutePairsOptions>;
+};
+
+type CommitValidatedPairOptions = {
+  state: ExecutionState;
+  pair: Readonly<SchedulePair>;
+  attemptGroup: number;
+  pairRows: readonly Attempt[];
+  execOptions: Readonly<ExecutePairsOptions>;
+};
+
+type RunAndPersistPairArmOptions = {
+  state: ExecutionState;
+  pair: Readonly<SchedulePair>;
+  arm: Arm;
+  attemptGroup: number;
+  pairRows: Attempt[];
+  execOptions: Readonly<ExecutePairsOptions>;
+};
+
+type CreateExecutionStateInput = {
+  snapshot: Readonly<RecoverySnapshot>;
+  armConfigIds: Record<Arm, string>;
+  slots: readonly Slot[];
+  stagedCacheDir: string;
+  upstream: URL;
+  ollamaClient: Readonly<OllamaResidencyClient>;
+  repoRoot: string;
+  lockPath: string;
+  lock: MachineLockHandle;
+  execOptions: Readonly<ExecutePairsOptions>;
+};
+
+/** Validates Ollama list JSON via Zod and extracts model names. */
+function _extractOllamaNames(payload: unknown, endpoint: string): string[] {
+  const parsed = OLLAMA_LIST_RESPONSE_SCHEMA.safeParse(payload);
+  if (!parsed.success) {
+    throw new Error(`Invalid Ollama JSON response from ${endpoint}.`);
   }
-  return models
-    .map((entry) => {
-      return typeof (entry as { name?: unknown })?.name === "string"
-        ? (entry as { name: string }).name
-        : "";
-    })
-    .filter((name) => {
-      return name.length > 0;
+  return parsed.data.models.map((entry) => {
+    return entry.name;
+  });
+}
+
+/** Fetches a local Ollama JSON endpoint on `base` with strict error checks. */
+async function _fetchPinnedOllamaJson(
+  base: string,
+  path: "/api/tags" | "/api/ps",
+): Promise<unknown> {
+  const res = await fetch(`${base}${path}`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Local Ollama ${path} returned HTTP ${res.status}.`);
+  }
+  try {
+    return await res.json();
+  } catch (error: unknown) {
+    throw new Error(`Invalid Ollama JSON response from ${path}.`, {
+      cause: error,
     });
+  }
 }
 
 /** Creates a pinned local Ollama residency client when none is injected. */
@@ -190,22 +278,14 @@ async function _createPinnedOllamaClient(
   const pinned = await resolveLocalUpstream(upstream);
   const host = pinned.family === 6 ? `[${pinned.address}]` : pinned.address;
   const base = `http://${host}:${pinned.port}`;
-  const getJson = async (path: string): Promise<unknown> => {
-    const res = await fetch(`${base}${path}`, {
-      redirect: "error",
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!res.ok) {
-      throw new Error(`Local Ollama ${path} returned HTTP ${res.status}.`);
-    }
-    return res.json();
-  };
   return {
     listTags: async () => {
-      return _extractOllamaNames(await getJson("/api/tags"));
+      const payload = await _fetchPinnedOllamaJson(base, "/api/tags");
+      return _extractOllamaNames(payload, "/api/tags");
     },
     listRunning: async () => {
-      return _extractOllamaNames(await getJson("/api/ps"));
+      const payload = await _fetchPinnedOllamaJson(base, "/api/ps");
+      return _extractOllamaNames(payload, "/api/ps");
     },
     warmModel: async () => {
       const res = await fetch(`${base}/v1/chat/completions`, {
@@ -227,7 +307,7 @@ async function _createPinnedOllamaClient(
   };
 }
 
-/** Extracts required arm A and arm B config IDs from calibrated `resources`. */
+/** Extracts unique required arm A and arm B config IDs from `resources`. */
 function _requireCalibratedArmConfigs(
   campaign: Readonly<Campaign>,
   resources: readonly Resource[],
@@ -246,26 +326,15 @@ function _requireCalibratedArmConfigs(
       "Missing gate L2 (calibrate); run `pnpm magpie-eval calibrate --out <dir>` first.",
     );
   }
-  const bare = resources.find((item) => {
-    return (
-      item.arm === "bare-pi" &&
-      (item.calibrationLabel === "bare" ||
-        item.calibrationLabel === "arm-final")
-    );
-  });
-  const legacy = resources.find((item) => {
-    return (
-      item.arm === "magpie-legacy" &&
-      (item.calibrationLabel === "addendum" ||
-        item.calibrationLabel === "arm-final")
-    );
-  });
-  if (bare === undefined || legacy === undefined) {
+  const resolved = resolveExpectedArmConfigs(resources);
+  const bareConfigId = resolved["bare-pi"];
+  const legacyConfigId = resolved["magpie-legacy"];
+  if (bareConfigId === undefined || legacyConfigId === undefined) {
     throw new Error(
       "Missing calibrated arm resources; repeat `pnpm magpie-eval calibrate --out <dir>`.",
     );
   }
-  return { "bare-pi": bare.configId, "magpie-legacy": legacy.configId };
+  return { "bare-pi": bareConfigId, "magpie-legacy": legacyConfigId };
 }
 
 /** Checks that both L3 smoke pairs passed before allowing `phase: "run"`. */
@@ -305,23 +374,42 @@ function _buildPairMarkersFromState(
   };
 }
 
-/** Computes next attemptGroup strictly greater than any prior group for `pairId`. */
+/** Computes next attemptGroup strictly above any prior group for `pairId`. */
 function _nextAttemptGroupForPair(
   attempts: readonly Attempt[],
   pairId: string,
 ): number {
-  const maxGroup = attempts.reduce((maxVal, row) => {
+  const maxGroup = attempts.reduce((maxAttemptGroup, row) => {
     return row.slot.pairId === pairId
-      ? Math.max(maxVal, row.attemptGroup)
-      : maxVal;
+      ? Math.max(maxAttemptGroup, row.attemptGroup)
+      : maxAttemptGroup;
   }, 0);
   return maxGroup + 1;
 }
 
-/** Builds `RunInnerOptions` from a provisioned inner container and slot context. */
+/** Returns true if `error` or its cause chain indicates TCP `EADDRINUSE`. */
+function _isAddrInUseError(error: unknown, depth = 0): boolean {
+  if (depth > 4 || typeof error !== "object" || error === null) {
+    return false;
+  }
+  const code = "code" in error ? (error as { code?: unknown }).code : undefined;
+  if (code === "EADDRINUSE") {
+    return true;
+  }
+  if (error instanceof Error && error.message.includes("EADDRINUSE")) {
+    return true;
+  }
+  if ("cause" in error) {
+    return _isAddrInUseError((error as { cause?: unknown }).cause, depth + 1);
+  }
+  return false;
+}
+
+/** Builds `RunInnerOptions` from a provisioned inner stack and slot context. */
 function _buildDefaultRunInnerOptions(
   ctx: Readonly<InnerSlotExecContext>,
   provisioned: Readonly<ProvisionedInnerContainer>,
+  onRelayClose: (closeRelay: ActiveSlotTeardown) => void,
 ): RunInnerOptions {
   return {
     slot: ctx.slot,
@@ -350,15 +438,62 @@ function _buildDefaultRunInnerOptions(
       relayListenPort: provisioned.relayPort,
       relayAuthToken: provisioned.relayAuthToken,
       isolationProfile: "inner",
+      onRelayReady: (relay) => {
+        onRelayClose(() => {
+          return relay.close();
+        });
+      },
     },
     autoRecoverMissingGrade: true,
   };
 }
 
-/** Default inner slot executor: provisions isolated Compose stack, runs `runInner`, tears down. */
-async function _defaultRunInnerSlot(
+/** Wraps a teardown callback so concurrent or repeat calls share one run. */
+function _memoizeTeardown(teardown: ActiveSlotTeardown): ActiveSlotTeardown {
+  let pending: Promise<void> | undefined;
+  return () => {
+    if (pending === undefined) {
+      pending = teardown();
+    }
+    return pending;
+  };
+}
+
+/** Runs `task`, executes `cleanup`, and preserves `task`'s primary error. */
+async function _runPreservingPrimaryError<T>(
+  task: () => Promise<T>,
+  cleanup: () => Promise<void>,
+  onFinally: () => void,
+): Promise<T> {
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  let result: T | undefined;
+  try {
+    result = await task();
+  } catch (error: unknown) {
+    primaryError = error;
+    hasPrimaryError = true;
+  }
+  try {
+    await cleanup();
+  } catch (cleanupError: unknown) {
+    if (!hasPrimaryError) {
+      throw cleanupError;
+    }
+  } finally {
+    onFinally();
+  }
+  if (hasPrimaryError) {
+    throw primaryError;
+  }
+  return result!;
+}
+
+/** Executes one provisioned inner slot attempt, preserving primary errors. */
+async function _runProvisionedInnerAttempt(
   ctx: Readonly<InnerSlotExecContext>,
   execOptions: Readonly<ExecutePairsOptions>,
+  workRoot: string,
 ): Promise<Attempt> {
   const provision =
     execOptions.provisionInnerContainer ?? provisionInnerContainer;
@@ -368,26 +503,66 @@ async function _defaultRunInnerSlot(
     campaign: ctx.campaign,
     stagedCacheDir: ctx.stagedCacheDir,
     repoRoot: ctx.repoRoot,
-    workRoot: ctx.containerWorkRoot,
+    workRoot,
     upstream: ctx.upstream,
     dockerHost: ctx.dockerHost,
     toolPath: ctx.toolPath,
   });
+  const cleanupOnce = _memoizeTeardown(provisioned.cleanup);
+  const unregisterStack = ctx.registerTeardown(cleanupOnce);
+  const relayUnregisters: Array<() => void> = [];
+  return _runPreservingPrimaryError(
+    () => {
+      return invokeInner(
+        _buildDefaultRunInnerOptions(ctx, provisioned, (closeRelay) => {
+          relayUnregisters.push(ctx.registerTeardown(closeRelay));
+        }),
+      );
+    },
+    cleanupOnce,
+    () => {
+      relayUnregisters.forEach((unregister) => {
+        unregister();
+      });
+      unregisterStack();
+    },
+  );
+}
+
+/** Default inner slot executor: provisions stack, retries `EADDRINUSE`. */
+async function _defaultRunInnerSlot(
+  ctx: Readonly<InnerSlotExecContext>,
+  execOptions: Readonly<ExecutePairsOptions>,
+  attempt = 1,
+): Promise<Attempt> {
+  const workRoot =
+    attempt === 1
+      ? ctx.containerWorkRoot
+      : join(ctx.containerWorkRoot, `port-retry-${attempt}`);
+  if (attempt > 1) {
+    await mkdir(workRoot, { recursive: true, mode: 0o700 });
+  }
   try {
-    return await invokeInner(_buildDefaultRunInnerOptions(ctx, provisioned));
-  } finally {
-    await provisioned.cleanup();
+    return await _runProvisionedInnerAttempt(ctx, execOptions, workRoot);
+  } catch (error: unknown) {
+    if (
+      !ctx.signal.aborted &&
+      _isAddrInUseError(error) &&
+      attempt < MAX_INNER_PORT_RETRY_ATTEMPTS
+    ) {
+      return _defaultRunInnerSlot(ctx, execOptions, attempt + 1);
+    }
+    throw error;
   }
 }
 
-/** Default outer slot executor wiring Task 20 `runOuter` with shared campaign lock. */
-function _defaultRunOuterSlot(
+/** Builds `RunOuterOptions` from an outer slot execution context. */
+function _buildDefaultRunOuterOptions(
   ctx: Readonly<OuterSlotExecContext>,
-  execOptions: Readonly<ExecutePairsOptions>,
-): Promise<Attempt> {
+  onRelayClose: (closeRelay: ActiveSlotTeardown) => void,
+): RunOuterOptions {
   const taskId = ctx.slot.task as keyof Campaign["digests"]["outerImages"];
-  const invokeOuter = execOptions.invokeRunOuter ?? runOuter;
-  return invokeOuter({
+  return {
     slot: ctx.slot,
     taskDir: ctx.taskDir,
     jobs: ctx.jobsDir,
@@ -410,8 +585,33 @@ function _defaultRunOuterSlot(
       upstream: ctx.upstream,
       ollamaClient: ctx.ollamaClient,
       previouslyWarm: ctx.previouslyWarm,
+      onRelayReady: (relay) => {
+        onRelayClose(() => {
+          return relay.close();
+        });
+      },
     },
-  });
+  };
+}
+
+/** Default outer slot executor wiring Task 20 `runOuter` with shared lock. */
+async function _defaultRunOuterSlot(
+  ctx: Readonly<OuterSlotExecContext>,
+  execOptions: Readonly<ExecutePairsOptions>,
+): Promise<Attempt> {
+  const invokeOuter = execOptions.invokeRunOuter ?? runOuter;
+  const relayUnregisters: Array<() => void> = [];
+  try {
+    return await invokeOuter(
+      _buildDefaultRunOuterOptions(ctx, (closeRelay) => {
+        relayUnregisters.push(ctx.registerTeardown(closeRelay));
+      }),
+    );
+  } finally {
+    relayUnregisters.forEach((unregister) => {
+      unregister();
+    });
+  }
 }
 
 /** Marks an inner attempt faulted when native `smevals report` fails. */
@@ -442,14 +642,10 @@ function _markInnerReportFault(attempt: Readonly<Attempt>): Attempt {
   };
 }
 
-/** Runs native inner smevals report before scratch cleanup; surfaces failures as faults. */
-async function _runInnerNativeReport(options: {
-  state: Readonly<ExecutionState>;
-  slot: Readonly<Slot>;
-  runsDir: string;
-  attempt: Readonly<Attempt>;
-  execOptions: Readonly<ExecutePairsOptions>;
-}): Promise<Attempt> {
+/** Runs native inner smevals report before scratch cleanup. */
+async function _runInnerNativeReport(
+  options: Readonly<RunInnerNativeReportOptions>,
+): Promise<Attempt> {
   const uvCacheDir = join(
     options.state.stagedCacheDir,
     "uv-tools",
@@ -484,12 +680,9 @@ async function _runInnerNativeReport(options: {
 }
 
 /** Builds shared inner/outer slot execution context from current state. */
-function _buildSharedSlotContext(options: {
-  state: Readonly<ExecutionState>;
-  slot: Readonly<Slot>;
-  attemptGroup: number;
-  actualOrder: number;
-}) {
+function _buildSharedSlotContext(
+  options: Readonly<BuildSharedSlotContextOptions>,
+): SharedSlotExecContext {
   const { state, slot, attemptGroup, actualOrder } = options;
   return {
     slot,
@@ -507,18 +700,20 @@ function _buildSharedSlotContext(options: {
     dockerHost: state.dockerHost,
     uvPythonInstallDir: state.uvPythonInstallDir,
     toolPath: state.toolPath,
+    signal: state.abortController.signal,
+    registerTeardown: (teardown) => {
+      state.activeTeardowns.add(teardown);
+      return () => {
+        state.activeTeardowns.delete(teardown);
+      };
+    },
   };
 }
 
-/** Dispatches one inner or outer slot inside an already-allocated scratch dir. */
-async function _dispatchTierSlot(options: {
-  state: Readonly<ExecutionState>;
-  slot: Readonly<Slot>;
-  scratchDir: string;
-  attemptGroup: number;
-  actualOrder: number;
-  execOptions: Readonly<ExecutePairsOptions>;
-}): Promise<Attempt> {
+/** Dispatches one inner or outer slot inside an allocated scratch dir. */
+async function _dispatchTierSlot(
+  options: Readonly<DispatchTierSlotOptions>,
+): Promise<Attempt> {
   const { state, slot, scratchDir, execOptions } = options;
   const shared = _buildSharedSlotContext(options);
   if (slot.tier === "inner") {
@@ -556,13 +751,10 @@ async function _dispatchTierSlot(options: {
     : _defaultRunOuterSlot(outerCtx, execOptions);
 }
 
-/** Executes one inner or outer slot inside an owned scratch dir with cleanup. */
-async function _executeOneSlot(options: {
-  state: ExecutionState;
-  slot: Readonly<Slot>;
-  attemptGroup: number;
-  execOptions: Readonly<ExecutePairsOptions>;
-}): Promise<Attempt> {
+/** Executes one inner or outer slot inside an owned scratch dir. */
+async function _executeOneSlot(
+  options: Readonly<ExecuteOneSlotOptions>,
+): Promise<Attempt> {
   const { state, slot, attemptGroup, execOptions } = options;
   await assertMachineLockClearOrOwned(state.lockPath, state.lock);
   const preResidency = await ensureModelResidency({
@@ -592,16 +784,18 @@ async function _executeOneSlot(options: {
     }
     return attempt;
   } finally {
-    await cleanupOwnedScratch({
-      scratchDir,
-      runId: state.campaign.runId,
-      out: state.canonicalOut,
-    }).catch(() => {});
-    state.activeScratchDirs.delete(scratchDir);
+    if (!state.teardownFailed) {
+      await cleanupOwnedScratch({
+        scratchDir,
+        runId: state.campaign.runId,
+        out: state.canonicalOut,
+      }).catch(() => {});
+      state.activeScratchDirs.delete(scratchDir);
+    }
   }
 }
 
-/** Records an invalidated attempt group, writes markers and partial summary. */
+/** Records an invalidated attempt group, markers, and partial summary. */
 async function _recordFaultAndHalt(
   state: ExecutionState,
   pairId: string,
@@ -657,14 +851,10 @@ function _assertInnerSmokeValidated(state: Readonly<ExecutionState>): void {
   }
 }
 
-/** Commits a validated pair marker, updates summary on smoke, and promotes L3. */
-async function _commitValidatedPair(options: {
-  state: ExecutionState;
-  pair: Readonly<SchedulePair>;
-  attemptGroup: number;
-  pairRows: readonly Attempt[];
-  execOptions: Readonly<ExecutePairsOptions>;
-}): Promise<void> {
+/** Commits a validated pair marker, updates summary on smoke, promotes L3. */
+async function _commitValidatedPair(
+  options: Readonly<CommitValidatedPairOptions>,
+): Promise<void> {
   const { state, pair, attemptGroup, pairRows, execOptions } = options;
   state.completedPairGroups.set(pair.pairId, attemptGroup);
   state.completedRowsByPair.set(pair.pairId, [...pairRows]);
@@ -705,14 +895,9 @@ async function _commitValidatedPair(options: {
 }
 
 /** Executes and persists one arm of a pair, halting immediately on fault. */
-async function _runAndPersistPairArm(options: {
-  state: ExecutionState;
-  pair: Readonly<SchedulePair>;
-  arm: Arm;
-  attemptGroup: number;
-  pairRows: Attempt[];
-  execOptions: Readonly<ExecutePairsOptions>;
-}): Promise<void> {
+async function _runAndPersistPairArm(
+  options: Readonly<RunAndPersistPairArmOptions>,
+): Promise<void> {
   const { state, pair, arm, attemptGroup, pairRows, execOptions } = options;
   if (state.halted) {
     return;
@@ -800,34 +985,84 @@ function _indexCompletedPairRows(
   return map;
 }
 
-/** Registers temporary signal handlers cleaning active owned scratch safely. */
-function _registerSignalCleanup(state: ExecutionState): () => void {
-  const signals: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
-  const onSignal = (signal: NodeJS.Signals): void => {
-    const dirs = [...state.activeScratchDirs];
-    void Promise.all(
-      dirs.map((scratchDir) => {
-        return cleanupOwnedScratch({
-          scratchDir,
-          runId: state.campaign.runId,
-          out: state.canonicalOut,
-        }).catch(() => {});
-      }),
-    ).finally(() => {
-      process.kill(process.pid, signal);
-    });
-  };
-  signals.forEach((sig) => {
-    process.once(sig, onSignal);
+/** Stops active containers/children, cleans scratch, and releases lock. */
+async function _runActiveTeardownsAndRelease(
+  state: ExecutionState,
+): Promise<void> {
+  const teardowns = [...state.activeTeardowns];
+  const results = await Promise.allSettled(
+    teardowns.map(async (teardown) => {
+      await teardown();
+      state.activeTeardowns.delete(teardown);
+    }),
+  );
+  const allConfirmed = results.every((entry) => {
+    return entry.status === "fulfilled";
   });
-  return () => {
+  if (!allConfirmed) {
+    state.teardownFailed = true;
+    return;
+  }
+  await Promise.all(
+    [...state.activeScratchDirs].map(async (scratchDir) => {
+      await cleanupOwnedScratch({
+        scratchDir,
+        runId: state.campaign.runId,
+        out: state.canonicalOut,
+      }).catch(() => {});
+      state.activeScratchDirs.delete(scratchDir);
+    }),
+  );
+  if (state.lockReleased) {
+    return;
+  }
+  try {
+    await assertMachineLockClearOrOwned(state.lockPath, state.lock);
+    await state.lock.release();
+    state.lockReleased = true;
+  } catch {
+    // Do not unlink a lock file whose ownership was lost.
+  }
+}
+
+/** Default signal termination re-raising `signal` on the current process. */
+function _defaultSignalExit(signal: NodeJS.Signals): void {
+  process.kill(process.pid, signal);
+}
+
+/** Registers re-entrancy-latched signal handlers for ordered teardown. */
+function _registerSignalCleanup(
+  state: ExecutionState,
+  onSignalExit?: (signal: NodeJS.Signals) => void,
+): () => void {
+  const signals: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const unregisterAll = (): void => {
     signals.forEach((sig) => {
       process.off(sig, onSignal);
     });
   };
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (state.signalHandlingStarted) {
+      return;
+    }
+    state.signalHandlingStarted = true;
+    state.halted = true;
+    unregisterAll();
+    state.abortController.abort(new Error(`Interrupted by ${signal}.`));
+    const exitHandler = onSignalExit ?? _defaultSignalExit;
+    state.signalCleanupPromise = _runActiveTeardownsAndRelease(state).finally(
+      () => {
+        exitHandler(signal);
+      },
+    );
+  };
+  signals.forEach((sig) => {
+    process.on(sig, onSignal);
+  });
+  return unregisterAll;
 }
 
-/** Verifies exact completion criteria (11 valid pairs: 8 inner, 3 outer) and promotes L4. */
+/** Verifies completion (11 valid pairs: 8 inner, 3 outer) and promotes L4. */
 async function _finalizeCampaignPhase(
   state: ExecutionState,
   phase: "smoke" | "run",
@@ -869,18 +1104,6 @@ async function _finalizeCampaignPhase(
   return summary;
 }
 
-type CreateExecutionStateInput = {
-  snapshot: Readonly<RecoverySnapshot>;
-  armConfigIds: Record<Arm, string>;
-  slots: readonly Slot[];
-  upstream: URL;
-  ollamaClient: Readonly<OllamaResidencyClient>;
-  repoRoot: string;
-  lockPath: string;
-  lock: MachineLockHandle;
-  execOptions: Readonly<ExecutePairsOptions>;
-};
-
 /** Assembles mutable `ExecutionState` from a validated recovery snapshot. */
 function _createExecutionStateFromSnapshot(
   options: Readonly<CreateExecutionStateInput>,
@@ -904,8 +1127,7 @@ function _createExecutionStateFromSnapshot(
     ),
     runtimeDir: snapshot.runtimeDir,
     canonicalOut: snapshot.canonicalOut,
-    stagedCacheDir:
-      execOptions.stagedCacheDir ?? join(snapshot.runtimeDir, "staged"),
+    stagedCacheDir: options.stagedCacheDir,
     repoRoot: options.repoRoot,
     lockPath: options.lockPath,
     lock: options.lock,
@@ -915,19 +1137,61 @@ function _createExecutionStateFromSnapshot(
     uvPythonInstallDir: execOptions.uvPythonInstallDir,
     toolPath: execOptions.toolPath,
     activeScratchDirs: new Set(),
+    activeTeardowns: new Set(),
+    abortController: new AbortController(),
+    signalHandlingStarted: false,
+    teardownFailed: false,
+    lockReleased: false,
     previouslyWarm: false,
     nextActualOrder: maxOrder + 1,
     halted: false,
   };
 }
 
-/** Acquires the machine lock after verifying preconditions and absence of stale locks. */
-async function _prepareExecutionState(
+/** Recovers campaign, verifies staged cache, and assembles state under lock. */
+async function _buildLockedExecutionState(
   options: Readonly<ExecutePairsOptions>,
+  armConfigIds: Record<Arm, string>,
+  lock: MachineLockHandle,
 ): Promise<ExecutionState> {
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const lockPath = options.lockPath ?? DEFAULT_LOCK_PATH;
   const upstream = options.upstream ?? DEFAULT_UPSTREAM_URL;
+  const snapshot = await inspectAndRecoverCampaign(options.out, {
+    repoRoot,
+    lockPath,
+    activeLock: lock,
+    verifyRepoBaseline: options.verifyRepoBaseline,
+  });
+  const stagedCacheDir =
+    options.stagedCacheDir ?? join(snapshot.runtimeDir, "staged");
+  await verifyPrivateSiblingStagedCache({
+    stagedCacheDir,
+    expectedRunId: snapshot.campaign.runId,
+    canonicalOut: snapshot.canonicalOut,
+  });
+  const slots = buildSchedule(snapshot.campaign.contractId, { root: repoRoot });
+  const ollamaClient =
+    options.ollamaClient ?? (await _createPinnedOllamaClient(upstream));
+  return _createExecutionStateFromSnapshot({
+    snapshot,
+    armConfigIds,
+    slots,
+    stagedCacheDir,
+    upstream,
+    ollamaClient,
+    repoRoot,
+    lockPath,
+    lock,
+    execOptions: options,
+  });
+}
+
+/** Acquires the machine lock after verifying pins, cache, and lock state. */
+async function _prepareExecutionState(
+  options: Readonly<ExecutePairsOptions>,
+): Promise<ExecutionState> {
+  const lockPath = options.lockPath ?? DEFAULT_LOCK_PATH;
   const initial = await readEvidence(options.out);
   const armConfigIds = _requireCalibratedArmConfigs(
     initial.campaign,
@@ -939,68 +1203,39 @@ async function _prepareExecutionState(
     runId: initial.campaign.runId,
   });
   try {
-    const snapshot = await inspectAndRecoverCampaign(options.out, {
-      repoRoot,
-      lockPath,
-      activeLock: lock,
-      verifyRepoBaseline: options.verifyRepoBaseline,
-    });
-    const slots = buildSchedule(snapshot.campaign.contractId, {
-      root: repoRoot,
-    });
-    const ollamaClient =
-      options.ollamaClient ?? (await _createPinnedOllamaClient(upstream));
-    return _createExecutionStateFromSnapshot({
-      snapshot,
-      armConfigIds,
-      slots,
-      upstream,
-      ollamaClient,
-      repoRoot,
-      lockPath,
-      lock,
-      execOptions: options,
-    });
+    return await _buildLockedExecutionState(options, armConfigIds, lock);
   } catch (error: unknown) {
     await lock.release().catch(() => {});
     throw error;
   }
 }
 
-/** Cleans any remaining owned scratch dirs and releases the machine lock if owned. */
+/** Awaits signal teardown if active, stops leftovers, and releases lock. */
 async function _teardownExecutionState(state: ExecutionState): Promise<void> {
-  await Promise.all(
-    [...state.activeScratchDirs].map((scratchDir) => {
-      return cleanupOwnedScratch({
-        scratchDir,
-        runId: state.campaign.runId,
-        out: state.canonicalOut,
-      }).catch(() => {});
-    }),
-  );
-  try {
-    await assertMachineLockClearOrOwned(state.lockPath, state.lock);
-    await state.lock.release();
-  } catch {
-    // Do not unlink a lock file whose ownership was lost.
+  if (state.signalCleanupPromise !== undefined) {
+    await state.signalCleanupPromise;
   }
+  if (state.teardownFailed) {
+    return;
+  }
+  await _runActiveTeardownsAndRelease(state);
 }
 
 /**
  * Coordinates serial pair execution for `smoke` (L3) or `run` (L4), acquiring
- * the machine lock, recovering validated pairs atomically, rechecking model
- * residency before each ordered slot, halting immediately on faults while
- * retaining prior rows and safe invalidation history, and verifying 11 valid
- * pairs (8 inner, 3 outer) for completion.
+ * the machine lock, recovering validated pairs atomically, verifying the
+ * private sibling staged cache, rechecking model residency before each ordered
+ * slot, halting immediately on faults while retaining prior rows and safe
+ * invalidation history, and verifying 11 valid pairs (8 inner, 3 outer).
  *
- * @param options Campaign archive `out`, phase (`"smoke"` or `"run"`), and optional deps.
+ * @param options Campaign `out`, phase (`"smoke"` or `"run"`), and deps.
  * @returns Schema-validated `Summary` reflecting all retained valid pairs.
  */
 export async function executePairs(
   options: Readonly<ExecutePairsOptions>,
 ): Promise<Summary> {
   const state = await _prepareExecutionState(options);
-  const unregisterSignals = _registerSignalCleanup(state);
+  const unregisterSignals = _registerSignalCleanup(state, options.onSignalExit);
   try {
     if (options.phase === "run") {
       _assertSmokeGatesPassed(state);

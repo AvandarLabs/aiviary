@@ -118,7 +118,7 @@ export type TierSummary = {
   omittedIntervals: OmittedInterval[];
 };
 
-/** Uncompleted scheduled slot reported when a campaign is partial or faulted. */
+/** Uncompleted scheduled slot reported when a campaign is partial/faulted. */
 export type MissingSlot = {
   pairId: string;
   tier: Tier;
@@ -237,13 +237,17 @@ function _resolveArmConfigIds(resources: readonly Resource[]): {
   };
 }
 
-/** Checks whether one row matches campaign ID, canonical slot, and config pin. */
-function _rowMatchesCampaignPins(options: {
+type RowMatchesCampaignPinsOptions = {
   row: Readonly<Attempt>;
   campaign: Readonly<Campaign>;
   expectedSlotByKey: ReadonlyMap<string, Slot>;
   expectedConfigByArm: Readonly<Partial<Record<Arm, string>>>;
-}): boolean {
+};
+
+/** Checks whether one row matches campaign ID, canonical slot, and config. */
+function _rowMatchesCampaignPins(
+  options: Readonly<RowMatchesCampaignPinsOptions>,
+): boolean {
   const { row, campaign, expectedSlotByKey, expectedConfigByArm } = options;
   if (row.campaignId !== campaign.runId) {
     return false;
@@ -270,13 +274,17 @@ type PartitionedGroups = {
   hasPinContamination: boolean;
 };
 
-/** Evaluates one attempt group against campaign pins and pair completeness. */
-function _classifyAttemptGroup(options: {
+type ClassifyAttemptGroupOptions = {
   rows: readonly Attempt[];
   campaign: Readonly<Campaign>;
   expectedSlotByKey: ReadonlyMap<string, Slot>;
   expectedConfigByArm: Readonly<Partial<Record<Arm, string>>>;
-}): {
+};
+
+/** Evaluates one attempt group against campaign pins and pair completeness. */
+function _classifyAttemptGroup(
+  options: Readonly<ClassifyAttemptGroupOptions>,
+): {
   pair?: NormalizedPair;
   invalid?: InvalidGroupRecord;
   pinMismatch: boolean;
@@ -326,13 +334,17 @@ function _groupAttemptsByPair(
   return grouped;
 }
 
-/** Groups all attempts by `(pairId, attemptGroup)` and separates valid vs invalid. */
-function _partitionAttemptGroups(options: {
+type PartitionAttemptGroupsOptions = {
   attempts: readonly Attempt[];
   campaign: Readonly<Campaign>;
   expectedSlots: readonly Slot[];
   expectedConfigByArm: Readonly<Partial<Record<Arm, string>>>;
-}): PartitionedGroups {
+};
+
+/** Groups attempts by `(pairId, attemptGroup)` into valid vs invalid. */
+function _partitionAttemptGroups(
+  options: Readonly<PartitionAttemptGroupsOptions>,
+): PartitionedGroups {
   const expectedSlotByKey = new Map<string, Slot>(
     options.expectedSlots.map((slot) => {
       return [`${slot.pairId}::${slot.arm}`, slot] as const;
@@ -420,29 +432,33 @@ function _missingSlotsForPair(
     });
 }
 
-/** Converts duplicate valid groups for one pair into invalid group records. */
+/** Converts duplicate valid groups for one pair into invalid records. */
 function _duplicatesToInvalidGroups(
   duplicates: readonly NormalizedPair[],
 ): InvalidGroupRecord[] {
-  return duplicates.map((dup) => {
+  return duplicates.map((duplicatePair) => {
     return {
-      pairId: dup.pairId,
-      tier: dup.tier,
-      task: dup.task,
-      round: dup.round,
-      attemptGroup: dup.attemptGroup,
+      pairId: duplicatePair.pairId,
+      tier: duplicatePair.tier,
+      task: duplicatePair.task,
+      round: duplicatePair.round,
+      attemptGroup: duplicatePair.attemptGroup,
       reasons: ["pin_mismatch"],
     };
   });
 }
 
-/** Resolves each scheduled pair in canonical order, rejecting duplicate valid groups. */
-function _resolveScheduledPairs(options: {
+type ResolveScheduledPairsOptions = {
   schedulePairs: readonly SchedulePair[];
   expectedSlots: readonly Slot[];
   partitioned: Readonly<PartitionedGroups>;
   hasScheduleMismatch: boolean;
-}): ResolvedScheduleReduction {
+};
+
+/** Resolves scheduled pairs in order, rejecting duplicate valid groups. */
+function _resolveScheduledPairs(
+  options: Readonly<ResolveScheduledPairsOptions>,
+): ResolvedScheduleReduction {
   const { schedulePairs, expectedSlots, partitioned, hasScheduleMismatch } =
     options;
   const validPairs: NormalizedPair[] = [];
@@ -483,7 +499,7 @@ function _resolveScheduledPairs(options: {
   };
 }
 
-/** Sorts invalid group records deterministically by schedule index and group number. */
+/** Sorts invalid group records by schedule index and group number. */
 function _sortInvalidGroups(
   groups: readonly InvalidGroupRecord[],
   schedulePairs: readonly SchedulePair[],
@@ -581,13 +597,17 @@ function _toMetricPoint(
   };
 }
 
-/** Computes paired efficiency summary for one metric on jointly solved pairs. */
-function _buildEfficiencyMetric(options: {
+type BuildEfficiencyMetricOptions = {
   jointPairs: readonly NormalizedPair[];
   unit: "ms" | "calls" | "tokens";
   pickA: (pair: Readonly<NormalizedPair>) => number;
   pickB: (pair: Readonly<NormalizedPair>) => number;
-}): EfficiencyMetricSummary {
+};
+
+/** Computes paired efficiency summary for one metric on joint solves. */
+function _buildEfficiencyMetric(
+  options: Readonly<BuildEfficiencyMetricOptions>,
+): EfficiencyMetricSummary {
   const { jointPairs, unit, pickA, pickB } = options;
   if (jointPairs.length === 0) {
     return _unavailableEfficiencyMetric(unit);
@@ -803,14 +823,16 @@ function _resolveSummaryVerdict(options: {
   };
 }
 
-/** Finalizes status, reason codes, and deterministic `summarySha256`. */
-function _finalizeSummary(options: {
+type FinalizeSummaryOptions = {
   campaign: Readonly<Campaign>;
   resolved: Readonly<ResolvedScheduleReduction>;
   inner: TierSummary;
   outer: TierSummary;
   globalFaults: readonly ReasonCode[];
-}): Summary {
+};
+
+/** Finalizes status, reason codes, and deterministic `summarySha256`. */
+function _finalizeSummary(options: Readonly<FinalizeSummaryOptions>): Summary {
   const { campaign, resolved, inner, outer, globalFaults } = options;
   const complete =
     globalFaults.length === 0 &&
@@ -865,12 +887,12 @@ function _buildBothTierSummaries(validPairs: readonly NormalizedPair[]): {
 }
 
 /**
- * Reduces validated campaign, resource, and attempt records into a deterministic
- * per-tier paired summary with joint-solve-only efficiency and clustered
- * bootstrap uncertainty. Infrastructure, pin, duplicate, order, or missing-slot
- * faults produce partial counts, explicit missing slots, and nonzero status.
+ * Reduces validated campaign, resource, and attempt records into a
+ * deterministic per-tier paired summary with joint-solve-only efficiency and
+ * clustered bootstrap uncertainty. Infrastructure, pin, duplicate, order, or
+ * missing-slot faults yield partial counts, missing slots, and nonzero status.
  *
- * @param options Validated campaign, resources, attempts, and optional repo root.
+ * @param options Validated campaign, resources, attempts, and optional root.
  * @returns Deterministic schema-validated `Summary`.
  */
 export function buildReport(options: Readonly<BuildReportOptions>): Summary {

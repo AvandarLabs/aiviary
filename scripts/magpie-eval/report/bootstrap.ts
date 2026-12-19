@@ -54,7 +54,7 @@ export type AttemptOutcome = {
   verifierPassed: boolean;
 };
 
-/** Validated matched pair normalized to arm A (`bare-pi`) and arm B (`magpie-legacy`). */
+/** Validated pair normalized to `bare-pi` (A) and `magpie-legacy` (B). */
 export type NormalizedPair = {
   pairId: string;
   tier: Tier;
@@ -191,7 +191,7 @@ export function isCompleteMeasuredRow(row: Readonly<Attempt>): boolean {
   );
 }
 
-/** Collects safe invalidation reason codes explaining why one row is unusable. */
+/** Collects safe reason codes explaining why one row is unusable. */
 function _collectRowFaults(row: Readonly<Attempt>): ReasonCode[] {
   const reasons = new Set<ReasonCode>(row.invalidationReasons);
   if (
@@ -225,15 +225,15 @@ function _collectRowFaults(row: Readonly<Attempt>): ReasonCode[] {
   return [...reasons];
 }
 
-/** Verifies two arm rows match on campaign, slot contract, inputs, and order. */
+/** Verifies two arm rows match on campaign, slot contract, and order. */
 function _pairPinsAndOrderMatch(
   rowA: Readonly<Attempt>,
   rowB: Readonly<Attempt>,
 ): boolean {
-  const sA = rowA.slot;
-  const sB = rowB.slot;
+  const slotA = rowA.slot;
+  const slotB = rowB.slot;
   const orderMatches =
-    sA.pairOrder === "AB"
+    slotA.pairOrder === "AB"
       ? rowB.actualOrder === rowA.actualOrder + 1
       : rowA.actualOrder === rowB.actualOrder + 1;
   return (
@@ -243,19 +243,19 @@ function _pairPinsAndOrderMatch(
     rowA.fixtureOrInstructionHash === rowB.fixtureOrInstructionHash &&
     rowA.verifierHash === rowB.verifierHash &&
     rowA.taskBytes === rowB.taskBytes &&
-    sA.commonId === sB.commonId &&
-    sA.tier === sB.tier &&
-    sA.task === sB.task &&
-    sA.digest === sB.digest &&
-    sA.round === sB.round &&
-    sA.pairId === sB.pairId &&
-    sA.pairOrder === sB.pairOrder &&
-    sA.agentSeconds === sB.agentSeconds &&
-    sA.verifierSeconds === sB.verifierSeconds &&
-    sA.model === sB.model &&
-    sA.clock === sB.clock &&
-    sA.runtime === sB.runtime &&
-    sA.smoke === sB.smoke
+    slotA.commonId === slotB.commonId &&
+    slotA.tier === slotB.tier &&
+    slotA.task === slotB.task &&
+    slotA.digest === slotB.digest &&
+    slotA.round === slotB.round &&
+    slotA.pairId === slotB.pairId &&
+    slotA.pairOrder === slotB.pairOrder &&
+    slotA.agentSeconds === slotB.agentSeconds &&
+    slotA.verifierSeconds === slotB.verifierSeconds &&
+    slotA.model === slotB.model &&
+    slotA.clock === slotB.clock &&
+    slotA.runtime === slotB.runtime &&
+    slotA.smoke === slotB.smoke
   );
 }
 
@@ -345,7 +345,7 @@ export function normalizePairRows(
   return { ok: true, pair: _buildNormalizedPair(rowA, rowB) };
 }
 
-/** Computes linear interpolation percentile at `(n - 1) * prob` on sorted data. */
+/** Computes linear interpolation percentile at `(n - 1) * prob`. */
 function _linearPercentile(sorted: readonly number[], prob: number): number {
   if (sorted.length === 1) {
     return _cleanZero(sorted[0]!);
@@ -359,15 +359,17 @@ function _linearPercentile(sorted: readonly number[], prob: number): number {
   return _cleanZero(lowValue + (highValue - lowValue) * weight);
 }
 
-/** Appends one efficiency metric's delta and nonzero-A relative % for a draw. */
-function _pushJointMetric(options: {
+type PushJointMetricOptions = {
   sumA: number;
   sumB: number;
   count: number;
   deltaKey: IntervalMetric;
   relKey: IntervalMetric;
   buckets: MetricDrawBuckets;
-}): void {
+};
+
+/** Appends one efficiency metric delta and nonzero-A relative % for a draw. */
+function _pushJointMetric(options: Readonly<PushJointMetricOptions>): void {
   const meanA = options.sumA / options.count;
   const meanB = options.sumB / options.count;
   const delta = meanB - meanA;
@@ -487,13 +489,18 @@ function _buildOrderedTaskBuckets(
     });
 }
 
-/** Builds either a computed `Interval` or an `OmittedInterval` for one metric. */
-function _buildMetricInterval(options: {
+type BuildMetricIntervalOptions = {
   tier: Tier;
   metric: IntervalMetric;
   values: readonly number[];
   contributingTasks: number;
-}): { interval?: Interval; omitted?: OmittedInterval } {
+};
+
+/** Builds either a computed `Interval` or an `OmittedInterval` for a metric. */
+function _buildMetricInterval(options: Readonly<BuildMetricIntervalOptions>): {
+  interval?: Interval;
+  omitted?: OmittedInterval;
+} {
   const { tier, metric, values, contributingTasks } = options;
   if (contributingTasks < 2) {
     return {
@@ -534,13 +541,18 @@ function _buildMetricInterval(options: {
   };
 }
 
-/** Summarizes draw buckets into intervals and omitted-interval explanations. */
-function _summarizeBuckets(options: {
+type SummarizeBucketsOptions = {
   tier: Tier;
   buckets: Readonly<MetricDrawBuckets>;
   passTasks: number;
   jointTasks: number;
-}): { intervals: Interval[]; omittedIntervals: OmittedInterval[] } {
+};
+
+/** Summarizes draw buckets into intervals and omitted-interval metadata. */
+function _summarizeBuckets(options: Readonly<SummarizeBucketsOptions>): {
+  intervals: Interval[];
+  omittedIntervals: OmittedInterval[];
+} {
   const intervals: Interval[] = [];
   const omittedIntervals: OmittedInterval[] = [];
   ALL_INTERVAL_METRICS.forEach((metric) => {
@@ -600,7 +612,7 @@ export function computeTierBootstrap(
   return _summarizeBuckets({ tier, buckets, passTasks, jointTasks });
 }
 
-/** Extracts uniquely valid normalized pairs from standalone `Attempt[]` rows. */
+/** Extracts uniquely valid normalized pairs from `Attempt[]` rows. */
 function _extractValidPairsFromRows(
   rows: readonly Attempt[],
 ): NormalizedPair[] {
