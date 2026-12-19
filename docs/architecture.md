@@ -103,6 +103,28 @@ internal helpers in `packages/core/src/`:
   touching project or package files. `verifyPrivateLaunchBeforeSpawn()` rechecks
   the view and `configDir` absence immediately before spawn, and `dispose()` (as
   well as partial-creation failure handling) deletes only the owned launch tree.
+- **Isolated argument parsing and local input resolution (`src/isolatedArgs/`):**
+  `parseIsolatedArgs()` and `tokenizeIsolatedArgs()` mirror pi 1.8.0's
+  `dist/cli/args.js` option-value consumption (including unconditional next-arg
+  flags that can consume `--`, conditional `--mode`/`--use-theme`/`--tui-mode`,
+  and optional `--print`/`--list-models` operands). Precedence is evaluated
+  before any I/O: real `-h`/`--help`, `--pi-help`, standalone `-v`/`--version`,
+  locked model flags (`--model`, `--models`, `--provider` in split, equals, and
+  missing-value forms), then actionable errors for forbidden redirects
+  (`--agent-dir`, `--session-dir`, `--api-key`), ambiguous equals forms on known
+  flags, and management subcommands (`auth`, `config`, `install`, `remove`,
+  `uninstall`, `update`, `list`, `mcp`). It also guards against pi's
+  independent early `--agent-dir` scan in option-value positions and strips
+  `-a`/`--approve` before the real `--` delimiter only. `resolveLocalInputs()`
+  resolves explicit `--skill`, `-e`/`--extension`, `--prompt-template`,
+  `--theme`, matching `--use-theme`, `--system-prompt`, `--append-system-prompt`,
+  and `@file` arguments (including post-delimiter `@file` and `~`) against the
+  original `cwd` and `userHome`, rejects nonlocal package specifiers and
+  implicit sibling directories, materializes literal prompt values equal to
+  `--agent-dir` into a private `0600` file when `promptDir` is supplied, and
+  keeps literal text, argument order, and post-delimiter data intact with no
+  state carried across launches. Ordinary `parseBirdRequest()` stays unchanged
+  for opt-out birds.
 
 Magpie opts into a fixed model through `BirdDefinition.lockedModel`. Its entry
 point refreshes the Ollama provider entry in `models.json` in Magpie's own agent
