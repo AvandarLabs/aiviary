@@ -553,6 +553,88 @@ describe("ordered prompt and tool overhead calibration", () => {
     }
   });
 
+  it("runs real default calibrate(out) end-to-end against local fake Ollama without stubbing execProbe", async () => {
+    const manifest = await loadCalibrationManifest(REPO_ROOT);
+    const tokenCounts = [20, 20, 20, 21, 20, 21, 25, 30, 30];
+    let chatIndex = 0;
+    let tagsHits = 0;
+    const upstream: Server = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        req.resume();
+        req.on("end", () => {
+          if (req.url === "/api/tags") {
+            tagsHits += 1;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [
+                  {
+                    name: "inkling-2-mini-128k:latest",
+                    model: "inkling-2-mini-128k:latest",
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          const promptTokens = tokenCounts[chatIndex++] ?? 30;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            [
+              'data: {"id":"chatcmpl-cal","object":"chat.completion.chunk","created":1,"model":"inkling-2-mini-128k","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":null}]}\n\n',
+              'data: {"id":"chatcmpl-cal","object":"chat.completion.chunk","created":1,"model":"inkling-2-mini-128k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+              `data: {"id":"chatcmpl-cal","object":"chat.completion.chunk","created":1,"model":"inkling-2-mini-128k","choices":[],"usage":{"prompt_tokens":${promptTokens},"completion_tokens":1,"total_tokens":${promptTokens + 1}}}\n\n`,
+              "data: [DONE]\n\n",
+            ].join(""),
+          );
+        });
+      },
+    );
+    await new Promise<void>((resolvePromise) => {
+      upstream.listen(0, "127.0.0.1", () => {
+        resolvePromise();
+      });
+    });
+    const addr = upstream.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    const realOut = join(probeRoot, "campaign-real-default");
+    await saveEvidence({
+      out: realOut,
+      kind: "campaign",
+      value: _makeCampaign(manifest.commonId),
+    });
+
+    try {
+      const resources = await calibrate(realOut, {
+        root: REPO_ROOT,
+        upstream: new URL(`http://127.0.0.1:${addr.port}`),
+        l2Controls: _validL2Controls(),
+      });
+      expect(resources).toHaveLength(8);
+      expect(chatIndex).toBe(9);
+      // Unmodified birds/magpie-legacy/src/main.ts performs the M1 /api/tags readiness check!
+      expect(tagsHits).toBeGreaterThanOrEqual(1);
+      const deltas = resources.slice(1).map((r) => {
+        return r.signedCalibrationDeltas.serverTokens.status === "observed"
+          ? r.signedCalibrationDeltas.serverTokens.value
+          : -999;
+      });
+      expect(deltas).toEqual([0, 0, 1, -1, 1, 4, 5]);
+      const persisted = await readEvidence(realOut);
+      expect(persisted.resources).toEqual(resources);
+      expect(persisted.campaign.gates.L2).toBe("passed");
+    } finally {
+      await new Promise<void>((resolvePromise) => {
+        upstream.closeAllConnections();
+        upstream.close(() => {
+          resolvePromise();
+        });
+      });
+    }
+  }, 60_000);
+
   it("validates L2 controls including digest, active context, edits, and disk session recall", async () => {
     const manifest = await loadCalibrationManifest(REPO_ROOT);
     const valid = _validL2Controls();

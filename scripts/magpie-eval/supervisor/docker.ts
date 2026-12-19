@@ -24,8 +24,9 @@ export const SUPERVISOR_UID_GID = "10002:10002" as const;
 const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const CGROUP_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ROOT_USER_RE = /^(?:0|root)(?::.*)?$/i;
-const WORKER_USER_RE = /^10001(?::.*)?$/;
-const WORKER_PID_RE = /__MAGPIE_WORKER_PID__([0-9]+)/;
+const WORKER_USER_RE = /^(?:10001(?::.*)?|[^:]*:10001)$/;
+const WORKER_PID_RE = /__MAGPIE_WORKER_PID__([0-9]+)\r?\n/;
+const GATE_FIFO_DIR = "/tmp/magpie-gates" as const;
 const FORBIDDEN_MOUNT_PATTERNS: readonly RegExp[] = [
   /docker\.sock/i,
   /^\/Users(?:\/|$)/i,
@@ -240,6 +241,60 @@ export function buildDockerControlArgv(
 }
 
 /**
+ * Builds root control args creating a `0644` gate FIFO inside a root-owned
+ * `0755` directory without `chown` (safe under `cap_drop: ALL`).
+ *
+ * @param gateFifoPath Absolute path to the per-exec gate FIFO inside container.
+ * @returns Command argv passed to `_execDockerControl`.
+ */
+export function buildGateFifoCreateArgs(gateFifoPath: string): string[] {
+  return [
+    "sh",
+    "-c",
+    'mkdir -p -m 0755 "$1" && chmod 0755 "$1" && mkfifo -m 0644 "$2" && chmod 0644 "$2"',
+    "magpie-gate-mkfifo",
+    dirname(gateFifoPath),
+    gateFifoPath,
+  ];
+}
+
+/**
+ * Parses a complete newline-terminated worker PID line emitted on stderr by
+ * the gated worker shell, returning `undefined` on partial chunked reads.
+ *
+ * @param stderrText Accumulated stderr buffer from the gated worker.
+ * @returns Captured numeric PID string, or `undefined` if incomplete.
+ */
+export function parseWorkerPidFromStderr(
+  stderrText: string,
+): string | undefined {
+  const match = WORKER_PID_RE.exec(stderrText);
+  return match === null ? undefined : match[1];
+}
+
+/**
+ * Builds root control args to terminate a gated worker PID inside the
+ * container and unlink its gate FIFO if cgroup attachment fails.
+ *
+ * @param pid Captured container-side worker PID.
+ * @param gateFifoPath Per-exec gate FIFO path to unlink.
+ * @returns Command argv passed to `_execDockerControl`.
+ */
+export function buildAttachErrorCleanupArgs(
+  pid: string,
+  gateFifoPath: string,
+): string[] {
+  return [
+    "sh",
+    "-c",
+    'kill -9 "$1" 2>/dev/null || true; rm -f "$2"',
+    "magpie-gate-cleanup",
+    pid,
+    gateFifoPath,
+  ];
+}
+
+/**
  * Builds the `docker exec -i -u 10001:10001` argv array for launching an
  * unprivileged worker gated on a root-owned FIFO so UID 10001 never owns or
  * writes to `cgroup.procs`.
@@ -272,6 +327,39 @@ export function buildWorkerExecArgv(
   ];
 }
 
+/** Validates security options, read-only workspace mount, and UID tmpfs on task. */
+function _assertSafeComposeTask(
+  task: Readonly<RuntimeComposeSpec["services"]["task"]>,
+): void {
+  if (!task.cap_drop.includes("ALL")) {
+    throw new Error("runtime/compose.yaml task must drop ALL capabilities.");
+  }
+  const hasNoNewPrivs = task.security_opt.some((opt) => {
+    return opt === "no-new-privileges:true" || opt === "no-new-privileges";
+  });
+  if (!hasNoNewPrivs) {
+    throw new Error("runtime/compose.yaml task must set no-new-privileges.");
+  }
+  const workspaceMount = task.volumes.find((vol) => {
+    return vol.target === "/opt/m2/workspace";
+  });
+  if (workspaceMount?.read_only !== true) {
+    throw new Error("runtime/compose.yaml must mount /opt/m2/workspace :ro.");
+  }
+  const homeTmpfs = task.tmpfs.find((entry) => {
+    return entry.startsWith("/run/m2/home:");
+  });
+  if (
+    homeTmpfs === undefined ||
+    !homeTmpfs.includes("uid=10001") ||
+    !homeTmpfs.includes("gid=10001")
+  ) {
+    throw new Error(
+      "runtime/compose.yaml must mount /run/m2/home tmpfs with uid=10001,gid=10001.",
+    );
+  }
+}
+
 /**
  * Loads and validates `evals/magpie/runtime/compose.yaml` without following
  * symlinks, checking UID separation, isolation flags, and read-only mounts.
@@ -297,22 +385,7 @@ export async function loadRuntimeCompose(
   const parsed = RUNTIME_COMPOSE_SCHEMA.parse(
     parseYaml(await readFile(composePath, "utf8")),
   );
-  const task = parsed.services.task;
-  if (!task.cap_drop.includes("ALL")) {
-    throw new Error("runtime/compose.yaml task must drop ALL capabilities.");
-  }
-  const hasNoNewPrivs = task.security_opt.some((opt) => {
-    return opt === "no-new-privileges:true" || opt === "no-new-privileges";
-  });
-  if (!hasNoNewPrivs) {
-    throw new Error("runtime/compose.yaml task must set no-new-privileges.");
-  }
-  const workspaceMount = task.volumes.find((vol) => {
-    return vol.target === "/opt/m2/workspace";
-  });
-  if (workspaceMount?.read_only !== true) {
-    throw new Error("runtime/compose.yaml must mount /opt/m2/workspace :ro.");
-  }
+  _assertSafeComposeTask(parsed.services.task);
   return parsed;
 }
 
@@ -493,7 +566,7 @@ function _attachWorkerCgroupGate(options: {
   containerId: string;
   cgroupPath: string;
   gateFifoPath: string;
-  onAttachError: () => void;
+  onAttachError: (pid: string) => void;
 }): void {
   let attached = false;
   let buf = "";
@@ -502,12 +575,11 @@ function _attachWorkerCgroupGate(options: {
       return;
     }
     buf += chunk.toString("utf8");
-    const match = WORKER_PID_RE.exec(buf);
-    if (match === null) {
+    const pid = parseWorkerPidFromStderr(buf);
+    if (pid === undefined) {
       return;
     }
     attached = true;
-    const pid = match[1]!;
     void _execDockerControl(options.containerId, [
       "sh",
       "-c",
@@ -517,7 +589,7 @@ function _attachWorkerCgroupGate(options: {
       pid,
       options.gateFifoPath,
     ]).catch(() => {
-      options.onAttachError();
+      options.onAttachError(pid);
     });
   });
 }
@@ -548,8 +620,15 @@ function _spawnGatedWorkerProcess(
     containerId: options.containerId,
     cgroupPath,
     gateFifoPath,
-    onAttachError: () => {
-      child.kill("SIGKILL");
+    onAttachError: (pid) => {
+      void _execDockerControl(
+        options.containerId,
+        buildAttachErrorCleanupArgs(pid, gateFifoPath),
+      )
+        .catch(() => {})
+        .finally(() => {
+          child.kill("SIGKILL");
+        });
     },
   });
   child.stdin.end(Buffer.from(options.input));
@@ -569,14 +648,11 @@ function _execLiveWorker(
   _assertValidContainerId(options.containerId);
   _assertValidCgroupName(options.cgroupName);
   const cgroupPath = `/sys/fs/cgroup/${options.cgroupName}`;
-  const gateFifoPath = `/tmp/.magpie-gate-${randomBytes(8).toString("hex")}`;
-  const exitPromise = _execDockerControl(options.containerId, [
-    "sh",
-    "-c",
-    'mkfifo -m 0640 "$1" && chown 0:10001 "$1"',
-    "magpie-gate-mkfifo",
-    gateFifoPath,
-  ]).then(() => {
+  const gateFifoPath = `${GATE_FIFO_DIR}/gate-${randomBytes(8).toString("hex")}`;
+  const exitPromise = _execDockerControl(
+    options.containerId,
+    buildGateFifoCreateArgs(gateFifoPath),
+  ).then(() => {
     return _spawnGatedWorkerProcess(options, cgroupPath, gateFifoPath);
   });
   return { exitPromise };

@@ -9,9 +9,12 @@ import { EXECUTION_SCHEMA } from "../evidence/schemas.ts";
 import { buildSchedule } from "../schedule/schedule.ts";
 import {
   assertContainerIsolation,
+  buildAttachErrorCleanupArgs,
   buildDockerControlArgv,
+  buildGateFifoCreateArgs,
   buildWorkerExecArgv,
   loadRuntimeCompose,
+  parseWorkerPidFromStderr,
   SUPERVISOR_UID_GID,
   WORKER_UID_GID,
 } from "./docker.ts";
@@ -758,17 +761,41 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
     expect(compose.services.task.security_opt).toContain(
       "no-new-privileges:true",
     );
+    const homeTmpfs = compose.services.task.tmpfs.find((entry) => {
+      return entry.startsWith("/run/m2/home:");
+    });
+    expect(homeTmpfs).toContain("uid=10001");
+    expect(homeTmpfs).toContain("gid=10001");
 
     const controlArgv = buildDockerControlArgv("container-1", [
       "cat",
       "/sys/fs/cgroup/magpie-worker/cgroup.procs",
     ]);
     expect(controlArgv.slice(0, 4)).toEqual(["exec", "-u", "0", "container-1"]);
+
+    const fifoArgs = buildGateFifoCreateArgs("/tmp/magpie-gates/gate-abc");
+    expect(fifoArgs.join(" ")).not.toContain("chown");
+    expect(fifoArgs.join(" ")).toContain("0644");
+    expect(fifoArgs.join(" ")).toContain("0755");
+
+    expect(parseWorkerPidFromStderr("__MAGPIE_WORKER_PID__12")).toBeUndefined();
+    expect(parseWorkerPidFromStderr("__MAGPIE_WORKER_PID__12345\n")).toBe(
+      "12345",
+    );
+
+    const cleanupArgs = buildAttachErrorCleanupArgs(
+      "12345",
+      "/tmp/magpie-gates/gate-abc",
+    );
+    expect(cleanupArgs.join(" ")).toContain("kill -9");
+    expect(cleanupArgs).toContain("12345");
+    expect(cleanupArgs).toContain("/tmp/magpie-gates/gate-abc");
+
     const workerArgv = buildWorkerExecArgv({
       containerId: "container-1",
       cwd: "/app",
       env: { TZ: "UTC" },
-      gateFifoPath: "/tmp/.magpie-gate-abc",
+      gateFifoPath: "/tmp/magpie-gates/gate-abc",
       argv: [
         "/opt/m2/bin/node",
         "/opt/m2/workspace/scripts/magpie-eval/barePi/main.ts",
@@ -789,6 +816,9 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
 
     expect(() => {
       assertContainerIsolation({ ...valid, user: WORKER_UID_GID });
+    }).toThrow();
+    expect(() => {
+      assertContainerIsolation({ ...valid, user: "10002:10001" });
     }).toThrow();
 
     expect(() => {
@@ -911,11 +941,13 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
 
     const lock = await acquireMachineLock({ lockPath, runId: "run-warm01" });
     try {
+      const harborEntryNs = fake.clock.nowNs();
+      fake.advanceMs(2_500);
       const result = await runSlot({
         slot,
         containerId: "container-warm-budget",
         input: Buffer.from("Reply with OK.", "utf8"),
-        startNs: fake.clock.nowNs(),
+        startNs: harborEntryNs,
         upstream: upstream.url,
         driver,
         clock: fake.clock,
@@ -924,9 +956,57 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
         validateInitialRequest: () => {},
         skipBaselineVerify: true,
       });
-      expect(result.elapsedMs).toBe(10_000);
+      expect(result.elapsedMs).toBe(12_500);
       expect(result.execution.supervisorTimeout).toBe(false);
       expect(result.execution.coverage).toBe("complete");
+
+      loaded = false;
+      let finishStalled: (() => void) | undefined;
+      const stalledDriver: SupervisorDockerDriver = {
+        ...driver,
+        execInWorkerCgroup: ({ relayUrl, onStdoutLine }) => {
+          onStdoutLine(JSON.stringify({ type: "agent_start" }));
+          onStdoutLine(JSON.stringify({ type: "turn_start" }));
+          void fetch(`${relayUrl!.origin}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: _syntheticChatBody(),
+          }).catch(() => {});
+          return {
+            exitPromise: new Promise((resolvePromise) => {
+              finishStalled = () => {
+                resolvePromise({ exitCode: null, signal: "SIGKILL" });
+              };
+            }),
+          };
+        },
+        killWorkerCgroup: async () => {
+          finishStalled?.();
+          return { confirmed: true };
+        },
+      };
+      const harborEntry2Ns = fake.clock.nowNs();
+      fake.advanceMs(2_500);
+      const stalledPromise = runSlot({
+        slot,
+        containerId: "container-warm-timeout",
+        input: Buffer.from("Reply with OK.", "utf8"),
+        startNs: harborEntry2Ns,
+        upstream: upstream.url,
+        driver: stalledDriver,
+        clock: fake.clock,
+        campaignLock: lock,
+        ollamaClient: slowWarmClient,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 25);
+      });
+      fake.advanceMs(297_500);
+      const stalledResult = await stalledPromise;
+      expect(stalledResult.elapsedMs).toBe(300_000);
+      expect(stalledResult.execution.supervisorTimeout).toBe(true);
     } finally {
       await lock.release();
       await upstream.close();

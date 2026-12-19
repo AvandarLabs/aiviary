@@ -486,6 +486,7 @@ type DispatchWorkerOptions = {
   containerId: string;
   cgroupName: string;
   input: Buffer;
+  preCallLagNs: bigint;
   clock: Readonly<MonotonicClock>;
   driver: Readonly<SupervisorDockerDriver>;
   relay: Readonly<Relay>;
@@ -496,18 +497,30 @@ type ExecuteDeadlineOptions = DispatchWorkerOptions & {
   stopConfirmTimeoutMs: number;
 };
 
-/** Launches the worker process and runs it against its full agent deadline. */
+/** Launches the worker honoring pre-call lag while excluding preflight/warm-up. */
 async function _dispatchAndWaitWorker(
   options: Readonly<DispatchWorkerOptions>,
 ): Promise<{
-  dispatchStartNs: bigint;
+  effectiveStartNs: bigint;
   handle: ReturnType<SupervisorDockerDriver["execInWorkerCgroup"]>;
   raceResult: WorkerRaceResult;
 }> {
-  const { slot, containerId, cgroupName, input, clock, driver, relay, meter } =
-    options;
+  const {
+    slot,
+    containerId,
+    cgroupName,
+    input,
+    preCallLagNs,
+    clock,
+    driver,
+    relay,
+    meter,
+  } = options;
+  const budgetNs = BigInt(slot.agentSeconds) * 1_000_000_000n;
+  const remainingNs = budgetNs - preCallLagNs;
+  const remainingMs = remainingNs > 0n ? Number(remainingNs / 1_000_000n) : 0;
   CONFIRMED_STOPPED_CONTAINERS.delete(containerId);
-  const dispatchStartNs = clock.nowNs();
+  const effectiveStartNs = clock.nowNs() - preCallLagNs;
   const handle = driver.execInWorkerCgroup({
     containerId,
     cgroupName,
@@ -523,12 +536,12 @@ async function _dispatchAndWaitWorker(
   });
   const raceResult = await _raceWorkerAgainstDeadline({
     exitPromise: handle.exitPromise,
-    remainingMs: slot.agentSeconds * 1000,
+    remainingMs,
     clock,
     relay,
     meter,
   });
-  return { dispatchStartNs, handle, raceResult };
+  return { effectiveStartNs, handle, raceResult };
 }
 
 /** Executes the worker under one host monotonic deadline and confirms shutdown. */
@@ -538,7 +551,7 @@ async function _executeUnderDeadline(
   const { slot, containerId, cgroupName, clock, driver, relay, meter } =
     options;
   const budgetMs = slot.agentSeconds * 1000;
-  const { dispatchStartNs, handle, raceResult } =
+  const { effectiveStartNs, handle, raceResult } =
     await _dispatchAndWaitWorker(options);
   const timedOut = raceResult.kind === "timeout";
   if (!timedOut) {
@@ -563,7 +576,7 @@ async function _executeUnderDeadline(
     ? budgetMs
     : Math.min(
         budgetMs,
-        Math.max(0, Number((raceResult.atNs - dispatchStartNs) / 1_000_000n)),
+        Math.max(0, Number((raceResult.atNs - effectiveStartNs) / 1_000_000n)),
       );
   return {
     exitCode: settled.exitCode,
@@ -694,17 +707,22 @@ function _resolveSlotRuntime(
   };
 }
 
-/** Executes, drains, and finalizes one relay-backed slot inside `try/finally`. */
-async function _runSlotWithRelay(options: {
+type RunSlotWithRelayOptions = {
   runOptions: Readonly<RunSlotOptions>;
   slot: Readonly<Slot>;
   rt: Readonly<ResolvedSlotRuntime>;
   residency: Readonly<ModelResidencyResult>;
   validatedInput: Buffer;
+  preCallLagNs: bigint;
   relay: Readonly<Relay>;
   meter: Readonly<Meter>;
-}): Promise<RunSlotResult> {
-  const { runOptions, slot, rt, residency, validatedInput, relay, meter } =
+};
+
+/** Executes, drains, and finalizes one relay-backed slot inside `try/finally`. */
+async function _runSlotWithRelay(
+  options: Readonly<RunSlotWithRelayOptions>,
+): Promise<RunSlotResult> {
+  const { runOptions, slot, rt, residency, validatedInput, preCallLagNs } =
     options;
   const startedAtUtc = new Date().toISOString();
   try {
@@ -713,26 +731,27 @@ async function _runSlotWithRelay(options: {
       containerId: runOptions.containerId,
       cgroupName: rt.cgroupName,
       input: validatedInput,
+      preCallLagNs,
       clock: rt.clock,
       driver: rt.driver,
-      relay,
-      meter,
+      relay: options.relay,
+      meter: options.meter,
       stopConfirmTimeoutMs: rt.stopConfirmTimeoutMs,
     });
     const drainFailed = await _drainRelayWithClock(
-      relay,
+      options.relay,
       rt.clock,
       rt.drainTimeoutMs,
     );
     return _assembleSlotResult({
       execOutcome,
       residency,
-      meter,
+      meter: options.meter,
       startedAtUtc,
       drainFailed,
     });
   } finally {
-    await relay.close();
+    await options.relay.close();
   }
 }
 
@@ -741,6 +760,7 @@ async function _executeLockedSlot(
   options: Readonly<RunSlotOptions>,
   slot: Readonly<Slot>,
   validatedInput: Buffer,
+  preCallLagNs: bigint,
 ): Promise<RunSlotResult> {
   const rt = _resolveSlotRuntime(options);
   const residency = await _preflightSlot({
@@ -763,6 +783,7 @@ async function _executeLockedSlot(
     rt,
     residency,
     validatedInput,
+    preCallLagNs,
     relay,
     meter,
   });
@@ -782,9 +803,15 @@ export async function runSlot(
 ): Promise<RunSlotResult> {
   const slot = SLOT_SCHEMA.parse(options.slot);
   const validatedInput = validateTaskStdinBytes(options.input);
+  const clock = options.clock ?? REAL_CLOCK;
+  const entryNowNs = clock.nowNs();
+  if (options.startNs > entryNowNs) {
+    throw new Error("startNs cannot be ahead of the host monotonic clock.");
+  }
+  const preCallLagNs = entryNowNs - options.startNs;
   if (options.campaignLock !== undefined) {
     return _runSeriallyOnLock(options.campaignLock, () => {
-      return _executeLockedSlot(options, slot, validatedInput);
+      return _executeLockedSlot(options, slot, validatedInput, preCallLagNs);
     });
   }
   const ownedLock = await acquireMachineLock({
@@ -792,7 +819,12 @@ export async function runSlot(
     runId: options.runId ?? `run-${slot.order}`,
   });
   try {
-    return await _executeLockedSlot(options, slot, validatedInput);
+    return await _executeLockedSlot(
+      options,
+      slot,
+      validatedInput,
+      preCallLagNs,
+    );
   } finally {
     await ownedLock.release();
   }

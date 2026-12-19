@@ -66,7 +66,7 @@ services:
         source: slot_relay
         target: /run/m2/relay
     tmpfs:
-      - /run/m2/home:rw,nosuid,nodev,mode=0700
+      - /run/m2/home:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001
 
 volumes:
   slot_relay:

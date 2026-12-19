@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   lstat,
   mkdir,
@@ -6,15 +7,17 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildPiTheme } from "@avandar/aiviary-core";
 import { z } from "zod";
 import {
   buildArmArgv,
+  buildSterileArmEnv,
   EVAL_CWD,
   EVAL_HOME_DIR,
   EVAL_PATH,
@@ -1012,6 +1015,27 @@ async function _persistCalibrationEvidence(options: {
   });
 }
 
+const PACKAGE_VIEW_LINK_ENTRIES = [
+  "README.md",
+  "CHANGELOG.md",
+  "docs",
+  "examples",
+  "schemas",
+  "dist",
+] as const;
+
+const PRIVATE_LAUNCH_SUBDIRS = [
+  "home",
+  join("xdg", "config"),
+  join("xdg", "cache"),
+  join("xdg", "data"),
+  join("xdg", "state"),
+  "tmp",
+  "agent",
+  join("agent", "themes"),
+  "package",
+] as const;
+
 /** Maps container workspace paths in `childArgv` to host checkout paths for live probes. */
 function _resolveHostProbeArgv(
   probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>,
@@ -1040,59 +1064,183 @@ function _resolveHostProbeArgv(
   });
 }
 
-/** Writes a fresh relay-targeted `models.json` into a temporary calibration dir. */
-async function _writeProbeModelsConfig(
-  agentDir: string,
-  relayOrigin: string,
+/** Creates an isolated `PI_PACKAGE_DIR` view shielding project `.pi/` migrations. */
+async function _preparePrivateProbePackageView(
+  root: string,
+  packageDir: string,
 ): Promise<void> {
-  await mkdir(join(agentDir, "themes"), { recursive: true, mode: 0o700 });
-  const payload = {
-    providers: {
-      ollama: {
-        baseUrl: `${relayOrigin}/v1`,
-        api: "openai-completions",
-        apiKey: "ollama",
-        models: [
-          {
-            id: "inkling-2-mini-128k",
-            name: "inkling-2-mini-128k",
-            input: ["text"],
-            contextWindow: 131072,
-            maxTokens: 32768,
-            compat: { maxTokensField: "max_tokens" },
-          },
-        ],
-      },
+  const piBinHost = join(
+    root,
+    PINNED_PI_BIN_PATH.slice(EVAL_WORKSPACE_ROOT.length + 1),
+  );
+  const piRoot = dirname(dirname(dirname(piBinHost)));
+  const pkgRaw = JSON.parse(
+    await readFile(join(piRoot, "package.json"), "utf8"),
+  ) as Record<string, unknown>;
+  const prevPiConfig =
+    typeof pkgRaw["piConfig"] === "object" && pkgRaw["piConfig"] !== null
+      ? (pkgRaw["piConfig"] as Record<string, unknown>)
+      : {};
+  const isolatedPkg = {
+    ...pkgRaw,
+    piConfig: {
+      ...prevPiConfig,
+      configDir: `.pi-isolated-${randomBytes(16).toString("hex")}`,
     },
   };
   await writeFile(
-    join(agentDir, "models.json"),
-    `${JSON.stringify(payload)}\n`,
+    join(packageDir, "package.json"),
+    `${JSON.stringify(isolatedPkg, undefined, 2)}\n`,
     { flag: "wx", mode: 0o600 },
+  );
+  await Promise.all(
+    PACKAGE_VIEW_LINK_ENTRIES.map((entry) => {
+      return symlink(join(piRoot, entry), join(packageDir, entry));
+    }),
   );
 }
 
-/** Spawns the local Node probe process and collects stdout lines cleanly. */
+/** Builds the fixed Ollama-only `models.json` payload pointing at `relayOrigin`. */
+function _buildProbeModelsPayload(relayOrigin: string): string {
+  return `${JSON.stringify(
+    {
+      providers: {
+        ollama: {
+          baseUrl: `${relayOrigin}/v1`,
+          api: "openai-completions",
+          apiKey: "ollama",
+          models: [
+            {
+              id: "inkling-2-mini-128k",
+              name: "inkling-2-mini-128k",
+              input: ["text"],
+              contextWindow: 131072,
+              maxTokens: 32768,
+              compat: { maxTokensField: "max_tokens" },
+            },
+          ],
+        },
+      },
+    },
+    undefined,
+    2,
+  )}\n`;
+}
+
+/** Writes fresh `settings.json`, `models.json`, and optional bird theme for a probe. */
+async function _writeProbeAgentFiles(options: {
+  agentDir: string;
+  relayOrigin: string;
+  legacyBrandJson: string | undefined;
+  needsTheme: boolean;
+}): Promise<void> {
+  const { agentDir, relayOrigin, legacyBrandJson, needsTheme } = options;
+  await Promise.all([
+    writeFile(
+      join(agentDir, "settings.json"),
+      `${JSON.stringify({ enableAnalytics: false }, undefined, 2)}\n`,
+      { flag: "wx", mode: 0o600 },
+    ),
+    writeFile(
+      join(agentDir, "models.json"),
+      _buildProbeModelsPayload(relayOrigin),
+      { flag: "wx", mode: 0o600 },
+    ),
+  ]);
+  if (needsTheme && legacyBrandJson !== undefined) {
+    const brand = JSON.parse(legacyBrandJson) as Parameters<
+      typeof buildPiTheme
+    >[0];
+    await writeFile(
+      join(agentDir, "themes", "magpie-legacy.json"),
+      `${JSON.stringify(buildPiTheme(brand), undefined, 2)}\n`,
+      { flag: "wx", mode: 0o600 },
+    );
+  }
+}
+
+/** Builds the sterile environment for a direct incremental calibration probe. */
+function _buildDirectProbeEnv(options: {
+  launchRoot: string;
+  agentDir: string;
+  packageDir: string;
+  includeBrand: boolean;
+  legacyBrandJson: string | undefined;
+  legacyVersion: string;
+}): Record<string, string> {
+  const { launchRoot, agentDir, packageDir } = options;
+  const baseEnv: Record<string, string> = {
+    HOME: join(launchRoot, "home"),
+    USERPROFILE: join(launchRoot, "home"),
+    XDG_CONFIG_HOME: join(launchRoot, "xdg", "config"),
+    XDG_CACHE_HOME: join(launchRoot, "xdg", "cache"),
+    XDG_DATA_HOME: join(launchRoot, "xdg", "data"),
+    XDG_STATE_HOME: join(launchRoot, "xdg", "state"),
+    TMPDIR: join(launchRoot, "tmp"),
+    TMP: join(launchRoot, "tmp"),
+    TEMP: join(launchRoot, "tmp"),
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_PACKAGE_DIR: packageDir,
+    PI_OFFLINE: "1",
+    PI_SKIP_VERSION_CHECK: "1",
+    PATH: process.env["PATH"] ?? EVAL_PATH,
+    TZ: "UTC",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    TERM: "dumb",
+    NO_COLOR: "1",
+  };
+  if (options.includeBrand && options.legacyBrandJson !== undefined) {
+    return {
+      ...baseEnv,
+      AIVIARY_BRAND: options.legacyBrandJson,
+      AIVIARY_BIRD_VERSION: options.legacyVersion,
+    };
+  }
+  return baseEnv;
+}
+
+/** Builds `--import` URL for `observe.mjs` to route `localhost:11434` to `relayUrl`. */
+function _buildLocalRelayRedirectImport(
+  root: string,
+  probeDir: string,
+  relayPort: number,
+): string {
+  const observePath = join(
+    root,
+    "scripts",
+    "magpie-eval",
+    "launchProbe",
+    "observe.mjs",
+  );
+  const observeHref = pathToFileURL(observePath).href;
+  const cfg = {
+    logPath: join(probeDir, "observe.jsonl"),
+    watchPrefixes: [],
+    fakePort: relayPort,
+    observeHref,
+    role: "wrapper",
+  };
+  const url = new URL(observeHref);
+  url.searchParams.set(
+    "cfg",
+    Buffer.from(JSON.stringify(cfg), "utf8").toString("base64url"),
+  );
+  return url.href;
+}
+
+/** Spawns a Node probe child with exact env/argv and collects stdout lines. */
 function _runLocalProbeChild(options: {
   argv: readonly string[];
   cwd: string;
-  homeDir: string;
-  agentDir: string;
+  packageDir: string;
+  env: Readonly<Record<string, string>>;
   neutralInput: string;
 }): Promise<DefaultProbeExecResult> {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(process.execPath, [...options.argv], {
       cwd: options.cwd,
-      env: {
-        PATH: process.env["PATH"] ?? EVAL_PATH,
-        HOME: options.homeDir,
-        PI_CODING_AGENT_DIR: options.agentDir,
-        PI_OFFLINE: "1",
-        PI_SKIP_VERSION_CHECK: "1",
-        TZ: "UTC",
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-      },
+      env: { ...options.env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     const chunks: Buffer[] = [];
@@ -1107,42 +1255,125 @@ function _runLocalProbeChild(options: {
         exitCode: code,
         stdoutLines: text.split("\n"),
         cwd: options.cwd,
+        packageDir: options.packageDir,
       });
     });
   });
 }
 
-/** Spawns one local direct calibration probe against `relayUrl` in a fresh temp home. */
+type LocalProbeWorkspace = {
+  probeDir: string;
+  homeDir: string;
+  cwd: string;
+  packageDir: string;
+};
+
+/** Executes unmodified `birds/magpie-legacy/src/main.ts` against `relayUrl`. */
+function _spawnUnmodifiedLegacyProbe(options: {
+  workspace: Readonly<LocalProbeWorkspace>;
+  relayUrl: URL;
+  neutralInput: string;
+  root: string;
+}): Promise<DefaultProbeExecResult> {
+  const { workspace, relayUrl, neutralInput, root } = options;
+  const legacyEntry = join(root, "birds", "magpie-legacy", "src", "main.ts");
+  const relayPort = Number(relayUrl.port || "11434");
+  const importArgs =
+    relayPort === 11434
+      ? []
+      : [
+          "--import",
+          _buildLocalRelayRedirectImport(root, workspace.probeDir, relayPort),
+        ];
+  const env = buildSterileArmEnv({
+    arm: "magpie-legacy",
+    home: workspace.homeDir,
+    path: process.env["PATH"] ?? EVAL_PATH,
+  });
+  return _runLocalProbeChild({
+    argv: [...importArgs, legacyEntry, "--mode", "json", "--print"],
+    cwd: workspace.cwd,
+    packageDir: workspace.packageDir,
+    env,
+    neutralInput,
+  });
+}
+
+type SpawnDefaultProbeOptions = {
+  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>;
+  workspace: Readonly<LocalProbeWorkspace>;
+  relayUrl: URL;
+  neutralInput: string;
+  root: string;
+  legacyBrandJson: string;
+  legacyVersion: string;
+};
+
+/** Creates sterile private launch directories under `workspace.homeDir`. */
+async function _createProbeLaunchDirs(
+  homeDir: string,
+): Promise<{ launchRoot: string; agentDir: string }> {
+  const launchRoot = join(homeDir, "launch");
+  await Promise.all([
+    mkdir(join(homeDir, "agent", "sessions", "--app--"), {
+      recursive: true,
+      mode: 0o700,
+    }),
+    ...PRIVATE_LAUNCH_SUBDIRS.map((sub) => {
+      return mkdir(join(launchRoot, sub), { recursive: true, mode: 0o700 });
+    }),
+  ]);
+  return { launchRoot, agentDir: join(launchRoot, "agent") };
+}
+
+/** Spawns one real isolated calibration probe (direct steps 0-7 or unmodified B). */
 async function _spawnDefaultCalibrationProbe(
-  options: Readonly<DefaultProbeExecOptions>,
+  options: Readonly<SpawnDefaultProbeOptions>,
 ): Promise<DefaultProbeExecResult> {
-  const probeDir = await realpath(
-    await mkdtemp(join(tmpdir(), "magpie-cal-probe-")),
-  );
-  const homeDir = join(probeDir, "home");
-  const cwd = join(probeDir, "app");
-  const agentDir = join(homeDir, "launch", "agent");
-  try {
-    await mkdir(cwd, { recursive: true, mode: 0o700 });
-    await _writeProbeModelsConfig(agentDir, options.relayUrl.origin);
-    const argv = _resolveHostProbeArgv(options.probe, options.root, homeDir);
-    return await _runLocalProbeChild({
-      argv,
-      cwd,
-      homeDir,
-      agentDir,
-      neutralInput: options.neutralInput,
+  const { probe, workspace, relayUrl, neutralInput, root } = options;
+  if (probe.label === "unmodified-legacy") {
+    return _spawnUnmodifiedLegacyProbe({
+      workspace,
+      relayUrl,
+      neutralInput,
+      root,
     });
-  } finally {
-    await rm(probeDir, { recursive: true, force: true });
   }
+  const { launchRoot, agentDir } = await _createProbeLaunchDirs(
+    workspace.homeDir,
+  );
+  await _preparePrivateProbePackageView(root, workspace.packageDir);
+  await _writeProbeAgentFiles({
+    agentDir,
+    relayOrigin: relayUrl.origin,
+    legacyBrandJson: options.legacyBrandJson,
+    needsTheme: probe.childArgv.includes("--theme"),
+  });
+  const env = _buildDirectProbeEnv({
+    launchRoot,
+    agentDir,
+    packageDir: workspace.packageDir,
+    includeBrand: probe.label !== "bare",
+    legacyBrandJson: options.legacyBrandJson,
+    legacyVersion: options.legacyVersion,
+  });
+  return _runLocalProbeChild({
+    argv: _resolveHostProbeArgv(probe, root, workspace.homeDir),
+    cwd: workspace.cwd,
+    packageDir: workspace.packageDir,
+    env,
+    neutralInput,
+  });
 }
 
 /** Returns a probe-specific initial wire validator for intermediate steps 1-6. */
-function _buildProbeRelayValidator(
-  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>,
-  manifest: Readonly<CalibrationManifest>,
-): ((request: unknown) => void) | undefined {
+function _buildProbeRelayValidator(options: {
+  probe: Readonly<CalibrationStepSpec | UnmodifiedLegacyProbeSpec>;
+  manifest: Readonly<CalibrationManifest>;
+  packageDir?: string;
+  cwd?: string;
+}): ((request: unknown) => void) | undefined {
+  const { probe, manifest, packageDir, cwd } = options;
   if (
     probe.label === "bare" ||
     probe.label === "addendum" ||
@@ -1155,7 +1386,7 @@ function _buildProbeRelayValidator(
     _assertNeutralPromptSha256(raw, manifest.neutralInputSha256, probe.label);
     _assertIntermediateProbeShape(
       probe.label,
-      measureInitial(raw, { arm: probe.arm }),
+      measureInitial(raw, { arm: probe.arm, packageDir, cwd }),
     );
   };
 }
@@ -1166,17 +1397,26 @@ function _startCalibrationRelay(options: {
   manifest: Readonly<CalibrationManifest>;
   root: string;
   upstream: URL;
+  packageDir?: string;
+  cwd?: string;
   meter: ReturnType<typeof createMeter>;
   onCapturedBody: (body: Uint8Array) => void;
 }): ReturnType<typeof startRelay> {
-  const { probe, manifest, root, upstream, meter, onCapturedBody } = options;
+  const { probe, manifest, root, upstream, packageDir, cwd, meter } = options;
   return startRelay({
     upstream,
     arm: probe.arm,
     root,
-    validateInitialRequest: _buildProbeRelayValidator(probe, manifest),
+    packageDir,
+    cwd,
+    validateInitialRequest: _buildProbeRelayValidator({
+      probe,
+      manifest,
+      packageDir,
+      cwd,
+    }),
     begin: (body) => {
-      onCapturedBody(Buffer.from(body));
+      options.onCapturedBody(Buffer.from(body));
     },
     observe: () => {},
     onRequestStart: (event) => {
@@ -1196,7 +1436,8 @@ type RunOneDefaultProbeOptions = {
   manifest: Readonly<CalibrationManifest>;
   root: string;
   upstream: URL;
-  executor: DefaultCalibrationProbeExecutor;
+  legacyBrandJson: string;
+  execProbe?: DefaultCalibrationProbeExecutor;
 };
 
 /** Finalizes meter state for one default probe and returns its observation. */
@@ -1230,30 +1471,77 @@ function _buildDefaultProbeObservation(options: {
   };
 }
 
+/** Allocates a fresh private temporary workspace for one real calibration probe. */
+async function _createProbeWorkspace(): Promise<LocalProbeWorkspace> {
+  const probeDir = await realpath(
+    await mkdtemp(join(tmpdir(), "magpie-cal-probe-")),
+  );
+  const homeDir = join(probeDir, "home");
+  const cwd = join(probeDir, "app");
+  await mkdir(cwd, { recursive: true, mode: 0o700 });
+  return {
+    probeDir,
+    homeDir,
+    cwd,
+    packageDir: join(homeDir, "launch", "package"),
+  };
+}
+
+/** Dispatches either a custom test executor or the real isolated probe spawner. */
+function _executeProbeAgainstRelay(
+  options: Readonly<RunOneDefaultProbeOptions>,
+  workspace: Readonly<LocalProbeWorkspace> | undefined,
+  relayUrl: URL,
+): Promise<DefaultProbeExecResult> {
+  if (options.execProbe !== undefined) {
+    return options.execProbe({
+      probe: options.probe,
+      relayUrl,
+      neutralInput: options.manifest.neutralInput,
+      root: options.root,
+    });
+  }
+  return _spawnDefaultCalibrationProbe({
+    probe: options.probe,
+    workspace: workspace!,
+    relayUrl,
+    neutralInput: options.manifest.neutralInput,
+    root: options.root,
+    legacyBrandJson: options.legacyBrandJson,
+    legacyVersion: options.manifest.legacyVersion,
+  });
+}
+
 /** Executes one calibration probe against a dedicated `startRelay` + `createMeter`. */
 async function _runOneDefaultProbe(
   options: Readonly<RunOneDefaultProbeOptions>,
 ): Promise<CalibrationProbeObservation> {
-  const { probe, manifest, root, upstream, executor } = options;
-  const meter = createMeter(probe.arm);
+  const { probe, manifest, root, upstream, execProbe } = options;
+  const workspace =
+    execProbe === undefined ? await _createProbeWorkspace() : undefined;
+  const meter = createMeter(probe.arm, {
+    packageDir: workspace?.packageDir,
+    cwd: workspace?.cwd,
+  });
   let capturedBody: Uint8Array | undefined;
   const relay = await _startCalibrationRelay({
     probe,
     manifest,
     root,
     upstream,
+    packageDir: workspace?.packageDir,
+    cwd: workspace?.cwd,
     meter,
     onCapturedBody: (body) => {
       capturedBody = body;
     },
   });
   try {
-    const execResult = await executor({
-      probe,
-      relayUrl: relay.url!,
-      neutralInput: manifest.neutralInput,
-      root,
-    });
+    const execResult = await _executeProbeAgainstRelay(
+      options,
+      workspace,
+      relay.url!,
+    );
     await relay.drain();
     return _buildDefaultProbeObservation({
       label: probe.label,
@@ -1263,24 +1551,34 @@ async function _runOneDefaultProbe(
     });
   } finally {
     await relay.close();
+    if (workspace !== undefined) {
+      await rm(workspace.probeDir, { recursive: true, force: true });
+    }
   }
 }
 
 /** Creates the default probe runner wired directly through `startRelay` and `createMeter`. */
-function _createDefaultProbeRunner(options: {
+async function _createDefaultProbeRunner(options: {
   manifest: Readonly<CalibrationManifest>;
   root: string;
   upstream: URL;
   execProbe?: DefaultCalibrationProbeExecutor;
-}): CalibrationProbeRunner {
-  const executor = options.execProbe ?? _spawnDefaultCalibrationProbe;
+}): Promise<CalibrationProbeRunner> {
+  const realRoot = await realpath(options.root);
+  const legacySlice = await _readJsonNoFollow(
+    join(realRoot, "birds", "magpie-legacy", "baseline.v1.json"),
+    LEGACY_MANIFEST_SLICE_SCHEMA,
+    "birds/magpie-legacy/baseline.v1.json",
+  );
+  const legacyBrandJson = legacySlice.controlledEnv["AIVIARY_BRAND"] ?? "";
   return (probe) => {
     return _runOneDefaultProbe({
       probe,
       manifest: options.manifest,
-      root: options.root,
+      root: realRoot,
       upstream: options.upstream,
-      executor,
+      legacyBrandJson,
+      execProbe: options.execProbe,
     });
   };
 }
@@ -1302,12 +1600,12 @@ export async function calibrate(
   const manifest = await loadCalibrationManifest(root);
   const runProbe =
     options.runProbe ??
-    _createDefaultProbeRunner({
+    (await _createDefaultProbeRunner({
       manifest,
       root,
       upstream: options.upstream ?? DEFAULT_CALIBRATION_UPSTREAM,
       execProbe: options.execProbe,
-    });
+    }));
   const stepObservations = await manifest.steps.reduce<
     Promise<CalibrationProbeObservation[]>
   >(async (previousPromise, stepSpec) => {
