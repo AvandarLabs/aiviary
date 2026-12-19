@@ -29,9 +29,15 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
 const DEFAULT_UPSTREAM = new URL("http://127.0.0.1:11434");
 const PINNED_MODEL_ID = BARE_PI_LOCKED_MODEL.id;
-const DEFAULT_EXPECTED_MODEL_DIGEST =
+/** Pinned local Ollama model SHA-256 digest required before inference. */
+export const PINNED_OLLAMA_MODEL_DIGEST =
   "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0" as const;
-const DEFAULT_EXPECTED_ACTIVE_CONTEXT = 131072 as const;
+
+/** Required loaded active context length for the pinned Ollama model. */
+export const PINNED_OLLAMA_ACTIVE_CONTEXT = 131072 as const;
+
+const DEFAULT_EXPECTED_MODEL_DIGEST = PINNED_OLLAMA_MODEL_DIGEST;
+const DEFAULT_EXPECTED_ACTIVE_CONTEXT = PINNED_OLLAMA_ACTIVE_CONTEXT;
 const DEFAULT_CONTROL_TIMEOUT_MS = 120_000 as const;
 const DEFAULT_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 const KILL_GRACE_MS = 2_000 as const;
@@ -83,6 +89,20 @@ const PI_JSONL_EVENT_SCHEMA = z.looseObject({
   isError: z.boolean().optional(),
   result: z.unknown().optional(),
 });
+
+/** Observed Ollama model metadata entry from `/api/tags` or `/api/ps`. */
+export type OllamaModelRecord = {
+  name: string;
+  digest?: string;
+  contextLength?: number;
+};
+
+/** Shared local Ollama residency client exposing full digest and active context. */
+export type OllamaResidencyClient = {
+  listTags: () => Promise<OllamaModelRecord[]>;
+  listRunning: () => Promise<OllamaModelRecord[]>;
+  warmModel: () => Promise<void>;
+};
 
 /** Observed pinned Ollama model digest and loaded active context length. */
 export type LoadedModelMetadata = {
@@ -197,11 +217,32 @@ function _normalizeModelDigest(raw: string): string {
   throw new Error(`Invalid Ollama model digest format: ${raw}`);
 }
 
+/** Validates Ollama `/api/tags` or `/api/ps` JSON and normalizes digests. */
+export function parseOllamaModelList(
+  payload: unknown,
+  endpoint: string,
+): OllamaModelRecord[] {
+  const parsed = OLLAMA_LIST_RESPONSE_SCHEMA.safeParse(payload);
+  if (!parsed.success) {
+    throw new Error(`Invalid Ollama JSON response from ${endpoint}.`);
+  }
+  return parsed.data.models.map((entry) => {
+    return {
+      name: entry.name,
+      digest:
+        entry.digest === undefined
+          ? undefined
+          : _normalizeModelDigest(entry.digest),
+      contextLength: entry.context_length,
+    };
+  });
+}
+
 /** Queries a local Ollama JSON list endpoint on the pinned local address. */
 async function _fetchPinnedOllamaList(
   baseUrl: string,
   path: "/api/tags" | "/api/ps",
-): Promise<z.infer<typeof OLLAMA_LIST_RESPONSE_SCHEMA>> {
+): Promise<OllamaModelRecord[]> {
   const res = await fetch(`${baseUrl}${path}`, {
     redirect: "error",
     signal: AbortSignal.timeout(5_000),
@@ -213,11 +254,146 @@ async function _fetchPinnedOllamaList(
   try {
     payload = await res.json();
   } catch (error: unknown) {
-    throw new Error(`Invalid JSON returned by local Ollama ${path}.`, {
+    throw new Error(`Invalid Ollama JSON response from ${path}.`, {
       cause: error,
     });
   }
-  return OLLAMA_LIST_RESPONSE_SCHEMA.parse(payload);
+  return parseOllamaModelList(payload, path);
+}
+
+/**
+ * Creates a shared local Ollama residency client pinned via
+ * `resolveLocalUpstream`, exposing installed/loaded digests and active
+ * `context_length` across calibration, campaign, and slot supervision.
+ *
+ * @param upstream Local Ollama origin URL.
+ * @returns Shared `OllamaResidencyClient`.
+ */
+export async function createPinnedOllamaClient(
+  upstream: URL = DEFAULT_UPSTREAM,
+): Promise<OllamaResidencyClient> {
+  const pinned = await resolveLocalUpstream(upstream);
+  const host = pinned.family === 6 ? `[${pinned.address}]` : pinned.address;
+  const baseUrl = `http://${host}:${pinned.port}`;
+  return {
+    listTags: () => {
+      return _fetchPinnedOllamaList(baseUrl, "/api/tags");
+    },
+    listRunning: () => {
+      return _fetchPinnedOllamaList(baseUrl, "/api/ps");
+    },
+    warmModel: async () => {
+      const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        redirect: "error",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: PINNED_MODEL_ID,
+          stream: false,
+          max_tokens: 1,
+          messages: [{ role: "user", content: "Reply OK." }],
+        }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      await res.body?.cancel().catch(() => {});
+      if (!res.ok) {
+        throw new Error(`Ollama warm-up returned HTTP ${res.status}.`);
+      }
+    },
+  };
+}
+
+/**
+ * Validates that the pinned local model is installed in `tags` with an
+ * unambiguous SHA-256 digest matching `expectedModelDigest` when supplied.
+ *
+ * @param tags Parsed `/api/tags` model records.
+ * @param options Optional expected model digest pin.
+ * @returns Verified normalized `modelDigest`.
+ */
+export function resolveInstalledPinnedModel(
+  tags: readonly OllamaModelRecord[],
+  options: Readonly<{ expectedModelDigest?: string }> = {},
+): { modelDigest: string } {
+  const matches = tags.filter((item) => {
+    return _matchesPinnedModel(item.name);
+  });
+  if (matches.length === 0) {
+    throw new Error(
+      `Pinned local model ${PINNED_MODEL_ID} is not installed in Ollama /api/tags.`,
+    );
+  }
+  const normalizedDigests = matches.map((entry) => {
+    if (entry.digest === undefined) {
+      throw new Error(
+        `Pinned local model ${PINNED_MODEL_ID} digest missing from Ollama /api/tags.`,
+      );
+    }
+    return _normalizeModelDigest(entry.digest);
+  });
+  const uniqueDigests = [...new Set(normalizedDigests)];
+  if (uniqueDigests.length !== 1 || uniqueDigests[0] === undefined) {
+    throw new Error(
+      `Conflicting digests for pinned local model ${PINNED_MODEL_ID} in Ollama /api/tags.`,
+    );
+  }
+  const expectedDigest =
+    options.expectedModelDigest === undefined
+      ? undefined
+      : _normalizeModelDigest(options.expectedModelDigest);
+  if (expectedDigest !== undefined && uniqueDigests[0] !== expectedDigest) {
+    throw new Error(
+      `Ollama /api/tags model digest mismatch: expected ${expectedDigest}, got ${uniqueDigests[0]}.`,
+    );
+  }
+  return { modelDigest: uniqueDigests[0] };
+}
+
+/**
+ * Validates a loaded pinned model entry in `/api/ps`, returning `undefined`
+ * only when the model is not currently resident and throwing on any same-name
+ * digest or active `context_length` drift.
+ *
+ * @param running Parsed `/api/ps` model records.
+ * @param options Expected digest and active context length pins.
+ * @returns Verified `LoadedModelMetadata`, or `undefined` when unloaded.
+ */
+export function resolveLoadedPinnedModel(
+  running: readonly OllamaModelRecord[],
+  options: Readonly<{
+    expectedModelDigest: string;
+    expectedActiveContext: number;
+  }>,
+): LoadedModelMetadata | undefined {
+  const matches = running.filter((item) => {
+    return _matchesPinnedModel(item.name);
+  });
+  if (matches.length === 0) {
+    return undefined;
+  }
+  const expectedDigest = _normalizeModelDigest(options.expectedModelDigest);
+  matches.forEach((entry) => {
+    if (entry.digest === undefined) {
+      throw new Error(
+        `Loaded pinned model ${PINNED_MODEL_ID} digest missing from Ollama /api/ps.`,
+      );
+    }
+    const loadedDigest = _normalizeModelDigest(entry.digest);
+    if (loadedDigest !== expectedDigest) {
+      throw new Error(
+        `Ollama /api/ps model digest mismatch: expected ${expectedDigest}, got ${loadedDigest}.`,
+      );
+    }
+    if (entry.contextLength !== options.expectedActiveContext) {
+      throw new Error(
+        `Ollama /api/ps active context mismatch: expected ${options.expectedActiveContext}, got ${String(entry.contextLength)}.`,
+      );
+    }
+  });
+  return {
+    modelDigest: expectedDigest,
+    activeContext: options.expectedActiveContext,
+  };
 }
 
 /**
@@ -231,32 +407,41 @@ async function _fetchPinnedOllamaList(
 export async function observeInstalledModelMetadata(
   upstream: URL = DEFAULT_UPSTREAM,
 ): Promise<InstalledModelMetadata> {
-  const pinned = await resolveLocalUpstream(upstream);
-  const host = pinned.family === 6 ? `[${pinned.address}]` : pinned.address;
-  const baseUrl = `http://${host}:${pinned.port}`;
-  const [tags, ps] = await Promise.all([
-    _fetchPinnedOllamaList(baseUrl, "/api/tags"),
-    _fetchPinnedOllamaList(baseUrl, "/api/ps"),
+  const client = await createPinnedOllamaClient(upstream);
+  const [tags, running] = await Promise.all([
+    client.listTags(),
+    client.listRunning(),
   ]);
-  const tagEntry = tags.models.find((item) => {
+  const { modelDigest: tagDigest } = resolveInstalledPinnedModel(tags);
+  const psMatches = running.filter((item) => {
     return _matchesPinnedModel(item.name);
   });
-  if (tagEntry === undefined || tagEntry.digest === undefined) {
-    throw new Error(
-      `Pinned local model ${PINNED_MODEL_ID} digest missing from Ollama /api/tags.`,
-    );
-  }
-  const tagDigest = _normalizeModelDigest(tagEntry.digest);
-  const psEntry = ps.models.find((item) => {
-    return _matchesPinnedModel(item.name);
-  });
-  if (psEntry?.digest !== undefined) {
+  const psEntry = psMatches[0];
+  if (psEntry !== undefined) {
+    if (psEntry.digest === undefined) {
+      throw new Error(
+        `Loaded pinned model ${PINNED_MODEL_ID} digest missing from Ollama /api/ps.`,
+      );
+    }
     const psDigest = _normalizeModelDigest(psEntry.digest);
     if (psDigest !== tagDigest) {
       throw new Error("Ollama /api/ps digest disagrees with /api/tags digest.");
     }
+    if (
+      psMatches.some((item) => {
+        return (
+          item.digest === undefined ||
+          _normalizeModelDigest(item.digest) !== tagDigest ||
+          item.contextLength !== psEntry.contextLength
+        );
+      })
+    ) {
+      throw new Error(
+        "Conflicting loaded entries for pinned model in Ollama /api/ps.",
+      );
+    }
   }
-  return { modelDigest: tagDigest, activeContext: psEntry?.context_length };
+  return { modelDigest: tagDigest, activeContext: psEntry?.contextLength };
 }
 
 /**

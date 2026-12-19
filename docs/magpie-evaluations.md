@@ -156,15 +156,25 @@ retaining raw prompts, replies, reasoning, or tool arguments:
   both plain string and OpenAI text-part arrays) in memory on request ordinal 1.
 - **Authoritative usage accounting (`createMeter`):** Decodes SSE streams with
   streaming UTF-8 decoding across chunk boundaries, retaining only the final
-  upstream `usage` frame per request ordinal (including compaction requests) so
-  interim snapshots, duplicates, and replays are never summed. Reconciles each
-  aligned assistant `message_end` (`input + cacheRead + cacheWrite ===
-prompt_tokens` and `output === completion_tokens`), keeping reasoning inside
-  `completion_tokens` / `usage.output` without double counting.
+  authoritative upstream `usage` frame per request ordinal (including
+  compaction requests) so interim snapshots, duplicates, and replays are never
+  summed. Rejects malformed or truncated SSE frames, streams ending without a
+  terminal `[DONE]` marker, HTTP `>= 400` responses, and relay `error: true`
+  transport failures by clearing interim usage, recording `transport_error` /
+  `transport_failed` / `accounting_incomplete`, and retaining unknown token and
+  unsettled pi-event counters (`stream_dropped`) whenever completeness cannot
+  be proved. Reconciles each aligned assistant `message_end`
+  (`input + cacheRead + cacheWrite === prompt_tokens` and
+  `output === completion_tokens`), keeping reasoning inside `completion_tokens`
+  / `usage.output` without double counting.
 - **Tool call and diagnostic tracking:** Counts requested `toolCall` blocks
-  once per `(turn, id)` (including guard-blocked calls) separately from actual
-  `tool_execution_start` executions, error failures, `edit`/`write` events,
-  guard interventions, and compaction boundaries.
+  once per `(turn, id)` (including guard-blocked calls) and reconciles every
+  `tool_execution_start`, `tool_execution_end`, failure, and blocked event
+  strictly against the same turn-scoped request key (never falling back to an
+  earlier turn's bare call ID, while still allowing legitimate ID reuse across
+  distinct turns). Flags unmatched events or inconsistent subset/cardinality
+  counts as `accounting_incomplete`. Also tracks `edit`/`write` events, guard
+  interventions, and compaction boundaries.
 - **Cutoff, drain, and fault fail-closed behavior:** Counts `deliveredBytes`
   only for chunks written before `cutDelivery()`, while continuing to parse
   late drained upstream bytes for the final usage frame (marking `interrupted`
@@ -212,24 +222,36 @@ locking:
   `PYTHONPATH`, `HOSTNAME`, `PWD`, etc.) never reach the wrapper at startup.
 - **Machine-wide lock and residency (`acquireMachineLock`, `ensureModelResidency`):**
   Acquires an exclusive `O_CREAT | O_EXCL` lock across all campaign
-  destinations on the host and serializes slots on that lock so a second slot
-  cannot dispatch while a prior slot is executing or draining. Preflights both
-  arms identically via `/api/tags` and `/api/ps`, warming `inkling-2-mini-128k`
-  once outside timing and rewarming only on lost residency (`reloaded: true`)
-  without flushing caches or evicting other models.
-- **Monotonic deadline, cgroup freeze, and drain (`runSlot`, `stopSlot`):**
-  Measures pre-call lag (`entryNowNs - startNs`) at `runSlot` entry and offsets
-  agent dispatch time (`effectiveStartNs = readyNowNs - preCallLagNs`) after
-  queue wait, preflight, warm-up, and relay startup complete so pre-call Harbor
-  lag is honored while preflight and warm-up are excluded from the agent budget, capping `elapsedMs` at `slot.agentSeconds * 1000` on expiry
-  and recording `terminationLatencyMs` separately. On exit or deadline,
-  immediately cuts relay delivery, freezes the root-owned worker cgroup
-  (`magpie-worker`, leaving container PID 1 and the `10002:10002` forwarder
-  untouched), kills all worker members including detached writers, verifies
-  `cgroup.procs` empty before unfreezing for grading (leaving the workspace
-  frozen and marking `stop_unconfirmed` if verification fails), and blocks the
-  next slot until upstream drain (capped at 600 s) and meter reconciliation
-  finish.
+  destinations on the host for every inference-producing command (`calibrate`,
+  `smoke`, `run`) and serializes slots on that lock so concurrent calibration or
+  a second slot cannot compete with execution or drain. Preflights both arms
+  via the shared Ollama metadata contract (`createPinnedOllamaClient` in
+  `l2Controls.ts`) returning installed `/api/tags` digest plus loaded `/api/ps`
+  digest and active `context_length`, warming `inkling-2-mini-128k` once
+  outside timing, rewarming only on lost residency (`reloaded: true`), and
+  requiring exact pinned digest and active `131072` context immediately before
+  every dispatch (including after a warm-up/rewarm) to reject same-name drift
+  before inference.
+- **Unified worker launch/cancellation and monotonic deadline (`startGatedWorkerLifecycle`, `runSlot`, `stopSlot`):**
+  Unifies gate FIFO setup, gated worker spawn, cgroup attachment, gate open,
+  and cancellation into one lifecycle (`startGatedWorkerLifecycle`) so a
+  cancelled launch never spawns or opens its gate and `stopSlot` / deadline
+  teardown joins every in-flight placement continuation before freezing,
+  killing, and confirming `cgroup.procs` empty. Carries an absolute monotonic
+  deadline (`deadlineNs`) from the contract start, skips worker launch when
+  remaining time is already expired or aborted, and compares exit timestamps
+  directly against `deadlineNs` without clamping overdue exits (for example
+  when a timer callback fires late) into an in-budget finish, recording
+  `terminationLatencyMs` separately. On exit, abort, or deadline, immediately
+  cuts relay delivery, freezes the root-owned worker cgroup (`magpie-worker`,
+  leaving container PID 1 and the `10002:10002` forwarder untouched), kills all
+  worker members including detached writers, verifies `cgroup.procs` empty
+  before unfreezing for grading (leaving the workspace frozen and marking
+  `stop_unconfirmed` if verification fails), and blocks the next slot until
+  upstream drain (capped at 600 s) and meter reconciliation finish. Subprocess
+  failures in `cgroup.ts` and `docker.ts` drain raw child stderr and throw
+  `SafeBoundaryFaultError` with typed fault codes, logical resource IDs, and
+  safe retry hints instead of raw stderr text.
 
 ## Ordered initial prompt and tool overhead calibration (D10)
 
@@ -510,20 +532,29 @@ chmod 0755 /app`, preserving original input files, modes, and verifier
   revoke the live relay, invoke `cancelSlot` unconditionally, await drain and
   stop confirmation, and raise `MagpieStopUnconfirmedError` (skipping
   `Verifier.verify()` via `override_error_policy`) if shutdown is unconfirmed.
-- **Native trial reader and timeout diagnostic rule (`runOuter`):** Executes
-  `uvx --offline harbor@0.30.0 run` into a fresh `<jobs>/<jobName>` directory
-  with `PYTHONPATH` restricted to `evals/magpie/outer`, resolved host
+- **Native trial reader, bounded streams, and timeout diagnostic rule (`runOuter`, `spawnHarborProcess`):**
+  Executes `uvx --offline harbor@0.30.0 run` into a fresh `<jobs>/<jobName>`
+  directory with `PYTHONPATH` restricted to `evals/magpie/outer`, resolved host
   `UV_PYTHON_INSTALL_DIR`, and an isolated `HOME` that symlinks only the single
   resolved `docker-compose` CLI plugin binary under `0700`
   `.docker/cli-plugins/docker-compose` (zero `config.json`, zero
-  `DOCKER_CONFIG`), requires exactly one
-  trial directory, reads `result.json`, `verifier/reward.txt`, and CTRF or
-  anchored pytest summary counts (`parseVerifierTestCounts`) even after agent
-  failure or timeout, and reconciles with parent telemetry. Any supervisor or
-  Harbor agent timeout is final: a timed-out trial with verifier reward `1`
-  records `timedPass: false` and `successAfterTimeout: true`. Missing reward or
-  zero collected tests marks the grade incomplete (`missing_reward` or
-  `no_tests_collected`).
+  `DOCKER_CONFIG`). `spawnHarborProcess` drains and discards Harbor stdout and
+  stderr instead of buffering unbounded strings and propagates campaign
+  `AbortSignal` cancellation (`SIGTERM` -> `SIGKILL`), while outer setup runs
+  baseline, isolation, cgroup, and warm-up checks during `"setup"` before
+  Harbor's timed `"run"` entry and passes an absolute monotonic `deadlineNs`
+  into `runSlot` (never resetting stale starts to the current clock). Requires
+  exactly one trial directory and a validated terminal `result.json` matching
+  the expected task, arm, model, and `"magpie-harbor"` identity, reconciling
+  native process exit status/signal, typed Harbor exceptions, `result.json`
+  vs `verifier/reward.txt` agreement, and CTRF or anchored pytest summary
+  counts (`parseVerifierTestCounts`). Preserves a measured `AgentTimeoutError`
+  with established reward (`complete: true`, `timedPass: false`,
+  `successAfterTimeout: true`), while recording an infrastructure fault on
+  nonzero native exit, signal termination, missing/invalid terminal
+  `result.json`, identity mismatch, reward disagreement, or unexpected trial
+  exceptions. Missing reward or zero collected tests marks the grade incomplete
+  (`missing_reward` or `no_tests_collected`).
 - **Adapter unit test command (required at stage):**
 
 ```sh
@@ -635,12 +666,18 @@ machine-wide lock enforcement:
   permitting the first outer pair (`constraints-scheduling`), and requires
   actual Harbor verifier execution (`collected > 0`, numeric reward, native
   trial ID) before setting `gates.L3 = "passed"`. `run` rejects execution until
-  both smoke gates pass, latches `SIGINT`/`SIGTERM`/`SIGHUP` teardown so active
-  container stacks and relays stop before deleting owned scratch and releasing
-  the machine lock (retaining the lock if teardown fails), halts immediately on
-  any staging/transport/accounting/privacy/grading fault, and promotes
-  `gates.L4 = "passed"` only after confirming 11 valid pairs (8 inner, 3 outer,
-  16 inner and 6 outer rows) with zero missing slots.
+  both smoke gates pass, registers teardown owners before the first Compose or
+  native `smevals`/`harbor` side effect, propagates an `AbortSignal` through
+  inner provisioning, native runners, and outer verification, latches
+  `SIGINT`/`SIGTERM`/`SIGHUP` teardown so active native processes, container
+  stacks, and relays shut down cleanly before deleting owned scratch and
+  releasing the machine lock (retaining the lock if teardown fails), halts
+  immediately on any staging/transport/accounting/privacy/grading fault, and
+  promotes `gates.L4 = "passed"` only after confirming 11 valid pairs (8 inner,
+  3 outer, 16 inner and 6 outer rows) with zero missing slots. Subprocess
+  failures in `innerContainer.ts` drain raw child stderr and surface typed
+  `SafeBoundaryFaultError` faults (`inner-compose:*`, `inner-container:*`)
+  rather than interpolating raw stderr.
 
 ## Operator CLI, private sibling cache, and offline replay (D10)
 
@@ -705,21 +742,29 @@ pnpm magpie-eval report --out "$campaign" [--verbose]
   clone verified `uv-tools` caches into per-slot disposable scratch via
   `cloneVerifiedUvCacheToScratch()` so `uvx` runtime writes never mutate the
   immutable sibling staged cache.
-- **Live L2 calibration wiring (`calibrate`, `runLiveL2Controls`):** Pre-checks
+- **Live L2 calibration wiring (`calibrate`, `runLiveL2Controls`):** Acquires
+  the same machine-wide lock (`acquireMachineLock`) before starting pre-checks,
+  probes, or warm-up and holds it through finalization (releasing in `finally`)
+  so calibration cannot compete with another campaign destination. Pre-checks
   the installed pinned model digest via `/api/tags` (always available on a cold
   Ollama server) and fails early on digest or `context_length` mismatch only if
   `/api/ps` already lists the model as loaded without rejecting a cold/empty
   `/api/ps`, runs `calibrate()`'s 8 ordered steps plus unmodified legacy
-  equivalence, then runs `runLiveL2Controls()` (attaching `observe.mjs`
-  unconditionally and parsing `observe.jsonl` with Zod to prove zero blocked
-  outbound connections, bounding child runtime and stdout size, requiring
-  `exitCode === 0` and `coverage === "complete"`, validating pi JSONL events
-  with Zod, verifying real disposable edit/tool calls on unmodified `bare-pi`
-  and `magpie-legacy` plus on-disk `vcc_recall`, and enforcing mandatory
-  post-probe `/api/ps` residency with exact pinned model digest and `131072`
-  active `context_length`), re-verifies loaded `/api/ps` residency and `131072`
-  context after calibration, verifies persisted `gates.L2 === "passed"` and
-  `activeContext === 131072`, and exits `1` if L2 did not pass.
+  equivalence, collects and verifies `runLiveL2Controls()` (attaching
+  `observe.mjs` unconditionally and parsing `observe.jsonl` with Zod to prove
+  zero blocked outbound connections, bounding child runtime and stdout size,
+  requiring `exitCode === 0` and `coverage === "complete"`, validating pi JSONL
+  events with Zod, verifying real disposable edit/tool calls on unmodified
+  `bare-pi` and `magpie-legacy` plus on-disk `vcc_recall`, and enforcing
+  mandatory post-probe `/api/ps` residency with exact pinned model digest and
+  `131072` active `context_length`), and runs the final post-calibration
+  loaded-model observation (`verifyBeforePersist`) strictly before atomically
+  persisting `resources.json` and `gates.L2 = "passed"` so any failed final
+  check leaves `gates.L2 = "pending"` and exits `1`.
+- **Sanitized CLI failure reporting (`runEval`):** Maps `SafeBoundaryFaultError`
+  and raw subprocess failures to typed fault codes, logical resource IDs, and
+  safe retry invocations while redacting host paths and raw child stderr so
+  neither CLI streams nor retained evidence leak raw subprocess stderr text.
 - **Logical path expansion:** Persisted records and reproduction templates use
   only `$INPUTS`, `$SCRATCH`, and `$CAMPAIGN`, expanded at runtime via
   `expandLogicalPath()` without traversing symlinks or parent segments.

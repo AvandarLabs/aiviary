@@ -53,6 +53,11 @@ import { createMeter, measureInitial } from "../meter/meter.ts";
 import type { InitialInput } from "../meter/meter.ts";
 import { parseStrictUniqueJson, startRelay } from "../relay/relay.ts";
 import { SCHEDULE_MODEL } from "../schedule/schedule.ts";
+import {
+  acquireMachineLock,
+  DEFAULT_MACHINE_LOCK_PATH,
+} from "../supervisor/supervisor.ts";
+import type { MachineLockHandle } from "../supervisor/supervisor.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
@@ -221,6 +226,9 @@ export type CalibrateOptions = {
   execProbe?: DefaultCalibrationProbeExecutor;
   l2Controls?: Readonly<L2ControlVerification>;
   collectL2Controls?: () => Promise<L2ControlVerification>;
+  verifyBeforePersist?: () => Promise<void>;
+  lockPath?: string;
+  campaignLock?: MachineLockHandle;
   persist?: boolean;
 };
 
@@ -1537,7 +1545,7 @@ async function _closeDefaultProbeResources(
   }
 }
 
-/** Executes one calibration probe against a dedicated `startRelay` + `createMeter`. */
+/** Runs one probe inside a fresh workspace/relay and returns its observation. */
 async function _runOneDefaultProbe(
   options: Readonly<RunOneDefaultProbeOptions>,
 ): Promise<CalibrationProbeObservation> {
@@ -1563,9 +1571,7 @@ async function _runOneDefaultProbe(
       cwd: workspace?.cwd,
       meter,
       onCapturedBody: (body) => {
-        if (capturedBody === undefined) {
-          capturedBody = body;
-        }
+        capturedBody ??= body;
       },
     });
     const execResult = await _executeProbeAgainstRelay(
@@ -1651,18 +1657,36 @@ async function _collectCalibrationObservations(
   return { stepObservations, unmodifiedLegacy };
 }
 
-/**
- * Runs the fixed 8-step calibration probe chain plus the separate unmodified
- * `magpie-legacy` equivalence check, validates L2 controls when supplied, and
- * persists sanitized `resources.json` (and updated `campaign.json`) to `out`.
- *
- * @param out Private campaign evidence destination directory.
- * @param options Probe runner, L2 control record, repository root, and persist flag.
- * @returns Validated 8-element `Resource[]` array.
- */
-export async function calibrate(
+/** Resolves the campaign `runId` for lock metadata, falling back when unpersisted. */
+async function _resolveCalibrationRunId(out: string): Promise<string> {
+  try {
+    const existing = await readEvidence(out);
+    return existing.campaign.runId;
+  } catch {
+    return "run-cal0000";
+  }
+}
+
+/** Collects and verifies L2 controls plus pre-persist hook before writing. */
+async function _verifyCalibrationBeforePersist(
+  options: Readonly<CalibrateOptions>,
+  manifest: Readonly<CalibrationManifest>,
+): Promise<L2ControlVerification | undefined> {
+  const resolvedL2Controls =
+    options.collectL2Controls !== undefined
+      ? await options.collectL2Controls()
+      : options.l2Controls;
+  if (resolvedL2Controls !== undefined) {
+    verifyL2Controls(resolvedL2Controls, manifest);
+  }
+  await options.verifyBeforePersist?.();
+  return resolvedL2Controls;
+}
+
+/** Executes probes, L2 controls, final verification, and atomic persistence under lock. */
+async function _runCalibrateUnderLock(
   out: string,
-  options: Readonly<CalibrateOptions> = {},
+  options: Readonly<CalibrateOptions>,
 ): Promise<Resource[]> {
   const root = options.root ?? DEFAULT_REPO_ROOT;
   const manifest = await loadCalibrationManifest(root);
@@ -1685,24 +1709,45 @@ export async function calibrate(
       unmodifiedLegacy,
       root,
     });
-    const resolvedL2Controls =
-      options.collectL2Controls !== undefined
-        ? await options.collectL2Controls()
-        : options.l2Controls;
-    if (resolvedL2Controls !== undefined) {
-      verifyL2Controls(resolvedL2Controls, manifest);
-    }
+    const l2Controls = await _verifyCalibrationBeforePersist(options, manifest);
     if (options.persist !== false) {
       await _persistCalibrationEvidence({
         out,
         manifest,
         reconciled,
-        l2Controls: resolvedL2Controls,
+        l2Controls,
       });
     }
     return reconciled.resources;
   } finally {
     await defaultHandle?.dispose();
+  }
+}
+
+/**
+ * Runs the fixed 8-step calibration probe chain plus the separate unmodified
+ * `magpie-legacy` equivalence check under the machine-wide evaluation lock,
+ * validates L2 controls and any final post-calibration verification hook
+ * before persisting sanitized `resources.json` and `campaign.json` to `out`.
+ *
+ * @param out Private campaign evidence destination directory.
+ * @param options Probe runner, L2 control record, lock, and verification hooks.
+ * @returns Validated 8-element `Resource[]` array.
+ */
+export async function calibrate(
+  out: string,
+  options: Readonly<CalibrateOptions> = {},
+): Promise<Resource[]> {
+  if (options.campaignLock !== undefined) {
+    return _runCalibrateUnderLock(out, options);
+  }
+  const lockPath = options.lockPath ?? DEFAULT_MACHINE_LOCK_PATH;
+  const runId = await _resolveCalibrationRunId(out);
+  const ownedLock = await acquireMachineLock({ lockPath, runId });
+  try {
+    return await _runCalibrateUnderLock(out, options);
+  } finally {
+    await ownedLock.release();
   }
 }
 

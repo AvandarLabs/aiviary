@@ -284,6 +284,7 @@ describe("ordered prompt and tool overhead calibration", () => {
 
     const resources = await calibrate(outDir, {
       root: REPO_ROOT,
+      lockPath: join(probeRoot, "cal-series.lock"),
       l2Controls: _validL2Controls(),
       runProbe: async (probe) => {
         if (probe.label === "unmodified-legacy") {
@@ -523,6 +524,7 @@ describe("ordered prompt and tool overhead calibration", () => {
     try {
       const resources = await calibrate(defaultOut, {
         root: REPO_ROOT,
+        lockPath: join(probeRoot, "cal-default-runner.lock"),
         upstream: new URL(`http://127.0.0.1:${addr.port}`),
         l2Controls: _validL2Controls(),
         execProbe: async ({ probe, relayUrl }) => {
@@ -594,6 +596,7 @@ describe("ordered prompt and tool overhead calibration", () => {
       await expect(
         calibrate(defaultOut, {
           root: REPO_ROOT,
+          lockPath: join(probeRoot, "cal-default-runner-fail.lock"),
           upstream: new URL("http://8.8.8.8:11434"),
           l2Controls: _validL2Controls(),
         }),
@@ -675,6 +678,7 @@ describe("ordered prompt and tool overhead calibration", () => {
     try {
       const resources = await calibrate(realOut, {
         root: REPO_ROOT,
+        lockPath: join(probeRoot, "cal-real-e2e.lock"),
         upstream: new URL(`http://127.0.0.1:${addr.port}`),
         l2Controls: _validL2Controls(),
       });
@@ -1200,6 +1204,7 @@ describe("ordered prompt and tool overhead calibration", () => {
         parseEvalArgs(["calibrate", "--out", coldCliOut]),
         {
           repoRoot: REPO_ROOT,
+          lockPath: join(probeRoot, "cal-cold-ok.lock"),
           env: coldEnv,
           isInteractive: false,
           verifyRepoBaseline: async () => {
@@ -1232,6 +1237,7 @@ describe("ordered prompt and tool overhead calibration", () => {
         parseEvalArgs(["calibrate", "--out", coldCliBadOut]),
         {
           repoRoot: REPO_ROOT,
+          lockPath: join(probeRoot, "cal-cold-bad.lock"),
           env: coldEnv,
           isInteractive: false,
           verifyRepoBaseline: async () => {
@@ -1459,6 +1465,7 @@ describe("ordered prompt and tool overhead calibration", () => {
       });
       await calibrate(calOut, {
         root: REPO_ROOT,
+        lockPath: join(fakeRoot, "cal-l2-order.lock"),
         runProbe: async (probe) => {
           order.push(`probe:${probe.label}`);
           if (probe.label === "unmodified-legacy") {
@@ -1476,6 +1483,67 @@ describe("ordered prompt and tool overhead calibration", () => {
       expect(order.at(-1)).toBe("l2-controls");
       expect(order.length).toBe(10);
       expect((await readEvidence(calOut)).campaign.gates.L2).toBe("passed");
+
+      // 4. Direct calibrate() acquires machine-wide lock across two destinations and releases in finally (I5).
+      const lockShared = join(fakeRoot, "cal-direct-shared.lock");
+      const outA = join(fakeRoot, "cal-lock-a");
+      const outB = join(fakeRoot, "cal-lock-b");
+      await saveEvidence({
+        out: outA,
+        kind: "campaign",
+        value: { ..._makeCampaign(manifest.commonId), runId: "run-dirlocka" },
+      });
+      await saveEvidence({
+        out: outB,
+        kind: "campaign",
+        value: { ..._makeCampaign(manifest.commonId), runId: "run-dirlockb" },
+      });
+      let enteredA: (() => void) | undefined;
+      const enteredAPromise = new Promise<void>((resolveEntered) => {
+        enteredA = resolveEntered;
+      });
+      let releaseA: (() => void) | undefined;
+      const gateA = new Promise<void>((resolveGate) => {
+        releaseA = resolveGate;
+      });
+      const calAPromise = calibrate(outA, {
+        root: REPO_ROOT,
+        lockPath: lockShared,
+        l2Controls: _validL2Controls(),
+        runProbe: async (probe) => {
+          if (probe.label === "bare") {
+            enteredA?.();
+            await gateA;
+          }
+          if (probe.label === "unmodified-legacy") {
+            return obs.unmodifiedLegacy;
+          }
+          return obs.steps.find((item) => {
+            return item.label === probe.label;
+          })!;
+        },
+      });
+      await enteredAPromise;
+      let bProbeRan = false;
+      await expect(
+        calibrate(outB, {
+          root: REPO_ROOT,
+          lockPath: lockShared,
+          l2Controls: _validL2Controls(),
+          runProbe: async (probe) => {
+            bProbeRan = true;
+            if (probe.label === "unmodified-legacy") {
+              return obs.unmodifiedLegacy;
+            }
+            return obs.steps.find((item) => {
+              return item.label === probe.label;
+            })!;
+          },
+        }),
+      ).rejects.toThrow(/lock/i);
+      expect(bProbeRan).toBe(false);
+      releaseA?.();
+      await calAPromise;
     } finally {
       await new Promise<void>((resolveClose) => {
         upstream.closeAllConnections();

@@ -1,10 +1,9 @@
 import { mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { z } from "zod";
-import { BARE_PI_LOCKED_MODEL } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
 import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
+import { createPinnedOllamaClient } from "../calibration/l2Controls.ts";
 import {
   cloneVerifiedUvCacheToScratch,
   verifyPrivateSiblingStagedCache,
@@ -25,7 +24,6 @@ import { runInner, runNativeSmevalsReport } from "../inner/inner.ts";
 import type { RunInnerOptions, SmevalsReportCounts } from "../inner/inner.ts";
 import { runOuter } from "../outer/outer.ts";
 import type { RunOuterOptions } from "../outer/outer.ts";
-import { resolveLocalUpstream } from "../relay/relay.ts";
 import {
   isCompleteMeasuredRow,
   normalizePairRows,
@@ -63,16 +61,7 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
 const DEFAULT_LOCK_PATH = DEFAULT_MACHINE_LOCK_PATH;
 const DEFAULT_UPSTREAM_URL = new URL("http://127.0.0.1:11434");
-const PINNED_MODEL_ID = BARE_PI_LOCKED_MODEL.id;
 const MAX_INNER_PORT_RETRY_ATTEMPTS = 3;
-
-const OLLAMA_MODEL_ENTRY_SCHEMA = z.looseObject({
-  name: z.string().min(1),
-});
-
-const OLLAMA_LIST_RESPONSE_SCHEMA = z.looseObject({
-  models: z.array(OLLAMA_MODEL_ENTRY_SCHEMA),
-});
 
 /** Teardown callback registered while a container stack or child is active. */
 export type ActiveSlotTeardown = () => Promise<void>;
@@ -120,6 +109,8 @@ export type InnerReportContext = {
   uvPythonInstallDir?: string;
   dockerHost?: string;
   toolPath?: string;
+  signal: AbortSignal;
+  registerTeardown: (teardown: ActiveSlotTeardown) => () => void;
   slot: Readonly<Slot>;
 };
 
@@ -245,74 +236,6 @@ type CreateExecutionStateInput = {
   execOptions: Readonly<ExecutePairsOptions>;
 };
 
-/** Validates Ollama list JSON via Zod and extracts model names. */
-function _extractOllamaNames(payload: unknown, endpoint: string): string[] {
-  const parsed = OLLAMA_LIST_RESPONSE_SCHEMA.safeParse(payload);
-  if (!parsed.success) {
-    throw new Error(`Invalid Ollama JSON response from ${endpoint}.`);
-  }
-  return parsed.data.models.map((entry) => {
-    return entry.name;
-  });
-}
-
-/** Fetches a local Ollama JSON endpoint on `base` with strict error checks. */
-async function _fetchPinnedOllamaJson(
-  base: string,
-  path: "/api/tags" | "/api/ps",
-): Promise<unknown> {
-  const res = await fetch(`${base}${path}`, {
-    redirect: "error",
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!res.ok) {
-    throw new Error(`Local Ollama ${path} returned HTTP ${res.status}.`);
-  }
-  try {
-    return await res.json();
-  } catch (error: unknown) {
-    throw new Error(`Invalid Ollama JSON response from ${path}.`, {
-      cause: error,
-    });
-  }
-}
-
-/** Creates a pinned local Ollama residency client when none is injected. */
-async function _createPinnedOllamaClient(
-  upstream: URL,
-): Promise<OllamaResidencyClient> {
-  const pinned = await resolveLocalUpstream(upstream);
-  const host = pinned.family === 6 ? `[${pinned.address}]` : pinned.address;
-  const base = `http://${host}:${pinned.port}`;
-  return {
-    listTags: async () => {
-      const payload = await _fetchPinnedOllamaJson(base, "/api/tags");
-      return _extractOllamaNames(payload, "/api/tags");
-    },
-    listRunning: async () => {
-      const payload = await _fetchPinnedOllamaJson(base, "/api/ps");
-      return _extractOllamaNames(payload, "/api/ps");
-    },
-    warmModel: async () => {
-      const res = await fetch(`${base}/v1/chat/completions`, {
-        method: "POST",
-        redirect: "error",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: PINNED_MODEL_ID,
-          stream: false,
-          max_tokens: 1,
-          messages: [{ role: "user", content: "Reply OK." }],
-        }),
-        signal: AbortSignal.timeout(60_000),
-      });
-      if (!res.ok) {
-        throw new Error(`Ollama warm-up returned HTTP ${res.status}.`);
-      }
-    },
-  };
-}
-
 /** Extracts unique required arm A and arm B config IDs from `resources`. */
 function _requireCalibratedArmConfigs(
   campaign: Readonly<Campaign>,
@@ -411,11 +334,38 @@ function _isAddrInUseError(error: unknown, depth = 0): boolean {
   return false;
 }
 
+/** Builds `RunInnerOptions.slotOptions` from a provisioned inner stack. */
+function _buildDefaultInnerSlotOptions(
+  ctx: Readonly<InnerSlotExecContext>,
+  provisioned: Readonly<ProvisionedInnerContainer>,
+  onTeardown: (teardown: ActiveSlotTeardown) => void,
+): NonNullable<RunInnerOptions["slotOptions"]> {
+  return {
+    campaignLock: ctx.campaignLock,
+    upstream: ctx.upstream,
+    ollamaClient: ctx.ollamaClient,
+    expectedModelDigest: ctx.campaign.digests.model,
+    expectedActiveContext: ctx.campaign.configuredContext,
+    previouslyWarm: ctx.previouslyWarm,
+    expectedImageDigest: ctx.campaign.digests.innerImage,
+    signal: ctx.signal,
+    relayListenHost: "0.0.0.0",
+    relayListenPort: provisioned.relayPort,
+    relayAuthToken: provisioned.relayAuthToken,
+    isolationProfile: "inner",
+    onRelayReady: (relay) => {
+      onTeardown(() => {
+        return relay.close();
+      });
+    },
+  };
+}
+
 /** Builds `RunInnerOptions` from a provisioned inner stack and slot context. */
 function _buildDefaultRunInnerOptions(
   ctx: Readonly<InnerSlotExecContext>,
   provisioned: Readonly<ProvisionedInnerContainer>,
-  onRelayClose: (closeRelay: ActiveSlotTeardown) => void,
+  onTeardown: (teardown: ActiveSlotTeardown) => void,
 ): RunInnerOptions {
   return {
     slot: ctx.slot,
@@ -434,22 +384,9 @@ function _buildDefaultRunInnerOptions(
     containerId: provisioned.containerId,
     containerWorkDir: provisioned.containerWorkDir,
     syncFixtureToContainer: provisioned.syncFixtureToContainer,
-    slotOptions: {
-      campaignLock: ctx.campaignLock,
-      upstream: ctx.upstream,
-      ollamaClient: ctx.ollamaClient,
-      previouslyWarm: ctx.previouslyWarm,
-      expectedImageDigest: ctx.campaign.digests.innerImage,
-      relayListenHost: "0.0.0.0",
-      relayListenPort: provisioned.relayPort,
-      relayAuthToken: provisioned.relayAuthToken,
-      isolationProfile: "inner",
-      onRelayReady: (relay) => {
-        onRelayClose(() => {
-          return relay.close();
-        });
-      },
-    },
+    signal: ctx.signal,
+    onTeardownRegistered: onTeardown,
+    slotOptions: _buildDefaultInnerSlotOptions(ctx, provisioned, onTeardown),
     autoRecoverMissingGrade: true,
   };
 }
@@ -495,15 +432,28 @@ async function _runPreservingPrimaryError<T>(
   return result!;
 }
 
-/** Executes one provisioned inner slot attempt, preserving primary errors. */
-async function _runProvisionedInnerAttempt(
+/** Invokes all collected teardown unregisters safely. */
+function _releaseTeardownUnregisters(
+  unregisters: ReadonlyArray<() => void>,
+): void {
+  unregisters.forEach((unregister) => {
+    unregister();
+  });
+}
+
+/** Provisions an inner stack while registering its teardown before side effects. */
+async function _provisionTrackedInnerStack(
   ctx: Readonly<InnerSlotExecContext>,
   execOptions: Readonly<ExecutePairsOptions>,
   workRoot: string,
-): Promise<Attempt> {
+  unregisters: Array<() => void>,
+): Promise<{
+  provisioned: ProvisionedInnerContainer;
+  cleanupOnce: ActiveSlotTeardown;
+}> {
   const provision =
     execOptions.provisionInnerContainer ?? provisionInnerContainer;
-  const invokeInner = execOptions.invokeRunInner ?? runInner;
+  let registeredStackTeardown: ActiveSlotTeardown | undefined;
   const provisioned = await provision({
     slot: ctx.slot,
     campaign: ctx.campaign,
@@ -513,24 +463,53 @@ async function _runProvisionedInnerAttempt(
     upstream: ctx.upstream,
     dockerHost: ctx.dockerHost,
     toolPath: ctx.toolPath,
+    signal: ctx.signal,
+    onTeardownRegistered: (teardown) => {
+      const memoized = _memoizeTeardown(teardown);
+      registeredStackTeardown = memoized;
+      unregisters.push(ctx.registerTeardown(memoized));
+    },
   });
-  const cleanupOnce = _memoizeTeardown(provisioned.cleanup);
-  const unregisterStack = ctx.registerTeardown(cleanupOnce);
-  const relayUnregisters: Array<() => void> = [];
+  const cleanupOnce =
+    registeredStackTeardown ?? _memoizeTeardown(provisioned.cleanup);
+  if (registeredStackTeardown === undefined) {
+    unregisters.push(ctx.registerTeardown(cleanupOnce));
+  }
+  return { provisioned, cleanupOnce };
+}
+
+/** Executes one provisioned inner slot attempt, registering teardowns before side effects. */
+async function _runProvisionedInnerAttempt(
+  ctx: Readonly<InnerSlotExecContext>,
+  execOptions: Readonly<ExecutePairsOptions>,
+  workRoot: string,
+): Promise<Attempt> {
+  const invokeInner = execOptions.invokeRunInner ?? runInner;
+  const unregisters: Array<() => void> = [];
+  let provisioned: ProvisionedInnerContainer;
+  let cleanupOnce: ActiveSlotTeardown;
+  try {
+    ({ provisioned, cleanupOnce } = await _provisionTrackedInnerStack(
+      ctx,
+      execOptions,
+      workRoot,
+      unregisters,
+    ));
+  } catch (error: unknown) {
+    _releaseTeardownUnregisters(unregisters);
+    throw error;
+  }
   return _runPreservingPrimaryError(
     () => {
       return invokeInner(
-        _buildDefaultRunInnerOptions(ctx, provisioned, (closeRelay) => {
-          relayUnregisters.push(ctx.registerTeardown(closeRelay));
+        _buildDefaultRunInnerOptions(ctx, provisioned, (teardown) => {
+          unregisters.push(ctx.registerTeardown(_memoizeTeardown(teardown)));
         }),
       );
     },
     cleanupOnce,
     () => {
-      relayUnregisters.forEach((unregister) => {
-        unregister();
-      });
-      unregisterStack();
+      _releaseTeardownUnregisters(unregisters);
     },
   );
 }
@@ -565,7 +544,7 @@ async function _defaultRunInnerSlot(
 /** Builds `RunOuterOptions` from an outer slot execution context. */
 function _buildDefaultRunOuterOptions(
   ctx: Readonly<OuterSlotExecContext>,
-  onRelayClose: (closeRelay: ActiveSlotTeardown) => void,
+  onTeardown: (teardown: ActiveSlotTeardown) => void,
 ): RunOuterOptions {
   const taskId = ctx.slot.task as keyof Campaign["digests"]["outerImages"];
   return {
@@ -586,13 +565,18 @@ function _buildDefaultRunOuterOptions(
     stagedRuntime: join(ctx.stagedCacheDir, "runtime", "workspace"),
     stagedNode: join(ctx.stagedCacheDir, "runtime", "bin"),
     verifierReplayBundleDir: ctx.verifierReplayBundleDir,
+    signal: ctx.signal,
+    onTeardownRegistered: onTeardown,
     slotOptions: {
       campaignLock: ctx.campaignLock,
       upstream: ctx.upstream,
       ollamaClient: ctx.ollamaClient,
+      expectedModelDigest: ctx.campaign.digests.model,
+      expectedActiveContext: ctx.campaign.configuredContext,
       previouslyWarm: ctx.previouslyWarm,
+      signal: ctx.signal,
       onRelayReady: (relay) => {
-        onRelayClose(() => {
+        onTeardown(() => {
           return relay.close();
         });
       },
@@ -600,21 +584,21 @@ function _buildDefaultRunOuterOptions(
   };
 }
 
-/** Default outer slot executor wiring Task 20 `runOuter` with shared lock. */
+/** Default outer slot executor wiring Task 20 `runOuter` with shared lock and teardown. */
 async function _defaultRunOuterSlot(
   ctx: Readonly<OuterSlotExecContext>,
   execOptions: Readonly<ExecutePairsOptions>,
 ): Promise<Attempt> {
   const invokeOuter = execOptions.invokeRunOuter ?? runOuter;
-  const relayUnregisters: Array<() => void> = [];
+  const unregisters: Array<() => void> = [];
   try {
     return await invokeOuter(
-      _buildDefaultRunOuterOptions(ctx, (closeRelay) => {
-        relayUnregisters.push(ctx.registerTeardown(closeRelay));
+      _buildDefaultRunOuterOptions(ctx, (teardown) => {
+        unregisters.push(ctx.registerTeardown(_memoizeTeardown(teardown)));
       }),
     );
   } finally {
-    relayUnregisters.forEach((unregister) => {
+    unregisters.forEach((unregister) => {
       unregister();
     });
   }
@@ -648,36 +632,59 @@ function _markInnerReportFault(attempt: Readonly<Attempt>): Attempt {
   };
 }
 
+/** Default runner for native inner `smevals report` with teardown registration. */
+function _defaultRunInnerReport(
+  ctx: Readonly<InnerReportContext>,
+): Promise<unknown> {
+  return runNativeSmevalsReport({
+    evalDir: ctx.evalDir,
+    runsDir: ctx.runsDir,
+    uvCacheDir: ctx.uvCacheDir,
+    uvPythonInstallDir: ctx.uvPythonInstallDir,
+    dockerHost: ctx.dockerHost,
+    toolPath: ctx.toolPath,
+    signal: ctx.signal,
+    onTeardownRegistered: (teardown) => {
+      ctx.registerTeardown(teardown);
+    },
+  });
+}
+
 /** Runs native inner smevals report before scratch cleanup. */
 async function _runInnerNativeReport(
   options: Readonly<RunInnerNativeReportOptions>,
 ): Promise<Attempt> {
-  const { uvCacheDir } = options;
-  const reportFn =
-    options.execOptions.runInnerReport ??
-    ((ctx: Readonly<InnerReportContext>) => {
-      return runNativeSmevalsReport({
-        evalDir: ctx.evalDir,
-        runsDir: ctx.runsDir,
-        uvCacheDir: ctx.uvCacheDir,
-        uvPythonInstallDir: ctx.uvPythonInstallDir,
-        dockerHost: ctx.dockerHost,
-        toolPath: ctx.toolPath,
-      });
-    });
+  const { state, uvCacheDir } = options;
+  const unregisters: Array<() => void> = [];
+  const registerTeardown = (teardown: ActiveSlotTeardown): (() => void) => {
+    const memoized = _memoizeTeardown(teardown);
+    state.activeTeardowns.add(memoized);
+    const unregister = (): void => {
+      if (!state.signalHandlingStarted) {
+        state.activeTeardowns.delete(memoized);
+      }
+    };
+    unregisters.push(unregister);
+    return unregister;
+  };
+  const reportFn = options.execOptions.runInnerReport ?? _defaultRunInnerReport;
   try {
     await reportFn({
-      evalDir: join(options.state.repoRoot, "evals", "magpie", "inner"),
+      evalDir: join(state.repoRoot, "evals", "magpie", "inner"),
       runsDir: options.runsDir,
       uvCacheDir,
-      uvPythonInstallDir: options.state.uvPythonInstallDir,
-      dockerHost: options.state.dockerHost,
-      toolPath: options.state.toolPath,
+      uvPythonInstallDir: state.uvPythonInstallDir,
+      dockerHost: state.dockerHost,
+      toolPath: state.toolPath,
+      signal: state.abortController.signal,
+      registerTeardown,
       slot: options.slot,
     });
     return { ...options.attempt };
   } catch {
     return _markInnerReportFault(options.attempt);
+  } finally {
+    _releaseTeardownUnregisters(unregisters);
   }
 }
 
@@ -706,7 +713,9 @@ function _buildSharedSlotContext(
     registerTeardown: (teardown) => {
       state.activeTeardowns.add(teardown);
       return () => {
-        state.activeTeardowns.delete(teardown);
+        if (!state.signalHandlingStarted) {
+          state.activeTeardowns.delete(teardown);
+        }
       };
     },
   };
@@ -788,6 +797,8 @@ async function _executeOneSlot(
   const preResidency = await ensureModelResidency({
     client: state.ollamaClient,
     previouslyWarm: state.previouslyWarm,
+    expectedModelDigest: state.campaign.digests.model,
+    expectedActiveContext: state.campaign.configuredContext,
   });
   state.previouslyWarm = true;
   const scratchDir = await createOwnedScratch({
@@ -1013,11 +1024,14 @@ function _indexCompletedPairRows(
   return map;
 }
 
-/** Stops active containers/children, cleans scratch, and releases lock. */
-async function _runActiveTeardownsAndRelease(
+/** Drains all registered teardown callbacks (including newly arrived ones). */
+async function _drainAllActiveTeardowns(
   state: ExecutionState,
-): Promise<void> {
+): Promise<boolean> {
   const teardowns = [...state.activeTeardowns];
+  if (teardowns.length === 0) {
+    return true;
+  }
   const results = await Promise.allSettled(
     teardowns.map(async (teardown) => {
       await teardown();
@@ -1027,6 +1041,20 @@ async function _runActiveTeardownsAndRelease(
   const allConfirmed = results.every((entry) => {
     return entry.status === "fulfilled";
   });
+  if (!allConfirmed) {
+    return false;
+  }
+  if (state.activeTeardowns.size > 0) {
+    return _drainAllActiveTeardowns(state);
+  }
+  return true;
+}
+
+/** Stops active containers/children, cleans scratch, and releases lock. */
+async function _runActiveTeardownsAndRelease(
+  state: ExecutionState,
+): Promise<void> {
+  const allConfirmed = await _drainAllActiveTeardowns(state);
   if (!allConfirmed) {
     state.teardownFailed = true;
     return;
@@ -1200,7 +1228,7 @@ async function _buildLockedExecutionState(
   });
   const slots = buildSchedule(snapshot.campaign.contractId, { root: repoRoot });
   const ollamaClient =
-    options.ollamaClient ?? (await _createPinnedOllamaClient(upstream));
+    options.ollamaClient ?? (await createPinnedOllamaClient(upstream));
   return _createExecutionStateFromSnapshot({
     snapshot,
     armConfigIds,

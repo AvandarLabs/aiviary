@@ -761,4 +761,373 @@ describe("stream and pi event reconciliation meter", () => {
       expect(res.terminalReason).not.toBe("normal_stop");
     });
   });
+
+  it("rejects failed streams with interim usage and truncated final frames as incomplete with unknown counters (I11)", () => {
+    // 1. Interim usage frame + relay end error: true + single session event + exit 1.
+    const errMeter = createMeter("bare-pi");
+    const req1 = _buildSyntheticChatRequest("Solve task.");
+    errMeter.onRequestStart({
+      requestOrdinal: 1,
+      body: req1,
+      isInitial: true,
+    });
+    const interimChunk = Buffer.from(
+      [
+        'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}}\n\n',
+      ].join(""),
+      "utf8",
+    );
+    errMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: interimChunk,
+      delivered: true,
+    });
+    errMeter.onRequestEnd({
+      requestOrdinal: 1,
+      statusCode: 200,
+      interrupted: false,
+      drained: false,
+      drainFailed: false,
+      error: true,
+    });
+    errMeter.event(JSON.stringify({ type: "session", id: "sess-err-1" }));
+    errMeter.recordProcessExit({
+      exitCode: 1,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+
+    const errExec = EXECUTION_SCHEMA.parse(errMeter.finish());
+    expect(errExec.coverage).not.toBe("complete");
+    expect(errMeter.isComplete()).toBe(false);
+    expect(errExec.terminalReason).toBe("transport_error");
+    expect(errExec.outputTokens.status).toBe("unknown");
+    expect(errExec.firstPromptTokens.status).toBe("unknown");
+    expect(errExec.inputTokens.status).toBe("unknown");
+    expect(errExec.turns.status).toBe("unknown");
+    expect(errExec.requestedCalls.status).toBe("unknown");
+    expect(errExec.callStarts.status).toBe("unknown");
+    expect(errMeter.getFailureReasons()).toContain("transport_failed");
+    expect(errMeter.getFailureReasons()).toContain("accounting_incomplete");
+
+    // 2. Truncated final SSE frame after an interim usage snapshot must NOT score as complete.
+    const truncMeter = createMeter("bare-pi");
+    truncMeter.onRequestStart({
+      requestOrdinal: 1,
+      body: req1,
+      isInitial: true,
+    });
+    const truncChunk = Buffer.from(
+      [
+        'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_to',
+      ].join(""),
+      "utf8",
+    );
+    truncMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: truncChunk,
+      delivered: true,
+    });
+    truncMeter.onRequestEnd({
+      requestOrdinal: 1,
+      statusCode: 200,
+      interrupted: false,
+      drained: false,
+      drainFailed: false,
+      error: false,
+    });
+    truncMeter.event(JSON.stringify({ type: "agent_start" }));
+    truncMeter.event(JSON.stringify({ type: "turn_start" }));
+    truncMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 5001,
+          stopReason: "stop",
+          content: [],
+          usage: {
+            input: 12,
+            cacheRead: 0,
+            cacheWrite: 0,
+            output: 2,
+            totalTokens: 14,
+          },
+        },
+      }),
+    );
+    truncMeter.event(
+      JSON.stringify({
+        type: "agent_end",
+        messages: [{ role: "assistant" }],
+        willRetry: false,
+      }),
+    );
+    truncMeter.recordProcessExit({
+      exitCode: 0,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+
+    const truncExec = EXECUTION_SCHEMA.parse(truncMeter.finish());
+    expect(truncExec.coverage).not.toBe("complete");
+    expect(truncMeter.isComplete()).toBe(false);
+    expect(truncExec.outputTokens).toEqual({
+      status: "unknown",
+      reason: "stream_dropped",
+    });
+    expect(truncExec.firstPromptTokens).toEqual({
+      status: "unknown",
+      reason: "stream_dropped",
+    });
+    expect(truncMeter.getFailureReasons()).toContain("accounting_incomplete");
+  });
+
+  it("enforces turn-scoped tool-call reconciliation while allowing legitimate ID reuse across turns (I12)", () => {
+    const req1 = _buildSyntheticChatRequest("Turn-scoped tools.");
+    const sseFrame = Buffer.from(
+      'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\ndata: [DONE]\n\n',
+      "utf8",
+    );
+
+    // 1. Cross-turn unrequested execution under a reused call ID from turn 1 MUST fail completeness.
+    const crossTurnMeter = createMeter("bare-pi");
+    crossTurnMeter.begin(req1);
+    crossTurnMeter.observe(sseFrame);
+    crossTurnMeter.begin(req1);
+    crossTurnMeter.observe(sseFrame);
+    crossTurnMeter.event(JSON.stringify({ type: "agent_start" }));
+    crossTurnMeter.event(JSON.stringify({ type: "turn_start" }));
+    const turn1Msg = {
+      role: "assistant",
+      timestamp: 6001,
+      stopReason: "toolUse",
+      content: [
+        { type: "toolCall", id: "reused-id", name: "read", arguments: {} },
+      ],
+      usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 3 },
+    };
+    crossTurnMeter.event(
+      JSON.stringify({ type: "message_end", message: turn1Msg }),
+    );
+    crossTurnMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "reused-id",
+        toolName: "read",
+        args: {},
+      }),
+    );
+    crossTurnMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "reused-id",
+        toolName: "read",
+        result: { content: [{ type: "text", text: "ok" }] },
+        isError: false,
+        durationMs: 5,
+      }),
+    );
+    // Turn 2 requests NO tool calls, yet emits an unrequested execution with turn 1's ID.
+    crossTurnMeter.event(JSON.stringify({ type: "turn_start" }));
+    const turn2NoToolMsg = {
+      role: "assistant",
+      timestamp: 6002,
+      stopReason: "stop",
+      content: [{ type: "text", text: "done" }],
+      usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 3 },
+    };
+    crossTurnMeter.event(
+      JSON.stringify({ type: "message_end", message: turn2NoToolMsg }),
+    );
+    crossTurnMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "reused-id",
+        toolName: "read",
+        args: {},
+      }),
+    );
+    crossTurnMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "reused-id",
+        toolName: "read",
+        result: { content: [{ type: "text", text: "unrequested" }] },
+        isError: false,
+        durationMs: 5,
+      }),
+    );
+    crossTurnMeter.event(
+      JSON.stringify({
+        type: "agent_end",
+        messages: [turn1Msg, turn2NoToolMsg],
+        willRetry: false,
+      }),
+    );
+    crossTurnMeter.recordProcessExit({
+      exitCode: 0,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const crossExec = EXECUTION_SCHEMA.parse(crossTurnMeter.finish());
+    expect(crossExec.coverage).toBe("partial");
+    expect(crossTurnMeter.isComplete()).toBe(false);
+    expect(crossTurnMeter.getFailureReasons()).toContain(
+      "accounting_incomplete",
+    );
+    expect(crossExec.requestedCalls.status).toBe("unknown");
+    expect(crossExec.callStarts.status).toBe("unknown");
+
+    // 2. Unmatched tool_execution_end / failure / blocked event in turn 2 under reused ID also fails.
+    const orphanEndMeter = createMeter("bare-pi");
+    orphanEndMeter.begin(req1);
+    orphanEndMeter.observe(sseFrame);
+    orphanEndMeter.begin(req1);
+    orphanEndMeter.observe(sseFrame);
+    orphanEndMeter.event(JSON.stringify({ type: "agent_start" }));
+    orphanEndMeter.event(JSON.stringify({ type: "turn_start" }));
+    orphanEndMeter.event(
+      JSON.stringify({ type: "message_end", message: turn1Msg }),
+    );
+    orphanEndMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "reused-id",
+        toolName: "read",
+        args: {},
+      }),
+    );
+    orphanEndMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "reused-id",
+        toolName: "read",
+        result: { content: [{ type: "text", text: "ok" }] },
+        isError: false,
+        durationMs: 4,
+      }),
+    );
+    orphanEndMeter.event(JSON.stringify({ type: "turn_start" }));
+    orphanEndMeter.event(
+      JSON.stringify({ type: "message_end", message: turn2NoToolMsg }),
+    );
+    orphanEndMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "reused-id",
+        toolName: "read",
+        result: { content: [{ type: "text", text: "blocked" }] },
+        isError: true,
+      }),
+    );
+    orphanEndMeter.event(
+      JSON.stringify({
+        type: "agent_end",
+        messages: [turn1Msg, turn2NoToolMsg],
+        willRetry: false,
+      }),
+    );
+    orphanEndMeter.recordProcessExit({
+      exitCode: 0,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const orphanEndExec = EXECUTION_SCHEMA.parse(orphanEndMeter.finish());
+    expect(orphanEndExec.coverage).toBe("partial");
+    expect(orphanEndMeter.isComplete()).toBe(false);
+    expect(orphanEndExec.callFailures.status).toBe("unknown");
+
+    // 3. Legitimate ID reuse across two turns where BOTH turns request that ID scores complete.
+    const validReuseMeter = createMeter("bare-pi");
+    validReuseMeter.begin(req1);
+    validReuseMeter.observe(sseFrame);
+    validReuseMeter.begin(req1);
+    validReuseMeter.observe(sseFrame);
+    validReuseMeter.event(JSON.stringify({ type: "agent_start" }));
+    validReuseMeter.event(JSON.stringify({ type: "turn_start" }));
+    validReuseMeter.event(
+      JSON.stringify({ type: "message_end", message: turn1Msg }),
+    );
+    validReuseMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "reused-id",
+        toolName: "read",
+        args: {},
+      }),
+    );
+    validReuseMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "reused-id",
+        toolName: "read",
+        result: { content: [{ type: "text", text: "ok1" }] },
+        isError: false,
+        durationMs: 4,
+      }),
+    );
+    validReuseMeter.event(JSON.stringify({ type: "turn_start" }));
+    const turn2ReuseMsg = {
+      role: "assistant",
+      timestamp: 6003,
+      stopReason: "stop",
+      content: [
+        { type: "toolCall", id: "reused-id", name: "edit", arguments: {} },
+      ],
+      usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 3 },
+    };
+    validReuseMeter.event(
+      JSON.stringify({ type: "message_end", message: turn2ReuseMsg }),
+    );
+    validReuseMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "reused-id",
+        toolName: "edit",
+        args: {},
+      }),
+    );
+    validReuseMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "reused-id",
+        toolName: "edit",
+        result: { content: [{ type: "text", text: "ok2" }] },
+        isError: false,
+        durationMs: 6,
+      }),
+    );
+    validReuseMeter.event(
+      JSON.stringify({
+        type: "agent_end",
+        messages: [turn1Msg, turn2ReuseMsg],
+        willRetry: false,
+      }),
+    );
+    validReuseMeter.recordProcessExit({
+      exitCode: 0,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const reuseExec = EXECUTION_SCHEMA.parse(validReuseMeter.finish());
+    expect(reuseExec.coverage).toBe("complete");
+    expect(validReuseMeter.isComplete()).toBe(true);
+    expect(_observedValue(reuseExec.requestedCalls)).toBe(2);
+    expect(_observedValue(reuseExec.callStarts)).toBe(2);
+    expect(_observedValue(reuseExec.editEvents)).toBe(1);
+    expect(_observedValue(reuseExec.callFailures)).toBe(0);
+  });
 });

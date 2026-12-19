@@ -77,6 +77,7 @@ export type NativeProcessInvocation = {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
+  signal?: AbortSignal;
 };
 
 /** Result of executing one native `uvx smevals` command. */
@@ -160,6 +161,8 @@ export type RunInnerOptions = {
     context: Readonly<{ runDir: string }>,
   ) => Promise<RunSlotResult>;
   runProcess?: NativeProcessRunner;
+  signal?: AbortSignal;
+  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
   autoRecoverMissingGrade?: boolean;
 };
 
@@ -175,6 +178,7 @@ export type RecoverMissingGradeOptions = {
   dockerHost?: string;
   graderImageDigest?: string;
   stagedNode?: string;
+  signal?: AbortSignal;
   runProcess?: NativeProcessRunner;
 };
 
@@ -187,6 +191,8 @@ export type RunNativeSmevalsReportOptions = {
   uvToolDir?: string;
   toolPath?: string;
   dockerHost?: string;
+  signal?: AbortSignal;
+  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
   runProcess?: NativeProcessRunner;
 };
 
@@ -455,10 +461,42 @@ export function buildSmevalsToolEnv(
   return env;
 }
 
+const ABORT_KILL_GRACE_MS = 2_000 as const;
+
+/** Wires timeout and `AbortSignal` termination timers onto a native child. */
+function _bindNativeChildTimers(
+  child: ReturnType<typeof spawn>,
+  signal?: AbortSignal,
+): () => void {
+  let abortKillTimer: NodeJS.Timeout | undefined;
+  const onAbort = (): void => {
+    child.kill("SIGTERM");
+    abortKillTimer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, ABORT_KILL_GRACE_MS);
+    abortKillTimer.unref();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    child.kill("SIGKILL");
+  }, DEFAULT_CLI_TIMEOUT_MS);
+  timer.unref();
+  return () => {
+    clearTimeout(timer);
+    if (abortKillTimer !== undefined) {
+      clearTimeout(abortKillTimer);
+    }
+    signal?.removeEventListener("abort", onAbort);
+  };
+}
+
 /** Default native process runner spawning `uvx` directly without a shell. */
 function _spawnNativeProcess(
   invocation: Readonly<NativeProcessInvocation>,
 ): Promise<NativeProcessResult> {
+  if (invocation.signal?.aborted === true) {
+    return Promise.resolve({ exitCode: null, stdout: "", stderr: "" });
+  }
   return new Promise((resolvePromise, reject) => {
     let stdout = "";
     let stderr = "";
@@ -467,10 +505,7 @@ function _spawnNativeProcess(
       env: invocation.env,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-    }, DEFAULT_CLI_TIMEOUT_MS);
-    timer.unref();
+    const cleanup = _bindNativeChildTimers(child, invocation.signal);
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
     });
@@ -478,11 +513,11 @@ function _spawnNativeProcess(
       stderr += chunk.toString("utf8");
     });
     child.once("error", (error) => {
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     });
     child.once("close", (code) => {
-      clearTimeout(timer);
+      cleanup();
       resolvePromise({ exitCode: code, stdout, stderr });
     });
   });
@@ -1032,6 +1067,7 @@ export async function recoverMissingInnerGrade(
         graderImageDigest: options.graderImageDigest,
         stagedNode: options.stagedNode,
       }),
+      signal: options.signal,
     });
     return true;
   } finally {
@@ -1068,6 +1104,28 @@ export function extractSmevalsReportCounts(
   };
 }
 
+/** Runs one native process with teardown registration before side effects. */
+async function _runTrackedNativeProcess(options: {
+  runner: NativeProcessRunner;
+  invocation: Readonly<NativeProcessInvocation>;
+  abortLabel: string;
+  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
+}): Promise<NativeProcessResult> {
+  let processSettled: Promise<void> = Promise.resolve();
+  options.onTeardownRegistered?.(async () => {
+    await processSettled.catch(() => {});
+  });
+  if (options.invocation.signal?.aborted === true) {
+    throw new Error(`${options.abortLabel} aborted before launch.`);
+  }
+  const runPromise = options.runner(options.invocation);
+  processSettled = runPromise.then(
+    () => {},
+    () => {},
+  );
+  return runPromise;
+}
+
 /**
  * Runs native `uvx --offline smevals@0.2.0 report` before removing scratch
  * inputs and returns only allowlisted numeric counts.
@@ -1083,22 +1141,27 @@ export async function runNativeSmevalsReport(
     await mkdtemp(join(tmpdir(), "magpie-smevals-report-")),
   );
   try {
-    const runner = options.runProcess ?? _spawnNativeProcess;
-    const result = await runner({
-      command: "uvx",
-      argv: buildSmevalsReportArgv({
-        evalDir: options.evalDir,
-        runsDir: options.runsDir,
-      }),
-      cwd: options.evalDir,
-      env: buildSmevalsToolEnv({
-        emptyHome,
-        uvCacheDir: options.uvCacheDir ?? join(emptyHome, "uv-cache"),
-        uvPythonInstallDir,
-        uvToolDir: options.uvToolDir,
-        path: options.toolPath,
-        dockerHost: options.dockerHost,
-      }),
+    const result = await _runTrackedNativeProcess({
+      runner: options.runProcess ?? _spawnNativeProcess,
+      abortLabel: "Native smevals report",
+      onTeardownRegistered: options.onTeardownRegistered,
+      invocation: {
+        command: "uvx",
+        argv: buildSmevalsReportArgv({
+          evalDir: options.evalDir,
+          runsDir: options.runsDir,
+        }),
+        cwd: options.evalDir,
+        env: buildSmevalsToolEnv({
+          emptyHome,
+          uvCacheDir: options.uvCacheDir ?? join(emptyHome, "uv-cache"),
+          uvPythonInstallDir,
+          uvToolDir: options.uvToolDir,
+          path: options.toolPath,
+          dockerHost: options.dockerHost,
+        }),
+        signal: options.signal,
+      },
     });
     if (result.exitCode !== 0) {
       throw new Error("Native smevals report exited nonzero.");
@@ -1167,6 +1230,7 @@ async function _defaultExecuteInnerSlot(
   }
   const result = await runSlot({
     ...options.slotOptions,
+    signal: options.signal ?? options.slotOptions?.signal,
     slot,
     containerId: options.containerId,
     input: Buffer.from(fixture.prompt, "utf8"),
@@ -1306,31 +1370,37 @@ type ReconcileCompletedRunOptions = {
   slotResult: Readonly<RunSlotResult>;
 };
 
+/** Reads `grade.yaml`, invoking native grade recovery once when absent. */
+async function _readOrRecoverInnerGrade(
+  ctx: Readonly<ReconcileCompletedRunOptions>,
+): Promise<SmevalsGradeRecord | undefined> {
+  const existing = await _readSmevalsGradeYaml(ctx.runDir);
+  if (existing !== undefined || ctx.options.autoRecoverMissingGrade === false) {
+    return existing;
+  }
+  await recoverMissingInnerGrade({
+    evalDir: ctx.evalDir,
+    runsDir: ctx.canonicalRuns,
+    runDir: ctx.runDir,
+    uvCacheDir: ctx.options.uvCacheDir,
+    uvPythonInstallDir: ctx.uvPythonInstallDir,
+    uvToolDir: ctx.options.uvToolDir,
+    toolPath: ctx.options.toolPath,
+    dockerHost: ctx.options.dockerHost,
+    graderImageDigest: ctx.options.graderImageDigest,
+    stagedNode: ctx.options.stagedNode,
+    signal: ctx.options.signal,
+    runProcess: ctx.options.runProcess,
+  });
+  return _readSmevalsGradeYaml(ctx.runDir);
+}
+
 /** Reads immutable `run.yaml`/`grade.yaml`, recovers if needed, builds `Attempt`. */
 async function _reconcileCompletedInnerRun(
   ctx: Readonly<ReconcileCompletedRunOptions>,
 ): Promise<Attempt> {
   const runRecord = await _readSmevalsRunYaml(ctx.runDir);
-  let gradeRecord = await _readSmevalsGradeYaml(ctx.runDir);
-  if (
-    gradeRecord === undefined &&
-    ctx.options.autoRecoverMissingGrade !== false
-  ) {
-    await recoverMissingInnerGrade({
-      evalDir: ctx.evalDir,
-      runsDir: ctx.canonicalRuns,
-      runDir: ctx.runDir,
-      uvCacheDir: ctx.options.uvCacheDir,
-      uvPythonInstallDir: ctx.uvPythonInstallDir,
-      uvToolDir: ctx.options.uvToolDir,
-      toolPath: ctx.options.toolPath,
-      dockerHost: ctx.options.dockerHost,
-      graderImageDigest: ctx.options.graderImageDigest,
-      stagedNode: ctx.options.stagedNode,
-      runProcess: ctx.options.runProcess,
-    });
-    gradeRecord = await _readSmevalsGradeYaml(ctx.runDir);
-  }
+  const gradeRecord = await _readOrRecoverInnerGrade(ctx);
   const relRun = relative(ctx.canonicalRuns, ctx.runDir).split(sep).join("/");
   const nativeRunId = `smevals-${sha256Hex(relRun).slice(0, 16)}`;
   const nativeGradeId =
@@ -1369,29 +1439,34 @@ type RunSmevalsCliOptions = {
 async function _invokeSmevalsAndCollect(
   ctx: Readonly<RunSmevalsCliOptions>,
 ): Promise<{ runDir: string; slotResult: RunSlotResult }> {
-  const runner = ctx.options.runProcess ?? _spawnNativeProcess;
-  await runner({
-    command: "uvx",
-    argv: buildSmevalsRunArgv({
-      evalDir: ctx.evalDir,
-      arm: ctx.slot.arm,
-      task: ctx.fixture.id,
-      runsDir: ctx.canonicalRuns,
-    }),
-    cwd: ctx.evalDir,
-    env: buildSmevalsToolEnv({
-      emptyHome: ctx.emptyHome,
-      uvCacheDir: ctx.options.uvCacheDir ?? join(ctx.emptyHome, "uv-cache"),
-      uvPythonInstallDir: ctx.uvPythonInstallDir,
-      uvToolDir: ctx.options.uvToolDir,
-      path: ctx.options.toolPath,
-      dockerHost: ctx.dockerHost,
-      controlSocket: ctx.control.socketPath,
-      controlToken: ctx.control.token,
-      runsDir: ctx.canonicalRuns,
-      graderImageDigest: ctx.options.graderImageDigest,
-      stagedNode: ctx.options.stagedNode,
-    }),
+  await _runTrackedNativeProcess({
+    runner: ctx.options.runProcess ?? _spawnNativeProcess,
+    abortLabel: "Inner smevals run",
+    onTeardownRegistered: ctx.options.onTeardownRegistered,
+    invocation: {
+      command: "uvx",
+      argv: buildSmevalsRunArgv({
+        evalDir: ctx.evalDir,
+        arm: ctx.slot.arm,
+        task: ctx.fixture.id,
+        runsDir: ctx.canonicalRuns,
+      }),
+      cwd: ctx.evalDir,
+      env: buildSmevalsToolEnv({
+        emptyHome: ctx.emptyHome,
+        uvCacheDir: ctx.options.uvCacheDir ?? join(ctx.emptyHome, "uv-cache"),
+        uvPythonInstallDir: ctx.uvPythonInstallDir,
+        uvToolDir: ctx.options.uvToolDir,
+        path: ctx.options.toolPath,
+        dockerHost: ctx.dockerHost,
+        controlSocket: ctx.control.socketPath,
+        controlToken: ctx.control.token,
+        runsDir: ctx.canonicalRuns,
+        graderImageDigest: ctx.options.graderImageDigest,
+        stagedNode: ctx.options.stagedNode,
+      }),
+      signal: ctx.options.signal,
+    },
   });
   const state = ctx.control.getState();
   if (!state.dispatched || !state.runDir || !state.slotResult) {

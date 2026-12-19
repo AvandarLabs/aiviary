@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import {
@@ -12,12 +12,12 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { EVAL_CWD, EVAL_NODE_PATH } from "../barePi/barePi.ts";
 import { sha256Hex } from "../baseline/baseline.ts";
 import type { Campaign } from "../evidence/schemas.ts";
 import type { Fixture, TreeEntryDigest } from "../fixtures/fixtures.ts";
 import type { Slot } from "../schedule/schedule.ts";
+import { createBoundaryFaultError } from "../supervisor/cgroup.ts";
 import {
   buildDefaultHostToolPath,
   linkDockerComposePlugin,
@@ -27,12 +27,12 @@ import {
   WORKER_UID_GID,
 } from "../supervisor/docker.ts";
 
-const execFileAsync = promisify(execFile);
 const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const RELAY_SOCKET_POLL_MS = 100;
 const RELAY_SOCKET_TIMEOUT_MS = 10_000;
 const TASK_READY_TIMEOUT_MS = 10_000;
 const MAX_PORT_BIND_ATTEMPTS = 5;
+const ABORT_KILL_GRACE_MS = 2_000;
 
 const SAFE_READ_FLAGS =
   constants.O_RDONLY |
@@ -45,6 +45,7 @@ export type InnerContainerCommandInvocation = {
   argv: readonly string[];
   env: Readonly<Record<string, string>>;
   input?: Buffer;
+  signal?: AbortSignal;
 };
 
 /** Injectable process execution runner for inner Compose provisioning. */
@@ -85,6 +86,8 @@ export type ProvisionInnerContainerOptions = {
   dockerHost?: string;
   dockerComposePluginPath?: string;
   toolPath?: string;
+  signal?: AbortSignal;
+  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
   execCommand?: InnerContainerExecRunner;
 };
 
@@ -111,6 +114,7 @@ type WaitForSupervisorSocketOptions = {
   env: Readonly<Record<string, string>>;
   execCommand: InnerContainerExecRunner;
   deadlineMs: number;
+  signal?: AbortSignal;
 };
 
 type WaitForTaskLoopbackOptions = {
@@ -118,6 +122,7 @@ type WaitForTaskLoopbackOptions = {
   env: Readonly<Record<string, string>>;
   execCommand: InnerContainerExecRunner;
   deadlineMs: number;
+  signal?: AbortSignal;
 };
 
 type CreateInnerCleanupOptions = {
@@ -326,42 +331,132 @@ export async function buildInnerFixtureSyncPayload(
   return Buffer.from(JSON.stringify({ entries: [...dirs, ...files] }), "utf8");
 }
 
-/** Executes one host command without a shell, optionally writing stdin. */
+/** Returns true iff an optional `AbortSignal` has fired (avoids stale TS narrowing across `await`). */
+function _isAborted(signal?: AbortSignal): boolean {
+  return signal?.aborted === true;
+}
+
+/** Sleeps for `delayMs`, rejecting immediately when `signal` aborts. */
+function _sleepAbortable(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (_isAborted(signal)) {
+    return Promise.reject(new Error("Inner container provisioning aborted."));
+  }
+  return new Promise((resolvePromise, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error("Inner container provisioning aborted."));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, delayMs);
+    timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Attaches `SIGTERM` -> `SIGKILL` abort handling to a spawned command child. */
+function _bindChildAbortSignal(
+  child: ReturnType<typeof spawn>,
+  signal?: AbortSignal,
+): () => void {
+  if (signal === undefined) {
+    return () => {};
+  }
+  let killTimer: NodeJS.Timeout | undefined;
+  const onAbort = (): void => {
+    child.kill("SIGTERM");
+    killTimer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, ABORT_KILL_GRACE_MS);
+    killTimer.unref();
+  };
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return () => {
+    signal.removeEventListener("abort", onAbort);
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer);
+    }
+  };
+}
+
+/** Maps an inner Compose/Docker invocation to a safe logical resource ID. */
+function _resolveInnerCommandResourceId(
+  invocation: Readonly<InnerContainerCommandInvocation>,
+): string {
+  if (invocation.command !== "docker") {
+    return "inner-subprocess:command";
+  }
+  const subcommand = invocation.argv[0];
+  if (subcommand === "compose") {
+    const action = invocation.argv.find((token) => {
+      return token === "up" || token === "down" || token === "ps";
+    });
+    return `inner-compose:${action ?? "command"}`;
+  }
+  if (subcommand === "exec" || subcommand === "inspect") {
+    return `inner-container:${subcommand}`;
+  }
+  return "inner-docker:command";
+}
+
+const INNER_RETRY_HINT =
+  "Verify Docker and Compose daemon availability, then retry." as const;
+
+/** Builds a standardized `SafeBoundaryFaultError` for inner subprocesses. */
+function _innerSubprocessFault(
+  resourceId: string,
+  exitCode?: number | null,
+  signal?: string | null,
+): Error {
+  return createBoundaryFaultError({
+    faultCode: "process_error",
+    resourceId,
+    retryHint: INNER_RETRY_HINT,
+    exitCode,
+    signal,
+  });
+}
+
+/** Executes one host command without a shell, propagating abort signals cleanly. */
 function _defaultExecCommand(
   invocation: Readonly<InnerContainerCommandInvocation>,
 ): Promise<{ stdout: string; stderr: string }> {
-  if (invocation.input === undefined) {
-    return execFileAsync(invocation.command, [...invocation.argv], {
-      env: { ...invocation.env },
-      maxBuffer: 8 * 1024 * 1024,
-    });
+  const resourceId = _resolveInnerCommandResourceId(invocation);
+  if (invocation.signal?.aborted === true) {
+    return Promise.reject(new Error(`Aborted ${resourceId} before launch.`));
   }
   return new Promise((resolvePromise, reject) => {
+    const stdinMode = invocation.input === undefined ? "ignore" : "pipe";
     const child = spawn(invocation.command, [...invocation.argv], {
       env: { ...invocation.env },
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: [stdinMode, "pipe", "pipe"],
     });
+    const unbindAbort = _bindChildAbortSignal(child, invocation.signal);
     let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
     });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+    child.stderr?.resume();
+    if (invocation.input !== undefined && child.stdin !== null) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(invocation.input);
+    }
+    child.once("error", () => {
+      unbindAbort();
+      reject(_innerSubprocessFault(resourceId));
     });
-    child.once("error", reject);
-    child.stdin.on("error", () => {});
-    child.stdin.end(invocation.input);
-    child.once("close", (code) => {
+    child.once("close", (code, sig) => {
+      unbindAbort();
       if (code === 0) {
-        resolvePromise({ stdout, stderr });
+        resolvePromise({ stdout, stderr: "" });
         return;
       }
-      reject(
-        new Error(
-          `${invocation.command} exited with status ${String(code)}: ${stderr.trim()}`,
-        ),
-      );
+      reject(_innerSubprocessFault(resourceId, code, sig));
     });
   });
 }
@@ -444,19 +539,54 @@ async function _isContainerRunning(
   containerId: string,
   env: Readonly<Record<string, string>>,
   execCommand: InnerContainerExecRunner,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const inspected = await execCommand({
     command: "docker",
     argv: ["inspect", "--format", "{{.State.Running}}", containerId],
     env,
+    signal,
   });
   return inspected.stdout.trim() === "true";
+}
+
+/** Handles one failed supervisor-socket probe, throwing on abort/exit/timeout. */
+async function _handleSupervisorProbeError(
+  options: Readonly<WaitForSupervisorSocketOptions>,
+  error: unknown,
+): Promise<void> {
+  if (_isAborted(options.signal)) {
+    throw new Error("Inner container provisioning aborted.", { cause: error });
+  }
+  const running = await _isContainerRunning(
+    options.supervisorId,
+    options.env,
+    options.execCommand,
+    options.signal,
+  ).catch(() => {
+    return false;
+  });
+  if (!running) {
+    throw new Error(
+      "Inner supervisor container exited before relay socket became ready.",
+      { cause: error },
+    );
+  }
+  if (Date.now() >= options.deadlineMs) {
+    throw new Error(
+      "Inner supervisor relay socket did not become ready in time.",
+      { cause: error },
+    );
+  }
 }
 
 /** Polls supervisor until `/run/m2/relay/slot.sock` exists as a socket. */
 async function _waitForSupervisorSocket(
   options: Readonly<WaitForSupervisorSocketOptions>,
 ): Promise<void> {
+  if (_isAborted(options.signal)) {
+    throw new Error("Inner container provisioning aborted.");
+  }
   try {
     await options.execCommand({
       command: "docker",
@@ -470,43 +600,48 @@ async function _waitForSupervisorSocket(
         "/run/m2/relay/slot.sock",
       ],
       env: options.env,
+      signal: options.signal,
     });
     return;
   } catch (error: unknown) {
-    const running = await _isContainerRunning(
-      options.supervisorId,
-      options.env,
-      options.execCommand,
-    ).catch(() => {
-      return false;
-    });
-    if (!running) {
-      throw new Error(
-        "Inner supervisor container exited before relay socket became ready.",
-        { cause: error },
-      );
-    }
-    if (Date.now() >= options.deadlineMs) {
-      throw new Error(
-        "Inner supervisor relay socket did not become ready in time.",
-        { cause: error },
-      );
-    }
+    await _handleSupervisorProbeError(options, error);
   }
-  await new Promise<void>((resolveWait) => {
-    setTimeout(resolveWait, RELAY_SOCKET_POLL_MS);
-  });
+  await _sleepAbortable(RELAY_SOCKET_POLL_MS, options.signal);
   return _waitForSupervisorSocket(options);
+}
+
+/** Executes a single in-container TCP probe against `127.0.0.1:11434`. */
+function _probeTaskLoopbackOnce(
+  options: Readonly<WaitForTaskLoopbackOptions>,
+): Promise<{ stdout: string; stderr: string }> {
+  return options.execCommand({
+    command: "docker",
+    argv: [
+      "exec",
+      "-u",
+      "10002:10002",
+      options.taskId,
+      EVAL_NODE_PATH,
+      "-e",
+      TASK_LOOPBACK_PROBE_SCRIPT,
+    ],
+    env: options.env,
+    signal: options.signal,
+  });
 }
 
 /** Polls `task` container health and `127.0.0.1:11434` loopback readiness. */
 async function _waitForTaskLoopbackReady(
   options: Readonly<WaitForTaskLoopbackOptions>,
 ): Promise<void> {
+  if (_isAborted(options.signal)) {
+    throw new Error("Inner container provisioning aborted.");
+  }
   const running = await _isContainerRunning(
     options.taskId,
     options.env,
     options.execCommand,
+    options.signal,
   );
   if (!running) {
     throw new Error(
@@ -514,21 +649,14 @@ async function _waitForTaskLoopbackReady(
     );
   }
   try {
-    await options.execCommand({
-      command: "docker",
-      argv: [
-        "exec",
-        "-u",
-        "10002:10002",
-        options.taskId,
-        EVAL_NODE_PATH,
-        "-e",
-        TASK_LOOPBACK_PROBE_SCRIPT,
-      ],
-      env: options.env,
-    });
+    await _probeTaskLoopbackOnce(options);
     return;
   } catch (error: unknown) {
+    if (_isAborted(options.signal)) {
+      throw new Error("Inner container provisioning aborted.", {
+        cause: error,
+      });
+    }
     if (Date.now() >= options.deadlineMs) {
       throw new Error(
         "Inner task loopback 127.0.0.1:11434 did not become ready in time.",
@@ -536,9 +664,7 @@ async function _waitForTaskLoopbackReady(
       );
     }
   }
-  await new Promise<void>((resolveWait) => {
-    setTimeout(resolveWait, RELAY_SOCKET_POLL_MS);
-  });
+  await _sleepAbortable(RELAY_SOCKET_POLL_MS, options.signal);
   return _waitForTaskLoopbackReady(options);
 }
 
@@ -553,46 +679,64 @@ function _parseComposeContainerId(stdout: string, service: string): string {
   return containerId;
 }
 
+/** Starts one Compose service detached and returns its validated container ID. */
+async function _startAndLocateComposeService(options: {
+  service: "supervisor" | "task";
+  composeBaseArgs: readonly string[];
+  env: Readonly<Record<string, string>>;
+  execCommand: InnerContainerExecRunner;
+  signal?: AbortSignal;
+}): Promise<string> {
+  await options.execCommand({
+    command: "docker",
+    argv: [...options.composeBaseArgs, "up", "-d", options.service],
+    env: options.env,
+    signal: options.signal,
+  });
+  const ps = await options.execCommand({
+    command: "docker",
+    argv: [...options.composeBaseArgs, "ps", "-q", options.service],
+    env: options.env,
+    signal: options.signal,
+  });
+  return _parseComposeContainerId(ps.stdout, options.service);
+}
+
 /** Starts `supervisor`, awaits socket, starts `task`, and awaits loopback. */
 async function _startInnerComposeServices(options: {
   composeBaseArgs: readonly string[];
   env: Readonly<Record<string, string>>;
   execCommand: InnerContainerExecRunner;
+  signal?: AbortSignal;
 }): Promise<string> {
-  const { composeBaseArgs, env, execCommand } = options;
-  await execCommand({
-    command: "docker",
-    argv: [...composeBaseArgs, "up", "-d", "supervisor"],
+  const { composeBaseArgs, env, execCommand, signal } = options;
+  const supervisorId = await _startAndLocateComposeService({
+    service: "supervisor",
+    composeBaseArgs,
     env,
+    execCommand,
+    signal,
   });
-  const supPs = await execCommand({
-    command: "docker",
-    argv: [...composeBaseArgs, "ps", "-q", "supervisor"],
-    env,
-  });
-  const supervisorId = _parseComposeContainerId(supPs.stdout, "supervisor");
   await _waitForSupervisorSocket({
     supervisorId,
     env,
     execCommand,
     deadlineMs: Date.now() + RELAY_SOCKET_TIMEOUT_MS,
+    signal,
   });
-  await execCommand({
-    command: "docker",
-    argv: [...composeBaseArgs, "up", "-d", "task"],
+  const taskId = await _startAndLocateComposeService({
+    service: "task",
+    composeBaseArgs,
     env,
+    execCommand,
+    signal,
   });
-  const taskPs = await execCommand({
-    command: "docker",
-    argv: [...composeBaseArgs, "ps", "-q", "task"],
-    env,
-  });
-  const taskId = _parseComposeContainerId(taskPs.stdout, "task");
   await _waitForTaskLoopbackReady({
     taskId,
     env,
     execCommand,
     deadlineMs: Date.now() + TASK_READY_TIMEOUT_MS,
+    signal,
   });
   return taskId;
 }
@@ -794,6 +938,24 @@ async function _setupInnerComposeContext(
   }
 }
 
+/** Creates coordinated teardown awaiting startup before releasing port and Compose. */
+function _createCoordinatedInnerCleanup(
+  ctx: Readonly<InnerComposeSetupContext>,
+  getStartupSettled: () => Promise<void>,
+): () => Promise<void> {
+  let cleanupPromise: Promise<void> | undefined;
+  return () => {
+    if (cleanupPromise === undefined) {
+      cleanupPromise = (async () => {
+        await getStartupSettled().catch(() => {});
+        await ctx.releasePortReservation().catch(() => {});
+        await ctx.cleanup();
+      })();
+    }
+    return cleanupPromise;
+  };
+}
+
 /**
  * Provisions a fresh, isolated inner container stack via
  * `evals/magpie/runtime/compose.yaml`, pinned `innerImage`/`supervisorImage`,
@@ -808,15 +970,34 @@ async function _setupInnerComposeContext(
 export async function provisionInnerContainer(
   options: Readonly<ProvisionInnerContainerOptions>,
 ): Promise<ProvisionedInnerContainer> {
+  if (_isAborted(options.signal)) {
+    throw new Error("Inner container provisioning aborted before start.");
+  }
   await loadRuntimeCompose(options.repoRoot);
   const execCommand = options.execCommand ?? _defaultExecCommand;
   const ctx = await _setupInnerComposeContext(options, execCommand);
+  let startupSettled: Promise<void> = Promise.resolve();
+  const coordinatedCleanup = _createCoordinatedInnerCleanup(ctx, () => {
+    return startupSettled;
+  });
+  options.onTeardownRegistered?.(coordinatedCleanup);
   try {
-    const containerId = await _startInnerComposeServices({
+    if (_isAborted(options.signal)) {
+      throw new Error(
+        "Inner container provisioning aborted before Compose up.",
+      );
+    }
+    const startPromise = _startInnerComposeServices({
       composeBaseArgs: ctx.composeBaseArgs,
       env: ctx.env,
       execCommand,
+      signal: options.signal,
     });
+    startupSettled = startPromise.then(
+      () => {},
+      () => {},
+    );
+    const containerId = await startPromise;
     await ctx.releasePortReservation();
     return {
       containerId,
@@ -825,11 +1006,10 @@ export async function provisionInnerContainer(
       relayAuthToken: ctx.relayAuthToken,
       projectName: ctx.projectName,
       syncFixtureToContainer: _createFixtureSyncCallback(ctx.env, execCommand),
-      cleanup: ctx.cleanup,
+      cleanup: coordinatedCleanup,
     };
   } catch (error: unknown) {
-    await ctx.releasePortReservation().catch(() => {});
-    await ctx.cleanup().catch(() => {});
+    await coordinatedCleanup().catch(() => {});
     throw error;
   }
 }

@@ -19,6 +19,7 @@ import { z } from "zod";
 import { EVAL_CWD } from "../barePi/barePi.ts";
 import {
   buildColimaCgroupCommand,
+  createBoundaryFaultError,
   detectActiveDockerContext,
   execColimaCgroupCommand,
   resolveCgroupBackend,
@@ -126,12 +127,46 @@ export type WorkerExitSignal =
   | "SIGHUP"
   | "SIGABRT";
 
-/** Handle returned by `execInWorkerCgroup` exposing process completion. */
+/** Handle returned by `execInWorkerCgroup` exposing unified launch/cancel control. */
 export type WorkerExecHandle = {
   exitPromise: Promise<{
     exitCode: number | null;
     signal: WorkerExitSignal | null;
   }>;
+  cancelLaunch?: () => Promise<void>;
+  waitLaunchSettled?: () => Promise<void>;
+};
+
+/** Spawned child process interface used by `startGatedWorkerLifecycle`. */
+export type GatedWorkerSpawnHandle = {
+  stdout: NodeJS.ReadableStream;
+  stderr: NodeJS.ReadableStream;
+  stdin: NodeJS.WritableStream;
+  kill: (signal: NodeJS.Signals) => void;
+  onceError: (cb: (error: Error) => void) => void;
+  onceClose: (
+    cb: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ) => void;
+};
+
+/** Injectable low-level operations for the unified gated worker launch lifecycle. */
+export type GatedWorkerLifecycleOps = {
+  createGateFifo: (containerId: string, gateFifoPath: string) => Promise<void>;
+  spawnGatedChild: (
+    options: Readonly<BuildWorkerExecArgvOptions>,
+  ) => GatedWorkerSpawnHandle;
+  attachWorkerPid: (
+    options: Readonly<{
+      containerId: string;
+      cgroupName: string;
+      pid: string;
+    }>,
+  ) => Promise<void>;
+  openGateFifo: (
+    options: Readonly<{ containerId: string; gateFifoPath: string }>,
+  ) => Promise<void>;
+  killGatedWorkerPid: (containerId: string, pid: string) => Promise<void>;
+  unlinkGateFifo: (containerId: string, gateFifoPath: string) => Promise<void>;
 };
 
 /** Result of attempting to kill and verify empty a worker cgroup. */
@@ -331,6 +366,32 @@ export function buildWorkerAppWritePreflightArgv(
   ];
 }
 
+/** Runs one `docker` command and maps failures to sanitized boundary faults. */
+async function _execDockerSafe(
+  argv: readonly string[],
+  resourceId: string,
+  retryHint: string,
+): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync("docker", [...argv]);
+    return stdout;
+  } catch (error: unknown) {
+    const exitCode =
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof (error as { code?: unknown }).code === "number"
+        ? (error as { code: number }).code
+        : undefined;
+    throw createBoundaryFaultError({
+      faultCode: "process_error",
+      resourceId,
+      retryHint,
+      exitCode,
+    });
+  }
+}
+
 /**
  * Verifies that worker UID `10001:10001` can create, write, and delete a
  * disposable file inside `/app` of `containerId` before scored dispatch.
@@ -341,9 +402,10 @@ export async function verifyWorkerAppWritable(
   containerId: string,
 ): Promise<void> {
   const probeFileName = `.magpie-preflight-${randomBytes(8).toString("hex")}`;
-  await execFileAsync(
-    "docker",
+  await _execDockerSafe(
     buildWorkerAppWritePreflightArgv(containerId, probeFileName),
+    "docker:app-preflight",
+    "Ensure task container /app is writable by UID 10001 and retry.",
   );
 }
 
@@ -525,7 +587,7 @@ export function buildWorkerExecArgv(
     "PATH=/usr/bin:/bin",
     "/bin/sh",
     "-c",
-    'printf "__MAGPIE_WORKER_PID__%d\\n" "$$" >&2; read _ < "$1"; shift; exec /usr/bin/env -i "$@"',
+    'printf "__MAGPIE_WORKER_PID__%d\\n" "$$" >&2; read gate < "$1" || exit 125; [ "$gate" = "go" ] || exit 125; shift; exec /usr/bin/env -i "$@"',
     "magpie-worker-gate",
     options.gateFifoPath,
     ...envAssignments,
@@ -1128,12 +1190,11 @@ async function _inspectLiveContainer(
   containerId: string,
 ): Promise<ContainerInspection> {
   _assertValidContainerId(containerId);
-  const { stdout } = await execFileAsync("docker", [
-    "inspect",
-    "--format",
-    "{{json .}}",
-    containerId,
-  ]);
+  const stdout = await _execDockerSafe(
+    ["inspect", "--format", "{{json .}}", containerId],
+    "docker:container-inspect",
+    "Verify Docker daemon and target container availability, then retry.",
+  );
   const raw = DOCKER_INSPECT_RAW_SCHEMA.parse(JSON.parse(stdout));
   return {
     id: raw.Id,
@@ -1159,11 +1220,11 @@ async function _execDockerControl(
   containerId: string,
   args: readonly string[],
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
-    "docker",
+  return _execDockerSafe(
     buildDockerControlArgv(containerId, args),
+    "docker:control",
+    "Verify Docker container cgroup control access and retry.",
   );
-  return stdout;
 }
 
 /** Polls worker `cgroup.procs` until empty or deadline expires. */
@@ -1204,12 +1265,11 @@ async function _runColimaCgroupOp(options: {
   );
 }
 
-/** Places a gated worker PID into its worker cgroup and releases the gate FIFO. */
-async function _placeWorkerAndReleaseGate(options: {
+/** Attaches a gated worker PID to its worker cgroup without opening its gate. */
+async function _attachWorkerPidToCgroup(options: {
   containerId: string;
   cgroupName: string;
   pid: string;
-  gateFifoPath: string;
 }): Promise<void> {
   const dockerContext = await detectActiveDockerContext();
   if (resolveCgroupBackend({ dockerContext }) === "colima-host") {
@@ -1220,22 +1280,28 @@ async function _placeWorkerAndReleaseGate(options: {
       dockerContext,
       containerPid: options.pid,
     });
-    await _execDockerControl(options.containerId, [
-      "sh",
-      "-c",
-      'printf "go\\n" > "$1" && rm -f "$1"',
-      "magpie-gate-go",
-      options.gateFifoPath,
-    ]);
     return;
   }
   await _execDockerControl(options.containerId, [
     "sh",
     "-c",
-    'printf "%s\\n" "$2" > "$1/cgroup.procs" && printf "go\\n" > "$3" && rm -f "$3"',
+    'printf "%s\\n" "$2" > "$1/cgroup.procs"',
     "magpie-cgroup-attach",
     `/sys/fs/cgroup/${options.cgroupName}`,
     options.pid,
+  ]);
+}
+
+/** Releases a gated worker FIFO by writing `"go"` and unlinking the FIFO. */
+async function _openWorkerGateFifo(options: {
+  containerId: string;
+  gateFifoPath: string;
+}): Promise<void> {
+  await _execDockerControl(options.containerId, [
+    "sh",
+    "-c",
+    'printf "go\\n" > "$1" && rm -f "$1"',
+    "magpie-gate-go",
     options.gateFifoPath,
   ]);
 }
@@ -1263,18 +1329,86 @@ function _attachStdoutLineReader(
   };
 }
 
-/** Watches gated worker stderr for its PID and moves it into root-owned cgroup. */
-function _attachWorkerCgroupGate(options: {
-  stderr: NodeJS.ReadableStream;
-  containerId: string;
-  cgroupName: string;
+type GatedLifecycleState = {
+  cancelled: boolean;
+  workerPid?: string;
+  child?: GatedWorkerSpawnHandle;
+  placementPromise?: Promise<void>;
+  cancelPromise?: Promise<void>;
+};
+
+/** Kills any gated worker PID, unlinks its FIFO, and kills the local child. */
+async function _cleanupCancelledOrFailedLaunch(
+  state: GatedLifecycleState,
+  ops: Readonly<GatedWorkerLifecycleOps>,
+  containerId: string,
+  gateFifoPath: string,
+): Promise<void> {
+  const tasks: Array<Promise<unknown>> = [
+    ops.unlinkGateFifo(containerId, gateFifoPath).catch(() => {}),
+  ];
+  if (state.workerPid !== undefined) {
+    tasks.push(
+      ops.killGatedWorkerPid(containerId, state.workerPid).catch(() => {}),
+    );
+  }
+  await Promise.allSettled(tasks);
+  state.child?.kill("SIGKILL");
+}
+
+/** Places a gated PID into its cgroup and opens the gate only if uncancelled. */
+async function _runWorkerPlacement(options: {
+  state: GatedLifecycleState;
+  ops: Readonly<GatedWorkerLifecycleOps>;
+  execOptions: Readonly<WorkerExecOptions>;
   gateFifoPath: string;
-  onAttachError: (pid: string) => void;
+  pid: string;
+}): Promise<void> {
+  const { state, ops, execOptions, gateFifoPath, pid } = options;
+  const cleanup = (): Promise<void> => {
+    return _cleanupCancelledOrFailedLaunch(
+      state,
+      ops,
+      execOptions.containerId,
+      gateFifoPath,
+    );
+  };
+  state.workerPid = pid;
+  if (state.cancelled) {
+    await cleanup();
+    return;
+  }
+  try {
+    await ops.attachWorkerPid({
+      containerId: execOptions.containerId,
+      cgroupName: execOptions.cgroupName,
+      pid,
+    });
+    if (state.cancelled) {
+      await cleanup();
+      return;
+    }
+    await ops.openGateFifo({
+      containerId: execOptions.containerId,
+      gateFifoPath,
+    });
+  } catch {
+    await cleanup();
+  }
+}
+
+/** Watches gated stderr for worker PID and starts unified placement. */
+function _watchGatedWorkerStderr(options: {
+  stderr: NodeJS.ReadableStream;
+  state: GatedLifecycleState;
+  ops: Readonly<GatedWorkerLifecycleOps>;
+  execOptions: Readonly<WorkerExecOptions>;
+  gateFifoPath: string;
 }): void {
-  let attached = false;
+  let pidSeen = false;
   let buf = "";
   options.stderr.on("data", (chunk: Buffer) => {
-    if (attached) {
+    if (pidSeen) {
       return;
     }
     buf += chunk.toString("utf8");
@@ -1282,115 +1416,187 @@ function _attachWorkerCgroupGate(options: {
     if (pid === undefined) {
       return;
     }
-    attached = true;
-    void _placeWorkerAndReleaseGate({
-      containerId: options.containerId,
-      cgroupName: options.cgroupName,
-      pid,
+    pidSeen = true;
+    options.state.placementPromise = _runWorkerPlacement({
+      state: options.state,
+      ops: options.ops,
+      execOptions: options.execOptions,
       gateFifoPath: options.gateFifoPath,
-    }).catch(() => {
-      options.onAttachError(pid);
+      pid,
     });
   });
 }
 
-type CleanupFailedGateAttachOptions = {
-  containerId: string;
-  pid: string;
+/** Spawns the gated child, wires stdout/stderr/stdin, and awaits child close. */
+function _spawnAndTrackGatedChild(options: {
+  state: GatedLifecycleState;
+  ops: Readonly<GatedWorkerLifecycleOps>;
+  execOptions: Readonly<WorkerExecOptions>;
   gateFifoPath: string;
-  killLocalChild: () => void;
-};
-
-/** Kills a gated worker as UID 10001 and unlinks its root-owned gate FIFO. */
-function _cleanupFailedGateAttach(
-  options: Readonly<CleanupFailedGateAttachOptions>,
-): void {
-  void Promise.allSettled([
-    execFileAsync(
-      "docker",
-      buildAttachErrorWorkerKillArgv(options.containerId, options.pid),
-    ),
-    execFileAsync(
-      "docker",
-      buildAttachErrorFifoCleanupArgv(
-        options.containerId,
-        options.gateFifoPath,
-      ),
-    ),
-  ]).finally(() => {
-    options.killLocalChild();
+}): Promise<{ exitCode: number | null; signal: WorkerExitSignal | null }> {
+  const { state, ops, execOptions, gateFifoPath } = options;
+  const child = ops.spawnGatedChild({
+    containerId: execOptions.containerId,
+    cwd: execOptions.cwd,
+    env: execOptions.env,
+    gateFifoPath,
+    argv: execOptions.argv,
   });
-}
-
-/** Awaits exit or spawn error of a child process and flushes buffered stdout. */
-function _awaitWorkerChildExit(
-  child: ReturnType<typeof spawn>,
-  flushStdout: () => void,
-): Promise<{ exitCode: number | null; signal: WorkerExitSignal | null }> {
+  state.child = child;
+  const flushStdout = _attachStdoutLineReader(
+    child.stdout,
+    execOptions.onStdoutLine,
+  );
+  _watchGatedWorkerStderr({
+    stderr: child.stderr,
+    state,
+    ops,
+    execOptions,
+    gateFifoPath,
+  });
+  child.stdin.on("error", () => {});
+  child.stdin.end(Buffer.from(execOptions.input));
   return new Promise((resolvePromise, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) => {
+    child.onceError(reject);
+    child.onceClose((code, signal) => {
       flushStdout();
       resolvePromise({ exitCode: code, signal: _normalizeSignal(signal) });
     });
   });
 }
 
-/** Runs the gated `docker exec` child and awaits completion or spawn error. */
-function _spawnGatedWorkerProcess(
-  options: Readonly<WorkerExecOptions>,
-  gateFifoPath: string,
-): Promise<{ exitCode: number | null; signal: WorkerExitSignal | null }> {
-  const child = spawn(
-    "docker",
-    buildWorkerExecArgv({
-      containerId: options.containerId,
-      cwd: options.cwd,
-      env: options.env,
-      gateFifoPath,
-      argv: options.argv,
-    }),
-    { stdio: ["pipe", "pipe", "pipe"] },
-  );
-  const flushStdout = _attachStdoutLineReader(
-    child.stdout,
-    options.onStdoutLine,
-  );
-  _attachWorkerCgroupGate({
-    stderr: child.stderr,
-    containerId: options.containerId,
-    cgroupName: options.cgroupName,
-    gateFifoPath,
-    onAttachError: (pid) => {
-      _cleanupFailedGateAttach({
-        containerId: options.containerId,
-        pid,
-        gateFifoPath,
-        killLocalChild: () => {
-          child.kill("SIGKILL");
-        },
-      });
+/** Default production Docker/Colima operations for `startGatedWorkerLifecycle`. */
+function _createDefaultGatedWorkerOps(): GatedWorkerLifecycleOps {
+  return {
+    createGateFifo: async (containerId, gateFifoPath) => {
+      await _execDockerControl(
+        containerId,
+        buildGateFifoCreateArgs(gateFifoPath),
+      );
     },
+    spawnGatedChild: (argvOptions) => {
+      const child = spawn("docker", buildWorkerExecArgv(argvOptions), {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      return {
+        stdout: child.stdout,
+        stderr: child.stderr,
+        stdin: child.stdin,
+        kill: (signal) => {
+          child.kill(signal);
+        },
+        onceError: (cb) => {
+          child.once("error", cb);
+        },
+        onceClose: (cb) => {
+          child.once("close", cb);
+        },
+      };
+    },
+    attachWorkerPid: _attachWorkerPidToCgroup,
+    openGateFifo: _openWorkerGateFifo,
+    killGatedWorkerPid: async (containerId, pid) => {
+      await _execDockerSafe(
+        buildAttachErrorWorkerKillArgv(containerId, pid),
+        "docker:gate-kill",
+        "Verify Docker container availability and retry.",
+      );
+    },
+    unlinkGateFifo: async (containerId, gateFifoPath) => {
+      await _execDockerSafe(
+        buildAttachErrorFifoCleanupArgv(containerId, gateFifoPath),
+        "docker:gate-cleanup",
+        "Verify Docker container availability and retry.",
+      );
+    },
+  };
+}
+
+/** Builds `cancelLaunch` and `waitLaunchSettled` joining all continuations. */
+function _createGatedLifecycleControls(input: {
+  state: GatedLifecycleState;
+  ops: Readonly<GatedWorkerLifecycleOps>;
+  containerId: string;
+  gateFifoPath: string;
+  fifoPromise: Promise<void>;
+}): Pick<WorkerExecHandle, "cancelLaunch" | "waitLaunchSettled"> {
+  const { state, ops, containerId, gateFifoPath, fifoPromise } = input;
+  return {
+    cancelLaunch: () => {
+      if (state.cancelPromise === undefined) {
+        state.cancelled = true;
+        state.cancelPromise = (async () => {
+          await fifoPromise.catch(() => {});
+          await state.placementPromise?.catch(() => {});
+          await _cleanupCancelledOrFailedLaunch(
+            state,
+            ops,
+            containerId,
+            gateFifoPath,
+          );
+          await state.placementPromise?.catch(() => {});
+        })();
+      }
+      return state.cancelPromise;
+    },
+    waitLaunchSettled: async () => {
+      await fifoPromise.catch(() => {});
+      await state.placementPromise?.catch(() => {});
+      await state.cancelPromise?.catch(() => {});
+    },
+  };
+}
+
+/**
+ * Unifies FIFO setup, gated worker spawn, cgroup attachment, gate open, and
+ * cancellation into one lifecycle. Prevents a cancelled launch from spawning
+ * or opening its gate and joins every pending placement continuation before
+ * cancellation or shutdown settles.
+ *
+ * @param options Worker exec contract.
+ * @param ops Optional injectable lifecycle operations (defaults to live Docker).
+ * @returns `WorkerExecHandle` with `exitPromise`, `cancelLaunch`, and `waitLaunchSettled`.
+ */
+export function startGatedWorkerLifecycle(
+  options: Readonly<WorkerExecOptions>,
+  ops: Readonly<GatedWorkerLifecycleOps> = _createDefaultGatedWorkerOps(),
+): WorkerExecHandle {
+  _assertValidContainerId(options.containerId);
+  _assertValidCgroupName(options.cgroupName);
+  const gateFifoPath = `${GATE_FIFO_DIR}/gate-${randomBytes(8).toString("hex")}`;
+  const state: GatedLifecycleState = { cancelled: false };
+  const fifoPromise = ops.createGateFifo(options.containerId, gateFifoPath);
+  const exitPromise = fifoPromise.then(async () => {
+    if (state.cancelled) {
+      await ops
+        .unlinkGateFifo(options.containerId, gateFifoPath)
+        .catch(() => {});
+      return { exitCode: null, signal: "SIGKILL" as const };
+    }
+    return _spawnAndTrackGatedChild({
+      state,
+      ops,
+      execOptions: options,
+      gateFifoPath,
+    });
   });
-  child.stdin.on("error", () => {});
-  child.stdin.end(Buffer.from(options.input));
-  return _awaitWorkerChildExit(child, flushStdout);
+  return {
+    exitPromise,
+    ..._createGatedLifecycleControls({
+      state,
+      ops,
+      containerId: options.containerId,
+      gateFifoPath,
+      fifoPromise,
+    }),
+  };
 }
 
 /** Spawns the unprivileged worker gated on root-owned cgroup placement. */
 function _execLiveWorker(
   options: Readonly<WorkerExecOptions>,
 ): WorkerExecHandle {
-  _assertValidContainerId(options.containerId);
-  _assertValidCgroupName(options.cgroupName);
-  const gateFifoPath = `${GATE_FIFO_DIR}/gate-${randomBytes(8).toString("hex")}`;
-  const exitPromise = _execDockerControl(
-    options.containerId,
-    buildGateFifoCreateArgs(gateFifoPath),
-  ).then(() => {
-    return _spawnGatedWorkerProcess(options, gateFifoPath);
-  });
-  return { exitPromise };
+  return startGatedWorkerLifecycle(options);
 }
 
 /** Verifies root owns the delegated worker cgroup and UID 10001 cannot write it. */

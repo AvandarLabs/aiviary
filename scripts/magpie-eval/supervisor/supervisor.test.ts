@@ -18,7 +18,12 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EXECUTION_SCHEMA } from "../evidence/schemas.ts";
 import { buildSchedule } from "../schedule/schedule.ts";
-import { buildColimaCgroupCommand, resolveCgroupBackend } from "./cgroup.ts";
+import {
+  buildColimaCgroupCommand,
+  execColimaCgroupCommand,
+  resolveCgroupBackend,
+  resolveFullContainerId,
+} from "./cgroup.ts";
 import {
   assertContainerIsolation,
   buildAttachErrorFifoCleanupArgv,
@@ -39,11 +44,14 @@ import {
   resolveDockerHost,
   resolveDockerMountTempRoot,
   resolveUvPythonInstallDir,
+  startGatedWorkerLifecycle,
   SUPERVISOR_UID_GID,
   WORKER_UID_GID,
 } from "./docker.ts";
 import type {
   ContainerInspection,
+  GatedWorkerLifecycleOps,
+  GatedWorkerSpawnHandle,
   SupervisorDockerDriver,
   WorkerExecHandle,
 } from "./docker.ts";
@@ -180,15 +188,24 @@ function _makeFakeResidencyClient(initiallyLoaded: boolean): {
 } {
   let loaded = initiallyLoaded;
   let warms = 0;
+  const pinnedDigest =
+    "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0";
   return {
     client: {
       listTags: async () => {
-        return ["inkling-2-mini-128k:latest"];
+        return [{ name: "inkling-2-mini-128k:latest", digest: pinnedDigest }];
       },
       listRunning: async () => {
         return loaded
-          ? ["inkling-2-mini-128k:latest", "other-model:latest"]
-          : ["other-model:latest"];
+          ? [
+              {
+                name: "inkling-2-mini-128k:latest",
+                digest: pinnedDigest,
+                contextLength: 131072,
+              },
+              { name: "other-model:latest" },
+            ]
+          : [{ name: "other-model:latest" }];
       },
       warmModel: async () => {
         warms += 1;
@@ -506,14 +523,22 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
       client: residency.client,
       previouslyWarm: false,
     });
-    expect(warm1).toEqual({ warmState: "warm", reloaded: false });
+    expect(warm1).toMatchObject({
+      warmState: "warm",
+      reloaded: false,
+      activeContext: 131072,
+    });
     expect(residency.warmCalls()).toBe(1);
     residency.setLoaded(false);
     const warm2 = await ensureModelResidency({
       client: residency.client,
       previouslyWarm: true,
     });
-    expect(warm2).toEqual({ warmState: "reloaded", reloaded: true });
+    expect(warm2).toMatchObject({
+      warmState: "reloaded",
+      reloaded: true,
+      activeContext: 131072,
+    });
     expect(residency.warmCalls()).toBe(2);
 
     // 3. Exit 1 ms before deadline (299999 ms) with normal stop + detached cleanup + late signal.
@@ -1165,13 +1190,25 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
     });
 
     let loaded = false;
+    const pinnedModelDigest =
+      "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0";
     const slowWarmClient: OllamaResidencyClient = {
       listTags: async () => {
         fake.advanceMs(5_000);
-        return ["inkling-2-mini-128k:latest"];
+        return [
+          { name: "inkling-2-mini-128k:latest", digest: pinnedModelDigest },
+        ];
       },
       listRunning: async () => {
-        return loaded ? ["inkling-2-mini-128k:latest"] : [];
+        return loaded
+          ? [
+              {
+                name: "inkling-2-mini-128k:latest",
+                digest: pinnedModelDigest,
+                contextLength: 131072,
+              },
+            ]
+          : [];
       },
       warmModel: async () => {
         fake.advanceMs(40_000);
@@ -1725,5 +1762,626 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
     expect(() => {
       buildWorkerAppWritePreflightArgv("bad;ctr", ".magpie-preflight-abc");
     }).toThrow(/container/i);
+  });
+
+  it("rejects same-name Ollama digest drift and active context drift before dispatch and after rewarm (I3)", async () => {
+    const slots = buildSchedule(COMMON_ID, { root: REPO_ROOT });
+    const slot = slots[0]!;
+    const pinnedDigest =
+      "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0";
+    const driftedDigest = `sha256:${"e".repeat(64)}`;
+    let tagsPayload: Record<string, unknown> = {
+      models: [{ name: "inkling-2-mini-128k:latest", digest: pinnedDigest }],
+    };
+    let psPayload: Record<string, unknown> = {
+      models: [
+        {
+          name: "inkling-2-mini-128k:latest",
+          digest: pinnedDigest,
+          context_length: 131072,
+        },
+      ],
+    };
+    let onWarm: (() => void) | undefined;
+    const fakeOllamaServer = await _startControllableUpstream((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.url === "/api/tags") {
+          res.end(JSON.stringify(tagsPayload));
+          return;
+        }
+        if (req.url === "/api/ps") {
+          res.end(JSON.stringify(psPayload));
+          return;
+        }
+        onWarm?.();
+        res.end(JSON.stringify({ id: "warm", choices: [] }));
+      });
+    });
+
+    let execCalls = 0;
+    const noopDriver: SupervisorDockerDriver = {
+      inspectContainer: async () => {
+        return _validContainerInspection();
+      },
+      verifyWorkerCgroup: async () => {},
+      execInWorkerCgroup: () => {
+        execCalls += 1;
+        return { exitPromise: Promise.resolve({ exitCode: 0, signal: null }) };
+      },
+      freezeWorkerCgroup: async () => {},
+      killWorkerCgroup: async () => {
+        return { confirmed: true };
+      },
+      unfreezeWorkerCgroup: async () => {},
+    };
+    const lockPath = join(tempRoot, "machine-i3-drift.lock");
+    try {
+      // 1. Same-name tag with drifted digest in /api/tags must reject before worker exec.
+      tagsPayload = {
+        models: [{ name: "inkling-2-mini-128k:latest", digest: driftedDigest }],
+      };
+      await expect(
+        runSlot({
+          slot,
+          containerId: "ctr-i3-tag-drift",
+          input: Buffer.from("Reply OK.", "utf8"),
+          startNs: process.hrtime.bigint(),
+          upstream: fakeOllamaServer.url,
+          driver: noopDriver,
+          lockPath,
+          skipBaselineVerify: true,
+        }),
+      ).rejects.toThrow(/digest/i);
+      expect(execCalls).toBe(0);
+
+      // 2. Installed digest matches, but loaded /api/ps has wrong active context (32768 vs 131072).
+      tagsPayload = {
+        models: [{ name: "inkling-2-mini-128k:latest", digest: pinnedDigest }],
+      };
+      psPayload = {
+        models: [
+          {
+            name: "inkling-2-mini-128k:latest",
+            digest: pinnedDigest,
+            context_length: 32768,
+          },
+        ],
+      };
+      await expect(
+        runSlot({
+          slot,
+          containerId: "ctr-i3-ctx-drift",
+          input: Buffer.from("Reply OK.", "utf8"),
+          startNs: process.hrtime.bigint(),
+          upstream: fakeOllamaServer.url,
+          driver: noopDriver,
+          lockPath,
+          skipBaselineVerify: true,
+        }),
+      ).rejects.toThrow(/context/i);
+      expect(execCalls).toBe(0);
+
+      // 3. Cold model rewarmed into wrong context or wrong loaded digest must reject before exec.
+      psPayload = { models: [] };
+      onWarm = () => {
+        psPayload = {
+          models: [
+            {
+              name: "inkling-2-mini-128k:latest",
+              digest: driftedDigest,
+              context_length: 131072,
+            },
+          ],
+        };
+      };
+      await expect(
+        runSlot({
+          slot,
+          containerId: "ctr-i3-rewarm-drift",
+          input: Buffer.from("Reply OK.", "utf8"),
+          startNs: process.hrtime.bigint(),
+          upstream: fakeOllamaServer.url,
+          driver: noopDriver,
+          lockPath,
+          skipBaselineVerify: true,
+        }),
+      ).rejects.toThrow(/digest/i);
+      expect(execCalls).toBe(0);
+
+      // 4. Cold model rewarmed into wrong active context (65536) must also reject before exec.
+      psPayload = { models: [] };
+      onWarm = () => {
+        psPayload = {
+          models: [
+            {
+              name: "inkling-2-mini-128k:latest",
+              digest: pinnedDigest,
+              context_length: 65536,
+            },
+          ],
+        };
+      };
+      await expect(
+        runSlot({
+          slot,
+          containerId: "ctr-i3-rewarm-ctx",
+          input: Buffer.from("Reply OK.", "utf8"),
+          startNs: process.hrtime.bigint(),
+          upstream: fakeOllamaServer.url,
+          driver: noopDriver,
+          lockPath,
+          skipBaselineVerify: true,
+        }),
+      ).rejects.toThrow(/context/i);
+      expect(execCalls).toBe(0);
+    } finally {
+      await fakeOllamaServer.close();
+    }
+  });
+
+  it("never clamps an overdue exit with a delayed timer to in-budget and rejects already-expired dispatches without launching worker (I10)", async () => {
+    const slots = buildSchedule(COMMON_ID, { root: REPO_ROOT });
+    const slot = slots[0]!;
+    const budgetMs = slot.agentSeconds * 1000;
+    const residency = _makeFakeResidencyClient(true);
+    const lockPath = join(tempRoot, "machine-i10-deadline.lock");
+    const upstream = await _startControllableUpstream((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}\n\ndata: [DONE]\n\n',
+        );
+      });
+    });
+
+    // Fake clock whose timer NEVER fires automatically on manual clock jump (simulating delayed event loop timer).
+    let nowNs = 10_000_000_000n;
+    const delayedClock: MonotonicClock = {
+      nowNs: () => {
+        return nowNs;
+      },
+      setTimer: () => {
+        return { cancel: () => {} };
+      },
+    };
+
+    try {
+      // 1. Overdue exit observed 250 ms past deadline before timer callback fires.
+      const overdueDriver: SupervisorDockerDriver = {
+        inspectContainer: async () => {
+          return _validContainerInspection();
+        },
+        verifyWorkerCgroup: async () => {},
+        execInWorkerCgroup: ({ relayUrl, onStdoutLine }) => {
+          const exitPromise = fetch(`${relayUrl!.origin}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: _syntheticChatBody(),
+          }).then(async (r) => {
+            await r.text();
+            onStdoutLine(JSON.stringify({ type: "agent_start" }));
+            onStdoutLine(JSON.stringify({ type: "turn_start" }));
+            onStdoutLine(
+              JSON.stringify({
+                type: "message_end",
+                message: {
+                  role: "assistant",
+                  timestamp: 8001,
+                  stopReason: "stop",
+                  content: [],
+                  usage: {
+                    input: 12,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                    output: 4,
+                  },
+                },
+              }),
+            );
+            onStdoutLine(
+              JSON.stringify({
+                type: "agent_end",
+                messages: [{ role: "assistant" }],
+                willRetry: false,
+              }),
+            );
+            // Advance clock 250ms PAST deadline without firing the delayed timer!
+            nowNs += BigInt(budgetMs + 250) * 1_000_000n;
+            return { exitCode: 0, signal: null };
+          });
+          return { exitPromise };
+        },
+        freezeWorkerCgroup: async () => {},
+        killWorkerCgroup: async () => {
+          return { confirmed: true };
+        },
+        unfreezeWorkerCgroup: async () => {},
+      };
+      const overdueResult = await runSlot({
+        slot,
+        containerId: "ctr-i10-overdue",
+        input: Buffer.from("Reply OK.", "utf8"),
+        startNs: nowNs,
+        upstream: upstream.url,
+        driver: overdueDriver,
+        clock: delayedClock,
+        lockPath,
+        ollamaClient: residency.client,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+      expect(overdueResult.execution.supervisorTimeout).toBe(true);
+      expect(overdueResult.execution.terminalReason).toBe("supervisor_timeout");
+      expect(overdueResult.elapsedMs).toBeGreaterThan(budgetMs);
+      expect(overdueResult.elapsedMs).toBe(budgetMs + 250);
+
+      // 2. Already-expired dispatch (startNs already past budget before entry) must NOT spawn worker.
+      let expiredExecCalls = 0;
+      const expiredDriver: SupervisorDockerDriver = {
+        ...overdueDriver,
+        execInWorkerCgroup: () => {
+          expiredExecCalls += 1;
+          return {
+            exitPromise: Promise.resolve({ exitCode: 0, signal: null }),
+          };
+        },
+      };
+      const expiredStartNs = nowNs;
+      nowNs += BigInt(budgetMs + 500) * 1_000_000n;
+      const expiredResult = await runSlot({
+        slot,
+        containerId: "ctr-i10-expired",
+        input: Buffer.from("Reply OK.", "utf8"),
+        startNs: expiredStartNs,
+        upstream: upstream.url,
+        driver: expiredDriver,
+        clock: delayedClock,
+        lockPath,
+        ollamaClient: residency.client,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+      expect(expiredExecCalls).toBe(0);
+      expect(expiredResult.execution.supervisorTimeout).toBe(true);
+      expect(expiredResult.elapsedMs).toBeGreaterThan(budgetMs);
+      expect(expiredResult.stopConfirmed).toBe(true);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it("unifies worker FIFO setup, spawn, cgroup attach, gate open, and cancellation across preflight, FIFO creation, and attachment (I8)", async () => {
+    const { PassThrough } = await import("node:stream");
+
+    // 1. Cancellation during FIFO creation prevents worker spawn and gate open, unlinks FIFO, and joins before settling.
+    let releaseFifo!: () => void;
+    const fifoGate = new Promise<void>((resolvePromise) => {
+      releaseFifo = resolvePromise;
+    });
+    let fifoSpawned = false;
+    let fifoGateOpened = false;
+    let fifoUnlinked = false;
+    const fifoOps: GatedWorkerLifecycleOps = {
+      createGateFifo: async () => {
+        await fifoGate;
+      },
+      spawnGatedChild: () => {
+        fifoSpawned = true;
+        throw new Error("spawnGatedChild must not run after cancel");
+      },
+      attachWorkerPid: async () => {
+        throw new Error("attachWorkerPid must not run after cancel");
+      },
+      openGateFifo: async () => {
+        fifoGateOpened = true;
+      },
+      killGatedWorkerPid: async () => {},
+      unlinkGateFifo: async () => {
+        fifoUnlinked = true;
+      },
+    };
+    const fifoHandle = startGatedWorkerLifecycle(
+      {
+        containerId: "ctr-i8-fifo",
+        cgroupName: "magpie-worker",
+        argv: ["/opt/m2/bin/node", "/opt/m2/workspace/app.ts"],
+        env: { TZ: "UTC" },
+        cwd: "/app",
+        input: Buffer.from("Reply OK.", "utf8"),
+        onStdoutLine: () => {},
+      },
+      fifoOps,
+    );
+    let fifoCancelSettled = false;
+    const fifoCancelPromise = fifoHandle.cancelLaunch!().then(() => {
+      fifoCancelSettled = true;
+    });
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    // Cancel must NOT settle before in-flight FIFO setup finishes.
+    expect(fifoCancelSettled).toBe(false);
+    releaseFifo();
+    await fifoCancelPromise;
+    expect(fifoCancelSettled).toBe(true);
+    const fifoExit = await fifoHandle.exitPromise;
+    expect(fifoExit).toEqual({ exitCode: null, signal: "SIGKILL" });
+    expect(fifoSpawned).toBe(false);
+    expect(fifoGateOpened).toBe(false);
+    expect(fifoUnlinked).toBe(true);
+
+    // 2. Cancellation during cgroup attachment prevents opening gate, kills worker PID, unlinks FIFO, and joins attachment before settling.
+    let attachStarted!: () => void;
+    const attachStartedPromise = new Promise<void>((resolvePromise) => {
+      attachStarted = resolvePromise;
+    });
+    let releaseAttach!: () => void;
+    const attachGate = new Promise<void>((resolvePromise) => {
+      releaseAttach = resolvePromise;
+    });
+    let attachGateOpened = false;
+    let killedWorkerPid = "";
+    let attachFifoUnlinked = false;
+    const attachEvents: string[] = [];
+    const stderrStream = new PassThrough();
+    const stdoutStream = new PassThrough();
+    const stdinStream = new PassThrough();
+    let closeCb:
+      | ((code: number | null, signal: NodeJS.Signals | null) => void)
+      | undefined;
+    const fakeChild: GatedWorkerSpawnHandle = {
+      stdout: stdoutStream,
+      stderr: stderrStream,
+      stdin: stdinStream,
+      kill: () => {
+        attachEvents.push("child-kill");
+        closeCb?.(null, "SIGKILL");
+      },
+      onceError: () => {},
+      onceClose: (cb) => {
+        closeCb = cb;
+      },
+    };
+    const attachOps: GatedWorkerLifecycleOps = {
+      createGateFifo: async () => {},
+      spawnGatedChild: () => {
+        queueMicrotask(() => {
+          stderrStream.write("__MAGPIE_WORKER_PID__4242\n");
+        });
+        return fakeChild;
+      },
+      attachWorkerPid: async ({ pid }) => {
+        attachEvents.push(`attach-start:${pid}`);
+        attachStarted();
+        await attachGate;
+        attachEvents.push(`attach-end:${pid}`);
+      },
+      openGateFifo: async () => {
+        attachGateOpened = true;
+        attachEvents.push("gate-open");
+      },
+      killGatedWorkerPid: async (_containerId, pid) => {
+        killedWorkerPid = pid;
+        attachEvents.push(`kill-pid:${pid}`);
+      },
+      unlinkGateFifo: async () => {
+        attachFifoUnlinked = true;
+        attachEvents.push("unlink-fifo");
+      },
+    };
+    const attachHandle = startGatedWorkerLifecycle(
+      {
+        containerId: "ctr-i8-attach",
+        cgroupName: "magpie-worker",
+        argv: ["/opt/m2/bin/node", "/opt/m2/workspace/app.ts"],
+        env: { TZ: "UTC" },
+        cwd: "/app",
+        input: Buffer.from("Reply OK.", "utf8"),
+        onStdoutLine: () => {},
+      },
+      attachOps,
+    );
+    await attachStartedPromise;
+    let attachCancelSettled = false;
+    const attachCancelPromise = attachHandle.cancelLaunch!().then(() => {
+      attachCancelSettled = true;
+    });
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    expect(attachCancelSettled).toBe(false);
+    releaseAttach();
+    await attachCancelPromise;
+    expect(attachCancelSettled).toBe(true);
+    expect(attachGateOpened).toBe(false);
+    expect(killedWorkerPid).toBe("4242");
+    expect(attachFifoUnlinked).toBe(true);
+    expect(attachEvents).not.toContain("gate-open");
+    expect(attachEvents.indexOf("attach-end:4242")).toBeGreaterThan(-1);
+
+    // 3. runSlot abort during preflight prevents execInWorkerCgroup, and stopSlot joins active launch before freezing cgroup.
+    const slots = buildSchedule(COMMON_ID, { root: REPO_ROOT });
+    const slot = slots[0]!;
+    const residency = _makeFakeResidencyClient(true);
+    const upstream = await _startControllableUpstream((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end("data: [DONE]\n\n");
+      });
+    });
+    try {
+      const preflightAbort = new AbortController();
+      let preflightExecs = 0;
+      const preflightRes = await runSlot({
+        slot,
+        containerId: "ctr-i8-preflight",
+        input: Buffer.from("Reply OK.", "utf8"),
+        startNs: process.hrtime.bigint(),
+        signal: preflightAbort.signal,
+        upstream: upstream.url,
+        lockPath: join(tempRoot, "i8-preflight.lock"),
+        ollamaClient: residency.client,
+        skipBaselineVerify: true,
+        driver: {
+          inspectContainer: async () => {
+            preflightAbort.abort(new Error("cancelled in preflight"));
+            return _validContainerInspection();
+          },
+          verifyWorkerCgroup: async () => {},
+          execInWorkerCgroup: () => {
+            preflightExecs += 1;
+            return {
+              exitPromise: Promise.resolve({ exitCode: 0, signal: null }),
+            };
+          },
+          freezeWorkerCgroup: async () => {},
+          killWorkerCgroup: async () => {
+            return { confirmed: true };
+          },
+          unfreezeWorkerCgroup: async () => {},
+        },
+      });
+      expect(preflightExecs).toBe(0);
+      expect(preflightRes.stopConfirmed).toBe(true);
+
+      // Verify stopSlot joins pending launch continuation BEFORE freezing cgroup!
+      const stopOrder: string[] = [];
+      let releaseCancelLaunch!: () => void;
+      const cancelLaunchGate = new Promise<void>((resolvePromise) => {
+        releaseCancelLaunch = resolvePromise;
+      });
+      let execStarted!: () => void;
+      const execStartedPromise = new Promise<void>((resolvePromise) => {
+        execStarted = resolvePromise;
+      });
+      let resolveExit!: (v: { exitCode: null; signal: "SIGKILL" }) => void;
+      const joinDriver: SupervisorDockerDriver = {
+        inspectContainer: async () => {
+          return _validContainerInspection();
+        },
+        verifyWorkerCgroup: async () => {},
+        execInWorkerCgroup: () => {
+          execStarted();
+          return {
+            exitPromise: new Promise((r) => {
+              resolveExit = r;
+            }),
+            cancelLaunch: async () => {
+              stopOrder.push("cancel-launch-start");
+              await cancelLaunchGate;
+              stopOrder.push("cancel-launch-end");
+            },
+            waitLaunchSettled: async () => {
+              await cancelLaunchGate;
+            },
+          };
+        },
+        freezeWorkerCgroup: async () => {
+          stopOrder.push("freeze");
+        },
+        killWorkerCgroup: async () => {
+          stopOrder.push("kill");
+          resolveExit({ exitCode: null, signal: "SIGKILL" });
+          return { confirmed: true };
+        },
+        unfreezeWorkerCgroup: async () => {
+          stopOrder.push("unfreeze");
+        },
+      };
+      const runningSlotPromise = runSlot({
+        slot,
+        containerId: "ctr-i8-join-stop",
+        input: Buffer.from("Reply OK.", "utf8"),
+        startNs: process.hrtime.bigint(),
+        upstream: upstream.url,
+        lockPath: join(tempRoot, "i8-join-stop.lock"),
+        ollamaClient: residency.client,
+        skipBaselineVerify: true,
+        driver: joinDriver,
+      });
+      await execStartedPromise;
+      const stopPromise = stopSlot("ctr-i8-join-stop", { driver: joinDriver });
+      await new Promise((r) => {
+        setTimeout(r, 15);
+      });
+      expect(stopOrder).toEqual(["cancel-launch-start"]);
+      releaseCancelLaunch();
+      await stopPromise;
+      await runningSlotPromise;
+      expect(stopOrder.indexOf("cancel-launch-end")).toBeLessThan(
+        stopOrder.indexOf("freeze"),
+      );
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it("maps Colima cgroup and docker inspect subprocess failures to typed faults without leaking raw stderr (I18)", async () => {
+    const binDir = join(tempRoot, "i18-cgroup-bin");
+    const sentinelColima = "SENTINEL_CGROUP_STDERR_SECRET_991";
+    const sentinelDocker = "SENTINEL_DOCKER_INSPECT_SECRET_992";
+    await mkdir(binDir, { recursive: true, mode: 0o700 });
+    const fakeColima = join(binDir, "colima");
+    await writeFile(
+      fakeColima,
+      `#!/bin/sh\necho "${sentinelColima}" >&2\nexit 23\n`,
+      { mode: 0o755 },
+    );
+    await chmod(fakeColima, 0o755);
+    const fakeDocker = join(binDir, "docker");
+    await writeFile(
+      fakeDocker,
+      `#!/bin/sh\necho "${sentinelDocker}" >&2\nexit 19\n`,
+      { mode: 0o755 },
+    );
+    await chmod(fakeDocker, 0o755);
+
+    const prevPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}:${prevPath ?? "/usr/bin:/bin"}`;
+    try {
+      const fullId = "f".repeat(64);
+      const freezeCmd = buildColimaCgroupCommand({
+        op: "freeze",
+        fullContainerId: fullId,
+        cgroupName: "magpie-worker",
+      });
+      let colimaErr: unknown;
+      try {
+        await execColimaCgroupCommand(freezeCmd);
+      } catch (error: unknown) {
+        colimaErr = error;
+      }
+      expect(colimaErr).toBeInstanceOf(Error);
+      const colimaMsg =
+        colimaErr instanceof Error ? colimaErr.message : String(colimaErr);
+      expect(colimaMsg).not.toContain(sentinelColima);
+      expect(colimaMsg).toMatch(/stop_unconfirmed|process_error/i);
+      expect(colimaMsg).toMatch(/cgroup:colima-freeze/i);
+      expect(colimaMsg).toMatch(/retry/i);
+
+      let dockerErr: unknown;
+      try {
+        await resolveFullContainerId("short-ctr-id");
+      } catch (error: unknown) {
+        dockerErr = error;
+      }
+      expect(dockerErr).toBeInstanceOf(Error);
+      const dockerMsg =
+        dockerErr instanceof Error ? dockerErr.message : String(dockerErr);
+      expect(dockerMsg).not.toContain(sentinelDocker);
+      expect(dockerMsg).toMatch(/process_error/i);
+      expect(dockerMsg).toMatch(/cgroup:container-inspect/i);
+      expect(dockerMsg).toMatch(/retry/i);
+    } finally {
+      if (prevPath === undefined) {
+        delete process.env["PATH"];
+      } else {
+        process.env["PATH"] = prevPath;
+      }
+    }
   });
 });

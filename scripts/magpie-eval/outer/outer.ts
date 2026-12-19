@@ -20,7 +20,8 @@ import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { EVAL_CWD } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
-import { sha256Hex } from "../baseline/baseline.ts";
+import { sha256Hex, verifyBaseline } from "../baseline/baseline.ts";
+import { createPinnedOllamaClient } from "../calibration/l2Controls.ts";
 import {
   ATTEMPT_SCHEMA,
   EVIDENCE_SCHEMA_VERSION,
@@ -43,16 +44,25 @@ import {
 } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
 import {
+  assertContainerIsolation,
   buildDefaultHostToolPath,
+  createDockerDriver,
   linkDockerComposePlugin,
   resolveDockerComposePluginPath,
   resolveDockerHost,
   resolveUvPythonInstallDir,
   SUPERVISOR_UID_GID,
   verifyWorkerAppWritable,
+  WORKER_CGROUP_NAME,
 } from "../supervisor/docker.ts";
-import { runSlot, stopSlot } from "../supervisor/supervisor.ts";
+import {
+  ensureModelResidency,
+  runSlot,
+  stopSlot,
+} from "../supervisor/supervisor.ts";
 import type {
+  ModelResidencyResult,
+  MonotonicClock,
   RunSlotOptions,
   RunSlotResult,
 } from "../supervisor/supervisor.ts";
@@ -87,11 +97,13 @@ export type OuterProcessInvocation = {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
+  signal?: AbortSignal;
 };
 
 /** Result of executing one native `uvx harbor` invocation. */
 export type OuterProcessResult = {
   exitCode: number | null;
+  signal?: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
 };
@@ -198,6 +210,8 @@ export type RunOuterOptions = {
       containerId: string;
       input: Buffer;
       startNs: bigint;
+      deadlineNs?: bigint;
+      signal?: AbortSignal;
     }>,
   ) => Promise<RunSlotResult>;
   cancelSlot?: (containerId: string) => Promise<void>;
@@ -207,6 +221,8 @@ export type RunOuterOptions = {
     containerId: string,
     bundleDir: string,
   ) => Promise<void>;
+  signal?: AbortSignal;
+  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
   runProcess?: OuterProcessRunner;
 };
 
@@ -329,9 +345,40 @@ const CONTROL_MSG_SCHEMA = z.discriminatedUnion("op", [
 ]);
 
 const TRIAL_RESULT_SCHEMA = z.looseObject({
-  id: z.string().optional(),
-  task_name: z.string().optional(),
-  trial_name: z.string().optional(),
+  id: z.string().min(1),
+  task_name: z.string().min(1),
+  trial_name: z.string().min(1),
+  finished_at: z.string().min(1),
+  config: z
+    .looseObject({
+      agent: z
+        .looseObject({
+          model_name: z.string().nullable().optional(),
+          kwargs: z
+            .looseObject({
+              arm: z.string().optional(),
+            })
+            .optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+  agent_info: z
+    .looseObject({
+      name: z.string().min(1),
+    })
+    .optional(),
+  agent_result: z
+    .looseObject({
+      metadata: z
+        .looseObject({
+          arm: z.string().optional(),
+        })
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
   verifier_result: z
     .looseObject({
       rewards: z.record(z.string(), z.number().finite()).nullable().optional(),
@@ -340,7 +387,7 @@ const TRIAL_RESULT_SCHEMA = z.looseObject({
     .optional(),
   exception_info: z
     .looseObject({
-      exception_type: z.string(),
+      exception_type: z.string().min(1),
     })
     .nullable()
     .optional(),
@@ -741,35 +788,70 @@ export function parseVerifierTestCounts(
   return _parseAnchoredPytestSummary(input.stdoutText ?? "");
 }
 
-/** Default native process runner spawning `uvx` without a shell. */
-function _spawnHarborProcess(
+const HARBOR_ABORT_KILL_GRACE_MS = 2_000 as const;
+
+/** Wires timeout and `AbortSignal` termination timers onto a Harbor child. */
+function _bindHarborChildTimers(
+  child: ReturnType<typeof spawn>,
+  signal?: AbortSignal,
+): () => void {
+  let abortKillTimer: NodeJS.Timeout | undefined;
+  const onAbort = (): void => {
+    child.kill("SIGTERM");
+    abortKillTimer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, HARBOR_ABORT_KILL_GRACE_MS);
+    abortKillTimer.unref();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    child.kill("SIGKILL");
+  }, DEFAULT_HARBOR_TIMEOUT_MS);
+  timer.unref();
+  return () => {
+    clearTimeout(timer);
+    if (abortKillTimer !== undefined) {
+      clearTimeout(abortKillTimer);
+    }
+    signal?.removeEventListener("abort", onAbort);
+  };
+}
+
+/**
+ * Default native Harbor process runner spawning `uvx` without a shell.
+ * Drains and discards stdout/stderr instead of accumulating unbounded buffers,
+ * and propagates `invocation.signal` with `SIGTERM` -> `SIGKILL` escalation.
+ *
+ * @param invocation Command, argv, cwd, env, and optional abort signal.
+ * @returns Process exit code/signal with empty drained stream fields.
+ */
+export function spawnHarborProcess(
   invocation: Readonly<OuterProcessInvocation>,
 ): Promise<OuterProcessResult> {
+  if (invocation.signal?.aborted === true) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: "SIGTERM",
+      stdout: "",
+      stderr: "",
+    });
+  }
   return new Promise((resolvePromise, reject) => {
-    let stdout = "";
-    let stderr = "";
     const child = spawn(invocation.command, invocation.argv, {
       cwd: invocation.cwd,
       env: invocation.env,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-    }, DEFAULT_HARBOR_TIMEOUT_MS);
-    timer.unref();
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
+    const cleanupTimers = _bindHarborChildTimers(child, invocation.signal);
+    child.stdout.resume();
+    child.stderr.resume();
     child.once("error", (error) => {
-      clearTimeout(timer);
+      cleanupTimers();
       reject(error);
     });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      resolvePromise({ exitCode: code, stdout, stderr });
+    child.once("close", (code, signal) => {
+      cleanupTimers();
+      resolvePromise({ exitCode: code, signal, stdout: "", stderr: "" });
     });
   });
 }
@@ -779,6 +861,7 @@ type OuterControlState = {
   setupDone: boolean;
   dispatched: boolean;
   nativeCancelled: boolean;
+  slotAbortController: AbortController;
   inFlightRun?: Promise<RunSlotResult | undefined>;
   slotResult?: RunSlotResult;
   replayInstallPromise?: Promise<boolean>;
@@ -789,8 +872,17 @@ type OuterControlOptions = {
   instructionBytes: Buffer;
   expectedStrippedSha256: string;
   verifierReplayBundleDir?: string;
+  clock?: Readonly<MonotonicClock>;
+  parentSignal?: AbortSignal;
+  prepareSlotBeforeRun?: (containerId: string) => Promise<void>;
   executeSlot: (
-    ctx: Readonly<{ containerId: string; input: Buffer; startNs: bigint }>,
+    ctx: Readonly<{
+      containerId: string;
+      input: Buffer;
+      startNs: bigint;
+      deadlineNs: bigint;
+      signal: AbortSignal;
+    }>,
   ) => Promise<RunSlotResult>;
   cancelSlot: (containerId: string) => Promise<void>;
   revokeRelay?: () => void;
@@ -801,14 +893,17 @@ type OuterControlOptions = {
   ) => Promise<void>;
 };
 
-/** Clamps adapter monotonic `startNs` safely against host `hrtime.bigint()`. */
-function _resolveSafeStartNs(rawStartNs: string): bigint {
-  const nowNs = process.hrtime.bigint();
+/** Parses adapter monotonic `startNs` without resetting stale starts to now. */
+function _resolveSafeStartNs(
+  rawStartNs: string,
+  clock?: Readonly<MonotonicClock>,
+): bigint {
+  const nowNs = clock !== undefined ? clock.nowNs() : process.hrtime.bigint();
   const parsed = BigInt(rawStartNs);
-  if (parsed <= nowNs && nowNs - parsed < 60_000_000_000n) {
-    return parsed;
+  if (parsed > nowNs) {
+    throw new Error("Outer startNs cannot be ahead of host monotonic clock.");
   }
-  return nowNs;
+  return parsed;
 }
 
 type ControlReply = {
@@ -877,17 +972,29 @@ async function _handleOuterRunOp(
   if (
     !state.setupDone ||
     state.dispatched ||
+    state.nativeCancelled ||
+    state.slotAbortController.signal.aborted ||
     state.containerId !== msg.containerId ||
     msg.instructionSha256 !== options.expectedStrippedSha256
   ) {
     return { accepted: false, reason: "dispatch_rejected" };
   }
+  let startNs: bigint;
+  try {
+    startNs = _resolveSafeStartNs(msg.startNs, options.clock);
+  } catch {
+    return { accepted: false, reason: "dispatch_rejected" };
+  }
+  const deadlineNs =
+    startNs + BigInt(options.slot.agentSeconds) * 1_000_000_000n;
   state.dispatched = true;
   const runPromise = options
     .executeSlot({
       containerId: msg.containerId,
       input: options.instructionBytes,
-      startNs: _resolveSafeStartNs(msg.startNs),
+      startNs,
+      deadlineNs,
+      signal: state.slotAbortController.signal,
     })
     .then((result) => {
       state.slotResult = result;
@@ -916,13 +1023,16 @@ async function _cancelTargetContainers(
   return outcomes.length > 0 && outcomes.every(Boolean);
 }
 
-/** Handles `"cancel"` by revoking relay, stopping container(s), awaiting drain. */
+/** Handles `"cancel"` by aborting preflight/run, revoking relay, stopping container(s), awaiting drain. */
 async function _handleOuterCancelOp(
   msg: Readonly<Extract<z.infer<typeof CONTROL_MSG_SCHEMA>, { op: "cancel" }>>,
   state: OuterControlState,
   options: Readonly<OuterControlOptions>,
 ): Promise<ControlReply> {
   state.nativeCancelled = true;
+  if (!state.slotAbortController.signal.aborted) {
+    state.slotAbortController.abort(new Error("Outer trial cancelled."));
+  }
   options.revokeRelay?.();
   const targetIds = [
     ...new Set(
@@ -958,6 +1068,33 @@ async function _handleOuterCancelOp(
     : { accepted: false, reason: "replay_install_failed" };
 }
 
+/** Handles `"setup"` by verifying `/app` writability and running pre-entry setup. */
+async function _handleOuterSetupOp(
+  msg: Readonly<Extract<z.infer<typeof CONTROL_MSG_SCHEMA>, { op: "setup" }>>,
+  state: OuterControlState,
+  options: Readonly<OuterControlOptions>,
+): Promise<ControlReply> {
+  if (state.setupDone) {
+    return { accepted: false, reason: "duplicate_setup" };
+  }
+  if (state.nativeCancelled || state.slotAbortController.signal.aborted) {
+    return { accepted: false, reason: "cancelled" };
+  }
+  try {
+    await options.verifyWorkerAppWritable?.(msg.containerId);
+  } catch {
+    return { accepted: false, reason: "app_not_writable" };
+  }
+  try {
+    await options.prepareSlotBeforeRun?.(msg.containerId);
+  } catch {
+    return { accepted: false, reason: "dispatch_rejected" };
+  }
+  state.setupDone = true;
+  state.containerId = msg.containerId;
+  return { accepted: true, status: "ready" };
+}
+
 /** Handles one validated message on the host-only outer control socket. */
 async function _handleOuterControlMsg(
   rawText: string,
@@ -982,17 +1119,7 @@ async function _handleOuterControlMsg(
   }
   const msg = parsed.data;
   if (msg.op === "setup") {
-    if (state.setupDone) {
-      return { accepted: false, reason: "duplicate_setup" };
-    }
-    try {
-      await options.verifyWorkerAppWritable?.(msg.containerId);
-    } catch {
-      return { accepted: false, reason: "app_not_writable" };
-    }
-    state.setupDone = true;
-    state.containerId = msg.containerId;
-    return { accepted: true, status: "ready" };
+    return _handleOuterSetupOp(msg, state, options);
   }
   if (msg.op === "cancel") {
     return _handleOuterCancelOp(msg, state, options);
@@ -1033,8 +1160,75 @@ type OuterControlHandle = {
   socketPath: string;
   token: string;
   getState: () => OuterControlState;
+  abortAndStop: () => Promise<void>;
   close: () => Promise<void>;
 };
+
+/** Links parent `AbortSignal` to outer slot cancellation and relay cut. */
+function _bindOuterParentAbort(
+  state: OuterControlState,
+  options: Readonly<OuterControlOptions>,
+): () => void {
+  const onParentAbort = (): void => {
+    state.nativeCancelled = true;
+    if (!state.slotAbortController.signal.aborted) {
+      state.slotAbortController.abort(new Error("Outer campaign aborted."));
+    }
+    options.revokeRelay?.();
+  };
+  if (options.parentSignal?.aborted === true) {
+    onParentAbort();
+  } else {
+    options.parentSignal?.addEventListener("abort", onParentAbort, {
+      once: true,
+    });
+  }
+  return onParentAbort;
+}
+
+/** Builds the `OuterControlHandle` managing abort/stop and socket cleanup. */
+function _createOuterControlHandle(input: {
+  socketPath: string;
+  token: string;
+  dir: string;
+  server: Server;
+  state: OuterControlState;
+  options: Readonly<OuterControlOptions>;
+  onParentAbort: () => void;
+}): OuterControlHandle {
+  const { state, options, server, dir, onParentAbort } = input;
+  let closed = false;
+  return {
+    socketPath: input.socketPath,
+    token: input.token,
+    getState: () => {
+      return state;
+    },
+    abortAndStop: async () => {
+      onParentAbort();
+      await state.inFlightRun?.catch(() => {});
+      if (
+        state.containerId !== undefined &&
+        state.slotResult?.stopConfirmed !== true
+      ) {
+        await options.cancelSlot(state.containerId);
+      }
+    },
+    close: async () => {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      options.parentSignal?.removeEventListener("abort", onParentAbort);
+      await new Promise<void>((resolvePromise) => {
+        server.close(() => {
+          resolvePromise();
+        });
+      });
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
 
 /** Starts the host-only single-slot 0600 Unix control socket for `MagpieAgent`. */
 async function _startOuterControlServer(
@@ -1050,7 +1244,9 @@ async function _startOuterControlServer(
     setupDone: false,
     dispatched: false,
     nativeCancelled: false,
+    slotAbortController: new AbortController(),
   };
+  const onParentAbort = _bindOuterParentAbort(state, options);
   const server: Server = createServer({ allowHalfOpen: true }, (conn) => {
     _attachOuterControlConn(conn, token, state, options);
   });
@@ -1061,21 +1257,15 @@ async function _startOuterControlServer(
     });
   });
   await chmod(socketPath, 0o600);
-  return {
+  return _createOuterControlHandle({
     socketPath,
     token,
-    getState: () => {
-      return state;
-    },
-    close: async () => {
-      await new Promise<void>((resolvePromise) => {
-        server.close(() => {
-          resolvePromise();
-        });
-      });
-      await rm(dir, { recursive: true, force: true });
-    },
-  };
+    dir,
+    server,
+    state,
+    options,
+    onParentAbort,
+  });
 }
 
 /** Requires exactly one native Harbor trial directory under `<jobs>/<jobName>`. */
@@ -1105,18 +1295,13 @@ async function _findSingleTrialDir(
   return dirs[0];
 }
 
-/** Extracts numeric reward (0..1) from `verifier/reward.txt` or `result.json`. */
-function _extractReward(
+/** Extracts numeric reward (0..1) from `result.json` and reconciles `reward.txt`. */
+function _extractReconciledReward(
   rewardTxt: string | undefined,
   trialResult: Readonly<TrialResultRecord> | undefined,
-): number | null {
-  if (rewardTxt !== undefined && rewardTxt.trim() !== "") {
-    const parsed = Number(rewardTxt.trim());
-    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
-      return parsed;
-    }
-  }
+): { reward: number | null; mismatch: boolean } {
   const map = trialResult?.verifier_result?.rewards;
+  let resultReward: number | null = null;
   if (map !== undefined && map !== null) {
     const first =
       typeof map.reward === "number" ? map.reward : Object.values(map)[0];
@@ -1126,25 +1311,97 @@ function _extractReward(
       first >= 0 &&
       first <= 1
     ) {
-      return first;
+      resultReward = first;
     }
   }
-  return null;
+  if (resultReward === null) {
+    return { reward: null, mismatch: false };
+  }
+  if (rewardTxt !== undefined && rewardTxt.trim() !== "") {
+    const parsedFile = Number(rewardTxt.trim());
+    if (
+      !Number.isFinite(parsedFile) ||
+      parsedFile < 0 ||
+      parsedFile > 1 ||
+      parsedFile !== resultReward
+    ) {
+      return { reward: null, mismatch: true };
+    }
+  }
+  return { reward: resultReward, mismatch: false };
+}
+
+/** Validates task name, arm, model, and agent identity on `result.json`. */
+function _validateTrialIdentity(
+  trialResult: Readonly<TrialResultRecord>,
+  slot: Readonly<Slot>,
+): ReasonCode | undefined {
+  if (trialResult.task_name !== slot.task) {
+    return "pin_mismatch";
+  }
+  if (
+    trialResult.agent_info !== undefined &&
+    trialResult.agent_info.name !== "magpie-harbor"
+  ) {
+    return "pin_mismatch";
+  }
+  const modelName = trialResult.config?.agent?.model_name;
+  if (
+    modelName !== undefined &&
+    modelName !== null &&
+    modelName !== slot.model
+  ) {
+    return "pin_mismatch";
+  }
+  const configArm = trialResult.config?.agent?.kwargs?.arm;
+  const metaArm = trialResult.agent_result?.metadata?.arm;
+  const observedArms = [configArm, metaArm].filter((value): value is string => {
+    return value !== undefined;
+  });
+  if (
+    observedArms.length === 0 ||
+    observedArms.some((arm) => {
+      return arm !== slot.arm;
+    })
+  ) {
+    return "pin_mismatch";
+  }
+  return undefined;
 }
 
 type NativeTrialEvidence = {
   nativeRunId: string;
   nativeTrialId: string | null;
+  hasValidTerminalRecord: boolean;
+  identityFault?: ReasonCode;
+  exceptionType?: string;
   nativeAgentTimeout: boolean;
   verifierTimeout: boolean;
+  rewardMismatch: boolean;
   reward: number | null;
   counts?: VerifierTestCounts;
 };
+
+/** Parses optional Harbor `result.json` strictly into a validated terminal record. */
+function _parseTerminalTrialResult(
+  resultText: string | undefined,
+): TrialResultRecord | undefined {
+  if (resultText === undefined) {
+    return undefined;
+  }
+  try {
+    const parsed = TRIAL_RESULT_SCHEMA.safeParse(JSON.parse(resultText));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Reads native Harbor trial `result.json`, `reward.txt`, and verifier logs. */
 async function _readNativeTrialEvidence(
   jobsDir: string,
   jobName: string,
+  slot: Readonly<Slot>,
 ): Promise<NativeTrialEvidence> {
   const nativeRunId = `harbor-${sha256Hex(jobName).slice(0, 16)}`;
   const trialDir = await _findSingleTrialDir(jobsDir, jobName);
@@ -1159,24 +1416,22 @@ async function _readNativeTrialEvidence(
     ),
     _readOptionalUtf8(join(trialDir, "verifier", "ctrf.json"), "ctrf.json"),
   ]);
-  let trialResult: TrialResultRecord | undefined;
-  if (resultText !== undefined) {
-    try {
-      const parsed = TRIAL_RESULT_SCHEMA.safeParse(JSON.parse(resultText));
-      if (parsed.success) {
-        trialResult = parsed.data;
-      }
-    } catch {
-      // Corrupt or truncated result.json leaves trialResult undefined for incomplete grading.
-    }
-  }
-  const excType = trialResult?.exception_info?.exception_type ?? "";
+  const trialResult = _parseTerminalTrialResult(resultText);
+  const exceptionType = trialResult?.exception_info?.exception_type;
+  const reconciled = _extractReconciledReward(rewardTxt, trialResult);
   return {
     nativeRunId,
     nativeTrialId,
-    nativeAgentTimeout: excType === "AgentTimeoutError",
-    verifierTimeout: excType === "VerifierTimeoutError",
-    reward: _extractReward(rewardTxt, trialResult),
+    hasValidTerminalRecord: trialResult !== undefined,
+    identityFault:
+      trialResult === undefined
+        ? undefined
+        : _validateTrialIdentity(trialResult, slot),
+    exceptionType,
+    nativeAgentTimeout: exceptionType === "AgentTimeoutError",
+    verifierTimeout: exceptionType === "VerifierTimeoutError",
+    rewardMismatch: reconciled.mismatch,
+    reward: reconciled.reward,
     counts: parseVerifierTestCounts({ ctrfJson, stdoutText }),
   };
 }
@@ -1188,42 +1443,126 @@ function _toObserved(value: number | undefined): ObservedCount {
     : { status: "observed", value };
 }
 
-/** Builds an incomplete outer `Grade` for verifier timeout, missing reward, or 0 tests. */
-function _buildIncompleteOuterGrade(
-  trial: Readonly<NativeTrialEvidence>,
-  verifierStatus: Grade["verifierStatus"],
-  reasonCode: ReasonCode,
-): Grade {
+/** Builds an incomplete or faulted outer `Grade` record. */
+function _buildNonPassingOuterGrade(options: {
+  trial: Readonly<NativeTrialEvidence>;
+  verifierStatus: Grade["verifierStatus"];
+  outcome: "incomplete" | "fault";
+  reasonCodes: readonly ReasonCode[];
+}): Grade {
   return GRADE_SCHEMA.parse({
-    nativeRunId: trial.nativeRunId,
-    nativeGradeOrTrialId: trial.nativeTrialId,
-    collected: _toObserved(trial.counts?.collected),
-    passed: _toObserved(trial.counts?.passed),
-    failed: _toObserved(trial.counts?.failed),
-    verifierStatus,
-    outcome: "incomplete",
+    nativeRunId: options.trial.nativeRunId,
+    nativeGradeOrTrialId: options.trial.nativeTrialId,
+    collected: _toObserved(options.trial.counts?.collected),
+    passed: _toObserved(options.trial.counts?.passed),
+    failed: _toObserved(options.trial.counts?.failed),
+    verifierStatus: options.verifierStatus,
+    outcome: options.outcome,
     reward: null,
     timedPass: false,
     successAfterTimeout: false,
     complete: false,
-    reasonCodes: [reasonCode],
+    reasonCodes: [...new Set(options.reasonCodes)],
   });
 }
 
-/** Reconciles native Harbor trial results and reward with parent execution. */
-function _reconcileOuterGrade(
+/** Maps a non-timeout Harbor trial exception type to a safe `ReasonCode`. */
+function _mapUnexpectedHarborException(exceptionType: string): ReasonCode {
+  if (exceptionType === "MagpieStopUnconfirmedError") {
+    return "stop_unconfirmed";
+  }
+  if (exceptionType === "MagpieInstructionMismatchError") {
+    return "pin_mismatch";
+  }
+  return "grader_failed";
+}
+
+/** Detects non-zero native Harbor exit or missing/invalid terminal record. */
+function _detectProcessOrRecordFault(
+  trial: Readonly<NativeTrialEvidence>,
+  processResult: Readonly<OuterProcessResult>,
+): Grade | undefined {
+  const killedBySignal =
+    processResult.signal !== null && processResult.signal !== undefined;
+  if (killedBySignal || processResult.exitCode !== 0) {
+    const reasons: ReasonCode[] = [
+      killedBySignal ? "interrupted" : "process_error",
+    ];
+    if (!trial.hasValidTerminalRecord && trial.reward === null) {
+      reasons.push("missing_reward");
+    }
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "error",
+      outcome: "fault",
+      reasonCodes: reasons,
+    });
+  }
+  if (!trial.hasValidTerminalRecord) {
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "error",
+      outcome: "fault",
+      reasonCodes:
+        trial.reward === null
+          ? ["grader_failed", "missing_reward"]
+          : ["grader_failed"],
+    });
+  }
+  return undefined;
+}
+
+/** Checks for native Harbor process, terminal-record, identity, or exception faults. */
+function _detectOuterInfrastructureFault(
+  trial: Readonly<NativeTrialEvidence>,
+  processResult: Readonly<OuterProcessResult>,
+): Grade | undefined {
+  const baseFault = _detectProcessOrRecordFault(trial, processResult);
+  if (baseFault !== undefined) {
+    return baseFault;
+  }
+  if (trial.identityFault !== undefined) {
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "error",
+      outcome: "fault",
+      reasonCodes: [trial.identityFault],
+    });
+  }
+  if (trial.verifierTimeout) {
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "timeout",
+      outcome: "incomplete",
+      reasonCodes: ["grader_failed"],
+    });
+  }
+  if (trial.exceptionType !== undefined && !trial.nativeAgentTimeout) {
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "error",
+      outcome: "fault",
+      reasonCodes: [_mapUnexpectedHarborException(trial.exceptionType)],
+    });
+  }
+  if (trial.rewardMismatch) {
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "error",
+      outcome: "fault",
+      reasonCodes: ["grader_failed"],
+    });
+  }
+  return undefined;
+}
+
+/** Evaluates pass/fail and timeout flags for a complete outer trial grade. */
+function _buildCompleteOuterGrade(
   execution: Readonly<Execution>,
   trial: Readonly<NativeTrialEvidence>,
+  reward: number,
+  counts: Readonly<VerifierTestCounts>,
 ): Grade {
-  if (trial.verifierTimeout) {
-    return _buildIncompleteOuterGrade(trial, "timeout", "grader_failed");
-  }
-  if (trial.reward === null) {
-    return _buildIncompleteOuterGrade(trial, "missing", "missing_reward");
-  }
-  if (trial.counts === undefined || trial.counts.collected <= 0) {
-    return _buildIncompleteOuterGrade(trial, "error", "no_tests_collected");
-  }
   const anyTimeout = execution.supervisorTimeout || execution.nativeTimeout;
   const cleanAgent =
     execution.exitCode === 0 &&
@@ -1231,23 +1570,50 @@ function _reconcileOuterGrade(
     !anyTimeout &&
     execution.coverage === "complete";
   const verifierPassed =
-    trial.reward === 1 &&
-    trial.counts.failed === 0 &&
-    trial.counts.passed === trial.counts.collected;
+    reward === 1 && counts.failed === 0 && counts.passed === counts.collected;
   return GRADE_SCHEMA.parse({
     nativeRunId: trial.nativeRunId,
     nativeGradeOrTrialId: trial.nativeTrialId,
-    collected: _toObserved(trial.counts.collected),
-    passed: _toObserved(trial.counts.passed),
-    failed: _toObserved(trial.counts.failed),
+    collected: _toObserved(counts.collected),
+    passed: _toObserved(counts.passed),
+    failed: _toObserved(counts.failed),
     verifierStatus: verifierPassed ? "passed" : "failed",
     outcome: verifierPassed ? "pass" : "fail",
-    reward: trial.reward,
+    reward,
     timedPass: verifierPassed && cleanAgent,
     successAfterTimeout: verifierPassed && anyTimeout,
     complete: true,
     reasonCodes: verifierPassed ? ["ok"] : ["task_failed"],
   });
+}
+
+/** Reconciles validated native Harbor trial results, process status, and reward. */
+function _reconcileOuterGrade(
+  execution: Readonly<Execution>,
+  trial: Readonly<NativeTrialEvidence>,
+  processResult: Readonly<OuterProcessResult>,
+): Grade {
+  const fault = _detectOuterInfrastructureFault(trial, processResult);
+  if (fault !== undefined) {
+    return fault;
+  }
+  if (trial.reward === null) {
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "missing",
+      outcome: "incomplete",
+      reasonCodes: ["missing_reward"],
+    });
+  }
+  if (trial.counts === undefined || trial.counts.collected <= 0) {
+    return _buildNonPassingOuterGrade({
+      trial,
+      verifierStatus: "error",
+      outcome: "incomplete",
+      reasonCodes: ["no_tests_collected"],
+    });
+  }
+  return _buildCompleteOuterGrade(execution, trial, trial.reward, trial.counts);
 }
 
 type AssembleOuterAttemptOptions = {
@@ -1408,23 +1774,70 @@ export function resolveExpectedImageDigest(
   );
 }
 
+type OuterPreSetupState = {
+  residency?: ModelResidencyResult;
+  baselineVerified: boolean;
+};
+
+/** Runs baseline, isolation, cgroup, and warm-up checks BEFORE timed Harbor `run`. */
+function _createPreEntryOuterSetup(
+  options: Readonly<CreateSlotOuterControlOptions>,
+  preSetup: OuterPreSetupState,
+): (containerId: string) => Promise<void> {
+  const slotOpts = options.runOptions.slotOptions;
+  const expectedImageDigest =
+    slotOpts?.expectedImageDigest ??
+    resolveExpectedImageDigest(options.runOptions.taskImage);
+  return async (containerId) => {
+    if (slotOpts?.skipBaselineVerify !== true) {
+      await verifyBaseline(options.repoRoot);
+      preSetup.baselineVerified = true;
+    }
+    const driver = slotOpts?.driver ?? createDockerDriver();
+    const inspection = await driver.inspectContainer(containerId);
+    assertContainerIsolation(inspection, expectedImageDigest, {
+      profile: slotOpts?.isolationProfile ?? "harbor-main",
+    });
+    await driver.verifyWorkerCgroup(
+      containerId,
+      slotOpts?.cgroupName ?? WORKER_CGROUP_NAME,
+    );
+    const ollamaClient =
+      slotOpts?.ollamaClient ??
+      (await createPinnedOllamaClient(slotOpts?.upstream));
+    preSetup.residency = await ensureModelResidency({
+      client: ollamaClient,
+      previouslyWarm: slotOpts?.previouslyWarm ?? false,
+      expectedModelDigest: slotOpts?.expectedModelDigest,
+      expectedActiveContext: slotOpts?.expectedActiveContext,
+    });
+  };
+}
+
 /** Creates the default `runSlot` executor bound to live authenticated TCP relay. */
 function _createDefaultOuterSlotExecutor(
   options: Readonly<CreateSlotOuterControlOptions>,
   relayRef: { active?: Readonly<Relay>; revoked: boolean },
+  preSetup: Readonly<OuterPreSetupState>,
 ): OuterControlOptions["executeSlot"] {
   const slotOpts = options.runOptions.slotOptions;
   const expectedImageDigest =
     slotOpts?.expectedImageDigest ??
     resolveExpectedImageDigest(options.runOptions.taskImage);
-  return (ctx) => {
-    return runSlot({
+  return async (ctx) => {
+    const result = await runSlot({
       ...slotOpts,
       slot: options.slot,
       containerId: ctx.containerId,
       input: ctx.input,
       startNs: ctx.startNs,
+      deadlineNs: ctx.deadlineNs,
+      signal: ctx.signal,
       repoRoot: options.repoRoot,
+      skipBaselineVerify:
+        slotOpts?.skipBaselineVerify === true || preSetup.baselineVerified,
+      previouslyWarm:
+        preSetup.residency !== undefined ? true : slotOpts?.previouslyWarm,
       expectedImageDigest,
       relayListenHost: slotOpts?.relayListenHost ?? "0.0.0.0",
       relayListenPort: slotOpts?.relayListenPort ?? options.relayPort,
@@ -1438,6 +1851,10 @@ function _createDefaultOuterSlotExecutor(
         slotOpts?.onRelayReady?.(relay);
       },
     });
+    if (preSetup.residency?.reloaded === true && !result.reloaded) {
+      return { ...result, warmState: "reloaded", reloaded: true };
+    }
+    return result;
   };
 }
 
@@ -1445,39 +1862,46 @@ function _createDefaultOuterSlotExecutor(
 function _createSlotOuterControl(
   options: Readonly<CreateSlotOuterControlOptions>,
 ): Promise<OuterControlHandle> {
+  const { runOptions } = options;
   const relayRef: { active?: Readonly<Relay>; revoked: boolean } = {
     revoked: false,
   };
-  const revokeRelay = (): void => {
-    relayRef.revoked = true;
-    options.runOptions.revokeRelay?.();
-    relayRef.active?.cutDelivery();
-  };
+  const preSetup: OuterPreSetupState = { baselineVerified: false };
   const useLiveAppPreflight =
-    options.runOptions.verifyWorkerAppWritable === undefined &&
-    options.runOptions.executeSlot === undefined &&
-    options.runOptions.slotOptions?.driver === undefined;
+    runOptions.verifyWorkerAppWritable === undefined &&
+    runOptions.executeSlot === undefined &&
+    runOptions.slotOptions?.driver === undefined;
   return _startOuterControlServer({
     slot: options.slot,
     instructionBytes: options.instructionBytes,
     expectedStrippedSha256: options.expectedStrippedSha256,
-    verifierReplayBundleDir: options.runOptions.verifierReplayBundleDir,
+    verifierReplayBundleDir: runOptions.verifierReplayBundleDir,
+    clock: runOptions.slotOptions?.clock,
+    parentSignal: runOptions.signal ?? runOptions.slotOptions?.signal,
+    prepareSlotBeforeRun:
+      runOptions.executeSlot === undefined
+        ? _createPreEntryOuterSetup(options, preSetup)
+        : undefined,
     executeSlot:
-      options.runOptions.executeSlot ??
-      _createDefaultOuterSlotExecutor(options, relayRef),
+      runOptions.executeSlot ??
+      _createDefaultOuterSlotExecutor(options, relayRef, preSetup),
     cancelSlot:
-      options.runOptions.cancelSlot ??
+      runOptions.cancelSlot ??
       ((containerId) => {
         return stopSlot(containerId, {
-          driver: options.runOptions.slotOptions?.driver,
+          driver: runOptions.slotOptions?.driver,
         });
       }),
-    revokeRelay,
+    revokeRelay: () => {
+      relayRef.revoked = true;
+      runOptions.revokeRelay?.();
+      relayRef.active?.cutDelivery();
+    },
     verifyWorkerAppWritable:
-      options.runOptions.verifyWorkerAppWritable ??
+      runOptions.verifyWorkerAppWritable ??
       (useLiveAppPreflight ? verifyWorkerAppWritable : undefined),
     installVerifierReplay:
-      options.runOptions.installVerifierReplay ??
+      runOptions.installVerifierReplay ??
       _createDefaultReplayInstaller(options.outerDir),
   });
 }
@@ -1691,6 +2115,25 @@ function _buildHarborInvocation(
       path: options.toolPath,
       dockerHost: prep.dockerHost,
     }),
+    signal: options.signal ?? options.slotOptions?.signal,
+  };
+}
+
+/** Builds a single-flight teardown awaiting Harbor exit, abort/stop, and close. */
+function _createHarborTeardown(
+  prep: Readonly<PreparedOuterRun>,
+  getProcessSettled: () => Promise<void>,
+): () => Promise<void> {
+  let teardownPromise: Promise<void> | undefined;
+  return () => {
+    if (teardownPromise === undefined) {
+      teardownPromise = (async () => {
+        await getProcessSettled().catch(() => {});
+        await prep.control.abortAndStop();
+        await prep.control.close();
+      })();
+    }
+    return teardownPromise;
   };
 }
 
@@ -1698,9 +2141,28 @@ function _buildHarborInvocation(
 async function _invokeHarborRun(
   options: Readonly<RunOuterOptions>,
   prep: Readonly<PreparedOuterRun>,
-): Promise<{ slotResult: RunSlotResult; nativeCancelled: boolean }> {
-  const runner = options.runProcess ?? _spawnHarborProcess;
-  await runner(_buildHarborInvocation(options, prep));
+): Promise<{
+  slotResult: RunSlotResult;
+  nativeCancelled: boolean;
+  processResult: OuterProcessResult;
+}> {
+  const runner = options.runProcess ?? spawnHarborProcess;
+  const effectiveSignal = options.signal ?? options.slotOptions?.signal;
+  let processSettled: Promise<void> = Promise.resolve();
+  options.onTeardownRegistered?.(
+    _createHarborTeardown(prep, () => {
+      return processSettled;
+    }),
+  );
+  if (effectiveSignal?.aborted === true) {
+    throw new Error("Outer Harbor trial aborted before launch.");
+  }
+  const runPromise = runner(_buildHarborInvocation(options, prep));
+  processSettled = runPromise.then(
+    () => {},
+    () => {},
+  );
+  const processResult = await runPromise;
   const state = prep.control.getState();
   if (state.inFlightRun !== undefined) {
     await state.inFlightRun.catch(() => {});
@@ -1713,6 +2175,7 @@ async function _invokeHarborRun(
   return {
     slotResult: state.slotResult,
     nativeCancelled: state.nativeCancelled,
+    processResult,
   };
 }
 
@@ -1735,6 +2198,7 @@ export async function runOuter(
     const trial = await _readNativeTrialEvidence(
       prep.canonicalJobs,
       prep.jobName,
+      prep.slot,
     );
     const nativeTimeout =
       trial.nativeAgentTimeout || dispatched.nativeCancelled;
@@ -1746,7 +2210,11 @@ export async function runOuter(
           ? "native_timeout"
           : dispatched.slotResult.execution.terminalReason,
     };
-    const grade = _reconcileOuterGrade(execution, trial);
+    const grade = _reconcileOuterGrade(
+      execution,
+      trial,
+      dispatched.processResult,
+    );
     return _assembleOuterAttempt({
       options,
       slot: prep.slot,

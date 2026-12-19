@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { EVAL_HOME_DIR, EVAL_PATH } from "../barePi/barePi.ts";
+import { sha256Hex } from "../baseline/baseline.ts";
 import {
   createOwnedScratch,
   readEvidence,
@@ -73,11 +74,19 @@ function _makeFakeOllama(calls: string[]): OllamaResidencyClient {
   return {
     listTags: async () => {
       calls.push("tags");
-      return ["inkling-2-mini-128k:latest"];
+      return [{ name: "inkling-2-mini-128k:latest", digest: DIG_B }];
     },
     listRunning: async () => {
       calls.push("ps");
-      return running ? ["inkling-2-mini-128k:latest"] : [];
+      return running
+        ? [
+            {
+              name: "inkling-2-mini-128k:latest",
+              digest: DIG_B,
+              contextLength: 131072,
+            },
+          ]
+        : [];
     },
     warmModel: async () => {
       calls.push("warm");
@@ -1017,10 +1026,18 @@ describe("campaign recovery and pair execution orchestration", () => {
       let slotCounter = 0;
       const reloadOllama: OllamaResidencyClient = {
         listTags: async () => {
-          return ["inkling-2-mini-128k:latest"];
+          return [{ name: "inkling-2-mini-128k:latest", digest: DIG_B }];
         },
         listRunning: async () => {
-          return running ? ["inkling-2-mini-128k:latest"] : [];
+          return running
+            ? [
+                {
+                  name: "inkling-2-mini-128k:latest",
+                  digest: DIG_B,
+                  contextLength: 131072,
+                },
+              ]
+            : [];
         },
         warmModel: async () => {
           running = true;
@@ -2010,6 +2027,574 @@ describe("campaign recovery and pair execution orchestration", () => {
       ).resolves.toBeUndefined();
     } finally {
       await lock.release();
+    }
+  });
+
+  it("rejects same-name Ollama digest and active context drift in executePairs before dispatching slots (I3)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-i3-drift-")),
+    );
+    const out = join(sandbox, "campaign-i3");
+    const lockPath = join(sandbox, "i3.lock");
+    let tagsDigest = DIG_A;
+    let psContextLength = 131072;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.url === "/api/tags") {
+          res.end(
+            JSON.stringify({
+              models: [
+                { name: "inkling-2-mini-128k:latest", digest: tagsDigest },
+              ],
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            models: [
+              {
+                name: "inkling-2-mini-128k:latest",
+                digest: tagsDigest,
+                context_length: psContextLength,
+              },
+            ],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolveListen) => {
+      server.listen(0, "127.0.0.1", () => {
+        resolveListen();
+      });
+    });
+    const addr = server.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    try {
+      await _seedCalibratedCampaign({ out });
+      let slotDispatches = 0;
+      await expect(
+        executePairs({
+          out,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          upstream: new URL(`http://127.0.0.1:${addr.port}`),
+          verifyRepoBaseline: _verifyCachedBaseline,
+          runInnerSlot: async (ctx) => {
+            slotDispatches += 1;
+            return _buildSyntheticAttempt({
+              campaignId: ctx.campaignId,
+              slot: ctx.slot,
+              configId: ctx.configId,
+              attemptGroup: ctx.attemptGroup,
+              actualOrder: ctx.actualOrder,
+              mode: "pass",
+            });
+          },
+        }),
+      ).rejects.toThrow(/digest/i);
+      expect(slotDispatches).toBe(0);
+
+      tagsDigest = DIG_B;
+      psContextLength = 32768;
+      await expect(
+        executePairs({
+          out,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          upstream: new URL(`http://127.0.0.1:${addr.port}`),
+          verifyRepoBaseline: _verifyCachedBaseline,
+          runInnerSlot: async (ctx) => {
+            slotDispatches += 1;
+            return _buildSyntheticAttempt({
+              campaignId: ctx.campaignId,
+              slot: ctx.slot,
+              configId: ctx.configId,
+              attemptGroup: ctx.attemptGroup,
+              actualOrder: ctx.actualOrder,
+              mode: "pass",
+            });
+          },
+        }),
+      ).rejects.toThrow(/context/i);
+      expect(slotDispatches).toBe(0);
+    } finally {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => {
+          resolveClose();
+        });
+      });
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("registers teardown owners before first native/Compose side effect and awaits shutdown on signals during setup, execution, and verification (I9)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-i9-signals-")),
+    );
+    const seedCacheWithTask = async (
+      outDir: string,
+      runId: string,
+    ): Promise<string> => {
+      const runtimeDir = resolveSiblingRuntimeDir(outDir);
+      const stagedDir = join(runtimeDir, "staged");
+      const taskDir = join(stagedDir, "tasks", "constraints-scheduling");
+      await mkdir(join(taskDir, "tests"), { recursive: true, mode: 0o755 });
+      await mkdir(join(taskDir, "environment"), {
+        recursive: true,
+        mode: 0o755,
+      });
+      const instrBytes = Buffer.from("Solve constraints-scheduling.\n", "utf8");
+      const testShBytes = Buffer.from("#!/bin/sh\n", "utf8");
+      await writeFile(join(taskDir, "instruction.md"), instrBytes, {
+        mode: 0o644,
+      });
+      await writeFile(join(taskDir, "tests", "test.sh"), testShBytes, {
+        mode: 0o755,
+      });
+      await writeFile(
+        join(stagedDir, "cache-manifest.json"),
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            runId,
+            entries: {
+              "tasks/constraints-scheduling/instruction.md": {
+                sha256: sha256Hex(instrBytes),
+                bytes: instrBytes.byteLength,
+                mode: 0o644,
+              },
+              "tasks/constraints-scheduling/tests/test.sh": {
+                sha256: sha256Hex(testShBytes),
+                bytes: testShBytes.byteLength,
+                mode: 0o755,
+              },
+            },
+          },
+          undefined,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+      return stagedDir;
+    };
+
+    try {
+      // 1. Signal during SETUP (inside provisionInnerContainer `compose up` before it returns!).
+      const outSetup = join(sandbox, "campaign-i9-setup");
+      const lockSetup = join(sandbox, "i9-setup.lock");
+      const { campaign: setupCampaign } = await _seedCalibratedCampaign({
+        out: outSetup,
+      });
+      await seedCacheWithTask(outSetup, setupCampaign.runId);
+      const setupEvents: string[] = [];
+      let releaseComposeDown!: () => void;
+      const composeDownGate = new Promise<void>((r) => {
+        releaseComposeDown = r;
+      });
+      await new Promise<void>((resolveDone, rejectDone) => {
+        const p = executePairs({
+          out: outSetup,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockSetup,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          onSignalExit: (sig) => {
+            setupEvents.push(`exit:${sig}`);
+            resolveDone();
+          },
+          provisionInnerContainer: (opts) => {
+            return provisionInnerContainer({
+              ...opts,
+              execCommand: async (inv) => {
+                if (inv.argv.includes("up")) {
+                  setupEvents.push("compose-up-start");
+                  return new Promise((_resolve, reject) => {
+                    inv.signal?.addEventListener(
+                      "abort",
+                      () => {
+                        setupEvents.push("compose-up-aborted");
+                        reject(new Error("aborted during setup"));
+                      },
+                      { once: true },
+                    );
+                    queueMicrotask(() => {
+                      process.emit("SIGINT", "SIGINT");
+                      setTimeout(() => {
+                        releaseComposeDown();
+                      }, 20);
+                    });
+                  });
+                }
+                if (inv.argv.includes("down")) {
+                  setupEvents.push("compose-down-start");
+                  await composeDownGate;
+                  const lockStillHeld = await lstat(lockSetup)
+                    .then(() => {
+                      return true;
+                    })
+                    .catch(() => {
+                      return false;
+                    });
+                  setupEvents.push(`lock-during-down:${String(lockStillHeld)}`);
+                  setupEvents.push("compose-down-end");
+                }
+                return { stdout: "", stderr: "" };
+              },
+            });
+          },
+        });
+        p.catch((err) => {
+          if (setupEvents.length === 0) {
+            rejectDone(err);
+          }
+        });
+      });
+      expect(setupEvents).toEqual([
+        "compose-up-start",
+        "compose-up-aborted",
+        "compose-down-start",
+        "lock-during-down:true",
+        "compose-down-end",
+        "exit:SIGINT",
+      ]);
+      await expect(lstat(lockSetup)).rejects.toThrow();
+
+      // 2. Signal during OUTER EXECUTION and OUTER VERIFICATION via real runOuter:
+      //    lock MUST remain held until native Harbor process finishes shutting down!
+      const outOuter = join(sandbox, "campaign-i9-outer");
+      const lockOuter = join(sandbox, "i9-outer.lock");
+      const { campaign: outerCampaign } = await _seedCalibratedCampaign({
+        out: outOuter,
+      });
+      await seedCacheWithTask(outOuter, outerCampaign.runId);
+      const { runOuter } = await import("../outer/outer.ts");
+      const { createConnection } = await import("node:net");
+      const sendCtl = async (
+        socketPath: string,
+        payload: Record<string, unknown>,
+      ): Promise<Record<string, unknown>> => {
+        return new Promise((resolvePromise, reject) => {
+          const sock = createConnection({
+            path: socketPath,
+            allowHalfOpen: true,
+          });
+          let buf = "";
+          sock.once("error", reject);
+          sock.once("connect", () => {
+            sock.end(`${JSON.stringify(payload)}\n`, "utf8");
+          });
+          sock.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+          });
+          sock.once("end", () => {
+            resolvePromise(JSON.parse(buf) as Record<string, unknown>);
+          });
+        });
+      };
+
+      const verifyEvents: string[] = [];
+      let innerCount = 0;
+      await new Promise<void>((resolveDone) => {
+        const p = executePairs({
+          out: outOuter,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockOuter,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          onSignalExit: (sig) => {
+            verifyEvents.push(`exit:${sig}`);
+            resolveDone();
+          },
+          runInnerSlot: async (ctx) => {
+            innerCount += 1;
+            return _buildSyntheticAttempt({
+              campaignId: ctx.campaignId,
+              slot: ctx.slot,
+              configId: ctx.configId,
+              attemptGroup: ctx.attemptGroup,
+              actualOrder: ctx.actualOrder,
+              mode: "pass",
+            });
+          },
+          runInnerReport: async () => {
+            return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+          },
+          invokeRunOuter: (outerOpts) => {
+            return runOuter({
+              ...outerOpts,
+              verifyWorkerAppWritable: async () => {},
+              executeSlot: async () => {
+                verifyEvents.push("outer-exec-done");
+                return {
+                  execution: {
+                    exitCode: 0,
+                    signal: null,
+                    supervisorTimeout: false,
+                    nativeTimeout: false,
+                    terminalReason: "normal_stop",
+                    turns: _obs(1),
+                    requestedCalls: _obs(0),
+                    callStarts: _obs(0),
+                    callFailures: _obs(0),
+                    errors: _obs(0),
+                    guardEvents: _obs(0),
+                    editEvents: _obs(0),
+                    compactionEvents: _obs(0),
+                    requests: _obs(1),
+                    firstPromptTokens: _obs(100),
+                    inputTokens: _obs(100),
+                    cacheReadTokens: _obs(0),
+                    cacheWriteTokens: _obs(0),
+                    outputTokens: _obs(10),
+                    interruptedRequests: _obs(0),
+                    drainedRequests: _obs(0),
+                    deliveredBytes: _obs(64),
+                    counterSource: "relay_and_pi",
+                    coverage: "complete",
+                  },
+                  elapsedMs: 1000,
+                  terminationLatencyMs: 5,
+                  warmState: "warm",
+                  reloaded: false,
+                  startedAtUtc: "2026-12-19T00:00:00.000Z",
+                  stopConfirmed: true,
+                  failureReasons: [],
+                };
+              },
+              runProcess: async (inv) => {
+                const sock = inv.env.MAGPIE_OUTER_CONTROL_SOCKET ?? "";
+                const token = inv.env.MAGPIE_OUTER_CONTROL_TOKEN ?? "";
+                const instrSha = inv.env.MAGPIE_OUTER_INSTRUCTION_SHA256 ?? "";
+                await sendCtl(sock, {
+                  op: "setup",
+                  token,
+                  arm: outerOpts.slot.arm,
+                  model: outerOpts.slot.model,
+                  containerId: "ctr-i9-verify",
+                });
+                await sendCtl(sock, {
+                  op: "run",
+                  token,
+                  arm: outerOpts.slot.arm,
+                  model: outerOpts.slot.model,
+                  containerId: "ctr-i9-verify",
+                  instructionSha256: instrSha,
+                  startNs: String(process.hrtime.bigint()),
+                });
+                // Now in Harbor VERIFICATION phase (worker already stopped, relay closed!).
+                verifyEvents.push("harbor-verify-start");
+                await new Promise<void>((resolveShutdown) => {
+                  inv.signal?.addEventListener(
+                    "abort",
+                    () => {
+                      verifyEvents.push("harbor-verify-aborted");
+                      setTimeout(async () => {
+                        const lockHeld = await lstat(lockOuter)
+                          .then(() => {
+                            return true;
+                          })
+                          .catch(() => {
+                            return false;
+                          });
+                        verifyEvents.push(
+                          `lock-during-harbor-shutdown:${String(lockHeld)}`,
+                        );
+                        verifyEvents.push("harbor-shutdown-done");
+                        resolveShutdown();
+                      }, 20);
+                    },
+                    { once: true },
+                  );
+                  queueMicrotask(() => {
+                    process.emit("SIGTERM", "SIGTERM");
+                  });
+                });
+                return {
+                  exitCode: null,
+                  signal: "SIGTERM",
+                  stdout: "",
+                  stderr: "",
+                };
+              },
+            });
+          },
+        });
+        p.catch(() => {});
+      });
+      expect(innerCount).toBe(2);
+      expect(verifyEvents).toEqual([
+        "outer-exec-done",
+        "harbor-verify-start",
+        "harbor-verify-aborted",
+        "lock-during-harbor-shutdown:true",
+        "harbor-shutdown-done",
+        "exit:SIGTERM",
+      ]);
+      await expect(lstat(lockOuter)).rejects.toThrow();
+
+      // 3. Signal during INNER EXECUTION (real provisionInnerContainer + real runInner):
+      //    both native smevals child and Compose stack MUST shut down before lock release!
+      const outExec = join(sandbox, "campaign-i9-exec");
+      const lockExec = join(sandbox, "i9-exec.lock");
+      const { campaign: execCampaign } = await _seedCalibratedCampaign({
+        out: outExec,
+      });
+      await seedCacheWithTask(outExec, execCampaign.runId);
+      const { runInner } = await import("../inner/inner.ts");
+      const execEvents: string[] = [];
+      await new Promise<void>((resolveDone, rejectDone) => {
+        const p = executePairs({
+          out: outExec,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockExec,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          onSignalExit: (sig) => {
+            execEvents.push(`exit:${sig}`);
+            resolveDone();
+          },
+          provisionInnerContainer: (opts) => {
+            return provisionInnerContainer({
+              ...opts,
+              execCommand: async (inv) => {
+                if (
+                  inv.argv.includes("ps") &&
+                  inv.argv.includes("supervisor")
+                ) {
+                  return { stdout: "sup-i9-exec\n", stderr: "" };
+                }
+                if (inv.argv.includes("ps") && inv.argv.includes("task")) {
+                  return { stdout: "task-i9-exec\n", stderr: "" };
+                }
+                if (inv.argv.includes("inspect")) {
+                  return { stdout: "true\n", stderr: "" };
+                }
+                if (inv.argv.includes("down")) {
+                  const lockHeld = await lstat(lockExec)
+                    .then(() => {
+                      return true;
+                    })
+                    .catch(() => {
+                      return false;
+                    });
+                  execEvents.push(`compose-down-lock:${String(lockHeld)}`);
+                }
+                return { stdout: "", stderr: "" };
+              },
+            });
+          },
+          invokeRunInner: (innerOpts) => {
+            return runInner({
+              ...innerOpts,
+              runProcess: async (inv) => {
+                execEvents.push("smevals-start");
+                await new Promise<void>((resolveChild) => {
+                  inv.signal?.addEventListener(
+                    "abort",
+                    () => {
+                      execEvents.push("smevals-aborted");
+                      setTimeout(async () => {
+                        const lockHeld = await lstat(lockExec)
+                          .then(() => {
+                            return true;
+                          })
+                          .catch(() => {
+                            return false;
+                          });
+                        execEvents.push(
+                          `smevals-exit-lock:${String(lockHeld)}`,
+                        );
+                        resolveChild();
+                      }, 15);
+                    },
+                    { once: true },
+                  );
+                  queueMicrotask(() => {
+                    process.emit("SIGINT", "SIGINT");
+                  });
+                });
+                return { exitCode: null, stdout: "", stderr: "" };
+              },
+            });
+          },
+        });
+        p.catch((err) => {
+          if (execEvents.length === 0) {
+            rejectDone(err);
+          }
+        });
+      });
+      expect(execEvents).toContain("smevals-start");
+      expect(execEvents).toContain("smevals-aborted");
+      expect(execEvents).toContain("smevals-exit-lock:true");
+      expect(execEvents).toContain("compose-down-lock:true");
+      expect(execEvents.at(-1)).toBe("exit:SIGINT");
+      await expect(lstat(lockExec)).rejects.toThrow();
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("maps innerContainer native subprocess failures to typed faults without leaking raw child stderr (I18)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-i18-")),
+    );
+    const binDir = join(sandbox, "bin");
+    const workDir = join(sandbox, "work");
+    const sentinel = "SENTINEL_INNER_COMPOSE_STDERR_SECRET_882";
+    await mkdir(binDir, { recursive: true, mode: 0o700 });
+    await mkdir(workDir, { recursive: true, mode: 0o700 });
+    const fakeDocker = join(binDir, "docker");
+    await writeFile(
+      fakeDocker,
+      `#!/bin/sh\necho "${sentinel}" >&2\nexit 17\n`,
+      { mode: 0o755 },
+    );
+    const { chmod } = await import("node:fs/promises");
+    await chmod(fakeDocker, 0o755);
+    const { campaign } = await _seedCalibratedCampaign({
+      out: join(sandbox, "campaign"),
+    });
+    const firstInnerSlot = buildSchedule(campaign.contractId, {
+      root: REPO_ROOT,
+    })[0]!;
+    try {
+      let caughtError: unknown;
+      try {
+        await provisionInnerContainer({
+          slot: firstInnerSlot,
+          campaign,
+          stagedCacheDir: join(sandbox, "staged"),
+          repoRoot: REPO_ROOT,
+          workRoot: workDir,
+          upstream: new URL("http://127.0.0.1:11434"),
+          dockerHost: "unix:///tmp/fake-i18.sock",
+          dockerComposePluginPath: fakeDocker,
+          toolPath: `${binDir}:/usr/bin:/bin`,
+        });
+      } catch (error: unknown) {
+        caughtError = error;
+      }
+      expect(caughtError).toBeInstanceOf(Error);
+      const message =
+        caughtError instanceof Error
+          ? caughtError.message
+          : String(caughtError);
+      expect(message).not.toContain(sentinel);
+      expect(message).toMatch(/process_error|inner-compose/i);
+      expect(message).toMatch(/retry/i);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
     }
   });
 });

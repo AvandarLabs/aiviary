@@ -132,7 +132,10 @@ type RequestTracker = {
   sseDataLines: string[];
   rawJsonChunks: string[];
   sawSsePrefix: boolean;
+  sawDoneMarker: boolean;
+  sawMalformedFrame: boolean;
   finalUsage: UpstreamUsageRecord | undefined;
+  statusCode: number | undefined;
   interrupted: boolean;
   drained: boolean;
   drainFailed: boolean;
@@ -166,13 +169,13 @@ type MeterState = {
   agentEndAssistantCount: number | undefined;
   piAssistantUsages: PiUsageRecord[];
   requestedCallKeys: Set<string>;
-  requestedCallIds: Set<string>;
   startedCallKeys: Set<string>;
+  endedCallKeys: Set<string>;
   blockedCallKeys: Set<string>;
   failedCallKeys: Set<string>;
   guardCallKeys: Set<string>;
   editCallKeys: Set<string>;
-  orphanToolStart: boolean;
+  toolAccountingInconsistent: boolean;
   errors: number;
   lastBeginBodyRef: Uint8Array | undefined;
   lastObserveChunkRef: Uint8Array | undefined;
@@ -340,17 +343,27 @@ function _consumeSseDataPayload(
   rawData: string,
 ): void {
   const trimmed = rawData.trim();
-  if (trimmed === "" || trimmed === "[DONE]") {
+  if (trimmed === "") {
+    return;
+  }
+  if (trimmed === "[DONE]") {
+    tracker.sawDoneMarker = true;
     return;
   }
   try {
     const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== "object" || parsed === null) {
+      tracker.sawMalformedFrame = true;
+      tracker.finalUsage = undefined;
+      return;
+    }
     const usage = _extractUpstreamUsage(parsed);
-    if (usage !== undefined) {
+    if (usage !== undefined && !tracker.sawMalformedFrame) {
       tracker.finalUsage = usage;
     }
   } catch {
-    // Malformed upstream SSE frame cannot establish authoritative usage.
+    tracker.sawMalformedFrame = true;
+    tracker.finalUsage = undefined;
   }
 }
 
@@ -386,7 +399,12 @@ function _processUpstreamLine(tracker: RequestTracker, rawLine: string): void {
     tracker.sawSsePrefix = true;
     return;
   }
-  if (!tracker.sawSsePrefix && tracker.rawJsonChunks.length < 32) {
+  if (tracker.sawSsePrefix) {
+    tracker.sawMalformedFrame = true;
+    tracker.finalUsage = undefined;
+    return;
+  }
+  if (tracker.rawJsonChunks.length < 32) {
     tracker.rawJsonChunks.push(line);
   }
 }
@@ -469,7 +487,10 @@ function _startTrackedRequest(
     sseDataLines: [],
     rawJsonChunks: [],
     sawSsePrefix: false,
+    sawDoneMarker: false,
+    sawMalformedFrame: false,
     finalUsage: undefined,
+    statusCode: undefined,
     interrupted: false,
     drained: false,
     drainFailed: false,
@@ -562,7 +583,6 @@ function _recordRequestedToolCalls(state: MeterState, content: unknown): void {
           ? rawId
           : `anon-${turnScope}-${index}`;
       state.requestedCallKeys.add(`${turnScope}:${callId}`);
-      state.requestedCallIds.add(callId);
     }
   });
 }
@@ -626,18 +646,15 @@ function _hasReadDirRedirectDetails(value: unknown): boolean {
   );
 }
 
-/** Records a `tool_execution_start` event (adjusted later if blocked before exec). */
+/** Records a `tool_execution_start` strictly against the same turn's request. */
 function _handleToolStart(
   state: MeterState,
   event: Record<string, unknown>,
-  callId: string,
   callKey: string,
 ): void {
-  if (
-    !state.requestedCallKeys.has(callKey) &&
-    !state.requestedCallIds.has(callId)
-  ) {
-    state.orphanToolStart = true;
+  if (!state.requestedCallKeys.has(callKey)) {
+    state.toolAccountingInconsistent = true;
+    return;
   }
   if (!state.blockedCallKeys.has(callKey)) {
     state.startedCallKeys.add(callKey);
@@ -645,6 +662,39 @@ function _handleToolStart(
     if (toolName === "edit" || toolName === "write") {
       state.editCallKeys.add(callKey);
     }
+  }
+}
+
+/** Records a `tool_execution_end` strictly against the same turn's request. */
+function _handleToolEnd(
+  state: MeterState,
+  event: Record<string, unknown>,
+  callKey: string,
+): void {
+  if (!state.requestedCallKeys.has(callKey)) {
+    state.toolAccountingInconsistent = true;
+    return;
+  }
+  const blockedBeforeExec = event["durationMs"] === undefined;
+  if (!blockedBeforeExec && !state.startedCallKeys.has(callKey)) {
+    state.toolAccountingInconsistent = true;
+  }
+  state.endedCallKeys.add(callKey);
+  if (event["isError"] === true) {
+    state.failedCallKeys.add(callKey);
+  }
+  if (blockedBeforeExec) {
+    state.blockedCallKeys.add(callKey);
+    state.startedCallKeys.delete(callKey);
+    state.editCallKeys.delete(callKey);
+  }
+  if (
+    blockedBeforeExec ||
+    _resultContainsGuardMarker(event["result"]) ||
+    _hasReadDirRedirectDetails(event["result"]) ||
+    _hasReadDirRedirectDetails(event["details"])
+  ) {
+    state.guardCallKeys.add(`tool:${callKey}`);
   }
 }
 
@@ -658,31 +708,16 @@ function _handleToolEvent(
   const callId =
     typeof rawId === "string" && rawId.length > 0 ? rawId : undefined;
   if (callId === undefined) {
+    state.toolAccountingInconsistent = true;
     return;
   }
   const callKey = _toolCallKey(state, callId);
   if (type === "tool_execution_start") {
-    _handleToolStart(state, event, callId, callKey);
+    _handleToolStart(state, event, callKey);
     return;
   }
   if (type === "tool_execution_end") {
-    if (event["isError"] === true) {
-      state.failedCallKeys.add(callKey);
-    }
-    const blockedBeforeExec = event["durationMs"] === undefined;
-    if (blockedBeforeExec) {
-      state.blockedCallKeys.add(callKey);
-      state.startedCallKeys.delete(callKey);
-      state.editCallKeys.delete(callKey);
-    }
-    if (
-      blockedBeforeExec ||
-      _resultContainsGuardMarker(event["result"]) ||
-      _hasReadDirRedirectDetails(event["result"]) ||
-      _hasReadDirRedirectDetails(event["details"])
-    ) {
-      state.guardCallKeys.add(`tool:${callKey}`);
-    }
+    _handleToolEnd(state, event, callKey);
   }
 }
 
@@ -745,9 +780,14 @@ function _handleMessageEndEvent(state: MeterState, message: unknown): void {
   if (msg["role"] === "toolResult") {
     const callId = msg["toolCallId"];
     if (typeof callId !== "string" || callId.length === 0) {
+      state.toolAccountingInconsistent = true;
       return;
     }
     const callKey = _toolCallKey(state, callId);
+    if (!state.requestedCallKeys.has(callKey)) {
+      state.toolAccountingInconsistent = true;
+      return;
+    }
     if (msg["isError"] === true) {
       state.failedCallKeys.add(callKey);
     }
@@ -809,6 +849,8 @@ type TokenAccountingSummary = {
   hasConflict: boolean;
   missingUsage: boolean;
   anyDrainFailed: boolean;
+  anyTransportError: boolean;
+  anyMalformedFrame: boolean;
 };
 
 type ReconciledRequestResult =
@@ -884,10 +926,12 @@ function _reconcileSingleRequest(
 
 /** Builds an all-unknown `TokenAccountingSummary` for a given fault reason. */
 function _unknownTokenSummary(options: {
-  reason: "unobserved" | "provider_omitted" | "drain_failed";
+  reason: "unobserved" | "provider_omitted" | "drain_failed" | "stream_dropped";
   hasConflict: boolean;
   missingUsage: boolean;
   anyDrainFailed: boolean;
+  anyTransportError: boolean;
+  anyMalformedFrame: boolean;
 }): TokenAccountingSummary {
   const unknown: ObservedCount = { status: "unknown", reason: options.reason };
   return {
@@ -899,6 +943,8 @@ function _unknownTokenSummary(options: {
     hasConflict: options.hasConflict,
     missingUsage: options.missingUsage,
     anyDrainFailed: options.anyDrainFailed,
+    anyTransportError: options.anyTransportError,
+    anyMalformedFrame: options.anyMalformedFrame,
   };
 }
 
@@ -911,6 +957,19 @@ type ReconciledTotals = {
   missingUsage: boolean;
   hasConflict: boolean;
 };
+
+/** Returns true iff one tracked upstream request ended cleanly with final usage. */
+function _hasAuthoritativeFinalUsage(req: Readonly<RequestTracker>): boolean {
+  if (
+    req.drainFailed ||
+    req.error ||
+    req.sawMalformedFrame ||
+    req.finalUsage === undefined
+  ) {
+    return false;
+  }
+  return !req.sawSsePrefix || req.sawDoneMarker;
+}
 
 /** Sums reconciled per-request token counts across all tracked upstream requests. */
 function _sumReconciledRequests(state: MeterState): ReconciledTotals {
@@ -929,11 +988,11 @@ function _sumReconciledRequests(state: MeterState): ReconciledTotals {
       !req.isCompaction && piCursor < state.piAssistantUsages.length
         ? state.piAssistantUsages[piCursor++]
         : undefined;
-    if (req.drainFailed || req.finalUsage === undefined) {
+    if (!_hasAuthoritativeFinalUsage(req)) {
       totals.missingUsage = true;
       return;
     }
-    const reconciled = _reconcileSingleRequest(req.finalUsage, alignedPi);
+    const reconciled = _reconcileSingleRequest(req.finalUsage!, alignedPi);
     if (!reconciled.ok) {
       totals.hasConflict = true;
       return;
@@ -952,36 +1011,76 @@ function _sumReconciledRequests(state: MeterState): ReconciledTotals {
   return totals;
 }
 
-/** Reconciles all relay requests against pi assistant `message_end` usages. */
-function _reconcileTokenAccounting(state: MeterState): TokenAccountingSummary {
+/** Collects stream-level transport, drain, and frame-truncation failure flags. */
+function _collectStreamFaultFlags(state: Readonly<MeterState>): {
+  anyDrainFailed: boolean;
+  anyTransportError: boolean;
+  anyMalformedFrame: boolean;
+} {
   const anyDrainFailed =
     state.processExit?.drainFailed === true ||
     state.requests.some((req) => {
       return req.drainFailed;
     });
+  const anyTransportError =
+    state.processExit?.transportError === true ||
+    state.requests.some((req) => {
+      return req.error;
+    });
+  const anyMalformedFrame = state.requests.some((req) => {
+    return (
+      req.sawMalformedFrame ||
+      (req.sawSsePrefix && req.finalUsage !== undefined && !req.sawDoneMarker)
+    );
+  });
+  return { anyDrainFailed, anyTransportError, anyMalformedFrame };
+}
+
+/** Picks the canonical unknown-token reason when token accounting is incomplete. */
+function _resolveUnknownTokenReason(
+  flags: Readonly<{
+    anyDrainFailed: boolean;
+    anyTransportError: boolean;
+    anyMalformedFrame: boolean;
+  }>,
+  missingUsage: boolean,
+): "drain_failed" | "stream_dropped" | "provider_omitted" | "unobserved" {
+  if (flags.anyDrainFailed) {
+    return "drain_failed";
+  }
+  if (flags.anyTransportError || flags.anyMalformedFrame) {
+    return "stream_dropped";
+  }
+  return missingUsage ? "provider_omitted" : "unobserved";
+}
+
+/** Reconciles all relay requests against pi assistant `message_end` usages. */
+function _reconcileTokenAccounting(state: MeterState): TokenAccountingSummary {
+  const flags = _collectStreamFaultFlags(state);
   if (state.requests.length === 0) {
     return _unknownTokenSummary({
-      reason: anyDrainFailed ? "drain_failed" : "unobserved",
+      reason: _resolveUnknownTokenReason(flags, false),
       hasConflict: state.piAssistantUsages.length > 0,
       missingUsage: true,
-      anyDrainFailed,
+      ...flags,
     });
   }
   const summed =
     state.piAssistantUsages.length > state.requests.length
       ? { missingUsage: false, hasConflict: true }
       : _sumReconciledRequests(state);
-  if (summed.missingUsage || summed.hasConflict || anyDrainFailed) {
-    const reason = anyDrainFailed
-      ? "drain_failed"
-      : summed.missingUsage
-        ? "provider_omitted"
-        : "unobserved";
+  if (
+    summed.missingUsage ||
+    summed.hasConflict ||
+    flags.anyDrainFailed ||
+    flags.anyTransportError ||
+    flags.anyMalformedFrame
+  ) {
     return _unknownTokenSummary({
-      reason,
+      reason: _resolveUnknownTokenReason(flags, summed.missingUsage),
       hasConflict: summed.hasConflict,
       missingUsage: summed.missingUsage,
-      anyDrainFailed,
+      ...flags,
     });
   }
   const ok = summed as ReconciledTotals;
@@ -994,18 +1093,15 @@ function _reconcileTokenAccounting(state: MeterState): TokenAccountingSummary {
     hasConflict: false,
     missingUsage: false,
     anyDrainFailed: false,
+    anyTransportError: false,
+    anyMalformedFrame: false,
   };
 }
 
-/** Determines the typed `Execution.terminalReason` from exit and event facts. */
-function _resolveTerminalReason(
-  state: MeterState,
-  anyDrainFailed: boolean,
-): Execution["terminalReason"] {
-  const exit = state.processExit;
-  if (anyDrainFailed) {
-    return "drain_timeout";
-  }
+/** Resolves terminal reasons driven directly by process exit or timeouts. */
+function _resolveProcessExitTerminalReason(
+  exit: Readonly<ProcessExitInfo> | undefined,
+): Execution["terminalReason"] | undefined {
   if (exit?.launchError === true) {
     return "launch_error";
   }
@@ -1017,6 +1113,25 @@ function _resolveTerminalReason(
   }
   if (exit?.nativeTimeout === true) {
     return "native_timeout";
+  }
+  return undefined;
+}
+
+/** Determines the typed `Execution.terminalReason` from exit and event facts. */
+function _resolveTerminalReason(
+  state: MeterState,
+  tokens: Readonly<TokenAccountingSummary>,
+): Execution["terminalReason"] {
+  const exit = state.processExit;
+  if (tokens.anyDrainFailed) {
+    return "drain_timeout";
+  }
+  const direct = _resolveProcessExitTerminalReason(exit);
+  if (direct !== undefined) {
+    return direct;
+  }
+  if (tokens.anyTransportError) {
+    return "transport_error";
   }
   if (state.sawGuardAbort) {
     return "guard_abort";
@@ -1031,15 +1146,63 @@ function _resolveTerminalReason(
   ) {
     return "nonzero_exit";
   }
-  if (
+  const normalStop =
     exit?.exitCode === 0 &&
     !state.sawAgentSettledAborted &&
     state.lastStopReason === "stop" &&
-    state.sawTerminalAgentEvent
-  ) {
-    return "normal_stop";
-  }
-  return "unknown";
+    state.sawTerminalAgentEvent;
+  return normalStop ? "normal_stop" : "unknown";
+}
+
+/** Returns true iff tracked tool-call sets violate turn-scoped invariants. */
+function _hasInconsistentToolCounts(state: Readonly<MeterState>): boolean {
+  const sets = [
+    state.startedCallKeys,
+    state.endedCallKeys,
+    state.blockedCallKeys,
+    state.failedCallKeys,
+    state.editCallKeys,
+  ];
+  const hasUnknownKey = sets.some((set) => {
+    return [...set].some((key) => {
+      return !state.requestedCallKeys.has(key);
+    });
+  });
+  return (
+    hasUnknownKey ||
+    state.startedCallKeys.size + state.blockedCallKeys.size >
+      state.requestedCallKeys.size ||
+    state.failedCallKeys.size > state.requestedCallKeys.size ||
+    state.editCallKeys.size > state.startedCallKeys.size
+  );
+}
+
+/** Returns true iff any accounting invariant failed on `state`/`tokens`. */
+function _hasAccountingGap(
+  state: Readonly<MeterState>,
+  tokens: Readonly<TokenAccountingSummary>,
+  terminalReason: Execution["terminalReason"],
+  timedOut: boolean,
+): boolean {
+  const missingAgentEvents =
+    state.agentEndAssistantCount !== undefined &&
+    state.agentEndAssistantCount > state.assistantTurns;
+  const unfinishedCompaction =
+    !timedOut && state.compactionStarts > state.compactionEnds;
+  return (
+    tokens.hasConflict ||
+    tokens.missingUsage ||
+    tokens.anyMalformedFrame ||
+    state.initialError ||
+    !state.sawPiEvents ||
+    state.streamCorrupted ||
+    state.droppedEvents ||
+    state.toolAccountingInconsistent ||
+    _hasInconsistentToolCounts(state) ||
+    missingAgentEvents ||
+    unfinishedCompaction ||
+    terminalReason === "unknown"
+  );
 }
 
 /** Collects failure reason codes and computes strict evidence completeness. */
@@ -1059,23 +1222,11 @@ function _evaluateCompleteness(
     reasons.add("drain_failed");
     reasons.add("accounting_incomplete");
   }
-  const missingAgentEvents =
-    state.agentEndAssistantCount !== undefined &&
-    state.agentEndAssistantCount > state.assistantTurns;
-  const unfinishedCompaction =
-    !timedOut && state.compactionStarts > state.compactionEnds;
-  if (
-    tokens.hasConflict ||
-    tokens.missingUsage ||
-    state.initialError ||
-    !state.sawPiEvents ||
-    state.streamCorrupted ||
-    state.droppedEvents ||
-    state.orphanToolStart ||
-    missingAgentEvents ||
-    unfinishedCompaction ||
-    terminalReason === "unknown"
-  ) {
+  if (tokens.anyTransportError) {
+    reasons.add("transport_failed");
+    reasons.add("accounting_incomplete");
+  }
+  if (_hasAccountingGap(state, tokens, terminalReason, timedOut)) {
     reasons.add("accounting_incomplete");
   }
   const list = [...reasons];
@@ -1103,11 +1254,21 @@ function _resolveCounterSource(state: MeterState): Execution["counterSource"] {
 }
 
 /** Wraps an observed integer count, or returns tagged unknown if unobserved/dropped. */
-function _piCount(state: MeterState, value: number): ObservedCount {
+function _piCount(
+  state: MeterState,
+  value: number,
+  tokens: Readonly<TokenAccountingSummary>,
+): ObservedCount {
   if (!state.sawPiEvents) {
     return { status: "unknown", reason: "unobserved" };
   }
-  if (state.streamCorrupted || state.droppedEvents || state.orphanToolStart) {
+  if (
+    state.streamCorrupted ||
+    state.droppedEvents ||
+    state.toolAccountingInconsistent ||
+    _hasInconsistentToolCounts(state) ||
+    (tokens.anyTransportError && !state.sawTerminalAgentEvent)
+  ) {
     return { status: "unknown", reason: "stream_dropped" };
   }
   return { status: "observed", value };
@@ -1134,14 +1295,14 @@ function _buildExecutionRecord(options: {
     supervisorTimeout: exit?.supervisorTimeout ?? false,
     nativeTimeout: exit?.nativeTimeout ?? false,
     terminalReason,
-    turns: _piCount(state, state.assistantTurns),
-    requestedCalls: _piCount(state, state.requestedCallKeys.size),
-    callStarts: _piCount(state, state.startedCallKeys.size),
-    callFailures: _piCount(state, state.failedCallKeys.size),
-    errors: _piCount(state, state.errors),
-    guardEvents: _piCount(state, state.guardCallKeys.size),
-    editEvents: _piCount(state, state.editCallKeys.size),
-    compactionEvents: _piCount(state, state.compactionEnds),
+    turns: _piCount(state, state.assistantTurns, tokens),
+    requestedCalls: _piCount(state, state.requestedCallKeys.size, tokens),
+    callStarts: _piCount(state, state.startedCallKeys.size, tokens),
+    callFailures: _piCount(state, state.failedCallKeys.size, tokens),
+    errors: _piCount(state, state.errors, tokens),
+    guardEvents: _piCount(state, state.guardCallKeys.size, tokens),
+    editEvents: _piCount(state, state.editCallKeys.size, tokens),
+    compactionEvents: _piCount(state, state.compactionEnds, tokens),
     requests: { status: "observed", value: state.requests.length },
     firstPromptTokens: tokens.firstPromptTokens,
     inputTokens: tokens.inputTokens,
@@ -1163,7 +1324,7 @@ function _finalizeExecution(state: MeterState): Execution {
     state.activeRequest.closed = true;
   }
   const tokens = _reconcileTokenAccounting(state);
-  const terminalReason = _resolveTerminalReason(state, tokens.anyDrainFailed);
+  const terminalReason = _resolveTerminalReason(state, tokens);
   const { reasons, coverage } = _evaluateCompleteness(
     state,
     tokens,
@@ -1204,13 +1365,13 @@ function _createInitialState(
     agentEndAssistantCount: undefined,
     piAssistantUsages: [],
     requestedCallKeys: new Set<string>(),
-    requestedCallIds: new Set<string>(),
     startedCallKeys: new Set<string>(),
+    endedCallKeys: new Set<string>(),
     blockedCallKeys: new Set<string>(),
     failedCallKeys: new Set<string>(),
     guardCallKeys: new Set<string>(),
     editCallKeys: new Set<string>(),
-    orphanToolStart: false,
+    toolAccountingInconsistent: false,
     errors: 0,
     lastBeginBodyRef: undefined,
     lastObserveChunkRef: undefined,
@@ -1284,10 +1445,11 @@ function _handleRelayEnd(
     return;
   }
   _feedRequestBytes(target, new Uint8Array(0), true);
+  target.statusCode = event.statusCode;
   target.interrupted = event.interrupted;
   target.drained = event.drained;
   target.drainFailed = event.drainFailed;
-  target.error = event.error;
+  target.error = event.error || event.statusCode >= 400;
   target.closed = true;
 }
 

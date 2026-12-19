@@ -25,6 +25,7 @@ import { executePairs } from "../campaign/campaign.ts";
 import type { ExecutePairsOptions } from "../campaign/campaign.ts";
 import {
   assertCampaignPinsUnchanged,
+  assertMachineLockClearOrOwned,
   resolveSiblingRuntimeDir,
 } from "../campaign/recovery.ts";
 import {
@@ -57,6 +58,12 @@ import {
   stageInputs,
 } from "../stage/stage.ts";
 import type { StageInputsOptions } from "../stage/stage.ts";
+import { isBoundaryFaultError } from "../supervisor/cgroup.ts";
+import {
+  acquireMachineLock,
+  DEFAULT_MACHINE_LOCK_PATH,
+} from "../supervisor/supervisor.ts";
+import type { MachineLockHandle } from "../supervisor/supervisor.ts";
 import { parseEvalEnv } from "./env.ts";
 import type { EvalEnv } from "./env.ts";
 import {
@@ -100,6 +107,7 @@ export type EvalRequest = {
 /** Injectable dependencies for testing and embedding `runEval`. */
 export type EvalCliDeps = {
   repoRoot?: string;
+  lockPath?: string;
   env?: Readonly<EvalEnv>;
   isInteractive?: boolean;
   writeStdout?: (text: string) => void;
@@ -831,11 +839,61 @@ async function _assertLoadedModelReady(
   }
 }
 
-/** Executes calibration with cold-safe pre-check and strict post-check. */
-async function _executeCalibrationWithChecks(
+/** Builds a single-run post-calibration model verification hook. */
+function _createPostCalibrationVerifier(
   options: Readonly<RunCalibrateCommandOptions>,
+): {
+  verifyBeforePersist: () => Promise<void>;
+  didRun: () => boolean;
+} {
+  let postCheckRan = false;
+  return {
+    verifyBeforePersist: async () => {
+      postCheckRan = true;
+      await _assertLoadedModelReady(
+        options.env.ollamaUpstream,
+        options.deps.observeLoadedModel ?? observeLoadedModelMetadata,
+      );
+    },
+    didRun: () => {
+      return postCheckRan;
+    },
+  };
+}
+
+/** Dispatches default or injected `calibrate()` with L2 controls and hook. */
+async function _invokeCalibrateRunner(
+  options: Readonly<RunCalibrateCommandOptions>,
+  sharedCalOpts: Readonly<CalibrateOptions>,
 ): Promise<Resource[]> {
   const { canonicalOut, repoRoot, env, deps } = options;
+  const controlOpts = {
+    root: repoRoot,
+    upstream: env.ollamaUpstream,
+    path: env.path,
+  };
+  if (deps.calibrate === undefined) {
+    return calibrate(canonicalOut, {
+      ...sharedCalOpts,
+      collectL2Controls: () => {
+        return (deps.runL2Controls ?? runLiveL2Controls)(controlOpts);
+      },
+    });
+  }
+  const l2Controls =
+    deps.runL2Controls !== undefined
+      ? await deps.runL2Controls(controlOpts)
+      : undefined;
+  return deps.calibrate(canonicalOut, { ...sharedCalOpts, l2Controls });
+}
+
+/** Executes calibration with cold-safe pre-check and pre-persist post-check. */
+async function _executeCalibrationWithChecks(
+  options: Readonly<RunCalibrateCommandOptions>,
+  campaignLock: MachineLockHandle,
+  lockPath: string,
+): Promise<Resource[]> {
+  const { repoRoot, env, deps } = options;
   const shouldObserve =
     deps.observeLoadedModel !== undefined ||
     (deps.calibrate === undefined && deps.runL2Controls === undefined);
@@ -845,38 +903,36 @@ async function _executeCalibrationWithChecks(
       deps.observeLoadedModel ?? observeInstalledModelMetadata,
     );
   }
-  const controlOpts = {
+  const postVerifier = shouldObserve
+    ? _createPostCalibrationVerifier(options)
+    : undefined;
+  const resources = await _invokeCalibrateRunner(options, {
     root: repoRoot,
     upstream: env.ollamaUpstream,
-    path: env.path,
-  };
-  const resources =
-    deps.calibrate === undefined
-      ? await calibrate(canonicalOut, {
-          root: repoRoot,
-          upstream: env.ollamaUpstream,
-          collectL2Controls: () => {
-            return (deps.runL2Controls ?? runLiveL2Controls)(controlOpts);
-          },
-        })
-      : await deps.calibrate(canonicalOut, {
-          root: repoRoot,
-          upstream: env.ollamaUpstream,
-          l2Controls:
-            deps.runL2Controls !== undefined
-              ? await deps.runL2Controls(controlOpts)
-              : undefined,
-        });
-  if (shouldObserve) {
-    await _assertLoadedModelReady(
-      env.ollamaUpstream,
-      deps.observeLoadedModel ?? observeLoadedModelMetadata,
-    );
+    lockPath,
+    campaignLock,
+    verifyBeforePersist: postVerifier?.verifyBeforePersist,
+  });
+  if (postVerifier !== undefined && !postVerifier.didRun()) {
+    await postVerifier.verifyBeforePersist();
   }
   return resources;
 }
 
-/** Handles `calibrate` command after enforcing L1 gate, pins, and L2. */
+/** Releases a CLI-held machine lock only if ownership is still verified. */
+async function _releaseOwnedCliLock(
+  lockPath: string,
+  lock: MachineLockHandle,
+): Promise<void> {
+  try {
+    await assertMachineLockClearOrOwned(lockPath, lock);
+    await lock.release();
+  } catch {
+    // Do not unlink a lock file whose ownership was lost.
+  }
+}
+
+/** Handles `calibrate` command after enforcing L1 gate, pins, machine lock, and L2. */
 async function _runCalibrateCommand(
   options: Readonly<RunCalibrateCommandOptions>,
 ): Promise<number> {
@@ -894,16 +950,30 @@ async function _runCalibrateCommand(
     repoRoot,
     deps.verifyRepoBaseline,
   );
-  reporter.progress(
-    "Running 8-step ordered calibration, unmodified arm-B equivalence, and L2 controls",
-  );
-  const resources = await _executeCalibrationWithChecks(options);
-  const updated = await readEvidence(canonicalOut);
-  return _reportCalibrateOutcome({
-    updatedCampaign: updated.campaign,
-    resources,
-    reporter,
+  const lockPath = deps.lockPath ?? DEFAULT_MACHINE_LOCK_PATH;
+  await assertMachineLockClearOrOwned(lockPath);
+  const lock = await acquireMachineLock({
+    lockPath,
+    runId: loaded.campaign.runId,
   });
+  try {
+    reporter.progress(
+      "Running 8-step ordered calibration, unmodified arm-B equivalence, and L2 controls",
+    );
+    const resources = await _executeCalibrationWithChecks(
+      options,
+      lock,
+      lockPath,
+    );
+    const updated = await readEvidence(canonicalOut);
+    return _reportCalibrateOutcome({
+      updatedCampaign: updated.campaign,
+      resources,
+      reporter,
+    });
+  } finally {
+    await _releaseOwnedCliLock(lockPath, lock);
+  }
 }
 
 /** Verifies prerequisite gates for `smoke` (L1+L2) or `run` (L1+L2+L3). */
@@ -984,6 +1054,7 @@ async function _runPairsCommand(
     out: canonicalOut,
     phase,
     repoRoot,
+    lockPath: deps.lockPath,
     stagedCacheDir,
     upstream: env.ollamaUpstream,
     dockerHost: env.dockerHost,
@@ -1104,6 +1175,86 @@ async function _dispatchValidatedCommand(
   return _runReportCommand(shared);
 }
 
+const RAW_SUBPROCESS_MESSAGE_RE =
+  /^(?:Command failed:|Colima cgroup command exited |\S+ exited with status )/i;
+const HOST_PATH_REDACT_RE =
+  /(?:\/(?:Users|home)\/[^\s"'`]+|\/private\/(?:var|tmp)\/[^\s"'`]+)/g;
+const MAX_CLI_DIAGNOSTIC_LENGTH = 240;
+
+/** Detects Node `execFile`/`spawn` errors that embed raw command lines or stderr. */
+function _isRawSubprocessError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null) {
+    if ("stderr" in error || "cmd" in error || "killed" in error) {
+      return true;
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return RAW_SUBPROCESS_MESSAGE_RE.test(message.trim());
+}
+
+/** Replaces ASCII control characters with spaces without control-char regexes. */
+function _stripControlChars(text: string): string {
+  return [...text]
+    .map((ch) => {
+      const code = ch.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f ? " " : ch;
+    })
+    .join("");
+}
+
+/** Strips host paths, newlines, control chars, and long tails from CLI errors. */
+function _sanitizeCliDiagnosticText(
+  rawMessage: string,
+  forbiddenPaths: readonly string[],
+): string {
+  const firstLine = rawMessage.split(/\r?\n/)[0] ?? "";
+  let cleaned = _stripControlChars(firstLine);
+  forbiddenPaths.forEach((hostPath) => {
+    if (hostPath !== "") {
+      cleaned = cleaned.split(hostPath).join("<redacted-path>");
+    }
+  });
+  cleaned = cleaned
+    .replace(HOST_PATH_REDACT_RE, "<redacted-path>")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned === "") {
+    return "Operation failed (details redacted).";
+  }
+  return cleaned.length > MAX_CLI_DIAGNOSTIC_LENGTH
+    ? `${cleaned.slice(0, MAX_CLI_DIAGNOSTIC_LENGTH - 3)}...`
+    : cleaned;
+}
+
+/** Formats an operational CLI failure without leaking raw subprocess stderr or host paths. */
+function _formatCliFailure(
+  error: unknown,
+  command: EvalCommand,
+  forbiddenPaths: readonly string[],
+): { message: string; fix: string } {
+  const invocation = _buildAnsweringInvocation(command);
+  if (isBoundaryFaultError(error)) {
+    return {
+      message: error.message,
+      fix: `${error.boundaryFault.retryHint} (${invocation})`,
+    };
+  }
+  if (_isRawSubprocessError(error)) {
+    return {
+      message:
+        "Subprocess fault [process_error] on native:command (raw stderr redacted).",
+      fix: `Check host runtime prerequisites and retry: ${invocation}`,
+    };
+  }
+  return {
+    message: _sanitizeCliDiagnosticText(
+      error instanceof Error ? error.message : String(error),
+      forbiddenPaths,
+    ),
+    fix: `Check prerequisites and retry: ${invocation}`,
+  };
+}
+
 /**
  * Executes one `pnpm magpie-eval` operator request (`stage`, `calibrate`,
  * `smoke`, `run`, or `report`), enforcing TTY-only prompting, safe non-Git
@@ -1151,10 +1302,16 @@ export async function runEval(
       reporter,
     });
   } catch (error: unknown) {
-    reporter.error(
-      error instanceof Error ? error.message : String(error),
-      `Check prerequisites and retry: ${_buildAnsweringInvocation(resolved.command)}`,
+    const forbiddenPaths = [
+      resolved.out,
+      ...(resolved.inputs !== undefined ? [resolved.inputs] : []),
+    ];
+    const formatted = _formatCliFailure(
+      error,
+      resolved.command,
+      forbiddenPaths,
     );
+    reporter.error(formatted.message, formatted.fix);
     return 1;
   }
 }

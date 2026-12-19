@@ -6,6 +6,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -503,6 +504,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(
         await runEval(parseEvalArgs(["calibrate", "--out", out]), {
           ...deps,
+          lockPath: join(sandbox, "cli-flow.lock"),
           ...calOut,
         }),
       ).toBe(0);
@@ -757,6 +759,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(
         await runEval(parseEvalArgs(["calibrate", "--out", out]), {
           repoRoot: REPO_ROOT,
+          lockPath: join(sandbox, "cli-gates.lock"),
           isInteractive: false,
           verifyRepoBaseline: _verifyCachedBaseline,
           calibrate: async () => {
@@ -774,6 +777,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(
         await runEval(parseEvalArgs(["calibrate", "--out", out]), {
           repoRoot: REPO_ROOT,
+          lockPath: join(sandbox, "cli-gates.lock"),
           isInteractive: false,
           verifyRepoBaseline: _verifyCachedBaseline,
           runL2Controls: async () => {
@@ -1610,6 +1614,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(
         await runEval(parseEvalArgs(["calibrate", "--out", out]), {
           repoRoot: REPO_ROOT,
+          lockPath: join(sandbox, "cli-hardening.lock"),
           isInteractive: false,
           verifyRepoBaseline: _verifyCachedBaseline,
           observeLoadedModel: async () => {
@@ -1633,6 +1638,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(
         await runEval(parseEvalArgs(["calibrate", "--out", out]), {
           repoRoot: REPO_ROOT,
+          lockPath: join(sandbox, "cli-hardening.lock"),
           isInteractive: false,
           verifyRepoBaseline: _verifyCachedBaseline,
           observeLoadedModel: async () => {
@@ -1811,6 +1817,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       const okStreams = _captureStreams();
       const okCode = await runEval(parseEvalArgs(["calibrate", "--out", out]), {
         repoRoot: REPO_ROOT,
+        lockPath: join(sandbox, "cli-cold.lock"),
         isInteractive: false,
         verifyRepoBaseline: _verifyCachedBaseline,
         observeLoadedModel: async () => {
@@ -1832,6 +1839,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(
         await runEval(parseEvalArgs(["calibrate", "--out", out]), {
           repoRoot: REPO_ROOT,
+          lockPath: join(sandbox, "cli-cold.lock"),
           isInteractive: false,
           verifyRepoBaseline: _verifyCachedBaseline,
           observeLoadedModel: async () => {
@@ -1849,6 +1857,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(
         await runEval(parseEvalArgs(["calibrate", "--out", out]), {
           repoRoot: REPO_ROOT,
+          lockPath: join(sandbox, "cli-cold.lock"),
           isInteractive: false,
           verifyRepoBaseline: _verifyCachedBaseline,
           observeLoadedModel: async () => {
@@ -1872,6 +1881,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
       expect(
         await runEval(parseEvalArgs(["calibrate", "--out", out]), {
           repoRoot: REPO_ROOT,
+          lockPath: join(sandbox, "cli-cold.lock"),
           isInteractive: false,
           verifyRepoBaseline: _verifyCachedBaseline,
           observeLoadedModel: async () => {
@@ -2439,4 +2449,378 @@ describe("magpie-eval CLI commands and offline replay", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("keeps gates.L2 pending and writes no resources when final calibrate model observation fails (I4) and enforces machine-wide lock contention across two campaign destinations (I5)", async () => {
+    const pins = await _getPins();
+    const expectedDigest =
+      "sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0";
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-i4-i5-")),
+    );
+    const outI4 = join(sandbox, "campaign-i4");
+    const outLockA = join(sandbox, "campaign-lock-a");
+    const outLockB = join(sandbox, "campaign-lock-b");
+    const sharedLockPath = join(sandbox, "shared-machine.lock");
+
+    // Local fake Ollama server for real calibrate() probes (no deps.calibrate stub!).
+    const fakeOllama = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        req.on("end", () => {
+          if (req.url === "/api/tags") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [
+                  {
+                    name: "inkling-2-mini-128k:latest",
+                    digest: expectedDigest.slice("sha256:".length),
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          if (req.url === "/api/ps") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                models: [
+                  {
+                    name: "inkling-2-mini-128k:latest",
+                    digest: expectedDigest.slice("sha256:".length),
+                    context_length: 131072,
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          const raw = Buffer.concat(chunks);
+          const promptTokens = Math.max(10, Math.floor(raw.byteLength / 10));
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            [
+              'data: {"id":"chatcmpl-i4","object":"chat.completion.chunk","created":1,"model":"inkling-2-mini-128k","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":null}]}\n\n',
+              'data: {"id":"chatcmpl-i4","object":"chat.completion.chunk","created":1,"model":"inkling-2-mini-128k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+              `data: {"id":"chatcmpl-i4","object":"chat.completion.chunk","created":1,"model":"inkling-2-mini-128k","choices":[],"usage":{"prompt_tokens":${promptTokens},"completion_tokens":1,"total_tokens":${promptTokens + 1}}}\n\n`,
+              "data: [DONE]\n\n",
+            ].join(""),
+          );
+        });
+      },
+    );
+    await new Promise<void>((resolveListen) => {
+      fakeOllama.listen(0, "127.0.0.1", () => {
+        resolveListen();
+      });
+    });
+    const addr = fakeOllama.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    const fakeEnv = parseEvalEnv({
+      MAGPIE_OLLAMA_UPSTREAM: `http://127.0.0.1:${addr.port}`,
+    });
+
+    try {
+      // --- I4: Failing final mandatory observation through public CLI ---
+      await saveEvidence({
+        out: outI4,
+        kind: "campaign",
+        value: _makeCampaign(pins, {
+          L1: "passed",
+          L2: "pending",
+          L3: "pending",
+          L4: "pending",
+          L5: "pending",
+        }),
+      });
+      let observeCalls = 0;
+      const i4Streams = _captureStreams();
+      const i4Exit = await runEval(
+        parseEvalArgs(["calibrate", "--out", outI4]),
+        {
+          repoRoot: REPO_ROOT,
+          env: fakeEnv,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          lockPath: join(sandbox, "i4.lock"),
+          runL2Controls: async () => {
+            return {
+              modelDigest: expectedDigest,
+              activeContext: 131072,
+              localRoutesOnly: true,
+              bareEditToolCall: { editEvents: 1, callStarts: 1 },
+              legacyEditToolCall: { editEvents: 1, callStarts: 2 },
+              legacyRecallVerified: true,
+              legacySessionOnDisk: true,
+            };
+          },
+          observeLoadedModel: async () => {
+            observeCalls += 1;
+            // Pre-check succeeds; final post-calibration check drifts to 32768!
+            return observeCalls === 1
+              ? { modelDigest: expectedDigest, activeContext: undefined }
+              : { modelDigest: expectedDigest, activeContext: 32768 };
+          },
+          ...i4Streams,
+        },
+      );
+      expect(i4Exit).toBe(1);
+      expect(observeCalls).toBe(2);
+      expect(i4Streams.stderr.join("")).toMatch(/active context/i);
+      const afterI4 = await readEvidence(outI4);
+      expect(afterI4.campaign.gates.L2).toBe("pending");
+      expect(afterI4.campaign.calibrationId).toEqual({ status: "pending" });
+      await expect(lstat(join(outI4, "resources.json"))).rejects.toThrow();
+      // Lock released in finally even on failure.
+      await expect(lstat(join(sandbox, "i4.lock"))).rejects.toThrow();
+
+      // --- I5: Machine-wide lock contention across two campaign destinations ---
+      await saveEvidence({
+        out: outLockA,
+        kind: "campaign",
+        value: {
+          ..._makeCampaign(pins, {
+            L1: "passed",
+            L2: "pending",
+            L3: "pending",
+            L4: "pending",
+            L5: "pending",
+          }),
+          runId: "run-locka01",
+        },
+      });
+      await saveEvidence({
+        out: outLockB,
+        kind: "campaign",
+        value: {
+          ..._makeCampaign(pins, {
+            L1: "passed",
+            L2: "pending",
+            L3: "pending",
+            L4: "pending",
+            L5: "pending",
+          }),
+          runId: "run-lockb02",
+        },
+      });
+
+      let holdProbeEntered: (() => void) | undefined;
+      const probeEntered = new Promise<void>((resolveEntered) => {
+        holdProbeEntered = resolveEntered;
+      });
+      let releaseProbeA: (() => void) | undefined;
+      const probeGate = new Promise<void>((resolveRelease) => {
+        releaseProbeA = resolveRelease;
+      });
+
+      const calAStreams = _captureStreams();
+      const calAPromise = runEval(
+        parseEvalArgs(["calibrate", "--out", outLockA]),
+        {
+          repoRoot: REPO_ROOT,
+          env: fakeEnv,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          lockPath: sharedLockPath,
+          observeLoadedModel: async () => {
+            return { modelDigest: expectedDigest, activeContext: 131072 };
+          },
+          calibrate: async (targetOut) => {
+            holdProbeEntered?.();
+            await probeGate;
+            const resources = _makeResources(pins);
+            const existing = await readEvidence(targetOut);
+            await saveEvidence({
+              out: targetOut,
+              kind: "resources",
+              value: resources,
+            });
+            await saveEvidence({
+              out: targetOut,
+              kind: "campaign",
+              value: {
+                ...existing.campaign,
+                calibrationId: HEX_C,
+                activeContext: 131072,
+                gates: { ...existing.campaign.gates, L2: "passed" },
+              },
+            });
+            return resources;
+          },
+          ...calAStreams,
+        },
+      );
+
+      await probeEntered;
+      // Lock file MUST already exist while campaign A is calibrating.
+      expect((await lstat(sharedLockPath)).isFile()).toBe(true);
+
+      // Concurrent calibrate on a DIFFERENT destination (outLockB) MUST fail with lock contention.
+      let calBCalls = 0;
+      const calBStreams = _captureStreams();
+      const calBExit = await runEval(
+        parseEvalArgs(["calibrate", "--out", outLockB]),
+        {
+          repoRoot: REPO_ROOT,
+          env: fakeEnv,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          lockPath: sharedLockPath,
+          observeLoadedModel: async () => {
+            return { modelDigest: expectedDigest, activeContext: 131072 };
+          },
+          calibrate: async () => {
+            calBCalls += 1;
+            return _makeResources(pins);
+          },
+          ...calBStreams,
+        },
+      );
+      expect(calBExit).toBe(1);
+      expect(calBCalls).toBe(0);
+      expect(calBStreams.stderr.join("")).toMatch(/lock/i);
+
+      // Release campaign A and verify it completes cleanly and releases the lock.
+      releaseProbeA?.();
+      expect(await calAPromise, calAStreams.stderr.join("")).toBe(0);
+      await expect(lstat(sharedLockPath)).rejects.toThrow();
+    } finally {
+      await new Promise<void>((resolveClose) => {
+        fakeOllama.close(() => {
+          resolveClose();
+        });
+      });
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it("sanitizes sentinel-bearing native subprocess stderr failures across CLI streams and retained evidence (I18)", async () => {
+    const pins = await _getPins();
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-i18-")),
+    );
+    const out = join(sandbox, "campaign");
+    const sentinel = "SENTINEL_CLI_SUBPROCESS_STDERR_LEAK_773";
+    const binDir = join(sandbox, "bin");
+    const workDir = join(sandbox, "work");
+    await mkdir(binDir, { recursive: true, mode: 0o700 });
+    await mkdir(workDir, { recursive: true, mode: 0o700 });
+    const fakeDocker = join(binDir, "docker");
+    await writeFile(
+      fakeDocker,
+      `#!/bin/sh\necho "${sentinel} ${sandbox}/secret.txt" >&2\nexit 19\n`,
+      { mode: 0o755 },
+    );
+    await chmod(fakeDocker, 0o755);
+    const seededCampaign = _makeCampaign(pins, {
+      L1: "passed",
+      L2: "passed",
+      L3: "pending",
+      L4: "pending",
+      L5: "pending",
+    });
+    try {
+      await saveEvidence({
+        out,
+        kind: "campaign",
+        value: seededCampaign,
+      });
+      await saveEvidence({
+        out,
+        kind: "resources",
+        value: _makeResources(pins),
+      });
+      const runtimeDir = resolveSiblingRuntimeDir(out);
+      const stagedDir = join(runtimeDir, "staged");
+      await mkdir(stagedDir, { recursive: true, mode: 0o755 });
+      await writeFile(
+        join(stagedDir, "cache-manifest.json"),
+        `${JSON.stringify({ schemaVersion: 1, runId: seededCampaign.runId, entries: {} }, undefined, 2)}\n`,
+        { mode: 0o600 },
+      );
+
+      // 1. Raw Node execFile subprocess error carrying a secret sentinel in message and stderr.
+      const streams = _captureStreams();
+      const exitCode = await runEval(parseEvalArgs(["smoke", "--out", out]), {
+        repoRoot: REPO_ROOT,
+        lockPath: join(sandbox, "i18.lock"),
+        isInteractive: false,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        executePairs: async () => {
+          const fakeSubprocErr = Object.assign(
+            new Error(`Command failed: docker compose up\n${sentinel}\n`),
+            {
+              cmd: `docker compose -f ${sandbox}/compose.yaml up`,
+              code: 1,
+              stderr: `${sentinel}\n`,
+            },
+          );
+          throw fakeSubprocErr;
+        },
+        ...streams,
+      });
+      expect(exitCode).toBe(1);
+      const stdoutText = streams.stdout.join("");
+      const stderrText = streams.stderr.join("");
+      expect(stdoutText).toBe("");
+      expect(stderrText).not.toContain(sentinel);
+      expect(stderrText).not.toContain(sandbox);
+      expect(stderrText).toMatch(/process_error|subprocess/i);
+      expect(stderrText).toMatch(/retry/i);
+
+      // 2. Real innerContainer subprocess failure bubbling through CLI must stay sanitized end-to-end.
+      const { provisionInnerContainer } =
+        await import("../campaign/innerContainer.ts");
+      const firstSlot = buildSchedule(seededCampaign.contractId, {
+        root: REPO_ROOT,
+      })[0]!;
+      const realStreams = _captureStreams();
+      const realExit = await runEval(parseEvalArgs(["smoke", "--out", out]), {
+        repoRoot: REPO_ROOT,
+        lockPath: join(sandbox, "i18-real.lock"),
+        isInteractive: false,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        executePairs: async () => {
+          await provisionInnerContainer({
+            slot: firstSlot,
+            campaign: seededCampaign,
+            stagedCacheDir: stagedDir,
+            repoRoot: REPO_ROOT,
+            workRoot: workDir,
+            upstream: new URL("http://127.0.0.1:11434"),
+            dockerHost: "unix:///tmp/fake-i18-cli.sock",
+            dockerComposePluginPath: fakeDocker,
+            toolPath: `${binDir}:/usr/bin:/bin`,
+          });
+          throw new Error("unreachable");
+        },
+        ...realStreams,
+      });
+      expect(realExit).toBe(1);
+      expect(realStreams.stdout.join("")).toBe("");
+      const realStderr = realStreams.stderr.join("");
+      expect(realStderr).not.toContain(sentinel);
+      expect(realStderr).not.toContain(sandbox);
+      expect(realStderr).toMatch(/process_error/i);
+      expect(realStderr).toMatch(/inner-compose/i);
+      expect(realStderr).toMatch(/retry/i);
+
+      // Verify no retained evidence file in `out` contains the raw sentinel text.
+      const retainedFiles = await readdir(out);
+      const retainedContents = await Promise.all(
+        retainedFiles.map((file) => {
+          return readFile(join(out, file), "utf8");
+        }),
+      );
+      expect(retainedContents.join("\n")).not.toContain(sentinel);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
 });

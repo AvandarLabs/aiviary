@@ -30,8 +30,79 @@ export type BuildColimaCgroupCommandOptions = {
   dockerContext?: string;
 };
 
+/** Typed fault codes emitted by sanitized host subprocess boundaries. */
+export type BoundaryFaultCode = "process_error" | "stop_unconfirmed";
+
+/** Structured safe diagnostic payload attached to boundary fault errors. */
+export type BoundaryFaultDetails = {
+  faultCode: BoundaryFaultCode;
+  resourceId: string;
+  retryHint: string;
+  exitCode?: number | null;
+  signal?: string | null;
+};
+
+/** Typed error emitted at subprocess boundaries without raw child stderr. */
+export type SafeBoundaryFaultError = Error & {
+  readonly boundaryFault: Readonly<BoundaryFaultDetails>;
+};
+
+/**
+ * Creates a sanitized subprocess boundary error carrying a typed fault code,
+ * logical resource ID, and safe retry instruction (never raw stderr or paths).
+ *
+ * @param details Typed fault code, logical resource ID, retry hint, exit info.
+ * @returns `SafeBoundaryFaultError` instance with readonly `boundaryFault`.
+ */
+export function createBoundaryFaultError(
+  details: Readonly<BoundaryFaultDetails>,
+): SafeBoundaryFaultError {
+  const statusPart =
+    typeof details.exitCode === "number"
+      ? ` (exit ${details.exitCode})`
+      : typeof details.signal === "string" && details.signal !== ""
+        ? ` (signal ${details.signal})`
+        : "";
+  const error = new Error(
+    `Subprocess fault [${details.faultCode}] on ${details.resourceId}${statusPart}. ${details.retryHint}`,
+  ) as SafeBoundaryFaultError;
+  Object.defineProperty(error, "boundaryFault", {
+    value: Object.freeze({ ...details }),
+    enumerable: true,
+    writable: false,
+    configurable: false,
+  });
+  return error;
+}
+
+/**
+ * Type guard identifying errors created by `createBoundaryFaultError`.
+ *
+ * @param error Unknown thrown value.
+ * @returns `true` when `error` is a `SafeBoundaryFaultError`.
+ */
+export function isBoundaryFaultError(
+  error: unknown,
+): error is SafeBoundaryFaultError {
+  if (!(error instanceof Error) || !("boundaryFault" in error)) {
+    return false;
+  }
+  const fault = (error as { boundaryFault?: unknown }).boundaryFault;
+  if (typeof fault !== "object" || fault === null) {
+    return false;
+  }
+  const candidate = fault as Partial<BoundaryFaultDetails>;
+  return (
+    (candidate.faultCode === "process_error" ||
+      candidate.faultCode === "stop_unconfirmed") &&
+    typeof candidate.resourceId === "string" &&
+    typeof candidate.retryHint === "string"
+  );
+}
+
 /** Validated Colima host-side cgroup command (`colima` argv + stdin script). */
 export type ColimaCgroupCommand = {
+  op?: ColimaCgroupOp;
   argv: string[];
   script: string;
 };
@@ -158,6 +229,7 @@ export function buildColimaCgroupCommand(
       ? ["--profile", profileMatch[1]]
       : [];
   return {
+    op: options.op,
     argv: [
       "ssh",
       ...profileArgs,
@@ -172,33 +244,48 @@ export function buildColimaCgroupCommand(
   };
 }
 
+/** Resolves the typed fault code for one Colima cgroup control operation. */
+function _resolveColimaFaultCode(op?: ColimaCgroupOp): BoundaryFaultCode {
+  if (op === "freeze" || op === "kill" || op === "unfreeze") {
+    return "stop_unconfirmed";
+  }
+  return "process_error";
+}
+
 /** Runs one validated Colima host-side cgroup v2 command via stdin piping. */
 export function execColimaCgroupCommand(
   command: Readonly<ColimaCgroupCommand>,
 ): Promise<string> {
+  const resourceId = `cgroup:colima-${command.op ?? "command"}`;
+  const faultCode = _resolveColimaFaultCode(command.op);
+  const retryHint = "Verify Colima VM cgroup v2 access and retry.";
   return new Promise((resolvePromise, reject) => {
     const child = spawn("colima", [...command.argv], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
-    let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
     });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+    // Drain stderr without buffering or interpolating raw native text.
+    child.stderr.resume();
+    child.once("error", () => {
+      reject(createBoundaryFaultError({ faultCode, resourceId, retryHint }));
     });
-    child.once("error", reject);
-    child.once("close", (code) => {
+    child.once("close", (code, signal) => {
       if (code === 0) {
         resolvePromise(stdout);
-      } else {
-        reject(
-          new Error(
-            `Colima cgroup command exited ${String(code)}: ${stderr.trim()}`,
-          ),
-        );
+        return;
       }
+      reject(
+        createBoundaryFaultError({
+          faultCode,
+          resourceId,
+          retryHint,
+          exitCode: code,
+          signal,
+        }),
+      );
     });
     child.stdin.on("error", () => {});
     child.stdin.end(command.script, "utf8");
@@ -224,11 +311,29 @@ export async function resolveFullContainerId(
   if (FULL_CONTAINER_ID_RE.test(containerId)) {
     return containerId;
   }
-  const { stdout } = await execFileAsync(
-    "docker",
-    ["inspect", "--format", "{{.Id}}", containerId],
-    { timeout: 5_000 },
-  );
+  let stdout: string;
+  try {
+    const result = await execFileAsync(
+      "docker",
+      ["inspect", "--format", "{{.Id}}", containerId],
+      { timeout: 5_000 },
+    );
+    stdout = result.stdout;
+  } catch (error: unknown) {
+    const code =
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof (error as { code?: unknown }).code === "number"
+        ? (error as { code: number }).code
+        : undefined;
+    throw createBoundaryFaultError({
+      faultCode: "process_error",
+      resourceId: "cgroup:container-inspect",
+      retryHint: "Verify Docker daemon and container availability, then retry.",
+      exitCode: code,
+    });
+  }
   const fullId = stdout.trim();
   _assertFullContainerId(fullId);
   return fullId;
