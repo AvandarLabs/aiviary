@@ -70,7 +70,11 @@ import {
 } from "../supervisor/docker.ts";
 import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
 import type { MonotonicClock } from "../supervisor/supervisor.ts";
-import { runLiveIsolationAndEnvControls } from "./l1Controls.ts";
+import {
+  L1_CLEANUP_RECOVERY_FILENAME,
+  runLiveIsolationAndEnvControls,
+} from "./l1Controls.ts";
+import type { L1UnconfirmedCleanup } from "./l1Controls.ts";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -320,7 +324,13 @@ export type VerifierControlRunner = (
 ) => Promise<VerifierControlOutcome>;
 
 /** Result of one L1 control suite check. */
-export type L1ControlVerdict = { ok: true } | { ok: false; reason: ReasonCode };
+export type L1ControlVerdict =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: ReasonCode;
+      unconfirmedCleanup?: L1UnconfirmedCleanup;
+    };
 
 /** Required L1 suite controls executed before `gates.L1` can be marked passed. */
 export type StageL1SuiteControls = {
@@ -1928,6 +1938,22 @@ function _resolveL1SuiteChecks(
   ];
 }
 
+/** Formats an L1 suite control failure message, exposing retained recovery info. */
+function _formatL1SuiteFailureMessage(
+  label: string,
+  verdict: Readonly<Extract<L1ControlVerdict, { ok: false }>>,
+): string {
+  const cleanup = verdict.unconfirmedCleanup;
+  if (cleanup === undefined) {
+    return `L1 ${label} failed (${verdict.reason}).`;
+  }
+  const recoveryRecordPath = join(
+    cleanup.recoveryDir,
+    L1_CLEANUP_RECOVERY_FILENAME,
+  );
+  return `L1 ${label} failed (${verdict.reason}; retained Compose project ${cleanup.projectName}; recovery record: ${recoveryRecordPath}).`;
+}
+
 /** Runs all required L1 suite controls (inner, Harbor unittest, forced timeout). */
 async function _runRequiredL1SuiteControls(
   options: Readonly<RunL1SuiteControlsOptions>,
@@ -1937,7 +1963,7 @@ async function _runRequiredL1SuiteControls(
     await previous;
     const verdict = await runCheck();
     if (!verdict.ok) {
-      throw new Error(`L1 ${label} failed (${verdict.reason}).`);
+      throw new Error(_formatL1SuiteFailureMessage(label, verdict));
     }
   }, Promise.resolve());
 }

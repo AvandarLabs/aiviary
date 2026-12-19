@@ -86,6 +86,9 @@ const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const ISO_TIMESTAMP_RE =
   /^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$/;
 const CANARY_LINE_RE = /^(?:<!--.*canary.*-->|#.*canary.*)$/i;
+const PYTEST_SESSION_START_RE = /^=+\s+test session starts\s+=+\r?$/gm;
+const PYTEST_COLLECTED_LINE_RE =
+  /^[ \t]*(?:collecting[^\r\n]*?[ \t]+)?collected[ \t]+([0-9]+)[ \t]+items?((?:[ \t]*\/[^\r\n]*)?)[ \t]*\r?$/gm;
 const PYTEST_SUMMARY_LINE_RE =
   /^=+\s+(.+?)\s+in\s+[0-9.]+s(?:\s+\([^)]*\))?\s*=+\r?$/gm;
 const MAX_CONTROL_MSG_BYTES = 1024 * 1024;
@@ -809,48 +812,170 @@ function _buildVerifierCounts(raw: {
   };
 }
 
+/** Extracts an optional non-negative integer count for a pytest token. */
+function _extractOptionalPytestCount(
+  body: string,
+  pattern: RegExp,
+): number | undefined {
+  const match = pattern.exec(body);
+  return match === null ? undefined : Number.parseInt(match[1] ?? "0", 10);
+}
+
 /** Extracts a non-negative integer count for a pytest summary token, or 0. */
 function _extractPytestCategoryCount(body: string, pattern: RegExp): number {
-  const match = pattern.exec(body);
-  return match === null ? 0 : Number.parseInt(match[1] ?? "0", 10);
+  return _extractOptionalPytestCount(body, pattern) ?? 0;
+}
+
+type PytestCollectionHeader = {
+  collected: number;
+  deselected?: number;
+  selected?: number;
+};
+
+/** Returns the log slice belonging solely to the final pytest session. */
+function _extractFinalPytestSessionPrefix(
+  text: string,
+  prevMatch: RegExpExecArray | undefined,
+  lastMatch: RegExpExecArray,
+): string {
+  const summaryStart = lastMatch.index ?? 0;
+  const afterPrev =
+    prevMatch === undefined ? 0 : (prevMatch.index ?? 0) + prevMatch[0].length;
+  const windowText = text.slice(afterPrev, summaryStart);
+  const lastHeader = [...windowText.matchAll(PYTEST_SESSION_START_RE)].at(-1);
+  if (lastHeader === undefined) {
+    return windowText;
+  }
+  return windowText.slice((lastHeader.index ?? 0) + lastHeader[0].length);
+}
+
+/** Parses an explicit pytest `collected N items` header inside a session. */
+function _parsePytestCollectionHeader(
+  sessionPrefix: string,
+): PytestCollectionHeader | undefined {
+  const match = [...sessionPrefix.matchAll(PYTEST_COLLECTED_LINE_RE)][0];
+  if (match === undefined) {
+    return undefined;
+  }
+  const suffix = match[2] ?? "";
+  return {
+    collected: Number.parseInt(match[1] ?? "0", 10),
+    deselected: _extractOptionalPytestCount(
+      suffix,
+      /\b([0-9]+)\s+deselected\b/i,
+    ),
+    selected: _extractOptionalPytestCount(suffix, /\b([0-9]+)\s+selected\b/i),
+  };
+}
+
+/** Resolves `collected - deselected` and detects explicit collection conflicts. */
+function _resolvePytestExpectedCount(
+  header: Readonly<PytestCollectionHeader> | undefined,
+  summaryDeselected: number | undefined,
+): { expected?: number; conflict: boolean } {
+  if (header === undefined) {
+    return { conflict: false };
+  }
+  if (
+    header.deselected !== undefined &&
+    summaryDeselected !== undefined &&
+    header.deselected !== summaryDeselected
+  ) {
+    return { conflict: true };
+  }
+  const deselected = summaryDeselected ?? header.deselected ?? 0;
+  if (deselected > header.collected) {
+    return { conflict: true };
+  }
+  const expected = header.collected - deselected;
+  if (header.selected !== undefined && header.selected !== expected) {
+    return { conflict: true };
+  }
+  return { expected, conflict: false };
+}
+
+/** Parses test outcome categories from one anchored pytest summary body. */
+function _extractPytestSummaryCategories(body: string): {
+  passed: number;
+  failed: number;
+  skipped: number;
+  other: number;
+  total: number;
+} {
+  const passed = _extractPytestCategoryCount(body, /\b([0-9]+)\s+passed\b/i);
+  const failed =
+    _extractPytestCategoryCount(body, /\b([0-9]+)\s+failed\b/i) +
+    _extractPytestCategoryCount(body, /\b([0-9]+)\s+errors?\b/i);
+  const skipped = _extractPytestCategoryCount(body, /\b([0-9]+)\s+skipped\b/i);
+  const other =
+    _extractPytestCategoryCount(body, /\b([0-9]+)\s+xfailed\b/i) +
+    _extractPytestCategoryCount(body, /\b([0-9]+)\s+xpassed\b/i);
+  return {
+    passed,
+    failed,
+    skipped,
+    other,
+    total: passed + failed + skipped + other,
+  };
+}
+
+/** Handles pytest logs without an anchored summary line. */
+function _parseUnanchoredPytestFallback(text: string): {
+  counts?: VerifierTestCounts;
+  conflict: boolean;
+} {
+  const header = _parsePytestCollectionHeader(text);
+  if (header !== undefined && header.collected > (header.deselected ?? 0)) {
+    return { conflict: true };
+  }
+  if (/\bno tests ran\b/i.test(text) || /\bcollected 0 items\b/i.test(text)) {
+    return { counts: { collected: 0, passed: 0, failed: 0 }, conflict: false };
+  }
+  return { conflict: false };
 }
 
 /** Parses counts from the last anchored pytest summary line (allowing CRLF). */
-function _parseAnchoredPytestSummary(
-  text: string,
-): VerifierTestCounts | undefined {
-  const lastMatch = [...text.matchAll(PYTEST_SUMMARY_LINE_RE)].at(-1);
-  if (lastMatch !== undefined) {
-    const body = lastMatch[1] ?? "";
-    if (/\bno tests ran\b/i.test(body)) {
-      return { collected: 0, passed: 0, failed: 0 };
-    }
-    const passed = _extractPytestCategoryCount(body, /\b([0-9]+)\s+passed\b/);
-    const failedOnly = _extractPytestCategoryCount(
-      body,
-      /\b([0-9]+)\s+failed\b/,
-    );
-    const errors = _extractPytestCategoryCount(body, /\b([0-9]+)\s+errors?\b/);
-    const skipped = _extractPytestCategoryCount(body, /\b([0-9]+)\s+skipped\b/);
-    const other =
-      _extractPytestCategoryCount(body, /\b([0-9]+)\s+xfailed\b/) +
-      _extractPytestCategoryCount(body, /\b([0-9]+)\s+xpassed\b/);
-    const failed = failedOnly + errors;
-    const collected = passed + failed + skipped + other;
-    if (collected > 0) {
-      return _buildVerifierCounts({
-        collected,
-        passed,
-        failed,
-        skipped,
-        other,
-      });
-    }
+function _parseAnchoredPytestSummary(text: string): {
+  counts?: VerifierTestCounts;
+  conflict: boolean;
+} {
+  const matches = [...text.matchAll(PYTEST_SUMMARY_LINE_RE)];
+  const lastMatch = matches.at(-1);
+  if (lastMatch === undefined) {
+    return _parseUnanchoredPytestFallback(text);
   }
-  if (/\bno tests ran\b/i.test(text) || /\bcollected 0 items\b/i.test(text)) {
-    return { collected: 0, passed: 0, failed: 0 };
+  const prevMatch = matches.length >= 2 ? matches.at(-2) : undefined;
+  const header = _parsePytestCollectionHeader(
+    _extractFinalPytestSessionPrefix(text, prevMatch, lastMatch),
+  );
+  const body = lastMatch[1] ?? "";
+  const summaryDeselected = _extractOptionalPytestCount(
+    body,
+    /\b([0-9]+)\s+deselected\b/i,
+  );
+  const resolved = _resolvePytestExpectedCount(header, summaryDeselected);
+  if (resolved.conflict) {
+    return { conflict: true };
   }
-  return undefined;
+  if (/\bno tests ran\b/i.test(body)) {
+    if (resolved.expected !== undefined && resolved.expected !== 0) {
+      return { conflict: true };
+    }
+    return { counts: { collected: 0, passed: 0, failed: 0 }, conflict: false };
+  }
+  const cats = _extractPytestSummaryCategories(body);
+  if (resolved.expected !== undefined && cats.total !== resolved.expected) {
+    return { conflict: true };
+  }
+  if (cats.total === 0) {
+    return resolved.expected === 0 || (summaryDeselected ?? 0) > 0
+      ? { counts: { collected: 0, passed: 0, failed: 0 }, conflict: false }
+      : { conflict: false };
+  }
+  return {
+    counts: _buildVerifierCounts({ collected: cats.total, ...cats }),
+    conflict: false,
+  };
 }
 
 /** Parses optional CTRF JSON summary, distinguishing malformed files from absence. */
@@ -908,13 +1033,16 @@ function _reconcileVerifierSources(
     return { conflict: true };
   }
   const pytest = _parseAnchoredPytestSummary(input.stdoutText ?? "");
-  if (ctrf.counts !== undefined && pytest !== undefined) {
-    if (!_verifierCountsAgree(ctrf.counts, pytest)) {
+  if (pytest.conflict) {
+    return { conflict: true };
+  }
+  if (ctrf.counts !== undefined && pytest.counts !== undefined) {
+    if (!_verifierCountsAgree(ctrf.counts, pytest.counts)) {
       return { conflict: true };
     }
     return { counts: ctrf.counts, conflict: false };
   }
-  return { counts: ctrf.counts ?? pytest, conflict: false };
+  return { counts: ctrf.counts ?? pytest.counts, conflict: false };
 }
 
 /**
@@ -2690,7 +2818,8 @@ type OuterNativeProcessTracker = {
   trackRun: (runPromise: Promise<OuterProcessResult>) => void;
   getSettled: () => Promise<void>;
   areCreatorsStopped: () => boolean;
-  abortIfRunning: () => void;
+  isTeardownRequested: () => boolean;
+  requestTeardown: () => void;
   detachParentAbort: () => void;
 };
 
@@ -2725,21 +2854,21 @@ function _createOuterNativeTracker(
     controller,
     parentSignal,
   );
-  let running = false;
+  let finished = false;
+  let teardownRequested = false;
   let creatorsStopped = true;
   let settledPromise: Promise<void> = Promise.resolve();
   return {
     signal: controller.signal,
     trackRun: (runPromise) => {
-      running = true;
       creatorsStopped = false;
       settledPromise = runPromise.then(
         (result) => {
-          running = false;
+          finished = true;
           creatorsStopped = result.creatorsStopped !== false;
         },
         (error: unknown) => {
-          running = false;
+          finished = true;
           creatorsStopped = _errorCode(error) === "ENOENT";
         },
       );
@@ -2750,8 +2879,12 @@ function _createOuterNativeTracker(
     areCreatorsStopped: () => {
       return creatorsStopped;
     },
-    abortIfRunning: () => {
-      if (running && !controller.signal.aborted) {
+    isTeardownRequested: () => {
+      return teardownRequested;
+    },
+    requestTeardown: () => {
+      teardownRequested = true;
+      if (!finished && !controller.signal.aborted) {
         controller.abort(new Error("Outer Harbor teardown requested."));
       }
     },
@@ -2766,7 +2899,7 @@ async function _runSharedOuterTeardownOnce(
   projectConfirmer: Readonly<OuterProjectConfirmer>,
   hasReturnedAttempt: () => boolean,
 ): Promise<void> {
-  tracker.abortIfRunning();
+  tracker.requestTeardown();
   await tracker.getSettled().catch(() => {});
   const creatorsStopped = tracker.areCreatorsStopped();
   try {
@@ -2812,6 +2945,7 @@ function _createHarborTeardown(
 ): () => Promise<void> {
   let teardownPromise: Promise<void> | undefined;
   return () => {
+    tracker.requestTeardown();
     if (teardownPromise === undefined) {
       teardownPromise = _runSharedOuterTeardownOnce(
         prep,
@@ -2840,7 +2974,7 @@ async function _invokeHarborRun(
     outerProjectToken: prep.outerProjectToken,
     jobName: prep.jobName,
   });
-  if (tracker.signal.aborted) {
+  if (tracker.isTeardownRequested() || tracker.signal.aborted) {
     throw new Error("Outer Harbor trial aborted before launch.");
   }
   const runPromise = runner(

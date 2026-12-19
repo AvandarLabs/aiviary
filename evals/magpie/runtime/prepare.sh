@@ -36,7 +36,12 @@ validate_empty_staging_dest() {
       echo "Refusing non-directory workspace staging destination: $dest_dir" >&2
       exit 2
     fi
-    if [ -n "$(find "$dest_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    local first_entry=""
+    if ! first_entry="$(find "$dest_dir" -mindepth 1 -maxdepth 1 -print -quit)"; then
+      echo "Refusing unreadable workspace staging destination (could not verify empty directory): $dest_dir" >&2
+      exit 2
+    fi
+    if [ -n "$first_entry" ]; then
       echo "Refusing populated workspace staging destination (must be a new or empty directory): $dest_dir" >&2
       exit 2
     fi
@@ -121,7 +126,6 @@ done
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd -P)"
 
 if [ -n "$STAGE_WS_SRC" ]; then
-  validate_empty_staging_dest "$STAGE_WS_SRC"
   stage_runtime_workspace_sources "$REPO_ROOT" "$STAGE_WS_SRC"
   exit 0
 fi

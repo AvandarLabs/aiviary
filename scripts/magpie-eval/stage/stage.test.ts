@@ -2062,6 +2062,42 @@ describe("stage offline runtime and verifier replay", () => {
         "secret\n",
       );
 
+      // N5 Codex reproduction: populated directory with read bit cleared (chmod 0300)
+      // causes `find` to fail with Permission denied and MUST be rejected untouched!
+      const unreadableDir = join(tempRoot, "unreadable-0300-dest");
+      await mkdir(unreadableDir, { recursive: true });
+      await writeFile(
+        join(unreadableDir, "keep.txt"),
+        "do-not-touch\n",
+        "utf8",
+      );
+      await chmod(unreadableDir, 0o300);
+      let unreadableExit = 0;
+      let unreadableStderr = "";
+      try {
+        try {
+          execFileSync(
+            "bash",
+            [PREPARE_SH, "--stage-workspace-src", unreadableDir],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+          );
+        } catch (error: unknown) {
+          const err = error as { status?: number; stderr?: Buffer | string };
+          unreadableExit = err.status ?? -1;
+          unreadableStderr = String(err.stderr ?? "");
+        }
+      } finally {
+        await chmod(unreadableDir, 0o700);
+      }
+      expect(unreadableExit).not.toBe(0);
+      expect(unreadableStderr).toMatch(/unreadable|permission denied|verify/i);
+      expect(await readFile(join(unreadableDir, "keep.txt"), "utf8")).toBe(
+        "do-not-touch\n",
+      );
+      await expect(
+        lstat(join(unreadableDir, "package.json")),
+      ).rejects.toThrow();
+
       // Control: verified empty existing directory succeeds cleanly.
       const emptyDest = join(tempRoot, "empty-dest");
       await mkdir(emptyDest, { recursive: true });
@@ -2417,7 +2453,7 @@ describe("stage offline runtime and verifier replay", () => {
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("N6: fails closed on L1 Compose teardown failure, stops remaining profiles, and retains override scratch and project identity", async () => {
     const innerImageId = `sha256:${"1".repeat(64)}`;
@@ -2568,6 +2604,63 @@ describe("stage offline runtime and verifier replay", () => {
       expect(await readdir(okWorkBase)).toEqual([]);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("N10: includes retained Compose project name and recovery-record path in stageInputs error on L1 teardown failure", async () => {
+    const fx = await _createSyntheticStage("magpie-stage-n10-");
+    try {
+      const outPath = join(fx.root, "campaign-n10");
+      const recoveryDir = join(fx.root, "l1-recovery", "outer-constraints");
+      const projectName = "magpie-l1-outer-constraints-deadbeef";
+      const expectedRecoveryRecord = join(recoveryDir, "cleanup-recovery.json");
+      const failingIsolation =
+        async (): Promise<l1ControlsModule.L1IsolationControlResult> => {
+          return {
+            ok: false,
+            reason: "stop_unconfirmed",
+            unconfirmedCleanup: {
+              profileId: "outer:constraints-scheduling",
+              projectName,
+              containerId: "ctr-n10-stuck",
+              recoveryDir,
+              overridePath: join(recoveryDir, "override.yaml"),
+              baseComposePath: join(
+                REPO_ROOT,
+                "evals",
+                "magpie",
+                "outer",
+                "compose.yaml",
+              ),
+            },
+          };
+        };
+
+      let thrownMessage = "";
+      try {
+        await stageInputs({
+          inputs: fx.inputsDir,
+          out: outPath,
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+          suiteControls: {
+            ...fx.suiteControls,
+            runIsolationAndEnvControls: failingIsolation,
+          },
+          ollamaVersions: fx.ollamaVersions,
+        });
+      } catch (error: unknown) {
+        thrownMessage = error instanceof Error ? error.message : String(error);
+      }
+      expect(thrownMessage).toContain("stop_unconfirmed");
+      expect(thrownMessage).toContain(projectName);
+      expect(thrownMessage).toContain(expectedRecoveryRecord);
+      await expect(lstat(join(outPath, "campaign.json"))).rejects.toThrow();
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
     }
   });
 });

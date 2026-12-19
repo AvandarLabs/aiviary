@@ -494,7 +494,7 @@ export function buildAttachErrorWorkerKillArgv(
     containerId,
     "sh",
     "-c",
-    'kill -9 "$1" 2>/dev/null || true',
+    'kill -9 "$1" 2>/dev/null || test ! -e "/proc/$1"',
     "magpie-gate-kill",
     pid,
   ];
@@ -1420,6 +1420,53 @@ async function _awaitBoundedSettlement(
   }
 }
 
+/** Extracts a string errno code from `error` or its `cause`, if present. */
+function _extractErrnoCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string") {
+    return code;
+  }
+  if ("cause" in error) {
+    const cause = (error as { cause?: unknown }).cause;
+    if (typeof cause === "object" && cause !== null) {
+      const causeCode = (cause as { code?: unknown }).code;
+      if (typeof causeCode === "string") {
+        return causeCode;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Returns true iff a cleanup rejection independently confirms target absence. */
+function _isConfirmedAbsentCleanupError(
+  kind: "unlink" | "kill",
+  error: unknown,
+): boolean {
+  const code = _extractErrnoCode(error);
+  const message = error instanceof Error ? error.message : String(error);
+  if (kind === "unlink") {
+    return code === "ENOENT" || /\bENOENT\b|no such file/i.test(message);
+  }
+  return code === "ESRCH" || /\bESRCH\b|no such process/i.test(message);
+}
+
+/** Runs one cleanup op, returning true only on success or confirmed absence. */
+async function _runConfirmedCleanupTask(
+  kind: "unlink" | "kill",
+  run: () => Promise<void>,
+): Promise<boolean> {
+  try {
+    await run();
+    return true;
+  } catch (error: unknown) {
+    return _isConfirmedAbsentCleanupError(kind, error);
+  }
+}
+
 /** Starts FIFO unlink and optional worker-PID kill under shared execOptions. */
 function _startCleanupTasks(options: {
   state: Readonly<GatedLifecycleState>;
@@ -1427,28 +1474,56 @@ function _startCleanupTasks(options: {
   containerId: string;
   gateFifoPath: string;
   execOptions: Readonly<{ timeoutMs: number; signal: AbortSignal }>;
-}): Array<Promise<unknown>> {
-  const tasks: Array<Promise<unknown>> = [
-    options.ops
-      .unlinkGateFifo(
+}): Array<Promise<boolean>> {
+  const tasks: Array<Promise<boolean>> = [
+    _runConfirmedCleanupTask("unlink", () => {
+      return options.ops.unlinkGateFifo(
         options.containerId,
         options.gateFifoPath,
         options.execOptions,
-      )
-      .catch(() => {}),
+      );
+    }),
   ];
-  if (options.state.workerPid !== undefined) {
+  const workerPid = options.state.workerPid;
+  if (workerPid !== undefined) {
     tasks.push(
-      options.ops
-        .killGatedWorkerPid(
+      _runConfirmedCleanupTask("kill", () => {
+        return options.ops.killGatedWorkerPid(
           options.containerId,
-          options.state.workerPid,
+          workerPid,
           options.execOptions,
-        )
-        .catch(() => {}),
+        );
+      }),
     );
   }
   return tasks;
+}
+
+/** Awaits boolean cleanup tasks under `timeoutMs`, reporting settlement and success. */
+async function _awaitBoundedCleanupOutcome(
+  tasks: ReadonlyArray<Promise<boolean>>,
+  timeoutMs: number,
+): Promise<{ settled: boolean; confirmed: boolean }> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      Promise.all(tasks).then((outcomes) => {
+        return { settled: true, confirmed: outcomes.every(Boolean) };
+      }),
+      new Promise<{ settled: boolean; confirmed: boolean }>(
+        (resolvePromise) => {
+          timer = setTimeout(() => {
+            resolvePromise({ settled: false, confirmed: false });
+          }, timeoutMs);
+          timer.unref();
+        },
+      ),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /** Kills any gated worker PID, unlinks its FIFO, and kills the local child under one deadline. */
@@ -1463,6 +1538,7 @@ async function _cleanupCancelledOrFailedLaunch(options: {
   const remainingMs = Math.max(0, deadlineMs - Date.now());
   try {
     if (remainingMs === 0) {
+      state.cleanupConfirmed = false;
       state.launchUnconfirmed = true;
       return false;
     }
@@ -1474,12 +1550,12 @@ async function _cleanupCancelledOrFailedLaunch(options: {
       gateFifoPath,
       execOptions: { timeoutMs: remainingMs, signal: cleanupAbort.signal },
     });
-    const settled = await _awaitBoundedSettlement(
-      Promise.allSettled(tasks),
-      remainingMs,
-    );
-    if (!settled) {
+    const outcome = await _awaitBoundedCleanupOutcome(tasks, remainingMs);
+    if (!outcome.settled) {
       cleanupAbort.abort(new Error("Gated launch cleanup timed out."));
+    }
+    if (!outcome.settled || !outcome.confirmed) {
+      state.cleanupConfirmed = false;
       state.launchUnconfirmed = true;
       return false;
     }

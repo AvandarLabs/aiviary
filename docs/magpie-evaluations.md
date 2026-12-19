@@ -459,8 +459,9 @@ from strictly offline L1 verification:
   task image/mount profiles (the inner Compose stack plus all three outer task
   images matching Harbor `0.30.0`'s resolved `auto_mounting=False` mount config
   with zero host binds shadowing `/logs/{agent,verifier,artifacts}`, failing
-  closed with `stop_unconfirmed` and retaining override scratch and recovery
-  metadata if Compose teardown fails),
+  closed with `stop_unconfirmed`, retaining override scratch and recovery
+  metadata, and surfacing the retained project name and recovery-record path in
+  the stage error if Compose teardown fails),
   exact `buildSterileArmEnv` startup env for both arms, relay `/api/tags`, and
   denial of `/api/pull`, direct Ollama, internet, and other host ports, and the
   short-deadline forced-timeout detached-writer Harbor control extracting
@@ -570,14 +571,17 @@ chmod 0755 /app`, preserving original input files, modes, and verifier
   reconciling native process exit status/signal, typed Harbor exceptions,
   `result.json` vs `verifier/reward.txt` agreement, all available final
   verifier test count sources (both CTRF summary and anchored pytest summary
-  when both exist, failing closed on disagreement), and coherent binary reward
+  when both exist, failing closed on disagreement, and requiring pytest-only
+  sessions to account for explicit `collected - deselected` totals), and coherent binary reward
   (`0` vs `1`) where reported categories account for all collected tests and
   explain binary failure (`failed > 0` for reward `0`, all collected passed for
   reward `1`). Tracks each outer slot's Harbor Compose project from creation
   via `dev.avandar.magpie.outer_slot` labels and job trial names, sharing a
   single idempotent teardown sequence between `runOuter`'s `finally` and the
-  registered campaign teardown callback so confirmed creator exit and project
-  deletion settle repeated cleanup cleanly without stranding the machine lock.
+  registered campaign teardown callback (latching teardown before runner launch)
+  so confirmed creator exit and project deletion settle ownership cleanly
+  without stranding the machine lock even when an earlier dispatched slot
+  invalidated the row with `stop_unconfirmed`.
   Preserves a measured `AgentTimeoutError` with established
   reward (`complete: true`, `timedPass: false`, `successAfterTimeout: true`),
   while recording an infrastructure fault on nonzero native exit, signal

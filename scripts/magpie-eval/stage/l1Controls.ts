@@ -200,6 +200,9 @@ export type L1ComposeExec = (
   env: Readonly<Record<string, string>>,
 ) => Promise<{ stdout: string; stderr: string }>;
 
+/** Recovery metadata filename retained under `recoveryDir` on L1 teardown failure. */
+export const L1_CLEANUP_RECOVERY_FILENAME = "cleanup-recovery.json" as const;
+
 /** Retained Compose identity persisted when L1 teardown fails to confirm. */
 export type L1UnconfirmedCleanup = {
   profileId: L1IsolationProfileSpec["profileId"];
@@ -1076,7 +1079,7 @@ async function _recordUnconfirmedL1Cleanup(options: {
     baseComposePath: options.prepared.baseComposePath,
   };
   await writeFile(
-    join(options.profileDir, "cleanup-recovery.json"),
+    join(options.profileDir, L1_CLEANUP_RECOVERY_FILENAME),
     `${JSON.stringify(
       {
         ...info,

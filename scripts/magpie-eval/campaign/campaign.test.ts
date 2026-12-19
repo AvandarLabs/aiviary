@@ -4007,4 +4007,368 @@ describe("campaign recovery and pair execution orchestration", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   });
+
+  it("N9: settles outer ownership and releases machine lock when dispatched slot returns stopConfirmed: false but final teardown confirms creator exit and project absence", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-n9-dispatched-")),
+    );
+    const { runOuter } = await import("../outer/outer.ts");
+    const { createConnection } = await import("node:net");
+    const sendCtl = async (
+      socketPath: string,
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      return new Promise((resolvePromise, reject) => {
+        const sock = createConnection({
+          path: socketPath,
+          allowHalfOpen: true,
+        });
+        let buf = "";
+        sock.once("error", reject);
+        sock.once("connect", () => {
+          sock.end(`${JSON.stringify(payload)}\n`, "utf8");
+        });
+        sock.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+        });
+        sock.once("end", () => {
+          resolvePromise(JSON.parse(buf) as Record<string, unknown>);
+        });
+      });
+    };
+    const seedOuterTask = async (outDir: string, runId: string) => {
+      const stagedDir = join(resolveSiblingRuntimeDir(outDir), "staged");
+      const taskDir = join(stagedDir, "tasks", "constraints-scheduling");
+      await mkdir(join(taskDir, "tests"), { recursive: true });
+      const instructionText = "Schedule meetings without conflicts.\n";
+      const testPyText = "def test_ok():\n    assert True\n";
+      await writeFile(join(taskDir, "instruction.md"), instructionText, {
+        mode: 0o600,
+      });
+      await writeFile(join(taskDir, "tests", "test_outputs.py"), testPyText, {
+        mode: 0o600,
+      });
+      await writeFile(
+        join(stagedDir, "cache-manifest.json"),
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            runId,
+            entries: {
+              "tasks/constraints-scheduling/instruction.md": {
+                sha256: sha256Hex(Buffer.from(instructionText, "utf8")),
+                bytes: Buffer.byteLength(instructionText, "utf8"),
+                mode: 0o600,
+              },
+              "tasks/constraints-scheduling/tests/test_outputs.py": {
+                sha256: sha256Hex(Buffer.from(testPyText, "utf8")),
+                bytes: Buffer.byteLength(testPyText, "utf8"),
+                mode: 0o600,
+              },
+            },
+          },
+          undefined,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+      return {
+        instructionSha: sha256Hex(Buffer.from(instructionText, "utf8")),
+      };
+    };
+    const makeUnconfirmedSlotResult = () => {
+      return {
+        execution: {
+          exitCode: 0,
+          signal: null,
+          supervisorTimeout: false,
+          nativeTimeout: false,
+          terminalReason: "normal_stop" as const,
+          turns: { status: "observed" as const, value: 2 },
+          requestedCalls: { status: "observed" as const, value: 2 },
+          callStarts: { status: "observed" as const, value: 2 },
+          callFailures: { status: "observed" as const, value: 0 },
+          errors: { status: "observed" as const, value: 0 },
+          guardEvents: { status: "observed" as const, value: 0 },
+          editEvents: { status: "observed" as const, value: 1 },
+          compactionEvents: { status: "observed" as const, value: 0 },
+          requests: { status: "observed" as const, value: 2 },
+          firstPromptTokens: { status: "observed" as const, value: 300 },
+          inputTokens: { status: "observed" as const, value: 600 },
+          cacheReadTokens: { status: "observed" as const, value: 100 },
+          cacheWriteTokens: { status: "observed" as const, value: 0 },
+          outputTokens: { status: "observed" as const, value: 80 },
+          interruptedRequests: { status: "observed" as const, value: 0 },
+          drainedRequests: { status: "observed" as const, value: 0 },
+          deliveredBytes: { status: "observed" as const, value: 1024 },
+          counterSource: "relay_and_pi" as const,
+          coverage: "complete" as const,
+        },
+        initial: undefined,
+        elapsedMs: 1_500,
+        terminationLatencyMs: 25,
+        warmState: "warm" as const,
+        reloaded: false,
+        startedAtUtc: "2026-12-19T12:00:00.000Z",
+        stopConfirmed: false,
+        failureReasons: [],
+      };
+    };
+
+    try {
+      // 1. Codex reproduction: dispatched slot returns stopConfirmed: false, creators stop,
+      //    and final project deletion confirms absence -> row stays invalid and scoring halts,
+      //    AND machine lock is released with zero retained ownership faults!
+      const outConfirmed = join(sandbox, "campaign-n9-confirmed");
+      const lockConfirmed = join(sandbox, "n9-confirmed.lock");
+      const seeded = await _seedCalibratedCampaign({ out: outConfirmed });
+      const { instructionSha } = await seedOuterTask(
+        outConfirmed,
+        seeded.campaign.runId,
+      );
+      let outerInvocations = 0;
+      let confirmDeleteCalls = 0;
+      const summary = await executePairs({
+        out: outConfirmed,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath: lockConfirmed,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        runInnerSlot: async (ctx) => {
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        invokeRunOuter: (outerOpts) => {
+          outerInvocations += 1;
+          return runOuter({
+            ...outerOpts,
+            verifyWorkerAppWritable: async () => {},
+            executeSlot: async () => {
+              return makeUnconfirmedSlotResult();
+            },
+            cancelSlot: async (cid) => {
+              throw new Error(`No such container: ${cid}`);
+            },
+            confirmOuterProjectDeleted: async () => {
+              confirmDeleteCalls += 1;
+            },
+            runProcess: async (inv) => {
+              const sock = inv.env.MAGPIE_OUTER_CONTROL_SOCKET ?? "";
+              const token = inv.env.MAGPIE_OUTER_CONTROL_TOKEN ?? "";
+              await sendCtl(sock, {
+                op: "setup",
+                token,
+                arm: outerOpts.slot.arm,
+                model: outerOpts.slot.model,
+                containerId: "ctr-n9-dispatched-ok",
+              });
+              const runReply = await sendCtl(sock, {
+                op: "run",
+                token,
+                arm: outerOpts.slot.arm,
+                model: outerOpts.slot.model,
+                containerId: "ctr-n9-dispatched-ok",
+                instructionSha256: instructionSha,
+                startNs: String(process.hrtime.bigint()),
+              });
+              expect(runReply.accepted).toBe(false);
+              expect(runReply.reason).toBe("stop_unconfirmed");
+              const jobName =
+                inv.argv[inv.argv.indexOf("--job-name") + 1] ?? "";
+              const trialDir = join(outerOpts.jobs, jobName, "trial-001");
+              await mkdir(join(trialDir, "verifier"), { recursive: true });
+              await writeFile(
+                join(trialDir, "result.json"),
+                `${JSON.stringify({
+                  task_name: outerOpts.slot.task,
+                  finished_at: "2026-12-19T12:01:00.000Z",
+                  agent_info: { name: "magpie-harbor" },
+                  config: {
+                    agent: {
+                      model_name: outerOpts.slot.model,
+                      kwargs: { arm: outerOpts.slot.arm },
+                    },
+                  },
+                  verifier_result: null,
+                  exception_info: {
+                    exception_type: "MagpieStopUnconfirmedError",
+                  },
+                })}\n`,
+                "utf8",
+              );
+              return {
+                exitCode: 0,
+                stdout: "",
+                stderr: "",
+                creatorsStopped: true,
+              };
+            },
+          });
+        },
+      });
+
+      // Row stays invalid and scoring halts after the first outer arm.
+      expect(summary.complete).toBe(false);
+      expect(outerInvocations).toBe(1);
+      expect(confirmDeleteCalls).toBe(1);
+      const persistedOuterRows = (
+        await readEvidence(outConfirmed)
+      ).attempts.filter((row) => {
+        return row.slot.tier === "outer";
+      });
+      expect(persistedOuterRows).toHaveLength(1);
+      expect(persistedOuterRows[0]!.valid).toBe(false);
+      expect(persistedOuterRows[0]!.invalidationReasons).toContain(
+        "stop_unconfirmed",
+      );
+
+      // Machine lock MUST be released and NO cleanup_failed or active owner retained!
+      await expect(lstat(lockConfirmed)).rejects.toThrow();
+      const confirmedMarkers = JSON.parse(
+        await readFile(
+          join(resolveSiblingRuntimeDir(outConfirmed), "pair-markers.json"),
+          "utf8",
+        ),
+      ) as {
+        ownershipRecords?: unknown[];
+        invalidGroups?: Record<string, number[]>;
+      };
+      expect(confirmedMarkers.ownershipRecords ?? []).toEqual([]);
+      expect(
+        confirmedMarkers.invalidGroups?.["outer-r1-01-constraints-scheduling"],
+      ).toEqual([1]);
+
+      // 2. Control: if final deletion STILL fails after stopConfirmed: false,
+      //    lock MUST remain held and native_process cleanup_failed owner retained!
+      const outFailed = join(sandbox, "campaign-n9-delete-failed");
+      const lockFailed = join(sandbox, "n9-delete-failed.lock");
+      const seededFailed = await _seedCalibratedCampaign({ out: outFailed });
+      const { instructionSha: failedSha } = await seedOuterTask(
+        outFailed,
+        seededFailed.campaign.runId,
+      );
+      await expect(
+        executePairs({
+          out: outFailed,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockFailed,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          runInnerSlot: async (ctx) => {
+            return _buildSyntheticAttempt({
+              campaignId: ctx.campaignId,
+              slot: ctx.slot,
+              configId: ctx.configId,
+              attemptGroup: ctx.attemptGroup,
+              actualOrder: ctx.actualOrder,
+              mode: "pass",
+            });
+          },
+          runInnerReport: async () => {
+            return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+          },
+          invokeRunOuter: (outerOpts) => {
+            return runOuter({
+              ...outerOpts,
+              verifyWorkerAppWritable: async () => {},
+              executeSlot: async () => {
+                return makeUnconfirmedSlotResult();
+              },
+              cancelSlot: async () => {
+                throw new Error("stop_unconfirmed");
+              },
+              confirmOuterProjectDeleted: async () => {
+                throw new Error("stop_unconfirmed: container still alive");
+              },
+              runProcess: async (inv) => {
+                const sock = inv.env.MAGPIE_OUTER_CONTROL_SOCKET ?? "";
+                const token = inv.env.MAGPIE_OUTER_CONTROL_TOKEN ?? "";
+                await sendCtl(sock, {
+                  op: "setup",
+                  token,
+                  arm: outerOpts.slot.arm,
+                  model: outerOpts.slot.model,
+                  containerId: "ctr-n9-stuck",
+                });
+                await sendCtl(sock, {
+                  op: "run",
+                  token,
+                  arm: outerOpts.slot.arm,
+                  model: outerOpts.slot.model,
+                  containerId: "ctr-n9-stuck",
+                  instructionSha256: failedSha,
+                  startNs: String(process.hrtime.bigint()),
+                });
+                const jobName =
+                  inv.argv[inv.argv.indexOf("--job-name") + 1] ?? "";
+                const trialDir = join(outerOpts.jobs, jobName, "trial-001");
+                await mkdir(join(trialDir, "verifier"), { recursive: true });
+                await writeFile(
+                  join(trialDir, "result.json"),
+                  `${JSON.stringify({
+                    task_name: outerOpts.slot.task,
+                    finished_at: "2026-12-19T12:01:00.000Z",
+                    agent_info: { name: "magpie-harbor" },
+                    config: {
+                      agent: {
+                        model_name: outerOpts.slot.model,
+                        kwargs: { arm: outerOpts.slot.arm },
+                      },
+                    },
+                    verifier_result: null,
+                    exception_info: {
+                      exception_type: "MagpieStopUnconfirmedError",
+                    },
+                  })}\n`,
+                  "utf8",
+                );
+                return {
+                  exitCode: 0,
+                  stdout: "",
+                  stderr: "",
+                  creatorsStopped: true,
+                };
+              },
+            });
+          },
+        }),
+      ).rejects.toThrow(/stop_unconfirmed/i);
+
+      expect((await lstat(lockFailed)).isFile()).toBe(true);
+      const failedMarkers = JSON.parse(
+        await readFile(
+          join(resolveSiblingRuntimeDir(outFailed), "pair-markers.json"),
+          "utf8",
+        ),
+      ) as {
+        ownershipRecords?: Array<{
+          kind: string;
+          status: string;
+          faultCode?: string;
+        }>;
+      };
+      expect(failedMarkers.ownershipRecords).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "native_process",
+            status: "cleanup_failed",
+            faultCode: "stop_unconfirmed",
+          }),
+        ]),
+      );
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

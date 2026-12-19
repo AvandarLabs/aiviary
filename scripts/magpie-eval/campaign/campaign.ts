@@ -880,15 +880,15 @@ async function _persistOuterOwnershipFailed(
   ).catch(() => {});
 }
 
-/** Confirms outer teardowns on error, persisting uncertain ownership if any fail. */
-async function _confirmOuterTeardownsOnError(
-  state: ExecutionState,
-  ctx: Readonly<OuterSlotExecContext>,
-  ownerId: string,
-  registered: readonly RegisteredTeardownEntry[],
-): Promise<void> {
+/** Confirms registered outer teardowns and settles durable outer ownership. */
+async function _settleOuterSlotOwnership(options: {
+  state: ExecutionState;
+  ctx: Readonly<OuterSlotExecContext>;
+  ownerId: string;
+  registered: readonly RegisteredTeardownEntry[];
+}): Promise<void> {
   const settled = await Promise.allSettled(
-    registered.map(async (entry) => {
+    options.registered.map(async (entry) => {
       await entry.teardown();
       entry.unregister();
     }),
@@ -897,26 +897,6 @@ async function _confirmOuterTeardownsOnError(
     return item.status === "rejected";
   });
   if (hasFailure) {
-    await _persistOuterOwnershipFailed(state, ctx, ownerId);
-    return;
-  }
-  if (state.ownershipRecords.delete(ownerId)) {
-    await writePairMarkersAtomic(
-      state.runtimeDir,
-      _buildPairMarkersFromState(state),
-    ).catch(() => {});
-  }
-}
-
-/** Releases outer teardowns and removes durable outer ownership after confirmation. */
-async function _finalizeOuterSlotOwnership(options: {
-  state: ExecutionState;
-  ctx: Readonly<OuterSlotExecContext>;
-  ownerId: string;
-  attempt: Readonly<Attempt>;
-  registered: readonly RegisteredTeardownEntry[];
-}): Promise<void> {
-  if (options.attempt.invalidationReasons.includes("stop_unconfirmed")) {
     await _persistOuterOwnershipFailed(
       options.state,
       options.ctx,
@@ -924,9 +904,6 @@ async function _finalizeOuterSlotOwnership(options: {
     );
     return;
   }
-  options.registered.forEach((entry) => {
-    entry.unregister();
-  });
   if (options.state.ownershipRecords.delete(options.ownerId)) {
     await writePairMarkersAtomic(
       options.state.runtimeDir,
@@ -946,7 +923,7 @@ async function _defaultRunOuterSlot(
   const registered: RegisteredTeardownEntry[] = [];
   _setInFlightPhase(state, "dispatching");
   try {
-    const attempt = await invokeOuter(
+    return await invokeOuter(
       _buildDefaultRunOuterOptions(ctx, async (teardown, metadata) => {
         const memoized = _memoizeTeardown(teardown);
         registered.push({
@@ -963,17 +940,13 @@ async function _defaultRunOuterSlot(
         }
       }),
     );
-    await _finalizeOuterSlotOwnership({
+  } finally {
+    await _settleOuterSlotOwnership({
       state,
       ctx,
       ownerId: outerOwnerId,
-      attempt,
       registered,
     });
-    return attempt;
-  } catch (error: unknown) {
-    await _confirmOuterTeardownsOnError(state, ctx, outerOwnerId, registered);
-    throw error;
   }
 }
 

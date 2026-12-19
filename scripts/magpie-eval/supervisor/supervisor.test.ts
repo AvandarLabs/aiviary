@@ -2711,4 +2711,164 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
     expect(killOptions?.signal?.aborted).toBe(true);
     releaseKill();
   });
+
+  it("R2: preserves cleanup uncertainty when unlink or PID-kill rejects with non-absent errors while accepting confirmed absent targets", async () => {
+    const { PassThrough } = await import("node:stream");
+
+    const buildLifecycle = (options: {
+      containerId: string;
+      pid: string;
+      attachError?: Error;
+      openMode: "wait-abort" | "resolve";
+      killGatedWorkerPid: GatedWorkerLifecycleOps["killGatedWorkerPid"];
+      unlinkGateFifo: GatedWorkerLifecycleOps["unlinkGateFifo"];
+    }) => {
+      let openReady!: () => void;
+      const openReadyPromise = new Promise<void>((r) => {
+        openReady = r;
+      });
+      const stderr = new PassThrough();
+      let closeCb:
+        | ((code: number | null, signal: NodeJS.Signals | null) => void)
+        | undefined;
+      const handle = startGatedWorkerLifecycle(
+        {
+          containerId: options.containerId,
+          cgroupName: "magpie-worker",
+          argv: ["/opt/m2/bin/node", "/opt/m2/workspace/app.ts"],
+          env: { TZ: "UTC" },
+          cwd: "/app",
+          input: Buffer.from("Reply OK.", "utf8"),
+          onStdoutLine: () => {},
+        },
+        {
+          createGateFifo: async () => {},
+          spawnGatedChild: () => {
+            queueMicrotask(() => {
+              stderr.write(`__MAGPIE_WORKER_PID__${options.pid}\n`);
+            });
+            return {
+              stdout: new PassThrough(),
+              stderr,
+              stdin: new PassThrough(),
+              kill: () => {
+                closeCb?.(null, "SIGKILL");
+              },
+              onceError: () => {},
+              onceClose: (cb) => {
+                closeCb = cb;
+              },
+            };
+          },
+          attachWorkerPid: async () => {
+            if (options.attachError !== undefined) {
+              openReady();
+              throw options.attachError;
+            }
+          },
+          openGateFifo: ({ signal }) => {
+            openReady();
+            if (options.openMode === "resolve") {
+              return Promise.resolve();
+            }
+            return new Promise<void>((_res, rej) => {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  rej(new Error("aborted"));
+                },
+                { once: true },
+              );
+            });
+          },
+          killGatedWorkerPid: options.killGatedWorkerPid,
+          unlinkGateFifo: options.unlinkGateFifo,
+        },
+        { gateOpenTimeoutMs: 50, gateJoinTimeoutMs: 100 },
+      );
+      return { handle, openReadyPromise };
+    };
+
+    // 1. Codex reproduction: both unlink and PID-kill reject promptly with generic errors.
+    const bothReject = buildLifecycle({
+      containerId: "ctr-r2-both-reject",
+      pid: "7201",
+      openMode: "wait-abort",
+      killGatedWorkerPid: async () => {
+        throw new Error("docker exec kill failed");
+      },
+      unlinkGateFifo: async () => {
+        throw new Error("docker exec unlink failed");
+      },
+    });
+    await bothReject.openReadyPromise;
+    expect(await bothReject.handle.cancelLaunch!()).toBe(false);
+    expect(await bothReject.handle.waitLaunchSettled!()).toBe(false);
+
+    // 2. Attach failure where PID kill rejects with EPERM: waitLaunchSettled and cancelLaunch both report false.
+    const attachReject = buildLifecycle({
+      containerId: "ctr-r2-attach-kill-reject",
+      pid: "7202",
+      attachError: new Error("cgroup attach failed"),
+      openMode: "resolve",
+      killGatedWorkerPid: async () => {
+        throw Object.assign(new Error("operation not permitted"), {
+          code: "EPERM",
+        });
+      },
+      unlinkGateFifo: async () => {},
+    });
+    await attachReject.openReadyPromise;
+    expect(await attachReject.handle.waitLaunchSettled!()).toBe(false);
+    expect(await attachReject.handle.cancelLaunch!()).toBe(false);
+
+    // 3. Unlink rejects with non-absent error after placement settled while kill resolves.
+    const unlinkReject = buildLifecycle({
+      containerId: "ctr-r2-unlink-reject",
+      pid: "7203",
+      openMode: "resolve",
+      killGatedWorkerPid: async () => {},
+      unlinkGateFifo: async () => {
+        throw new Error("read-only filesystem");
+      },
+    });
+    await unlinkReject.openReadyPromise;
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    expect(await unlinkReject.handle.cancelLaunch!()).toBe(false);
+    expect(await unlinkReject.handle.waitLaunchSettled!()).toBe(false);
+
+    // 4. Control: independently confirmed absent targets (ENOENT on unlink, ESRCH on kill) succeed.
+    const absentTargets = buildLifecycle({
+      containerId: "ctr-r2-absent-targets",
+      pid: "7204",
+      openMode: "wait-abort",
+      killGatedWorkerPid: async () => {
+        throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+      },
+      unlinkGateFifo: async () => {
+        throw Object.assign(new Error("No such file or directory"), {
+          code: "ENOENT",
+        });
+      },
+    });
+    await absentTargets.openReadyPromise;
+    expect(await absentTargets.handle.cancelLaunch!()).toBe(true);
+    expect(await absentTargets.handle.waitLaunchSettled!()).toBe(true);
+
+    // 5. Cross-target error guard: ESRCH on unlink does NOT confirm file absence.
+    const mismatchedErrno = buildLifecycle({
+      containerId: "ctr-r2-wrong-errno",
+      pid: "7205",
+      openMode: "wait-abort",
+      killGatedWorkerPid: async () => {},
+      unlinkGateFifo: async () => {
+        throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+      },
+    });
+    await mismatchedErrno.openReadyPromise;
+    expect(await mismatchedErrno.handle.cancelLaunch!()).toBe(false);
+    expect(await mismatchedErrno.handle.waitLaunchSettled!()).toBe(false);
+  });
 });
