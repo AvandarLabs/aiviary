@@ -9,7 +9,6 @@ import {
   rename,
   unlink,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -37,11 +36,12 @@ import { buildReport } from "../report/report.ts";
 import type { Summary } from "../report/report.ts";
 import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
+import { DEFAULT_MACHINE_LOCK_PATH } from "../supervisor/supervisor.ts";
 import type { MachineLockHandle } from "../supervisor/supervisor.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
-const DEFAULT_LOCK_PATH = join(tmpdir(), "avandar-magpie-m2-machine.lock");
+const DEFAULT_LOCK_PATH = DEFAULT_MACHINE_LOCK_PATH;
 
 /** Pair ID of the mandatory L3 inner smoke pair. */
 export const SMOKE_INNER_PAIR_ID = "inner-r1-01-inclusive-date-filter" as const;

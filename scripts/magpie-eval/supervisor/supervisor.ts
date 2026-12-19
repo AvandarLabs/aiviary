@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { open, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -32,7 +32,14 @@ import type {
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
-const DEFAULT_LOCK_PATH = join(tmpdir(), "avandar-magpie-m2-machine.lock");
+
+/** Canonical machine-wide evaluation lock path across all campaign destinations. */
+export const DEFAULT_MACHINE_LOCK_PATH = join(
+  realpathSync(tmpdir()),
+  "avandar-magpie-m2-machine.lock",
+);
+
+const DEFAULT_LOCK_PATH = DEFAULT_MACHINE_LOCK_PATH;
 const DEFAULT_UPSTREAM_URL = new URL("http://127.0.0.1:11434");
 const DEFAULT_DRAIN_TIMEOUT_MS = 600_000 as const;
 const DEFAULT_STOP_CONFIRM_TIMEOUT_MS = 5_000 as const;

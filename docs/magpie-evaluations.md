@@ -197,7 +197,8 @@ locking:
   on native Linux with delegated in-container cgroups, `docker exec -u 0`
   manages `/sys/fs/cgroup/magpie-worker`. `createDockerMountTempDir()` places
   temporary Docker bind-mount directories under `~/.cache/avandar-magpie-docker-tmp`
-  on macOS (Colima mounts `$HOME`, not `/var/folders` or `/tmp`) and `os.tmpdir()`
+  on macOS (resolved via `os.userInfo().homedir` so sterile `HOME` overrides in
+  `smevals` checkers stay under Colima-mounted `$HOME`) and `os.tmpdir()`
   on Linux. `assertContainerIsolation()` enforces profile-allowlisted mount
   destinations (`/opt/m2/workspace:ro`, `/opt/m2/bin:ro`, plus `/run/m2/relay`
   for `inner` or `/logs/{agent,verifier,artifacts}` for `harbor-main`) and
@@ -719,15 +720,15 @@ pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
 - **Resolved staging pins (`evals/magpie/runtime/stage.v1.json`):**
   - Linux runtime: `node` `26.15.0` (`sha256:7ea72b3b6a737957b57ecd06b628949cb397ce8904c39866acf0a5f57811fdc1`),
     `libatomic.so.1` (`sha256:c90c21008853899dfa102eeaa43b703c2bf41553dd56b13aac6da2803d5884b7`),
-    `workspace.tar.gz` (`sha256:533716295ccf71608fb5c26a7a486fe797018c931618f26f90b0b10e1f7173b5`).
+    `workspace.tar.gz` (`sha256:8750a2b8e52d1a819c7e1225bc2dded6b95d70a7f2c8649478094c9b9a603875`).
   - Staged images: `inner.tar` (`sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c`),
-    `supervisor.tar` (`sha256:41b691979ceb191d06ba811124e626e05a6fbb448392ec0e8f991febd991fd4e`),
-    `constraints-scheduling.tar` (`sha256:618ac86ce8f2f9c1256391687c9bc280995827bc7fddd5d7f494152eb9bc76ea`),
-    `log-summary-date-ranges.tar` (`sha256:e389800c0b7605c9e97df1716bfa4cfde49400889dc65ce0bcd0702361d6d253`),
-    `multi-source-data-merger.tar` (`sha256:3b0f943dda2a9a6149a27b73d7f89af97b857ff94ff627609835432d5f11183c`).
+    `supervisor.tar` (`sha256:41511678cd3c82365d57736c3196935ffda0eb27cf06e7e795616f79afc4c509`),
+    `constraints-scheduling.tar` (`sha256:ea1761a9ab72ecdf535442ee03834abc08f9bad880064dd47eb6e7f1e8741ef1`),
+    `log-summary-date-ranges.tar` (`sha256:d4c03ea177b586204496ebc95c58b4467b4b7efa3a8e1063f3e80c388ea7fd6b`),
+    `multi-source-data-merger.tar` (`sha256:c445ff8e5caacf666492a531dac86d2926f8130d9155b98d9db6a7268c383168`).
   - Offline `uv` caches and verifier bundle: `smevals-0.2.0.tar`
-    (`sha256:f0883f6d71e96604082a2eaf59c9ddbb2f158580e6ee8ffc559e948d0ba144e8`),
-    `harbor-0.30.0.tar` (`sha256:96eb84783e563618cac820d5785135be2cbc4cca290f1294afcd05ea35112cb1`),
+    (`sha256:3078d75048474dbc0b42fe7039e74215364c3d293b77e578679b74297eeb1f11`),
+    `harbor-0.30.0.tar` (`sha256:1fd8c5a3a4d2d0bc5e00dca0b2c273a940e6e8e8136a68d4cf59ef8a4dee4ed0`),
     `uv 0.9.5` `install.sh` (`sha256:8402ab80d2ef54d7044a71ea4e4e1e8db3b20c87c7bffbc30bff59f1e80ebbd5`),
     `uv-aarch64-unknown-linux-gnu.tar.gz` (`sha256:9db0c2f6683099f86bfeea47f4134e915f382512278de95b2a0e625957594ff3`),
     `python-3.13.tar.gz` (`sha256:f0fe9cdc94fa460d761afde05dd344581116d54698c676c101e5a9556abc0620`),

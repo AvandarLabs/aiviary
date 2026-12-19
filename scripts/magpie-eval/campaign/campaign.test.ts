@@ -39,7 +39,7 @@ import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
 import { SUPERVISOR_UID_GID } from "../supervisor/docker.ts";
 import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
-import { runSlot } from "../supervisor/supervisor.ts";
+import { acquireMachineLock, runSlot } from "../supervisor/supervisor.ts";
 import type { OllamaResidencyClient } from "../supervisor/supervisor.ts";
 import { executePairs } from "./campaign.ts";
 import {
@@ -49,6 +49,7 @@ import {
 } from "./innerContainer.ts";
 import {
   assertCampaignPinsUnchanged,
+  assertMachineLockClearOrOwned,
   computeCampaignCleanInputHashes,
   computeCampaignSourceHashes,
   recoverCampaign,
@@ -1999,4 +2000,16 @@ describe("campaign recovery and pair execution orchestration", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("canonicalizes the default machine lock path so acquireMachineLock and assertMachineLockClearOrOwned agree on macOS", async () => {
+    const lock = await acquireMachineLock({ runId: "run-defaultlock01" });
+    try {
+      expect(lock.lockPath).toBe(await realpath(lock.lockPath));
+      await expect(
+        assertMachineLockClearOrOwned(undefined, lock),
+      ).resolves.toBeUndefined();
+    } finally {
+      await lock.release();
+    }
+  });
 });

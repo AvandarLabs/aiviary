@@ -648,6 +648,7 @@ export function buildHarborToolEnv(
     UV_PYTHON_DOWNLOADS: "never",
     UV_CACHE_DIR: options.uvCacheDir,
     PYTHONPATH: options.moduleRoot,
+    PYTHONDONTWRITEBYTECODE: "1",
     PATH: options.path ?? buildDefaultHostToolPath(),
     TZ: "UTC",
     LANG: "C.UTF-8",

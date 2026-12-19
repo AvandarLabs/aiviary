@@ -641,6 +641,7 @@ describe("outer Harbor bridge and trial reconciliation", () => {
       instructionSha256: "b".repeat(64),
     });
     expect(env.PYTHONPATH).toBe(OUTER_DIR);
+    expect(env.PYTHONDONTWRITEBYTECODE).toBe("1");
     expect(env.UV_OFFLINE).toBe("1");
     expect(env.HOME).toBe("/tmp/empty");
     expect(env.DOCKER_HOST).toBeUndefined();

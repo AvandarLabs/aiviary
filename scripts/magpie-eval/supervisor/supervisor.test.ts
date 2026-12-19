@@ -1320,6 +1320,23 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
         osTmpDir: "/tmp",
       }),
     ).toBe("/tmp");
+    if (process.platform === "darwin") {
+      const savedHome = process.env["HOME"];
+      process.env["HOME"] = "/tmp/sterile-empty-home";
+      try {
+        const resolved = resolveDockerMountTempRoot();
+        expect(resolved.startsWith("/tmp/sterile-empty-home")).toBe(false);
+        expect(resolved).toMatch(
+          /^\/Users\/[^/]+\/\.cache\/avandar-magpie-docker-tmp$/,
+        );
+      } finally {
+        if (savedHome === undefined) {
+          delete process.env["HOME"];
+        } else {
+          process.env["HOME"] = savedHome;
+        }
+      }
+    }
 
     const fakeBase = join(tempRoot, "docker-mount-base");
     const created = await createDockerMountTempDir("magpie-test-", {

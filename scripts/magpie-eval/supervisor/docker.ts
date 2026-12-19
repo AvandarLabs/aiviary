@@ -10,7 +10,7 @@ import {
   stat,
   symlink,
 } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -844,11 +844,26 @@ export type ResolveDockerMountTempRootOptions = {
   osTmpDir?: string;
 };
 
+/** Resolves the real user home directory even when `HOME` is overridden to sterile scratch. */
+function _resolveRealUserHome(): string {
+  try {
+    const pwHome = userInfo().homedir;
+    if (pwHome !== "") {
+      return pwHome;
+    }
+  } catch {
+    // Fall back to os.homedir() if passwd lookup is unavailable.
+  }
+  return homedir();
+}
+
 /**
  * Resolves a host temp parent directory guaranteed to be bind-mountable by
  * Docker: on macOS (`darwin`), Colima mounts `$HOME` rather than `/var/folders`
  * or `/tmp`, so temporary Docker bind-mount directories live under
- * `~/.cache/avandar-magpie-docker-tmp`. On Linux, `os.tmpdir()` is used.
+ * `~/.cache/avandar-magpie-docker-tmp`. Uses `os.userInfo().homedir` so sterile
+ * `HOME` overrides in native tool children still resolve under `/Users/<user>`.
+ * On Linux, `os.tmpdir()` is used.
  *
  * @param options Optional platform/home/tmpdir overrides for testing.
  * @returns Absolute parent directory path for Docker bind-mount temp dirs.
@@ -859,7 +874,7 @@ export function resolveDockerMountTempRoot(
   const platform = options.platform ?? process.platform;
   if (platform === "darwin") {
     return join(
-      options.home ?? homedir(),
+      options.home ?? _resolveRealUserHome(),
       ".cache",
       "avandar-magpie-docker-tmp",
     );

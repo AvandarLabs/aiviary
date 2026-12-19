@@ -1,5 +1,4 @@
 import { mkdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -34,6 +33,7 @@ import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { SchedulePair, Slot } from "../schedule/schedule.ts";
 import {
   acquireMachineLock,
+  DEFAULT_MACHINE_LOCK_PATH,
   ensureModelResidency,
 } from "../supervisor/supervisor.ts";
 import type {
@@ -58,7 +58,7 @@ import type { PairMarkersFile, RecoverySnapshot } from "./recovery.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
-const DEFAULT_LOCK_PATH = join(tmpdir(), "avandar-magpie-m2-machine.lock");
+const DEFAULT_LOCK_PATH = DEFAULT_MACHINE_LOCK_PATH;
 const DEFAULT_UPSTREAM_URL = new URL("http://127.0.0.1:11434");
 const PINNED_MODEL_ID = BARE_PI_LOCKED_MODEL.id;
 const MAX_INNER_PORT_RETRY_ATTEMPTS = 3;
