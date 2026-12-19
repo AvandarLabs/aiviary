@@ -122,6 +122,8 @@ type PiUsageRecord = {
   cacheRead: number;
   cacheWrite: number;
   output: number;
+  stopReason: string | undefined;
+  afterDeliveryCut: boolean;
 };
 
 type RequestTracker = {
@@ -526,6 +528,7 @@ function _resultContainsGuardMarker(value: unknown): boolean {
 /** Extracts validated pi `Usage` integers from a `message_end` assistant message. */
 function _extractPiUsage(
   message: Record<string, unknown>,
+  afterDeliveryCut: boolean,
 ): PiUsageRecord | undefined {
   const usage = message["usage"];
   if (typeof usage !== "object" || usage === null) {
@@ -544,7 +547,11 @@ function _extractPiUsage(
   ) {
     return undefined;
   }
-  return { input, cacheRead, cacheWrite, output };
+  const stopReason =
+    typeof message["stopReason"] === "string"
+      ? message["stopReason"]
+      : undefined;
+  return { input, cacheRead, cacheWrite, output, stopReason, afterDeliveryCut };
 }
 
 /** Computes a deduplication key for an assistant `message_end` event. */
@@ -616,7 +623,7 @@ function _handleAssistantMessageEnd(
     state.guardCallKeys.add(`abort:${msgKey}`);
   }
   _recordRequestedToolCalls(state, message["content"]);
-  const usage = _extractPiUsage(message);
+  const usage = _extractPiUsage(message, state.deliveryCut);
   if (usage !== undefined) {
     state.piAssistantUsages.push(usage);
   }
@@ -971,6 +978,41 @@ function _hasAuthoritativeFinalUsage(req: Readonly<RequestTracker>): boolean {
   return !req.sawSsePrefix || req.sawDoneMarker;
 }
 
+/**
+ * Returns true iff `piUsage` is an unpopulated 0/0 error/aborted `message_end`
+ * emitted by `pi` after `deliveryCut` severed downstream delivery.
+ */
+function _isPostCutZeroErrorUsage(piUsage: Readonly<PiUsageRecord>): boolean {
+  const isErrorOrAborted =
+    piUsage.stopReason === "error" || piUsage.stopReason === "aborted";
+  const isZeroUsage =
+    piUsage.input === 0 &&
+    piUsage.cacheRead === 0 &&
+    piUsage.cacheWrite === 0 &&
+    piUsage.output === 0;
+  return piUsage.afterDeliveryCut && isErrorOrAborted && isZeroUsage;
+}
+
+/**
+ * Returns `undefined` when an interrupted, cleanly drained request aligns with
+ * a post-cut 0/0 error/aborted `message_end` emitted by `pi` before cgroup
+ * freeze, trusting the authoritative drained upstream usage instead.
+ */
+function _resolveReconcilePiUsage(
+  req: Readonly<RequestTracker>,
+  alignedPi: Readonly<PiUsageRecord> | undefined,
+): Readonly<PiUsageRecord> | undefined {
+  if (
+    req.interrupted &&
+    req.drained &&
+    alignedPi !== undefined &&
+    _isPostCutZeroErrorUsage(alignedPi)
+  ) {
+    return undefined;
+  }
+  return alignedPi;
+}
+
 /** Sums reconciled per-request token counts across all tracked upstream requests. */
 function _sumReconciledRequests(state: MeterState): ReconciledTotals {
   let piCursor = 0;
@@ -992,7 +1034,10 @@ function _sumReconciledRequests(state: MeterState): ReconciledTotals {
       totals.missingUsage = true;
       return;
     }
-    const reconciled = _reconcileSingleRequest(req.finalUsage!, alignedPi);
+    const reconciled = _reconcileSingleRequest(
+      req.finalUsage!,
+      _resolveReconcilePiUsage(req, alignedPi),
+    );
     if (!reconciled.ok) {
       totals.hasConflict = true;
       return;
@@ -1005,7 +1050,12 @@ function _sumReconciledRequests(state: MeterState): ReconciledTotals {
     totals.totalCacheWrite += reconciled.cacheWrite;
     totals.totalOutput += reconciled.output;
   });
-  if (piCursor < state.piAssistantUsages.length) {
+  const trailingPi = state.piAssistantUsages.slice(piCursor);
+  if (
+    trailingPi.some((entry) => {
+      return !(state.deliveryCut && _isPostCutZeroErrorUsage(entry));
+    })
+  ) {
     totals.hasConflict = true;
   }
   return totals;
@@ -1065,10 +1115,7 @@ function _reconcileTokenAccounting(state: MeterState): TokenAccountingSummary {
       ...flags,
     });
   }
-  const summed =
-    state.piAssistantUsages.length > state.requests.length
-      ? { missingUsage: false, hasConflict: true }
-      : _sumReconciledRequests(state);
+  const summed = _sumReconciledRequests(state);
   if (
     summed.missingUsage ||
     summed.hasConflict ||

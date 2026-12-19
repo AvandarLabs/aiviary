@@ -1130,4 +1130,361 @@ describe("stream and pi event reconciliation meter", () => {
     expect(_observedValue(reuseExec.editEvents)).toBe(1);
     expect(_observedValue(reuseExec.callFailures)).toBe(0);
   });
+
+  it("reconciles cleanly drained supervisor-timeout usage when pi emits a post-cut 0/0 error message_end", () => {
+    const req1 = _buildSyntheticChatRequest("Fix CSV parser.");
+    const turn1Sse = Buffer.from(
+      'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":25,"prompt_tokens_details":{"cached_tokens":20}}}\n\ndata: [DONE]\n\n',
+      "utf8",
+    );
+    const turn2EarlySse = Buffer.from(
+      'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+      "utf8",
+    );
+    const turn2DrainedSse = Buffer.from(
+      'data: {"choices":[],"usage":{"prompt_tokens":150,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":50}}}\n\ndata: [DONE]\n\n',
+      "utf8",
+    );
+
+    // 1. Mid-stream supervisor timeout: turn 1 succeeds, turn 2 is cut downstream and drained cleanly upstream,
+    // while pi catches the severed socket before cgroup freeze and emits stopReason "error" with 0/0 usage.
+    const timeoutMeter = createMeter("bare-pi");
+    timeoutMeter.onRequestStart({
+      requestOrdinal: 1,
+      body: req1,
+      isInitial: true,
+    });
+    timeoutMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: turn1Sse,
+      delivered: true,
+    });
+    timeoutMeter.onRequestEnd({
+      requestOrdinal: 1,
+      statusCode: 200,
+      interrupted: false,
+      drained: false,
+      drainFailed: false,
+      error: false,
+    });
+    timeoutMeter.event(JSON.stringify({ type: "agent_start" }));
+    timeoutMeter.event(JSON.stringify({ type: "turn_start" }));
+    timeoutMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 7001,
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "call-1", name: "edit", arguments: {} },
+          ],
+          usage: { input: 80, cacheRead: 20, cacheWrite: 0, output: 25 },
+        },
+      }),
+    );
+    timeoutMeter.event(
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "call-1",
+        toolName: "edit",
+        args: {},
+      }),
+    );
+    timeoutMeter.event(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "call-1",
+        toolName: "edit",
+        result: { content: [{ type: "text", text: "ok" }] },
+        isError: false,
+        durationMs: 8,
+      }),
+    );
+
+    timeoutMeter.event(JSON.stringify({ type: "turn_start" }));
+    timeoutMeter.onRequestStart({
+      requestOrdinal: 2,
+      body: req1,
+      isInitial: false,
+    });
+    timeoutMeter.onRequestBytes({
+      requestOrdinal: 2,
+      chunk: turn2EarlySse,
+      delivered: true,
+    });
+    timeoutMeter.markDeliveryCut();
+    // Pi sees the cut socket during cgroup freeze latency and emits error message_end with 0/0 usage.
+    timeoutMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 7002,
+          stopReason: "error",
+          errorMessage: "terminated",
+          content: [],
+          usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+        },
+      }),
+    );
+    // Upstream finishes draining cleanly with authoritative final usage.
+    timeoutMeter.onRequestBytes({
+      requestOrdinal: 2,
+      chunk: turn2DrainedSse,
+      delivered: false,
+    });
+    timeoutMeter.onRequestEnd({
+      requestOrdinal: 2,
+      statusCode: 200,
+      interrupted: true,
+      drained: true,
+      drainFailed: false,
+      error: false,
+    });
+    timeoutMeter.recordProcessExit({
+      exitCode: null,
+      signal: "SIGKILL",
+      supervisorTimeout: true,
+      nativeTimeout: false,
+      stopConfirmed: true,
+      drainFailed: false,
+    });
+
+    const timeoutExec = EXECUTION_SCHEMA.parse(timeoutMeter.finish());
+    expect(timeoutExec.coverage).toBe("complete");
+    expect(timeoutMeter.isComplete()).toBe(true);
+    expect(timeoutMeter.getFailureReasons()).toEqual([]);
+    expect(timeoutExec.terminalReason).toBe("supervisor_timeout");
+    expect(_observedValue(timeoutExec.firstPromptTokens)).toBe(100);
+    expect(_observedValue(timeoutExec.inputTokens)).toBe(180);
+    expect(_observedValue(timeoutExec.cacheReadTokens)).toBe(70);
+    expect(_observedValue(timeoutExec.cacheWriteTokens)).toBe(0);
+    expect(_observedValue(timeoutExec.outputTokens)).toBe(65);
+    expect(_observedValue(timeoutExec.interruptedRequests)).toBe(1);
+    expect(_observedValue(timeoutExec.drainedRequests)).toBe(1);
+    expect(_observedValue(timeoutExec.requests)).toBe(2);
+    expect(_observedValue(timeoutExec.turns)).toBe(2);
+    expect(_observedValue(timeoutExec.errors)).toBe(1);
+
+    // 2. Post-cut trailing 0/0 error message_end when pi starts a new turn against the cut relay
+    // (no upstream request #2 accepted) must also reconcile cleanly without hasConflict.
+    const trailingCutMeter = createMeter("bare-pi");
+    trailingCutMeter.onRequestStart({
+      requestOrdinal: 1,
+      body: req1,
+      isInitial: true,
+    });
+    trailingCutMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: turn1Sse,
+      delivered: true,
+    });
+    trailingCutMeter.onRequestEnd({
+      requestOrdinal: 1,
+      statusCode: 200,
+      interrupted: false,
+      drained: false,
+      drainFailed: false,
+      error: false,
+    });
+    trailingCutMeter.event(JSON.stringify({ type: "agent_start" }));
+    trailingCutMeter.event(JSON.stringify({ type: "turn_start" }));
+    trailingCutMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 7101,
+          stopReason: "toolUse",
+          content: [],
+          usage: { input: 80, cacheRead: 20, cacheWrite: 0, output: 25 },
+        },
+      }),
+    );
+    trailingCutMeter.markDeliveryCut();
+    trailingCutMeter.event(JSON.stringify({ type: "turn_start" }));
+    trailingCutMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 7102,
+          stopReason: "error",
+          errorMessage: "503 relay_closed",
+          content: [],
+          usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+        },
+      }),
+    );
+    trailingCutMeter.recordProcessExit({
+      exitCode: null,
+      signal: "SIGKILL",
+      supervisorTimeout: true,
+      nativeTimeout: false,
+      stopConfirmed: true,
+      drainFailed: false,
+    });
+    const trailingExec = EXECUTION_SCHEMA.parse(trailingCutMeter.finish());
+    expect(trailingExec.coverage).toBe("complete");
+    expect(trailingCutMeter.isComplete()).toBe(true);
+    expect(_observedValue(trailingExec.firstPromptTokens)).toBe(100);
+    expect(_observedValue(trailingExec.outputTokens)).toBe(25);
+
+    // 3. Negative guard: pre-cut 0/0 error message_end against a non-interrupted upstream request MUST still fail.
+    const preCutConflictMeter = createMeter("bare-pi");
+    preCutConflictMeter.onRequestStart({
+      requestOrdinal: 1,
+      body: req1,
+      isInitial: true,
+    });
+    preCutConflictMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: turn1Sse,
+      delivered: true,
+    });
+    preCutConflictMeter.onRequestEnd({
+      requestOrdinal: 1,
+      statusCode: 200,
+      interrupted: false,
+      drained: false,
+      drainFailed: false,
+      error: false,
+    });
+    preCutConflictMeter.event(JSON.stringify({ type: "agent_start" }));
+    preCutConflictMeter.event(JSON.stringify({ type: "turn_start" }));
+    preCutConflictMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 7201,
+          stopReason: "error",
+          content: [],
+          usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+        },
+      }),
+    );
+    preCutConflictMeter.recordProcessExit({
+      exitCode: 1,
+      signal: null,
+      supervisorTimeout: false,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const preCutExec = EXECUTION_SCHEMA.parse(preCutConflictMeter.finish());
+    expect(preCutExec.coverage).toBe("partial");
+    expect(preCutConflictMeter.isComplete()).toBe(false);
+    expect(preCutConflictMeter.getFailureReasons()).toContain(
+      "accounting_incomplete",
+    );
+
+    // 4. Negative guard: post-cut error message_end with non-zero conflicting usage MUST still fail.
+    const nonZeroPostCutMeter = createMeter("bare-pi");
+    nonZeroPostCutMeter.onRequestStart({
+      requestOrdinal: 1,
+      body: req1,
+      isInitial: true,
+    });
+    nonZeroPostCutMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: turn2EarlySse,
+      delivered: true,
+    });
+    nonZeroPostCutMeter.event(JSON.stringify({ type: "agent_start" }));
+    nonZeroPostCutMeter.event(JSON.stringify({ type: "turn_start" }));
+    nonZeroPostCutMeter.markDeliveryCut();
+    nonZeroPostCutMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 7301,
+          stopReason: "error",
+          content: [],
+          usage: { input: 99, cacheRead: 0, cacheWrite: 0, output: 5 },
+        },
+      }),
+    );
+    nonZeroPostCutMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: turn2DrainedSse,
+      delivered: false,
+    });
+    nonZeroPostCutMeter.onRequestEnd({
+      requestOrdinal: 1,
+      statusCode: 200,
+      interrupted: true,
+      drained: true,
+      drainFailed: false,
+      error: false,
+    });
+    nonZeroPostCutMeter.recordProcessExit({
+      exitCode: null,
+      signal: "SIGKILL",
+      supervisorTimeout: true,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const nonZeroExec = EXECUTION_SCHEMA.parse(nonZeroPostCutMeter.finish());
+    expect(nonZeroExec.coverage).toBe("partial");
+    expect(nonZeroPostCutMeter.isComplete()).toBe(false);
+    expect(nonZeroPostCutMeter.getFailureReasons()).toContain(
+      "accounting_incomplete",
+    );
+
+    // 5. Negative guard: post-cut non-error stopReason ("stop") with 0/0 usage MUST still fail.
+    const nonErrorPostCutMeter = createMeter("bare-pi");
+    nonErrorPostCutMeter.onRequestStart({
+      requestOrdinal: 1,
+      body: req1,
+      isInitial: true,
+    });
+    nonErrorPostCutMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: turn2EarlySse,
+      delivered: true,
+    });
+    nonErrorPostCutMeter.event(JSON.stringify({ type: "agent_start" }));
+    nonErrorPostCutMeter.event(JSON.stringify({ type: "turn_start" }));
+    nonErrorPostCutMeter.markDeliveryCut();
+    nonErrorPostCutMeter.event(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          timestamp: 7401,
+          stopReason: "stop",
+          content: [],
+          usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+        },
+      }),
+    );
+    nonErrorPostCutMeter.onRequestBytes({
+      requestOrdinal: 1,
+      chunk: turn2DrainedSse,
+      delivered: false,
+    });
+    nonErrorPostCutMeter.onRequestEnd({
+      requestOrdinal: 1,
+      statusCode: 200,
+      interrupted: true,
+      drained: true,
+      drainFailed: false,
+      error: false,
+    });
+    nonErrorPostCutMeter.recordProcessExit({
+      exitCode: null,
+      signal: "SIGKILL",
+      supervisorTimeout: true,
+      nativeTimeout: false,
+      stopConfirmed: true,
+    });
+    const nonErrorExec = EXECUTION_SCHEMA.parse(nonErrorPostCutMeter.finish());
+    expect(nonErrorExec.coverage).toBe("partial");
+    expect(nonErrorPostCutMeter.isComplete()).toBe(false);
+    expect(nonErrorPostCutMeter.getFailureReasons()).toContain(
+      "accounting_incomplete",
+    );
+  });
 });

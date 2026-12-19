@@ -178,9 +178,15 @@ retaining raw prompts, replies, reasoning, or tool arguments:
 - **Cutoff, drain, and fault fail-closed behavior:** Counts `deliveredBytes`
   only for chunks written before `cutDelivery()`, while continuing to parse
   late drained upstream bytes for the final usage frame (marking `interrupted`
-  and `drained`). Never estimates tokens from bytes. Any missing final usage,
-  counter conflict, corrupted/dropped pi event, unconfirmed process stop, or
-  failed drain marks `coverage` partial/missing and halts further dispatch.
+  and `drained`). When `pi` observes the severed downstream socket before
+  cgroup freeze and emits a post-cut `error`/`aborted` `message_end` with `0/0`
+  usage (either aligned with an interrupted, cleanly drained upstream request
+  or trailing a rejected post-cut turn), reconciliation trusts the
+  authoritative drained upstream usage while still rejecting pre-cut errors,
+  non-zero mismatches, and non-error `0/0` records. Never estimates tokens from
+  bytes. Any missing final usage, counter conflict, corrupted/dropped pi event,
+  unconfirmed process stop, or failed drain marks `coverage` partial/missing
+  and halts further dispatch.
 
 ## Single-slot supervisor, deadline freeze, and container layout (D9, D10)
 
