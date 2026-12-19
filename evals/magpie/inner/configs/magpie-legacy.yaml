@@ -1,0 +1,3 @@
+name: magpie-legacy
+model: ollama/inkling-2-mini-128k
+runner: ../runners/magpie-legacy.mjs

@@ -282,3 +282,40 @@ host:
   writes zero submission bytes into the grade workspace, emits only safe JSON
   (`score` 0/1 when complete, numeric/boolean `metrics`, safe reason `tags`),
   and exits `0` only on a verified pass.
+
+## Inner smevals driver and native reconciliation (D8)
+
+`scripts/magpie-eval/inner/inner.ts`,
+`evals/magpie/inner/configs/{bare-pi,magpie-legacy}.yaml`, and executable
+`evals/magpie/inner/runners/{bare-pi,magpie-legacy}.mjs` drive immutable native
+`uvx --offline smevals@0.2.0` runs, grades, and reports for one scheduled inner
+slot per invocation:
+
+- **Configs and no-argument runners (`configs/*.yaml`, `runners/*.mjs`,
+  `runInnerRunner`):** Each config sets `name` to the arm, `model` to
+  `ollama/inkling-2-mini-128k`, and `runner` to `../runners/<arm>.mjs`. Each
+  executable runner rejects CLI arguments, validates `SMEVALS_MODEL`,
+  `SMEVALS_TASK`, `SMEVALS_PROMPT`, `SMEVALS_TASK_FIXTURE`, and canonical
+  `SMEVALS_RUN_DIR` against the fresh `$runs/magpie-m2-inner` namespace and
+  pinned fixture prompt before contacting a private per-slot `0600` Unix parent
+  control socket. The runner environment is never propagated to the task;
+  runner stdout is restricted to a fixed single-line status (`completed\n`,
+  `timed_out\n`, or `failed\n`).
+- **Parent telemetry and immutable record reconciliation (`runInner`):** Runs
+  `uvx --offline smevals@0.2.0 run evals/magpie/inner -c "$arm" -t "$task" -g default --runs-dir "$runs"`
+  in a sterile tooling environment (empty `HOME`, `UV_OFFLINE=1`, explicit
+  `UV_CACHE_DIR`, controlled `PATH`, zero credentials). Stages only public
+  fixture bytes, collects counters via Task 15 (`runSlot`) independently in
+  parent memory, snapshots the stopped tree via Task 17 (`snapshotFixture`),
+  and parses both `run.yaml` and `grades/default/grade.yaml` even on nonzero
+  CLI exit to separate measured task losses (`complete: true`,
+  `timedPass: false`) from missing grades or incomplete execution
+  (`complete: false`).
+- **Grade recovery and native report (`recoverMissingInnerGrade`,
+  `runNativeSmevalsReport`):** Recovers a missing grade only when `run.yaml`
+  and `.magpie-snapshot/snapshot.json` remain intact using native
+  `uvx --offline smevals@0.2.0 grade evals/magpie/inner -g default --runs-dir "$runs"`
+  without `--regrade`, never overwriting an existing grade. Before scratch
+  cleanup, runs `uvx --offline smevals@0.2.0 report evals/magpie/inner --runs-dir "$runs"`
+  and extracts only allowlisted numeric summary counts (`graded`, `failed`,
+  `ungraded`, `stale`).

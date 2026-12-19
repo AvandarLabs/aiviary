@@ -1,0 +1,3 @@
+name: bare-pi
+model: ollama/inkling-2-mini-128k
+runner: ../runners/bare-pi.mjs
