@@ -23,7 +23,8 @@
     "birds": "node scripts/birds/birds.ts",
     "crow": "node birds/crow/src/main.ts",
     "magpie": "node birds/magpie/src/main.ts",
-    "magpie-legacy": "node birds/magpie-legacy/src/main.ts"
+    "magpie-legacy": "node birds/magpie-legacy/src/main.ts",
+    "magpie-eval": "node scripts/magpie-eval/main.ts"
   },
   "devDependencies": {
     "@avandar/acclimate": "^0.4.0",

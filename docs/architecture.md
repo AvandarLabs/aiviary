@@ -196,6 +196,25 @@ unavailable. Its explicit extension order is core branding,
 commit `e251d0bb5b650b30b395b61cd8de901533b3944a`), and the resolved
 `@sting8k/pi-vcc` 0.13.1 entry.
 
+### Ordinary opt-in vs frozen baseline vs evaluation-only paths
+
+aiviary separates three execution tiers that share `@avandar/aiviary-core` code
+without ever sharing user configuration:
+
+| Path                    | Entry points and home                                                                                            | Purpose and boundary                                                                                                                                                                                                                                                           |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Ordinary opt-in birds   | `birds/crow` (default discovery), `birds/magpie` (`~/.magpie`, `MAGPIE_*`, opts into `BirdDefinition.isolation`) | Interactive and print coding harnesses for daily work. Opt-in isolation strips ambient discovery and preserves per-bird sessions and explicit single-launch local flags (`--skill`, `-e`, `--theme`, `@file`).                                                                 |
+| Frozen baseline bird    | `birds/magpie-legacy` (`@avandar/magpie-legacy`, `magpie-legacy`, `~/.magpie-legacy`, `MAGPIE_LEGACY_*`)         | Independent M1 snapshot sealed by `birds/magpie-legacy/baseline.v1.json` and `evals/magpie/goldens/magpie-legacy.v1.json`. Never imports from evolving `birds/magpie` and never reads evaluation manifests.                                                                    |
+| Evaluation-only tooling | `scripts/magpie-eval/barePi/main.ts` (arm A wrapper) and `pnpm magpie-eval` (`scripts/magpie-eval/main.ts`)      | Sealed paired M2 harness (`stage`, `calibrate`, `smoke`, `run`, `report`). Calls birdless `runIsolatedPi()` with `--mode json --print` only, fresh on-disk per-attempt sessions, offline Docker containment, authenticated local Ollama relay, and sanitized non-Git archives. |
+
+**Limits of isolation:** Ordinary bird isolation prevents pi startup migrations
+and ambient configuration discovery, but does not sandbox arbitrary shell
+commands a person runs or explicitly trusted local extensions. Evaluation-only
+containment adds offline Docker (`network_mode: none`), root-owned worker
+cgroups (`10001:10001`), per-slot relay revocation, and offline grading
+containers, while still trusting the host Docker daemon, local Ollama server,
+and prepared public benchmark images pinned by digest.
+
 ### What makes a bird its own program
 
 | Piece              | Where                                                                     | How                                                                                                                                                                                                                                                                                                                              |

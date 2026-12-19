@@ -20,6 +20,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { sha256Hex, verifyBaseline } from "../baseline/baseline.ts";
 import { EXPECTED_MODEL_DIGEST } from "../calibration/calibration.ts";
+import { computeCampaignSourceHashes } from "../campaign/recovery.ts";
 import { assertSafeEvidencePath, saveEvidence } from "../evidence/evidence.ts";
 import {
   CAMPAIGN_SCHEMA,
@@ -1944,11 +1945,13 @@ function _buildCampaignPins(
 async function _buildStagedCampaign(
   options: Readonly<BuildStagedCampaignOptions>,
 ): Promise<Campaign> {
-  const [baseline, cleanInputHashes, revision] = await Promise.all([
-    verifyBaseline(options.repoRoot),
-    _hashRepoInputs(options.repoRoot),
-    _resolveRevision(options.repoRoot, options.revision),
-  ]);
+  const [baseline, cleanInputHashes, sourceHashes, revision] =
+    await Promise.all([
+      verifyBaseline(options.repoRoot),
+      _hashRepoInputs(options.repoRoot),
+      computeCampaignSourceHashes(options.repoRoot),
+      _resolveRevision(options.repoRoot, options.revision),
+    ]);
   const schedule = loadScheduleManifest(options.repoRoot);
   const runId = options.runId ?? `run-${randomBytes(6).toString("hex")}`;
   return CAMPAIGN_SCHEMA.parse({
@@ -1956,6 +1959,7 @@ async function _buildStagedCampaign(
     runId,
     revision,
     cleanInputHashes,
+    sourceHashes,
     machineClass: _detectMachineClass(),
     os: hostPlatform() === "linux" ? "linux" : "darwin",
     arch: hostArch() === "x64" ? "x64" : "arm64",

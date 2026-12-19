@@ -813,8 +813,7 @@ function _finalizeSummary(options: {
     ...body,
     summarySha256: sha256Hex(canonicalizeJson(body)),
   };
-  SUMMARY_SCHEMA.parse(summary);
-  return summary;
+  return SUMMARY_SCHEMA.parse(summary) as Summary;
 }
 
 /**

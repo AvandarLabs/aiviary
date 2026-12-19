@@ -561,3 +561,95 @@ durable pair recovery, fault retention, and machine-wide lock enforcement:
   staging/transport/accounting/privacy/grading fault, and promotes
   `gates.L4 = "passed"` only after confirming 11 valid pairs (8 inner, 3 outer,
   16 inner and 6 outer rows) with zero missing slots.
+
+## Operator CLI, private sibling cache, and offline replay (D10)
+
+`scripts/magpie-eval/main.ts` and `scripts/magpie-eval/cli/cli.ts` expose the
+five scriptable operator commands via root `pnpm magpie-eval`:
+
+```sh
+pnpm magpie-eval stage --inputs "$inputs" --out "$campaign" [--verbose]
+pnpm magpie-eval calibrate --out "$campaign" [--verbose]
+pnpm magpie-eval smoke --out "$campaign" [--verbose]
+pnpm magpie-eval run --out "$campaign" [--verbose]
+pnpm magpie-eval report --out "$campaign" [--verbose]
+```
+
+- **Scriptable flags and TTY-only prompts:** Uses `node:util` `parseArgs`
+  (`strict: true`), `@avandar/aiviary-core`'s `Output`, `askIfMissing`, and
+  `selectOption`. Requires `--out` on all five commands and allows `--inputs`
+  exclusively on `stage`. Opens interactive menus and prompts only when both
+  `stdin` and `stderr` are TTYs; otherwise exits `2` with help and the exact
+  answering invocation on stderr. Machine-readable JSON goes exclusively to
+  stdout; progress, safe `--verbose` diagnostics, missing gates, and retry
+  commands go to stderr. Rejects unknown flags, model/task/tier overrides,
+  symlinks, Git repository paths, system roots, and overlapping `--inputs`/`--out`.
+- **Private sibling staged cache (zero host mapping stored):** Neither
+  `$campaign` (`campaign.json`, `resources.json`, `attempts.jsonl`,
+  `summary.json`) nor the private `0700` sibling runtime directory
+  (`.<basename>.magpie-runtime/staged/cache-manifest.json`) ever persists the
+  host `--inputs` path. `stage` copies verified staged assets into the sibling
+  cache indexed solely by campaign-relative logical IDs (`tasks/<id>`,
+  `verifier`, `runtime`, `uv-tools`) and verifies `assertNoLeakedBytes` against
+  both host roots before writing.
+- **Logical path expansion:** Persisted records and reproduction templates use
+  only `$INPUTS`, `$SCRATCH`, and `$CAMPAIGN`, expanded at runtime via
+  `expandLogicalPath()` without traversing symlinks or parent segments.
+- **Per-campaign source SHA-256 pins (separate from Task 9 arm hashes):**
+  `stageInputs()` records `campaign.sourceHashes` (`schedule`, `calibration`,
+  `reducer`, `evidenceSchemas`, `reproductionTemplates`, `adapter`) alongside
+  `campaign.cleanInputHashes` and immutable Task 9 arm hashes (`bareId`,
+  `legacyId`, `commonId`). `recoverCampaign()` and `report` verify all hashes
+  without silently resealing and reject any drift.
+- **Offline replay (`report`):** Requires only the versioned repository sources
+  and sanitized archive `$campaign` (zero model calls, zero native grader calls,
+  zero sibling cache, zero `--inputs`). Verifies Task 9 arm hashes, schedule,
+  calibration, `cleanInputHashes`, `sourceHashes`, planned inner/outer commands,
+  and deterministic fresh scheduling without launching any slot, regenerates
+  `summary.json`, verifies exact byte-for-byte equality with any retained
+  `summary.json`, and exits `0` for a complete 11-pair campaign (including zero
+  wins) or `1` when incomplete or faulted.
+
+### Preparation recipes and verification status
+
+- **Authorized preparation outside scoring:**
+
+```sh
+MAGPIE_UPSTREAM_TB_REV="$rev" bash evals/magpie/runtime/prepare.sh --inputs "$inputs"
+uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$inputs/tasks/$task"
+docker image load --input "$inputs/images/$task.tar"
+pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
+```
+
+- **Automated check results vs live gates:** `pnpm check` (format, lint, type
+  check, workspace tests, and script tests) plus
+  `uv run --offline --no-project --with harbor==0.30.0 python -B -m unittest discover -s evals/magpie/outer -p test_magpie_harbor.py`
+  verify all automated contracts with zero live model or network traffic. Live
+  gates `L1` through `L5` remain open until executed on the pinned clean
+  implementation commit against prepared Docker and Ollama prerequisites.
+
+### Failure taxonomy and per-gate stop rules
+
+| Gate             | Required before advancing                                                                                                                                                              | Stop and recovery rule                                                                                                                                                                                                           |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| L1 (`stage`)     | Offline runtime, images, wheels, Task 9 hashes, 3 outer digests, inner/outer positive & negative controls, Harbor adapter tests, forced-timeout detached-writer control                | Retain passed checks separately; fail closed with missing task/digest/image and exact preparation command; repeat `stage`                                                                                                        |
+| L2 (`calibrate`) | `L1` passed, exact model digest, `131072` active context, local-only routes, 8 reconciled probe steps matching unmodified `magpie-legacy`, edit/tool and on-disk `vcc_recall` controls | Restore local Docker/Ollama prerequisites without auto-downloading or evicting models; repeat `calibrate`                                                                                                                        |
+| L3 (`smoke`)     | `L1` + `L2` passed; first inner pair (`inclusive-date-filter` AB) validated and recomputed before first outer pair (`constraints-scheduling` AB) with actual Harbor verifier execution | Stop immediately on any staging, transport, accounting, privacy, or grading fault; clean owned scratch; preserve retained rows and invalidation codes; rerun invalid pair only in a new `attemptGroup`; never retry valid losses |
+| L4 (`run`)       | `L3` passed; remaining inner pairs in round order then remaining outer pairs serially; 11 valid pairs (8 inner, 3 outer; 16 inner, 6 outer rows)                                       | Same immediate-stop and new-group repair rule; changed pins/inputs/code/budgets require a brand-new campaign                                                                                                                     |
+| L5 (`report`)    | Clean checkout at recorded revision + sanitized `$campaign` archive only; zero drift in hashes, planned commands, or regenerated `summary.json` bytes                                  | Reject any pin or byte drift without silently resealing                                                                                                                                                                          |
+
+- **Failure classes (`REASON_CODE_SCHEMA`):**
+  - _Measured task outcomes (counted in denominator, never retried):_
+    `task_failed`, `scope_violation`, `agent_timeout`, `supervisor_timeout`,
+    `harbor_timeout`, `guard_abort`.
+  - _Infrastructure / measurement / privacy faults (halt dispatch, invalidate
+    attempt group, exit nonzero):_ `missing_grade`, `missing_reward`,
+    `no_tests_collected`, `grader_failed`, `bootstrap_failed`, `staging_failed`,
+    `transport_failed`, `accounting_incomplete`, `drain_failed`,
+    `stop_unconfirmed`, `privacy_violation`, `wire_drift`, `pin_mismatch`,
+    `pair_incomplete`, `invalidated_peer`, `model_unavailable`, `process_error`,
+    `interrupted`, `unknown_fault`.
+- **Limits:** Small local subsets (4 inner tasks x 2 rounds, 3 outer tasks x 1
+  round) produce descriptive statistics and clustered bootstrap intervals only,
+  omitting intervals with fewer than two contributing source tasks and making no
+  general performance advantage or Terminal-Bench leaderboard claim.
