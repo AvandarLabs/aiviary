@@ -9,7 +9,8 @@ import { EXECUTION_SCHEMA } from "../evidence/schemas.ts";
 import { buildSchedule } from "../schedule/schedule.ts";
 import {
   assertContainerIsolation,
-  buildAttachErrorCleanupArgs,
+  buildAttachErrorFifoCleanupArgv,
+  buildAttachErrorWorkerKillArgv,
   buildDockerControlArgv,
   buildGateFifoCreateArgs,
   buildWorkerExecArgv,
@@ -783,13 +784,28 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
       "12345",
     );
 
-    const cleanupArgs = buildAttachErrorCleanupArgs(
-      "12345",
+    const killArgv = buildAttachErrorWorkerKillArgv("container-1", "12345");
+    expect(killArgv.slice(0, 4)).toEqual([
+      "exec",
+      "-u",
+      WORKER_UID_GID,
+      "container-1",
+    ]);
+    expect(killArgv.join(" ")).toContain('kill -9 "$1"');
+    expect(killArgv).toContain("12345");
+    expect(killArgv.join(" ")).not.toContain("rm -f");
+    expect(() => {
+      buildAttachErrorWorkerKillArgv("container-1", "123;bad");
+    }).toThrow(/Invalid container worker PID/);
+
+    const unlinkArgv = buildAttachErrorFifoCleanupArgv(
+      "container-1",
       "/tmp/magpie-gates/gate-abc",
     );
-    expect(cleanupArgs.join(" ")).toContain("kill -9");
-    expect(cleanupArgs).toContain("12345");
-    expect(cleanupArgs).toContain("/tmp/magpie-gates/gate-abc");
+    expect(unlinkArgv.slice(0, 4)).toEqual(["exec", "-u", "0", "container-1"]);
+    expect(unlinkArgv.join(" ")).toContain('rm -f "$1"');
+    expect(unlinkArgv).toContain("/tmp/magpie-gates/gate-abc");
+    expect(unlinkArgv.join(" ")).not.toContain("kill");
 
     const workerArgv = buildWorkerExecArgv({
       containerId: "container-1",

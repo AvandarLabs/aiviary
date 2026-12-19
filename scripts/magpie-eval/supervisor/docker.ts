@@ -273,25 +273,54 @@ export function parseWorkerPidFromStderr(
 }
 
 /**
- * Builds root control args to terminate a gated worker PID inside the
- * container and unlink its gate FIFO if cgroup attachment fails.
+ * Builds the `docker exec -u 10001:10001` argv to terminate a gated worker PID
+ * inside the container if cgroup attachment fails (matching worker UID avoids
+ * `CAP_KILL` under `cap_drop: ALL`).
  *
+ * @param containerId Target task container ID.
  * @param pid Captured container-side worker PID.
- * @param gateFifoPath Per-exec gate FIFO path to unlink.
- * @returns Command argv passed to `_execDockerControl`.
+ * @returns Direct `docker` argv array (no host shell).
  */
-export function buildAttachErrorCleanupArgs(
+export function buildAttachErrorWorkerKillArgv(
+  containerId: string,
   pid: string,
-  gateFifoPath: string,
 ): string[] {
+  _assertValidContainerId(containerId);
+  if (!/^[0-9]+$/.test(pid)) {
+    throw new Error(`Invalid container worker PID: ${pid}`);
+  }
   return [
+    "exec",
+    "-u",
+    WORKER_UID_GID,
+    containerId,
     "sh",
     "-c",
-    'kill -9 "$1" 2>/dev/null || true; rm -f "$2"',
-    "magpie-gate-cleanup",
+    'kill -9 "$1" 2>/dev/null || true',
+    "magpie-gate-kill",
     pid,
-    gateFifoPath,
   ];
+}
+
+/**
+ * Builds the `docker exec -u 0` argv to unlink a root-owned per-exec gate FIFO
+ * inside the container if cgroup attachment fails.
+ *
+ * @param containerId Target task container ID.
+ * @param gateFifoPath Per-exec gate FIFO path to unlink.
+ * @returns Direct `docker` argv array (no host shell).
+ */
+export function buildAttachErrorFifoCleanupArgv(
+  containerId: string,
+  gateFifoPath: string,
+): string[] {
+  return buildDockerControlArgv(containerId, [
+    "sh",
+    "-c",
+    'rm -f "$1"',
+    "magpie-gate-unlink",
+    gateFifoPath,
+  ]);
 }
 
 /**
@@ -594,6 +623,34 @@ function _attachWorkerCgroupGate(options: {
   });
 }
 
+interface CleanupFailedGateAttachOptions {
+  containerId: string;
+  pid: string;
+  gateFifoPath: string;
+  killLocalChild: () => void;
+}
+
+/** Kills a gated worker as UID 10001 and unlinks its root-owned gate FIFO. */
+function _cleanupFailedGateAttach(
+  options: Readonly<CleanupFailedGateAttachOptions>,
+): void {
+  void Promise.allSettled([
+    execFileAsync(
+      "docker",
+      buildAttachErrorWorkerKillArgv(options.containerId, options.pid),
+    ),
+    execFileAsync(
+      "docker",
+      buildAttachErrorFifoCleanupArgv(
+        options.containerId,
+        options.gateFifoPath,
+      ),
+    ),
+  ]).finally(() => {
+    options.killLocalChild();
+  });
+}
+
 /** Runs the gated `docker exec` child and awaits completion or spawn error. */
 function _spawnGatedWorkerProcess(
   options: Readonly<WorkerExecOptions>,
@@ -621,14 +678,14 @@ function _spawnGatedWorkerProcess(
     cgroupPath,
     gateFifoPath,
     onAttachError: (pid) => {
-      void _execDockerControl(
-        options.containerId,
-        buildAttachErrorCleanupArgs(pid, gateFifoPath),
-      )
-        .catch(() => {})
-        .finally(() => {
+      _cleanupFailedGateAttach({
+        containerId: options.containerId,
+        pid,
+        gateFifoPath,
+        killLocalChild: () => {
           child.kill("SIGKILL");
-        });
+        },
+      });
     },
   });
   child.stdin.end(Buffer.from(options.input));
