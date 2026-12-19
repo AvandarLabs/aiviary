@@ -115,3 +115,30 @@ and atomic private persistence for retained campaign evidence:
   `.magpie-owned-scratch`) and removed via `cleanupOwnedScratch()`. Both reject
   symlinks, paths inside Git repositories, overlapping input/output/scratch
   paths, and destructive cleanup targets.
+
+## Supervised Ollama relay and forwarder (D9, D10)
+
+`scripts/magpie-eval/relay/relay.ts` and `scripts/magpie-eval/relay/forwarder.ts`
+constrain all model access to a single supervisor-owned local Ollama route:
+
+- **Preflight route pinning (`resolveLocalUpstream`):** Validates `http:`
+  origin-only URLs without credentials or query strings, resolves the host once
+  at preflight, requires every resolved IP to be strictly local (loopback or
+  RFC1918 local gateway, never public, `0.0.0.0`, or link-local metadata), and
+  pins that IP and port directly without following redirects or honoring
+  caller-supplied proxy or routing headers.
+- **Allowlisted routes (`startRelay`):** Exposes only `GET /api/tags` (filtered
+  to the pinned `inkling-2-mini-128k` / `inkling-2-mini-128k:latest` record) and
+  serial `POST /v1/chat/completions`. Rejects wrong methods, query strings,
+  absolute-form proxy URLs, disallowed `Host` or override headers, duplicate
+  JSON keys at any nesting level, malformed JSON, omitted or unrecognized
+  request fields, parallel chat requests (`409`), and upstream `3xx` redirects
+  (`502`). Runs Task 9's `assertWire()` on the initial scored request and binds
+  later turns (including compaction) to `inkling-2-mini-128k`, forwarding the
+  exact original request bytes and streaming response bytes with backpressure.
+- **Per-slot Unix socket and loopback bridge (`startLoopbackForwarder`):**
+  Binds container loopback (`127.0.0.1:11434`) to a fresh, non-shared per-slot
+  `0600` Unix socket reaching the supervisor relay. `cutDelivery()` immediately
+  severs downstream client sockets and revokes/unlinks the task socket before
+  verification so late bytes never reach the agent, while keeping the upstream
+  stream open so `drain()` can complete accounting up to the 600 s cap.
