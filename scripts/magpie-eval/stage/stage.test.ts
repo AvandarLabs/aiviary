@@ -25,6 +25,7 @@ import {
   OUTER_TASK_IDS,
   OUTER_TASKS,
 } from "../schedule/schedule.ts";
+import { resolveUvPythonInstallDir } from "../supervisor/docker.ts";
 import {
   buildForcedTimeoutOuterOptions,
   buildOfflineStageUvEnv,
@@ -1005,6 +1006,13 @@ describe("stage offline runtime and verifier replay", () => {
     expect(prepText).not.toContain("mkdir -p -m");
     expect(prepText).not.toContain("evals/magpie/inner/hidden");
     expect(prepText).not.toContain("evals/magpie/inner/reference");
+    expect(prepText).toContain('MAGPIE_UPSTREAM_TB_REV="$rev"');
+    const stageTemplateJson = JSON.parse(
+      await readFile(CHECKED_IN_STAGE_MANIFEST, "utf8"),
+    ) as { reproductionCommands?: { prepare?: string } };
+    expect(stageTemplateJson.reproductionCommands?.prepare).toContain(
+      'MAGPIE_UPSTREAM_TB_REV="$rev"',
+    );
 
     // Verify prepare.sh fails fast when MAGPIE_UPSTREAM_TB_REV is unset without creating --inputs.
     const unsetRevTmp = await realpath(
@@ -1189,6 +1197,7 @@ describe("stage offline runtime and verifier replay", () => {
     const stageUvEnv = buildOfflineStageUvEnv({
       emptyHome: "/tmp/empty-stage-home",
       uvCacheDir: "/tmp/staged-harbor-uv-cache",
+      uvPythonInstallDir: "/Users/example/.local/share/uv/python",
     });
     expect(stageUvEnv).toMatchObject({
       HOME: "/tmp/empty-stage-home",
@@ -1196,6 +1205,7 @@ describe("stage offline runtime and verifier replay", () => {
       UV_NO_CONFIG: "1",
       UV_PYTHON_DOWNLOADS: "never",
       UV_CACHE_DIR: "/tmp/staged-harbor-uv-cache",
+      UV_PYTHON_INSTALL_DIR: "/Users/example/.local/share/uv/python",
     });
     expect(stageUvEnv.OPENAI_API_KEY).toBeUndefined();
     const stagePathDirs = (stageUvEnv.PATH ?? "").split(":");
@@ -1450,13 +1460,118 @@ describe("stage offline runtime and verifier replay", () => {
         probe: { beforeBytes: 0, lateWrites: -1 },
         toolPath: "/custom/tools:/usr/bin",
         dockerHost: "unix:///tmp/colima-stage.sock",
+        dockerComposePluginPath: "/opt/docker/cli-plugins/docker-compose",
+        uvPythonInstallDir: "/Users/example/.local/share/uv/python",
       });
       expect(outerOpts.toolPath).toBe("/custom/tools:/usr/bin");
       expect(outerOpts.dockerHost).toBe("unix:///tmp/colima-stage.sock");
+      expect(outerOpts.dockerComposePluginPath).toBe(
+        "/opt/docker/cli-plugins/docker-compose",
+      );
+      expect(outerOpts.uvPythonInstallDir).toBe(
+        "/Users/example/.local/share/uv/python",
+      );
     } finally {
       await rm(fx.root, { recursive: true, force: true });
     }
   });
+
+  it("forwards UV_PYTHON_INSTALL_DIR and dockerComposePluginPath into offline Harbor env and forced-timeout control", async () => {
+    const fx = await _createSyntheticStage("magpie-stage-uv-wire-");
+    try {
+      const fakeBinDir = join(fx.root, "fake-uv-bin");
+      await mkdir(fakeBinDir, { mode: 0o700 });
+      const uvProbeOut = join(fx.root, "uv-env-observed.txt");
+      const fakeUvPath = join(fakeBinDir, "uv");
+      await writeFile(
+        fakeUvPath,
+        [
+          "#!/bin/sh",
+          `printf 'HOME=%s\\nUV_PYTHON_INSTALL_DIR=%s\\nUV_OFFLINE=%s\\nDOCKER_CONFIG=%s\\n' "$HOME" "$UV_PYTHON_INSTALL_DIR" "$UV_OFFLINE" "$DOCKER_CONFIG" > "${uvProbeOut}"`,
+          "exit 0",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      await chmod(fakeUvPath, 0o755);
+
+      // 1. Explicit uvPythonInstallDir and dockerComposePluginPath reach both
+      // lazy offline Harbor uv env (via fake uv) and forced-timeout control.
+      let forcedTimeoutCtx:
+        | Readonly<{
+            toolPath?: string;
+            dockerHost?: string;
+            dockerComposePluginPath?: string;
+            uvPythonInstallDir?: string;
+          }>
+        | undefined;
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-stage-uv-wire"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          uvCacheDir: join(fx.root, "uv-opt"),
+          toolPath: `${fakeBinDir}:/usr/bin:/bin`,
+          dockerHost: "unix:///tmp/colima-stage.sock",
+          dockerComposePluginPath: "/opt/docker/cli-plugins/docker-compose",
+          uvPythonInstallDir: "/Users/example/.local/share/uv/python",
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+          ollamaVersions: fx.ollamaVersions,
+          suiteControls: {
+            runInnerControls: fx.suiteControls.runInnerControls,
+            runForcedTimeoutControl: async (context) => {
+              forcedTimeoutCtx = context;
+              return { ok: false, reason: "staging_failed" };
+            },
+          },
+        }),
+      ).rejects.toThrow(/forced-timeout/);
+      const probeText = await readFile(uvProbeOut, "utf8");
+      expect(probeText).toContain(
+        "UV_PYTHON_INSTALL_DIR=/Users/example/.local/share/uv/python\n",
+      );
+      expect(probeText).toContain("UV_OFFLINE=1\n");
+      expect(probeText).toContain("DOCKER_CONFIG=\n");
+      expect(forcedTimeoutCtx).toEqual({
+        toolPath: `${fakeBinDir}:/usr/bin:/bin`,
+        dockerHost: "unix:///tmp/colima-stage.sock",
+        dockerComposePluginPath: "/opt/docker/cli-plugins/docker-compose",
+        uvPythonInstallDir: "/Users/example/.local/share/uv/python",
+      });
+
+      // 2. When uvPythonInstallDir is omitted, lazy offline Harbor uv env
+      // resolves it automatically via resolveUvPythonInstallDir().
+      const expectedAutoPythonDir = (await resolveUvPythonInstallDir()) ?? "";
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-stage-uv-auto"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          uvCacheDir: join(fx.root, "uv-opt"),
+          toolPath: `${fakeBinDir}:/usr/bin:/bin`,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+          ollamaVersions: fx.ollamaVersions,
+          suiteControls: {
+            runInnerControls: fx.suiteControls.runInnerControls,
+            runForcedTimeoutControl: async () => {
+              return { ok: false, reason: "staging_failed" };
+            },
+          },
+        }),
+      ).rejects.toThrow(/forced-timeout/);
+      const autoProbeText = await readFile(uvProbeOut, "utf8");
+      expect(autoProbeText).toContain(
+        `UV_PYTHON_INSTALL_DIR=${expectedAutoPythonDir}\n`,
+      );
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("rejects missing, symlinked, tampered, and extra-URL verifier replay-manifest.json", async () => {
     const fx = await _createSyntheticStage("magpie-stage-replay-manifest-");

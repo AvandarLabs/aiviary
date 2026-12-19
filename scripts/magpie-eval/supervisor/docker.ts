@@ -1,7 +1,15 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstat, readFile, realpath } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  stat,
+  symlink,
+} from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
@@ -507,12 +515,142 @@ function _assertSafeContainerMounts(
   }
 }
 
+const DOCKER_CLI_PLUGIN_SCHEMA = z.looseObject({
+  Name: z.string(),
+  Path: z.string().min(1),
+});
+
+const DOCKER_CLI_PLUGINS_SCHEMA = z.array(DOCKER_CLI_PLUGIN_SCHEMA).nullable();
+
 /** Options for resolving the active host `DOCKER_HOST` endpoint. */
 export type ResolveDockerHostOptions = {
   explicit?: string;
   env?: Readonly<Record<string, string | undefined>>;
   inspectContextHost?: () => Promise<string | undefined>;
 };
+
+/** Options for resolving the host `docker-compose` CLI plugin binary path. */
+export type ResolveDockerComposePluginPathOptions = {
+  explicit?: string;
+  inspectPluginsJson?: () => Promise<string | undefined>;
+};
+
+/** Options for resolving the host uv-managed Python directory. */
+export type ResolveUvPythonInstallDirOptions = {
+  explicit?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  inspectUvPythonDir?: () => Promise<string | undefined>;
+};
+
+/** Returns true iff `value` is a clean absolute path (no NUL/CR/LF/`..`). */
+function _isSafeAbsoluteHostPath(value: string): boolean {
+  if (
+    value === "" ||
+    value.includes("\0") ||
+    value.includes("\r") ||
+    value.includes("\n") ||
+    !isAbsolute(value)
+  ) {
+    return false;
+  }
+  return !value.split(/[/\\]/).includes("..");
+}
+
+/** Validates a host absolute directory path string, returning it trimmed. */
+function _validateHostDirPath(
+  value: string,
+  label: string,
+  source: string,
+): string {
+  const trimmed = value.trim();
+  if (!_isSafeAbsoluteHostPath(trimmed)) {
+    throw new Error(`Invalid ${label} from ${source}.`);
+  }
+  return trimmed;
+}
+
+/** Asserts `dirPath` is an existing canonical non-symlink directory. */
+async function _assertCanonicalHostDir(
+  dirPath: string,
+  label: string,
+): Promise<string> {
+  if (!_isSafeAbsoluteHostPath(dirPath)) {
+    throw new Error(`${label} must be a non-empty canonical directory path.`);
+  }
+  const stats = await lstat(dirPath);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error(`${label} must be a regular non-symlink directory.`);
+  }
+  const canonical = await realpath(dirPath);
+  if (canonical !== dirPath) {
+    throw new Error(`${label} traversed an unexpected symlink.`);
+  }
+  return canonical;
+}
+
+/** Creates or verifies a private `0o700` non-symlink directory. */
+async function _ensurePrivateNonSymlinkDir(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { mode: 0o700 }).catch((error: unknown) => {
+    if ((error as { code?: unknown })?.code !== "EEXIST") {
+      throw error;
+    }
+  });
+  const stats = await lstat(dirPath);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error(`Expected regular non-symlink directory at ${dirPath}.`);
+  }
+  await chmod(dirPath, 0o700);
+}
+
+/** Validates and canonicalizes a `docker-compose` plugin path to a file. */
+async function _resolveCanonicalPluginPath(
+  value: string,
+  source: string,
+): Promise<string> {
+  const trimmed = value.trim();
+  if (!_isSafeAbsoluteHostPath(trimmed)) {
+    throw new Error(`Invalid dockerComposePluginPath from ${source}.`);
+  }
+  try {
+    const canonical = await realpath(trimmed);
+    const stats = await stat(canonical);
+    if (!stats.isFile()) {
+      throw new Error(`dockerComposePluginPath from ${source} is not a file.`);
+    }
+    return canonical;
+  } catch (error: unknown) {
+    throw new Error(`Invalid dockerComposePluginPath from ${source}.`, {
+      cause: error,
+    });
+  }
+}
+
+/** Queries Docker CLI client plugin metadata without exposing auth config. */
+async function _inspectDockerClientPluginsJson(): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync(
+      "docker",
+      ["info", "--format", "{{json .ClientInfo.Plugins}}"],
+      { timeout: 5_000 },
+    );
+    return stdout;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Queries host `uv python dir` without forwarding credentials or configs. */
+async function _inspectUvPythonDir(): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync("uv", ["python", "dir"], {
+      timeout: 5_000,
+    });
+    const trimmed = stdout.trim();
+    return _isSafeAbsoluteHostPath(trimmed) ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Validates a `DOCKER_HOST` URI string, returning it trimmed or throwing. */
 function _validateDockerHost(value: string, source: string): string {
@@ -578,6 +716,128 @@ export async function resolveDockerHost(
     return undefined;
   }
   return _validateDockerHost(inspected, "docker context inspect");
+}
+
+/**
+ * Extracts the raw `Path` of the `"compose"` CLI plugin from
+ * `docker info --format '{{json .ClientInfo.Plugins}}'` stdout.
+ *
+ * @param stdout Raw JSON stdout from `docker info`.
+ * @returns Plugin path string, or `undefined` when absent or invalid.
+ */
+export function parseDockerComposePluginPathJson(
+  stdout: string,
+): string | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+  const parsed = DOCKER_CLI_PLUGINS_SCHEMA.safeParse(raw);
+  if (!parsed.success || parsed.data === null) {
+    return undefined;
+  }
+  const compose = parsed.data.find((plugin) => {
+    return plugin.Name === "compose";
+  });
+  const trimmed = compose?.Path.trim();
+  return trimmed !== undefined && trimmed !== "" ? trimmed : undefined;
+}
+
+/**
+ * Resolves the canonical `docker-compose` CLI plugin binary path from an
+ * explicit override or `docker info --format '{{json .ClientInfo.Plugins}}'`
+ * (via `realpath`), exposing only the single plugin binary and zero config.
+ *
+ * @param options Optional explicit plugin path or plugins JSON inspector.
+ * @returns Canonical plugin binary path, or `undefined` when unavailable.
+ */
+export async function resolveDockerComposePluginPath(
+  options: Readonly<ResolveDockerComposePluginPathOptions> = {},
+): Promise<string | undefined> {
+  if (options.explicit !== undefined) {
+    return _resolveCanonicalPluginPath(options.explicit, "explicit option");
+  }
+  const inspect = options.inspectPluginsJson ?? _inspectDockerClientPluginsJson;
+  const rawJson = await inspect();
+  if (rawJson === undefined) {
+    return undefined;
+  }
+  const candidate = parseDockerComposePluginPathJson(rawJson);
+  if (candidate === undefined) {
+    return undefined;
+  }
+  try {
+    return await _resolveCanonicalPluginPath(candidate, "docker info");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Links ONLY the single resolved `docker-compose` CLI plugin binary into
+ * `<emptyHome>/.docker/cli-plugins/docker-compose` inside `0o700` dirs with
+ * zero `config.json`, auths, credsStore, or `DOCKER_CONFIG`.
+ *
+ * @param emptyHome Canonical private temporary HOME directory.
+ * @param pluginPath Absolute path to the `docker-compose` plugin binary.
+ * @returns Path to the created `docker-compose` symlink.
+ */
+export async function linkDockerComposePlugin(
+  emptyHome: string,
+  pluginPath: string,
+): Promise<string> {
+  const canonicalHome = await _assertCanonicalHostDir(emptyHome, "emptyHome");
+  const canonicalPlugin = await _resolveCanonicalPluginPath(
+    pluginPath,
+    "dockerComposePluginPath",
+  );
+  const dockerDir = join(canonicalHome, ".docker");
+  const pluginsDir = join(dockerDir, "cli-plugins");
+  await _ensurePrivateNonSymlinkDir(dockerDir);
+  await _ensurePrivateNonSymlinkDir(pluginsDir);
+  const linkPath = join(pluginsDir, "docker-compose");
+  await symlink(canonicalPlugin, linkPath);
+  return linkPath;
+}
+
+/**
+ * Resolves the host uv-managed Python directory from an explicit override,
+ * `UV_PYTHON_INSTALL_DIR`, or `uv python dir`, exposing only interpreter
+ * binaries and zero host credentials or uv configuration.
+ *
+ * @param options Optional explicit override, env map, or `uv python dir` probe.
+ * @returns Validated absolute directory path, or `undefined` when unavailable.
+ */
+export async function resolveUvPythonInstallDir(
+  options: Readonly<ResolveUvPythonInstallDirOptions> = {},
+): Promise<string | undefined> {
+  if (options.explicit !== undefined) {
+    return _validateHostDirPath(
+      options.explicit,
+      "UV_PYTHON_INSTALL_DIR",
+      "explicit option",
+    );
+  }
+  const envDir = (options.env ?? process.env).UV_PYTHON_INSTALL_DIR?.trim();
+  if (envDir !== undefined && envDir !== "") {
+    return _validateHostDirPath(
+      envDir,
+      "UV_PYTHON_INSTALL_DIR",
+      "UV_PYTHON_INSTALL_DIR",
+    );
+  }
+  const inspect = options.inspectUvPythonDir ?? _inspectUvPythonDir;
+  const inspected = await inspect();
+  if (inspected === undefined || inspected.trim() === "") {
+    return undefined;
+  }
+  return _validateHostDirPath(
+    inspected,
+    "UV_PYTHON_INSTALL_DIR",
+    "uv python dir",
+  );
 }
 
 /** Checks profile user/capability constraints (no added caps in any profile). */

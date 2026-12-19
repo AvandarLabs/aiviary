@@ -44,6 +44,7 @@ import type { Slot } from "../schedule/schedule.ts";
 import {
   buildDefaultHostToolPath,
   resolveDockerHost,
+  resolveUvPythonInstallDir,
 } from "../supervisor/docker.ts";
 import { runSlot } from "../supervisor/supervisor.ts";
 import type {
@@ -956,6 +957,33 @@ async function _canRecoverMissingGrade(canonicalRun: string): Promise<boolean> {
   return hasRunYaml && hasSnapshot;
 }
 
+/** Resolves optional host `DOCKER_HOST` for inner offline `smevals` runs. */
+function _resolveInnerDockerHost(
+  options: Readonly<{ dockerHost?: string; runProcess?: NativeProcessRunner }>,
+): Promise<string | undefined> {
+  if (options.dockerHost !== undefined) {
+    return resolveDockerHost({ explicit: options.dockerHost });
+  }
+  return options.runProcess === undefined
+    ? resolveDockerHost()
+    : Promise.resolve(undefined);
+}
+
+/** Resolves optional `UV_PYTHON_INSTALL_DIR` for offline `uvx smevals`. */
+function _resolveInnerUvPythonInstallDir(
+  options: Readonly<{
+    uvPythonInstallDir?: string;
+    runProcess?: NativeProcessRunner;
+  }>,
+): Promise<string | undefined> {
+  if (options.uvPythonInstallDir !== undefined) {
+    return resolveUvPythonInstallDir({ explicit: options.uvPythonInstallDir });
+  }
+  return options.runProcess === undefined
+    ? resolveUvPythonInstallDir()
+    : Promise.resolve(undefined);
+}
+
 /**
  * Recovers a missing grade from intact private inputs using native
  * `uvx --offline smevals@0.2.0 grade` (never `--regrade`, never overwrites
@@ -971,14 +999,13 @@ export async function recoverMissingInnerGrade(
   if (!(await _canRecoverMissingGrade(canonicalRun))) {
     return false;
   }
-  const [emptyHome, dockerHost] = await Promise.all([
-    realpath(await mkdtemp(join(tmpdir(), "magpie-smevals-home-"))),
-    options.dockerHost !== undefined
-      ? resolveDockerHost({ explicit: options.dockerHost })
-      : options.runProcess === undefined
-        ? resolveDockerHost()
-        : Promise.resolve(undefined),
+  const [dockerHost, uvPythonInstallDir] = await Promise.all([
+    _resolveInnerDockerHost(options),
+    _resolveInnerUvPythonInstallDir(options),
   ]);
+  const emptyHome = await realpath(
+    await mkdtemp(join(tmpdir(), "magpie-smevals-home-")),
+  );
   try {
     const runner = options.runProcess ?? _spawnNativeProcess;
     await runner({
@@ -991,7 +1018,7 @@ export async function recoverMissingInnerGrade(
       env: buildSmevalsToolEnv({
         emptyHome,
         uvCacheDir: options.uvCacheDir ?? join(emptyHome, "uv-cache"),
-        uvPythonInstallDir: options.uvPythonInstallDir,
+        uvPythonInstallDir,
         uvToolDir: options.uvToolDir,
         path: options.toolPath,
         dockerHost,
@@ -1044,6 +1071,7 @@ export function extractSmevalsReportCounts(
 export async function runNativeSmevalsReport(
   options: Readonly<RunNativeSmevalsReportOptions>,
 ): Promise<SmevalsReportCounts> {
+  const uvPythonInstallDir = await _resolveInnerUvPythonInstallDir(options);
   const emptyHome = await realpath(
     await mkdtemp(join(tmpdir(), "magpie-smevals-report-")),
   );
@@ -1059,7 +1087,7 @@ export async function runNativeSmevalsReport(
       env: buildSmevalsToolEnv({
         emptyHome,
         uvCacheDir: options.uvCacheDir ?? join(emptyHome, "uv-cache"),
-        uvPythonInstallDir: options.uvPythonInstallDir,
+        uvPythonInstallDir,
         uvToolDir: options.uvToolDir,
         path: options.toolPath,
         dockerHost: options.dockerHost,
@@ -1260,6 +1288,7 @@ type ReconcileCompletedRunOptions = {
   evalDir: string;
   canonicalRuns: string;
   runDir: string;
+  uvPythonInstallDir?: string;
   slotResult: Readonly<RunSlotResult>;
 };
 
@@ -1278,7 +1307,7 @@ async function _reconcileCompletedInnerRun(
       runsDir: ctx.canonicalRuns,
       runDir: ctx.runDir,
       uvCacheDir: ctx.options.uvCacheDir,
-      uvPythonInstallDir: ctx.options.uvPythonInstallDir,
+      uvPythonInstallDir: ctx.uvPythonInstallDir,
       uvToolDir: ctx.options.uvToolDir,
       toolPath: ctx.options.toolPath,
       dockerHost: ctx.options.dockerHost,
@@ -1318,6 +1347,7 @@ type RunSmevalsCliOptions = {
   canonicalRuns: string;
   emptyHome: string;
   dockerHost?: string;
+  uvPythonInstallDir?: string;
   control: Readonly<ControlServerHandle>;
 };
 
@@ -1338,7 +1368,7 @@ async function _invokeSmevalsAndCollect(
     env: buildSmevalsToolEnv({
       emptyHome: ctx.emptyHome,
       uvCacheDir: ctx.options.uvCacheDir ?? join(ctx.emptyHome, "uv-cache"),
-      uvPythonInstallDir: ctx.options.uvPythonInstallDir,
+      uvPythonInstallDir: ctx.uvPythonInstallDir,
       uvToolDir: ctx.options.uvToolDir,
       path: ctx.options.toolPath,
       dockerHost: ctx.dockerHost,
@@ -1368,9 +1398,14 @@ async function _prepareInnerExecution(options: Readonly<RunInnerOptions>) {
   }
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const evalDir = join(await realpath(repoRoot), "evals", "magpie", "inner");
-  const canonicalRuns = await _assertCanonicalDir(options.runs, "runs root");
-  const fixture = await loadFixture(slot.task, repoRoot);
-  const [control, emptyHome, dockerHost] = await Promise.all([
+  const [canonicalRuns, fixture, dockerHost, uvPythonInstallDir] =
+    await Promise.all([
+      _assertCanonicalDir(options.runs, "runs root"),
+      loadFixture(slot.task, repoRoot),
+      _resolveInnerDockerHost(options),
+      _resolveInnerUvPythonInstallDir(options),
+    ]);
+  const [control, emptyHome] = await Promise.all([
     _startControlServer({
       slot,
       fixture,
@@ -1382,11 +1417,6 @@ async function _prepareInnerExecution(options: Readonly<RunInnerOptions>) {
         }),
     }),
     realpath(await mkdtemp(join(tmpdir(), "magpie-smevals-home-"))),
-    options.dockerHost !== undefined
-      ? resolveDockerHost({ explicit: options.dockerHost })
-      : options.runProcess === undefined
-        ? resolveDockerHost()
-        : Promise.resolve(undefined),
   ]);
   return {
     slot,
@@ -1396,6 +1426,7 @@ async function _prepareInnerExecution(options: Readonly<RunInnerOptions>) {
     control,
     emptyHome,
     dockerHost,
+    uvPythonInstallDir,
   };
 }
 
@@ -1424,6 +1455,7 @@ export async function runInner(
       evalDir: prepared.evalDir,
       canonicalRuns: prepared.canonicalRuns,
       runDir: dispatched.runDir,
+      uvPythonInstallDir: prepared.uvPythonInstallDir,
       slotResult: dispatched.slotResult,
     });
   } finally {

@@ -1,6 +1,17 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,9 +27,13 @@ import {
   buildDockerControlArgv,
   buildGateFifoCreateArgs,
   buildWorkerExecArgv,
+  linkDockerComposePlugin,
   loadRuntimeCompose,
+  parseDockerComposePluginPathJson,
   parseWorkerPidFromStderr,
+  resolveDockerComposePluginPath,
   resolveDockerHost,
+  resolveUvPythonInstallDir,
   SUPERVISOR_UID_GID,
   WORKER_UID_GID,
 } from "./docker.ts";
@@ -971,6 +986,162 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
     await expect(
       resolveDockerHost({ explicit: "not-a-valid-docker-host" }),
     ).rejects.toThrow(/DOCKER_HOST/);
+  });
+
+  it("resolves and links only docker-compose plugin into isolated HOME and resolves UV_PYTHON_INSTALL_DIR", async () => {
+    const pluginRoot = await realpath(
+      await mkdtemp(join(tempRoot, "docker-plugin-")),
+    );
+    const fakeRealBin = join(pluginRoot, "real-docker-compose");
+    await writeFile(fakeRealBin, "#!/bin/sh\necho compose\n", { mode: 0o755 });
+    await chmod(fakeRealBin, 0o755);
+    const fakePluginLink = join(pluginRoot, "docker-compose-link");
+    await symlink(fakeRealBin, fakePluginLink);
+
+    // 1. Parse compose plugin path and ignore invalid/null JSON payloads.
+    expect(
+      parseDockerComposePluginPathJson(
+        JSON.stringify([
+          { Name: "buildx", Path: "/tmp/docker-buildx" },
+          { Name: "compose", Path: fakePluginLink },
+        ]),
+      ),
+    ).toBe(fakePluginLink);
+    expect(
+      parseDockerComposePluginPathJson(
+        JSON.stringify([{ Name: "buildx", Path: "/tmp/docker-buildx" }]),
+      ),
+    ).toBeUndefined();
+    expect(parseDockerComposePluginPathJson("null")).toBeUndefined();
+    expect(parseDockerComposePluginPathJson("{corrupt")).toBeUndefined();
+
+    // 2. Canonicalize explicit & inspected symlink plugin paths via realpath.
+    expect(
+      await resolveDockerComposePluginPath({
+        explicit: fakePluginLink,
+        inspectPluginsJson: async () => {
+          return JSON.stringify([{ Name: "compose", Path: "/should/not/use" }]);
+        },
+      }),
+    ).toBe(fakeRealBin);
+    expect(
+      await resolveDockerComposePluginPath({
+        inspectPluginsJson: async () => {
+          return JSON.stringify([
+            { Name: "buildx", Path: "/tmp/docker-buildx" },
+            { Name: "compose", Path: fakePluginLink },
+          ]);
+        },
+      }),
+    ).toBe(fakeRealBin);
+    expect(
+      await resolveDockerComposePluginPath({
+        inspectPluginsJson: async () => {
+          return JSON.stringify([
+            { Name: "compose", Path: join(pluginRoot, "missing-compose") },
+          ]);
+        },
+      }),
+    ).toBeUndefined();
+    expect(
+      await resolveDockerComposePluginPath({
+        inspectPluginsJson: async () => {
+          return undefined;
+        },
+      }),
+    ).toBeUndefined();
+    await expect(
+      resolveDockerComposePluginPath({
+        explicit: join(pluginRoot, "does-not-exist"),
+      }),
+    ).rejects.toThrow(/dockerComposePluginPath/);
+    await expect(
+      resolveDockerComposePluginPath({ explicit: pluginRoot }),
+    ).rejects.toThrow(/dockerComposePluginPath/);
+    await expect(
+      resolveDockerComposePluginPath({ explicit: "relative/docker-compose" }),
+    ).rejects.toThrow(/dockerComposePluginPath/);
+
+    // 3. Create 0700 .docker/cli-plugins and link ONLY docker-compose.
+    const emptyHome = await realpath(
+      await mkdtemp(join(tempRoot, "isolated-home-")),
+    );
+    const createdLink = await linkDockerComposePlugin(
+      emptyHome,
+      fakePluginLink,
+    );
+    expect(createdLink).toBe(
+      join(emptyHome, ".docker", "cli-plugins", "docker-compose"),
+    );
+    const dockerDirStat = await lstat(join(emptyHome, ".docker"));
+    const pluginsDirStat = await lstat(
+      join(emptyHome, ".docker", "cli-plugins"),
+    );
+    const linkStat = await lstat(createdLink);
+    expect(dockerDirStat.mode & 0o777).toBe(0o700);
+    expect(pluginsDirStat.mode & 0o777).toBe(0o700);
+    expect(linkStat.isSymbolicLink()).toBe(true);
+    expect(await readlink(createdLink)).toBe(fakeRealBin);
+    expect(await readdir(join(emptyHome, ".docker"))).toEqual(["cli-plugins"]);
+    expect(await readdir(join(emptyHome, ".docker", "cli-plugins"))).toEqual([
+      "docker-compose",
+    ]);
+    await expect(
+      lstat(join(emptyHome, ".docker", "config.json")),
+    ).rejects.toThrow();
+
+    // Symlinked emptyHome must be rejected.
+    const linkedHome = join(pluginRoot, "linked-home");
+    await symlink(emptyHome, linkedHome);
+    await expect(
+      linkDockerComposePlugin(linkedHome, fakeRealBin),
+    ).rejects.toThrow(/emptyHome/);
+
+    // 4. Honor explicit > env.UV_PYTHON_INSTALL_DIR > uv python dir.
+    expect(
+      await resolveUvPythonInstallDir({
+        explicit: "/opt/explicit/uv/python",
+        env: { UV_PYTHON_INSTALL_DIR: "/opt/env/uv/python" },
+        inspectUvPythonDir: async () => {
+          return "/opt/cmd/uv/python";
+        },
+      }),
+    ).toBe("/opt/explicit/uv/python");
+    expect(
+      await resolveUvPythonInstallDir({
+        env: { UV_PYTHON_INSTALL_DIR: "/opt/env/uv/python" },
+        inspectUvPythonDir: async () => {
+          return "/opt/cmd/uv/python";
+        },
+      }),
+    ).toBe("/opt/env/uv/python");
+    expect(
+      await resolveUvPythonInstallDir({
+        env: {},
+        inspectUvPythonDir: async () => {
+          return "  /Users/example/.local/share/uv/python\n";
+        },
+      }),
+    ).toBe("/Users/example/.local/share/uv/python");
+    expect(
+      await resolveUvPythonInstallDir({
+        env: {},
+        inspectUvPythonDir: async () => {
+          return undefined;
+        },
+      }),
+    ).toBeUndefined();
+    await expect(
+      resolveUvPythonInstallDir({ explicit: "relative/uv/python" }),
+    ).rejects.toThrow(/UV_PYTHON_INSTALL_DIR/);
+    await expect(
+      resolveUvPythonInstallDir({ explicit: "/tmp/../etc/uv" }),
+    ).rejects.toThrow(/UV_PYTHON_INSTALL_DIR/);
+    await expect(
+      resolveUvPythonInstallDir({
+        env: { UV_PYTHON_INSTALL_DIR: "relative/env/python" },
+      }),
+    ).rejects.toThrow(/UV_PYTHON_INSTALL_DIR/);
   });
 
   it("excludes preflight and model warm-up duration from agent wall-time budget", async () => {

@@ -422,7 +422,16 @@ async function _inspectLocalEntry(
   const relPosix = relative(options.rootDir, options.fullPath)
     .split(sep)
     .join("/");
-  const stats = await lstat(options.fullPath);
+  let stats: Stats;
+  try {
+    stats = await lstat(options.fullPath);
+  } catch (error: unknown) {
+    const code = _errorCode(error);
+    if (code === "EACCES" || code === "EPERM") {
+      return [{ path: relPosix, type: "other", mode: 0, nlink: 0 }];
+    }
+    throw error;
+  }
   const type = _classifyStatsType(stats);
   const baseEntry: ContainerTreeEntry = {
     path: relPosix,
@@ -448,6 +457,14 @@ async function _inspectLocalEntry(
   ) {
     return [baseEntry];
   }
+  return _tryReadHashedLocalFile(options, baseEntry);
+}
+
+/** Reads a local regular file, returning unhashed entry on EACCES/EPERM. */
+async function _tryReadHashedLocalFile(
+  options: Readonly<InspectLocalEntryOptions>,
+  baseEntry: Readonly<ContainerTreeEntry>,
+): Promise<ContainerTreeEntry[]> {
   try {
     return [await _readHashedLocalFile(options, baseEntry)];
   } catch (error: unknown) {
@@ -536,7 +553,8 @@ export const CONTAINER_TREE_INSPECT_SCRIPT = [
   "  for (const name of names) {",
   "    const full = path.join(cur, name);",
   "    const rel = path.relative(root, full).split(path.sep).join('/');",
-  "    const st = fs.lstatSync(full);",
+  "    let st;",
+  "    try { st = fs.lstatSync(full); } catch (err) { if (isPermErr(err)) { entries.push({ path: rel, type: 'other', mode: 0, nlink: 0 }); continue; } throw err; }",
   "    const type = classify(st);",
   "    const rec = { path: rel, type, mode: st.mode & 0o777, nlink: st.nlink, dev: st.dev, ino: st.ino };",
   "    if (type === 'dir') { entries.push(rec); walk(full); continue; }",

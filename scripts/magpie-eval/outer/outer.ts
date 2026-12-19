@@ -44,7 +44,10 @@ import {
 import type { Slot } from "../schedule/schedule.ts";
 import {
   buildDefaultHostToolPath,
+  linkDockerComposePlugin,
+  resolveDockerComposePluginPath,
   resolveDockerHost,
+  resolveUvPythonInstallDir,
   SUPERVISOR_UID_GID,
 } from "../supervisor/docker.ts";
 import { runSlot, stopSlot } from "../supervisor/supervisor.ts";
@@ -182,6 +185,7 @@ export type RunOuterOptions = {
   uvToolDir?: string;
   toolPath?: string;
   dockerHost?: string;
+  dockerComposePluginPath?: string;
   taskImage?: string;
   supervisorImage?: string;
   stagedRuntime?: string;
@@ -625,9 +629,11 @@ export function buildHarborRunArgv(
 }
 
 /**
- * Builds a sterile offline Harbor tooling environment resolving ONLY the staged
- * module root (`PYTHONPATH`), offline uv caches, empty HOME, controlled PATH,
- * and host-only supervisor control channel.
+ * Builds a sterile offline Harbor tooling environment resolving ONLY the
+ * staged module root (`PYTHONPATH`), offline uv caches, optional
+ * `UV_PYTHON_INSTALL_DIR`, isolated empty HOME (with only the `docker-compose`
+ * plugin symlinked when available, zero `config.json`, zero `DOCKER_CONFIG`),
+ * controlled PATH, and host-only supervisor control channel.
  *
  * @param options Empty HOME, uv cache, staged module root, control channel.
  * @returns Clean environment record.
@@ -1527,61 +1533,111 @@ async function _reserveEphemeralRelayPort(): Promise<number> {
   }
 }
 
-/** Resolves optional `DOCKER_HOST` for outer Harbor invocations. */
-function _resolveOuterDockerHost(
-  options: Readonly<RunOuterOptions>,
-): Promise<string | undefined> {
-  if (options.dockerHost !== undefined) {
-    return resolveDockerHost({ explicit: options.dockerHost });
-  }
-  return options.runProcess === undefined
-    ? resolveDockerHost()
-    : Promise.resolve(undefined);
+/** Resolves optional host Docker/uv settings for outer Harbor invocations. */
+async function _resolveOuterHostTools(options: Readonly<RunOuterOptions>) {
+  const isLive = options.runProcess === undefined;
+  const [dockerHost, uvPythonInstallDir, dockerComposePluginPath] =
+    await Promise.all([
+      options.dockerHost !== undefined
+        ? resolveDockerHost({ explicit: options.dockerHost })
+        : isLive
+          ? resolveDockerHost()
+          : Promise.resolve(undefined),
+      options.uvPythonInstallDir !== undefined
+        ? resolveUvPythonInstallDir({ explicit: options.uvPythonInstallDir })
+        : isLive
+          ? resolveUvPythonInstallDir()
+          : Promise.resolve(undefined),
+      options.dockerComposePluginPath !== undefined
+        ? resolveDockerComposePluginPath({
+            explicit: options.dockerComposePluginPath,
+          })
+        : isLive
+          ? resolveDockerComposePluginPath()
+          : Promise.resolve(undefined),
+    ]);
+  return { dockerHost, uvPythonInstallDir, dockerComposePluginPath };
 }
 
-/** Prepares validated outer slot, task hashes, config checks, and control server. */
+/** Creates private `emptyHome` and links `docker-compose` when resolved. */
+async function _createOuterEmptyHome(
+  dockerComposePluginPath?: string,
+): Promise<string> {
+  const emptyHome = await _createPrivateTempDir("magpie-harbor-home-");
+  if (dockerComposePluginPath === undefined) {
+    return emptyHome;
+  }
+  try {
+    await linkDockerComposePlugin(emptyHome, dockerComposePluginPath);
+    return emptyHome;
+  } catch (error: unknown) {
+    await rm(emptyHome, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+/** Loads instruction bytes, verifier hash, relay port, and host tool paths. */
+async function _loadOuterPrepInputs(
+  options: Readonly<RunOuterOptions>,
+  canonicalTaskDir: string,
+) {
+  const [instructionBytes, hostTools, testsTree, relayPort] = await Promise.all(
+    [
+      _readRegularNoFollow(
+        join(canonicalTaskDir, "instruction.md"),
+        "instruction.md",
+      ),
+      _resolveOuterHostTools(options),
+      hashDirectoryTree(join(canonicalTaskDir, "tests")),
+      options.slotOptions?.relayListenPort !== undefined
+        ? Promise.resolve(options.slotOptions.relayListenPort)
+        : _reserveEphemeralRelayPort(),
+    ],
+  );
+  return { instructionBytes, hostTools, testsTree, relayPort };
+}
+
+/** Prepares validated outer slot, hashes, empty HOME, and control server. */
 async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
   const paths = await _validateOuterPaths(options);
-  const instructionBytes = await _readRegularNoFollow(
-    join(paths.canonicalTaskDir, "instruction.md"),
-    "instruction.md",
-  );
-  const instructionSha256 = sha256Hex(instructionBytes);
+  const { instructionBytes, hostTools, testsTree, relayPort } =
+    await _loadOuterPrepInputs(options, paths.canonicalTaskDir);
   const expectedStrippedSha256 = sha256Hex(
     stripHarborCanary(instructionBytes.toString("utf8")),
   );
   const relayToken =
     options.slotOptions?.relayAuthToken ?? randomBytes(24).toString("hex");
-  const [testsTree, emptyHome, relayPort, dockerHost] = await Promise.all([
-    hashDirectoryTree(join(paths.canonicalTaskDir, "tests")),
-    _createPrivateTempDir("magpie-harbor-home-"),
-    options.slotOptions?.relayListenPort !== undefined
-      ? Promise.resolve(options.slotOptions.relayListenPort)
-      : _reserveEphemeralRelayPort(),
-    _resolveOuterDockerHost(options),
-  ]);
-  const control = await _createSlotOuterControl({
-    runOptions: options,
-    slot: paths.slot,
-    repoRoot: paths.repoRoot,
-    outerDir: paths.outerDir,
-    relayPort,
-    relayToken,
-    instructionBytes,
-    expectedStrippedSha256,
-  });
-  return {
-    ...paths,
-    instructionBytes,
-    instructionSha256,
-    expectedStrippedSha256,
-    verifierHash: testsTree.treeHash,
-    control,
-    emptyHome,
-    relayPort,
-    relayToken,
-    dockerHost,
-  };
+  const emptyHome = await _createOuterEmptyHome(
+    hostTools.dockerComposePluginPath,
+  );
+  try {
+    const control = await _createSlotOuterControl({
+      runOptions: options,
+      slot: paths.slot,
+      repoRoot: paths.repoRoot,
+      outerDir: paths.outerDir,
+      relayPort,
+      relayToken,
+      instructionBytes,
+      expectedStrippedSha256,
+    });
+    return {
+      ...paths,
+      instructionBytes,
+      instructionSha256: sha256Hex(instructionBytes),
+      expectedStrippedSha256,
+      verifierHash: testsTree.treeHash,
+      control,
+      emptyHome,
+      relayPort,
+      relayToken,
+      dockerHost: hostTools.dockerHost,
+      uvPythonInstallDir: hostTools.uvPythonInstallDir,
+    };
+  } catch (error: unknown) {
+    await rm(emptyHome, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 type PreparedOuterRun = Awaited<ReturnType<typeof _prepareOuterRun>>;
@@ -1604,7 +1660,7 @@ function _buildHarborInvocation(
     env: buildHarborToolEnv({
       emptyHome: prep.emptyHome,
       uvCacheDir: options.uvCacheDir ?? join(prep.emptyHome, "uv-cache"),
-      uvPythonInstallDir: options.uvPythonInstallDir,
+      uvPythonInstallDir: prep.uvPythonInstallDir,
       uvToolDir: options.uvToolDir,
       moduleRoot: prep.outerDir,
       controlSocket: prep.control.socketPath,

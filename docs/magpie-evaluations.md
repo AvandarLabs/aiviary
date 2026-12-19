@@ -259,7 +259,10 @@ host:
   and `O_NOFOLLOW`). Compares the full tree against Task 10's `publicTree`
   inventory, rejecting path escapes, symlinks, special files, hard links
   (`nlink > 1` or duplicate `(dev, ino)` aliases), added or removed files, mode
-  changes (including on the editable file), and edits to non-editable files.
+  changes (including on the editable file), and edits to non-editable files
+  (guarding `readdir`, `lstat`, and `open` against `EACCES`/`EPERM` so
+  unreadable files or non-searchable `0444` directories record a clean
+  `scope_violation` instead of throwing).
   Persists either an explicit scope-failure record or only the validated
   non-executable (`0600`) regular bytes of the single editable file inside
   private `0700` `.magpie-snapshot` scratch under `runDir`.
@@ -306,8 +309,8 @@ slot per invocation:
 - **Parent telemetry and immutable record reconciliation (`runInner`):** Runs
   `uvx --offline smevals@0.2.0 run evals/magpie/inner -c "$arm" -t "$task" -g default --runs-dir "$runs"`
   in a sterile tooling environment (empty `HOME`, `UV_OFFLINE=1`, explicit
-  `UV_CACHE_DIR`, optional `MAGPIE_STAGED_NODE`, controlled `PATH`, zero
-  credentials). Stages only public
+  `UV_CACHE_DIR`, resolved host `UV_PYTHON_INSTALL_DIR`, optional
+  `MAGPIE_STAGED_NODE`, controlled `PATH`, zero credentials). Stages only public
   fixture bytes, collects counters via Task 15 (`runSlot`) independently in
   parent memory, snapshots the stopped tree via Task 17 (`snapshotFixture`),
   and parses both `run.yaml` and `grades/default/grade.yaml` safely (catching
@@ -374,7 +377,10 @@ from strictly offline L1 verification:
   verifies `$INPUTS/verifier/replay-manifest.json` against `uvInstaller` and
   `uvDistribution` pins without following symlinks and executes all required L1
   controls under sterile offline `uv` environments (with controlled host tool
-  `PATH` and optional `DOCKER_HOST` forwarding under isolated `HOME`) backed by
+  `PATH`, resolved `UV_PYTHON_INSTALL_DIR`, optional `DOCKER_HOST` forwarding,
+  and isolated `HOME` linking only the resolved `docker-compose` CLI plugin
+  into `0700` `.docker/cli-plugins/docker-compose` with zero `config.json` and
+  zero `DOCKER_CONFIG`) backed by
   the staged `harbor-0.30.0.tar` cache
   (inner positive/negative controls, outer positive/negative controls creating
   `/tests`, `/solution`, and `/logs/verifier` with `UV_PYTHON_DOWNLOADS=never`
@@ -455,7 +461,11 @@ in-container control paths:
   `override_error_policy`) if shutdown is unconfirmed.
 - **Native trial reader and timeout diagnostic rule (`runOuter`):** Executes
   `uvx --offline harbor@0.30.0 run` into a fresh `<jobs>/<jobName>` directory
-  with `PYTHONPATH` restricted to `evals/magpie/outer`, requires exactly one
+  with `PYTHONPATH` restricted to `evals/magpie/outer`, resolved host
+  `UV_PYTHON_INSTALL_DIR`, and an isolated `HOME` that symlinks only the single
+  resolved `docker-compose` CLI plugin binary under `0700`
+  `.docker/cli-plugins/docker-compose` (zero `config.json`, zero
+  `DOCKER_CONFIG`), requires exactly one
   trial directory, reads `result.json`, `verifier/reward.txt`, and CTRF or
   anchored pytest summary counts (`parseVerifierTestCounts`) even after agent
   failure or timeout, and reconciles with parent telemetry. Any supervisor or

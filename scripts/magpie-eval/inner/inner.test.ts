@@ -400,12 +400,16 @@ describe("inner smevals driver and runner reconciliation", () => {
         runDir,
         dockerHost: "unix:///tmp/colima-recover.sock",
         toolPath: "/custom/recover:/usr/bin",
+        uvPythonInstallDir: "/Users/example/.local/share/uv/python",
         runProcess: async (inv): Promise<NativeProcessResult> => {
           seenInvocations.push(inv);
           expect(inv.argv).toEqual(buildSmevalsGradeArgv({ evalDir, runsDir }));
           expect(inv.argv).not.toContain("--regrade");
           expect(inv.env.DOCKER_HOST).toBe("unix:///tmp/colima-recover.sock");
           expect(inv.env.PATH).toBe("/custom/recover:/usr/bin");
+          expect(inv.env.UV_PYTHON_INSTALL_DIR).toBe(
+            "/Users/example/.local/share/uv/python",
+          );
           const gradeDir = join(runDir, "grades", "default");
           await mkdir(gradeDir, { recursive: true, mode: 0o700 });
           await writeFile(
@@ -448,13 +452,27 @@ describe("inner smevals driver and runner reconciliation", () => {
       const counts = await runNativeSmevalsReport({
         evalDir,
         runsDir,
+        uvPythonInstallDir: "/Users/example/.local/share/uv/python",
         runProcess: async (inv) => {
           expect(inv.argv).toEqual(
             buildSmevalsReportArgv({ evalDir, runsDir }),
           );
+          expect(inv.env.UV_PYTHON_INSTALL_DIR).toBe(
+            "/Users/example/.local/share/uv/python",
+          );
           return { exitCode: 0, stdout: sampleReport, stderr: "" };
         },
       });
+      await expect(
+        runNativeSmevalsReport({
+          evalDir,
+          runsDir,
+          uvPythonInstallDir: "relative/uv/python",
+          runProcess: async () => {
+            throw new Error("must not run report with invalid uv python dir");
+          },
+        }),
+      ).rejects.toThrow(/UV_PYTHON_INSTALL_DIR/);
       expect(counts).toEqual({
         graded: 16,
         failed: 7,
@@ -517,6 +535,7 @@ describe("inner smevals driver and runner reconciliation", () => {
     const toolEnv = buildSmevalsToolEnv({
       emptyHome: "/tmp/empty-home",
       uvCacheDir: "/tmp/uv-cache",
+      uvPythonInstallDir: "/Users/example/.local/share/uv/python",
       path: "/opt/m2/bin:/usr/bin:/bin",
       stagedNode: "/tmp/inputs/runtime/bin",
       dockerHost: "unix:///Users/example/.colima/default/docker.sock",
@@ -524,6 +543,9 @@ describe("inner smevals driver and runner reconciliation", () => {
     expect(toolEnv.UV_OFFLINE).toBe("1");
     expect(toolEnv.HOME).toBe("/tmp/empty-home");
     expect(toolEnv.UV_CACHE_DIR).toBe("/tmp/uv-cache");
+    expect(toolEnv.UV_PYTHON_INSTALL_DIR).toBe(
+      "/Users/example/.local/share/uv/python",
+    );
     expect(toolEnv.MAGPIE_STAGED_NODE).toBe("/tmp/inputs/runtime/bin");
     expect(toolEnv.DOCKER_HOST).toBe(
       "unix:///Users/example/.colima/default/docker.sock",
@@ -747,6 +769,7 @@ describe("inner smevals driver and runner reconciliation", () => {
         repoRoot: REPO_ROOT,
         dockerHost: "unix:///tmp/colima-inner.sock",
         toolPath: "/custom/inner:/usr/bin",
+        uvPythonInstallDir: "/Users/example/.local/share/uv/python",
         autoRecoverMissingGrade: false,
         executeSlot: async () => {
           raceDispatches += 1;
@@ -758,6 +781,9 @@ describe("inner smevals driver and runner reconciliation", () => {
         runProcess: async (inv) => {
           expect(inv.env.DOCKER_HOST).toBe("unix:///tmp/colima-inner.sock");
           expect(inv.env.PATH).toBe("/custom/inner:/usr/bin");
+          expect(inv.env.UV_PYTHON_INSTALL_DIR).toBe(
+            "/Users/example/.local/share/uv/python",
+          );
           const runDir = await _createSmevalsRunDir(raceRuns, slot);
           const runnerEnv = {
             ...inv.env,
@@ -793,6 +819,20 @@ describe("inner smevals driver and runner reconciliation", () => {
         },
       });
       expect(raceDispatches).toBe(1);
+
+      await expect(
+        runInner({
+          slot,
+          runs: raceRuns,
+          campaignId: RUN_ID,
+          configId: CONFIG_ID,
+          repoRoot: REPO_ROOT,
+          uvPythonInstallDir: "relative/invalid/python",
+          runProcess: async () => {
+            throw new Error("must not run process");
+          },
+        }),
+      ).rejects.toThrow(/UV_PYTHON_INSTALL_DIR/);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

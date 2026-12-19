@@ -825,6 +825,68 @@ describe("innerGrade offline snapshot and grading", () => {
       } finally {
         await chmod(unreadableFile, 0o644).catch(() => {});
       }
+
+      // 11. Guard lstatSync/lstat against EACCES on a 0444 (readable,
+      // non-searchable) dir, reporting a clean scope_violation.
+      const unsearchableCtr = join(tempRoot, "ctr-unsearchable-dir");
+      const unsearchableRun = join(tempRoot, "run-unsearchable-dir");
+      const unsearchableSrc = join(unsearchableCtr, "src");
+      await mkdir(unsearchableRun, { mode: 0o700 });
+      await _stageMutableTree("inclusive-date-filter", unsearchableCtr);
+      await chmod(unsearchableSrc, 0o444);
+      try {
+        const inspectOut = execFileSync(
+          process.execPath,
+          [
+            "-e",
+            CONTAINER_TREE_INSPECT_SCRIPT,
+            unsearchableCtr,
+            "src/filter.js",
+          ],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+        const parsedInspect = JSON.parse(inspectOut) as {
+          entries: Array<{
+            path: string;
+            type: string;
+            mode: number;
+            nlink: number;
+          }>;
+          allowedFileBase64: string | null;
+        };
+        expect(
+          parsedInspect.entries.find((entry) => {
+            return entry.path === "src/filter.js";
+          }),
+        ).toEqual({
+          path: "src/filter.js",
+          type: "other",
+          mode: 0,
+          nlink: 0,
+        });
+        expect(parsedInspect.allowedFileBase64).toBeNull();
+
+        await snapshotFixture({
+          id: "inclusive-date-filter",
+          containerId: "ctr-unsearchable-dir",
+          runDir: unsearchableRun,
+          driver: _createDirSnapshotDriver(
+            new Map([["ctr-unsearchable-dir", unsearchableCtr]]),
+          ),
+          repoRoot: REPO_ROOT,
+        });
+        const unsearchableGrade = await gradeFixture({
+          id: "inclusive-date-filter",
+          runDir: unsearchableRun,
+          runner: _createTestContainerRunner(),
+          repoRoot: REPO_ROOT,
+        });
+        expect(unsearchableGrade.complete).toBe(true);
+        expect(unsearchableGrade.outcome).toBe("fail");
+        expect(unsearchableGrade.reasonCodes).toContain("scope_violation");
+      } finally {
+        await chmod(unsearchableSrc, 0o755).catch(() => {});
+      }
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

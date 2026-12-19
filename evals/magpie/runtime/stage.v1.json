@@ -239,7 +239,7 @@
     }
   },
   "reproductionCommands": {
-    "prepare": "./evals/magpie/runtime/prepare.sh --inputs $INPUTS",
+    "prepare": "MAGPIE_UPSTREAM_TB_REV=\"$rev\" ./evals/magpie/runtime/prepare.sh --inputs \"$INPUTS\"",
     "downloadTask": "uvx harbor@0.30.0 download \"terminal-bench/$task@sha256:$digest\" --export -o \"$INPUTS/tasks/$task\"",
     "loadImage": "docker image load --input \"$INPUTS/images/$task.tar\"",
     "stage": "pnpm magpie-eval stage --inputs $INPUTS --out $CAMPAIGN"

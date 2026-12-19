@@ -55,6 +55,7 @@ import type { Slot } from "../schedule/schedule.ts";
 import {
   buildDefaultHostToolPath,
   createDockerDriver,
+  resolveUvPythonInstallDir,
 } from "../supervisor/docker.ts";
 import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
 import type { MonotonicClock } from "../supervisor/supervisor.ts";
@@ -288,7 +289,12 @@ export type StageL1SuiteControls = {
   runInnerControls: () => Promise<L1ControlVerdict>;
   runHarborAdapterTests: () => Promise<L1ControlVerdict>;
   runForcedTimeoutControl: (
-    context: Readonly<{ toolPath?: string; dockerHost?: string }>,
+    context: Readonly<{
+      toolPath?: string;
+      dockerHost?: string;
+      dockerComposePluginPath?: string;
+      uvPythonInstallDir?: string;
+    }>,
   ) => Promise<L1ControlVerdict>;
 };
 
@@ -314,8 +320,10 @@ export type StageInputsOptions = {
   revision?: string;
   upstream?: URL;
   uvCacheDir?: string;
+  uvPythonInstallDir?: string;
   toolPath?: string;
   dockerHost?: string;
+  dockerComposePluginPath?: string;
   ollamaVersions?: Readonly<OllamaVersionObservation>;
   dockerInspector?: Readonly<DockerStageInspector>;
   taskVerifier?: StagedTaskVerifier;
@@ -1191,11 +1199,14 @@ export type BuildForcedTimeoutOuterOptionsInput = {
   upstream?: URL;
   toolPath?: string;
   dockerHost?: string;
+  dockerComposePluginPath?: string;
+  uvPythonInstallDir?: string;
 };
 
 /**
  * Builds the `RunOuterOptions` used by the L1 forced-timeout detached-writer
- * Harbor control, forwarding optional `toolPath` and `dockerHost`.
+ * Harbor control, forwarding optional host tool overrides (`toolPath`,
+ * `dockerHost`, `dockerComposePluginPath`, and `uvPythonInstallDir`).
  *
  * @param options Slot, staged paths, manifest, probe, and optional host overrides.
  * @returns `RunOuterOptions` ready for `runOuter`.
@@ -1209,8 +1220,10 @@ export function buildForcedTimeoutOuterOptions(
     jobs: options.jobsDir,
     repoRoot: options.repoRoot,
     uvCacheDir: options.uvCacheDir,
+    uvPythonInstallDir: options.uvPythonInstallDir,
     toolPath: options.toolPath,
     dockerHost: options.dockerHost,
+    dockerComposePluginPath: options.dockerComposePluginPath,
     taskImage: _resolvePinnedOuterTaskImageId(
       options.manifest,
       options.slot.task,
@@ -1236,55 +1249,69 @@ type RunForcedTimeoutInnerOptions = {
   manifest: Readonly<StageManifest>;
   workRoot: string;
   uvCacheDir?: string;
+  uvPythonInstallDir?: string;
   upstream?: URL;
   toolPath?: string;
   dockerHost?: string;
+  dockerComposePluginPath?: string;
   probe: { beforeBytes: number; lateWrites: number };
 };
 
-/** Executes the short-deadline detached-writer outer trial inside `workRoot`. */
-async function _execForcedTimeoutControlTrial(
+/** Stages jobs dir, offline uv cache, and workspace for timeout trial. */
+async function _stageForcedTimeoutWorkDir(
   options: Readonly<RunForcedTimeoutInnerOptions>,
-): Promise<L1ControlVerdict> {
-  const { inputsDir, manifest, repoRoot, workRoot, upstream, probe } = options;
-  const outerSlot = await _firstScheduledOuterSlot(repoRoot);
-  if (outerSlot === undefined) {
-    return { ok: false, reason: "staging_failed" };
-  }
-  const jobsDir = join(workRoot, "jobs");
+): Promise<{ jobsDir: string; uvCacheDir: string; stagedRuntime: string }> {
+  const jobsDir = join(options.workRoot, "jobs");
   const archivePath = join(
-    inputsDir,
-    ...manifest.runtime.workspaceArchivePath.split("/"),
+    options.inputsDir,
+    ...options.manifest.runtime.workspaceArchivePath.split("/"),
   );
   const [, uvCacheDir, stagedRuntime] = await Promise.all([
     mkdir(jobsDir, { mode: 0o700 }),
     _prepareOfflineHarborUvCache(
-      workRoot,
-      inputsDir,
-      manifest,
+      options.workRoot,
+      options.inputsDir,
+      options.manifest,
       options.uvCacheDir,
     ),
-    extractVerifiedWorkspaceArchive({ workRoot, archivePath }),
+    extractVerifiedWorkspaceArchive({
+      workRoot: options.workRoot,
+      archivePath,
+    }),
   ]);
+  return { jobsDir, uvCacheDir, stagedRuntime };
+}
+
+/** Executes the short-deadline detached-writer trial inside `workRoot`. */
+async function _execForcedTimeoutControlTrial(
+  options: Readonly<RunForcedTimeoutInnerOptions>,
+): Promise<L1ControlVerdict> {
+  const outerSlot = await _firstScheduledOuterSlot(options.repoRoot);
+  if (outerSlot === undefined) {
+    return { ok: false, reason: "staging_failed" };
+  }
+  const staged = await _stageForcedTimeoutWorkDir(options);
   const row = await runOuter(
     buildForcedTimeoutOuterOptions({
       slot: outerSlot,
-      inputsDir,
-      jobsDir,
-      repoRoot,
-      uvCacheDir,
-      stagedRuntime,
-      manifest,
-      probe,
-      upstream,
+      inputsDir: options.inputsDir,
+      jobsDir: staged.jobsDir,
+      repoRoot: options.repoRoot,
+      uvCacheDir: staged.uvCacheDir,
+      stagedRuntime: staged.stagedRuntime,
+      manifest: options.manifest,
+      probe: options.probe,
+      upstream: options.upstream,
       toolPath: options.toolPath,
       dockerHost: options.dockerHost,
+      dockerComposePluginPath: options.dockerComposePluginPath,
+      uvPythonInstallDir: options.uvPythonInstallDir,
     }),
   );
   return classifyForcedTimeoutControl({
     row,
-    lateWrites: probe.lateWrites,
-    beforeBytes: probe.beforeBytes,
+    lateWrites: options.probe.lateWrites,
+    beforeBytes: options.probe.beforeBytes,
   });
 }
 
@@ -1294,9 +1321,11 @@ async function _runDefaultForcedTimeoutControl(options: {
   inputsDir: string;
   manifest: Readonly<StageManifest>;
   uvCacheDir?: string;
+  uvPythonInstallDir?: string;
   upstream?: URL;
   toolPath?: string;
   dockerHost?: string;
+  dockerComposePluginPath?: string;
 }): Promise<L1ControlVerdict> {
   const workRoot = await realpath(
     await mkdtemp(join(tmpdir(), "magpie-l1-timeout-")),
@@ -1647,9 +1676,11 @@ type RunL1SuiteControlsOptions = {
   inputsDir: string;
   manifest: Readonly<StageManifest>;
   uvCacheDir?: string;
+  uvPythonInstallDir?: string;
   upstream?: URL;
   toolPath?: string;
   dockerHost?: string;
+  dockerComposePluginPath?: string;
   getOfflineUvEnv: () => Promise<Record<string, string>>;
   overrides?: Partial<StageL1SuiteControls>;
 };
@@ -1664,6 +1695,8 @@ function _createForcedTimeoutSuiteCheck(
       return override({
         toolPath: options.toolPath,
         dockerHost: options.dockerHost,
+        dockerComposePluginPath: options.dockerComposePluginPath,
+        uvPythonInstallDir: options.uvPythonInstallDir,
       });
     };
   }
@@ -1673,9 +1706,11 @@ function _createForcedTimeoutSuiteCheck(
       inputsDir: options.inputsDir,
       manifest: options.manifest,
       uvCacheDir: options.uvCacheDir,
+      uvPythonInstallDir: options.uvPythonInstallDir,
       upstream: options.upstream,
       toolPath: options.toolPath,
       dockerHost: options.dockerHost,
+      dockerComposePluginPath: options.dockerComposePluginPath,
     });
   };
 }
@@ -1988,13 +2023,46 @@ async function _verifyHostDockerPlatform(
   return hostInfo;
 }
 
-/** Creates a lazy, cached sterile offline `uv` env backed by staged Harbor tar. */
-function _createLazyOfflineHarborEnv(options: {
+type LazyOfflineHarborEnvOptions = {
   inputsDir: string;
   manifest: Readonly<StageManifest>;
   overrideUvCacheDir?: string;
+  uvPythonInstallDir?: string;
   toolPath?: string;
-}): {
+};
+
+/** Materializes one sterile offline Harbor uv env inside a temp root. */
+async function _buildOfflineHarborEnvInRoot(
+  stageTmpRoot: string,
+  options: Readonly<LazyOfflineHarborEnvOptions>,
+): Promise<Record<string, string>> {
+  const emptyHome = join(stageTmpRoot, "home");
+  await mkdir(emptyHome, { mode: 0o700 });
+  const [uvCacheDir, uvPythonInstallDir] = await Promise.all([
+    _prepareOfflineHarborUvCache(
+      stageTmpRoot,
+      options.inputsDir,
+      options.manifest,
+      options.overrideUvCacheDir,
+    ),
+    resolveUvPythonInstallDir(
+      options.uvPythonInstallDir !== undefined
+        ? { explicit: options.uvPythonInstallDir }
+        : {},
+    ),
+  ]);
+  return buildOfflineStageUvEnv({
+    emptyHome,
+    uvCacheDir,
+    uvPythonInstallDir,
+    path: options.toolPath,
+  });
+}
+
+/** Creates a lazy cached offline `uv` env backed by staged Harbor tar. */
+function _createLazyOfflineHarborEnv(
+  options: Readonly<LazyOfflineHarborEnvOptions>,
+): {
   getEnv: () => Promise<Record<string, string>>;
   cleanup: () => Promise<void>;
 } {
@@ -2010,19 +2078,7 @@ function _createLazyOfflineHarborEnv(options: {
           await mkdtemp(join(tmpdir(), "magpie-stage-uv-")),
         );
         await chmod(stageTmpRoot, 0o700);
-        const emptyHome = join(stageTmpRoot, "home");
-        await mkdir(emptyHome, { mode: 0o700 });
-        const uvCacheDir = await _prepareOfflineHarborUvCache(
-          stageTmpRoot,
-          options.inputsDir,
-          options.manifest,
-          options.overrideUvCacheDir,
-        );
-        return buildOfflineStageUvEnv({
-          emptyHome,
-          uvCacheDir,
-          path: options.toolPath,
-        });
+        return _buildOfflineHarborEnvInRoot(stageTmpRoot, options);
       })();
       return envPromise;
     },
@@ -2064,9 +2120,11 @@ async function _verifyTasksAndL1Controls(
     inputsDir: canonicalInputs,
     manifest,
     uvCacheDir: stageOptions.uvCacheDir,
+    uvPythonInstallDir: stageOptions.uvPythonInstallDir,
     upstream: stageOptions.upstream,
     toolPath: stageOptions.toolPath,
     dockerHost: stageOptions.dockerHost,
+    dockerComposePluginPath: stageOptions.dockerComposePluginPath,
     getOfflineUvEnv,
     overrides: stageOptions.suiteControls,
   });
@@ -2088,6 +2146,7 @@ async function _verifyAllStageAssetsAndControls(
     inputsDir: canonicalInputs,
     manifest,
     overrideUvCacheDir: stageOptions.uvCacheDir,
+    uvPythonInstallDir: stageOptions.uvPythonInstallDir,
     toolPath: stageOptions.toolPath,
   });
   try {
