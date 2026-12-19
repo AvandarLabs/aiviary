@@ -1,0 +1,240 @@
+{
+  "schemaVersion": 1,
+  "status": "unresolved",
+  "note": "Populated only by running evals/magpie/runtime/prepare.sh against authorized public inputs. Never commit guessed pins or moving tags; stageInputs fails closed while status is unresolved.",
+  "platform": "linux/arm64",
+  "platformDigest": {
+    "status": "unresolved"
+  },
+  "dockerContext": "colima",
+  "nodeVersion": "26.15.0",
+  "pnpmVersion": "10.30.3",
+  "uvTools": {
+    "smevals": {
+      "version": "0.2.0",
+      "file": "uv-tools/smevals-0.2.0",
+      "sha256": {
+        "status": "unresolved"
+      }
+    },
+    "harbor": {
+      "version": "0.30.0",
+      "file": "uv-tools/harbor-0.30.0",
+      "sha256": {
+        "status": "unresolved"
+      }
+    }
+  },
+  "runtime": {
+    "nodeBinaryPath": "runtime/bin/node",
+    "nodeBinarySha256": {
+      "status": "unresolved"
+    },
+    "workspaceTreeSha256": {
+      "status": "unresolved"
+    },
+    "innerImage": {
+      "imageId": {
+        "status": "unresolved"
+      },
+      "platformDigest": {
+        "status": "unresolved"
+      },
+      "archivePath": "images/inner.tar",
+      "archiveSha256": {
+        "status": "unresolved"
+      },
+      "layers": {
+        "status": "unresolved"
+      }
+    },
+    "supervisorImage": {
+      "imageId": {
+        "status": "unresolved"
+      },
+      "platformDigest": {
+        "status": "unresolved"
+      },
+      "archivePath": "images/supervisor.tar",
+      "archiveSha256": {
+        "status": "unresolved"
+      },
+      "layers": {
+        "status": "unresolved"
+      }
+    }
+  },
+  "verifierDeps": {
+    "uvVersion": "0.9.5",
+    "pythonVersion": "3.13",
+    "aptCurl": {
+      "file": "verifier/apt/curl.deb",
+      "sha256": {
+        "status": "unresolved"
+      }
+    },
+    "uvInstaller": {
+      "url": "https://astral.sh/uv/0.9.5/install.sh",
+      "file": "verifier/uv-installer/install.sh",
+      "sha256": {
+        "status": "unresolved"
+      }
+    },
+    "uvDistribution": {
+      "url": "https://github.com/astral-sh/uv/releases/download/0.9.5/uv-aarch64-unknown-linux-gnu.tar.gz",
+      "file": "verifier/uv-installer/uv-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": {
+        "status": "unresolved"
+      }
+    },
+    "pythonArchive": {
+      "file": "verifier/python/python-3.13.tar.gz",
+      "sha256": {
+        "status": "unresolved"
+      }
+    },
+    "wheels": {
+      "pytest": {
+        "version": "8.4.1",
+        "file": "verifier/wheels/pytest-8.4.1-py3-none-any.whl",
+        "sha256": {
+          "status": "unresolved"
+        }
+      },
+      "pytest-json-ctrf": {
+        "version": "0.3.5",
+        "file": "verifier/wheels/pytest_json_ctrf-0.3.5-py3-none-any.whl",
+        "sha256": {
+          "status": "unresolved"
+        }
+      },
+      "pandas": {
+        "version": "2.3.3",
+        "file": "verifier/wheels/pandas-2.3.3.whl",
+        "sha256": {
+          "status": "unresolved"
+        }
+      },
+      "pyarrow": {
+        "version": "22.0.0",
+        "file": "verifier/wheels/pyarrow-22.0.0.whl",
+        "sha256": {
+          "status": "unresolved"
+        }
+      }
+    }
+  },
+  "tasks": {
+    "constraints-scheduling": {
+      "id": "constraints-scheduling",
+      "harborRef": "terminal-bench/constraints-scheduling",
+      "harborDigest": "sha256:91dd6f87e1ee508328d5aafbd99a6bd1ccc47bc22671b4aaa4060bda492deb53",
+      "upstreamRevision": {
+        "status": "unresolved"
+      },
+      "instructionSha256": {
+        "status": "unresolved"
+      },
+      "environmentTreeSha256": {
+        "status": "unresolved"
+      },
+      "testsTreeSha256": {
+        "status": "unresolved"
+      },
+      "testShSha256": {
+        "status": "unresolved"
+      },
+      "image": {
+        "imageId": {
+          "status": "unresolved"
+        },
+        "platformDigest": {
+          "status": "unresolved"
+        },
+        "archivePath": "images/constraints-scheduling.tar",
+        "archiveSha256": {
+          "status": "unresolved"
+        },
+        "layers": {
+          "status": "unresolved"
+        }
+      }
+    },
+    "log-summary-date-ranges": {
+      "id": "log-summary-date-ranges",
+      "harborRef": "terminal-bench/log-summary-date-ranges",
+      "harborDigest": "sha256:27b074a2f10fff7606e096f3abd8dced418ad8fda0f53d88acbe477f2d9ceaf6",
+      "upstreamRevision": {
+        "status": "unresolved"
+      },
+      "instructionSha256": {
+        "status": "unresolved"
+      },
+      "environmentTreeSha256": {
+        "status": "unresolved"
+      },
+      "testsTreeSha256": {
+        "status": "unresolved"
+      },
+      "testShSha256": {
+        "status": "unresolved"
+      },
+      "image": {
+        "imageId": {
+          "status": "unresolved"
+        },
+        "platformDigest": {
+          "status": "unresolved"
+        },
+        "archivePath": "images/log-summary-date-ranges.tar",
+        "archiveSha256": {
+          "status": "unresolved"
+        },
+        "layers": {
+          "status": "unresolved"
+        }
+      }
+    },
+    "multi-source-data-merger": {
+      "id": "multi-source-data-merger",
+      "harborRef": "terminal-bench/multi-source-data-merger",
+      "harborDigest": "sha256:70367c38732e1beda7b229968a48d60242277c2fa4db91339c3f064c4c230d49",
+      "upstreamRevision": {
+        "status": "unresolved"
+      },
+      "instructionSha256": {
+        "status": "unresolved"
+      },
+      "environmentTreeSha256": {
+        "status": "unresolved"
+      },
+      "testsTreeSha256": {
+        "status": "unresolved"
+      },
+      "testShSha256": {
+        "status": "unresolved"
+      },
+      "image": {
+        "imageId": {
+          "status": "unresolved"
+        },
+        "platformDigest": {
+          "status": "unresolved"
+        },
+        "archivePath": "images/multi-source-data-merger.tar",
+        "archiveSha256": {
+          "status": "unresolved"
+        },
+        "layers": {
+          "status": "unresolved"
+        }
+      }
+    }
+  },
+  "reproductionCommands": {
+    "prepare": "./evals/magpie/runtime/prepare.sh --inputs $INPUTS",
+    "downloadTask": "uvx harbor@0.30.0 download \"terminal-bench/$task@sha256:$digest\" --export -o \"$INPUTS/tasks/$task\"",
+    "loadImage": "docker image load --input \"$INPUTS/images/$task.tar\"",
+    "stage": "pnpm magpie-eval stage --inputs $INPUTS --out $CAMPAIGN"
+  }
+}

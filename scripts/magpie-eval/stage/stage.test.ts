@@ -1,0 +1,785 @@
+import { execFileSync } from "node:child_process";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { sha256Hex } from "../baseline/baseline.ts";
+import { readEvidence } from "../evidence/evidence.ts";
+import { CAMPAIGN_SCHEMA } from "../evidence/schemas.ts";
+import { hashDirectoryTree } from "../fixtures/fixtures.ts";
+import { OUTER_TASK_IDS, OUTER_TASKS } from "../schedule/schedule.ts";
+import {
+  classifyVerifierControl,
+  loadStageManifest,
+  REQUIRED_VERIFIER_WHEELS,
+  stageInputs,
+} from "./stage.ts";
+import type {
+  DockerStageInspector,
+  StagedTaskVerifier,
+  StageManifest,
+  VerifierControlRunner,
+} from "./stage.ts";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
+const VERIFY_TASK_PY = join(
+  REPO_ROOT,
+  "evals",
+  "magpie",
+  "outer",
+  "verify_task.py",
+);
+const REPLAY_PY = join(REPO_ROOT, "evals", "magpie", "outer", "replay.py");
+const PREPARE_SH = join(REPO_ROOT, "evals", "magpie", "runtime", "prepare.sh");
+const CHECKED_IN_STAGE_MANIFEST = join(
+  REPO_ROOT,
+  "evals",
+  "magpie",
+  "runtime",
+  "stage.v1.json",
+);
+const orderedIds = [...OUTER_TASK_IDS];
+
+type SyntheticStageFixture = {
+  root: string;
+  inputsDir: string;
+  outDir: string;
+  manifestPath: string;
+  manifest: StageManifest;
+  dockerInspector: DockerStageInspector;
+  taskVerifier: StagedTaskVerifier;
+  controlRunner: VerifierControlRunner;
+};
+
+/** Builds a complete, verified synthetic offline staging directory for tests. */
+async function _createSyntheticStage(
+  prefix: string,
+): Promise<SyntheticStageFixture> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+  const inputsDir = join(root, "inputs");
+  const outDir = join(root, "campaign");
+  await mkdir(join(inputsDir, "tasks"), { recursive: true, mode: 0o700 });
+  await mkdir(join(inputsDir, "images"), { recursive: true, mode: 0o700 });
+  await mkdir(join(inputsDir, "runtime", "bin"), {
+    recursive: true,
+    mode: 0o755,
+  });
+  await mkdir(join(inputsDir, "runtime", "workspace"), {
+    recursive: true,
+    mode: 0o755,
+  });
+  await mkdir(join(inputsDir, "verifier", "apt"), {
+    recursive: true,
+    mode: 0o755,
+  });
+  await mkdir(join(inputsDir, "verifier", "uv-installer"), {
+    recursive: true,
+    mode: 0o755,
+  });
+  await mkdir(join(inputsDir, "verifier", "python"), {
+    recursive: true,
+    mode: 0o755,
+  });
+  await mkdir(join(inputsDir, "verifier", "wheels"), {
+    recursive: true,
+    mode: 0o755,
+  });
+  await mkdir(join(inputsDir, "uv-tools"), { recursive: true, mode: 0o755 });
+
+  // Runtime node + workspace markers.
+  const nodeBin = join(inputsDir, "runtime", "bin", "node");
+  await writeFile(nodeBin, "#!/bin/sh\necho v26.15.0\n", { mode: 0o755 });
+  const runtimeMarker = join(inputsDir, "runtime", "workspace", "package.json");
+  await writeFile(runtimeMarker, '{"name":"aiviary-staged"}\n', {
+    mode: 0o644,
+  });
+
+  // Verifier offline dependencies: apt curl, uv 0.9.5 installer/dist, Python 3.13, wheels.
+  const aptDeb = join(inputsDir, "verifier", "apt", "curl_8.5.0_arm64.deb");
+  await writeFile(aptDeb, "synthetic-curl-deb\n", { mode: 0o644 });
+  const uvInstallSh = join(inputsDir, "verifier", "uv-installer", "install.sh");
+  await writeFile(uvInstallSh, "#!/bin/sh\necho uv 0.9.5\n", { mode: 0o755 });
+  const uvDist = join(
+    inputsDir,
+    "verifier",
+    "uv-installer",
+    "uv-aarch64-unknown-linux-gnu.tar.gz",
+  );
+  await writeFile(uvDist, "synthetic-uv-0.9.5-tarball\n", { mode: 0o644 });
+  const pyDist = join(inputsDir, "verifier", "python", "python-3.13.tar.gz");
+  await writeFile(pyDist, "synthetic-python-3.13\n", { mode: 0o644 });
+
+  const wheelsRecord: Record<string, { file: string; sha256: string }> = {};
+  for (const wheel of REQUIRED_VERIFIER_WHEELS) {
+    const fileName = `${wheel.name.replace(/-/g, "_")}-${wheel.version}-py3-none-any.whl`;
+    const filePath = join(inputsDir, "verifier", "wheels", fileName);
+    const content = `wheel:${wheel.name}==${wheel.version}\n`;
+    await writeFile(filePath, content, { mode: 0o644 });
+    wheelsRecord[wheel.name] = {
+      file: `verifier/wheels/${fileName}`,
+      sha256: sha256Hex(content),
+    };
+  }
+
+  // UV tools offline cache markers.
+  const smevalsCache = join(inputsDir, "uv-tools", "smevals-0.2.0.whl");
+  const harborCache = join(inputsDir, "uv-tools", "harbor-0.30.0.whl");
+  await writeFile(smevalsCache, "smevals-0.2.0\n", { mode: 0o644 });
+  await writeFile(harborCache, "harbor-0.30.0\n", { mode: 0o644 });
+
+  // Inner and supervisor image archives.
+  const innerTar = join(inputsDir, "images", "inner.tar");
+  const supervisorTar = join(inputsDir, "images", "supervisor.tar");
+  await writeFile(innerTar, "inner-image-tar\n", { mode: 0o644 });
+  await writeFile(supervisorTar, "supervisor-image-tar\n", { mode: 0o644 });
+
+  const innerDigest = `sha256:${"1".repeat(64)}`;
+  const supervisorDigest = `sha256:${"2".repeat(64)}`;
+  const platformDigest = `sha256:${"3".repeat(64)}`;
+
+  const imageMap = new Map<
+    string,
+    { imageId: string; digest: string; platform: string; layers: string[] }
+  >([
+    [
+      innerDigest,
+      {
+        imageId: innerDigest,
+        digest: innerDigest,
+        platform: "linux/arm64",
+        layers: [`sha256:${"a".repeat(64)}`],
+      },
+    ],
+    [
+      supervisorDigest,
+      {
+        imageId: supervisorDigest,
+        digest: supervisorDigest,
+        platform: "linux/arm64",
+        layers: [`sha256:${"b".repeat(64)}`],
+      },
+    ],
+  ]);
+
+  const tasksManifest: Record<string, unknown> = {};
+  const expectedTaskHashes = new Map<
+    string,
+    {
+      harborDigest: string;
+      instructionSha256: string;
+      environmentTreeSha256: string;
+      testsTreeSha256: string;
+      testShSha256: string;
+    }
+  >();
+
+  for (let index = 0; index < OUTER_TASKS.length; index += 1) {
+    const entry = OUTER_TASKS[index];
+    if (entry === undefined) {
+      continue;
+    }
+    const taskDir = join(inputsDir, "tasks", entry.id);
+    await mkdir(join(taskDir, "environment"), { recursive: true, mode: 0o755 });
+    await mkdir(join(taskDir, "tests"), { recursive: true, mode: 0o755 });
+    const instrText = `Instruction for ${entry.id}\n`;
+    const dockerfileText = "FROM debian:bookworm-slim\nWORKDIR /app\n";
+    const testShText = "#!/bin/sh\npytest /tests\n";
+    const testPyText = "def test_ok():\n    assert True\n";
+    await writeFile(join(taskDir, "instruction.md"), instrText, {
+      mode: 0o644,
+    });
+    await writeFile(
+      join(taskDir, "environment", "Dockerfile"),
+      dockerfileText,
+      { mode: 0o644 },
+    );
+    await writeFile(join(taskDir, "tests", "test.sh"), testShText, {
+      mode: 0o755,
+    });
+    await writeFile(join(taskDir, "tests", "test_outputs.py"), testPyText, {
+      mode: 0o644,
+    });
+    const envTree = await hashDirectoryTree(join(taskDir, "environment"));
+    const testsTree = await hashDirectoryTree(join(taskDir, "tests"));
+    const tarPath = join(inputsDir, "images", `${entry.id}.tar`);
+    await writeFile(tarPath, `image-tar-${entry.id}\n`, { mode: 0o644 });
+    const imgDigest = `sha256:${String(index + 4).repeat(64)}`;
+    const layerDigest = `sha256:${String(index + 7).repeat(64)}`;
+    imageMap.set(imgDigest, {
+      imageId: imgDigest,
+      digest: imgDigest,
+      platform: "linux/arm64",
+      layers: [layerDigest],
+    });
+    const instructionSha256 = sha256Hex(instrText);
+    const testShSha256 = sha256Hex(testShText);
+    expectedTaskHashes.set(entry.id, {
+      harborDigest: entry.digest,
+      instructionSha256,
+      environmentTreeSha256: envTree.treeHash,
+      testsTreeSha256: testsTree.treeHash,
+      testShSha256,
+    });
+    tasksManifest[entry.id] = {
+      id: entry.id,
+      harborRef: entry.harborRef,
+      harborDigest: entry.digest,
+      upstreamRevision: "1".repeat(40),
+      instructionSha256,
+      environmentTreeSha256: envTree.treeHash,
+      testsTreeSha256: testsTree.treeHash,
+      testShSha256,
+      image: {
+        imageId: imgDigest,
+        platformDigest: imgDigest,
+        archivePath: `images/${entry.id}.tar`,
+        archiveSha256: sha256Hex(await readFile(tarPath)),
+        layers: [layerDigest],
+      },
+    };
+  }
+
+  const manifest: StageManifest = {
+    schemaVersion: 1,
+    status: "resolved",
+    platform: "linux/arm64",
+    platformDigest,
+    dockerContext: "colima",
+    nodeVersion: "26.15.0",
+    pnpmVersion: "10.30.3",
+    uvTools: {
+      smevals: {
+        version: "0.2.0",
+        file: "uv-tools/smevals-0.2.0.whl",
+        sha256: sha256Hex(await readFile(smevalsCache)),
+      },
+      harbor: {
+        version: "0.30.0",
+        file: "uv-tools/harbor-0.30.0.whl",
+        sha256: sha256Hex(await readFile(harborCache)),
+      },
+    },
+    runtime: {
+      nodeBinaryPath: "runtime/bin/node",
+      nodeBinarySha256: sha256Hex(await readFile(nodeBin)),
+      workspaceTreeSha256: (
+        await hashDirectoryTree(join(inputsDir, "runtime", "workspace"))
+      ).treeHash,
+      innerImage: {
+        imageId: innerDigest,
+        platformDigest: innerDigest,
+        archivePath: "images/inner.tar",
+        archiveSha256: sha256Hex(await readFile(innerTar)),
+        layers: [`sha256:${"a".repeat(64)}`],
+      },
+      supervisorImage: {
+        imageId: supervisorDigest,
+        platformDigest: supervisorDigest,
+        archivePath: "images/supervisor.tar",
+        archiveSha256: sha256Hex(await readFile(supervisorTar)),
+        layers: [`sha256:${"b".repeat(64)}`],
+      },
+    },
+    verifierDeps: {
+      uvVersion: "0.9.5",
+      pythonVersion: "3.13",
+      aptCurl: {
+        file: "verifier/apt/curl_8.5.0_arm64.deb",
+        sha256: sha256Hex(await readFile(aptDeb)),
+      },
+      uvInstaller: {
+        url: "https://astral.sh/uv/0.9.5/install.sh",
+        file: "verifier/uv-installer/install.sh",
+        sha256: sha256Hex(await readFile(uvInstallSh)),
+      },
+      uvDistribution: {
+        url: "https://github.com/astral-sh/uv/releases/download/0.9.5/uv-aarch64-unknown-linux-gnu.tar.gz",
+        file: "verifier/uv-installer/uv-aarch64-unknown-linux-gnu.tar.gz",
+        sha256: sha256Hex(await readFile(uvDist)),
+      },
+      pythonArchive: {
+        file: "verifier/python/python-3.13.tar.gz",
+        sha256: sha256Hex(await readFile(pyDist)),
+      },
+      wheels: wheelsRecord as StageManifest["verifierDeps"]["wheels"],
+    },
+    tasks: tasksManifest as StageManifest["tasks"],
+    reproductionCommands: {
+      prepare: "./evals/magpie/runtime/prepare.sh --inputs $INPUTS",
+      stage: "pnpm magpie-eval stage --inputs $INPUTS --out $CAMPAIGN",
+    },
+  };
+
+  const manifestPath = join(inputsDir, "stage.v1.json");
+  await writeFile(manifestPath, `${JSON.stringify(manifest, undefined, 2)}\n`, {
+    mode: 0o644,
+  });
+
+  const dockerInspector: DockerStageInspector = {
+    getHostInfo: async () => {
+      return {
+        platform: "linux/arm64",
+        dockerVersion: "29.5.2",
+        composeAvailable: true,
+        context: "colima",
+      };
+    },
+    inspectImage: async (imageRef) => {
+      const found = imageMap.get(imageRef);
+      if (found === undefined) {
+        throw new Error(`Missing staged image ${imageRef}`);
+      }
+      return found;
+    },
+  };
+
+  const taskVerifier: StagedTaskVerifier = async (taskDir, taskId) => {
+    const instrBytes = await readFile(join(taskDir, "instruction.md"));
+    const testShBytes = await readFile(join(taskDir, "tests", "test.sh"));
+    const envTree = await hashDirectoryTree(join(taskDir, "environment"));
+    const testsTree = await hashDirectoryTree(join(taskDir, "tests"));
+    const pinned = expectedTaskHashes.get(taskId);
+    return {
+      harborDigest: pinned?.harborDigest ?? `sha256:${"0".repeat(64)}`,
+      instructionSha256: sha256Hex(instrBytes),
+      environmentTreeSha256: envTree.treeHash,
+      testsTreeSha256: testsTree.treeHash,
+      testShSha256: sha256Hex(testShBytes),
+    };
+  };
+
+  const controlRunner: VerifierControlRunner = async (options) => {
+    const beforeHash = sha256Hex(
+      await readFile(join(options.taskDir, "tests", "test.sh")),
+    );
+    const afterHash = sha256Hex(
+      await readFile(join(options.taskDir, "tests", "test.sh")),
+    );
+    if (options.mode === "negative") {
+      return {
+        bootstrapOk: true,
+        collected: 3,
+        passed: 0,
+        failed: 3,
+        reward: 0,
+        testShBeforeSha256: beforeHash,
+        testShAfterSha256: afterHash,
+      };
+    }
+    return {
+      bootstrapOk: true,
+      collected: 3,
+      passed: 3,
+      failed: 0,
+      reward: 1,
+      testShBeforeSha256: beforeHash,
+      testShAfterSha256: afterHash,
+    };
+  };
+
+  return {
+    root,
+    inputsDir,
+    outDir,
+    manifestPath,
+    manifest,
+    dockerInspector,
+    taskVerifier,
+    controlRunner,
+  };
+}
+
+describe("stage offline runtime and verifier replay", () => {
+  it("requires the pinned platform and actual offline tests", async () => {
+    const fx = await _createSyntheticStage("magpie-stage-main-");
+    try {
+      // 1. Happy path against complete synthetic offline inputs.
+      const campaign = await stageInputs({
+        inputs: fx.inputsDir,
+        out: fx.outDir,
+        manifestPath: fx.manifestPath,
+        repoRoot: REPO_ROOT,
+        dockerInspector: fx.dockerInspector,
+        taskVerifier: fx.taskVerifier,
+        controlRunner: fx.controlRunner,
+      });
+      expect(CAMPAIGN_SCHEMA.safeParse(campaign).success).toBe(true);
+      expect(campaign.gates.L1).toBe("passed");
+      const acceptedTasks = Object.keys(campaign.digests.outerImages);
+      expect(acceptedTasks).toEqual(orderedIds);
+      const persisted = await readEvidence(fx.outDir);
+      expect(persisted.campaign.runId).toBe(campaign.runId);
+
+      // 2. Reject a fourth task directory under $inputs/tasks.
+      const extraTaskDir = join(fx.inputsDir, "tasks", "unexpected-fourth");
+      await mkdir(extraTaskDir, { mode: 0o755 });
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-fourth"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+        }),
+      ).rejects.toThrow();
+      await rm(extraTaskDir, { recursive: true, force: true });
+
+      // 3. Reject incomplete digest from task verifier.
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-digest"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: async (dir, id) => {
+            const base = await fx.taskVerifier(dir, id);
+            return { ...base, harborDigest: "sha256:1234" };
+          },
+          controlRunner: fx.controlRunner,
+        }),
+      ).rejects.toThrow();
+
+      // 4. Reject modified instruction.md or tests/test.sh.
+      const instrPath = join(
+        fx.inputsDir,
+        "tasks",
+        "constraints-scheduling",
+        "instruction.md",
+      );
+      const origInstr = await readFile(instrPath, "utf8");
+      await writeFile(instrPath, `${origInstr}tampered\n`, { mode: 0o644 });
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-instr"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+        }),
+      ).rejects.toThrow();
+      await writeFile(instrPath, origInstr, { mode: 0o644 });
+
+      // 5. Reject stale image digest.
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-stale"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: {
+            ...fx.dockerInspector,
+            inspectImage: async (ref) => {
+              const info = await fx.dockerInspector.inspectImage(ref);
+              return { ...info, digest: `sha256:${"f".repeat(64)}` };
+            },
+          },
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+        }),
+      ).rejects.toThrow();
+
+      // 6. Reject unexpected platform (linux/amd64 when manifest pins linux/arm64).
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-platform"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: {
+            ...fx.dockerInspector,
+            getHostInfo: async () => {
+              return {
+                platform: "linux/amd64",
+                dockerVersion: "29.5.2",
+                composeAvailable: true,
+                context: "colima",
+              };
+            },
+          },
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+        }),
+      ).rejects.toThrow();
+
+      // 7. Reject absent pinned wheel (pyarrow).
+      const pyarrowPath = join(
+        fx.inputsDir,
+        fx.manifest.verifierDeps.wheels.pyarrow.file,
+      );
+      const pyarrowBytes = await readFile(pyarrowPath);
+      await unlink(pyarrowPath);
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-wheel"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+        }),
+      ).rejects.toThrow();
+      await writeFile(pyarrowPath, pyarrowBytes, { mode: 0o644 });
+
+      // 8. Reject bootstrap exit with zero reward but zero collected tests as infra failure.
+      expect(
+        classifyVerifierControl({
+          mode: "negative",
+          bootstrapOk: true,
+          collected: 0,
+          passed: 0,
+          failed: 0,
+          reward: 0,
+          expectedTestShSha256: "a".repeat(64),
+          testShBeforeSha256: "a".repeat(64),
+          testShAfterSha256: "a".repeat(64),
+        }),
+      ).toEqual({ ok: false, reason: "no_tests_collected" });
+
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-zero-collect"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: async (opts) => {
+            const base = await fx.controlRunner(opts);
+            if (opts.mode === "negative") {
+              return { ...base, collected: 0, passed: 0, failed: 0, reward: 0 };
+            }
+            return base;
+          },
+        }),
+      ).rejects.toThrow();
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies replay.py fetch shim rejects uncached URLs and serves exact verified bytes", async () => {
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-replay-test-")),
+    );
+    try {
+      const cachedFile = join(tempRoot, "install.sh");
+      const content = "#!/bin/sh\necho uv 0.9.5\n";
+      await writeFile(cachedFile, content, { mode: 0o644 });
+      const manifestPath = join(tempRoot, "replay.json");
+      await writeFile(
+        manifestPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          urls: {
+            "https://astral.sh/uv/0.9.5/install.sh": {
+              path: cachedFile,
+              sha256: sha256Hex(content),
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+
+      // 1. Pinned URL + allowed flags returns exact cached bytes.
+      const fetched = execFileSync(
+        "python3",
+        [
+          "-B",
+          REPLAY_PY,
+          "curl-shim",
+          "--manifest",
+          manifestPath,
+          "--",
+          "-LsSf",
+          "https://astral.sh/uv/0.9.5/install.sh",
+        ],
+        { encoding: "utf8" },
+      );
+      expect(fetched).toBe(content);
+
+      // 2. Uncached URL is rejected with nonzero exit status.
+      let uncachedStatus = 0;
+      try {
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            REPLAY_PY,
+            "curl-shim",
+            "--manifest",
+            manifestPath,
+            "--",
+            "-LsSf",
+            "https://evil.example/unpinned.sh",
+          ],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (error: unknown) {
+        uncachedStatus = (error as { status?: number }).status ?? -1;
+      }
+      expect(uncachedStatus).not.toBe(0);
+
+      // 3. Tampered cached file fails SHA-256 verification (never fakes success).
+      await writeFile(cachedFile, "#!/bin/sh\necho tampered\n", {
+        mode: 0o644,
+      });
+      let tamperedStatus = 0;
+      try {
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            REPLAY_PY,
+            "curl-shim",
+            "--manifest",
+            manifestPath,
+            "--",
+            "-LsSf",
+            "https://astral.sh/uv/0.9.5/install.sh",
+          ],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (error: unknown) {
+        tamperedStatus = (error as { status?: number }).status ?? -1;
+      }
+      expect(tamperedStatus).not.toBe(0);
+
+      // 4. stage-bundle refuses before stop_confirmed and succeeds with UV_OFFLINE=1 after stop.
+      const srcBundle = join(tempRoot, "bundle-src");
+      await mkdir(join(srcBundle, "wheels"), { recursive: true });
+      await mkdir(join(srcBundle, "python"), { recursive: true });
+      let unconfirmedStatus = 0;
+      try {
+        execFileSync(
+          "python3",
+          [
+            "-B",
+            REPLAY_PY,
+            "stage-bundle",
+            "--source",
+            srcBundle,
+            "--dest",
+            join(tempRoot, "bundle-denied"),
+          ],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (error: unknown) {
+        unconfirmedStatus = (error as { status?: number }).status ?? -1;
+      }
+      expect(unconfirmedStatus).not.toBe(0);
+      const stagedEnvJson = execFileSync(
+        "python3",
+        [
+          "-B",
+          REPLAY_PY,
+          "stage-bundle",
+          "--stop-confirmed",
+          "--source",
+          srcBundle,
+          "--dest",
+          join(tempRoot, "bundle-ok"),
+        ],
+        { encoding: "utf8" },
+      );
+      expect(JSON.parse(stagedEnvJson)).toMatchObject({
+        UV_OFFLINE: "1",
+        UV_NO_CONFIG: "1",
+        UV_PYTHON_DOWNLOADS: "never",
+      });
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies verify_task.py uses Packager.compute_content_hash with single sha256 prefix", async () => {
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-verify-task-")),
+    );
+    try {
+      const taskDir = join(tempRoot, "sample-task");
+      await mkdir(join(taskDir, "environment"), { recursive: true });
+      await mkdir(join(taskDir, "tests"), { recursive: true });
+      await writeFile(join(taskDir, "instruction.md"), "Do task.\n");
+      await writeFile(
+        join(taskDir, "environment", "Dockerfile"),
+        "FROM scratch\n",
+      );
+      await writeFile(join(taskDir, "tests", "test.sh"), "#!/bin/sh\nexit 0\n");
+      const out = execFileSync(
+        "uv",
+        [
+          "run",
+          "--offline",
+          "--no-project",
+          "--with",
+          "harbor==0.30.0",
+          "python",
+          "-B",
+          VERIFY_TASK_PY,
+          "--task-dir",
+          taskDir,
+          "--json",
+        ],
+        { encoding: "utf8" },
+      );
+      const parsed = JSON.parse(out) as {
+        harborDigest: string;
+        instructionSha256: string;
+        environmentTreeSha256: string;
+        testsTreeSha256: string;
+        testShSha256: string;
+      };
+      expect(parsed.harborDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(parsed.harborDigest.startsWith("sha256:sha256:")).toBe(false);
+      expect(parsed.instructionSha256).toBe(sha256Hex("Do task.\n"));
+      expect(parsed.testShSha256).toBe(sha256Hex("#!/bin/sh\nexit 0\n"));
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on checked-in unresolved stage.v1.json and validates prepare.sh", async () => {
+    const checkedIn = await loadStageManifest(CHECKED_IN_STAGE_MANIFEST);
+    expect(checkedIn.status).toBe("unresolved");
+
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-stage-unresolved-")),
+    );
+    try {
+      const inputsDir = join(tempRoot, "inputs");
+      const outDir = join(tempRoot, "out");
+      await mkdir(inputsDir, { mode: 0o700 });
+      await expect(
+        stageInputs({
+          inputs: inputsDir,
+          out: outDir,
+          repoRoot: REPO_ROOT,
+        }),
+      ).rejects.toThrow(/unresolved/i);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+
+    const prepStat = await lstat(PREPARE_SH);
+    expect(prepStat.isFile()).toBe(true);
+    expect((prepStat.mode & 0o111) !== 0).toBe(true);
+    execFileSync("bash", ["-n", PREPARE_SH], { stdio: "pipe" });
+  });
+});

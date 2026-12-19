@@ -319,3 +319,48 @@ slot per invocation:
   cleanup, runs `uvx --offline smevals@0.2.0 report evals/magpie/inner --runs-dir "$runs"`
   and extracts only allowlisted numeric summary counts (`graded`, `failed`,
   `ungraded`, `stale`).
+
+## Digest-pinned Linux staging and offline verifier replay (D9)
+
+`evals/magpie/runtime/prepare.sh`, `evals/magpie/runtime/stage.v1.json`,
+`evals/magpie/outer/verify_task.py`, `evals/magpie/outer/replay.py`, and
+`scripts/magpie-eval/stage/stage.ts` separate authorized public preparation
+from strictly offline L1 verification:
+
+- **Preparation vs offline staging (`prepare.sh`, `stage.v1.json`,
+  `stageInputs`):** `prepare.sh` materializes only the three allowlisted
+  Terminal-Bench 2.1 entries (`constraints-scheduling`,
+  `log-summary-date-ranges`, `multi-source-data-merger`) by exact Harbor
+  content digest, the read-only Linux runtime (Node `26.15.0`, pnpm `10.30.3`,
+  `SKIP_SKILLS_INSTALL=1`, workspace links outside `node_modules`), inner and
+  supervisor images, offline uv tools (`smevals@0.2.0`, `harbor@0.30.0`), and
+  grading-only verifier assets without mounting developer checkouts, personal
+  homes, Docker sockets, solutions, or hidden inputs into worker mounts. The
+  checked-in `stage.v1.json` ships with explicit `status: "unresolved"` markers
+  until observed hashes are generated from verified local assets;
+  `stageInputs()` never acquires network assets and fails closed whenever any
+  pin is unresolved or mismatched, while remaining testable against synthetic
+  manifests.
+- **Task digest verification (`verify_task.py`):** Calls
+  `harbor.publisher.packager.Packager.compute_content_hash(path)` and prefixes
+  the hex digest with `sha256:` exactly once, alongside unfollowed SHA-256
+  checks of `instruction.md`, `environment/`, `tests/`, and `tests/test.sh`.
+- **Grading-only offline replay (`replay.py`, `classifyVerifierControl`):**
+  Supplies a sealed local apt source for `curl`, exact `uv 0.9.5` installer and
+  distribution archives, Python `3.13`, and offline wheels (`pytest==8.4.1`,
+  `pytest-json-ctrf==0.3.5`, `pandas==2.3.3`, `pyarrow==22.0.0`) with
+  `UV_OFFLINE=1` only after confirmed worker stop (`--stop-confirmed`). The
+  grading `curl-shim` routes only exact pinned URLs and allowlisted flags to
+  SHA-256-verified local bytes, preserving failure statuses and rejecting every
+  uncached URL. Positive and negative offline controls prove unchanged
+  `tests/test.sh`, real collected test counts (> 0), and expected rewards; a
+  bootstrap error or zero collected tests (even with reward `0`) is classified
+  as an infrastructure fault (`bootstrap_failed` or `no_tests_collected`).
+- **Recovery commands for missing tasks or images:**
+
+```sh
+./evals/magpie/runtime/prepare.sh --inputs "$inputs"
+uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$inputs/tasks/$task"
+docker image load --input "$inputs/images/$task.tar"
+pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
+```

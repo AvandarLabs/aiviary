@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Grading-only offline verifier replay shim and post-stop staging helper."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+ALLOWED_SHORT_FLAGS = frozenset({"f", "s", "S", "L"})
+ALLOWED_LONG_FLAGS = frozenset({"--fail", "--silent", "--show-error", "--location"})
+OUTPUT_FLAGS = frozenset({"-o", "--output"})
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_regular_no_follow(file_path: Path, label: str) -> bytes:
+    st = os.lstat(file_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} must be a regular non-symlink file.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(file_path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
+            raise ValueError(f"{label} changed before open.")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _parse_curl_shim_args(curl_args: list[str]) -> tuple[str, Path | None]:
+    """Validate curl flags strictly and extract the single requested URL and output path."""
+    url: str | None = None
+    output_path: Path | None = None
+    index = 0
+    while index < len(curl_args):
+        token = curl_args[index]
+        if token in OUTPUT_FLAGS:
+            if index + 1 >= len(curl_args):
+                raise ValueError(f"Missing output filename after {token}.")
+            output_path = Path(curl_args[index + 1])
+            index += 2
+            continue
+        if token.startswith("--output="):
+            output_path = Path(token.split("=", 1)[1])
+            index += 1
+            continue
+        if token in ALLOWED_LONG_FLAGS:
+            index += 1
+            continue
+        if token.startswith("-") and not token.startswith("--") and len(token) > 1:
+            chars = set(token[1:])
+            if not chars.issubset(ALLOWED_SHORT_FLAGS):
+                raise ValueError(f"Disallowed curl flag in grading replay shim: {token}")
+            index += 1
+            continue
+        if token.startswith("-"):
+            raise ValueError(f"Disallowed curl option in grading replay shim: {token}")
+        if url is not None:
+            raise ValueError("Grading replay shim accepts exactly one URL.")
+        url = token
+        index += 1
+    if url is None:
+        raise ValueError("Missing URL in grading replay shim invocation.")
+    return url, output_path
+
+
+def run_curl_shim(manifest_path: Path, curl_args: list[str]) -> int:
+    """Serve verified cached bytes for exact pinned URLs only; reject everything else."""
+    try:
+        raw_manifest = _read_regular_no_follow(manifest_path, "replay manifest")
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+        if manifest.get("schemaVersion") != 1 or not isinstance(manifest.get("urls"), dict):
+            raise ValueError("Invalid replay manifest schema.")
+        url, output_path = _parse_curl_shim_args(curl_args)
+        entry = manifest["urls"].get(url)
+        if not isinstance(entry, dict):
+            sys.stderr.write(f"curl-shim: rejected uncached URL: {url}\n")
+            return 22
+        local_path = Path(str(entry["path"]))
+        expected_sha = str(entry["sha256"])
+        payload = _read_regular_no_follow(local_path, f"cached asset for {url}")
+        if _sha256_bytes(payload) != expected_sha:
+            sys.stderr.write(f"curl-shim: checksum mismatch for cached URL: {url}\n")
+            return 23
+        if output_path is not None:
+            output_path.write_bytes(payload)
+        else:
+            sys.stdout.buffer.write(payload)
+            sys.stdout.buffer.flush()
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"curl-shim error: {exc}\n")
+        return 22
+
+
+def stage_grading_bundle(
+    *,
+    stop_confirmed: bool,
+    source_dir: Path,
+    dest_dir: Path,
+) -> dict[str, str]:
+    """Copy grading-only offline assets into grading environment only after confirmed stop."""
+    if not stop_confirmed:
+        raise ValueError("Refusing to expose grading bundle before confirmed worker stop.")
+    src_st = os.lstat(source_dir)
+    if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISDIR(src_st.st_mode):
+        raise ValueError("Grading source bundle must be a regular non-symlink directory.")
+    if dest_dir.exists():
+        raise ValueError("Grading destination must be fresh.")
+    shutil.copytree(source_dir, dest_dir, symlinks=False)
+    return {
+        "UV_OFFLINE": "1",
+        "UV_NO_CONFIG": "1",
+        "UV_PYTHON_DOWNLOADS": "never",
+        "UV_CACHE_DIR": str(dest_dir / "wheels"),
+        "UV_PYTHON_INSTALL_DIR": str(dest_dir / "python"),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Magpie M2 offline verifier replay helper.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    curl_cmd = sub.add_parser("curl-shim", help="Sealed offline curl replay shim.")
+    curl_cmd.add_argument("--manifest", required=True, type=Path)
+    curl_cmd.add_argument("curl_args", nargs=argparse.REMAINDER)
+
+    stage_cmd = sub.add_parser("stage-bundle", help="Copy grading bundle post-stop.")
+    stage_cmd.add_argument("--stop-confirmed", action="store_true")
+    stage_cmd.add_argument("--source", required=True, type=Path)
+    stage_cmd.add_argument("--dest", required=True, type=Path)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "curl-shim":
+        forwarded = list(args.curl_args)
+        if forwarded and forwarded[0] == "--":
+            forwarded = forwarded[1:]
+        return run_curl_shim(args.manifest, forwarded)
+    if args.cmd == "stage-bundle":
+        try:
+            env = stage_grading_bundle(
+                stop_confirmed=args.stop_confirmed,
+                source_dir=args.source,
+                dest_dir=args.dest,
+            )
+            sys.stdout.write(f"{json.dumps(env, sort_keys=True)}\n")
+            return 0
+        except Exception as exc:
+            sys.stderr.write(f"stage-bundle error: {exc}\n")
+            return 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

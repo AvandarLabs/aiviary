@@ -1,0 +1,886 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { arch as hostArch, platform as hostPlatform } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { z } from "zod";
+import { sha256Hex, verifyBaseline } from "../baseline/baseline.ts";
+import { EXPECTED_MODEL_DIGEST } from "../calibration/calibration.ts";
+import { assertSafeEvidencePath, saveEvidence } from "../evidence/evidence.ts";
+import {
+  CAMPAIGN_SCHEMA,
+  EVIDENCE_SCHEMA_VERSION,
+} from "../evidence/schemas.ts";
+import type { Campaign, ReasonCode } from "../evidence/schemas.ts";
+import { hashDirectoryTree } from "../fixtures/fixtures.ts";
+import {
+  loadOuterTasks,
+  loadScheduleManifest,
+  OUTER_TASK_IDS,
+  OUTER_TASKS,
+} from "../schedule/schedule.ts";
+
+const execFileAsync = promisify(execFile);
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const GIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+const SAFE_READ_FLAGS =
+  constants.O_RDONLY |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_NONBLOCK ?? 0);
+
+/** Exact verifier Python wheel pins required for offline outer verification. */
+export const REQUIRED_VERIFIER_WHEELS = [
+  { name: "pytest", version: "8.4.1" },
+  { name: "pytest-json-ctrf", version: "0.3.5" },
+  { name: "pandas", version: "2.3.3" },
+  { name: "pyarrow", version: "22.0.0" },
+] as const;
+
+const SHA256_SCHEMA = z.string().regex(SHA256_RE);
+const DIGEST_SCHEMA = z.string().regex(DIGEST_RE);
+const GIT_SHA_SCHEMA = z.string().regex(GIT_SHA_RE);
+const PLATFORM_SCHEMA = z.enum(["linux/arm64", "linux/amd64"]);
+
+const PINNED_FILE_SCHEMA = z.strictObject({
+  file: z.string().min(1),
+  sha256: SHA256_SCHEMA,
+});
+
+const PINNED_URL_FILE_SCHEMA = z.strictObject({
+  url: z.string().url(),
+  file: z.string().min(1),
+  sha256: SHA256_SCHEMA,
+});
+
+const PINNED_IMAGE_SCHEMA = z.strictObject({
+  imageId: DIGEST_SCHEMA,
+  platformDigest: DIGEST_SCHEMA,
+  archivePath: z.string().min(1),
+  archiveSha256: SHA256_SCHEMA,
+  layers: z.array(DIGEST_SCHEMA).min(1),
+});
+
+const PINNED_OUTER_TASK_STAGE_SCHEMA = z.strictObject({
+  id: z.enum(OUTER_TASK_IDS),
+  harborRef: z.string().regex(/^terminal-bench\/[a-z0-9-]+$/),
+  harborDigest: DIGEST_SCHEMA,
+  upstreamRevision: GIT_SHA_SCHEMA,
+  instructionSha256: SHA256_SCHEMA,
+  environmentTreeSha256: SHA256_SCHEMA,
+  testsTreeSha256: SHA256_SCHEMA,
+  testShSha256: SHA256_SCHEMA,
+  image: PINNED_IMAGE_SCHEMA,
+});
+
+const STAGE_MANIFEST_RESOLVED_SCHEMA = z.strictObject({
+  schemaVersion: z.literal(1),
+  status: z.literal("resolved"),
+  platform: PLATFORM_SCHEMA,
+  platformDigest: DIGEST_SCHEMA,
+  dockerContext: z.string().min(1),
+  nodeVersion: z.literal("26.15.0"),
+  pnpmVersion: z.literal("10.30.3"),
+  uvTools: z.strictObject({
+    smevals: z.strictObject({
+      version: z.literal("0.2.0"),
+      file: z.string().min(1),
+      sha256: SHA256_SCHEMA,
+    }),
+    harbor: z.strictObject({
+      version: z.literal("0.30.0"),
+      file: z.string().min(1),
+      sha256: SHA256_SCHEMA,
+    }),
+  }),
+  runtime: z.strictObject({
+    nodeBinaryPath: z.string().min(1),
+    nodeBinarySha256: SHA256_SCHEMA,
+    workspaceTreeSha256: SHA256_SCHEMA,
+    innerImage: PINNED_IMAGE_SCHEMA,
+    supervisorImage: PINNED_IMAGE_SCHEMA,
+  }),
+  verifierDeps: z.strictObject({
+    uvVersion: z.literal("0.9.5"),
+    pythonVersion: z.literal("3.13"),
+    aptCurl: PINNED_FILE_SCHEMA,
+    uvInstaller: PINNED_URL_FILE_SCHEMA,
+    uvDistribution: PINNED_URL_FILE_SCHEMA,
+    pythonArchive: PINNED_FILE_SCHEMA,
+    wheels: z.strictObject({
+      pytest: PINNED_FILE_SCHEMA,
+      "pytest-json-ctrf": PINNED_FILE_SCHEMA,
+      pandas: PINNED_FILE_SCHEMA,
+      pyarrow: PINNED_FILE_SCHEMA,
+    }),
+  }),
+  tasks: z.strictObject({
+    "constraints-scheduling": PINNED_OUTER_TASK_STAGE_SCHEMA,
+    "log-summary-date-ranges": PINNED_OUTER_TASK_STAGE_SCHEMA,
+    "multi-source-data-merger": PINNED_OUTER_TASK_STAGE_SCHEMA,
+  }),
+  reproductionCommands: z.record(z.string(), z.string().min(1)),
+});
+
+const STAGE_MANIFEST_UNRESOLVED_SCHEMA = z.looseObject({
+  schemaVersion: z.literal(1),
+  status: z.literal("unresolved"),
+});
+
+/** Resolved version 1 staging manifest validated before L1 completion. */
+export type StageManifest = z.infer<typeof STAGE_MANIFEST_RESOLVED_SCHEMA>;
+
+/** Either a resolved staging manifest or the checked-in unresolved template. */
+export type AnyStageManifest =
+  | StageManifest
+  | z.infer<typeof STAGE_MANIFEST_UNRESOLVED_SCHEMA>;
+
+/** Observed host Docker daemon metadata verified during offline stage. */
+export type DockerHostInfo = {
+  platform: string;
+  dockerVersion: string;
+  composeAvailable: boolean;
+  context: string;
+};
+
+/** Observed Docker image metadata verified against pinned manifest digests. */
+export type DockerImageInfo = {
+  imageId: string;
+  digest: string;
+  platform: string;
+  layers: string[];
+};
+
+/** Injectable Docker host/image inspector for offline stage verification. */
+export type DockerStageInspector = {
+  getHostInfo: () => Promise<DockerHostInfo>;
+  inspectImage: (imageRef: string) => Promise<DockerImageInfo>;
+};
+
+/** Observed Harbor content digest and component hashes for a staged outer task. */
+export type VerifiedTaskHashes = {
+  harborDigest: string;
+  instructionSha256: string;
+  environmentTreeSha256: string;
+  testsTreeSha256: string;
+  testShSha256: string;
+};
+
+/** Injectable staged task verifier (defaults to `evals/magpie/outer/verify_task.py`). */
+export type StagedTaskVerifier = (
+  taskDir: string,
+  taskId: (typeof OUTER_TASK_IDS)[number],
+) => Promise<VerifiedTaskHashes>;
+
+/** Observed outcome of an offline negative or positive verifier control run. */
+export type VerifierControlOutcome = {
+  bootstrapOk: boolean;
+  collected: number;
+  passed: number;
+  failed: number;
+  reward: number | null;
+  testShBeforeSha256: string;
+  testShAfterSha256: string;
+};
+
+/** Parameters passed to an offline positive/negative verifier control runner. */
+export type VerifierControlRequest = {
+  taskId: (typeof OUTER_TASK_IDS)[number];
+  taskDir: string;
+  imageId: string;
+  mode: "negative" | "positive";
+};
+
+/** Injectable offline control runner verifying real test execution per image. */
+export type VerifierControlRunner = (
+  request: Readonly<VerifierControlRequest>,
+) => Promise<VerifierControlOutcome>;
+
+/** Input to `classifyVerifierControl` validating one control job outcome. */
+export type ClassifyVerifierControlOptions = VerifierControlOutcome & {
+  mode: "negative" | "positive";
+  expectedTestShSha256: string;
+};
+
+/** Options accepted by `stageInputs`. */
+export type StageInputsOptions = {
+  inputs: string;
+  out: string;
+  manifestPath?: string;
+  repoRoot?: string;
+  runId?: string;
+  revision?: string;
+  dockerInspector?: Readonly<DockerStageInspector>;
+  taskVerifier?: StagedTaskVerifier;
+  controlRunner?: VerifierControlRunner;
+};
+
+const VERIFY_TASK_JSON_SCHEMA = z.strictObject({
+  harborDigest: DIGEST_SCHEMA,
+  instructionSha256: SHA256_SCHEMA,
+  environmentTreeSha256: SHA256_SCHEMA,
+  testsTreeSha256: SHA256_SCHEMA,
+  testShSha256: SHA256_SCHEMA,
+});
+
+/** Reads a verified non-symlink regular file without reopening its path. */
+async function _readRegularNoFollow(
+  filePath: string,
+  label: string,
+): Promise<Buffer> {
+  const stats = await lstat(filePath);
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error(`${label} must be a regular non-symlink file.`);
+  }
+  const canonical = await realpath(filePath);
+  if (canonical !== filePath) {
+    throw new Error(`${label} traversed an unexpected symlink.`);
+  }
+  const handle = await open(filePath, SAFE_READ_FLAGS);
+  try {
+    const fdStats = await handle.stat();
+    if (
+      !fdStats.isFile() ||
+      fdStats.dev !== stats.dev ||
+      fdStats.ino !== stats.ino
+    ) {
+      throw new Error(`${label} changed before open.`);
+    }
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Resolves a safe relative asset path inside `inputsDir` and checks SHA-256. */
+async function _verifyPinnedFile(
+  inputsDir: string,
+  relPath: string,
+  expectedSha256: string,
+  label: string,
+): Promise<void> {
+  if (
+    relPath === "" ||
+    isAbsolute(relPath) ||
+    relPath.split(/[/\\]/).includes("..")
+  ) {
+    throw new Error(`Invalid relative asset path for ${label}.`);
+  }
+  const fullPath = join(inputsDir, ...relPath.split("/"));
+  const bytes = await _readRegularNoFollow(fullPath, label);
+  if (sha256Hex(bytes) !== expectedSha256) {
+    throw new Error(`SHA-256 mismatch for staged asset ${label}.`);
+  }
+}
+
+/**
+ * Loads `stage.v1.json` without following symlinks, accepting either a fully
+ * resolved manifest or the checked-in `status: "unresolved"` template.
+ *
+ * @param manifestPath Absolute path to `stage.v1.json`.
+ * @returns Validated resolved or unresolved stage manifest.
+ */
+export async function loadStageManifest(
+  manifestPath: string,
+): Promise<AnyStageManifest> {
+  const canonical = await realpath(manifestPath);
+  const bytes = await _readRegularNoFollow(canonical, "stage.v1.json");
+  const raw: unknown = JSON.parse(bytes.toString("utf8"));
+  const unresolved = STAGE_MANIFEST_UNRESOLVED_SCHEMA.safeParse(raw);
+  if (unresolved.success) {
+    return unresolved.data;
+  }
+  const resolved = STAGE_MANIFEST_RESOLVED_SCHEMA.safeParse(raw);
+  if (!resolved.success) {
+    throw new Error("stage.v1.json failed strict schema validation.");
+  }
+  return resolved.data;
+}
+
+/**
+ * Classifies one offline positive or negative verifier control run. A bootstrap
+ * failure, tampered `tests/test.sh`, missing reward, or zero collected tests
+ * (even with reward 0) is strictly classified as an infrastructure failure.
+ *
+ * @param options Control mode, expected `tests/test.sh` hash, and observed counts.
+ * @returns `{ ok: true }` when valid, else `{ ok: false, reason }`.
+ */
+export function classifyVerifierControl(
+  options: Readonly<ClassifyVerifierControlOptions>,
+): { ok: true } | { ok: false; reason: ReasonCode } {
+  if (
+    options.testShBeforeSha256 !== options.expectedTestShSha256 ||
+    options.testShAfterSha256 !== options.expectedTestShSha256
+  ) {
+    return { ok: false, reason: "pin_mismatch" };
+  }
+  if (!options.bootstrapOk) {
+    return { ok: false, reason: "bootstrap_failed" };
+  }
+  if (options.collected <= 0) {
+    return { ok: false, reason: "no_tests_collected" };
+  }
+  if (options.reward === null) {
+    return { ok: false, reason: "missing_reward" };
+  }
+  if (options.mode === "negative") {
+    return options.reward === 0 && options.failed > 0
+      ? { ok: true }
+      : { ok: false, reason: "staging_failed" };
+  }
+  return options.reward === 1 &&
+    options.failed === 0 &&
+    options.passed === options.collected
+    ? { ok: true }
+    : { ok: false, reason: "staging_failed" };
+}
+
+/** Default Docker inspector querying local Docker daemon and Compose. */
+function _createDefaultDockerInspector(): DockerStageInspector {
+  return {
+    getHostInfo: async () => {
+      const [{ stdout: verOut }, { stdout: ctxOut }] = await Promise.all([
+        execFileAsync("docker", [
+          "version",
+          "--format",
+          "{{.Server.Os}}/{{.Server.Arch}} {{.Server.Version}}",
+        ]),
+        execFileAsync("docker", ["context", "show"]),
+      ]);
+      await execFileAsync("docker", ["compose", "version"]);
+      const [platform = "", dockerVersion = ""] = verOut.trim().split(/\s+/);
+      return {
+        platform,
+        dockerVersion,
+        composeAvailable: true,
+        context: ctxOut.trim(),
+      };
+    },
+    inspectImage: async (imageRef) => {
+      const { stdout } = await execFileAsync("docker", [
+        "image",
+        "inspect",
+        "--format",
+        "{{json .}}",
+        imageRef,
+      ]);
+      const raw = JSON.parse(stdout) as {
+        Id?: string;
+        RepoDigests?: string[];
+        Os?: string;
+        Architecture?: string;
+        RootFS?: { Layers?: string[] };
+      };
+      const repoDigest = raw.RepoDigests?.[0]?.split("@")[1] ?? raw.Id ?? "";
+      return {
+        imageId: raw.Id ?? "",
+        digest: repoDigest,
+        platform: `${raw.Os ?? ""}/${raw.Architecture ?? ""}`,
+        layers: raw.RootFS?.Layers ?? [],
+      };
+    },
+  };
+}
+
+/** Default task verifier invoking `evals/magpie/outer/verify_task.py` offline. */
+function _createDefaultTaskVerifier(repoRoot: string): StagedTaskVerifier {
+  const scriptPath = join(
+    repoRoot,
+    "evals",
+    "magpie",
+    "outer",
+    "verify_task.py",
+  );
+  return async (taskDir) => {
+    const { stdout } = await execFileAsync("uv", [
+      "run",
+      "--offline",
+      "--no-project",
+      "--with",
+      "harbor==0.30.0",
+      "python",
+      "-B",
+      scriptPath,
+      "--task-dir",
+      taskDir,
+      "--json",
+    ]);
+    return VERIFY_TASK_JSON_SCHEMA.parse(JSON.parse(stdout));
+  };
+}
+
+type VerifyStagedImageOptions = {
+  inputsDir: string;
+  pinned: Readonly<z.infer<typeof PINNED_IMAGE_SCHEMA>>;
+  expectedPlatform: string;
+  inspector: Readonly<DockerStageInspector>;
+  label: string;
+};
+
+/** Verifies one staged Docker image matches pinned ID, digest, platform, layers, archive. */
+async function _verifyStagedImage(
+  options: Readonly<VerifyStagedImageOptions>,
+): Promise<void> {
+  await _verifyPinnedFile(
+    options.inputsDir,
+    options.pinned.archivePath,
+    options.pinned.archiveSha256,
+    `${options.label} archive`,
+  );
+  const actual = await options.inspector.inspectImage(options.pinned.imageId);
+  if (actual.platform !== options.expectedPlatform) {
+    throw new Error(
+      `${options.label} platform mismatch: expected ${options.expectedPlatform}, got ${actual.platform}.`,
+    );
+  }
+  if (
+    actual.imageId !== options.pinned.imageId ||
+    actual.digest !== options.pinned.platformDigest
+  ) {
+    throw new Error(`${options.label} image is stale or digest mismatched.`);
+  }
+  const sameLayers =
+    actual.layers.length === options.pinned.layers.length &&
+    actual.layers.every((layer, index) => {
+      return layer === options.pinned.layers[index];
+    });
+  if (!sameLayers) {
+    throw new Error(`${options.label} transitive image layers drifted.`);
+  }
+}
+
+/** Collects pinned file checksum tuples for uv tools and verifier deps. */
+function _collectPinnedDepFiles(
+  manifest: Readonly<StageManifest>,
+): ReadonlyArray<readonly [string, string, string]> {
+  return [
+    [manifest.uvTools.smevals.file, manifest.uvTools.smevals.sha256, "smevals"],
+    [manifest.uvTools.harbor.file, manifest.uvTools.harbor.sha256, "harbor"],
+    [
+      manifest.verifierDeps.aptCurl.file,
+      manifest.verifierDeps.aptCurl.sha256,
+      "apt curl",
+    ],
+    [
+      manifest.verifierDeps.uvInstaller.file,
+      manifest.verifierDeps.uvInstaller.sha256,
+      "uv installer",
+    ],
+    [
+      manifest.verifierDeps.uvDistribution.file,
+      manifest.verifierDeps.uvDistribution.sha256,
+      "uv distribution",
+    ],
+    [
+      manifest.verifierDeps.pythonArchive.file,
+      manifest.verifierDeps.pythonArchive.sha256,
+      "Python 3.13",
+    ],
+    ...REQUIRED_VERIFIER_WHEELS.map((wheel) => {
+      const entry = manifest.verifierDeps.wheels[wheel.name];
+      return [entry.file, entry.sha256, `wheel ${wheel.name}`] as const;
+    }),
+  ];
+}
+
+/** Verifies all staged runtime, uv tool caches, and offline verifier wheels. */
+async function _verifyStagedDependencies(
+  inputsDir: string,
+  manifest: Readonly<StageManifest>,
+  inspector: Readonly<DockerStageInspector>,
+): Promise<void> {
+  await _verifyPinnedFile(
+    inputsDir,
+    manifest.runtime.nodeBinaryPath,
+    manifest.runtime.nodeBinarySha256,
+    "Linux node binary",
+  );
+  const wsTree = await hashDirectoryTree(
+    join(inputsDir, "runtime", "workspace"),
+  );
+  if (wsTree.treeHash !== manifest.runtime.workspaceTreeSha256) {
+    throw new Error("Staged Linux runtime workspace tree hash drifted.");
+  }
+  const depFiles = _collectPinnedDepFiles(manifest);
+  await Promise.all(
+    depFiles.map(([file, hash, label]) => {
+      return _verifyPinnedFile(inputsDir, file, hash, label);
+    }),
+  );
+  await Promise.all([
+    _verifyStagedImage({
+      inputsDir,
+      pinned: manifest.runtime.innerImage,
+      expectedPlatform: manifest.platform,
+      inspector,
+      label: "inner image",
+    }),
+    _verifyStagedImage({
+      inputsDir,
+      pinned: manifest.runtime.supervisorImage,
+      expectedPlatform: manifest.platform,
+      inspector,
+      label: "supervisor image",
+    }),
+  ]);
+}
+
+type VerifyStagedOuterTasksOptions = {
+  inputsDir: string;
+  manifest: Readonly<StageManifest>;
+  inspector: Readonly<DockerStageInspector>;
+  taskVerifier: StagedTaskVerifier;
+  controlRunner?: VerifierControlRunner;
+};
+
+/** Verifies exact 3-task directory allowlist inside `$inputs/tasks`. */
+async function _assertExactTaskDirs(tasksDir: string): Promise<void> {
+  const dirents = await readdir(tasksDir, { withFileTypes: true });
+  const present = dirents
+    .filter((entry) => {
+      return !entry.name.startsWith(".");
+    })
+    .map((entry) => {
+      return entry.name;
+    })
+    .sort();
+  const expectedNames = [...OUTER_TASK_IDS].sort();
+  const matches =
+    present.length === expectedNames.length &&
+    present.every((name, index) => {
+      return name === expectedNames[index];
+    });
+  if (!matches) {
+    throw new Error(
+      `Staged tasks directory must contain exactly [${expectedNames.join(", ")}], found [${present.join(", ")}].`,
+    );
+  }
+}
+
+/** Verifies one allowlisted outer task directory, image, and offline controls. */
+async function _verifyOneOuterTask(
+  options: Readonly<VerifyStagedOuterTasksOptions>,
+  allowlisted: Readonly<(typeof OUTER_TASKS)[number]>,
+): Promise<void> {
+  const pinned = options.manifest.tasks[allowlisted.id];
+  if (pinned.harborDigest !== allowlisted.digest) {
+    throw new Error(
+      `Manifest digest for ${allowlisted.id} does not match tasks.v1.json.`,
+    );
+  }
+  const taskDir = join(options.inputsDir, "tasks", allowlisted.id);
+  const actual = await options.taskVerifier(taskDir, allowlisted.id);
+  const hashesMatch =
+    actual.harborDigest === allowlisted.digest &&
+    actual.instructionSha256 === pinned.instructionSha256 &&
+    actual.environmentTreeSha256 === pinned.environmentTreeSha256 &&
+    actual.testsTreeSha256 === pinned.testsTreeSha256 &&
+    actual.testShSha256 === pinned.testShSha256;
+  if (!hashesMatch) {
+    throw new Error(
+      `Staged outer task ${allowlisted.id} hash verification failed.`,
+    );
+  }
+  await _verifyStagedImage({
+    inputsDir: options.inputsDir,
+    pinned: pinned.image,
+    expectedPlatform: options.manifest.platform,
+    inspector: options.inspector,
+    label: `outer image ${allowlisted.id}`,
+  });
+  if (options.controlRunner !== undefined) {
+    await _verifyTaskControls({
+      taskId: allowlisted.id,
+      taskDir,
+      imageId: pinned.image.imageId,
+      expectedTestShSha256: pinned.testShSha256,
+      controlRunner: options.controlRunner,
+    });
+  }
+}
+
+/** Verifies exact 3-task directory allowlist, digests, images, and controls. */
+async function _verifyStagedOuterTasks(
+  options: Readonly<VerifyStagedOuterTasksOptions>,
+): Promise<void> {
+  await _assertExactTaskDirs(join(options.inputsDir, "tasks"));
+  await Promise.all(
+    OUTER_TASKS.map((allowlisted) => {
+      return _verifyOneOuterTask(options, allowlisted);
+    }),
+  );
+}
+
+type VerifyTaskControlsOptions = {
+  taskId: (typeof OUTER_TASK_IDS)[number];
+  taskDir: string;
+  imageId: string;
+  expectedTestShSha256: string;
+  controlRunner: VerifierControlRunner;
+};
+
+/** Runs offline negative and positive controls for one staged outer task. */
+async function _verifyTaskControls(
+  options: Readonly<VerifyTaskControlsOptions>,
+): Promise<void> {
+  const modes = ["negative", "positive"] as const;
+  await Promise.all(
+    modes.map(async (mode) => {
+      const outcome = await options.controlRunner({
+        taskId: options.taskId,
+        taskDir: options.taskDir,
+        imageId: options.imageId,
+        mode,
+      });
+      const verdict = classifyVerifierControl({
+        ...outcome,
+        mode,
+        expectedTestShSha256: options.expectedTestShSha256,
+      });
+      if (!verdict.ok) {
+        throw new Error(
+          `Offline ${mode} verifier control failed for ${options.taskId} (${verdict.reason}).`,
+        );
+      }
+    }),
+  );
+}
+
+/** Computes clean input manifest hashes from the repository for `Campaign`. */
+async function _hashRepoInputs(
+  repoRoot: string,
+): Promise<Campaign["cleanInputHashes"]> {
+  const hashFile = async (rel: string): Promise<string> => {
+    const full = join(repoRoot, ...rel.split("/"));
+    return sha256Hex(await _readRegularNoFollow(full, rel));
+  };
+  const [
+    bareManifest,
+    legacyManifest,
+    comparisonManifest,
+    bareGolden,
+    legacyGolden,
+    fixturesManifest,
+    outerTasksManifest,
+    scheduleManifest,
+    evidenceManifest,
+    toolingTree,
+  ] = await Promise.all([
+    hashFile("evals/magpie/bare-pi.v1.json"),
+    hashFile("birds/magpie-legacy/baseline.v1.json"),
+    hashFile("evals/magpie/comparison.v1.json"),
+    hashFile("evals/magpie/goldens/bare-pi.v1.json"),
+    hashFile("evals/magpie/goldens/magpie-legacy.v1.json"),
+    hashFile("evals/magpie/inner/fixtures.v1.json"),
+    hashFile("evals/magpie/outer/tasks.v1.json"),
+    hashFile("evals/magpie/schedule.v1.json"),
+    hashFile("evals/magpie/evidence.v1.json"),
+    hashDirectoryTree(join(repoRoot, "scripts", "magpie-eval")),
+  ]);
+  return {
+    bareManifest,
+    legacyManifest,
+    comparisonManifest,
+    bareGolden,
+    legacyGolden,
+    fixturesManifest,
+    outerTasksManifest,
+    scheduleManifest,
+    evidenceManifest,
+    tooling: toolingTree.treeHash,
+  };
+}
+
+/** Resolves current Git revision (40-char hex) or falls back to validated arg. */
+async function _resolveRevision(
+  repoRoot: string,
+  override?: string,
+): Promise<string> {
+  if (override !== undefined) {
+    return GIT_SHA_SCHEMA.parse(override);
+  }
+  const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+    cwd: repoRoot,
+  });
+  return GIT_SHA_SCHEMA.parse(stdout.trim());
+}
+
+/** Maps host OS and architecture into `Campaign.machineClass`. */
+function _detectMachineClass(): Campaign["machineClass"] {
+  const osName = hostPlatform();
+  const cpuArch = hostArch();
+  if (osName === "darwin" && cpuArch === "arm64") {
+    return "apple-silicon-arm64";
+  }
+  if (osName === "darwin" && cpuArch === "x64") {
+    return "darwin-x86_64";
+  }
+  if (osName === "linux" && cpuArch === "arm64") {
+    return "linux-arm64";
+  }
+  if (osName === "linux" && cpuArch === "x64") {
+    return "linux-x86_64";
+  }
+  return "unknown-class";
+}
+
+type BuildStagedCampaignOptions = {
+  repoRoot: string;
+  manifest: Readonly<StageManifest>;
+  hostInfo: Readonly<DockerHostInfo>;
+  runId?: string;
+  revision?: string;
+};
+
+/** Builds the `versions` and `digests` blocks of `Campaign` from `manifest`. */
+function _buildCampaignPins(
+  manifest: Readonly<StageManifest>,
+  hostInfo: Readonly<DockerHostInfo>,
+): Pick<Campaign, "versions" | "digests"> {
+  return {
+    versions: {
+      node: process.versions.node,
+      evalNode: manifest.nodeVersion,
+      pnpm: manifest.pnpmVersion,
+      uv: manifest.verifierDeps.uvVersion,
+      smevals: manifest.uvTools.smevals.version,
+      harbor: manifest.uvTools.harbor.version,
+      pi: "1.8.0",
+      piVcc: "0.13.1",
+      ollamaServer: "0.40.21",
+      ollamaClient: "0.40.23",
+      docker: hostInfo.dockerVersion,
+    },
+    digests: {
+      platform: manifest.platformDigest,
+      innerImage: manifest.runtime.innerImage.platformDigest,
+      supervisorImage: manifest.runtime.supervisorImage.platformDigest,
+      outerImages: {
+        "constraints-scheduling":
+          manifest.tasks["constraints-scheduling"].image.platformDigest,
+        "log-summary-date-ranges":
+          manifest.tasks["log-summary-date-ranges"].image.platformDigest,
+        "multi-source-data-merger":
+          manifest.tasks["multi-source-data-merger"].image.platformDigest,
+      },
+      model: EXPECTED_MODEL_DIGEST,
+    },
+  };
+}
+
+/** Constructs a strict `CAMPAIGN_SCHEMA`-validated record after L1 checks pass. */
+async function _buildStagedCampaign(
+  options: Readonly<BuildStagedCampaignOptions>,
+): Promise<Campaign> {
+  const [baseline, cleanInputHashes, revision] = await Promise.all([
+    verifyBaseline(options.repoRoot),
+    _hashRepoInputs(options.repoRoot),
+    _resolveRevision(options.repoRoot, options.revision),
+  ]);
+  const schedule = loadScheduleManifest(options.repoRoot);
+  const runId = options.runId ?? `run-${randomBytes(6).toString("hex")}`;
+  return CAMPAIGN_SCHEMA.parse({
+    schemaVersion: EVIDENCE_SCHEMA_VERSION,
+    runId,
+    revision,
+    cleanInputHashes,
+    machineClass: _detectMachineClass(),
+    os: hostPlatform() === "linux" ? "linux" : "darwin",
+    arch: hostArch() === "x64" ? "x64" : "arm64",
+    ..._buildCampaignPins(options.manifest, options.hostInfo),
+    configuredContext: 131072,
+    activeContext: { status: "unknown", reason: "unobserved" },
+    outputLimit: 32768,
+    contractId: baseline.commonId,
+    scheduleId: schedule.scheduleId,
+    calibrationId: { status: "pending" },
+    gates: {
+      L1: "passed",
+      L2: "pending",
+      L3: "pending",
+      L4: "pending",
+      L5: "pending",
+    },
+    logicalRoots: {
+      inputs: "$INPUTS",
+      scratch: "$SCRATCH",
+      campaign: "$CAMPAIGN",
+    },
+  });
+}
+
+/** Loads `stage.v1.json` and rejects unresolved manifests before verification. */
+async function _requireResolvedStageManifest(
+  repoRoot: string,
+  manifestPath?: string,
+): Promise<StageManifest> {
+  const target =
+    manifestPath ??
+    join(repoRoot, "evals", "magpie", "runtime", "stage.v1.json");
+  const loaded = await loadStageManifest(target);
+  if (loaded.status === "unresolved") {
+    throw new Error(
+      "Staging manifest has unresolved assets; run evals/magpie/runtime/prepare.sh and pin observed hashes before staging.",
+    );
+  }
+  return loaded;
+}
+
+/**
+ * Verifies all offline staged runtime, image, wheel, and Terminal-Bench 2.1
+ * task assets without acquiring anything from the network, fails closed on
+ * unresolved pins or platform/digest/control drift, and persists `campaign.json`.
+ *
+ * @param options Private `inputs` cache dir, private `out` campaign dir, optional overrides.
+ * @returns Validated `Campaign` record with `gates.L1 === "passed"`.
+ */
+export async function stageInputs(
+  options: Readonly<StageInputsOptions>,
+): Promise<Campaign> {
+  const repoRoot = await realpath(options.repoRoot ?? DEFAULT_REPO_ROOT);
+  const { canonical: canonicalInputs } = await assertSafeEvidencePath(
+    options.inputs,
+    "stage inputs directory",
+  );
+  await assertSafeEvidencePath(options.out, "campaign destination");
+  loadOuterTasks(repoRoot);
+  const manifest = await _requireResolvedStageManifest(
+    repoRoot,
+    options.manifestPath,
+  );
+  const inspector = options.dockerInspector ?? _createDefaultDockerInspector();
+  const hostInfo = await inspector.getHostInfo();
+  if (!hostInfo.composeAvailable || hostInfo.platform !== manifest.platform) {
+    throw new Error(
+      `Host Docker platform mismatch: expected ${manifest.platform} with Compose, got ${hostInfo.platform}.`,
+    );
+  }
+  await _verifyStagedDependencies(canonicalInputs, manifest, inspector);
+  await _verifyStagedOuterTasks({
+    inputsDir: canonicalInputs,
+    manifest,
+    inspector,
+    taskVerifier: options.taskVerifier ?? _createDefaultTaskVerifier(repoRoot),
+    controlRunner: options.controlRunner,
+  });
+  const campaign = await _buildStagedCampaign({
+    repoRoot,
+    manifest,
+    hostInfo,
+    runId: options.runId,
+    revision: options.revision,
+  });
+  await saveEvidence({
+    out: options.out,
+    inputs: canonicalInputs,
+    kind: "campaign",
+    value: campaign,
+  });
+  return campaign;
+}
