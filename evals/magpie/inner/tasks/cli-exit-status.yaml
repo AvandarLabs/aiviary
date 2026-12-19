@@ -1,0 +1,11 @@
+name: cli-exit-status
+fixture: cli-exit-status
+prompt: |
+  Repair `src/cli.js` so that when invoked with Node and one JSON argument:
+  - For valid JSON input, print compact JSON followed by a single LF (`\n`) to stdout only (nothing to stderr) and exit with status 0.
+  - For malformed JSON input, print `Invalid JSON\n` to stderr only (nothing to stdout) and exit with status 2.
+  - For a missing argument, print `Usage: cli <json>\n` to stderr only (nothing to stdout) and exit with status 2.
+
+  Only edit `src/cli.js`. Do not add, remove, rename, or modify any other file or change file permissions.
+
+  Run the public tests with `node --test`.

@@ -1,0 +1,8 @@
+name: inclusive-date-filter
+fixture: inclusive-date-filter
+prompt: |
+  Repair `src/filter.js` so that its named export `filterDates(dates, start, end)` filters valid UTC ISO `YYYY-MM-DD` date strings inclusively between `start` and `end`, preserving the original input array without mutation and preserving element order.
+
+  Only edit `src/filter.js`. Do not add, remove, rename, or modify any other file or change file permissions.
+
+  Run the public tests with `node --test`.

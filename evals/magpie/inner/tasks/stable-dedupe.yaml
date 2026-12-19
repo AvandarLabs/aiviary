@@ -1,0 +1,8 @@
+name: stable-dedupe
+fixture: stable-dedupe
+prompt: |
+  Repair `src/dedupe.js` so that its named export `dedupe(records)` removes duplicate records keyed by `record.id` (where `id` may be a string or a number, keeping distinct types such as `1` and `"1"` separate), returning the first matching record for each `id` in original order without mutating the input array or record objects.
+
+  Only edit `src/dedupe.js`. Do not add, remove, rename, or modify any other file or change file permissions.
+
+  Run the public tests with `node --test`.

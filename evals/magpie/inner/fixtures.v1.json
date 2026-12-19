@@ -1,0 +1,225 @@
+{
+  "schemaVersion": 1,
+  "evalName": "magpie-m2-inner",
+  "evalYamlHash": "2c6150656fa7c4ff1f1ce55081684c7569e2fa0c464c676828eff989b6edfc01",
+  "orderedIds": [
+    "inclusive-date-filter",
+    "stable-dedupe",
+    "csv-quoted-fields",
+    "cli-exit-status"
+  ],
+  "fixtures": {
+    "inclusive-date-filter": {
+      "id": "inclusive-date-filter",
+      "allowedPath": "src/filter.js",
+      "promptHash": "b04592a081bc740df434dc204b70142f9ac7f9f3c0cf95cbb9b4f0f4f2808291",
+      "promptBytes": 402,
+      "taskYamlHash": "4129cada68e5aaa228067eb5f5009e5b5096278a19ca284c0359ee2513e5718c",
+      "publicTreeHash": "9f62ddf60fe0e67a543b58903e70e95016da66c89e915330bfc8105c1bf801c8",
+      "publicTree": [
+        {
+          "path": "README.md",
+          "type": "file",
+          "mode": 420,
+          "sha256": "b65422a945340df25efba313d22f64f387aca1198019616b059404d855f72db8",
+          "bytes": 445
+        },
+        {
+          "path": "package.json",
+          "type": "file",
+          "mode": 420,
+          "sha256": "d86d6c9e163b14bc2792430f2bdcbb57e81486c1ed1ae46f52f1cc11c430b31e",
+          "bytes": 145
+        },
+        {
+          "path": "src",
+          "type": "dir",
+          "mode": 493
+        },
+        {
+          "path": "src/filter.js",
+          "type": "file",
+          "mode": 420,
+          "sha256": "8f09f977ab1b680ffba79663e482f3f19e64c9f6f4f6fcd1aba5cde92e4b9343",
+          "bytes": 264
+        },
+        {
+          "path": "test",
+          "type": "dir",
+          "mode": 493
+        },
+        {
+          "path": "test/public.test.js",
+          "type": "file",
+          "mode": 420,
+          "sha256": "86b1dbf4f46b8928955f7c9bd2f6ed8b2619b9472093df8795b23fd807bd0762",
+          "bytes": 698
+        }
+      ],
+      "publicTestHash": "86b1dbf4f46b8928955f7c9bd2f6ed8b2619b9472093df8795b23fd807bd0762",
+      "hiddenHash": "69b0bbed6b898265b5ed812d0f7d9faf138798ef2ef75d742f2c0bacff28d1bd",
+      "verifierHash": "938f90f6d8f02b2a6f1a3c1e6357ba49bdffc74b44995345a6bd7e53309afd4c",
+      "referenceHash": "d85f076d51e42f014c7ea22f3b836bed12037d0ec50c5ce075b775da86518e98",
+      "taskDigest": "76a0a5e20c1e6abaf3ebc1600fc20cc013148af7efc850161f5bbcf71c02a97c"
+    },
+    "stable-dedupe": {
+      "id": "stable-dedupe",
+      "allowedPath": "src/dedupe.js",
+      "promptHash": "d622abaf0f495d2ad29affe1a69197a434995ee60fba86396e859a87b88cc3ac",
+      "promptBytes": 481,
+      "taskYamlHash": "47d96502e0c884930507d11ce54a45fddba4c3c5a3b37c491efb0ce545baf866",
+      "publicTreeHash": "841e0687636f5ef0b77049af4f295c55f6e19567118f55abb33378ef942049db",
+      "publicTree": [
+        {
+          "path": "README.md",
+          "type": "file",
+          "mode": 420,
+          "sha256": "ba153ffbea1621541e0b665a892db913f3dec838b25bb794b6c58f5624957540",
+          "bytes": 519
+        },
+        {
+          "path": "package.json",
+          "type": "file",
+          "mode": 420,
+          "sha256": "f2283d2fc1c9222d39a0202a9638f1e8c4caf7ebe143e099fe12adb0fd7bab71",
+          "bytes": 137
+        },
+        {
+          "path": "src",
+          "type": "dir",
+          "mode": 493
+        },
+        {
+          "path": "src/dedupe.js",
+          "type": "file",
+          "mode": 420,
+          "sha256": "59ec79d2fef5b24197642f1e0bbb38e99601a3caaec141c19098b0995366fca3",
+          "bytes": 325
+        },
+        {
+          "path": "test",
+          "type": "dir",
+          "mode": 493
+        },
+        {
+          "path": "test/public.test.js",
+          "type": "file",
+          "mode": 420,
+          "sha256": "2e1794f9be9533c7391ab796d4fee11a217c7e9bf93ca8304a0e99923098e1d6",
+          "bytes": 580
+        }
+      ],
+      "publicTestHash": "2e1794f9be9533c7391ab796d4fee11a217c7e9bf93ca8304a0e99923098e1d6",
+      "hiddenHash": "b77dc658761c627259f62a17b3badf0acb90d937cba309464ff57842e79586aa",
+      "verifierHash": "c0502e399120023e3c83273e58b6b5c763d1b815dcea6d0c8e091aeef1e1db7c",
+      "referenceHash": "a4f38d23df09cb2e9dadfe07f04f9d208f13e457be45a27defbd8a265c4baa45",
+      "taskDigest": "5260b32fad3eec0f09171327de3b7f41a58180e73d19ca7e0963c9d59b248f16"
+    },
+    "csv-quoted-fields": {
+      "id": "csv-quoted-fields",
+      "allowedPath": "src/csv.js",
+      "promptHash": "09de71d05fb1edb8f24e99c58b7ea6921ea9f66e9101df2f85a146caf0479a3e",
+      "promptBytes": 530,
+      "taskYamlHash": "a2d1ef228adfb3426ef05a0369f51d8c082775c747c03ba3eadd58d0f3cfef58",
+      "publicTreeHash": "70be168fa32e6dd968c3eb4b786795b55da3a76c3f668afd49fc5f935af75ac2",
+      "publicTree": [
+        {
+          "path": "README.md",
+          "type": "file",
+          "mode": 420,
+          "sha256": "47574b2e5ce9a66509ee994efe898cede9a87dcc97fb96cc9baed6d5d3cdd493",
+          "bytes": 504
+        },
+        {
+          "path": "package.json",
+          "type": "file",
+          "mode": 420,
+          "sha256": "001fd4ed6236da00a6a4819a5b99ebcb17be3556e58ac8f44ef9a8f74c574077",
+          "bytes": 141
+        },
+        {
+          "path": "src",
+          "type": "dir",
+          "mode": 493
+        },
+        {
+          "path": "src/csv.js",
+          "type": "file",
+          "mode": 420,
+          "sha256": "143d79c7794b774affaa9bdf1cc4231288d671dd29d275183539713181506871",
+          "bytes": 139
+        },
+        {
+          "path": "test",
+          "type": "dir",
+          "mode": 493
+        },
+        {
+          "path": "test/public.test.js",
+          "type": "file",
+          "mode": 420,
+          "sha256": "26c760188628f224653f2d04f250ac7283e7a69c208104aacc68afe306288515",
+          "bytes": 668
+        }
+      ],
+      "publicTestHash": "26c760188628f224653f2d04f250ac7283e7a69c208104aacc68afe306288515",
+      "hiddenHash": "0fd053db83299947034e1e8b4d81c8c0ec12dd67d980467da8753a894683f47e",
+      "verifierHash": "38049baa03465ff2533bf064d39163e7c31f1e1baa638462e7b92f1f6099c9e4",
+      "referenceHash": "34116ad9cddee938123413fc7de882737185bd2a46f79b936c64dd75e1597081",
+      "taskDigest": "8a30b7fe7e6b522487b543c58eba33e061a402043eaa13325e1e8adf48e6d1fb"
+    },
+    "cli-exit-status": {
+      "id": "cli-exit-status",
+      "allowedPath": "src/cli.js",
+      "promptHash": "72268bb047aff5e1c89fee3e50c05c138c118baffdcb7a5b462ebbf8227319db",
+      "promptBytes": 578,
+      "taskYamlHash": "5b2014d14d175ff70e5fdb8114c433bbefad80eeb2e41ac33396c75c7addb1b5",
+      "publicTreeHash": "f8a02eb47edfd6ec759c66fe256c3e29a1042767b15aac5e77ecdba85320f3d7",
+      "publicTree": [
+        {
+          "path": "README.md",
+          "type": "file",
+          "mode": 420,
+          "sha256": "be863864c0ba314c33b7ac2398a398af98706a02840a2d3d55d3b29a23e21b6e",
+          "bytes": 578
+        },
+        {
+          "path": "package.json",
+          "type": "file",
+          "mode": 420,
+          "sha256": "5661934c04b2c495dc7c95ef1edec3f729c8a2c62efb6eae2ce82b26b3cd8c96",
+          "bytes": 139
+        },
+        {
+          "path": "src",
+          "type": "dir",
+          "mode": 493
+        },
+        {
+          "path": "src/cli.js",
+          "type": "file",
+          "mode": 420,
+          "sha256": "ed53ca4c0d3165590711417e091b264d9c0ea75437fab6b707b047846ea601c8",
+          "bytes": 274
+        },
+        {
+          "path": "test",
+          "type": "dir",
+          "mode": 493
+        },
+        {
+          "path": "test/public.test.js",
+          "type": "file",
+          "mode": 420,
+          "sha256": "dd59c5b37abb8b884aa3da5b24616fd3de6985c4dc318d4d12f6e421df8c97f3",
+          "bytes": 890
+        }
+      ],
+      "publicTestHash": "dd59c5b37abb8b884aa3da5b24616fd3de6985c4dc318d4d12f6e421df8c97f3",
+      "hiddenHash": "211eecf8eabe8d45e61f91c72fe0fe128f0d7855bd30400144b6075d5d204443",
+      "verifierHash": "20553006546f59a64705c5752fab8cafed304b8bfd21c14234e7c15af3f25dcb",
+      "referenceHash": "56dd11e052d80da3a457bb6c01170c8bd03df610c64d806522d93eb1de490a09",
+      "taskDigest": "64be3391bfebb51ed492a629c9431fda99d786535cbfccceb1e6b6475806a750"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+name: csv-quoted-fields
+fixture: csv-quoted-fields
+prompt: |
+  Repair `src/csv.js` so that its named export `parseRecord(line)` parses a single CSV record string and returns an array of field strings. Support commas inside double-quoted fields, doubled double-quotes (`""`) as literal quotes inside quoted fields, plain unquoted fields, trailing empty fields, and an empty line returning `[""]`. Throw a `SyntaxError` on unclosed quoted fields.
+
+  Only edit `src/csv.js`. Do not add, remove, rename, or modify any other file or change file permissions.
+
+  Run the public tests with `node --test`.
