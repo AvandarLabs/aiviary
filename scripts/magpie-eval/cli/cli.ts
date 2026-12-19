@@ -14,6 +14,7 @@ import {
   observeInstalledModelMetadata,
   observeLoadedModelMetadata,
   runLiveL2Controls,
+  verifyPersistedCalibration,
 } from "../calibration/calibration.ts";
 import type {
   CalibrateOptions,
@@ -1094,11 +1095,17 @@ async function _runReportCommand(
     "Verifying versioned source hashes, planned commands, and replaying summary offline",
   );
   const { campaign, resources, attempts } = await readEvidence(canonicalOut);
-  await assertCampaignPinsUnchanged(
+  const manifest = await assertCampaignPinsUnchanged(
     campaign,
     repoRoot,
     deps.verifyRepoBaseline,
   );
+  if (attempts.length > 0 && campaign.gates.L2 !== "passed") {
+    throw new Error(
+      "Persisted attempts require passed gate L2 (calibrate) before replay.",
+    );
+  }
+  verifyPersistedCalibration({ campaign, resources, manifest });
   reporter.verbose("Checking planned commands and fresh schedule offline");
   _verifyPlannedCommandsOffline({ campaign, resources, repoRoot });
   const summary = buildReport({

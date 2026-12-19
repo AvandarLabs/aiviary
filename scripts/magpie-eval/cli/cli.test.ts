@@ -19,18 +19,19 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
 import { EVAL_HOME_DIR, EVAL_PATH } from "../barePi/barePi.ts";
-import { sha256Hex } from "../baseline/baseline.ts";
+import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
+import {
+  computeCalibrationId,
+  resolveCalibrationStepConfigId,
+} from "../calibration/calibration.ts";
+import type { CalibrationManifest } from "../calibration/calibration.ts";
 import {
   computeCampaignCleanInputHashes,
   computeCampaignSourceHashes,
+  recoverCampaign,
   resolveSiblingRuntimeDir,
 } from "../campaign/recovery.ts";
 import { readEvidence, saveEvidence } from "../evidence/evidence.ts";
-import {
-  buildAllowedWrapperArgv,
-  buildCalibrationChildArgv,
-  getExpectedOrderedResources,
-} from "../evidence/schemas.ts";
 import type {
   ArgvToken,
   Attempt,
@@ -61,6 +62,7 @@ type RepoPins = {
   legacyId: string;
   commonId: string;
   scheduleId: string;
+  manifest: CalibrationManifest;
   cleanInputHashes: Campaign["cleanInputHashes"];
   sourceHashes: NonNullable<Campaign["sourceHashes"]>;
 };
@@ -77,16 +79,13 @@ async function _getPins(): Promise<RepoPins> {
     computeCampaignCleanInputHashes(REPO_ROOT),
     computeCampaignSourceHashes(REPO_ROOT),
   ]);
-  const cal = JSON.parse(calRaw) as {
-    bareId: string;
-    legacyId: string;
-    commonId: string;
-  };
+  const manifest = JSON.parse(calRaw) as CalibrationManifest;
   cachedPins = {
-    bareId: cal.bareId,
-    legacyId: cal.legacyId,
-    commonId: cal.commonId,
+    bareId: manifest.bareId,
+    legacyId: manifest.legacyId,
+    commonId: manifest.commonId,
     scheduleId: loadScheduleManifest(REPO_ROOT).scheduleId,
+    manifest,
     cleanInputHashes,
     sourceHashes,
   };
@@ -150,7 +149,10 @@ function _makeCampaign(
     outputLimit: 32768,
     contractId: pins.commonId,
     scheduleId: pins.scheduleId,
-    calibrationId: gates.L2 === "passed" ? HEX_C : { status: "pending" },
+    calibrationId:
+      gates.L2 === "passed"
+        ? computeCalibrationId(_makeResources(pins))
+        : { status: "pending" },
     gates,
     logicalRoots: {
       inputs: "$INPUTS",
@@ -160,50 +162,54 @@ function _makeCampaign(
   };
 }
 
-/** Builds calibrated arm A and arm B `Resource[]` matching `pins`. */
+/** Builds canonical 8-step calibrated `Resource[]` matching `pins.manifest`. */
 function _makeResources(pins: Readonly<RepoPins>): Resource[] {
   const launch = `${EVAL_HOME_DIR}/launch` as const;
-  const makeOne = (
-    arm: "bare-pi" | "magpie-legacy",
-    configId: string,
-  ): Resource => {
-    const label = arm === "bare-pi" ? "bare" : "addendum";
-    const childArgv = buildCalibrationChildArgv(label);
-    const wrapperArgv: ArgvToken[] =
-      buildAllowedWrapperArgv({ arm, calibrationLabel: label })[0] ?? [];
-    const orderedResources = getExpectedOrderedResources(label).map(
-      (entry, index) => {
-        return { ...entry, order: index + 1, sha256: pins.commonId };
-      },
-    );
+  const { manifest } = pins;
+  const baseEnv: Resource["controlledEnv"] = {
+    HOME: `${launch}/home`,
+    USERPROFILE: `${launch}/home`,
+    XDG_CONFIG_HOME: `${launch}/xdg/config`,
+    XDG_CACHE_HOME: `${launch}/xdg/cache`,
+    XDG_DATA_HOME: `${launch}/xdg/data`,
+    XDG_STATE_HOME: `${launch}/xdg/state`,
+    TMPDIR: `${launch}/tmp`,
+    TMP: `${launch}/tmp`,
+    TEMP: `${launch}/tmp`,
+    PI_CODING_AGENT_DIR: `${launch}/agent`,
+    PI_PACKAGE_DIR: `${launch}/package`,
+    PI_OFFLINE: "1",
+    PI_SKIP_VERSION_CHECK: "1",
+    PATH: EVAL_PATH,
+    TZ: "UTC",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    TERM: "dumb",
+    NO_COLOR: "1",
+  };
+  return manifest.steps.map((stepSpec, idx) => {
+    const controlledEnv: Resource["controlledEnv"] =
+      stepSpec.label === "bare"
+        ? baseEnv
+        : {
+            ...baseEnv,
+            AIVIARY_BIRD_VERSION: manifest.legacyVersion,
+            AIVIARY_BRAND_SHA256: manifest.brandEnvSha256,
+          };
+    const addendumBytes = stepSpec.label === "addendum" ? 400 : 0;
+    const totalBytes = 4984 + addendumBytes;
+    const prevTotalBytes = idx === 0 ? totalBytes : 4984;
+    const tokens = 900 + idx * 10;
+    const prevTokens = idx === 0 ? tokens : 900 + (idx - 1) * 10;
     return {
       schemaVersion: 1,
-      arm,
-      configId,
-      wrapperArgv,
-      childArgv,
-      controlledEnv: {
-        HOME: `${launch}/home`,
-        USERPROFILE: `${launch}/home`,
-        XDG_CONFIG_HOME: `${launch}/xdg/config`,
-        XDG_CACHE_HOME: `${launch}/xdg/cache`,
-        XDG_DATA_HOME: `${launch}/xdg/data`,
-        XDG_STATE_HOME: `${launch}/xdg/state`,
-        TMPDIR: `${launch}/tmp`,
-        TMP: `${launch}/tmp`,
-        TEMP: `${launch}/tmp`,
-        PI_CODING_AGENT_DIR: `${launch}/agent`,
-        PI_PACKAGE_DIR: `${launch}/package`,
-        PI_OFFLINE: "1",
-        PI_SKIP_VERSION_CHECK: "1",
-        PATH: EVAL_PATH,
-        TZ: "UTC",
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-        TERM: "dumb",
-        NO_COLOR: "1",
-      },
-      orderedResources,
+      arm: stepSpec.arm,
+      configId: resolveCalibrationStepConfigId(stepSpec, manifest),
+      wrapperArgv: stepSpec.wrapperArgv as ArgvToken[],
+      childArgv: stepSpec.childArgv as ArgvToken[],
+      controlledEnv,
+      orderedResources:
+        stepSpec.orderedResources as Resource["orderedResources"],
       emptySets: {
         skills: [],
         promptTemplates: [],
@@ -234,22 +240,18 @@ function _makeResources(pins: Readonly<RepoPins>): Resource[] {
       resourceByteCounts: {
         systemPromptBytes: 2148,
         toolsTotalBytes: 2836,
-        addendumBytes: arm === "bare-pi" ? 0 : 400,
-        totalBytes: arm === "bare-pi" ? 4984 : 5384,
+        addendumBytes,
+        totalBytes,
       },
-      initialServerTokens: _obs(arm === "bare-pi" ? 900 : 1020),
-      calibrationStep: arm === "bare-pi" ? 0 : 7,
-      calibrationLabel: label,
+      initialServerTokens: _obs(tokens),
+      calibrationStep: stepSpec.step,
+      calibrationLabel: stepSpec.label,
       signedCalibrationDeltas: {
-        bytes: _obs(arm === "bare-pi" ? 0 : 400),
-        serverTokens: _obs(arm === "bare-pi" ? 0 : 120),
+        bytes: _obs(idx === 0 ? 0 : totalBytes - prevTotalBytes),
+        serverTokens: _obs(idx === 0 ? 0 : tokens - prevTokens),
       },
     };
-  };
-  return [
-    makeOne("bare-pi", pins.bareId),
-    makeOne("magpie-legacy", pins.legacyId),
-  ];
+  });
 }
 
 /** Builds a valid zero-win (measured loss) `Attempt` for one scheduled slot. */
@@ -413,7 +415,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
           kind: "campaign",
           value: {
             ...existing.campaign,
-            calibrationId: HEX_C,
+            calibrationId: computeCalibrationId(resources),
             activeContext: 131072,
             gates: { ...existing.campaign.gates, L2: "passed" },
           },
@@ -805,7 +807,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
               kind: "campaign",
               value: {
                 ...existing.campaign,
-                calibrationId: HEX_C,
+                calibrationId: computeCalibrationId(resources),
                 activeContext: 131072,
                 gates: { ...existing.campaign.gates, L2: "passed" },
               },
@@ -1676,7 +1678,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
               kind: "campaign",
               value: {
                 ...existing.campaign,
-                calibrationId: HEX_C,
+                calibrationId: computeCalibrationId(resources),
                 activeContext: 131072,
                 gates: { ...existing.campaign.gates, L2: "passed" },
               },
@@ -1790,7 +1792,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
         kind: "campaign",
         value: {
           ...existing.campaign,
-          calibrationId: HEX_C,
+          calibrationId: computeCalibrationId(resources),
           activeContext: 131072,
           gates: { ...existing.campaign.gates, L2: "passed" },
         },
@@ -2646,7 +2648,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
               kind: "campaign",
               value: {
                 ...existing.campaign,
-                calibrationId: HEX_C,
+                calibrationId: computeCalibrationId(resources),
                 activeContext: 131072,
                 gates: { ...existing.campaign.gates, L2: "passed" },
               },
@@ -2823,4 +2825,231 @@ describe("magpie-eval CLI commands and offline replay", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   });
+
+  it("rejects tampered campaign.calibrationId and tampered resource steps on both resume and L5 replay (I15)", async () => {
+    const pins = await _getPins();
+    const canonicalResources = _makeResources(pins);
+    const validCalibrationId = computeCalibrationId(canonicalResources);
+
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-i15-")),
+    );
+    const out = join(sandbox, "campaign");
+    const lockPath = join(sandbox, "i15.lock");
+    try {
+      const baseCampaign: Campaign = {
+        ..._makeCampaign(pins, {
+          L1: "passed",
+          L2: "passed",
+          L3: "passed",
+          L4: "passed",
+          L5: "pending",
+        }),
+        calibrationId: validCalibrationId,
+      };
+      const allSlots = buildSchedule(pins.commonId, { root: REPO_ROOT });
+      await saveEvidence({ out, kind: "campaign", value: baseCampaign });
+      await saveEvidence({ out, kind: "resources", value: canonicalResources });
+      await allSlots.reduce(async (prev, slot) => {
+        await prev;
+        await saveEvidence({
+          out,
+          kind: "attempt",
+          value: _makeZeroWinAttempt({
+            runId: baseCampaign.runId,
+            slot,
+            pins,
+          }),
+        });
+      }, Promise.resolve());
+
+      // Baseline valid archive passes both recovery and L5 replay.
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).resolves.toBeDefined();
+      const validReplay = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["report", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ...validReplay,
+        }),
+      ).toBe(0);
+      expect((await readEvidence(out)).campaign.gates.L5).toBe("passed");
+
+      // 1. Tamper ONLY campaign.calibrationId to 64 zeroes and reset L5 to pending.
+      await saveEvidence({
+        out,
+        kind: "campaign",
+        value: {
+          ...baseCampaign,
+          calibrationId: "0".repeat(64),
+          gates: { ...baseCampaign.gates, L5: "pending" },
+        },
+      });
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/calibration/i);
+      const zeroIdReplay = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["report", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ...zeroIdReplay,
+        }),
+      ).toBe(1);
+      expect(zeroIdReplay.stderr.join("")).toMatch(/calibration/i);
+      expect((await readEvidence(out)).campaign.gates.L5).toBe("pending");
+
+      // 2. Tamper an intermediate step's configId AND recompute campaign.calibrationId.
+      const tamperedConfigResources = canonicalResources.map((item, idx) => {
+        return idx === 3 ? { ...item, configId: "f".repeat(64) } : item;
+      });
+      await saveEvidence({
+        out,
+        kind: "resources",
+        value: tamperedConfigResources,
+      });
+      await saveEvidence({
+        out,
+        kind: "campaign",
+        value: {
+          ...baseCampaign,
+          calibrationId: sha256Hex(canonicalizeJson(tamperedConfigResources)),
+          gates: { ...baseCampaign.gates, L5: "pending" },
+        },
+      });
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/configId|calibration/i);
+      const tamperedConfigReplay = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["report", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ...tamperedConfigReplay,
+        }),
+      ).toBe(1);
+      expect((await readEvidence(out)).campaign.gates.L5).toBe("pending");
+
+      // 3. Tamper an ordered resource SHA-256 in step 1 AND recompute calibrationId.
+      const tamperedHashResources = canonicalResources.map((item, idx) => {
+        if (idx !== 1) {
+          return item;
+        }
+        return {
+          ...item,
+          orderedResources: item.orderedResources.map((entry, entryIdx) => {
+            return entryIdx === 0
+              ? { ...entry, sha256: "e".repeat(64) }
+              : entry;
+          }),
+        };
+      });
+      await saveEvidence({
+        out,
+        kind: "resources",
+        value: tamperedHashResources,
+      });
+      await saveEvidence({
+        out,
+        kind: "campaign",
+        value: {
+          ...baseCampaign,
+          calibrationId: sha256Hex(canonicalizeJson(tamperedHashResources)),
+          gates: { ...baseCampaign.gates, L5: "pending" },
+        },
+      });
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/calibration|orderedResources|step/i);
+      const tamperedHashReplay = _captureStreams();
+      expect(
+        await runEval(parseEvalArgs(["report", "--out", out]), {
+          repoRoot: REPO_ROOT,
+          isInteractive: false,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ...tamperedHashReplay,
+        }),
+      ).toBe(1);
+      expect((await readEvidence(out)).campaign.gates.L5).toBe("pending");
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("rejects tampered duplicate 1/2 ordinals during L5 replay without promoting L5 (I16)", async () => {
+    const pins = await _getPins();
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-cli-i16-")),
+    );
+    const out = join(sandbox, "campaign");
+    try {
+      const baseCampaign = _makeCampaign(pins, {
+        L1: "passed",
+        L2: "passed",
+        L3: "passed",
+        L4: "passed",
+        L5: "pending",
+      });
+      const allSlots = buildSchedule(pins.commonId, { root: REPO_ROOT });
+      await saveEvidence({ out, kind: "campaign", value: baseCampaign });
+      await saveEvidence({
+        out,
+        kind: "resources",
+        value: _makeResources(pins),
+      });
+      await allSlots.reduce(async (prev, slot) => {
+        await prev;
+        const firstArm = slot.pairOrder === "AB" ? "bare-pi" : "magpie-legacy";
+        await saveEvidence({
+          out,
+          kind: "attempt",
+          value: {
+            ..._makeZeroWinAttempt({
+              runId: baseCampaign.runId,
+              slot,
+              pins,
+            }),
+            actualOrder: slot.arm === firstArm ? 1 : 2,
+          },
+        });
+      }, Promise.resolve());
+
+      const replayStreams = _captureStreams();
+      const exitCode = await runEval(parseEvalArgs(["report", "--out", out]), {
+        repoRoot: REPO_ROOT,
+        isInteractive: false,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ...replayStreams,
+      });
+      expect(exitCode).toBe(1);
+      const summary = JSON.parse(replayStreams.stdout.join("")) as Summary;
+      expect(summary.complete).toBe(false);
+      expect(summary.completedPairs).toBe(0);
+      expect(summary.reasonCodes).toContain("pin_mismatch");
+      expect((await readEvidence(out)).campaign.gates.L5).toBe("pending");
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

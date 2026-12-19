@@ -46,6 +46,7 @@ import type {
   ArgvToken,
   Attempt,
   CalibrationProbeLabel,
+  Campaign,
   ObservedCount,
   Resource,
 } from "../evidence/schemas.ts";
@@ -217,6 +218,14 @@ export type DefaultProbeExecResult = {
 export type DefaultCalibrationProbeExecutor = (
   options: Readonly<DefaultProbeExecOptions>,
 ) => Promise<DefaultProbeExecResult>;
+
+/** Options accepted by `verifyPersistedCalibration`. */
+export type VerifyPersistedCalibrationOptions = {
+  campaign: Readonly<Campaign>;
+  resources: readonly Resource[];
+  manifest: Readonly<CalibrationManifest>;
+  requireCompleted?: boolean;
+};
 
 /** Options accepted by `calibrate`. */
 export type CalibrateOptions = {
@@ -391,6 +400,38 @@ export async function buildCalibrationManifest(
     ...body,
     calibrationSpecId: sha256Hex(canonicalizeJson(body)),
   });
+}
+
+/**
+ * Loads `evals/magpie/calibration.v1.json`, verifies its `calibrationSpecId`
+ * self-digest, and confirms `commonId` matches `expectedCommonId`.
+ *
+ * @param root Repository root path.
+ * @param expectedCommonId Verified baseline `commonId`.
+ * @returns Verified `CalibrationManifest`.
+ */
+export async function loadStoredCalibrationManifestForBaseline(
+  root: string,
+  expectedCommonId: string,
+): Promise<CalibrationManifest> {
+  const realRoot = await realpath(root);
+  const stored = await _readJsonNoFollow(
+    join(realRoot, "evals", "magpie", "calibration.v1.json"),
+    CALIBRATION_MANIFEST_SCHEMA,
+    "evals/magpie/calibration.v1.json",
+  );
+  const { calibrationSpecId, ...body } = stored;
+  if (sha256Hex(canonicalizeJson(body)) !== calibrationSpecId) {
+    throw new Error(
+      "evals/magpie/calibration.v1.json failed calibrationSpecId verification.",
+    );
+  }
+  if (stored.commonId !== expectedCommonId) {
+    throw new Error(
+      "evals/magpie/calibration.v1.json commonId drifted from verified baseline.",
+    );
+  }
+  return stored;
 }
 
 /**
@@ -680,8 +721,14 @@ const CALIBRATION_EFFECTIVE_PROVIDER: Resource["effectiveProvider"] = {
   maxTokens: 32768,
 };
 
-/** Computes the deterministic `configId` for one calibration step. */
-function _resolveStepConfigId(
+/**
+ * Computes the deterministic `configId` for one ordered calibration step.
+ *
+ * @param stepSpec Ordered step specification from `CalibrationManifest`.
+ * @param manifest Verified `CalibrationManifest`.
+ * @returns 64-character lowercase hex `configId`.
+ */
+export function resolveCalibrationStepConfigId(
   stepSpec: Readonly<CalibrationStepSpec>,
   manifest: Readonly<CalibrationManifest>,
 ): string {
@@ -699,6 +746,16 @@ function _resolveStepConfigId(
       orderedResources: stepSpec.orderedResources,
     }),
   );
+}
+
+/**
+ * Computes the canonical SHA-256 calibration identity over ordered resources.
+ *
+ * @param resources Ordered calibration `Resource[]` array.
+ * @returns 64-character lowercase hex SHA-256 digest.
+ */
+export function computeCalibrationId(resources: readonly Resource[]): string {
+  return sha256Hex(canonicalizeJson(resources));
 }
 
 type BuildStepResourceParams = {
@@ -719,7 +776,7 @@ function _buildStepResourceRecord(
   return RESOURCE_SCHEMA.parse({
     schemaVersion: 1,
     arm: stepSpec.arm,
-    configId: _resolveStepConfigId(stepSpec, manifest),
+    configId: resolveCalibrationStepConfigId(stepSpec, manifest),
     wrapperArgv: stepSpec.wrapperArgv,
     childArgv: stepSpec.childArgv,
     controlledEnv: _buildControlledEnv(stepSpec, manifest),
@@ -907,8 +964,160 @@ export function reconcileCalibrationSeries(
     tokenDeltaSum,
     byteDeltaSum,
     interactions,
-    calibrationId: sha256Hex(canonicalizeJson(resources)),
+    calibrationId: computeCalibrationId(resources),
   };
+}
+
+/** Rejects conflicting calibrated arm `configId` pins before step checks. */
+function _assertNoConflictingArmConfigIds(
+  resources: readonly Resource[],
+): void {
+  const seen: Record<Arm, Set<string>> = {
+    "bare-pi": new Set(),
+    "magpie-legacy": new Set(),
+  };
+  resources.forEach((resource) => {
+    const isBare =
+      resource.arm === "bare-pi" &&
+      (resource.calibrationLabel === "bare" ||
+        resource.calibrationLabel === "arm-final");
+    const isLegacy =
+      resource.arm === "magpie-legacy" &&
+      (resource.calibrationLabel === "addendum" ||
+        resource.calibrationLabel === "arm-final");
+    if (isBare || isLegacy) {
+      seen[resource.arm].add(resource.configId);
+    }
+  });
+  if (seen["bare-pi"].size > 1 || seen["magpie-legacy"].size > 1) {
+    throw new Error("Conflicting calibrated arm configId pins in resources.");
+  }
+}
+
+/** Verifies observed token count and signed byte/token deltas for one step. */
+function _assertCalibrationDeltasMatch(
+  resource: Readonly<Resource>,
+  previous: Readonly<Resource> | undefined,
+  label: string,
+): void {
+  if (
+    resource.initialServerTokens.status !== "observed" ||
+    resource.signedCalibrationDeltas.bytes.status !== "observed" ||
+    resource.signedCalibrationDeltas.serverTokens.status !== "observed"
+  ) {
+    throw new Error(
+      `Calibration step ${label} must record observed tokens and signed deltas.`,
+    );
+  }
+  const expectedByteDelta =
+    previous === undefined
+      ? 0
+      : resource.resourceByteCounts.totalBytes -
+        previous.resourceByteCounts.totalBytes;
+  const expectedTokenDelta =
+    previous === undefined || previous.initialServerTokens.status !== "observed"
+      ? 0
+      : resource.initialServerTokens.value - previous.initialServerTokens.value;
+  if (
+    resource.signedCalibrationDeltas.bytes.value !== expectedByteDelta ||
+    resource.signedCalibrationDeltas.serverTokens.value !== expectedTokenDelta
+  ) {
+    throw new Error(
+      `Calibration step ${label} signed deltas fail reconciliation.`,
+    );
+  }
+}
+
+/** Verifies one persisted calibration step against `manifest.steps[i]`. */
+function _assertCalibrationStepMatchesManifest(options: {
+  resource: Readonly<Resource>;
+  previous: Readonly<Resource> | undefined;
+  stepSpec: Readonly<CalibrationStepSpec>;
+  manifest: Readonly<CalibrationManifest>;
+}): void {
+  const { stepSpec, manifest } = options;
+  const resource = RESOURCE_SCHEMA.parse(options.resource);
+  if (
+    resource.calibrationStep !== stepSpec.step ||
+    resource.calibrationLabel !== stepSpec.label ||
+    resource.arm !== stepSpec.arm
+  ) {
+    throw new Error(
+      `Calibration step ${stepSpec.step} (${stepSpec.label}) identity or order mismatch.`,
+    );
+  }
+  const expectedConfigId = resolveCalibrationStepConfigId(stepSpec, manifest);
+  if (resource.configId !== expectedConfigId) {
+    throw new Error(
+      `Calibration step ${stepSpec.label} configId pin mismatch.`,
+    );
+  }
+  const expectedEnv = _buildControlledEnv(stepSpec, manifest);
+  if (
+    canonicalizeJson(resource.wrapperArgv) !==
+      canonicalizeJson(stepSpec.wrapperArgv) ||
+    canonicalizeJson(resource.childArgv) !==
+      canonicalizeJson(stepSpec.childArgv) ||
+    canonicalizeJson(resource.orderedResources) !==
+      canonicalizeJson(stepSpec.orderedResources) ||
+    canonicalizeJson(resource.controlledEnv) !== canonicalizeJson(expectedEnv)
+  ) {
+    throw new Error(
+      `Calibration step ${stepSpec.label} orderedResources, argv, or controlledEnv pin mismatch.`,
+    );
+  }
+  _assertCalibrationDeltasMatch(resource, options.previous, stepSpec.label);
+}
+
+/**
+ * Recomputes the canonical calibration hash from persisted `resources` and
+ * verifies every ordered calibration step, `configId`, `orderedResources`,
+ * argv, controlled environment, and signed delta against the sealed baseline
+ * `manifest` before resume or L5 replay.
+ *
+ * @param options Persisted campaign, resources, verified manifest, and mode.
+ */
+export function verifyPersistedCalibration(
+  options: Readonly<VerifyPersistedCalibrationOptions>,
+): void {
+  const { campaign, resources, manifest } = options;
+  if (campaign.contractId !== manifest.commonId) {
+    throw new Error(
+      "Campaign contractId pin mismatch against calibration manifest.",
+    );
+  }
+  const hasCalibrationData =
+    campaign.gates.L2 === "passed" ||
+    typeof campaign.calibrationId === "string" ||
+    resources.length > 0;
+  if (!hasCalibrationData && options.requireCompleted !== true) {
+    return;
+  }
+  if (typeof campaign.calibrationId !== "string") {
+    throw new Error(
+      "Calibration identity is missing or pending for calibrated campaign.",
+    );
+  }
+  _assertNoConflictingArmConfigIds(resources);
+  if (resources.length !== manifest.steps.length) {
+    throw new Error(
+      `Calibration resources count mismatch: expected ${manifest.steps.length} ordered steps, got ${resources.length}.`,
+    );
+  }
+  manifest.steps.forEach((stepSpec, index) => {
+    _assertCalibrationStepMatchesManifest({
+      resource: resources[index]!,
+      previous: index === 0 ? undefined : resources[index - 1],
+      stepSpec,
+      manifest,
+    });
+  });
+  const recomputed = computeCalibrationId(resources);
+  if (recomputed !== campaign.calibrationId) {
+    throw new Error(
+      "Calibration ID mismatch: recomputed canonical resources hash does not match campaign.calibrationId.",
+    );
+  }
 }
 
 /**

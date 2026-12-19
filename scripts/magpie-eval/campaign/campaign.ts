@@ -1,5 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Arm } from "../barePi/barePi.ts";
 import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
@@ -32,6 +32,7 @@ import { buildReport } from "../report/report.ts";
 import type { Summary } from "../report/report.ts";
 import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { SchedulePair, Slot } from "../schedule/schedule.ts";
+import { createBoundaryFaultError } from "../supervisor/cgroup.ts";
 import {
   acquireMachineLock,
   DEFAULT_MACHINE_LOCK_PATH,
@@ -48,6 +49,8 @@ import type {
 } from "./innerContainer.ts";
 import {
   assertMachineLockClearOrOwned,
+  buildFaultAttemptFromReservation,
+  extractSafeAttemptFaults,
   hasActualHarborVerifierExecution,
   inspectAndRecoverCampaign,
   resolveExpectedArmConfigs,
@@ -55,7 +58,12 @@ import {
   SMOKE_OUTER_PAIR_ID,
   writePairMarkersAtomic,
 } from "./recovery.ts";
-import type { PairMarkersFile, RecoverySnapshot } from "./recovery.ts";
+import type {
+  OwnershipRecord,
+  PairMarkersFile,
+  RecoverySnapshot,
+  SlotReservation,
+} from "./recovery.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
@@ -139,7 +147,14 @@ export type ExecutePairsOptions = {
   afterSlotPersisted?: (attempt: Readonly<Attempt>) => void | Promise<void>;
   onPairCommitted?: (pairId: string) => void | Promise<void>;
   verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>;
+  cleanupOwnedScratch?: typeof cleanupOwnedScratch;
   onSignalExit?: (signal: NodeJS.Signals) => void;
+};
+
+type InFlightSlotReservation = {
+  reservation: SlotReservation;
+  slot: Slot;
+  settled: boolean;
 };
 
 type ExecutionState = {
@@ -149,6 +164,9 @@ type ExecutionState = {
   completedPairGroups: Map<string, number>;
   completedRowsByPair: Map<string, Attempt[]>;
   invalidGroupsByPair: Map<string, number[]>;
+  slotReservations: SlotReservation[];
+  ownershipRecords: Map<string, OwnershipRecord>;
+  inFlightReservation?: InFlightSlotReservation;
   armConfigIds: Record<Arm, string>;
   slotsByKey: Map<string, Slot>;
   runtimeDir: string;
@@ -159,10 +177,12 @@ type ExecutionState = {
   lock: MachineLockHandle;
   upstream: URL;
   ollamaClient: Readonly<OllamaResidencyClient>;
+  cleanupScratch: typeof cleanupOwnedScratch;
   dockerHost?: string;
   uvPythonInstallDir?: string;
   toolPath?: string;
   activeScratchDirs: Set<string>;
+  failedScratchDirs: Set<string>;
   activeTeardowns: Set<ActiveSlotTeardown>;
   abortController: AbortController;
   signalHandlingStarted: boolean;
@@ -300,20 +320,35 @@ function _buildPairMarkersFromState(
     runId: state.campaign.runId,
     completedPairs,
     invalidGroups: Object.fromEntries(state.invalidGroupsByPair.entries()),
+    ...(state.slotReservations.length > 0
+      ? { slotReservations: [...state.slotReservations] }
+      : {}),
+    ...(state.ownershipRecords.size > 0
+      ? { ownershipRecords: [...state.ownershipRecords.values()] }
+      : {}),
   };
 }
 
-/** Computes next attemptGroup strictly above any prior group for `pairId`. */
+/** Computes next attemptGroup strictly above any prior attempt or reservation. */
 function _nextAttemptGroupForPair(
-  attempts: readonly Attempt[],
+  state: Readonly<ExecutionState>,
   pairId: string,
 ): number {
-  const maxGroup = attempts.reduce((maxAttemptGroup, row) => {
+  const maxAttempt = state.attempts.reduce((maxVal, row) => {
     return row.slot.pairId === pairId
-      ? Math.max(maxAttemptGroup, row.attemptGroup)
-      : maxAttemptGroup;
+      ? Math.max(maxVal, row.attemptGroup)
+      : maxVal;
   }, 0);
-  return maxGroup + 1;
+  const maxReserved = state.slotReservations.reduce((maxVal, res) => {
+    return res.pairId === pairId ? Math.max(maxVal, res.attemptGroup) : maxVal;
+  }, 0);
+  const maxInvalid = (state.invalidGroupsByPair.get(pairId) ?? []).reduce(
+    (maxVal, group) => {
+      return Math.max(maxVal, group);
+    },
+    0,
+  );
+  return Math.max(maxAttempt, maxReserved, maxInvalid) + 1;
 }
 
 /** Returns true if `error` or its cause chain indicates TCP `EADDRINUSE`. */
@@ -402,34 +437,26 @@ function _memoizeTeardown(teardown: ActiveSlotTeardown): ActiveSlotTeardown {
   };
 }
 
-/** Runs `task`, executes `cleanup`, and preserves `task`'s primary error. */
-async function _runPreservingPrimaryError<T>(
-  task: () => Promise<T>,
-  cleanup: () => Promise<void>,
-  onFinally: () => void,
-): Promise<T> {
-  let primaryError: unknown;
-  let hasPrimaryError = false;
-  let result: T | undefined;
-  try {
-    result = await task();
-  } catch (error: unknown) {
-    primaryError = error;
-    hasPrimaryError = true;
+/** Marks a Compose ownership record failed and halts dispatch with uncertain teardown. */
+async function _markComposeOwnershipFailed(
+  state: ExecutionState,
+  composeOwnerId: string,
+): Promise<void> {
+  state.teardownFailed = true;
+  state.halted = true;
+  const existing = state.ownershipRecords.get(composeOwnerId);
+  if (existing !== undefined) {
+    state.ownershipRecords.set(composeOwnerId, {
+      ...existing,
+      status: "cleanup_failed",
+      faultCode: "stop_unconfirmed",
+      teardownUncertain: true,
+    });
   }
-  try {
-    await cleanup();
-  } catch (cleanupError: unknown) {
-    if (!hasPrimaryError) {
-      throw cleanupError;
-    }
-  } finally {
-    onFinally();
-  }
-  if (hasPrimaryError) {
-    throw primaryError;
-  }
-  return result!;
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    _buildPairMarkersFromState(state),
+  ).catch(() => {});
 }
 
 /** Invokes all collected teardown unregisters safely. */
@@ -441,81 +468,238 @@ function _releaseTeardownUnregisters(
   });
 }
 
-/** Provisions an inner stack while registering its teardown before side effects. */
-async function _provisionTrackedInnerStack(
-  ctx: Readonly<InnerSlotExecContext>,
-  execOptions: Readonly<ExecutePairsOptions>,
-  workRoot: string,
-  unregisters: Array<() => void>,
-): Promise<{
+type TrackedInnerStack = {
   provisioned: ProvisionedInnerContainer;
   cleanupOnce: ActiveSlotTeardown;
-}> {
+  composeOwnerId: string;
+  unregisterStack: () => void;
+};
+
+/** Handles a failed `provisionInnerContainer` call without dropping unconfirmed teardowns. */
+async function _handleFailedInnerProvision(options: {
+  state: ExecutionState;
+  composeOwnerId: string;
+  registeredStackTeardown?: ActiveSlotTeardown;
+  unregisterStack?: () => void;
+}): Promise<void> {
+  const { state, composeOwnerId, registeredStackTeardown, unregisterStack } =
+    options;
+  if (registeredStackTeardown === undefined) {
+    state.ownershipRecords.delete(composeOwnerId);
+    return;
+  }
+  try {
+    await registeredStackTeardown();
+    unregisterStack?.();
+    state.ownershipRecords.delete(composeOwnerId);
+  } catch {
+    await _markComposeOwnershipFailed(state, composeOwnerId);
+  }
+}
+
+/** Records active inner Compose ownership metadata in `state.ownershipRecords`. */
+function _recordActiveComposeOwnership(options: {
+  state: ExecutionState;
+  composeOwnerId: string;
+  ctx: Readonly<InnerSlotExecContext>;
+  scratchName: string;
+  composeProject?: string;
+  containerId?: string;
+}): void {
+  options.state.ownershipRecords.set(options.composeOwnerId, {
+    id: options.composeOwnerId,
+    kind: "compose_stack",
+    pairId: options.ctx.slot.pairId,
+    arm: options.ctx.slot.arm,
+    attemptGroup: options.ctx.attemptGroup,
+    actualOrder: options.ctx.actualOrder,
+    status: "active",
+    scratchName: options.scratchName,
+    composeProject: options.composeProject,
+    containerId: options.containerId,
+    teardownUncertain: true,
+  });
+}
+
+type InvokeInnerProvisionOptions = {
+  state: ExecutionState;
+  ctx: Readonly<InnerSlotExecContext>;
+  execOptions: Readonly<ExecutePairsOptions>;
+  workRoot: string;
+  scratchName: string;
+  composeOwnerId: string;
+};
+
+type InnerProvisionResult = {
+  provisioned: ProvisionedInnerContainer;
+  registeredStackTeardown?: ActiveSlotTeardown;
+  unregisterStack?: () => void;
+};
+
+/** Invokes `provisionInnerContainer` while registering Compose ownership before side effects. */
+async function _invokeInnerProvisionWithTracking(
+  options: Readonly<InvokeInnerProvisionOptions>,
+): Promise<InnerProvisionResult> {
+  const { state, ctx, execOptions, workRoot, scratchName, composeOwnerId } =
+    options;
   const provision =
     execOptions.provisionInnerContainer ?? provisionInnerContainer;
   let registeredStackTeardown: ActiveSlotTeardown | undefined;
-  const provisioned = await provision({
-    slot: ctx.slot,
-    campaign: ctx.campaign,
-    stagedCacheDir: ctx.stagedCacheDir,
-    repoRoot: ctx.repoRoot,
-    workRoot,
-    upstream: ctx.upstream,
-    dockerHost: ctx.dockerHost,
-    toolPath: ctx.toolPath,
-    signal: ctx.signal,
-    onTeardownRegistered: (teardown) => {
-      const memoized = _memoizeTeardown(teardown);
-      registeredStackTeardown = memoized;
-      unregisters.push(ctx.registerTeardown(memoized));
-    },
-  });
-  const cleanupOnce =
-    registeredStackTeardown ?? _memoizeTeardown(provisioned.cleanup);
-  if (registeredStackTeardown === undefined) {
-    unregisters.push(ctx.registerTeardown(cleanupOnce));
+  let unregisterStack: (() => void) | undefined;
+  try {
+    const provisioned = await provision({
+      slot: ctx.slot,
+      campaign: ctx.campaign,
+      stagedCacheDir: ctx.stagedCacheDir,
+      repoRoot: ctx.repoRoot,
+      workRoot,
+      upstream: ctx.upstream,
+      dockerHost: ctx.dockerHost,
+      toolPath: ctx.toolPath,
+      signal: ctx.signal,
+      onTeardownRegistered: (teardown, metadata) => {
+        const memoized = _memoizeTeardown(teardown);
+        registeredStackTeardown = memoized;
+        unregisterStack = ctx.registerTeardown(memoized);
+        _recordActiveComposeOwnership({
+          state,
+          composeOwnerId,
+          ctx,
+          scratchName,
+          composeProject: metadata?.projectName,
+        });
+      },
+    });
+    return { provisioned, registeredStackTeardown, unregisterStack };
+  } catch (error: unknown) {
+    await _handleFailedInnerProvision({
+      state,
+      composeOwnerId,
+      registeredStackTeardown,
+      unregisterStack,
+    });
+    throw error;
   }
-  return { provisioned, cleanupOnce };
 }
 
-/** Executes one provisioned inner slot attempt, registering teardowns before side effects. */
+/** Provisions an inner stack while recording Compose ownership before side effects. */
+async function _provisionTrackedInnerStack(
+  state: ExecutionState,
+  ctx: Readonly<InnerSlotExecContext>,
+  execOptions: Readonly<ExecutePairsOptions>,
+  workRoot: string,
+): Promise<TrackedInnerStack> {
+  const scratchName = basename(dirname(ctx.containerWorkRoot));
+  const composeOwnerId = `compose-g${ctx.attemptGroup}-o${ctx.actualOrder}`;
+  const { provisioned, registeredStackTeardown, unregisterStack } =
+    await _invokeInnerProvisionWithTracking({
+      state,
+      ctx,
+      execOptions,
+      workRoot,
+      scratchName,
+      composeOwnerId,
+    });
+  const cleanupOnce =
+    registeredStackTeardown ?? _memoizeTeardown(provisioned.cleanup);
+  const finalUnregister = unregisterStack ?? ctx.registerTeardown(cleanupOnce);
+  _recordActiveComposeOwnership({
+    state,
+    composeOwnerId,
+    ctx,
+    scratchName,
+    composeProject: provisioned.projectName,
+    containerId: provisioned.containerId,
+  });
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    _buildPairMarkersFromState(state),
+  );
+  return {
+    provisioned,
+    cleanupOnce,
+    composeOwnerId,
+    unregisterStack: finalUnregister,
+  };
+}
+
+/** Runs inner Compose teardown, removing ownership only after confirmed shutdown. */
+async function _finalizeTrackedInnerStack(options: {
+  state: ExecutionState;
+  tracked: Readonly<TrackedInnerStack>;
+  innerUnregisters: ReadonlyArray<() => void>;
+  hasPrimaryError: boolean;
+  primaryError: unknown;
+}): Promise<void> {
+  const { state, tracked, innerUnregisters, hasPrimaryError, primaryError } =
+    options;
+  try {
+    await tracked.cleanupOnce();
+    tracked.unregisterStack();
+    _releaseTeardownUnregisters(innerUnregisters);
+    state.ownershipRecords.delete(tracked.composeOwnerId);
+    await writePairMarkersAtomic(
+      state.runtimeDir,
+      _buildPairMarkersFromState(state),
+    ).catch(() => {});
+  } catch {
+    await _markComposeOwnershipFailed(state, tracked.composeOwnerId);
+    if (hasPrimaryError) {
+      throw primaryError;
+    }
+    throw createBoundaryFaultError({
+      faultCode: "stop_unconfirmed",
+      resourceId: "inner-compose:down",
+      retryHint:
+        "Confirm Compose container teardown and clear the machine lock before retrying.",
+    });
+  }
+  if (hasPrimaryError) {
+    throw primaryError;
+  }
+}
+
+/** Executes one provisioned inner slot attempt, retaining ownership on cleanup failure. */
 async function _runProvisionedInnerAttempt(
+  state: ExecutionState,
   ctx: Readonly<InnerSlotExecContext>,
   execOptions: Readonly<ExecutePairsOptions>,
   workRoot: string,
 ): Promise<Attempt> {
   const invokeInner = execOptions.invokeRunInner ?? runInner;
-  const unregisters: Array<() => void> = [];
-  let provisioned: ProvisionedInnerContainer;
-  let cleanupOnce: ActiveSlotTeardown;
-  try {
-    ({ provisioned, cleanupOnce } = await _provisionTrackedInnerStack(
-      ctx,
-      execOptions,
-      workRoot,
-      unregisters,
-    ));
-  } catch (error: unknown) {
-    _releaseTeardownUnregisters(unregisters);
-    throw error;
-  }
-  return _runPreservingPrimaryError(
-    () => {
-      return invokeInner(
-        _buildDefaultRunInnerOptions(ctx, provisioned, (teardown) => {
-          unregisters.push(ctx.registerTeardown(_memoizeTeardown(teardown)));
-        }),
-      );
-    },
-    cleanupOnce,
-    () => {
-      _releaseTeardownUnregisters(unregisters);
-    },
+  const tracked = await _provisionTrackedInnerStack(
+    state,
+    ctx,
+    execOptions,
+    workRoot,
   );
+  const innerUnregisters: Array<() => void> = [];
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  let result: Attempt | undefined;
+  try {
+    result = await invokeInner(
+      _buildDefaultRunInnerOptions(ctx, tracked.provisioned, (teardown) => {
+        innerUnregisters.push(ctx.registerTeardown(_memoizeTeardown(teardown)));
+      }),
+    );
+  } catch (error: unknown) {
+    primaryError = error;
+    hasPrimaryError = true;
+  }
+  await _finalizeTrackedInnerStack({
+    state,
+    tracked,
+    innerUnregisters,
+    hasPrimaryError,
+    primaryError,
+  });
+  return result!;
 }
 
 /** Default inner slot executor: provisions stack, retries `EADDRINUSE`. */
 async function _defaultRunInnerSlot(
+  state: ExecutionState,
   ctx: Readonly<InnerSlotExecContext>,
   execOptions: Readonly<ExecutePairsOptions>,
   attempt = 1,
@@ -528,14 +712,15 @@ async function _defaultRunInnerSlot(
     await mkdir(workRoot, { recursive: true, mode: 0o700 });
   }
   try {
-    return await _runProvisionedInnerAttempt(ctx, execOptions, workRoot);
+    return await _runProvisionedInnerAttempt(state, ctx, execOptions, workRoot);
   } catch (error: unknown) {
     if (
       !ctx.signal.aborted &&
+      !state.teardownFailed &&
       _isAddrInUseError(error) &&
       attempt < MAX_INNER_PORT_RETRY_ATTEMPTS
     ) {
-      return _defaultRunInnerSlot(ctx, execOptions, attempt + 1);
+      return _defaultRunInnerSlot(state, ctx, execOptions, attempt + 1);
     }
     throw error;
   }
@@ -584,23 +769,82 @@ function _buildDefaultRunOuterOptions(
   };
 }
 
+type RegisteredTeardownEntry = {
+  teardown: ActiveSlotTeardown;
+  unregister: () => void;
+};
+
+/** Retains outer `native_process` ownership when an attempt reports `stop_unconfirmed`. */
+function _recordOuterStopUnconfirmedOwnership(
+  state: ExecutionState,
+  ctx: Readonly<OuterSlotExecContext>,
+): void {
+  state.teardownFailed = true;
+  state.halted = true;
+  const ownerId = `outer-g${ctx.attemptGroup}-o${ctx.actualOrder}`;
+  state.ownershipRecords.set(ownerId, {
+    id: ownerId,
+    kind: "native_process",
+    pairId: ctx.slot.pairId,
+    arm: ctx.slot.arm,
+    attemptGroup: ctx.attemptGroup,
+    actualOrder: ctx.actualOrder,
+    status: "cleanup_failed",
+    faultCode: "stop_unconfirmed",
+    scratchName: basename(dirname(ctx.jobsDir)),
+    teardownUncertain: true,
+  });
+}
+
+/** Confirms outer teardowns on error, keeping ownership if any fails. */
+async function _confirmOuterTeardownsOnError(
+  state: ExecutionState,
+  registered: readonly RegisteredTeardownEntry[],
+): Promise<void> {
+  const settled = await Promise.allSettled(
+    registered.map(async (entry) => {
+      await entry.teardown();
+      entry.unregister();
+    }),
+  );
+  const hasFailure = settled.some((item) => {
+    return item.status === "rejected";
+  });
+  if (hasFailure) {
+    state.teardownFailed = true;
+    state.halted = true;
+  }
+}
+
 /** Default outer slot executor wiring Task 20 `runOuter` with shared lock and teardown. */
 async function _defaultRunOuterSlot(
+  state: ExecutionState,
   ctx: Readonly<OuterSlotExecContext>,
   execOptions: Readonly<ExecutePairsOptions>,
 ): Promise<Attempt> {
   const invokeOuter = execOptions.invokeRunOuter ?? runOuter;
-  const unregisters: Array<() => void> = [];
+  const registered: RegisteredTeardownEntry[] = [];
   try {
-    return await invokeOuter(
+    const attempt = await invokeOuter(
       _buildDefaultRunOuterOptions(ctx, (teardown) => {
-        unregisters.push(ctx.registerTeardown(_memoizeTeardown(teardown)));
+        const memoized = _memoizeTeardown(teardown);
+        registered.push({
+          teardown: memoized,
+          unregister: ctx.registerTeardown(memoized),
+        });
       }),
     );
-  } finally {
-    unregisters.forEach((unregister) => {
-      unregister();
-    });
+    if (attempt.invalidationReasons.includes("stop_unconfirmed")) {
+      _recordOuterStopUnconfirmedOwnership(state, ctx);
+    } else {
+      registered.forEach((entry) => {
+        entry.unregister();
+      });
+    }
+    return attempt;
+  } catch (error: unknown) {
+    await _confirmOuterTeardownsOnError(state, registered);
+    throw error;
   }
 }
 
@@ -747,7 +991,7 @@ async function _dispatchInnerTierSlot(
   const attempt =
     execOptions.runInnerSlot !== undefined
       ? await execOptions.runInnerSlot(innerCtx)
-      : await _defaultRunInnerSlot(innerCtx, execOptions);
+      : await _defaultRunInnerSlot(state, innerCtx, execOptions);
   return _runInnerNativeReport({
     state,
     slot,
@@ -785,14 +1029,242 @@ async function _dispatchTierSlot(
   };
   return execOptions.runOuterSlot !== undefined
     ? execOptions.runOuterSlot(outerCtx)
-    : _defaultRunOuterSlot(outerCtx, execOptions);
+    : _defaultRunOuterSlot(state, outerCtx, execOptions);
 }
 
-/** Executes one inner or outer slot inside an owned scratch dir. */
-async function _executeOneSlot(
-  options: Readonly<ExecuteOneSlotOptions>,
-): Promise<Attempt> {
-  const { state, slot, attemptGroup, execOptions } = options;
+/** Durably reserves a slot's attemptGroup and global ordinal BEFORE dispatch. */
+async function _reserveSlotDurably(
+  state: ExecutionState,
+  slot: Readonly<Slot>,
+  attemptGroup: number,
+): Promise<SlotReservation> {
+  const actualOrder = state.nextActualOrder;
+  state.nextActualOrder += 1;
+  const reservation: SlotReservation = {
+    pairId: slot.pairId,
+    arm: slot.arm,
+    attemptGroup,
+    actualOrder,
+    configId: state.armConfigIds[slot.arm],
+    reservedAtUtc: new Date().toISOString(),
+    status: "reserved",
+  };
+  state.slotReservations.push(reservation);
+  state.inFlightReservation = { reservation, slot, settled: false };
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    _buildPairMarkersFromState(state),
+  );
+  return reservation;
+}
+
+/** Updates one durable slot reservation's status in memory. */
+function _updateReservationStatus(
+  state: ExecutionState,
+  actualOrder: number,
+  status: "settled" | "faulted",
+  faultCode?: ReasonCode,
+): void {
+  state.slotReservations = state.slotReservations.map((entry) => {
+    if (entry.actualOrder !== actualOrder) {
+      return entry;
+    }
+    return {
+      ...entry,
+      status,
+      ...(faultCode !== undefined ? { faultCode } : {}),
+    };
+  });
+}
+
+/** Atomically settles an in-flight reservation with a sanitized attempt row. */
+async function _settleSlotWithAttempt(
+  state: ExecutionState,
+  reservation: Readonly<SlotReservation>,
+  attempt: Readonly<Attempt>,
+): Promise<void> {
+  if (state.inFlightReservation !== undefined) {
+    state.inFlightReservation.settled = true;
+  }
+  await saveEvidence({
+    out: state.canonicalOut,
+    kind: "attempt",
+    value: attempt,
+  });
+  state.attempts.push(attempt);
+  const complete = isCompleteMeasuredRow(attempt);
+  _updateReservationStatus(
+    state,
+    reservation.actualOrder,
+    complete ? "settled" : "faulted",
+    complete ? undefined : extractSafeAttemptFaults(attempt)[0],
+  );
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    _buildPairMarkersFromState(state),
+  );
+}
+
+/** Atomically settles an unfinished in-flight reservation as a typed fault. */
+async function _settleInFlightAsFault(
+  state: ExecutionState,
+  faultCode: ReasonCode,
+): Promise<void> {
+  const active = state.inFlightReservation;
+  if (active === undefined || active.settled) {
+    return;
+  }
+  active.settled = true;
+  const faultRow = buildFaultAttemptFromReservation({
+    campaignId: state.campaign.runId,
+    slot: active.slot,
+    reservation: active.reservation,
+    resources: state.resources,
+    faultCode,
+  });
+  await saveEvidence({
+    out: state.canonicalOut,
+    kind: "attempt",
+    value: faultRow,
+  });
+  state.attempts.push(faultRow);
+  _updateReservationStatus(
+    state,
+    active.reservation.actualOrder,
+    "faulted",
+    faultCode,
+  );
+  await _recordFaultAndHalt(
+    state,
+    active.reservation.pairId,
+    active.reservation.attemptGroup,
+  );
+}
+
+/** Records active scratch ownership in memory and returns its record ID. */
+function _trackActiveScratchOwnership(options: {
+  state: ExecutionState;
+  scratchDir: string;
+  slot: Readonly<Slot>;
+  attemptGroup: number;
+  actualOrder: number;
+}): string {
+  const scratchName = basename(options.scratchDir);
+  const scratchOwnerId = `scratch-${scratchName}`;
+  options.state.activeScratchDirs.add(options.scratchDir);
+  options.state.ownershipRecords.set(scratchOwnerId, {
+    id: scratchOwnerId,
+    kind: "scratch_dir",
+    pairId: options.slot.pairId,
+    arm: options.slot.arm,
+    attemptGroup: options.attemptGroup,
+    actualOrder: options.actualOrder,
+    status: "active",
+    scratchName,
+    teardownUncertain: false,
+  });
+  return scratchOwnerId;
+}
+
+/** Removes scratch ownership only after confirmed cleanup; halts on failure. */
+async function _cleanupScratchConfirmingOwnership(options: {
+  state: ExecutionState;
+  scratchDir: string;
+  scratchOwnerId: string;
+  suppressThrow: boolean;
+}): Promise<void> {
+  const { state, scratchDir, scratchOwnerId, suppressThrow } = options;
+  try {
+    await state.cleanupScratch({
+      scratchDir,
+      runId: state.campaign.runId,
+      out: state.canonicalOut,
+    });
+    state.activeScratchDirs.delete(scratchDir);
+    state.ownershipRecords.delete(scratchOwnerId);
+    await writePairMarkersAtomic(
+      state.runtimeDir,
+      _buildPairMarkersFromState(state),
+    ).catch(() => {});
+  } catch {
+    state.failedScratchDirs.add(scratchDir);
+    state.halted = true;
+    const existing = state.ownershipRecords.get(scratchOwnerId);
+    if (existing !== undefined) {
+      state.ownershipRecords.set(scratchOwnerId, {
+        ...existing,
+        status: "cleanup_failed",
+        faultCode: "process_error",
+        teardownUncertain: false,
+      });
+    }
+    await writePairMarkersAtomic(
+      state.runtimeDir,
+      _buildPairMarkersFromState(state),
+    ).catch(() => {});
+    if (!suppressThrow) {
+      throw createBoundaryFaultError({
+        faultCode: "process_error",
+        resourceId: "campaign-scratch:cleanup",
+        retryHint:
+          "Inspect scratch directory permissions and retry campaign recovery.",
+      });
+    }
+  }
+}
+
+/** Dispatches one reserved slot and settles it with a row or typed fault. */
+async function _dispatchAndSettleReservedSlot(options: {
+  state: ExecutionState;
+  slot: Readonly<Slot>;
+  scratchDir: string;
+  attemptGroup: number;
+  reservation: Readonly<SlotReservation>;
+  previouslyReloaded: boolean;
+  execOptions: Readonly<ExecutePairsOptions>;
+}): Promise<Attempt | undefined> {
+  const { state, slot, scratchDir, attemptGroup, reservation, execOptions } =
+    options;
+  try {
+    const attempt = await _dispatchTierSlot({
+      state,
+      slot,
+      scratchDir,
+      attemptGroup,
+      actualOrder: reservation.actualOrder,
+      execOptions,
+    });
+    if (state.signalHandlingStarted) {
+      return undefined;
+    }
+    const finalAttempt =
+      options.previouslyReloaded && !attempt.reloaded
+        ? { ...attempt, warmState: "reloaded" as const, reloaded: true }
+        : attempt;
+    await _settleSlotWithAttempt(state, reservation, finalAttempt);
+    return finalAttempt;
+  } catch (error: unknown) {
+    if (!state.signalHandlingStarted) {
+      const faultCode: ReasonCode = state.teardownFailed
+        ? "stop_unconfirmed"
+        : "process_error";
+      await _settleInFlightAsFault(state, faultCode);
+    }
+    throw error;
+  }
+}
+
+/** Checks lock/residency, creates owned scratch, and durably reserves a slot. */
+async function _prepareAndReserveSlot(
+  state: ExecutionState,
+  slot: Readonly<Slot>,
+  attemptGroup: number,
+): Promise<{
+  scratchDir: string;
+  scratchOwnerId: string;
+  reservation: SlotReservation;
+  previouslyReloaded: boolean;
+}> {
   await assertMachineLockClearOrOwned(state.lockPath, state.lock);
   const preResidency = await ensureModelResidency({
     client: state.ollamaClient,
@@ -806,32 +1278,57 @@ async function _executeOneSlot(
     runId: state.campaign.runId,
     out: state.canonicalOut,
   });
-  state.activeScratchDirs.add(scratchDir);
-  const actualOrder = state.nextActualOrder;
-  state.nextActualOrder += 1;
+  const scratchOwnerId = _trackActiveScratchOwnership({
+    state,
+    scratchDir,
+    slot,
+    attemptGroup,
+    actualOrder: state.nextActualOrder,
+  });
+  const reservation = await _reserveSlotDurably(state, slot, attemptGroup);
+  return {
+    scratchDir,
+    scratchOwnerId,
+    reservation,
+    previouslyReloaded: preResidency.reloaded,
+  };
+}
+
+/** Executes one reserved inner or outer slot, settling and confirming cleanup. */
+async function _executeOneSlot(
+  options: Readonly<ExecuteOneSlotOptions>,
+): Promise<Attempt | undefined> {
+  const { state, slot, attemptGroup, execOptions } = options;
+  const prepared = await _prepareAndReserveSlot(state, slot, attemptGroup);
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  let settledAttempt: Attempt | undefined;
   try {
-    const attempt = await _dispatchTierSlot({
+    settledAttempt = await _dispatchAndSettleReservedSlot({
       state,
       slot,
-      scratchDir,
+      scratchDir: prepared.scratchDir,
       attemptGroup,
-      actualOrder,
+      reservation: prepared.reservation,
+      previouslyReloaded: prepared.previouslyReloaded,
       execOptions,
     });
-    if (preResidency.reloaded && !attempt.reloaded) {
-      return { ...attempt, warmState: "reloaded", reloaded: true };
-    }
-    return attempt;
-  } finally {
-    if (!state.teardownFailed) {
-      await cleanupOwnedScratch({
-        scratchDir,
-        runId: state.campaign.runId,
-        out: state.canonicalOut,
-      }).catch(() => {});
-      state.activeScratchDirs.delete(scratchDir);
-    }
+  } catch (error: unknown) {
+    primaryError = error;
+    hasPrimaryError = true;
   }
+  if (!state.teardownFailed && !state.signalHandlingStarted) {
+    await _cleanupScratchConfirmingOwnership({
+      state,
+      scratchDir: prepared.scratchDir,
+      scratchOwnerId: prepared.scratchOwnerId,
+      suppressThrow: hasPrimaryError,
+    });
+  }
+  if (hasPrimaryError) {
+    throw primaryError;
+  }
+  return settledAttempt;
 }
 
 /** Records an invalidated attempt group, markers, and partial summary. */
@@ -951,12 +1448,9 @@ async function _runAndPersistPairArm(
     attemptGroup,
     execOptions,
   });
-  await saveEvidence({
-    out: state.canonicalOut,
-    kind: "attempt",
-    value: attempt,
-  });
-  state.attempts.push(attempt);
+  if (attempt === undefined) {
+    return;
+  }
   pairRows.push(attempt);
   await execOptions.afterSlotPersisted?.(attempt);
   if (!isCompleteMeasuredRow(attempt)) {
@@ -977,7 +1471,7 @@ async function _executeOnePair(options: {
   if (pair.pairId === SMOKE_OUTER_PAIR_ID) {
     _assertInnerSmokeValidated(state);
   }
-  const attemptGroup = _nextAttemptGroupForPair(state.attempts, pair.pairId);
+  const attemptGroup = _nextAttemptGroupForPair(state, pair.pairId);
   const pairRows: Attempt[] = [];
   await pair.arms.reduce(async (previous, arm) => {
     await previous;
@@ -1050,25 +1544,64 @@ async function _drainAllActiveTeardowns(
   return true;
 }
 
-/** Stops active containers/children, cleans scratch, and releases lock. */
+/** Marks active uncertain process/Compose ownership records failed and persists them. */
+async function _retainUncertainOwnershipFaults(
+  state: ExecutionState,
+): Promise<void> {
+  state.ownershipRecords.forEach((record, id) => {
+    if (record.teardownUncertain) {
+      state.ownershipRecords.set(id, {
+        ...record,
+        status: "cleanup_failed",
+        faultCode: "stop_unconfirmed",
+      });
+    }
+  });
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    _buildPairMarkersFromState(state),
+  ).catch(() => {});
+}
+
+/** Cleans remaining unfailed scratch dirs, removing records only after confirmation. */
+async function _cleanupRemainingActiveScratchDirs(
+  state: ExecutionState,
+): Promise<void> {
+  const candidates = [...state.activeScratchDirs].filter((dir) => {
+    return !state.failedScratchDirs.has(dir);
+  });
+  await Promise.all(
+    candidates.map(async (scratchDir) => {
+      const scratchOwnerId = `scratch-${basename(scratchDir)}`;
+      await _cleanupScratchConfirmingOwnership({
+        state,
+        scratchDir,
+        scratchOwnerId,
+        suppressThrow: true,
+      });
+    }),
+  );
+}
+
+/** Stops active containers/children, settles interruptions, cleans scratch, releases lock. */
 async function _runActiveTeardownsAndRelease(
   state: ExecutionState,
 ): Promise<void> {
   const allConfirmed = await _drainAllActiveTeardowns(state);
+  if (state.signalHandlingStarted) {
+    await _settleInFlightAsFault(state, "interrupted").catch(() => {});
+  }
   if (!allConfirmed) {
     state.teardownFailed = true;
+    await _retainUncertainOwnershipFaults(state);
     return;
   }
-  await Promise.all(
-    [...state.activeScratchDirs].map(async (scratchDir) => {
-      await cleanupOwnedScratch({
-        scratchDir,
-        runId: state.campaign.runId,
-        out: state.canonicalOut,
-      }).catch(() => {});
-      state.activeScratchDirs.delete(scratchDir);
-    }),
-  );
+  state.ownershipRecords.forEach((record, id) => {
+    if (record.teardownUncertain) {
+      state.ownershipRecords.delete(id);
+    }
+  });
+  await _cleanupRemainingActiveScratchDirs(state);
   if (state.lockReleased) {
     return;
   }
@@ -1160,14 +1693,47 @@ async function _finalizeCampaignPhase(
   return summary;
 }
 
+/** Computes next global ordinal strictly above all persisted rows and reservations. */
+function _computeInitialNextActualOrder(
+  snapshot: Readonly<RecoverySnapshot>,
+): number {
+  const maxAttempt = snapshot.attempts.reduce((acc, row) => {
+    return Math.max(acc, row.actualOrder);
+  }, 0);
+  const maxReserved = snapshot.slotReservations.reduce((acc, res) => {
+    return Math.max(acc, res.actualOrder);
+  }, 0);
+  return Math.max(maxAttempt, maxReserved) + 1;
+}
+
+/** Indexes recovered ownership records and slots by key for execution state. */
+function _indexStateLookups(
+  snapshot: Readonly<RecoverySnapshot>,
+  slots: readonly Slot[],
+): {
+  ownershipRecords: Map<string, OwnershipRecord>;
+  slotsByKey: Map<string, Slot>;
+} {
+  return {
+    ownershipRecords: new Map(
+      snapshot.ownershipRecords.map((record) => {
+        return [record.id, record] as const;
+      }),
+    ),
+    slotsByKey: new Map(
+      slots.map((slot) => {
+        return [`${slot.pairId}::${slot.arm}`, slot] as const;
+      }),
+    ),
+  };
+}
+
 /** Assembles mutable `ExecutionState` from a validated recovery snapshot. */
 function _createExecutionStateFromSnapshot(
   options: Readonly<CreateExecutionStateInput>,
 ): ExecutionState {
   const { snapshot, execOptions } = options;
-  const maxOrder = snapshot.attempts.reduce((acc, row) => {
-    return Math.max(acc, row.actualOrder);
-  }, 0);
+  const lookups = _indexStateLookups(snapshot, options.slots);
   return {
     campaign: snapshot.campaign,
     resources: snapshot.resources,
@@ -1175,12 +1741,9 @@ function _createExecutionStateFromSnapshot(
     completedPairGroups: new Map(snapshot.completedPairGroups),
     completedRowsByPair: _indexCompletedPairRows(snapshot),
     invalidGroupsByPair: new Map(snapshot.invalidGroupsByPair),
+    slotReservations: [...snapshot.slotReservations],
+    ...lookups,
     armConfigIds: options.armConfigIds,
-    slotsByKey: new Map(
-      options.slots.map((slot) => {
-        return [`${slot.pairId}::${slot.arm}`, slot] as const;
-      }),
-    ),
     runtimeDir: snapshot.runtimeDir,
     canonicalOut: snapshot.canonicalOut,
     stagedCacheDir: options.stagedCacheDir,
@@ -1189,17 +1752,19 @@ function _createExecutionStateFromSnapshot(
     lock: options.lock,
     upstream: options.upstream,
     ollamaClient: options.ollamaClient,
+    cleanupScratch: execOptions.cleanupOwnedScratch ?? cleanupOwnedScratch,
     dockerHost: execOptions.dockerHost,
     uvPythonInstallDir: execOptions.uvPythonInstallDir,
     toolPath: execOptions.toolPath,
     activeScratchDirs: new Set(),
+    failedScratchDirs: new Set(),
     activeTeardowns: new Set(),
     abortController: new AbortController(),
     signalHandlingStarted: false,
     teardownFailed: false,
     lockReleased: false,
     previouslyWarm: false,
-    nextActualOrder: maxOrder + 1,
+    nextActualOrder: _computeInitialNextActualOrder(snapshot),
     halted: false,
   };
 }

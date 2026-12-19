@@ -15,17 +15,17 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { EVAL_HOME_DIR, EVAL_PATH } from "../barePi/barePi.ts";
+import {
+  computeCalibrationId,
+  resolveCalibrationStepConfigId,
+} from "../calibration/calibration.ts";
+import type { CalibrationManifest } from "../calibration/calibration.ts";
 import { sha256Hex } from "../baseline/baseline.ts";
 import {
   createOwnedScratch,
   readEvidence,
   saveEvidence,
 } from "../evidence/evidence.ts";
-import {
-  buildAllowedWrapperArgv,
-  buildCalibrationChildArgv,
-  getExpectedOrderedResources,
-} from "../evidence/schemas.ts";
 import type {
   ArgvToken,
   Attempt,
@@ -99,6 +99,7 @@ type CachedRepoPins = {
   bareId: string;
   legacyId: string;
   commonId: string;
+  manifest: CalibrationManifest;
   cleanInputHashes: Campaign["cleanInputHashes"];
   sourceHashes: NonNullable<Campaign["sourceHashes"]>;
 };
@@ -115,15 +116,12 @@ async function _getRepoPins(): Promise<CachedRepoPins> {
     computeCampaignCleanInputHashes(REPO_ROOT),
     computeCampaignSourceHashes(REPO_ROOT),
   ]);
-  const calibration = JSON.parse(calRaw) as {
-    bareId: string;
-    legacyId: string;
-    commonId: string;
-  };
+  const manifest = JSON.parse(calRaw) as CalibrationManifest;
   cachedRepoPins = {
-    bareId: calibration.bareId,
-    legacyId: calibration.legacyId,
-    commonId: calibration.commonId,
+    bareId: manifest.bareId,
+    legacyId: manifest.legacyId,
+    commonId: manifest.commonId,
+    manifest,
     cleanInputHashes,
     sourceHashes,
   };
@@ -147,10 +145,105 @@ async function _seedCalibratedCampaign(options: {
   legacyId: string;
   commonId: string;
 }> {
-  const { bareId, legacyId, commonId, cleanInputHashes, sourceHashes } =
-    await _getRepoPins();
+  const {
+    bareId,
+    legacyId,
+    commonId,
+    manifest,
+    cleanInputHashes,
+    sourceHashes,
+  } = await _getRepoPins();
   const baseline = { bareId, legacyId, commonId };
   const schedule = loadScheduleManifest(REPO_ROOT);
+  const launch = `${EVAL_HOME_DIR}/launch` as const;
+  const baseEnv: Resource["controlledEnv"] = {
+    HOME: `${launch}/home`,
+    USERPROFILE: `${launch}/home`,
+    XDG_CONFIG_HOME: `${launch}/xdg/config`,
+    XDG_CACHE_HOME: `${launch}/xdg/cache`,
+    XDG_DATA_HOME: `${launch}/xdg/data`,
+    XDG_STATE_HOME: `${launch}/xdg/state`,
+    TMPDIR: `${launch}/tmp`,
+    TMP: `${launch}/tmp`,
+    TEMP: `${launch}/tmp`,
+    PI_CODING_AGENT_DIR: `${launch}/agent`,
+    PI_PACKAGE_DIR: `${launch}/package`,
+    PI_OFFLINE: "1",
+    PI_SKIP_VERSION_CHECK: "1",
+    PATH: EVAL_PATH,
+    TZ: "UTC",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    TERM: "dumb",
+    NO_COLOR: "1",
+  };
+  const resources: Resource[] = manifest.steps.map((stepSpec, idx) => {
+    const controlledEnv: Resource["controlledEnv"] =
+      stepSpec.label === "bare"
+        ? baseEnv
+        : {
+            ...baseEnv,
+            AIVIARY_BIRD_VERSION: manifest.legacyVersion,
+            AIVIARY_BRAND_SHA256: manifest.brandEnvSha256,
+          };
+    const addendumBytes = stepSpec.label === "addendum" ? 400 : 0;
+    const totalBytes = 4984 + addendumBytes;
+    const prevTotalBytes = idx === 0 ? totalBytes : 4984;
+    const tokens = 900 + idx * 10;
+    const prevTokens = idx === 0 ? tokens : 900 + (idx - 1) * 10;
+    return {
+      schemaVersion: 1,
+      arm: stepSpec.arm,
+      configId: resolveCalibrationStepConfigId(stepSpec, manifest),
+      wrapperArgv: stepSpec.wrapperArgv as ArgvToken[],
+      childArgv: stepSpec.childArgv as ArgvToken[],
+      controlledEnv,
+      orderedResources:
+        stepSpec.orderedResources as Resource["orderedResources"],
+      emptySets: {
+        skills: [],
+        promptTemplates: [],
+        mcp: [],
+        extraPlugins: [],
+        projectInstructions: [],
+        personalInstructions: [],
+      },
+      effectiveProvider: {
+        provider: "ollama",
+        api: "openai-completions",
+        baseUrl: "http://localhost:11434/v1",
+        model: "inkling-2-mini-128k",
+        maxTokensField: "max_tokens",
+        contextWindow: 131072,
+        maxTokens: 32768,
+      },
+      effectiveRequestDefaults: {
+        model: "inkling-2-mini-128k",
+        stream: true,
+        streamIncludeUsage: true,
+        store: false,
+        maxTokens: 32768,
+      },
+      omittedRequestFields: ["temperature", "seed", "top_p"],
+      toolFingerprints: [
+        { name: "read", sha256: baseline.commonId, bytes: 684 },
+      ],
+      sectionFingerprints: [{ name: "preamble", sha256: HEX_C, bytes: 126 }],
+      resourceByteCounts: {
+        systemPromptBytes: 2148,
+        toolsTotalBytes: 2836,
+        addendumBytes,
+        totalBytes,
+      },
+      initialServerTokens: _obs(tokens),
+      calibrationStep: stepSpec.step,
+      calibrationLabel: stepSpec.label,
+      signedCalibrationDeltas: {
+        bytes: _obs(idx === 0 ? 0 : totalBytes - prevTotalBytes),
+        serverTokens: _obs(idx === 0 ? 0 : tokens - prevTokens),
+      },
+    };
+  });
   const campaign: Campaign = {
     schemaVersion: 1,
     runId: options.runId ?? "run-camp2026a",
@@ -189,7 +282,7 @@ async function _seedCalibratedCampaign(options: {
     outputLimit: 32768,
     contractId: baseline.commonId,
     scheduleId: schedule.scheduleId,
-    calibrationId: HEX_C,
+    calibrationId: computeCalibrationId(resources),
     gates: options.gates ?? {
       L1: "passed",
       L2: "passed",
@@ -203,100 +296,11 @@ async function _seedCalibratedCampaign(options: {
       campaign: "$CAMPAIGN",
     },
   };
-  const launch = `${EVAL_HOME_DIR}/launch` as const;
-  const buildResource = (
-    arm: "bare-pi" | "magpie-legacy",
-    configId: string,
-  ): Resource => {
-    const label = arm === "bare-pi" ? "bare" : "addendum";
-    const childArgv = buildCalibrationChildArgv(label);
-    const wrapperArgv: ArgvToken[] =
-      buildAllowedWrapperArgv({ arm, calibrationLabel: label })[0] ?? [];
-    const orderedResources = getExpectedOrderedResources(label).map(
-      (entry, index) => {
-        return { ...entry, order: index + 1, sha256: baseline.commonId };
-      },
-    );
-    return {
-      schemaVersion: 1,
-      arm,
-      configId,
-      wrapperArgv,
-      childArgv,
-      controlledEnv: {
-        HOME: `${launch}/home`,
-        USERPROFILE: `${launch}/home`,
-        XDG_CONFIG_HOME: `${launch}/xdg/config`,
-        XDG_CACHE_HOME: `${launch}/xdg/cache`,
-        XDG_DATA_HOME: `${launch}/xdg/data`,
-        XDG_STATE_HOME: `${launch}/xdg/state`,
-        TMPDIR: `${launch}/tmp`,
-        TMP: `${launch}/tmp`,
-        TEMP: `${launch}/tmp`,
-        PI_CODING_AGENT_DIR: `${launch}/agent`,
-        PI_PACKAGE_DIR: `${launch}/package`,
-        PI_OFFLINE: "1",
-        PI_SKIP_VERSION_CHECK: "1",
-        PATH: EVAL_PATH,
-        TZ: "UTC",
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-        TERM: "dumb",
-        NO_COLOR: "1",
-      },
-      orderedResources,
-      emptySets: {
-        skills: [],
-        promptTemplates: [],
-        mcp: [],
-        extraPlugins: [],
-        projectInstructions: [],
-        personalInstructions: [],
-      },
-      effectiveProvider: {
-        provider: "ollama",
-        api: "openai-completions",
-        baseUrl: "http://localhost:11434/v1",
-        model: "inkling-2-mini-128k",
-        maxTokensField: "max_tokens",
-        contextWindow: 131072,
-        maxTokens: 32768,
-      },
-      effectiveRequestDefaults: {
-        model: "inkling-2-mini-128k",
-        stream: true,
-        streamIncludeUsage: true,
-        store: false,
-        maxTokens: 32768,
-      },
-      omittedRequestFields: ["temperature", "seed", "top_p"],
-      toolFingerprints: [
-        { name: "read", sha256: baseline.commonId, bytes: 684 },
-      ],
-      sectionFingerprints: [{ name: "preamble", sha256: HEX_C, bytes: 126 }],
-      resourceByteCounts: {
-        systemPromptBytes: 2148,
-        toolsTotalBytes: 2836,
-        addendumBytes: arm === "bare-pi" ? 0 : 400,
-        totalBytes: arm === "bare-pi" ? 4984 : 5384,
-      },
-      initialServerTokens: _obs(arm === "bare-pi" ? 900 : 1020),
-      calibrationStep: arm === "bare-pi" ? 0 : 7,
-      calibrationLabel: label,
-      signedCalibrationDeltas: {
-        bytes: _obs(arm === "bare-pi" ? 0 : 400),
-        serverTokens: _obs(arm === "bare-pi" ? 0 : 120),
-      },
-    };
-  };
   await saveEvidence({ out: options.out, kind: "campaign", value: campaign });
   await saveEvidence({
     out: options.out,
     kind: "resources",
-    value: [
-      buildResource("bare-pi", baseline.bareId),
-      buildResource("magpie-legacy", baseline.legacyId),
-    ],
+    value: resources,
   });
   const canonicalOut = await realpath(options.out);
   const runtimeDir = resolveSiblingRuntimeDir(canonicalOut);
@@ -2597,4 +2601,673 @@ describe("campaign recovery and pair execution orchestration", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   });
+
+  it("rejects duplicate ordinals (all 1 or 2), interleaved pairs, and out-of-order retries in recovery (I16)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-i16-")),
+    );
+    const lockPath = join(sandbox, "i16.lock");
+    try {
+      // 1. All 22 rows have actualOrder replaced with 1 or 2 (keeping within-pair AB/BA order).
+      const outDup = join(sandbox, "campaign-dup");
+      const { campaign, bareId, legacyId } = await _seedCalibratedCampaign({
+        out: outDup,
+      });
+      const allSlots = buildSchedule(campaign.contractId, { root: REPO_ROOT });
+      await allSlots.reduce(async (prev, slot) => {
+        await prev;
+        const firstArm = slot.pairOrder === "AB" ? "bare-pi" : "magpie-legacy";
+        await saveEvidence({
+          out: outDup,
+          kind: "attempt",
+          value: _buildSyntheticAttempt({
+            campaignId: campaign.runId,
+            slot,
+            configId: slot.arm === "bare-pi" ? bareId : legacyId,
+            attemptGroup: 1,
+            actualOrder: slot.arm === firstArm ? 1 : 2,
+            mode: "pass",
+          }),
+        });
+      }, Promise.resolve());
+      await expect(
+        recoverCampaign(outDup, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/order|chronolog|ordinal|duplicate/i);
+
+      // 2. Interleaved pairs.
+      const outInterleaved = join(sandbox, "campaign-interleaved");
+      const { campaign: c2 } = await _seedCalibratedCampaign({
+        out: outInterleaved,
+      });
+      const interleavedRows = [
+        { slot: allSlots[0]!, order: 1 },
+        { slot: allSlots[2]!, order: 2 },
+        { slot: allSlots[1]!, order: 3 },
+        { slot: allSlots[3]!, order: 4 },
+      ];
+      await interleavedRows.reduce(async (prev, item) => {
+        await prev;
+        await saveEvidence({
+          out: outInterleaved,
+          kind: "attempt",
+          value: _buildSyntheticAttempt({
+            campaignId: c2.runId,
+            slot: item.slot,
+            configId: item.slot.arm === "bare-pi" ? bareId : legacyId,
+            attemptGroup: 1,
+            actualOrder: item.order,
+            mode: "pass",
+          }),
+        });
+      }, Promise.resolve());
+      await expect(
+        recoverCampaign(outInterleaved, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/order|chronolog|interleav|sequence/i);
+
+      // 3. Out-of-order retry (pair1 g2 before g1).
+      const outRetry = join(sandbox, "campaign-bad-retry");
+      const { campaign: c3 } = await _seedCalibratedCampaign({ out: outRetry });
+      const badRetryRows = [
+        { slot: allSlots[0]!, group: 2, order: 1, mode: "pass" as const },
+        { slot: allSlots[1]!, group: 2, order: 2, mode: "pass" as const },
+        { slot: allSlots[0]!, group: 1, order: 3, mode: "fault" as const },
+      ];
+      await badRetryRows.reduce(async (prev, item) => {
+        await prev;
+        await saveEvidence({
+          out: outRetry,
+          kind: "attempt",
+          value: _buildSyntheticAttempt({
+            campaignId: c3.runId,
+            slot: item.slot,
+            configId: item.slot.arm === "bare-pi" ? bareId : legacyId,
+            attemptGroup: item.group,
+            actualOrder: item.order,
+            mode: item.mode,
+          }),
+        });
+      }, Promise.resolve());
+      await expect(
+        recoverCampaign(outRetry, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/order|chronolog|retry|group/i);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("durably reserves group and slot before dispatch, settles throws atomically, and retains unfinished reservations across interruptions (I14)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-i14-")),
+    );
+    const lockPath = join(sandbox, "i14.lock");
+    try {
+      // 1. Throw after model execution before row persistence.
+      const outThrow = join(sandbox, "campaign-throw");
+      await _seedCalibratedCampaign({ out: outThrow });
+      const runtimeThrow = resolveSiblingRuntimeDir(outThrow);
+      let reservationOnDiskBeforeThrow: unknown;
+      let capturedMarkersSnapshot = "";
+      await expect(
+        executePairs({
+          out: outThrow,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          runInnerSlot: async () => {
+            capturedMarkersSnapshot = await readFile(
+              join(runtimeThrow, "pair-markers.json"),
+              "utf8",
+            );
+            const parsed = JSON.parse(capturedMarkersSnapshot) as {
+              slotReservations?: Array<{
+                pairId: string;
+                arm: string;
+                attemptGroup: number;
+                actualOrder: number;
+                status: string;
+              }>;
+            };
+            reservationOnDiskBeforeThrow = parsed.slotReservations?.[0];
+            throw new Error(
+              "simulated failure reading native evidence after model finished",
+            );
+          },
+        }),
+      ).rejects.toThrow(/reading native evidence/i);
+
+      // Durable reservation MUST have been written BEFORE dispatch!
+      expect(reservationOnDiskBeforeThrow).toMatchObject({
+        pairId: "inner-r1-01-inclusive-date-filter",
+        arm: "bare-pi",
+        attemptGroup: 1,
+        actualOrder: 1,
+        status: "reserved",
+      });
+
+      // Attempt history MUST NOT be lost: sanitized fault row settled at g1, order 1.
+      const afterThrow = await readEvidence(outThrow);
+      expect(afterThrow.attempts.length).toBe(1);
+      expect(afterThrow.attempts[0]?.attemptGroup).toBe(1);
+      expect(afterThrow.attempts[0]?.actualOrder).toBe(1);
+      expect(afterThrow.attempts[0]?.valid).toBe(false);
+      expect(
+        afterThrow.attempts[0]?.invalidationReasons.length,
+      ).toBeGreaterThan(0);
+
+      // Resume allocates NEW group 2 and ordinals 2, 3 (never reuses g1 or order 1).
+      const resumedAllocations: Array<{
+        pairId: string;
+        arm: string;
+        group: number;
+        order: number;
+      }> = [];
+      const throwResumeSummary = await executePairs({
+        out: outThrow,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        runInnerSlot: async (ctx) => {
+          resumedAllocations.push({
+            pairId: ctx.slot.pairId,
+            arm: ctx.slot.arm,
+            group: ctx.attemptGroup,
+            order: ctx.actualOrder,
+          });
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        runOuterSlot: async (ctx) => {
+          resumedAllocations.push({
+            pairId: ctx.slot.pairId,
+            arm: ctx.slot.arm,
+            group: ctx.attemptGroup,
+            order: ctx.actualOrder,
+          });
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+      });
+      expect(resumedAllocations).toEqual([
+        {
+          pairId: "inner-r1-01-inclusive-date-filter",
+          arm: "bare-pi",
+          group: 2,
+          order: 2,
+        },
+        {
+          pairId: "inner-r1-01-inclusive-date-filter",
+          arm: "magpie-legacy",
+          group: 2,
+          order: 3,
+        },
+        {
+          pairId: "outer-r1-01-constraints-scheduling",
+          arm: "bare-pi",
+          group: 1,
+          order: 4,
+        },
+        {
+          pairId: "outer-r1-01-constraints-scheduling",
+          arm: "magpie-legacy",
+          group: 1,
+          order: 5,
+        },
+      ]);
+      expect(throwResumeSummary.completedPairs).toBe(2);
+      expect(throwResumeSummary.invalidGroups.length).toBe(1);
+
+      // 2A. Hard crash (SIGKILL window): pair-markers.json has unfinished "reserved" slot, no row persisted.
+      const outCrash = join(sandbox, "campaign-crash");
+      await _seedCalibratedCampaign({ out: outCrash });
+      const runtimeCrash = resolveSiblingRuntimeDir(outCrash);
+      await writeFile(
+        join(runtimeCrash, "pair-markers.json"),
+        capturedMarkersSnapshot,
+        { mode: 0o600 },
+      );
+      await recoverCampaign(outCrash, {
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+      });
+      const afterCrashRecovery = await readEvidence(outCrash);
+      expect(afterCrashRecovery.attempts.length).toBe(1);
+      expect(afterCrashRecovery.attempts[0]?.attemptGroup).toBe(1);
+      expect(afterCrashRecovery.attempts[0]?.actualOrder).toBe(1);
+      expect(afterCrashRecovery.attempts[0]?.valid).toBe(false);
+      expect(afterCrashRecovery.attempts[0]?.invalidationReasons).toContain(
+        "interrupted",
+      );
+
+      const crashResumeOrders: Array<{ group: number; order: number }> = [];
+      const crashResumeSummary = await executePairs({
+        out: outCrash,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        runInnerSlot: async (ctx) => {
+          crashResumeOrders.push({
+            group: ctx.attemptGroup,
+            order: ctx.actualOrder,
+          });
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        runOuterSlot: async (ctx) => {
+          crashResumeOrders.push({
+            group: ctx.attemptGroup,
+            order: ctx.actualOrder,
+          });
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+      });
+      expect(crashResumeOrders).toEqual([
+        { group: 2, order: 2 },
+        { group: 2, order: 3 },
+        { group: 1, order: 4 },
+        { group: 1, order: 5 },
+      ]);
+      expect(crashResumeSummary.completedPairs).toBe(2);
+
+      // 2B. Live SIGINT arriving between model completion and row persistence.
+      const outSignal = join(sandbox, "campaign-signal-window");
+      await _seedCalibratedCampaign({ out: outSignal });
+      await new Promise<void>((resolveSig) => {
+        const p = executePairs({
+          out: outSignal,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          onSignalExit: () => {
+            resolveSig();
+          },
+          runInnerSlot: async (ctx) => {
+            // Model completed; signal arrives right before returning to row persistence.
+            process.emit("SIGINT", "SIGINT");
+            return _buildSyntheticAttempt({
+              campaignId: ctx.campaignId,
+              slot: ctx.slot,
+              configId: ctx.configId,
+              attemptGroup: ctx.attemptGroup,
+              actualOrder: ctx.actualOrder,
+              mode: "pass",
+            });
+          },
+          runInnerReport: async () => {
+            return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+          },
+        });
+        p.catch(() => {});
+      });
+      await recoverCampaign(outSignal, {
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+      });
+      const afterSig = await readEvidence(outSignal);
+      expect(afterSig.attempts.length).toBe(1);
+      expect(afterSig.attempts[0]?.attemptGroup).toBe(1);
+      expect(afterSig.attempts[0]?.actualOrder).toBe(1);
+      expect(afterSig.attempts[0]?.valid).toBe(false);
+      expect(afterSig.attempts[0]?.invalidationReasons).toContain(
+        "interrupted",
+      );
+
+      const sigResumeOrders: Array<{ group: number; order: number }> = [];
+      await executePairs({
+        out: outSignal,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: _verifyCachedBaseline,
+        ollamaClient: _makeFakeOllama([]),
+        runInnerSlot: async (ctx) => {
+          sigResumeOrders.push({
+            group: ctx.attemptGroup,
+            order: ctx.actualOrder,
+          });
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        runOuterSlot: async (ctx) => {
+          sigResumeOrders.push({
+            group: ctx.attemptGroup,
+            order: ctx.actualOrder,
+          });
+          return _buildSyntheticAttempt({
+            campaignId: ctx.campaignId,
+            slot: ctx.slot,
+            configId: ctx.configId,
+            attemptGroup: ctx.attemptGroup,
+            actualOrder: ctx.actualOrder,
+            mode: "pass",
+          });
+        },
+      });
+      expect(sigResumeOrders).toEqual([
+        { group: 2, order: 2 },
+        { group: 2, order: 3 },
+        { group: 1, order: 4 },
+        { group: 1, order: 5 },
+      ]);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("retains ownership records until cleanup confirms, stops dispatch on scratch or Compose cleanup failure, and keeps machine lease when teardown is uncertain (I13)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-i13-")),
+    );
+    try {
+      // 1. Injected scratch removal failure through production cleanup callback.
+      const outScratch = join(sandbox, "campaign-i13-scratch");
+      const lockScratch = join(sandbox, "i13-scratch.lock");
+      await _seedCalibratedCampaign({ out: outScratch });
+      const runtimeScratch = resolveSiblingRuntimeDir(outScratch);
+      let scratchSlotsDispatched = 0;
+      let observedScratchDir = "";
+      await expect(
+        executePairs({
+          out: outScratch,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockScratch,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          cleanupOwnedScratch: async (opts) => {
+            observedScratchDir = opts.scratchDir;
+            throw new Error("EACCES: injected scratch removal failure");
+          },
+          runInnerSlot: async (ctx) => {
+            scratchSlotsDispatched += 1;
+            return _buildSyntheticAttempt({
+              campaignId: ctx.campaignId,
+              slot: ctx.slot,
+              configId: ctx.configId,
+              attemptGroup: ctx.attemptGroup,
+              actualOrder: ctx.actualOrder,
+              mode: "pass",
+            });
+          },
+          runInnerReport: async () => {
+            return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+          },
+        }),
+      ).rejects.toThrow(/process_error|scratch|cleanup/i);
+
+      // Dispatch MUST stop immediately after slot 1 (never dispatch arm 2!).
+      expect(scratchSlotsDispatched).toBe(1);
+      // Scratch directory still exists on disk and ownership record is retained in pair-markers.json.
+      expect((await lstat(observedScratchDir)).isDirectory()).toBe(true);
+      const scratchMarkers = JSON.parse(
+        await readFile(join(runtimeScratch, "pair-markers.json"), "utf8"),
+      ) as {
+        ownershipRecords?: Array<{
+          kind: string;
+          status: string;
+          faultCode?: string;
+          scratchName?: string;
+          teardownUncertain: boolean;
+        }>;
+      };
+      expect(scratchMarkers.ownershipRecords).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "scratch_dir",
+            status: "cleanup_failed",
+            faultCode: "process_error",
+            teardownUncertain: false,
+          }),
+        ]),
+      );
+      // Process teardown was confirmed, so machine lease was released cleanly.
+      await expect(lstat(lockScratch)).rejects.toThrow();
+
+      // Recovery retries cleaning the retained scratch and removes ownership record once confirmed.
+      await recoverCampaign(outScratch, {
+        repoRoot: REPO_ROOT,
+        lockPath: lockScratch,
+        verifyRepoBaseline: _verifyCachedBaseline,
+      });
+      await expect(lstat(observedScratchDir)).rejects.toThrow();
+      const afterRetryMarkers = JSON.parse(
+        await readFile(join(runtimeScratch, "pair-markers.json"), "utf8"),
+      ) as { ownershipRecords?: unknown[] };
+      expect(afterRetryMarkers.ownershipRecords ?? []).toEqual([]);
+
+      // 2. Compose shutdown failure through real production provisionInnerContainer callbacks.
+      const outCompose = join(sandbox, "campaign-i13-compose");
+      const lockCompose = join(sandbox, "i13-compose.lock");
+      await _seedCalibratedCampaign({ out: outCompose });
+      const runtimeCompose = resolveSiblingRuntimeDir(outCompose);
+      let composeSlotsDispatched = 0;
+      let capturedProjectName = "";
+      let capturedWorkRoot = "";
+      await expect(
+        executePairs({
+          out: outCompose,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockCompose,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          provisionInnerContainer: (opts) => {
+            capturedWorkRoot = opts.workRoot;
+            return provisionInnerContainer({
+              ...opts,
+              execCommand: async (inv) => {
+                if (inv.argv.includes("compose")) {
+                  const pIdx = inv.argv.indexOf("-p");
+                  if (pIdx >= 0 && inv.argv[pIdx + 1] !== undefined) {
+                    capturedProjectName = inv.argv[pIdx + 1]!;
+                  }
+                }
+                if (
+                  inv.argv.includes("ps") &&
+                  inv.argv.includes("supervisor")
+                ) {
+                  return { stdout: "sup-cid-i13\n", stderr: "" };
+                }
+                if (inv.argv.includes("ps") && inv.argv.includes("task")) {
+                  return { stdout: "task-cid-i13\n", stderr: "" };
+                }
+                if (inv.argv.includes("inspect")) {
+                  return { stdout: "true\n", stderr: "" };
+                }
+                if (inv.argv.includes("down")) {
+                  throw new Error("injected docker compose down failure");
+                }
+                return { stdout: "", stderr: "" };
+              },
+            });
+          },
+          invokeRunInner: async (innerOpts) => {
+            composeSlotsDispatched += 1;
+            return _buildSyntheticAttempt({
+              campaignId: innerOpts.campaignId!,
+              slot: innerOpts.slot,
+              configId: innerOpts.configId!,
+              attemptGroup: innerOpts.attemptGroup!,
+              actualOrder: innerOpts.actualOrder!,
+              mode: "pass",
+            });
+          },
+          runInnerReport: async () => {
+            return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+          },
+        }),
+      ).rejects.toThrow(/stop_unconfirmed|compose down/i);
+
+      // Dispatch MUST stop immediately (arm 2 never dispatched).
+      expect(composeSlotsDispatched).toBe(1);
+      // Machine lease MUST BE KEPT on disk because Compose process teardown is uncertain!
+      expect((await lstat(lockCompose)).isFile()).toBe(true);
+      // compose-home and scratch MUST still exist on disk for retry!
+      expect(
+        (await lstat(join(capturedWorkRoot, "compose-home"))).isDirectory(),
+      ).toBe(true);
+      // Durable ownership metadata for Compose retry is retained in pair-markers.json.
+      const composeMarkers = JSON.parse(
+        await readFile(join(runtimeCompose, "pair-markers.json"), "utf8"),
+      ) as {
+        ownershipRecords?: Array<{
+          kind: string;
+          status: string;
+          faultCode?: string;
+          composeProject?: string;
+          containerId?: string;
+          teardownUncertain: boolean;
+        }>;
+      };
+      expect(composeMarkers.ownershipRecords).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "compose_stack",
+            status: "cleanup_failed",
+            faultCode: "stop_unconfirmed",
+            composeProject: capturedProjectName,
+            containerId: "task-cid-i13",
+            teardownUncertain: true,
+          }),
+          expect.objectContaining({
+            kind: "scratch_dir",
+          }),
+        ]),
+      );
+      // Attempt history is preserved as faulted with stop_unconfirmed.
+      const afterComposeFail = await readEvidence(outCompose);
+      expect(afterComposeFail.attempts.length).toBe(1);
+      expect(afterComposeFail.attempts[0]?.valid).toBe(false);
+      expect(afterComposeFail.attempts[0]?.invalidationReasons).toContain(
+        "stop_unconfirmed",
+      );
+
+      // Even if the stale lock file is cleared without resolving unconfirmed teardown,
+      // recovery MUST refuse to forget the unconfirmed compose_stack ownership record.
+      await rm(lockCompose, { force: true });
+      await expect(
+        recoverCampaign(outCompose, {
+          repoRoot: REPO_ROOT,
+          lockPath: lockCompose,
+          verifyRepoBaseline: _verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/stop_unconfirmed|compose|teardown/i);
+
+      // 3. Compose startup failure followed by Compose down failure: primary error
+      //    preserved, lease retained, and compose_stack ownership fault persisted.
+      const outUpDown = join(sandbox, "campaign-i13-updown");
+      const lockUpDown = join(sandbox, "i13-updown.lock");
+      await _seedCalibratedCampaign({ out: outUpDown });
+      const runtimeUpDown = resolveSiblingRuntimeDir(outUpDown);
+      await expect(
+        executePairs({
+          out: outUpDown,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath: lockUpDown,
+          verifyRepoBaseline: _verifyCachedBaseline,
+          ollamaClient: _makeFakeOllama([]),
+          provisionInnerContainer: (opts) => {
+            return provisionInnerContainer({
+              ...opts,
+              execCommand: async (inv) => {
+                if (inv.argv.includes("up")) {
+                  throw new Error("primary compose up failure");
+                }
+                if (inv.argv.includes("down")) {
+                  throw new Error("secondary compose down failure");
+                }
+                return { stdout: "", stderr: "" };
+              },
+            });
+          },
+        }),
+      ).rejects.toThrow("primary compose up failure");
+      expect((await lstat(lockUpDown)).isFile()).toBe(true);
+      const upDownMarkers = JSON.parse(
+        await readFile(join(runtimeUpDown, "pair-markers.json"), "utf8"),
+      ) as {
+        ownershipRecords?: Array<{
+          kind: string;
+          status: string;
+          faultCode?: string;
+          teardownUncertain: boolean;
+        }>;
+      };
+      expect(upDownMarkers.ownershipRecords).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "compose_stack",
+            status: "cleanup_failed",
+            faultCode: "stop_unconfirmed",
+            teardownUncertain: true,
+          }),
+        ]),
+      );
+      await rm(lockUpDown, { force: true });
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

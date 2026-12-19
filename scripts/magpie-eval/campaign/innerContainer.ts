@@ -87,7 +87,10 @@ export type ProvisionInnerContainerOptions = {
   dockerComposePluginPath?: string;
   toolPath?: string;
   signal?: AbortSignal;
-  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
+  onTeardownRegistered?: (
+    teardown: () => Promise<void>,
+    metadata?: Readonly<{ projectName: string }>,
+  ) => void;
   execCommand?: InnerContainerExecRunner;
 };
 
@@ -769,23 +772,15 @@ function _createInnerCleanup(
   return () => {
     if (cleanupPromise === undefined) {
       cleanupPromise = (async () => {
-        try {
-          await options.execCommand({
-            command: "docker",
-            argv: [
-              ...options.composeBaseArgs,
-              "down",
-              "-v",
-              "--remove-orphans",
-            ],
-            env: options.env,
-          });
-        } finally {
-          await rm(options.composeHome, {
-            recursive: true,
-            force: true,
-          }).catch(() => {});
-        }
+        await options.execCommand({
+          command: "docker",
+          argv: [...options.composeBaseArgs, "down", "-v", "--remove-orphans"],
+          env: options.env,
+        });
+        await rm(options.composeHome, {
+          recursive: true,
+          force: true,
+        }).catch(() => {});
       })();
     }
     return cleanupPromise;
@@ -956,6 +951,27 @@ function _createCoordinatedInnerCleanup(
   };
 }
 
+/** Builds the returned `ProvisionedInnerContainer` handle after startup. */
+function _buildProvisionedInnerHandle(options: {
+  containerId: string;
+  ctx: Readonly<InnerComposeSetupContext>;
+  execCommand: InnerContainerExecRunner;
+  cleanup: () => Promise<void>;
+}): ProvisionedInnerContainer {
+  return {
+    containerId: options.containerId,
+    containerWorkDir: join(options.ctx.realWork, "fixture-public"),
+    relayPort: options.ctx.relayPort,
+    relayAuthToken: options.ctx.relayAuthToken,
+    projectName: options.ctx.projectName,
+    syncFixtureToContainer: _createFixtureSyncCallback(
+      options.ctx.env,
+      options.execCommand,
+    ),
+    cleanup: options.cleanup,
+  };
+}
+
 /**
  * Provisions a fresh, isolated inner container stack via
  * `evals/magpie/runtime/compose.yaml`, pinned `innerImage`/`supervisorImage`,
@@ -980,7 +996,9 @@ export async function provisionInnerContainer(
   const coordinatedCleanup = _createCoordinatedInnerCleanup(ctx, () => {
     return startupSettled;
   });
-  options.onTeardownRegistered?.(coordinatedCleanup);
+  options.onTeardownRegistered?.(coordinatedCleanup, {
+    projectName: ctx.projectName,
+  });
   try {
     if (_isAborted(options.signal)) {
       throw new Error(
@@ -999,15 +1017,12 @@ export async function provisionInnerContainer(
     );
     const containerId = await startPromise;
     await ctx.releasePortReservation();
-    return {
+    return _buildProvisionedInnerHandle({
       containerId,
-      containerWorkDir: join(ctx.realWork, "fixture-public"),
-      relayPort: ctx.relayPort,
-      relayAuthToken: ctx.relayAuthToken,
-      projectName: ctx.projectName,
-      syncFixtureToContainer: _createFixtureSyncCallback(ctx.env, execCommand),
+      ctx,
+      execCommand,
       cleanup: coordinatedCleanup,
-    };
+    });
   } catch (error: unknown) {
     await coordinatedCleanup().catch(() => {});
     throw error;

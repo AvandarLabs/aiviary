@@ -568,19 +568,25 @@ uv run --offline --no-project --with harbor==0.30.0 python -B -m unittest discov
 summaries solely from persisted sanitized evidence (`campaign.json`,
 `resources.json`, `attempts.jsonl`) without contacting models or graders:
 
-- **Strict pair matching (`buildReport`, `normalizePairRows`):** Validates
-  campaign, resource, and attempt schemas, enforces `campaign.scheduleId` and
-  requires both calibrated arm `configId` pins in `resources` whenever attempts
-  are present (never bypassing `configId` checks when an arm is absent),
-  matches each `(pairId, attemptGroup)` on campaign, tier, task digest, round,
-  common contract, paired `fixtureOrInstructionHash`, `verifierHash`,
-  `taskBytes`, canonical `pairOrder` (`AB`/`BA` adjacency), and complete
-  execution/grade evidence (including actual Harbor verifier execution on outer
-  rows). Rejects duplicate arm rows, duplicate valid attempt groups (never
-  selecting best-of), foreign `campaignId` rows, and unscheduled `pairId` rows
-  even alongside 11 valid pairs. Infrastructure, pin, order, duplicate, or
-  missing-slot faults yield explicit `missingSlots`, `invalidGroups`,
-  `partialCounts`, safe `reasonCodes`, `complete: false`, and `exitCode: 1`.
+- **Strict pair matching and global chronology (`buildReport`,
+  `normalizePairRows`, `validateAttemptChronology`):** Validates campaign,
+  resource, and attempt schemas, enforces `campaign.scheduleId` and requires
+  both calibrated arm `configId` pins in `resources` whenever attempts are
+  present (never bypassing `configId` checks when an arm is absent), validates
+  a unique, contiguous 1-based global `actualOrder` chronological attempt
+  history across all rows against the allowed smoke, remaining-pair, and retry
+  sequence (rejecting duplicate ordinals, interleaved pairs, post-completion
+  retries, out-of-order retries, and skipped smoke pairs before reduction or L5
+  promotion), matches each `(pairId, attemptGroup)` on campaign, tier, task
+  digest, round, common contract, paired `fixtureOrInstructionHash`,
+  `verifierHash`, `taskBytes`, canonical `pairOrder` (`AB`/`BA` adjacency), and
+  complete execution/grade evidence (including actual Harbor verifier execution
+  on outer rows). Rejects duplicate arm rows, duplicate valid attempt groups
+  (never selecting best-of), foreign `campaignId` rows, and unscheduled
+  `pairId` rows even alongside 11 valid pairs. Infrastructure, pin, order,
+  duplicate, or missing-slot faults yield explicit `missingSlots`,
+  `invalidGroups`, `partialCounts`, safe `reasonCodes`, `complete: false`, and
+  `exitCode: 1`.
 - **Timed pass vs diagnostic outcome (`evaluateAttemptOutcome`):** Recomputes
   `timedPass` directly from `exitCode === 0`, `signal === null`,
   `terminalReason === "normal_stop"`, neither timeout flag,
@@ -618,26 +624,49 @@ summaries solely from persisted sanitized evidence (`campaign.json`,
 durable pair recovery, fault retention, isolated inner container lifecycle, and
 machine-wide lock enforcement:
 
-- **Pre-dispatch recovery and pin verification (`recoverCampaign`,
-  `inspectAndRecoverCampaign`):** Verifies `L1` staging, checks the machine-wide
-  lock (`assertMachineLockClearOrOwned`) without auto-deleting stale or foreign
-  locks, validates `verifyBaseline`, `schedule.v1.json`, `calibration.v1.json`,
-  `cleanInputHashes`, required `sourceHashes` (failing closed if omitted),
-  unique calibrated arm `configId` pins in `resources` (even with zero
-  attempts), and every persisted attempt's slot/budget/`configId` pins against
-  the repository, cleans owned leftover scratch under `<runtimeDir>/scratch`
-  (refusing symlinks or unowned directories and never removing retained
-  evidence in `out`), parses `pair-markers.json` via `parseJsonStrictSafe`
-  (never leaking raw keys/values), and atomically recovers complete pairs
-  (requiring `hasActualHarborVerifierExecution` on `SMOKE_OUTER_PAIR_ID`) into
+- **Pre-dispatch recovery, calibration verification, and global chronology
+  (`recoverCampaign`, `inspectAndRecoverCampaign`,
+  `verifyPersistedCalibration`):** Verifies `L1` staging, checks the
+  machine-wide lock (`assertMachineLockClearOrOwned`) without auto-deleting
+  stale or foreign locks, validates `verifyBaseline`, `schedule.v1.json`,
+  `calibration.v1.json`, `cleanInputHashes`, required `sourceHashes` (failing
+  closed if omitted), recomputes `campaign.calibrationId` from canonical
+  `resources.json` while verifying all 8 ordered calibration steps, their
+  `configId` pins, `orderedResources`, argv, `controlledEnv`, and signed deltas
+  against the sealed baseline manifest, checks unique calibrated arm `configId`
+  pins in `resources` (even with zero attempts), fails closed if any
+  unconfirmed process/container teardown ownership record (`teardownUncertain`)
+  remains in `<runtimeDir>/pair-markers.json`, cleans owned leftover scratch
+  under `<runtimeDir>/scratch` (refusing symlinks or unowned directories, never
+  removing retained evidence in `out`, and pruning `scratch_dir` ownership
+  records only after confirmed removal), settles any unfinished pre-dispatch
+  slot reservation in `pair-markers.json` into a sanitized `"interrupted"`
+  fault row in `attempts.jsonl`, validates every persisted attempt's
+  slot/budget/`configId` pins and global chronological execution sequence
+  (`validateAttemptChronology`) before reconciling pairs, parses
+  `pair-markers.json` via `parseJsonStrictSafe` (never leaking raw keys/values),
+  and atomically recovers complete pairs (requiring
+  `hasActualHarborVerifierExecution` on `SMOKE_OUTER_PAIR_ID`) into
   `<runtimeDir>/pair-markers.json`.
-- **No retry of scored failures; new attempt groups for invalid pairs:** Valid
-  completed pairs (including valid smoke losses) are never replayed. Any torn
-  pair (interrupted before arm 2) or faulted pair preserves its prior rows in
+- **Durable pre-dispatch reservations and confirmed ownership cleanup
+  (`executePairs`):** Before dispatching any model or native slot, durably
+  reserves the allocated `(pairId, attemptGroup, arm, actualOrder)` and active
+  scratch/container ownership metadata in `<runtimeDir>/pair-markers.json`,
+  then atomically settles each slot with a sanitized attempt row or typed fault
+  so throws or process interruptions between model completion and row
+  persistence never lose attempt history or silently reuse a group or ordinal.
+  Valid completed pairs (including valid smoke losses) are never replayed. Any
+  torn, interrupted, or faulted pair preserves its prior rows in
   `attempts.jsonl` and records its invalid group in `pair-markers.json`; after
   repair, rerunning executes both arms in canonical `pairOrder` (`AB` or `BA`)
-  under a brand-new `attemptGroup` with zero mixed-group pairs and zero best-of
-  selection.
+  under a brand-new `attemptGroup` and strictly advancing `actualOrder` with
+  zero mixed-group pairs and zero best-of selection. Scratch and Compose
+  container ownership records are removed only after cleanup is confirmed; on
+  cleanup failure, dispatch stops immediately, a safe fault code
+  (`process_error` for scratch, `stop_unconfirmed` for Compose/process) and
+  retry ownership metadata (`scratchName`, `composeProject`, `containerId`) are
+  retained in `pair-markers.json`, and the machine lease is kept whenever
+  process or container teardown remains uncertain.
 - **Shared lock, residency tracking, and inner Compose lifecycle
   (`executePairs`, `provisionInnerContainer`):** Requires `L1`, `L2`
   (`activeContext === 131072`, unique calibrated arm resources), and verified
@@ -777,11 +806,15 @@ pnpm magpie-eval report --out "$campaign" [--verbose]
 - **Offline replay (`report`):** Requires only the versioned repository sources
   and sanitized archive `$campaign` (zero model calls, zero native grader calls,
   zero sibling cache, zero `--inputs`). Verifies Task 9 arm hashes, schedule,
-  calibration, `cleanInputHashes`, `sourceHashes`, planned inner/outer commands,
-  and deterministic fresh scheduling without launching any slot, regenerates
-  `summary.json`, verifies exact byte-for-byte equality with any retained
-  `summary.json`, and exits `0` for a complete 11-pair campaign (including zero
-  wins) or `1` when incomplete or faulted.
+  calibration manifest, recomputed `campaign.calibrationId` and all 8 ordered
+  calibration steps/`configId` pins (`verifyPersistedCalibration`),
+  `cleanInputHashes`, `sourceHashes`, global chronological execution order
+  across all attempt rows (`validateAttemptChronology`), planned inner/outer
+  commands, and deterministic fresh scheduling without launching any slot,
+  regenerates `summary.json`, verifies exact byte-for-byte equality with any
+  retained `summary.json`, and exits `0` for a complete 11-pair campaign
+  (including zero wins) or `1` when incomplete or faulted (never promoting L5
+  on tampered calibration identity, resource steps, or chronology).
 
 ### Preparation recipes and verification status
 

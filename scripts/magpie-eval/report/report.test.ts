@@ -339,9 +339,10 @@ function _slotsForPair(pairId: string): [Slot, Slot] {
   return [matched[0]!, matched[1]!];
 }
 
-/** Builds the four-pair inner round-1 unit fixture (both, B only, neither, neither). */
+/** Builds the four-pair inner round-1 unit fixture (both, B only, neither, neither) plus required outer smoke pair. */
 function _buildFourPairUnitFixture(): Attempt[] {
   const pair1 = _slotsForPair("inner-r1-01-inclusive-date-filter");
+  const outerSmoke = _slotsForPair("outer-r1-01-constraints-scheduling");
   const pair2 = _slotsForPair("inner-r1-02-stable-dedupe");
   const pair3 = _slotsForPair("inner-r1-03-csv-quoted-fields");
   const pair4 = _slotsForPair("inner-r1-04-cli-exit-status");
@@ -361,6 +362,9 @@ function _buildFourPairUnitFixture(): Attempt[] {
       requestedCalls: 2,
       outputTokens: 400,
     }),
+    // Outer smoke (AB): required before remaining inner pairs in canonical schedule
+    _makeAttempt({ slot: outerSmoke[0], outcome: "fail", elapsedMs: 110 }),
+    _makeAttempt({ slot: outerSmoke[1], outcome: "fail", elapsedMs: 115 }),
     // Pair 2 (BA): B passes, A times out with reward 1 (diagnostic only!)
     _makeAttempt({ slot: pair2[0], outcome: "pass", elapsedMs: 120 }),
     _makeAttempt({ slot: pair2[1], outcome: "timeout_reward_1" }),
@@ -448,11 +452,11 @@ describe("paired report reducer and clustered bootstrap", () => {
       }),
     ).toEqual([]);
 
-    // Partial fixture (4 of 11 pairs) reports missing slots and nonzero status.
+    // Partial fixture (5 of 11 pairs: 4 inner + outer smoke) reports missing slots and nonzero status.
     expect(summary.complete).toBe(false);
     expect(summary.exitCode).toBe(1);
-    expect(summary.completedPairs).toBe(4);
-    expect(summary.missingSlots.length).toBe(14);
+    expect(summary.completedPairs).toBe(5);
+    expect(summary.missingSlots.length).toBe(12);
   });
 
   it("handles all losses, zero common solves, and zero A mean cleanly", () => {
@@ -611,7 +615,7 @@ describe("paired report reducer and clustered bootstrap", () => {
     const campaign = _makeCampaign();
     const resources = _makeResources();
     const pair1 = _slotsForPair("inner-r1-01-inclusive-date-filter");
-    const pair2 = _slotsForPair("inner-r1-02-stable-dedupe");
+    const outerSmoke = _slotsForPair("outer-r1-01-constraints-scheduling");
 
     // 1. Mismatched paired input hash between A and B.
     const mismatchHashSummary = buildReport({
@@ -705,7 +709,7 @@ describe("paired report reducer and clustered bootstrap", () => {
           actualOrder: 3,
         }),
         _makeAttempt({
-          slot: pair2[0],
+          slot: outerSmoke[0],
           outcome: "interrupted_incomplete",
           attemptGroup: 1,
           actualOrder: 4,
@@ -882,5 +886,144 @@ describe("paired report reducer and clustered bootstrap", () => {
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
+  });
+
+  it("rejects duplicate ordinals (all 1 or 2), interleaved pairs, out-of-order retries, and out-of-sequence smoke before reduction (I16)", () => {
+    const campaign = _makeCampaign();
+    const resources = _makeResources();
+    const pair1 = _slotsForPair("inner-r1-01-inclusive-date-filter");
+    const pair2 = _slotsForPair("outer-r1-01-constraints-scheduling");
+    const pair3 = _slotsForPair("inner-r1-02-stable-dedupe");
+
+    // 1. Codex exploit: replace every actualOrder with 1 or 2 keeping within-pair AB/BA order.
+    const dupOrdinalFull = _buildFullCampaignAttempts((slot) => {
+      const firstArm = slot.pairOrder === "AB" ? "bare-pi" : "magpie-legacy";
+      return {
+        outcome: "pass",
+        actualOrder: slot.arm === firstArm ? 1 : 2,
+      };
+    });
+    const dupOrdinalSummary = buildReport({
+      campaign,
+      resources,
+      attempts: dupOrdinalFull,
+    });
+    expect(dupOrdinalSummary.complete).toBe(false);
+    expect(dupOrdinalSummary.exitCode).toBe(1);
+    expect(dupOrdinalSummary.status).toBe("fault");
+    expect(dupOrdinalSummary.completedPairs).toBe(0);
+    expect(dupOrdinalSummary.reasonCodes).toContain("pin_mismatch");
+    expect(bootstrap(dupOrdinalFull)).toEqual([]);
+
+    // 2. Interleaved pairs (pair1 arm 1, pair2 arm 1, pair1 arm 2, pair2 arm 2).
+    const interleaved = [
+      _makeAttempt({ slot: pair1[0], outcome: "pass", actualOrder: 1 }),
+      _makeAttempt({ slot: pair2[0], outcome: "pass", actualOrder: 2 }),
+      _makeAttempt({ slot: pair1[1], outcome: "pass", actualOrder: 3 }),
+      _makeAttempt({ slot: pair2[1], outcome: "pass", actualOrder: 4 }),
+    ];
+    const interleavedSummary = buildReport({
+      campaign,
+      resources,
+      attempts: interleaved,
+    });
+    expect(interleavedSummary.complete).toBe(false);
+    expect(interleavedSummary.exitCode).toBe(1);
+    expect(interleavedSummary.status).toBe("fault");
+    expect(interleavedSummary.completedPairs).toBe(0);
+    expect(interleavedSummary.reasonCodes).toContain("pin_mismatch");
+
+    // 3. Out-of-order retry: group 2 precedes group 1.
+    const reversedRetry = [
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 1,
+      }),
+      _makeAttempt({
+        slot: pair1[1],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 2,
+      }),
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "interrupted_incomplete",
+        attemptGroup: 1,
+        actualOrder: 3,
+      }),
+    ];
+    const reversedRetrySummary = buildReport({
+      campaign,
+      resources,
+      attempts: reversedRetry,
+    });
+    expect(reversedRetrySummary.complete).toBe(false);
+    expect(reversedRetrySummary.exitCode).toBe(1);
+    expect(reversedRetrySummary.completedPairs).toBe(0);
+    expect(reversedRetrySummary.reasonCodes).toContain("pin_mismatch");
+
+    // 4. Out-of-order retry across pairs: pair1 torn -> pair2 runs -> pair1 retried later.
+    const lateRetry = [
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "interrupted_incomplete",
+        attemptGroup: 1,
+        actualOrder: 1,
+      }),
+      _makeAttempt({ slot: pair2[0], outcome: "pass", actualOrder: 2 }),
+      _makeAttempt({ slot: pair2[1], outcome: "pass", actualOrder: 3 }),
+      _makeAttempt({
+        slot: pair1[0],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 4,
+      }),
+      _makeAttempt({
+        slot: pair1[1],
+        outcome: "pass",
+        attemptGroup: 2,
+        actualOrder: 5,
+      }),
+    ];
+    const lateRetrySummary = buildReport({
+      campaign,
+      resources,
+      attempts: lateRetry,
+    });
+    expect(lateRetrySummary.complete).toBe(false);
+    expect(lateRetrySummary.exitCode).toBe(1);
+    expect(lateRetrySummary.completedPairs).toBe(0);
+    expect(lateRetrySummary.reasonCodes).toContain("pin_mismatch");
+
+    // 5. Outer smoke before inner smoke AND remaining pair before outer smoke.
+    const swappedSmoke = [
+      _makeAttempt({ slot: pair2[0], outcome: "pass", actualOrder: 1 }),
+      _makeAttempt({ slot: pair2[1], outcome: "pass", actualOrder: 2 }),
+      _makeAttempt({ slot: pair1[0], outcome: "pass", actualOrder: 3 }),
+      _makeAttempt({ slot: pair1[1], outcome: "pass", actualOrder: 4 }),
+    ];
+    const swappedSmokeSummary = buildReport({
+      campaign,
+      resources,
+      attempts: swappedSmoke,
+    });
+    expect(swappedSmokeSummary.completedPairs).toBe(0);
+    expect(swappedSmokeSummary.reasonCodes).toContain("pin_mismatch");
+
+    const skippedOuterSmoke = [
+      _makeAttempt({ slot: pair1[0], outcome: "pass", actualOrder: 1 }),
+      _makeAttempt({ slot: pair1[1], outcome: "pass", actualOrder: 2 }),
+      _makeAttempt({ slot: pair3[0], outcome: "pass", actualOrder: 3 }),
+      _makeAttempt({ slot: pair3[1], outcome: "pass", actualOrder: 4 }),
+    ];
+    const skippedOuterSummary = buildReport({
+      campaign,
+      resources,
+      attempts: skippedOuterSmoke,
+    });
+    expect(skippedOuterSummary.completedPairs).toBe(0);
+    expect(skippedOuterSummary.reasonCodes).toContain("pin_mismatch");
   });
 });

@@ -14,7 +14,12 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { Arm } from "../barePi/barePi.ts";
 import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
-import { loadCalibrationManifest } from "../calibration/calibration.ts";
+import {
+  loadCalibrationManifest,
+  loadStoredCalibrationManifestForBaseline,
+  verifyPersistedCalibration,
+} from "../calibration/calibration.ts";
+import type { CalibrationManifest } from "../calibration/calibration.ts";
 import {
   assertSafeEvidencePath,
   cleanupOwnedScratch,
@@ -23,7 +28,12 @@ import {
   readEvidence,
   saveEvidence,
 } from "../evidence/evidence.ts";
-import { RUN_ID_SCHEMA } from "../evidence/schemas.ts";
+import {
+  ATTEMPT_SCHEMA,
+  EVIDENCE_SCHEMA_VERSION,
+  REASON_CODE_SCHEMA,
+  RUN_ID_SCHEMA,
+} from "../evidence/schemas.ts";
 import type {
   Attempt,
   Campaign,
@@ -31,10 +41,19 @@ import type {
   Resource,
 } from "../evidence/schemas.ts";
 import { hashDirectoryTree } from "../fixtures/fixtures.ts";
-import { normalizePairRows } from "../report/bootstrap.ts";
+import {
+  isCompleteMeasuredRow,
+  normalizePairRows,
+  validateAttemptChronology,
+} from "../report/bootstrap.ts";
 import { buildReport } from "../report/report.ts";
 import type { Summary } from "../report/report.ts";
-import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
+import {
+  ARM_SCHEMA,
+  buildSchedule,
+  loadScheduleManifest,
+  SLOT_SCHEMA,
+} from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
 import { DEFAULT_MACHINE_LOCK_PATH } from "../supervisor/supervisor.ts";
 import type { MachineLockHandle } from "../supervisor/supervisor.ts";
@@ -62,12 +81,44 @@ const EXCLUSIVE_WRITE_FLAGS =
   (constants.O_NOFOLLOW ?? 0);
 
 const SHA256_SCHEMA = z.string().regex(/^[0-9a-f]{64}$/);
+const SAFE_RESOURCE_TOKEN_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const UTC_ISO_SCHEMA = z
+  .string()
+  .regex(
+    /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{3})?Z$/,
+  );
 
 const LOCK_PAYLOAD_SCHEMA = z.strictObject({
   pid: z.number().int().positive(),
   runId: RUN_ID_SCHEMA,
   token: z.string().regex(/^[0-9a-f]{32}$/),
   acquiredAtUtc: z.string().min(1),
+});
+
+const SLOT_RESERVATION_SCHEMA = z.strictObject({
+  pairId: SLOT_SCHEMA.shape.pairId,
+  arm: ARM_SCHEMA,
+  attemptGroup: z.number().int().min(1).max(1000),
+  actualOrder: z.number().int().min(1).max(1000),
+  configId: SHA256_SCHEMA,
+  reservedAtUtc: UTC_ISO_SCHEMA,
+  status: z.enum(["reserved", "settled", "faulted"]),
+  faultCode: REASON_CODE_SCHEMA.optional(),
+});
+
+const OWNERSHIP_RECORD_SCHEMA = z.strictObject({
+  id: z.string().regex(SAFE_RESOURCE_TOKEN_RE),
+  kind: z.enum(["scratch_dir", "compose_stack", "native_process"]),
+  pairId: SLOT_SCHEMA.shape.pairId,
+  arm: ARM_SCHEMA,
+  attemptGroup: z.number().int().min(1).max(1000),
+  actualOrder: z.number().int().min(1).max(1000),
+  status: z.enum(["active", "cleanup_failed"]),
+  faultCode: REASON_CODE_SCHEMA.optional(),
+  scratchName: z.string().regex(SAFE_RESOURCE_TOKEN_RE).optional(),
+  composeProject: z.string().regex(SAFE_RESOURCE_TOKEN_RE).optional(),
+  containerId: z.string().regex(SAFE_RESOURCE_TOKEN_RE).optional(),
+  teardownUncertain: z.boolean(),
 });
 
 const PAIR_MARKERS_SCHEMA = z.strictObject({
@@ -84,13 +135,30 @@ const PAIR_MARKERS_SCHEMA = z.strictObject({
     z.string().min(1),
     z.array(z.number().int().min(1).max(1000)).max(256),
   ),
+  slotReservations: z.array(SLOT_RESERVATION_SCHEMA).max(1000).optional(),
+  ownershipRecords: z.array(OWNERSHIP_RECORD_SCHEMA).max(256).optional(),
 });
 
 /** Per-campaign source SHA-256 hashes (separate from immutable arm hashes). */
 export type CampaignSourceHashes = NonNullable<Campaign["sourceHashes"]>;
 
+/** Durable pre-dispatch slot reservation entry stored in `pair-markers.json`. */
+export type SlotReservation = z.infer<typeof SLOT_RESERVATION_SCHEMA>;
+
+/** Durable scratch/container ownership record retained until cleanup confirms. */
+export type OwnershipRecord = z.infer<typeof OWNERSHIP_RECORD_SCHEMA>;
+
 /** Durable atomic pair completion and invalid-group marker file format. */
 export type PairMarkersFile = z.infer<typeof PAIR_MARKERS_SCHEMA>;
+
+/** Options for constructing a sanitized typed-fault `Attempt` from a reservation. */
+export type BuildFaultAttemptOptions = {
+  campaignId: string;
+  slot: Readonly<Slot>;
+  reservation: Readonly<SlotReservation>;
+  resources: readonly Resource[];
+  faultCode: ReasonCode;
+};
 
 /** Options accepted by `recoverCampaign` and `inspectAndRecoverCampaign`. */
 export type RecoverCampaignOptions = {
@@ -107,6 +175,8 @@ export type RecoverySnapshot = {
   attempts: Attempt[];
   completedPairGroups: Map<string, number>;
   invalidGroupsByPair: Map<string, number[]>;
+  slotReservations: SlotReservation[];
+  ownershipRecords: OwnershipRecord[];
   summary: Summary;
   runtimeDir: string;
   canonicalOut: string;
@@ -305,6 +375,18 @@ export async function computeCampaignSourceHashes(
   };
 }
 
+/** Resolves verified `CalibrationManifest` using default or injected baseline check. */
+async function _resolveVerifiedCalibrationManifest(
+  realRoot: string,
+  verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>,
+): Promise<CalibrationManifest> {
+  if (verifyRepoBaseline === undefined) {
+    return loadCalibrationManifest(realRoot);
+  }
+  const baseline = await verifyRepoBaseline(realRoot);
+  return loadStoredCalibrationManifestForBaseline(realRoot, baseline.commonId);
+}
+
 /**
  * Verifies baseline, schedule, calibration, `cleanInputHashes`, and required
  * `sourceHashes` against current repo state without silently resealing.
@@ -313,16 +395,16 @@ export async function computeCampaignSourceHashes(
  * @param repoRoot Optional repository root path.
  * @param verifyRepoBaseline Optional baseline/calibration verifier
  *   (defaults to `loadCalibrationManifest`).
+ * @returns Verified `CalibrationManifest` for downstream step/hash checks.
  */
 export async function assertCampaignPinsUnchanged(
   campaign: Readonly<Campaign>,
   repoRoot = DEFAULT_REPO_ROOT,
   verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>,
-): Promise<void> {
+): Promise<CalibrationManifest> {
   const realRoot = await realpath(repoRoot);
-  const checkBaseline = verifyRepoBaseline ?? loadCalibrationManifest;
   const [calibration, cleanHashes, sourceHashes] = await Promise.all([
-    checkBaseline(realRoot),
+    _resolveVerifiedCalibrationManifest(realRoot, verifyRepoBaseline),
     computeCampaignCleanInputHashes(realRoot),
     computeCampaignSourceHashes(realRoot),
   ]);
@@ -357,6 +439,7 @@ export async function assertCampaignPinsUnchanged(
       "Campaign sourceHashes pin drift detected; changed schedule, calibration, reducer, schema, template, or adapter requires a new campaign.",
     );
   }
+  return calibration;
 }
 
 /** Reads a regular lock payload, throwing actionable stale-lock errors. */
@@ -761,10 +844,292 @@ function _recordInvalidGroup(
   invalidGroupsByPair.set(pairId, updatedGroups);
 }
 
+/** Builds a sanitized typed-fault `Execution` block for an unsettled slot. */
+function _buildUnsettledFaultExecution(
+  faultCode: ReasonCode,
+): Attempt["execution"] {
+  const reason =
+    faultCode === "interrupted"
+      ? ("process_killed" as const)
+      : ("unobserved" as const);
+  const unk = { status: "unknown" as const, reason };
+  return {
+    exitCode: null,
+    signal: null,
+    supervisorTimeout: false,
+    nativeTimeout: false,
+    terminalReason: faultCode === "interrupted" ? "unknown" : "launch_error",
+    turns: unk,
+    requestedCalls: unk,
+    callStarts: unk,
+    callFailures: unk,
+    errors: unk,
+    guardEvents: unk,
+    editEvents: unk,
+    compactionEvents: unk,
+    requests: unk,
+    firstPromptTokens: unk,
+    inputTokens: unk,
+    cacheReadTokens: unk,
+    cacheWriteTokens: unk,
+    outputTokens: unk,
+    interruptedRequests: unk,
+    drainedRequests: unk,
+    deliveredBytes: unk,
+    counterSource: "none",
+    coverage: "missing",
+  };
+}
+
+/** Builds a sanitized typed-fault `Grade` block for an unsettled slot. */
+function _buildUnsettledFaultGrade(faultCode: ReasonCode): Attempt["grade"] {
+  const unk = { status: "unknown" as const, reason: "unobserved" as const };
+  return {
+    nativeRunId: null,
+    nativeGradeOrTrialId: null,
+    collected: unk,
+    passed: unk,
+    failed: unk,
+    verifierStatus: "missing",
+    outcome: "fault",
+    reward: null,
+    timedPass: false,
+    successAfterTimeout: false,
+    complete: false,
+    reasonCodes: [faultCode],
+  };
+}
+
+/**
+ * Constructs a schema-validated sanitized fault `Attempt` row for a durably
+ * reserved slot that threw or was interrupted before normal row persistence.
+ *
+ * @param options Campaign ID, scheduled slot, durable reservation, resources, fault code.
+ * @returns Validated invalidated `Attempt` preserving group and global ordinal.
+ */
+export function buildFaultAttemptFromReservation(
+  options: Readonly<BuildFaultAttemptOptions>,
+): Attempt {
+  const { campaignId, slot, reservation, resources, faultCode } = options;
+  const targetLabel = slot.arm === "bare-pi" ? "bare" : "addendum";
+  const matched = resources.find((item) => {
+    return item.arm === slot.arm && item.calibrationLabel === targetLabel;
+  });
+  const unk = { status: "unknown" as const, reason: "unobserved" as const };
+  return ATTEMPT_SCHEMA.parse({
+    schemaVersion: EVIDENCE_SCHEMA_VERSION,
+    campaignId,
+    slot,
+    attemptGroup: reservation.attemptGroup,
+    valid: false,
+    invalidationReasons: [faultCode],
+    fixtureOrInstructionHash: slot.digest,
+    verifierHash: slot.digest,
+    configId: reservation.configId,
+    actualOrder: reservation.actualOrder,
+    warmState: "unknown",
+    reloaded: false,
+    startedAtUtc: reservation.reservedAtUtc,
+    elapsedMs: 0,
+    terminationLatencyMs: unk,
+    taskBytes: 1,
+    firstRequestFingerprints: unk,
+    pairedOverheadInputs: {
+      calibrationStepBytes:
+        matched !== undefined
+          ? {
+              status: "observed" as const,
+              value: matched.resourceByteCounts.totalBytes,
+            }
+          : unk,
+      firstPromptTokens: unk,
+      taskBytes: 1,
+    },
+    execution: _buildUnsettledFaultExecution(faultCode),
+    grade: _buildUnsettledFaultGrade(faultCode),
+  });
+}
+
+type SettleUnfinishedReservationsOptions = {
+  canonicalOut: string;
+  campaign: Readonly<Campaign>;
+  resources: readonly Resource[];
+  attempts: readonly Attempt[];
+  expectedSlots: readonly Slot[];
+  existingMarkers?: Readonly<PairMarkersFile>;
+};
+
+/** Finds an existing row matching a reservation's ordinal and verifies identity. */
+function _findMatchingAttemptForReservation(
+  attempts: readonly Attempt[],
+  reservation: Readonly<SlotReservation>,
+): Attempt | undefined {
+  const byOrder = attempts.find((row) => {
+    return row.actualOrder === reservation.actualOrder;
+  });
+  if (byOrder === undefined) {
+    return undefined;
+  }
+  if (
+    byOrder.slot.pairId !== reservation.pairId ||
+    byOrder.slot.arm !== reservation.arm ||
+    byOrder.attemptGroup !== reservation.attemptGroup
+  ) {
+    throw new Error(
+      `Reservation at actualOrder ${reservation.actualOrder} conflicts with persisted attempt row.`,
+    );
+  }
+  return byOrder;
+}
+
+/** Settles one durable reservation entry during recovery, persisting fault row if missing. */
+async function _settleOneRecoveredReservation(options: {
+  reservation: Readonly<SlotReservation>;
+  canonicalOut: string;
+  campaign: Readonly<Campaign>;
+  resources: readonly Resource[];
+  attempts: Attempt[];
+  slotByKey: ReadonlyMap<string, Slot>;
+  armConfigs: Readonly<Partial<Record<Arm, string>>>;
+}): Promise<SlotReservation> {
+  const { reservation, slotByKey, armConfigs, attempts } = options;
+  const slot = slotByKey.get(`${reservation.pairId}::${reservation.arm}`);
+  const expectedConfig = armConfigs[reservation.arm];
+  if (slot === undefined || expectedConfig !== reservation.configId) {
+    throw new Error(
+      `Persisted slot reservation pin mismatch for ${reservation.pairId}.`,
+    );
+  }
+  const matched = _findMatchingAttemptForReservation(attempts, reservation);
+  if (reservation.status !== "reserved") {
+    return { ...reservation };
+  }
+  if (matched !== undefined) {
+    const complete = isCompleteMeasuredRow(matched);
+    return {
+      ...reservation,
+      status: complete ? "settled" : "faulted",
+      ...(complete ? {} : { faultCode: extractSafeAttemptFaults(matched)[0] }),
+    };
+  }
+  const faultRow = buildFaultAttemptFromReservation({
+    campaignId: options.campaign.runId,
+    slot,
+    reservation,
+    resources: options.resources,
+    faultCode: "interrupted",
+  });
+  await saveEvidence({
+    out: options.canonicalOut,
+    kind: "attempt",
+    value: faultRow,
+  });
+  attempts.push(faultRow);
+  return { ...reservation, status: "faulted", faultCode: "interrupted" };
+}
+
+/** Retains and settles any unfinished pre-dispatch reservations on recovery. */
+async function _settleUnfinishedReservations(
+  options: Readonly<SettleUnfinishedReservationsOptions>,
+): Promise<{ attempts: Attempt[]; slotReservations: SlotReservation[] }> {
+  const rawReservations = options.existingMarkers?.slotReservations ?? [];
+  const attempts = [...options.attempts];
+  if (rawReservations.length === 0) {
+    return { attempts, slotReservations: [] };
+  }
+  const armConfigs = resolveExpectedArmConfigs(options.resources);
+  const slotByKey = new Map<string, Slot>(
+    options.expectedSlots.map((slot) => {
+      return [`${slot.pairId}::${slot.arm}`, slot] as const;
+    }),
+  );
+  const settledReservations = await rawReservations.reduce<
+    Promise<SlotReservation[]>
+  >(async (previousPromise, reservation) => {
+    const acc = await previousPromise;
+    const updated = await _settleOneRecoveredReservation({
+      reservation,
+      canonicalOut: options.canonicalOut,
+      campaign: options.campaign,
+      resources: options.resources,
+      attempts,
+      slotByKey,
+      armConfigs,
+    });
+    return [...acc, updated];
+  }, Promise.resolve([]));
+  return { attempts, slotReservations: settledReservations };
+}
+
+/** Fails closed when an unconfirmed process/container teardown record remains. */
+function _assertNoUncertainTeardownOwnership(
+  existingMarkers: Readonly<PairMarkersFile> | undefined,
+): void {
+  const uncertain = (existingMarkers?.ownershipRecords ?? []).find((record) => {
+    return record.teardownUncertain;
+  });
+  if (uncertain !== undefined) {
+    const resourceLabel = uncertain.composeProject ?? uncertain.id;
+    throw new Error(
+      `Unconfirmed teardown [${uncertain.faultCode ?? "stop_unconfirmed"}] retained for ${uncertain.kind} (${resourceLabel}) on ${uncertain.pairId}; confirm container/process shutdown before resuming.`,
+    );
+  }
+}
+
+/** Drops scratch ownership records only after confirming removal on disk. */
+async function _reconcileScratchOwnershipRecords(
+  runtimeDir: string,
+  records: readonly OwnershipRecord[],
+): Promise<OwnershipRecord[]> {
+  const remaining = await Promise.all(
+    records.map(async (record) => {
+      if (record.kind !== "scratch_dir" || record.scratchName === undefined) {
+        return record;
+      }
+      const target = join(runtimeDir, "scratch", record.scratchName);
+      const exists = await lstat(target)
+        .then(() => {
+          return true;
+        })
+        .catch((error: unknown) => {
+          return _errorCode(error) === "ENOENT" ? false : Promise.reject(error);
+        });
+      return exists ? record : undefined;
+    }),
+  );
+  return remaining.filter((entry): entry is OwnershipRecord => {
+    return entry !== undefined;
+  });
+}
+
+/** Assembles the next durable `PairMarkersFile` payload. */
+function _buildNextPairMarkers(options: {
+  runId: string;
+  completedPairs: PairMarkersFile["completedPairs"];
+  invalidGroupsByPair: ReadonlyMap<string, number[]>;
+  slotReservations: readonly SlotReservation[];
+  ownershipRecords: readonly OwnershipRecord[];
+}): PairMarkersFile {
+  return {
+    schemaVersion: 1,
+    runId: options.runId,
+    completedPairs: options.completedPairs,
+    invalidGroups: Object.fromEntries(options.invalidGroupsByPair.entries()),
+    ...(options.slotReservations.length > 0
+      ? { slotReservations: [...options.slotReservations] }
+      : {}),
+    ...(options.ownershipRecords.length > 0
+      ? { ownershipRecords: [...options.ownershipRecords] }
+      : {}),
+  };
+}
+
 /** Groups persisted attempts and reconciles valid vs invalid groups. */
 function _reconcileAttemptGroups(options: {
   runId: string;
   attempts: readonly Attempt[];
+  slotReservations: readonly SlotReservation[];
+  ownershipRecords: readonly OwnershipRecord[];
   existingMarkers?: Readonly<PairMarkersFile>;
 }): RecoveredGroupMaps {
   const grouped = _groupAttemptsByPairAndGroup(options.attempts);
@@ -796,12 +1161,13 @@ function _reconcileAttemptGroups(options: {
     completedPairGroups,
     completedRowsByPair,
     invalidGroupsByPair,
-    nextMarkers: {
-      schemaVersion: 1,
+    nextMarkers: _buildNextPairMarkers({
       runId: options.runId,
       completedPairs: completedMarkers,
-      invalidGroups: Object.fromEntries(invalidGroupsByPair.entries()),
-    },
+      invalidGroupsByPair,
+      slotReservations: options.slotReservations,
+      ownershipRecords: options.ownershipRecords,
+    }),
   };
 }
 
@@ -850,8 +1216,10 @@ type PersistRecoveryOptions = {
 async function _persistRecoveryUpdates(
   options: Readonly<PersistRecoveryOptions>,
 ): Promise<{ campaign: Campaign; summary: Summary }> {
+  const hasMarkerState =
+    options.attempts.length > 0 || options.existingMarkers !== undefined;
   const markersChanged =
-    options.attempts.length > 0 &&
+    hasMarkerState &&
     canonicalizeJson(options.reconciled.nextMarkers) !==
       canonicalizeJson(options.existingMarkers ?? null);
   if (markersChanged) {
@@ -866,7 +1234,7 @@ async function _persistRecoveryUpdates(
     attempts: options.attempts,
     root: options.repoRoot,
   });
-  if (markersChanged) {
+  if (markersChanged && options.attempts.length > 0) {
     await saveEvidence({
       out: options.canonicalOut,
       kind: "summary",
@@ -888,6 +1256,33 @@ async function _persistRecoveryUpdates(
   return { campaign: updated, summary };
 }
 
+/** Checks runtime ownership state and cleans confirmed owned scratch dirs. */
+async function _recoverRuntimeOwnership(options: {
+  canonicalOut: string;
+  runId: string;
+}): Promise<{
+  runtimeDir: string;
+  existingMarkers?: PairMarkersFile;
+  ownershipRecords: OwnershipRecord[];
+}> {
+  const runtimeDir = resolveSiblingRuntimeDir(options.canonicalOut);
+  const existingMarkers = await _readOptionalPairMarkers(
+    runtimeDir,
+    options.runId,
+  );
+  _assertNoUncertainTeardownOwnership(existingMarkers);
+  await cleanupOwnedScratchTree({
+    runtimeDir,
+    runId: options.runId,
+    out: options.canonicalOut,
+  });
+  const ownershipRecords = await _reconcileScratchOwnershipRecords(
+    runtimeDir,
+    existingMarkers?.ownershipRecords ?? [],
+  );
+  return { runtimeDir, existingMarkers, ownershipRecords };
+}
+
 /** Loads campaign evidence, verifies lock/pins, and cleans owned scratch. */
 async function _loadValidatedCampaignForRecovery(
   out: string,
@@ -899,6 +1294,8 @@ async function _loadValidatedCampaignForRecovery(
   campaign: Campaign;
   resources: Resource[];
   attempts: Attempt[];
+  existingMarkers?: PairMarkersFile;
+  ownershipRecords: OwnershipRecord[];
 }> {
   const { canonical: canonicalOut, exists } = await assertSafeEvidencePath(
     out,
@@ -912,18 +1309,48 @@ async function _loadValidatedCampaignForRecovery(
   if (campaign.gates.L1 !== "passed") {
     throw new Error("Missing gate L1 (stage); run stage before recovery.");
   }
-  await assertCampaignPinsUnchanged(
+  const manifest = await assertCampaignPinsUnchanged(
     campaign,
     repoRoot,
     options.verifyRepoBaseline,
   );
-  const runtimeDir = resolveSiblingRuntimeDir(canonicalOut);
-  await cleanupOwnedScratchTree({
-    runtimeDir,
+  if (attempts.length > 0 && campaign.gates.L2 !== "passed") {
+    throw new Error(
+      "Persisted attempts require passed gate L2 (calibrate) before recovery.",
+    );
+  }
+  verifyPersistedCalibration({ campaign, resources, manifest });
+  const runtime = await _recoverRuntimeOwnership({
+    canonicalOut,
     runId: campaign.runId,
-    out: canonicalOut,
   });
-  return { canonicalOut, runtimeDir, campaign, resources, attempts };
+  return { canonicalOut, ...runtime, campaign, resources, attempts };
+}
+
+/** Validates pins and global chronological order across settled attempts. */
+function _assertSettledAttemptsValid(options: {
+  attempts: readonly Attempt[];
+  campaign: Readonly<Campaign>;
+  resources: readonly Resource[];
+  expectedSlots: readonly Slot[];
+  repoRoot: string;
+}): void {
+  const schedule = loadScheduleManifest(options.repoRoot);
+  _assertPersistedAttemptPins({
+    attempts: options.attempts,
+    campaign: options.campaign,
+    resources: options.resources,
+    expectedSlots: options.expectedSlots,
+  });
+  const chronology = validateAttemptChronology({
+    attempts: options.attempts,
+    schedulePairs: schedule.pairs,
+  });
+  if (!chronology.ok) {
+    throw new Error(
+      `Campaign chronological execution order invalid: ${chronology.reason}`,
+    );
+  }
 }
 
 /**
@@ -948,33 +1375,43 @@ export async function inspectAndRecoverCampaign(
   const expectedSlots = buildSchedule(loaded.campaign.contractId, {
     root: repoRoot,
   });
-  _assertPersistedAttemptPins({
+  const settled = await _settleUnfinishedReservations({
+    canonicalOut: loaded.canonicalOut,
+    campaign: loaded.campaign,
+    resources: loaded.resources,
     attempts: loaded.attempts,
+    expectedSlots,
+    existingMarkers: loaded.existingMarkers,
+  });
+  _assertSettledAttemptsValid({
+    attempts: settled.attempts,
     campaign: loaded.campaign,
     resources: loaded.resources,
     expectedSlots,
+    repoRoot,
   });
-  const existingMarkers = await _readOptionalPairMarkers(
-    loaded.runtimeDir,
-    loaded.campaign.runId,
-  );
   const reconciled = _reconcileAttemptGroups({
     runId: loaded.campaign.runId,
-    attempts: loaded.attempts,
-    existingMarkers,
+    attempts: settled.attempts,
+    slotReservations: settled.slotReservations,
+    ownershipRecords: loaded.ownershipRecords,
+    existingMarkers: loaded.existingMarkers,
   });
   const persisted = await _persistRecoveryUpdates({
     ...loaded,
-    existingMarkers,
+    attempts: settled.attempts,
+    existingMarkers: loaded.existingMarkers,
     reconciled,
     repoRoot,
   });
   return {
     campaign: persisted.campaign,
     resources: loaded.resources,
-    attempts: loaded.attempts,
+    attempts: settled.attempts,
     completedPairGroups: reconciled.completedPairGroups,
     invalidGroupsByPair: reconciled.invalidGroupsByPair,
+    slotReservations: settled.slotReservations,
+    ownershipRecords: loaded.ownershipRecords,
     summary: persisted.summary,
     runtimeDir: loaded.runtimeDir,
     canonicalOut: loaded.canonicalOut,

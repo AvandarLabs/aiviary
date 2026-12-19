@@ -39,12 +39,14 @@ import {
   buildPairedOverheadInputs,
   calibrate,
   CALIBRATION_NEUTRAL_INPUT,
+  computeCalibrationId,
   EXPECTED_ACTIVE_CONTEXT,
   EXPECTED_MODEL_DIGEST,
   loadCalibrationManifest,
   reconcileCalibrationSeries,
   runLiveL2Controls,
   verifyL2Controls,
+  verifyPersistedCalibration,
 } from "./calibration.ts";
 import { verifyObserveLogLocalRoutes } from "./l2Controls.ts";
 import type {
@@ -1554,4 +1556,111 @@ describe("ordered prompt and tool overhead calibration", () => {
       await rm(fakeRoot, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("verifies persisted calibration hash, ordered steps, configIds, controlledEnv, and deltas (I15)", async () => {
+    const manifest = await loadCalibrationManifest(REPO_ROOT);
+    const tokenCounts = [20, 20, 20, 21, 20, 21, 25, 30];
+    const obs = _buildObservations(tokenCounts);
+    const reconciled = reconcileCalibrationSeries({
+      manifest,
+      steps: obs.steps,
+      unmodifiedLegacy: obs.unmodifiedLegacy,
+      root: REPO_ROOT,
+    });
+    const validCampaign: Campaign = {
+      ..._makeCampaign(manifest.commonId),
+      calibrationId: reconciled.calibrationId,
+      activeContext: EXPECTED_ACTIVE_CONTEXT,
+      gates: {
+        L1: "passed",
+        L2: "passed",
+        L3: "pending",
+        L4: "pending",
+        L5: "pending",
+      },
+    };
+
+    expect(() => {
+      verifyPersistedCalibration({
+        campaign: validCampaign,
+        resources: reconciled.resources,
+        manifest,
+      });
+    }).not.toThrow();
+
+    // 1. Tampered calibrationId (64 zeroes).
+    expect(() => {
+      verifyPersistedCalibration({
+        campaign: { ...validCampaign, calibrationId: "0".repeat(64) },
+        resources: reconciled.resources,
+        manifest,
+      });
+    }).toThrow(/calibration id mismatch/i);
+
+    // 2. Swapped calibration steps even with recomputed calibrationId.
+    const swapped = [...reconciled.resources];
+    swapped[1] = reconciled.resources[2]!;
+    swapped[2] = reconciled.resources[1]!;
+    expect(() => {
+      verifyPersistedCalibration({
+        campaign: {
+          ...validCampaign,
+          calibrationId: computeCalibrationId(swapped),
+        },
+        resources: swapped,
+        manifest,
+      });
+    }).toThrow(/step|order|mismatch/i);
+
+    // 3. Missing calibration step even with recomputed calibrationId.
+    const truncated = reconciled.resources.slice(0, 7);
+    expect(() => {
+      verifyPersistedCalibration({
+        campaign: {
+          ...validCampaign,
+          calibrationId: computeCalibrationId(truncated),
+        },
+        resources: truncated,
+        manifest,
+      });
+    }).toThrow(/count mismatch/i);
+
+    // 4. Tampered step configId even with recomputed calibrationId.
+    const badConfig = reconciled.resources.map((item, idx) => {
+      return idx === 4 ? { ...item, configId: "f".repeat(64) } : item;
+    });
+    expect(() => {
+      verifyPersistedCalibration({
+        campaign: {
+          ...validCampaign,
+          calibrationId: computeCalibrationId(badConfig),
+        },
+        resources: badConfig,
+        manifest,
+      });
+    }).toThrow(/configId/i);
+
+    // 5. Tampered signedCalibrationDeltas even with recomputed calibrationId.
+    const badDelta = reconciled.resources.map((item, idx) => {
+      return idx === 7
+        ? {
+            ...item,
+            signedCalibrationDeltas: {
+              ...item.signedCalibrationDeltas,
+              serverTokens: { status: "observed" as const, value: 999 },
+            },
+          }
+        : item;
+    });
+    expect(() => {
+      verifyPersistedCalibration({
+        campaign: {
+          ...validCampaign,
+          calibrationId: computeCalibrationId(badDelta),
+        },
+        resources: badDelta,
+        manifest,
+      });
+    }).toThrow(/signed deltas/i);
+  });
 });

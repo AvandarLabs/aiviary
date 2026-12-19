@@ -15,7 +15,11 @@ import type {
 } from "../evidence/schemas.ts";
 import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { SchedulePair, Slot, TaskId, Tier } from "../schedule/schedule.ts";
-import { computeTierBootstrap, normalizePairRows } from "./bootstrap.ts";
+import {
+  computeTierBootstrap,
+  normalizePairRows,
+  validateAttemptChronology,
+} from "./bootstrap.ts";
 import type { Interval, NormalizedPair, OmittedInterval } from "./bootstrap.ts";
 
 /** Options accepted by `buildReport`. */
@@ -908,6 +912,10 @@ export function buildReport(options: Readonly<BuildReportOptions>): Summary {
     root: options.root,
   });
   const hasScheduleMismatch = campaign.scheduleId !== schedule.scheduleId;
+  const chronology = validateAttemptChronology({
+    attempts,
+    schedulePairs: schedule.pairs,
+  });
   const { expectedByArm, hasConflict, missingArms } =
     _resolveArmConfigIds(resources);
   const partitioned = _partitionAttemptGroups({
@@ -917,7 +925,10 @@ export function buildReport(options: Readonly<BuildReportOptions>): Summary {
     expectedConfigByArm: expectedByArm,
   });
   const hasGlobalPinFault =
-    hasScheduleMismatch || hasConflict || (missingArms && attempts.length > 0);
+    hasScheduleMismatch ||
+    hasConflict ||
+    (missingArms && attempts.length > 0) ||
+    !chronology.ok;
   const globalFaults: ReasonCode[] =
     hasGlobalPinFault || partitioned.hasPinContamination
       ? ["pin_mismatch"]
