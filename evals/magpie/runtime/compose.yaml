@@ -1,0 +1,70 @@
+services:
+  supervisor:
+    image: ${MAGPIE_SUPERVISOR_IMAGE:?MAGPIE_SUPERVISOR_IMAGE must be pinned by digest}
+    user: "10002:10002"
+    read_only: true
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: UTC
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+      MAGPIE_OLLAMA_UPSTREAM: ${MAGPIE_OLLAMA_UPSTREAM:-http://host.docker.internal:11434}
+      MAGPIE_SLOT_SOCKET: /run/m2/relay/slot.sock
+      MAGPIE_ARM: ${MAGPIE_ARM:?MAGPIE_ARM must be bare-pi or magpie-legacy}
+    volumes:
+      - type: volume
+        source: slot_relay
+        target: /run/m2/relay
+      - type: bind
+        source: ${MAGPIE_STAGED_RUNTIME:?MAGPIE_STAGED_RUNTIME is required}
+        target: /opt/m2/workspace
+        read_only: true
+      - type: bind
+        source: ${MAGPIE_STAGED_NODE:?MAGPIE_STAGED_NODE is required}
+        target: /opt/m2/bin
+        read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=0700
+
+  task:
+    image: ${MAGPIE_TASK_IMAGE:?MAGPIE_TASK_IMAGE must be pinned by digest}
+    network_mode: none
+    user: "10001:10001"
+    working_dir: /app
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: UTC
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+      TERM: dumb
+      NO_COLOR: "1"
+      HOME: /nonexistent
+      PATH: /opt/m2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - type: bind
+        source: ${MAGPIE_STAGED_RUNTIME:?MAGPIE_STAGED_RUNTIME is required}
+        target: /opt/m2/workspace
+        read_only: true
+      - type: bind
+        source: ${MAGPIE_STAGED_NODE:?MAGPIE_STAGED_NODE is required}
+        target: /opt/m2/bin
+        read_only: true
+      - type: volume
+        source: slot_relay
+        target: /run/m2/relay
+    tmpfs:
+      - /run/m2/home:rw,nosuid,nodev,mode=0700
+
+volumes:
+  slot_relay:
+    driver: local

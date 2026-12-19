@@ -1,0 +1,784 @@
+import { createServer } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { EXECUTION_SCHEMA } from "../evidence/schemas.ts";
+import { buildSchedule } from "../schedule/schedule.ts";
+import { assertContainerIsolation, loadRuntimeCompose } from "./docker.ts";
+import type {
+  ContainerInspection,
+  SupervisorDockerDriver,
+  WorkerExecHandle,
+} from "./docker.ts";
+import {
+  acquireMachineLock,
+  ensureModelResidency,
+  runSlot,
+  stopSlot,
+} from "./supervisor.ts";
+import type { MonotonicClock, OllamaResidencyClient } from "./supervisor.ts";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
+const COMMON_ID =
+  "e4e0b8d8105cfc3fdf25e75fab3056dd0fa7097ce3e36c9c428522f4e761abba";
+
+/** Deterministic fake monotonic clock with manually advanceable timers. */
+function _createFakeClock(initialNs = 1_000_000_000n): {
+  clock: MonotonicClock;
+  advanceMs: (deltaMs: number) => void;
+} {
+  let now = initialNs;
+  const timers = new Set<{ fireAt: bigint; cb: () => void }>();
+  return {
+    clock: {
+      nowNs: () => {
+        return now;
+      },
+      setTimer: (delayMs, cb) => {
+        const entry = {
+          fireAt: now + BigInt(Math.max(0, Math.trunc(delayMs))) * 1_000_000n,
+          cb,
+        };
+        timers.add(entry);
+        return {
+          cancel: () => {
+            timers.delete(entry);
+          },
+        };
+      },
+    },
+    advanceMs: (deltaMs) => {
+      now += BigInt(deltaMs) * 1_000_000n;
+      const due = [...timers]
+        .filter((entry) => {
+          return entry.fireAt <= now;
+        })
+        .sort((left, right) => {
+          return left.fireAt < right.fireAt ? -1 : 1;
+        });
+      due.forEach((entry) => {
+        if (timers.has(entry)) {
+          timers.delete(entry);
+          entry.cb();
+        }
+      });
+    },
+  };
+}
+
+/** Builds a valid inspected container description satisfying Task 15 isolation. */
+function _validContainerInspection(): ContainerInspection {
+  return {
+    id: "container-slot-1",
+    imageDigest: `sha256:${"a".repeat(64)}`,
+    networkMode: "none",
+    user: "10001:10001",
+    privileged: false,
+    capDrop: ["ALL"],
+    capAdd: [],
+    securityOpt: ["no-new-privileges:true"],
+    mounts: [
+      {
+        source: "/var/lib/m2/runtime",
+        destination: "/opt/m2/workspace",
+        readOnly: true,
+      },
+      {
+        source: "/var/lib/m2/node",
+        destination: "/opt/m2/bin",
+        readOnly: true,
+      },
+      {
+        source: "slot-1-relay",
+        destination: "/run/m2/relay",
+        readOnly: false,
+      },
+    ],
+  };
+}
+
+/** Builds a minimal valid synthetic chat request matching `validateInitialRequest`. */
+function _syntheticChatBody(prompt = "Reply with OK."): Buffer {
+  return Buffer.from(
+    JSON.stringify({
+      model: "inkling-2-mini-128k",
+      stream: true,
+      stream_options: { include_usage: true },
+      store: false,
+      max_tokens: 32768,
+      messages: [
+        {
+          role: "system",
+          content: [
+            "You are a coding assistant.",
+            "<tools>\nread, bash, edit, write\n</tools>",
+            "<rules>\nStay focused.\n</rules>",
+            "<docs>\n- Main documentation: /run/m2/home/launch/package/README.md\n</docs>",
+            "<cwd>\n/app\n</cwd>",
+          ].join("\n\n"),
+        },
+        { role: "user", content: prompt },
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "read",
+            description: "Read a file",
+            parameters: { type: "object", properties: {} },
+          },
+        },
+      ],
+    }),
+    "utf8",
+  );
+}
+
+/** Builds a warm fake Ollama residency client. */
+function _makeFakeResidencyClient(initiallyLoaded: boolean): {
+  client: OllamaResidencyClient;
+  warmCalls: () => number;
+  setLoaded: (loaded: boolean) => void;
+} {
+  let loaded = initiallyLoaded;
+  let warms = 0;
+  return {
+    client: {
+      listTags: async () => {
+        return ["inkling-2-mini-128k:latest"];
+      },
+      listRunning: async () => {
+        return loaded
+          ? ["inkling-2-mini-128k:latest", "other-model:latest"]
+          : ["other-model:latest"];
+      },
+      warmModel: async () => {
+        warms += 1;
+        loaded = true;
+      },
+    },
+    warmCalls: () => {
+      return warms;
+    },
+    setLoaded: (nextLoaded) => {
+      loaded = nextLoaded;
+    },
+  };
+}
+
+/** Starts a local fake upstream HTTP server returning controllable SSE responses. */
+async function _startControllableUpstream(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<{ url: URL; close: () => Promise<void> }> {
+  const server: Server = createServer(handler);
+  await new Promise<void>((resolvePromise) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolvePromise();
+    });
+  });
+  const addr = server.address();
+  if (addr === null || typeof addr === "string") {
+    throw new Error("Expected TCP address.");
+  }
+  return {
+    url: new URL(`http://127.0.0.1:${addr.port}`),
+    close: () => {
+      return new Promise<void>((resolvePromise) => {
+        server.closeAllConnections();
+        server.close(() => {
+          resolvePromise();
+        });
+      });
+    },
+  };
+}
+
+describe("slot supervisor, deadline freeze, and container isolation", () => {
+  let tempRoot = "";
+
+  beforeAll(async () => {
+    tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-supervisor-")),
+    );
+  });
+
+  afterAll(async () => {
+    if (tempRoot !== "") {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("freezes writes at deadline and drains without delivery", async () => {
+    const slots = buildSchedule(COMMON_ID, { root: REPO_ROOT });
+    const slot1 = slots[0]!;
+    const slot2 = slots[1]!;
+    const fake = _createFakeClock(10_000_000_000n);
+    const residency = _makeFakeResidencyClient(true);
+    const lockPath = join(tempRoot, "machine-deadline.lock");
+
+    let releaseUpstreamTail: (() => void) | undefined;
+    let firstChunkSent: (() => void) | undefined;
+    const firstChunkPromise = new Promise<void>((resolvePromise) => {
+      firstChunkSent = resolvePromise;
+    });
+    const earlyFrame = 'data: {"choices":[{"delta":{"content":"early"}}]}\n\n';
+    const lateFrame =
+      'data: {"choices":[{"delta":{"content":"tail"}}],"usage":{"prompt_tokens":30,"completion_tokens":11}}\n\ndata: [DONE]\n\n';
+
+    const upstream = await _startControllableUpstream((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        if (req.url === "/api/tags") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              models: [{ name: "inkling-2-mini-128k:latest" }],
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(earlyFrame);
+        firstChunkSent?.();
+        void new Promise<void>((resolvePromise) => {
+          releaseUpstreamTail = resolvePromise;
+        }).then(() => {
+          res.write(lateFrame);
+          res.end();
+        });
+      });
+    });
+
+    let frozen = false;
+    let killed = false;
+    let unfrozen = false;
+    let lateWrites = 0;
+    let deadlineReached = false;
+    let secondDispatch = false;
+    let dispatchCount = 0;
+    let finishWorker1:
+      | ((code: number | null, signal: "SIGKILL" | null) => void)
+      | undefined;
+
+    const driver: SupervisorDockerDriver = {
+      inspectContainer: async () => {
+        return _validContainerInspection();
+      },
+      verifyWorkerCgroup: async () => {},
+      execInWorkerCgroup: ({ relayUrl, onStdoutLine }) => {
+        dispatchCount += 1;
+        if (dispatchCount === 2) {
+          secondDispatch = true;
+          onStdoutLine(
+            JSON.stringify({
+              type: "message_end",
+              message: {
+                role: "assistant",
+                timestamp: 500,
+                stopReason: "stop",
+                content: [],
+                usage: {
+                  input: 30,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  output: 11,
+                  totalTokens: 41,
+                },
+              },
+            }),
+          );
+          onStdoutLine(
+            JSON.stringify({
+              type: "agent_end",
+              messages: [{ role: "assistant" }],
+              willRetry: false,
+            }),
+          );
+          const done = fetch(`${relayUrl!.origin}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: _syntheticChatBody(),
+          }).then(async (r) => {
+            await r.text();
+            return { exitCode: 0, signal: null as "SIGKILL" | null };
+          });
+          return { exitPromise: done } satisfies WorkerExecHandle;
+        }
+
+        // Slot 1: start upstream request and run a detached writer attempting writes after deadline.
+        void fetch(`${relayUrl!.origin}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: _syntheticChatBody(),
+        })
+          .then((r) => {
+            return r.text();
+          })
+          .catch(() => {
+            return "";
+          });
+
+        const exitPromise = new Promise<{
+          exitCode: number | null;
+          signal: "SIGKILL" | null;
+        }>((resolvePromise) => {
+          finishWorker1 = (exitCode, signal) => {
+            resolvePromise({ exitCode, signal });
+          };
+        });
+        return { exitPromise } satisfies WorkerExecHandle;
+      },
+      freezeWorkerCgroup: async () => {
+        frozen = true;
+      },
+      killWorkerCgroup: async () => {
+        // Attempt a detached write after deadline: because cgroup is frozen, it cannot execute!
+        if (!frozen && deadlineReached) {
+          lateWrites += 1;
+        }
+        killed = true;
+        fake.advanceMs(15);
+        finishWorker1?.(null, "SIGKILL");
+        return { confirmed: true };
+      },
+      unfreezeWorkerCgroup: async () => {
+        expect(killed).toBe(true);
+        unfrozen = true;
+      },
+    };
+
+    const campaignLock = await acquireMachineLock({
+      lockPath,
+      runId: "run-test01",
+    });
+    try {
+      const slot1Promise = runSlot({
+        slot: slot1,
+        containerId: "container-slot-1",
+        input: Buffer.from("Reply with OK.", "utf8"),
+        startNs: fake.clock.nowNs(),
+        upstream: upstream.url,
+        driver,
+        clock: fake.clock,
+        campaignLock,
+        ollamaClient: residency.client,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+
+      await firstChunkPromise;
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 25);
+      });
+
+      // Trigger exact 300 s deadline on fake monotonic clock.
+      deadlineReached = true;
+      fake.advanceMs(300_000);
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 25);
+      });
+
+      // Simulate detached writer trying to run after deadline while worker cgroup is frozen.
+      if (!frozen) {
+        lateWrites += 1;
+      }
+
+      // Queue slot 2 while slot 1 is still draining upstream!
+      const slot2Promise = runSlot({
+        slot: slot2,
+        containerId: "container-slot-2",
+        input: Buffer.from("Reply with OK.", "utf8"),
+        startNs: fake.clock.nowNs(),
+        upstream: upstream.url,
+        driver,
+        clock: fake.clock,
+        campaignLock,
+        ollamaClient: residency.client,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 30);
+      });
+      // Next slot MUST remain blocked while slot 1 drains late final usage frame!
+      expect(secondDispatch).toBe(false);
+
+      // Now release late final usage frame for slot 1; slot 2 will also get fast completion.
+      releaseUpstreamTail?.();
+      const result1 = await slot1Promise;
+      const exec1 = EXECUTION_SCHEMA.parse(result1.execution);
+
+      expect(result1.elapsedMs).toBe(300000);
+      expect(lateWrites).toBe(0);
+      expect(frozen).toBe(true);
+      expect(unfrozen).toBe(true);
+      expect(result1.terminationLatencyMs).toBe(15);
+      expect(exec1.supervisorTimeout).toBe(true);
+      expect(exec1.terminalReason).toBe("supervisor_timeout");
+      expect(exec1.deliveredBytes).toEqual({
+        status: "observed",
+        value: Buffer.byteLength(earlyFrame, "utf8"),
+      });
+      expect(exec1.outputTokens).toEqual({ status: "observed", value: 11 });
+      expect(exec1.firstPromptTokens).toEqual({
+        status: "observed",
+        value: 30,
+      });
+      expect(exec1.interruptedRequests).toEqual({
+        status: "observed",
+        value: 1,
+      });
+      expect(exec1.drainedRequests).toEqual({ status: "observed", value: 1 });
+      expect(exec1.coverage).toBe("complete");
+
+      // Release slot 2's upstream response and confirm slot 2 dispatched only after slot 1 finished.
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 30);
+      });
+      releaseUpstreamTail?.();
+      const result2 = await slot2Promise;
+      expect(secondDispatch).toBe(true);
+      expect(result2.execution.coverage).toBe("complete");
+    } finally {
+      releaseUpstreamTail?.();
+      await campaignLock.release();
+      await upstream.close();
+    }
+  });
+
+  it("handles exit just before deadline, late signal, 600s drain expiry, simultaneous locks, and lost stop confirmation", async () => {
+    const slots = buildSchedule(COMMON_ID, { root: REPO_ROOT });
+    const slot = slots[0]!;
+    const lockPath = join(tempRoot, "machine-edge.lock");
+    const residency = _makeFakeResidencyClient(false);
+
+    // 1. Simultaneous machine locks rejected immediately.
+    const lockA = await acquireMachineLock({ lockPath, runId: "run-locka" });
+    await expect(
+      acquireMachineLock({ lockPath, runId: "run-lockb" }),
+    ).rejects.toThrow(/lock/i);
+
+    // 2. Residency check warms once outside timing, detects reload after residency loss.
+    const warm1 = await ensureModelResidency({
+      client: residency.client,
+      previouslyWarm: false,
+    });
+    expect(warm1).toEqual({ warmState: "warm", reloaded: false });
+    expect(residency.warmCalls()).toBe(1);
+    residency.setLoaded(false);
+    const warm2 = await ensureModelResidency({
+      client: residency.client,
+      previouslyWarm: true,
+    });
+    expect(warm2).toEqual({ warmState: "reloaded", reloaded: true });
+    expect(residency.warmCalls()).toBe(2);
+
+    // 3. Exit 1 ms before deadline (299999 ms) with normal stop + detached cleanup + late signal.
+    const normalUpstream = await _startControllableUpstream((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":4}}\n\ndata: [DONE]\n\n',
+        );
+      });
+    });
+
+    const fakeNormal = _createFakeClock(5_000_000_000n);
+    let stopCalls = 0;
+    const normalDriver: SupervisorDockerDriver = {
+      inspectContainer: async () => {
+        return _validContainerInspection();
+      },
+      verifyWorkerCgroup: async () => {},
+      execInWorkerCgroup: ({ relayUrl, onStdoutLine }) => {
+        const exitPromise = fetch(`${relayUrl!.origin}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: _syntheticChatBody(),
+        }).then(async (r) => {
+          await r.text();
+          onStdoutLine(
+            JSON.stringify({
+              type: "message_end",
+              message: {
+                role: "assistant",
+                timestamp: 100,
+                stopReason: "stop",
+                content: [],
+                usage: {
+                  input: 15,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  output: 4,
+                  totalTokens: 19,
+                },
+              },
+            }),
+          );
+          onStdoutLine(
+            JSON.stringify({
+              type: "agent_end",
+              messages: [{ role: "assistant" }],
+              willRetry: false,
+            }),
+          );
+          fakeNormal.advanceMs(299_999);
+          return { exitCode: 0, signal: null };
+        });
+        return { exitPromise };
+      },
+      freezeWorkerCgroup: async () => {},
+      killWorkerCgroup: async () => {
+        stopCalls += 1;
+        fakeNormal.advanceMs(5);
+        return { confirmed: true };
+      },
+      unfreezeWorkerCgroup: async () => {},
+    };
+
+    try {
+      const beforeDeadline = await runSlot({
+        slot,
+        containerId: "container-just-before",
+        input: Buffer.from("Reply with OK.", "utf8"),
+        startNs: fakeNormal.clock.nowNs(),
+        upstream: normalUpstream.url,
+        driver: normalDriver,
+        clock: fakeNormal.clock,
+        campaignLock: lockA,
+        ollamaClient: residency.client,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+      expect(beforeDeadline.elapsedMs).toBe(299_999);
+      expect(beforeDeadline.terminationLatencyMs).toBe(5);
+      expect(beforeDeadline.execution.supervisorTimeout).toBe(false);
+      expect(beforeDeadline.execution.terminalReason).toBe("normal_stop");
+      expect(beforeDeadline.execution.coverage).toBe("complete");
+      expect(stopCalls).toBe(1);
+
+      // Idempotent stopSlot succeeds even if called repeatedly after exit.
+      await stopSlot("container-just-before", { driver: normalDriver });
+      await stopSlot("container-just-before", { driver: normalDriver });
+
+      // 3b. Late signal (SIGTERM) exits cleanly with terminalReason="signal" and stop confirmed.
+      const fakeSignal = _createFakeClock(15_000_000_000n);
+      const signalDriver: SupervisorDockerDriver = {
+        ...normalDriver,
+        execInWorkerCgroup: ({ relayUrl }) => {
+          const exitPromise = fetch(`${relayUrl!.origin}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: _syntheticChatBody(),
+          }).then(async (r) => {
+            await r.text();
+            fakeSignal.advanceMs(12_000);
+            return { exitCode: null, signal: "SIGTERM" as const };
+          });
+          return { exitPromise };
+        },
+        killWorkerCgroup: async () => {
+          return { confirmed: true };
+        },
+      };
+      const signalResult = await runSlot({
+        slot,
+        containerId: "container-late-signal",
+        input: Buffer.from("Reply with OK.", "utf8"),
+        startNs: fakeSignal.clock.nowNs(),
+        upstream: normalUpstream.url,
+        driver: signalDriver,
+        clock: fakeSignal.clock,
+        campaignLock: lockA,
+        ollamaClient: residency.client,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+      expect(signalResult.elapsedMs).toBe(12_000);
+      expect(signalResult.execution.signal).toBe("SIGTERM");
+      expect(signalResult.execution.terminalReason).toBe("signal");
+      expect(signalResult.stopConfirmed).toBe(true);
+      expect(signalResult.execution.coverage).toBe("complete");
+
+      // 4. 600 s drain expiry leaves evidence partial with drain_failed.
+      let releaseHanging: (() => void) | undefined;
+      let startedHanging: (() => void) | undefined;
+      const startedHangingPromise = new Promise<void>((resolvePromise) => {
+        startedHanging = resolvePromise;
+      });
+      const hangingUpstream = await _startControllableUpstream((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write('data: {"choices":[{"delta":{"content":"stuck"}}]}\n\n');
+          startedHanging?.();
+          void new Promise<void>((resolvePromise) => {
+            releaseHanging = resolvePromise;
+          }).then(() => {
+            res.end();
+          });
+        });
+      });
+      const fakeDrain = _createFakeClock(20_000_000_000n);
+      let finishHangingWorker: (() => void) | undefined;
+      const drainDriver: SupervisorDockerDriver = {
+        ...normalDriver,
+        execInWorkerCgroup: ({ relayUrl }) => {
+          void fetch(`${relayUrl!.origin}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: _syntheticChatBody(),
+          }).catch(() => {});
+          return {
+            exitPromise: new Promise((resolvePromise) => {
+              finishHangingWorker = () => {
+                resolvePromise({ exitCode: null, signal: "SIGTERM" });
+              };
+            }),
+          };
+        },
+        killWorkerCgroup: async () => {
+          finishHangingWorker?.();
+          return { confirmed: true };
+        },
+      };
+
+      const drainPromise = runSlot({
+        slot,
+        containerId: "container-drain-timeout",
+        input: Buffer.from("Reply with OK.", "utf8"),
+        startNs: fakeDrain.clock.nowNs(),
+        upstream: hangingUpstream.url,
+        driver: drainDriver,
+        clock: fakeDrain.clock,
+        campaignLock: lockA,
+        ollamaClient: residency.client,
+        drainTimeoutMs: 600_000,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+      await startedHangingPromise;
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 25);
+      });
+      // Hit 300 s deadline, then advance 600 s to trigger drain expiry.
+      fakeDrain.advanceMs(300_000);
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 25);
+      });
+      fakeDrain.advanceMs(600_000);
+      const drainResult = await drainPromise;
+      releaseHanging?.();
+      await hangingUpstream.close();
+
+      expect(drainResult.execution.terminalReason).toBe("drain_timeout");
+      expect(drainResult.execution.coverage).toBe("partial");
+      expect(drainResult.failureReasons).toContain("drain_failed");
+
+      // 5. Lost stop confirmation keeps workspace frozen and marks stop_unconfirmed.
+      const fakeUnconfirmed = _createFakeClock(30_000_000_000n);
+      let unfrozeUnconfirmed = false;
+      let finishUnconfirmed: (() => void) | undefined;
+      const unconfirmedDriver: SupervisorDockerDriver = {
+        ...normalDriver,
+        execInWorkerCgroup: () => {
+          return {
+            exitPromise: new Promise((resolvePromise) => {
+              finishUnconfirmed = () => {
+                resolvePromise({ exitCode: null, signal: "SIGKILL" });
+              };
+            }),
+          };
+        },
+        killWorkerCgroup: async () => {
+          finishUnconfirmed?.();
+          return { confirmed: false };
+        },
+        unfreezeWorkerCgroup: async () => {
+          unfrozeUnconfirmed = true;
+        },
+      };
+      const unconfirmedPromise = runSlot({
+        slot,
+        containerId: "container-unconfirmed",
+        input: Buffer.from("Reply with OK.", "utf8"),
+        startNs: fakeUnconfirmed.clock.nowNs(),
+        upstream: normalUpstream.url,
+        driver: unconfirmedDriver,
+        clock: fakeUnconfirmed.clock,
+        campaignLock: lockA,
+        ollamaClient: residency.client,
+        validateInitialRequest: () => {},
+        skipBaselineVerify: true,
+      });
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 25);
+      });
+      fakeUnconfirmed.advanceMs(300_000);
+      const unconfirmedResult = await unconfirmedPromise;
+      expect(unconfirmedResult.stopConfirmed).toBe(false);
+      expect(unfrozeUnconfirmed).toBe(false);
+      expect(unconfirmedResult.execution.coverage).toBe("missing");
+      expect(unconfirmedResult.failureReasons).toContain("stop_unconfirmed");
+      await expect(
+        stopSlot("container-unconfirmed", { driver: unconfirmedDriver }),
+      ).rejects.toThrow(/stop confirmation/i);
+    } finally {
+      await lockA.release();
+      await normalUpstream.close();
+    }
+  });
+
+  it("validates compose.yaml and rejects unsafe container configurations before dispatch", async () => {
+    const compose = await loadRuntimeCompose(REPO_ROOT);
+    expect(compose.services.task.network_mode).toBe("none");
+    expect(compose.services.task.cap_drop).toContain("ALL");
+    expect(compose.services.task.security_opt).toContain(
+      "no-new-privileges:true",
+    );
+
+    const valid = _validContainerInspection();
+    expect(() => {
+      assertContainerIsolation(valid);
+    }).not.toThrow();
+
+    expect(() => {
+      assertContainerIsolation({ ...valid, networkMode: "bridge" });
+    }).toThrow();
+    expect(() => {
+      assertContainerIsolation({ ...valid, user: "root" });
+    }).toThrow();
+    expect(() => {
+      assertContainerIsolation({ ...valid, privileged: true });
+    }).toThrow();
+    expect(() => {
+      assertContainerIsolation({
+        ...valid,
+        mounts: [
+          ...valid.mounts,
+          {
+            source: "/var/run/docker.sock",
+            destination: "/var/run/docker.sock",
+            readOnly: false,
+          },
+        ],
+      });
+    }).toThrow();
+    expect(() => {
+      assertContainerIsolation({
+        ...valid,
+        mounts: valid.mounts.map((mount) => {
+          return mount.destination === "/opt/m2/workspace"
+            ? { ...mount, readOnly: false }
+            : mount;
+        }),
+      });
+    }).toThrow();
+  });
+});

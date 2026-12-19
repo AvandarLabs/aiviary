@@ -171,3 +171,38 @@ prompt_tokens` and `output === completion_tokens`), keeping reasoning inside
   and `drained`). Never estimates tokens from bytes. Any missing final usage,
   counter conflict, corrupted/dropped pi event, unconfirmed process stop, or
   failed drain marks `coverage` partial/missing and halts further dispatch.
+
+## Single-slot supervisor, deadline freeze, and container layout (D9, D10)
+
+`evals/magpie/runtime/compose.yaml`, `scripts/magpie-eval/supervisor/docker.ts`,
+and `scripts/magpie-eval/supervisor/supervisor.ts` enforce external container
+isolation, host-clock deadlines, detached descendant shutdown, and serial slot
+locking:
+
+- **Container layout (`evals/magpie/runtime/compose.yaml`, `docker.ts`):**
+  Runs the task container with `network_mode: none`, non-root unprivileged
+  worker user (`10001:10001`), `privileged: false`, `cap_drop: ["ALL"]`,
+  `no-new-privileges:true`, read-only staged runtime mounts
+  (`/opt/m2/workspace:ro`, `/opt/m2/bin:ro`), ephemeral `0700` `/run/m2/home`
+  tmpfs, and a per-slot shared socket volume (`/run/m2/relay`) connecting only
+  to the separate `supervisor` container. `assertContainerIsolation()` and
+  `loadRuntimeCompose()` reject host Docker socket mounts, host home mounts,
+  writable runtime mounts, root users, capabilities, or image digest drift
+  before dispatch.
+- **Machine-wide lock and residency (`acquireMachineLock`, `ensureModelResidency`):**
+  Acquires an exclusive `O_CREAT | O_EXCL` lock across all campaign
+  destinations on the host and serializes slots on that lock so a second slot
+  cannot dispatch while a prior slot is executing or draining. Preflights both
+  arms identically via `/api/tags` and `/api/ps`, warming `inkling-2-mini-128k`
+  once outside timing and rewarming only on lost residency (`reloaded: true`)
+  without flushing caches or evicting other models.
+- **Monotonic deadline, cgroup freeze, and drain (`runSlot`, `stopSlot`):**
+  Measures wall time from a single host monotonic origin (`startNs: bigint`),
+  capping `elapsedMs` at `slot.agentSeconds * 1000` on expiry and recording
+  `terminationLatencyMs` separately. On exit or deadline, immediately cuts
+  relay delivery, freezes the delegated worker-only cgroup (`magpie-worker`,
+  leaving container PID 1 and the loopback forwarder untouched), kills all
+  worker members including detached writers, verifies `cgroup.procs` empty
+  before unfreezing for grading (leaving the workspace frozen and marking
+  `stop_unconfirmed` if verification fails), and blocks the next slot until
+  upstream drain (capped at 600 s) and meter reconciliation finish.

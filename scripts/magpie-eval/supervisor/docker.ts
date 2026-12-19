@@ -1,0 +1,541 @@
+import { execFile, spawn } from "node:child_process";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { parse as parseYaml } from "yaml";
+import { z } from "zod";
+import { EVAL_CWD } from "../barePi/barePi.ts";
+
+const execFileAsync = promisify(execFile);
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
+
+/** Default delegated cgroup v2 leaf reserved exclusively for worker processes. */
+export const WORKER_CGROUP_NAME = "magpie-worker" as const;
+
+/** Default unprivileged UID:GID assigned to task worker executions. */
+export const WORKER_UID_GID = "10001:10001" as const;
+
+const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const CGROUP_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ROOT_USER_RE = /^(?:0|root)(?::.*)?$/i;
+const FORBIDDEN_MOUNT_PATTERNS: readonly RegExp[] = [
+  /docker\.sock/i,
+  /^\/Users(?:\/|$)/i,
+  /^\/home(?:\/|$)/i,
+  /^\/root(?:\/|$)/i,
+  /^\/etc(?:\/|$)/i,
+  /^\/var\/run(?:\/|$)/i,
+  /(?:^|\/)(?:hidden|reference|solutions?)(?:\/|$)/i,
+];
+
+/** Validated mount entry reported by `docker inspect`. */
+export type ContainerMount = {
+  source: string;
+  destination: string;
+  readOnly: boolean;
+};
+
+/** Subset of `docker inspect` fields verified before slot dispatch. */
+export type ContainerInspection = {
+  id: string;
+  imageDigest: string;
+  networkMode: string;
+  user: string;
+  privileged: boolean;
+  capDrop: string[];
+  capAdd: string[];
+  securityOpt: string[];
+  mounts: ContainerMount[];
+};
+
+/** Parameters passed to `SupervisorDockerDriver.execInWorkerCgroup`. */
+export type WorkerExecOptions = {
+  containerId: string;
+  cgroupName: string;
+  argv: readonly string[];
+  env: Readonly<Record<string, string>>;
+  cwd: string;
+  input: Uint8Array;
+  relayUrl?: URL;
+  relaySocketPath?: string;
+  onStdoutLine: (line: string) => void;
+};
+
+/** Signal union recognized for worker exit reporting. */
+export type WorkerExitSignal =
+  | "SIGINT"
+  | "SIGTERM"
+  | "SIGKILL"
+  | "SIGHUP"
+  | "SIGABRT";
+
+/** Handle returned by `execInWorkerCgroup` exposing process completion. */
+export type WorkerExecHandle = {
+  exitPromise: Promise<{
+    exitCode: number | null;
+    signal: WorkerExitSignal | null;
+  }>;
+};
+
+/** Result of attempting to kill and verify empty a worker cgroup. */
+export type KillCgroupResult = {
+  confirmed: boolean;
+};
+
+/** Injectable container + cgroup supervision interface for real Docker or fakes. */
+export type SupervisorDockerDriver = {
+  inspectContainer: (containerId: string) => Promise<ContainerInspection>;
+  verifyWorkerCgroup: (
+    containerId: string,
+    cgroupName: string,
+  ) => Promise<void>;
+  execInWorkerCgroup: (
+    options: Readonly<WorkerExecOptions>,
+  ) => WorkerExecHandle;
+  freezeWorkerCgroup: (
+    containerId: string,
+    cgroupName: string,
+  ) => Promise<void>;
+  killWorkerCgroup: (
+    containerId: string,
+    cgroupName: string,
+    timeoutMs: number,
+  ) => Promise<KillCgroupResult>;
+  unfreezeWorkerCgroup: (
+    containerId: string,
+    cgroupName: string,
+  ) => Promise<void>;
+};
+
+const COMPOSE_VOLUME_ENTRY_SCHEMA = z.strictObject({
+  type: z.enum(["bind", "volume"]),
+  source: z.string().min(1),
+  target: z.string().min(1),
+  read_only: z.boolean().optional(),
+});
+
+const RUNTIME_COMPOSE_SCHEMA = z.strictObject({
+  services: z.strictObject({
+    supervisor: z.strictObject({
+      image: z.string().min(1),
+      user: z.string().min(1),
+      read_only: z.literal(true),
+      privileged: z.literal(false),
+      cap_drop: z.array(z.string()).min(1),
+      security_opt: z.array(z.string()).min(1),
+      extra_hosts: z.array(z.string()).min(1),
+      environment: z.record(z.string(), z.string()),
+      volumes: z.array(COMPOSE_VOLUME_ENTRY_SCHEMA).min(1),
+      tmpfs: z.array(z.string()).min(1),
+    }),
+    task: z.strictObject({
+      image: z.string().min(1),
+      network_mode: z.literal("none"),
+      user: z.string().min(1),
+      working_dir: z.literal(EVAL_CWD),
+      privileged: z.literal(false),
+      cap_drop: z.array(z.string()).min(1),
+      security_opt: z.array(z.string()).min(1),
+      environment: z.record(z.string(), z.string()),
+      volumes: z.array(COMPOSE_VOLUME_ENTRY_SCHEMA).min(1),
+      tmpfs: z.array(z.string()).min(1),
+    }),
+  }),
+  volumes: z.strictObject({
+    slot_relay: z.strictObject({
+      driver: z.literal("local"),
+    }),
+  }),
+});
+
+/** Validated schema of `evals/magpie/runtime/compose.yaml`. */
+export type RuntimeComposeSpec = z.infer<typeof RUNTIME_COMPOSE_SCHEMA>;
+
+const DOCKER_INSPECT_RAW_SCHEMA = z.looseObject({
+  Id: z.string().min(1),
+  Image: z.string().min(1),
+  Config: z.looseObject({
+    User: z.string().default(""),
+  }),
+  HostConfig: z.looseObject({
+    NetworkMode: z.string().min(1),
+    Privileged: z.boolean().default(false),
+    CapDrop: z.array(z.string()).nullable().optional(),
+    CapAdd: z.array(z.string()).nullable().optional(),
+    SecurityOpt: z.array(z.string()).nullable().optional(),
+  }),
+  Mounts: z
+    .array(
+      z.looseObject({
+        Source: z.string().default(""),
+        Name: z.string().optional(),
+        Destination: z.string().min(1),
+        RW: z.boolean().default(true),
+      }),
+    )
+    .default([]),
+});
+
+/** Validates a Docker container identifier before passing it to `execFile`. */
+function _assertValidContainerId(containerId: string): void {
+  if (!CONTAINER_ID_RE.test(containerId)) {
+    throw new Error(`Invalid Docker container ID: ${containerId}`);
+  }
+}
+
+/** Validates a cgroup v2 leaf name against path traversal or injection. */
+function _assertValidCgroupName(cgroupName: string): void {
+  if (!CGROUP_NAME_RE.test(cgroupName)) {
+    throw new Error(`Invalid worker cgroup name: ${cgroupName}`);
+  }
+}
+
+/** Normalizes a raw `NodeJS.Signals` value to our allowed exit signal union. */
+function _normalizeSignal(
+  signal: NodeJS.Signals | null,
+): WorkerExitSignal | null {
+  if (
+    signal === "SIGINT" ||
+    signal === "SIGTERM" ||
+    signal === "SIGKILL" ||
+    signal === "SIGHUP" ||
+    signal === "SIGABRT"
+  ) {
+    return signal;
+  }
+  return null;
+}
+
+/**
+ * Loads and validates `evals/magpie/runtime/compose.yaml` without following
+ * symlinks, checking required isolation flags and read-only runtime mounts.
+ *
+ * @param root Optional repository root.
+ * @returns Validated `RuntimeComposeSpec`.
+ */
+export async function loadRuntimeCompose(
+  root = DEFAULT_REPO_ROOT,
+): Promise<RuntimeComposeSpec> {
+  const realRoot = await realpath(root);
+  const composePath = join(
+    realRoot,
+    "evals",
+    "magpie",
+    "runtime",
+    "compose.yaml",
+  );
+  const stats = await lstat(composePath);
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error("runtime/compose.yaml must be a regular non-symlink file.");
+  }
+  const parsed = RUNTIME_COMPOSE_SCHEMA.parse(
+    parseYaml(await readFile(composePath, "utf8")),
+  );
+  const task = parsed.services.task;
+  if (!task.cap_drop.includes("ALL")) {
+    throw new Error("runtime/compose.yaml task must drop ALL capabilities.");
+  }
+  const hasNoNewPrivs = task.security_opt.some((opt) => {
+    return opt === "no-new-privileges:true" || opt === "no-new-privileges";
+  });
+  if (!hasNoNewPrivs) {
+    throw new Error("runtime/compose.yaml task must set no-new-privileges.");
+  }
+  const workspaceMount = task.volumes.find((vol) => {
+    return vol.target === "/opt/m2/workspace";
+  });
+  if (workspaceMount?.read_only !== true) {
+    throw new Error("runtime/compose.yaml must mount /opt/m2/workspace :ro.");
+  }
+  return parsed;
+}
+
+/** Checks that every container mount obeys the read-only and no-host-leak policy. */
+function _assertSafeContainerMounts(mounts: readonly ContainerMount[]): void {
+  const workspace = mounts.find((mount) => {
+    return mount.destination === "/opt/m2/workspace";
+  });
+  if (workspace === undefined || !workspace.readOnly) {
+    throw new Error(
+      "Task container must mount /opt/m2/workspace read-only before dispatch.",
+    );
+  }
+  const nodeBin = mounts.find((mount) => {
+    return mount.destination === "/opt/m2/bin";
+  });
+  if (nodeBin !== undefined && !nodeBin.readOnly) {
+    throw new Error("Task container must mount /opt/m2/bin read-only.");
+  }
+  const relaySocketMount = mounts.find((mount) => {
+    return mount.destination === "/run/m2/relay";
+  });
+  if (relaySocketMount === undefined) {
+    throw new Error("Task container must mount per-slot /run/m2/relay volume.");
+  }
+  const forbidden = mounts.find((mount) => {
+    return FORBIDDEN_MOUNT_PATTERNS.some((pattern) => {
+      return pattern.test(mount.source) || pattern.test(mount.destination);
+    });
+  });
+  if (forbidden !== undefined) {
+    throw new Error(
+      `Task container contains disallowed mount at ${forbidden.destination}.`,
+    );
+  }
+}
+
+/**
+ * Verifies effective container isolation (network none, non-root worker user,
+ * unprivileged, dropped caps, no-new-privileges, safe mounts, optional image
+ * digest) prior to dispatching a scored slot.
+ *
+ * @param inspection Inspected container configuration.
+ * @param expectedImageDigest Optional pinned `sha256:...` image digest.
+ */
+export function assertContainerIsolation(
+  inspection: Readonly<ContainerInspection>,
+  expectedImageDigest?: string,
+): void {
+  if (inspection.networkMode !== "none") {
+    throw new Error(
+      `Task container network_mode must be 'none', got '${inspection.networkMode}'.`,
+    );
+  }
+  if (inspection.user === "" || ROOT_USER_RE.test(inspection.user)) {
+    throw new Error(
+      `Task container must run as an unprivileged non-root user, got '${inspection.user}'.`,
+    );
+  }
+  if (inspection.privileged) {
+    throw new Error("Task container must not run privileged.");
+  }
+  if (!inspection.capDrop.includes("ALL") || inspection.capAdd.length > 0) {
+    throw new Error("Task container must drop ALL capabilities and add none.");
+  }
+  const hasNoNewPrivs = inspection.securityOpt.some((opt) => {
+    return opt === "no-new-privileges:true" || opt === "no-new-privileges";
+  });
+  if (!hasNoNewPrivs) {
+    throw new Error("Task container must enforce no-new-privileges.");
+  }
+  if (
+    expectedImageDigest !== undefined &&
+    inspection.imageDigest !== expectedImageDigest
+  ) {
+    throw new Error(
+      "Task container image digest drifted from pinned manifest.",
+    );
+  }
+  _assertSafeContainerMounts(inspection.mounts);
+}
+
+/** Inspects a live Docker container using `docker inspect` (no shell). */
+async function _inspectLiveContainer(
+  containerId: string,
+): Promise<ContainerInspection> {
+  _assertValidContainerId(containerId);
+  const { stdout } = await execFileAsync("docker", [
+    "inspect",
+    "--format",
+    "{{json .}}",
+    containerId,
+  ]);
+  const raw = DOCKER_INSPECT_RAW_SCHEMA.parse(JSON.parse(stdout));
+  return {
+    id: raw.Id,
+    imageDigest: raw.Image,
+    networkMode: raw.HostConfig.NetworkMode,
+    user: raw.Config.User,
+    privileged: raw.HostConfig.Privileged,
+    capDrop: raw.HostConfig.CapDrop ?? [],
+    capAdd: raw.HostConfig.CapAdd ?? [],
+    securityOpt: raw.HostConfig.SecurityOpt ?? [],
+    mounts: raw.Mounts.map((mount) => {
+      return {
+        source: mount.Source !== "" ? mount.Source : (mount.Name ?? ""),
+        destination: mount.Destination,
+        readOnly: !mount.RW,
+      };
+    }),
+  };
+}
+
+/** Runs `docker exec` for a cgroup control operation without invoking a shell. */
+async function _execDockerControl(
+  containerId: string,
+  args: readonly string[],
+): Promise<string> {
+  _assertValidContainerId(containerId);
+  const { stdout } = await execFileAsync("docker", [
+    "exec",
+    containerId,
+    ...args,
+  ]);
+  return stdout;
+}
+
+/** Polls worker `cgroup.procs` until empty or deadline expires. */
+async function _pollCgroupEmpty(
+  containerId: string,
+  cgroupPath: string,
+  deadlineMs: number,
+): Promise<boolean> {
+  const procs = (
+    await _execDockerControl(containerId, ["cat", `${cgroupPath}/cgroup.procs`])
+  ).trim();
+  if (procs === "") {
+    return true;
+  }
+  if (Date.now() >= deadlineMs) {
+    return false;
+  }
+  await new Promise((resolvePromise) => {
+    setTimeout(resolvePromise, 25);
+  });
+  return _pollCgroupEmpty(containerId, cgroupPath, deadlineMs);
+}
+
+/** Attaches UTF-8 line-splitting stdout reader to a spawned worker process. */
+function _attachStdoutLineReader(
+  stdout: NodeJS.ReadableStream,
+  onStdoutLine: (line: string) => void,
+): () => void {
+  let stdoutBuf = "";
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  stdout.on("data", (chunk: Buffer) => {
+    stdoutBuf += decoder.decode(chunk, { stream: true });
+    const lines = stdoutBuf.split("\n");
+    stdoutBuf = lines.pop() ?? "";
+    lines.forEach((line) => {
+      onStdoutLine(line);
+    });
+  });
+  return () => {
+    const tail = stdoutBuf + decoder.decode();
+    if (tail.length > 0) {
+      onStdoutLine(tail);
+    }
+  };
+}
+
+/** Spawns the arm command inside the delegated worker-only cgroup. */
+function _execLiveWorker(
+  options: Readonly<WorkerExecOptions>,
+): WorkerExecHandle {
+  _assertValidContainerId(options.containerId);
+  _assertValidCgroupName(options.cgroupName);
+  const cgroupPath = `/sys/fs/cgroup/${options.cgroupName}`;
+  const envArgs = Object.entries(options.env).flatMap(([key, value]) => {
+    return ["-e", `${key}=${value}`];
+  });
+  const child = spawn(
+    "docker",
+    [
+      "exec",
+      "-i",
+      "-u",
+      WORKER_UID_GID,
+      "-w",
+      options.cwd,
+      ...envArgs,
+      options.containerId,
+      "sh",
+      "-c",
+      'printf "%d\\n" "$$" > "$1/cgroup.procs" && shift && exec "$@"',
+      "magpie-cgroup-enter",
+      cgroupPath,
+      ...options.argv,
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  const flushStdout = _attachStdoutLineReader(
+    child.stdout,
+    options.onStdoutLine,
+  );
+  child.stdin.end(Buffer.from(options.input));
+  const exitPromise = new Promise<{
+    exitCode: number | null;
+    signal: WorkerExitSignal | null;
+  }>((resolvePromise) => {
+    child.once("close", (code, signal) => {
+      flushStdout();
+      resolvePromise({ exitCode: code, signal: _normalizeSignal(signal) });
+    });
+  });
+  return { exitPromise };
+}
+
+/** Writes `"1"` or `"0"` to the worker cgroup's `cgroup.freeze` control file. */
+async function _setLiveCgroupFreeze(
+  containerId: string,
+  cgroupName: string,
+  value: "0" | "1",
+): Promise<void> {
+  _assertValidCgroupName(cgroupName);
+  const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
+  await _execDockerControl(containerId, [
+    "sh",
+    "-c",
+    'printf "%s\\n" "$2" > "$1/cgroup.freeze"',
+    "magpie-freeze",
+    cgroupPath,
+    value,
+  ]);
+}
+
+/** Kills all processes in the worker cgroup and polls until empty. */
+async function _killLiveCgroup(
+  containerId: string,
+  cgroupName: string,
+  timeoutMs: number,
+): Promise<KillCgroupResult> {
+  _assertValidCgroupName(cgroupName);
+  const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
+  await _execDockerControl(containerId, [
+    "sh",
+    "-c",
+    'if [ -w "$1/cgroup.kill" ]; then printf "1\\n" > "$1/cgroup.kill"; else for p in $(cat "$1/cgroup.procs"); do kill -9 "$p" 2>/dev/null || true; done; fi',
+    "magpie-kill",
+    cgroupPath,
+  ]);
+  const confirmed = await _pollCgroupEmpty(
+    containerId,
+    cgroupPath,
+    Date.now() + timeoutMs,
+  );
+  return { confirmed };
+}
+
+/**
+ * Creates the production Docker + cgroup v2 `SupervisorDockerDriver` that
+ * supervises the delegated worker cgroup separately from PID 1 and forwarder.
+ *
+ * @returns Production `SupervisorDockerDriver`.
+ */
+export function createDockerDriver(): SupervisorDockerDriver {
+  return {
+    inspectContainer: _inspectLiveContainer,
+    verifyWorkerCgroup: async (containerId, cgroupName) => {
+      _assertValidCgroupName(cgroupName);
+      const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
+      await _execDockerControl(containerId, [
+        "test",
+        "-w",
+        `${cgroupPath}/cgroup.freeze`,
+        "-a",
+        "-r",
+        `${cgroupPath}/cgroup.procs`,
+      ]);
+    },
+    execInWorkerCgroup: _execLiveWorker,
+    freezeWorkerCgroup: (containerId, cgroupName) => {
+      return _setLiveCgroupFreeze(containerId, cgroupName, "1");
+    },
+    killWorkerCgroup: _killLiveCgroup,
+    unfreezeWorkerCgroup: (containerId, cgroupName) => {
+      return _setLiveCgroupFreeze(containerId, cgroupName, "0");
+    },
+  };
+}
