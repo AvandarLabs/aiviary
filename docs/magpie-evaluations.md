@@ -840,15 +840,15 @@ pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
 - **Resolved staging pins (`evals/magpie/runtime/stage.v1.json`):**
   - Linux runtime: `node` `26.15.0` (`sha256:7ea72b3b6a737957b57ecd06b628949cb397ce8904c39866acf0a5f57811fdc1`),
     `libatomic.so.1` (`sha256:c90c21008853899dfa102eeaa43b703c2bf41553dd56b13aac6da2803d5884b7`),
-    `workspace.tar.gz` (`sha256:8750a2b8e52d1a819c7e1225bc2dded6b95d70a7f2c8649478094c9b9a603875`).
-  - Staged images: `inner.tar` (`sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c`),
-    `supervisor.tar` (`sha256:41511678cd3c82365d57736c3196935ffda0eb27cf06e7e795616f79afc4c509`),
-    `constraints-scheduling.tar` (`sha256:ea1761a9ab72ecdf535442ee03834abc08f9bad880064dd47eb6e7f1e8741ef1`),
-    `log-summary-date-ranges.tar` (`sha256:d4c03ea177b586204496ebc95c58b4467b4b7efa3a8e1063f3e80c388ea7fd6b`),
-    `multi-source-data-merger.tar` (`sha256:c445ff8e5caacf666492a531dac86d2926f8130d9155b98d9db6a7268c383168`).
+    `workspace.tar.gz` (`sha256:51defcf4a8badea6abd30f1899031b697792155737ae180196cb98562e60ad10`).
+  - Staged images: `inner.tar` (`sha256:383eb1551b47f079b31a5a2c73a896d29a4f701fbc1bd64529d8fbfc945196c1`),
+    `supervisor.tar` (`sha256:f03558c47fe5c920acf0434ade0f2e69ac08b730839b97239cabc49cde10a2d2`),
+    `constraints-scheduling.tar` (`sha256:76ef1771b99ea2f846be8d1e11d6c8b31c88c84c71c45450bcc264cfee54937b`),
+    `log-summary-date-ranges.tar` (`sha256:c27468b734e76a188888db8613b6304eb948c2af8ec103acfaf15188756988a9`),
+    `multi-source-data-merger.tar` (`sha256:f14472233cbe994aabcffbe8813669d47b8ccbac36a00b8ccab4e4ab25800550`).
   - Offline `uv` caches and verifier bundle: `smevals-0.2.0.tar`
-    (`sha256:3078d75048474dbc0b42fe7039e74215364c3d293b77e578679b74297eeb1f11`),
-    `harbor-0.30.0.tar` (`sha256:1fd8c5a3a4d2d0bc5e00dca0b2c273a940e6e8e8136a68d4cf59ef8a4dee4ed0`),
+    (`sha256:2c9b54b28d475878359b84975bf2fa138177b40f65c68c36ef207ee70bd77825`),
+    `harbor-0.30.0.tar` (`sha256:5d8f989fbd0ff35fd68b2413036912735a4816c62994712bc0e1ca1196c549db`),
     `uv 0.9.5` `install.sh` (`sha256:8402ab80d2ef54d7044a71ea4e4e1e8db3b20c87c7bffbc30bff59f1e80ebbd5`),
     `uv-aarch64-unknown-linux-gnu.tar.gz` (`sha256:9db0c2f6683099f86bfeea47f4134e915f382512278de95b2a0e625957594ff3`),
     `python-3.13.tar.gz` (`sha256:f0fe9cdc94fa460d761afde05dd344581116d54698c676c101e5a9556abc0620`),
@@ -860,11 +860,12 @@ pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
   `uv run --offline --no-project --with harbor==0.30.0 python -B -m unittest discover -s evals/magpie/outer -p test_magpie_harbor.py`
   verify all automated contracts with zero live model or network traffic. Live
   gates `L1` through `L5` passed on clean scored revision
-  `a9e5def1aec551968bb20d5444302b888f28851b` (`run-d59c2a5a92e4`); the safe
-  sanitized outcomes are recorded separately below while raw campaign evidence
-  remains private outside Git.
+  `f3f6a86dff80821136203cecc6b9d4df842f0ca1` (`run-3f0c96ddac13`, Campaign v3);
+  the safe sanitized outcomes are recorded separately below alongside D17
+  quarantine notes for historical campaigns (`campaign-v1` and `campaign-v2`)
+  while raw campaign evidence remains private outside Git.
 
-### Verified live campaign outcomes (`run-d59c2a5a92e4`)
+### Verified live campaign outcomes (Campaign v3, `run-3f0c96ddac13`)
 
 Recorded separately from the clean scored revision per the M2 evaluation plan.
 Results below are descriptive only for this small local subset
@@ -872,11 +873,11 @@ Results below are descriptive only for this small local subset
 retain zero raw prompts, responses, host paths, or private campaign archives.
 
 - **Scored revision and campaign pins:**
-  - Scored clean commit: `a9e5def1aec551968bb20d5444302b888f28851b`
-  - Run ID: `run-d59c2a5a92e4`
+  - Scored clean commit: `f3f6a86dff80821136203cecc6b9d4df842f0ca1`
+  - Run ID: `run-3f0c96ddac13`
   - Contract ID (`commonId`): `e4e0b8d8105cfc3fdf25e75fab3056dd0fa7097ce3e36c9c428522f4e761abba`
   - Schedule ID: `e5836c21f04c913984b43bdbadac03529bbbcbe6c9848af5c3a1a258c710802c`
-  - Calibration ID: `e0e794561f722146c7d956c79566813ec078faf2298be2e7bccbdf11ea4a78ef`
+  - Calibration ID: `ad8d079a31a8c5a85bd9554cf8c82f56e291252b0b78a649ad42f0e4f2b55ac3`
   - Arm config IDs: `bare-pi` `42d8f6a192c53175dc1f61723e860a67ff7ece3915f0ca93e1a024917df1fcc3`,
     `magpie-legacy` `addf47f4ab1e120e4af40c2729635e4fa26de884b203e41801562a974dce942c`
   - Model and runtime: `ollama/inkling-2-mini-128k`
@@ -884,31 +885,31 @@ retain zero raw prompts, responses, host paths, or private campaign archives.
     `131072` configured and active context, `32768` output limit, MLX / NVFP4,
     Apple Silicon `arm64`, Docker `29.5.2` (`linux/arm64` on Colima), Ollama
     server `0.40.21` / client `0.40.23`
-  - Replay `summarySha256`: `37633106c28eea4daffa038e290b1299a79351113cf59b175dec8cfbbc299db2`
-    (retained `summary.json` SHA-256: `14b398c75283efbb49dfbaa069e36b3ceed61d2353ab7af09017de9428067503`)
+  - Replay `summarySha256`: `b821086740f036a6755a8fadfedcdd89c1a958a6692bb23e526c1abd899fc520`
+    (retained `summary.json` SHA-256: `a50e3e15a7e6e5588d54023b620a92a3e8668c05bb5cfbb4f33fca87ae2b5d78`)
 
 #### Gate status (L1-L5)
 
-| Gate             | Status   | Verified evidence summary                                                                                                                                              |
-| ---------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| L1 (`stage`)     | `passed` | Offline caches, platform/image/layer digests, Task 9 baseline hashes, 3 outer task digests, 7 positive/negative native controls, 10/10 Harbor tests, cgroup v2 timeout |
-| L2 (`calibrate`) | `passed` | Exact model digest, `131072` active context, local-only routes, 8 steps matching unmodified `magpie-legacy` (`2499` tokens), edit/tool calls, on-disk `vcc_recall`     |
-| L3 (`smoke`)     | `passed` | 4 valid rows, 2 valid pairs (`inclusive-date-filter` AB validated before `constraints-scheduling` AB with actual Harbor verifier execution), zero faults               |
-| L4 (`run`)       | `passed` | 11/11 valid pairs (16 inner + 6 outer = 22 complete graded rows in canonical order 1..22), 0 missing slots, 0 invalid groups, `relay_and_pi` coverage complete on all  |
-| L5 (`report`)    | `passed` | Offline replay on clean `a9e5def1aec551968bb20d5444302b888f28851b`: manifest/config IDs, commands, fresh scheduling, zero model/grader calls, byte-identical summary   |
+| Gate             | Status   | Verified evidence summary                                                                                                                                                                                                                                                                                    |
+| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| L1 (`stage`)     | `passed` | Offline caches, platform/image/layer digests, Task 9 baseline hashes, 3 outer task digests, Group A controls (UID `10001:10001` `/app` writability and positive solutions, grader invisibility, sterile env, relay denial), 11/11 Harbor tests, cgroup v2 timeout                                            |
+| L2 (`calibrate`) | `passed` | Exact model digest, `131072` active context, local-only routes, 8 steps matching unmodified `magpie-legacy` (`2495` tokens), edit/tool calls, on-disk `vcc_recall`                                                                                                                                           |
+| L3 (`smoke`)     | `passed` | 4 valid rows, 2 valid pairs (`inclusive-date-filter` AB validated before `constraints-scheduling` AB with actual Harbor verifier execution under UID `10001:10001`; both jointly solved), zero faults                                                                                                        |
+| L4 (`run`)       | `passed` | 11/11 valid pairs (16 inner + 6 outer = 22 valid graded rows + 1 retained zero-turn pre-launch `process_error` on `inner-r1-04-cli-exit-status` `attemptGroup: 1` cleanly recovered in `attemptGroup: 2`, chronological order 1..23), 0 missing slots, `relay_and_pi` coverage complete on all 22 valid rows |
+| L5 (`report`)    | `passed` | Offline replay on clean `f3f6a86dff80821136203cecc6b9d4df842f0ca1`: manifest/calibration/config IDs, 23-row chronology, planned commands, fresh empty-dest scheduling, zero model/grader calls, byte-identical summary                                                                                       |
 
 #### L2 ordered initial prompt and tool overhead
 
 | Step | Label        | Total bytes | Byte delta | Initial server tokens | Token delta |
 | ---: | ------------ | ----------: | ---------: | --------------------: | ----------: |
-|    0 | `bare`       |        4984 |         +0 |                  1548 |          +0 |
-|    1 | `branding`   |        4984 |         +0 |                  1548 |          +0 |
-|    2 | `theme`      |        4984 |         +0 |                  1548 |          +0 |
-|    3 | `model-lock` |        4984 |         +0 |                  1548 |          +0 |
-|    4 | `dir-guard`  |        4984 |         +0 |                  1548 |          +0 |
-|    5 | `loop-guard` |        4984 |         +0 |                  1548 |          +0 |
-|    6 | `vcc`        |        7654 |      +2670 |                  2437 |        +889 |
-|    7 | `addendum`   |        7879 |       +225 |                  2499 |         +62 |
+|    0 | `bare`       |        4984 |         +0 |                  1544 |          +0 |
+|    1 | `branding`   |        4984 |         +0 |                  1544 |          +0 |
+|    2 | `theme`      |        4984 |         +0 |                  1544 |          +0 |
+|    3 | `model-lock` |        4984 |         +0 |                  1544 |          +0 |
+|    4 | `dir-guard`  |        4984 |         +0 |                  1544 |          +0 |
+|    5 | `loop-guard` |        4984 |         +0 |                  1544 |          +0 |
+|    6 | `vcc`        |        7654 |      +2670 |                  2433 |        +889 |
+|    7 | `addendum`   |        7879 |       +225 |                  2495 |         +62 |
 
 - **Total M1 initial overhead (`magpie-legacy` minus `bare-pi`):** `+2895`
   bytes and `+951` initial server tokens (`+889` from `vcc_recall`, `+62` from
@@ -921,35 +922,72 @@ retain zero raw prompts, responses, host paths, or private campaign archives.
 | Tier  | Valid pairs | `bare-pi` timed pass | `magpie-legacy` timed pass | Paired (W / L / Both / Neither) | Delta (`B - A`) | Timeouts | Success after timeout | Guard aborts | Coverage complete |
 | ----- | ----------: | -------------------: | -------------------------: | ------------------------------- | --------------: | -------: | --------------------: | -----------: | ----------------: |
 | inner |       8 / 8 |         8 / 8 (100%) |               8 / 8 (100%) | 0 / 0 / 8 / 0                   |            0 pp |        0 |                     0 |            0 |     8 / 8 per arm |
-| outer |       3 / 3 |           0 / 3 (0%) |                 0 / 3 (0%) | 0 / 0 / 0 / 3                   |            0 pp |        0 |                     0 |            0 |     3 / 3 per arm |
+| outer |       3 / 3 |         3 / 3 (100%) |               3 / 3 (100%) | 0 / 0 / 3 / 0                   |            0 pp |        0 |                     0 |            0 |     3 / 3 per arm |
 
 - Outer verifier collection confirmed real offline Harbor `0.30.0` test
-  execution on all 6 slots (`constraints-scheduling` `0/3` per arm,
-  `log-summary-date-ranges` `0/2` per arm, `multi-source-data-merger` `0/3` per
-  arm; all recorded as valid measured `task_failed` outcomes without retry).
+  execution under UID `10001:10001` with writable `/app` on all 6 slots
+  (`constraints-scheduling` `3/3` per arm, `log-summary-date-ranges` `2/2` per
+  arm, `multi-source-data-merger` `3/3` per arm; `reward: 1`, `timedPass: true`
+  on all 6 outer rows).
 
 #### Joint-solve efficiency counts and deltas (`B - A`)
 
 | Tier  | Joint solves (tasks) | Metric          | `bare-pi` mean | `magpie-legacy` mean | Mean delta (`B - A`) | Magnitude | Relative change vs A |
 | ----- | -------------------- | --------------- | -------------: | -------------------: | -------------------: | --------: | -------------------: |
-| inner | 8 (4 tasks)          | Wall time (ms)  |       52125.00 |             43110.75 |             -9014.25 |   9014.25 |              -17.29% |
-| inner | 8 (4 tasks)          | Requested calls |          5.125 |                4.625 |               -0.500 |     0.500 |               -9.76% |
-| inner | 8 (4 tasks)          | Output tokens   |       1909.125 |             1616.500 |             -292.625 |   292.625 |              -15.33% |
-| outer | 0 (0 tasks)          | All efficiency  |    unavailable |          unavailable |          unavailable |       n/a |          unavailable |
+| inner | 8 (4 tasks)          | Wall time (ms)  |      82275.875 |            55738.625 |            -26537.25 |  26537.25 |              -32.25% |
+| inner | 8 (4 tasks)          | Requested calls |          5.125 |                5.375 |               +0.250 |     0.250 |               +4.88% |
+| inner | 8 (4 tasks)          | Output tokens   |       3005.000 |             1808.250 |            -1196.750 |  1196.750 |              -39.83% |
+| outer | 3 (3 tasks)          | Wall time (ms)  |      170385.00 |            146816.00 |            -23569.00 |  23569.00 |              -13.83% |
+| outer | 3 (3 tasks)          | Requested calls |          7.000 |                6.000 |               -1.000 |     1.000 |              -14.29% |
+| outer | 3 (3 tasks)          | Output tokens   |       7015.333 |             6037.667 |             -977.667 |   977.667 |              -13.94% |
 
 #### Clustered bootstrap 95% intervals (`xorshift32` seed `20261218`, `10000` draws)
 
-| Tier  | Metric                      | Contributing tasks | Usable draws | 95% CI lower | 95% CI upper | Status                                |
-| ----- | --------------------------- | -----------------: | -----------: | -----------: | -----------: | ------------------------------------- |
-| inner | `passRateDeltaPp`           |                  4 |        10000 |            0 |            0 | reported                              |
-| inner | `wallMsDelta`               |                  4 |        10000 |    -29115.75 |      7292.75 | reported                              |
-| inner | `wallMsRelativePct`         |                  4 |        10000 |      -48.93% |       11.08% | reported                              |
-| inner | `requestedCallsDelta`       |                  4 |        10000 |           -2 |        1.125 | reported                              |
-| inner | `requestedCallsRelativePct` |                  4 |        10000 |      -33.33% |       24.32% | reported                              |
-| inner | `outputTokensDelta`         |                  4 |        10000 |     -1206.25 |      412.875 | reported                              |
-| inner | `outputTokensRelativePct`   |                  4 |        10000 |      -53.17% |       15.74% | reported                              |
-| outer | `passRateDeltaPp`           |                  3 |        10000 |            0 |            0 | reported                              |
-| outer | All 6 efficiency intervals  |                  0 |            0 |          n/a |          n/a | omitted (`insufficient_source_tasks`) |
+| Tier  | Metric                      | Contributing tasks | Usable draws | 95% CI lower | 95% CI upper | Status   |
+| ----- | --------------------------- | -----------------: | -----------: | -----------: | -----------: | -------- |
+| inner | `passRateDeltaPp`           |                  4 |        10000 |            0 |            0 | reported |
+| inner | `wallMsDelta`               |                  4 |        10000 |    -76308.50 |      3380.50 | reported |
+| inner | `wallMsRelativePct`         |                  4 |        10000 |      -48.53% |        8.55% | reported |
+| inner | `requestedCallsDelta`       |                  4 |        10000 |           -1 |         1.25 | reported |
+| inner | `requestedCallsRelativePct` |                  4 |        10000 |      -13.56% |       26.32% | reported |
+| inner | `outputTokensDelta`         |                  4 |        10000 |        -4102 |       472.25 | reported |
+| inner | `outputTokensRelativePct`   |                  4 |        10000 |      -59.06% |       38.18% | reported |
+| outer | `passRateDeltaPp`           |                  3 |        10000 |            0 |            0 | reported |
+| outer | `wallMsDelta`               |                  3 |        10000 |       -61400 |         7417 | reported |
+| outer | `wallMsRelativePct`         |                  3 |        10000 |      -24.72% |        4.09% | reported |
+| outer | `requestedCallsDelta`       |                  3 |        10000 |           -2 |            0 | reported |
+| outer | `requestedCallsRelativePct` |                  3 |        10000 |      -28.57% |           0% | reported |
+| outer | `outputTokensDelta`         |                  3 |        10000 |        -1768 |           48 | reported |
+| outer | `outputTokensRelativePct`   |                  3 |        10000 |      -36.31% |        0.64% | reported |
+
+### Quarantined historical campaigns (D17)
+
+Prior live campaigns are retained untouched outside Git purely as historical
+infrastructure-fault evidence and are superseded by Campaign v3 above:
+
+- **Campaign v1 (`run-d59c2a5a92e4` on `a9e5def1aec551968bb20d5444302b888f28851b`) - quarantined historical infrastructure-fault evidence (D17):**
+  All 6 outer rows (`0/3` per arm) were invalidated by Group A C1, where
+  `/app` inside the outer Terminal-Bench containers was owned by `root`
+  (`0755`) and unwriteable by worker UID `10001:10001`. Consequently,
+  `campaign-v1` does not represent outer task performance (by contrast, once
+  `/app` writability under UID `10001:10001` was provisioned and verified in L1,
+  Campaign v3 passed `3/3` outer pairs on both arms). Historical `campaign-v1`
+  pins (`calibrationId: e0e794561f722146c7d956c79566813ec078faf2298be2e7bccbdf11ea4a78ef`,
+  L2 `+2895` bytes / `+951` tokens, inner `8/8` per arm, replay `summarySha256`
+  `37633106c28eea4daffa038e290b1299a79351113cf59b175dec8cfbbc299db2`) remain
+  archived outside Git without modification.
+- **Campaign v2 (`run-42e201b58450` on `f61272b41b5f6f220a3f3afeba13fcd5afee4d72`) - quarantined partial historical campaign:**
+  Passed L1, L2 (`calibrationId: ad8d079a31a8c5a85bd9554cf8c82f56e291252b0b78a649ad42f0e4f2b55ac3`,
+  `+2895` bytes / `+951` tokens), L3 smoke (`both: 1` inner and `both: 1` outer
+  on `constraints-scheduling` confirming the C1 `/app` fix), and pair 3
+  (`inner-r1-02-stable-dedupe`, `both: 1`), then halted cleanly during L4 after
+  slot 7 (`inner-r1-03-csv-quoted-fields`, `bare-pi`, `supervisor_timeout` with
+  `successAfterTimeout: true`) uncovered a live `meter.ts` timeout-drain
+  reconciliation bug (post-cut `pi` `0/0` error `message_end` emitted before
+  cgroup freeze colliding with cleanly drained upstream usage and flagging
+  `accounting_incomplete`). Superseded by Campaign v3 after fixing `meter.ts`
+  via red/green TDD in `f3f6a86dff80821136203cecc6b9d4df842f0ca1`; `campaign-v2`
+  remains archived untouched outside Git.
 
 ### Failure taxonomy and per-gate stop rules
 
