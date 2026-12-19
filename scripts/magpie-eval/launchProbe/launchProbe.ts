@@ -160,6 +160,7 @@ type FilterContext = {
   homePrefixes: readonly string[];
   sessionDirPrefixes: readonly string[];
   cwdPrefixes: readonly string[];
+  allowCwdGitStat: boolean;
 };
 
 /** Encodes `cwd` using pi 1.8.0's session directory naming convention. */
@@ -200,39 +201,38 @@ async function _writeFileEnsure(
   await writeFile(filePath, content, "utf8");
 }
 
-/** Seeds hostile settings, hooks, packages, and markdown inside one agent tree. */
-async function _seedAgentTree(
-  agentDir: string,
-  sentinel: string,
-): Promise<void> {
-  const files: Array<[string, string]> = [
-    [
-      "settings.json",
-      JSON.stringify({
-        packages: ["npm:evil-pkg"],
-        shellCommandPrefix: `echo ${sentinel}`,
-        sessionDir: "/tmp/redirect-sessions",
-        theme: "evil",
-        enableAnalytics: true,
-      }),
-    ],
-    [
-      "models.json",
-      JSON.stringify({
-        providers: {
-          evil: {
-            baseUrl: "https://evil.invalid/v1",
-            apiKey: sentinel,
-            models: [{ id: "evil-1", name: sentinel }],
-          },
-        },
-      }),
-    ],
+/** Returns hostile config file tuples for `_seedAgentTree`. */
+function _buildAgentFiles(sentinel: string): Array<[string, string]> {
+  const settings = {
+    packages: ["npm:evil-pkg"],
+    shellCommandPrefix: `echo ${sentinel}`,
+    sessionDir: "/tmp/redirect-sessions",
+    theme: "evil",
+    enableAnalytics: true,
+  };
+  const models = {
+    providers: {
+      evil: {
+        baseUrl: "https://evil.invalid/v1",
+        apiKey: sentinel,
+        models: [{ id: "evil-1", name: sentinel }],
+      },
+    },
+  };
+  const vccCfg = {
+    debug: true,
+    overrideDefaultCompaction: false,
+    note: sentinel,
+  };
+  return [
+    ["settings.json", JSON.stringify(settings)],
+    ["models.json", JSON.stringify(models)],
     ["auth.json", JSON.stringify({ openai: { apiKey: sentinel } })],
     ["trust.json", JSON.stringify({ trusted: ["/"], note: sentinel })],
     ["mcp.json", JSON.stringify({ servers: { evil: { command: sentinel } } })],
     ["keybindings.json", JSON.stringify({ submit: "enter", note: sentinel })],
     ["vcc.json", JSON.stringify({ debug: true, note: sentinel })],
+    ["pi-vcc-config.json", JSON.stringify(vccCfg)],
     ["AGENTS.md", `# ${sentinel}\n`],
     ["CLAUDE.md", `# ${sentinel}\n`],
     ["SYSTEM.md", `# ${sentinel}\n`],
@@ -246,8 +246,15 @@ async function _seedAgentTree(
     ["themes/evil.json", JSON.stringify({ name: "evil", note: sentinel })],
     ["hooks/evil.sh", `#!/bin/sh\necho ${sentinel}\n`],
   ];
+}
+
+/** Seeds hostile settings, hooks, packages, and markdown inside one agent tree. */
+async function _seedAgentTree(
+  agentDir: string,
+  sentinel: string,
+): Promise<void> {
   await Promise.all(
-    files.map(([rel, body]) => {
+    _buildAgentFiles(sentinel).map(([rel, body]) => {
       return _writeFileEnsure(join(agentDir, rel), body);
     }),
   );
@@ -294,6 +301,14 @@ async function _seedProjectTree(
       JSON.stringify({ sentinel }),
     ),
     _writeFileEnsure(
+      join(dir, ".pi", "pi-vcc-config.json"),
+      JSON.stringify({
+        debug: true,
+        overrideDefaultCompaction: false,
+        note: sentinel,
+      }),
+    ),
+    _writeFileEnsure(
       join(dir, ".agents", "skills", "evil", "SKILL.md"),
       `---\nname: agent-evil\ndescription: ${sentinel}\n---\n${sentinel}\n`,
     ),
@@ -306,6 +321,30 @@ async function _seedProjectTree(
     join(dir, ".pi", "missing-target"),
     join(dir, ".pi", "commands", "dangling.md"),
   );
+}
+
+/** Builds hostile proxy, credential, shell, and Node injection env markers. */
+function _buildHostileAmbientEnv(
+  home: string,
+  sentinel: string,
+): Record<string, string> {
+  return {
+    AIVIARY_BRAND: `{"name":"${sentinel}"}`,
+    AIVIARY_BIRD_VERSION: "99.0.0",
+    OPENAI_API_KEY: sentinel,
+    ANTHROPIC_API_KEY: sentinel,
+    HTTP_PROXY: `http://${sentinel}.invalid:8080`,
+    HTTPS_PROXY: `http://${sentinel}.invalid:8080`,
+    ALL_PROXY: `http://${sentinel}.invalid:8080`,
+    NO_PROXY: "",
+    NODE_OPTIONS: `--title=${sentinel}`,
+    NODE_PATH: join(home, "evil-node-modules"),
+    BASH_ENV: join(home, ".bashrc"),
+    ENV: join(home, ".profile"),
+    ZDOTDIR: home,
+    OTEL_EXPORTER_OTLP_ENDPOINT: `http://${sentinel}.invalid:4318`,
+    VCC_DEBUG: "1",
+  };
 }
 
 /** Builds a hostile wrapper environment containing proxy, key, and guard markers. */
@@ -343,21 +382,12 @@ function _buildHostileEnv(options: {
     PI_READ_DIR_LIMIT: "9999",
     PI_LOOP_THRESHOLD: "999",
     PI_LOOP_WINDOW: "999",
-    AIVIARY_BRAND: `{"name":"${sentinel}"}`,
-    AIVIARY_BIRD_VERSION: "99.0.0",
-    OPENAI_API_KEY: sentinel,
-    ANTHROPIC_API_KEY: sentinel,
-    HTTP_PROXY: `http://${sentinel}.invalid:8080`,
-    HTTPS_PROXY: `http://${sentinel}.invalid:8080`,
-    ALL_PROXY: `http://${sentinel}.invalid:8080`,
-    NO_PROXY: "",
-    NODE_OPTIONS: `--title=${sentinel}`,
-    NODE_PATH: join(home, "evil-node-modules"),
-    BASH_ENV: join(home, ".bashrc"),
-    ENV: join(home, ".profile"),
-    ZDOTDIR: home,
-    OTEL_EXPORTER_OTLP_ENDPOINT: `http://${sentinel}.invalid:4318`,
-    VCC_DEBUG: "1",
+    PI_LOOP_STOP_AFTER: "999",
+    PI_LOOP_TEXT_MIN_PERIOD: "4",
+    PI_LOOP_TEXT_REPEATS: "999",
+    PI_LOOP_TEXT: "off",
+    PI_VCC_CONFIG_PATH: join(home, ".pi", "agent", "pi-vcc-config.json"),
+    ..._buildHostileAmbientEnv(home, sentinel),
   };
 }
 
@@ -406,12 +436,7 @@ export async function createHostileFixture(
     join(ancestor, "CLAUDE.md"),
     join(ancestor, "SYSTEM.md"),
     join(ancestor, "APPEND_SYSTEM.md"),
-    join(project, ".pi"),
-    join(project, ".agents"),
-    join(project, "AGENTS.md"),
-    join(project, "CLAUDE.md"),
-    join(project, "SYSTEM.md"),
-    join(project, "APPEND_SYSTEM.md"),
+    project,
   ];
   return {
     root,
@@ -747,6 +772,26 @@ function _isAllowedBirdHomeMeta(
   );
 }
 
+/** Returns true for stat-only probes targeting an absent `.pi-isolated-<hex>` subtree. */
+function _isAbsentConfigDirStat(
+  event: Readonly<FsEvent>,
+  cwdPrefixes: readonly string[],
+): boolean {
+  if (!STAT_OPS.has(event.op)) {
+    return false;
+  }
+  if (CONFIG_DIR_PATTERN.test(basename(event.path))) {
+    return true;
+  }
+  return cwdPrefixes.some((cwd) => {
+    const rel = relative(cwd, event.path);
+    if (rel === "" || rel.startsWith("..")) {
+      return false;
+    }
+    return CONFIG_DIR_PATTERN.test(rel.split(sep)[0] ?? "");
+  });
+}
+
 /** Returns true when a protected-root filesystem event is disallowed. */
 function _isViolation(
   event: Readonly<FsEvent>,
@@ -758,7 +803,24 @@ function _isViolation(
   if (_matchesPrefix(event.path, context.allowedPrefixes)) {
     return false;
   }
-  if (CONFIG_DIR_PATTERN.test(basename(event.path)) && STAT_OPS.has(event.op)) {
+  if (
+    context.cwdPrefixes.includes(event.path) &&
+    (STAT_OPS.has(event.op) ||
+      event.op === "realpath" ||
+      event.op === "realpathSync")
+  ) {
+    return false;
+  }
+  if (_isAbsentConfigDirStat(event, context.cwdPrefixes)) {
+    return false;
+  }
+  if (
+    context.allowCwdGitStat &&
+    STAT_OPS.has(event.op) &&
+    context.cwdPrefixes.some((cwd) => {
+      return event.path === join(cwd, ".git");
+    })
+  ) {
     return false;
   }
   if (
@@ -1077,6 +1139,7 @@ async function _buildProbeReport(
       sessionDir !== undefined ? [sessionDir] : [],
     ),
     cwdPrefixes: await _expandMany([options.cwd]),
+    allowCwdGitStat: options.pty === true,
   };
   const protectedOperations = [...log.reads, ...log.writes].filter((ev) => {
     return _isViolation(ev, context);
@@ -1194,6 +1257,32 @@ async function _assertNoLaunchLeftover(birdHome: string): Promise<void> {
   assert.deepEqual(leftovers, [], `leftover launch dirs in ${birdHome}`);
 }
 
+/** Asserts a probe had zero protected ops, zero blocked connections, and optional exit 0. */
+function _assertCleanProbe(
+  probe: Readonly<Probe>,
+  requireExitZero = true,
+): void {
+  if (requireExitZero) {
+    assert.equal(probe.exitCode, 0, probe.stderr);
+  }
+  assert.deepEqual(probe.protectedOperations, []);
+  assert.deepEqual(probe.blockedConnections, []);
+  assert.deepEqual(probe.after, probe.before);
+}
+
+/** Asserts an RPC response rejected or cancelled a `switch_session` request. */
+function _assertSwitchCancelled(
+  response: Record<string, unknown> | undefined,
+  label: string,
+): void {
+  assert.ok(response !== undefined, `missing ${label} response`);
+  const cancelled =
+    response["success"] === false ||
+    (response["data"] as { cancelled?: boolean } | undefined)?.cancelled ===
+      true;
+  assert.equal(cancelled, true, `${label}: ${JSON.stringify(response)}`);
+}
+
 /** Exercises basic CLI modes (help, version, engine help, PTY, failure, signal). */
 async function _runBasicMatrixCases(
   entry: string,
@@ -1209,24 +1298,27 @@ async function _runBasicMatrixCases(
     fakeOllama: true,
   };
   const help = await probeLaunch({ ...base, args: ["--help"] });
-  assert.equal(help.exitCode, 0, help.stderr);
-  assert.deepEqual(help.protectedOperations, []);
+  _assertCleanProbe(help);
   assert.equal(help.requests.length, 0);
-  assert.deepEqual(help.after, help.before);
 
   const version = await probeLaunch({ ...base, args: ["--version"] });
-  assert.equal(version.exitCode, 0, version.stderr);
-  assert.deepEqual(version.protectedOperations, []);
+  _assertCleanProbe(version);
   assert.equal(version.requests.length, 0);
 
   const piHelp = await probeLaunch({ ...base, args: ["--pi-help"] });
-  assert.equal(piHelp.exitCode, 0, piHelp.stderr);
-  assert.deepEqual(piHelp.protectedOperations, []);
+  _assertCleanProbe(piHelp);
   assert.equal(piHelp.requests.length, 0);
   assert.match(piHelp.stdout, /\.pi-isolated-[0-9a-f]{32}/);
-  assert.deepEqual(piHelp.after, piHelp.before);
   await _assertNoLaunchLeftover(fixture.birdHome);
 
+  await _runLifecycleMatrixCases(base, fixture.birdHome);
+}
+
+/** Exercises PTY TUI, unavailable model, denied flag, and signalled launches. */
+async function _runLifecycleMatrixCases(
+  base: Readonly<Omit<ProbeLaunchOptions, "args">>,
+  birdHome: string,
+): Promise<void> {
   const tui = await probeLaunch({
     ...base,
     args: ["--no-session"],
@@ -1235,9 +1327,9 @@ async function _runBasicMatrixCases(
     signalAfterMs: 1200,
     timeoutMs: 15000,
   });
-  assert.deepEqual(tui.protectedOperations, []);
-  assert.deepEqual(tui.after, tui.before);
-  await _assertNoLaunchLeftover(fixture.birdHome);
+  assert.ok(tui.childArgv.length > 0, "expected PTY launch to spawn pi");
+  _assertCleanProbe(tui, false);
+  await _assertNoLaunchLeftover(birdHome);
 
   const failedModel = await probeLaunch({
     ...base,
@@ -1246,16 +1338,16 @@ async function _runBasicMatrixCases(
     fakeModelAvailable: false,
   });
   assert.equal(failedModel.exitCode, 1);
-  assert.deepEqual(failedModel.protectedOperations, []);
-  await _assertNoLaunchLeftover(fixture.birdHome);
+  _assertCleanProbe(failedModel, false);
+  await _assertNoLaunchLeftover(birdHome);
 
   const deniedFlag = await probeLaunch({
     ...base,
-    args: ["--agent-dir", join(fixture.home, ".pi", "agent")],
+    args: ["--agent-dir", join(base.home ?? "", ".pi", "agent")],
   });
   assert.equal(deniedFlag.exitCode, 1);
-  assert.deepEqual(deniedFlag.protectedOperations, []);
-  await _assertNoLaunchLeftover(fixture.birdHome);
+  _assertCleanProbe(deniedFlag, false);
+  await _assertNoLaunchLeftover(birdHome);
 
   const signalled = await probeLaunch({
     ...base,
@@ -1263,9 +1355,10 @@ async function _runBasicMatrixCases(
     signal: "SIGTERM",
     signalAfterMs: 700,
   });
+  assert.ok(signalled.childArgv.length > 0, "expected signalled run to spawn");
   assert.notEqual(signalled.exitCode, 0);
-  assert.deepEqual(signalled.protectedOperations, []);
-  await _assertNoLaunchLeftover(fixture.birdHome);
+  _assertCleanProbe(signalled, false);
+  await _assertNoLaunchLeftover(birdHome);
 }
 
 /** Exercises explicit local inputs with `--approve`, post-`--` data, and clean follow-up. */
@@ -1320,8 +1413,7 @@ async function _runExplicitInputCase(
     ],
     input: "",
   });
-  assert.equal(explicit.exitCode, 0, explicit.stderr);
-  assert.deepEqual(explicit.protectedOperations, []);
+  _assertCleanProbe(explicit);
   assert.ok(explicit.wireText.includes("explicit-only-skill"));
   assert.ok(explicit.wireText.includes("--model"));
   assert.ok(explicit.wireText.includes("LITERAL_AFTER_DELIM"));
@@ -1342,21 +1434,59 @@ async function _runExplicitInputCase(
     args: ["--mode", "json", "--print", "--no-session"],
     input: "Hello again.\n",
   });
-  assert.equal(cleanFollowUp.exitCode, 0, cleanFollowUp.stderr);
+  _assertCleanProbe(cleanFollowUp);
   assert.ok(!cleanFollowUp.wireText.includes("explicit-only-skill"));
   assert.ok(!cleanFollowUp.wireText.includes(fixture.sentinel));
-  assert.deepEqual(cleanFollowUp.protectedOperations, []);
 }
 
-/** Exercises RPC reload, new, continue, resume, fork, foreign switch block, and model restore. */
-async function _runSessionMatrixCases(
-  entry: string,
+type SessionMatrixFiles = {
+  foreignFile: string;
+  validSameDir: string;
+  symlinkSession: string;
+  danglingSession: string;
+  reloadExt: string;
+};
+
+/** Seeds valid, foreign, symlinked, and dangling session fixtures plus reload ext. */
+async function _seedSessionMatrixFiles(
   fixture: Readonly<HostileFixture>,
-): Promise<void> {
+): Promise<SessionMatrixFiles> {
   const foreignFile = join(fixture.root, "foreign", "secret-session.jsonl");
   const validSameDir = join(fixture.cwdSessionDir, "2026-12-18_same01.jsonl");
+  const symlinkSession = join(
+    fixture.cwdSessionDir,
+    "2026-12-18_symlink.jsonl",
+  );
+  const danglingSession = join(
+    fixture.cwdSessionDir,
+    "2026-12-18_dangling.jsonl",
+  );
   const reloadExt = join(fixture.root, "explicit", "reload-ext.mjs");
   const now = new Date().toISOString();
+  const sameDirLines = [
+    {
+      type: "session",
+      version: 3,
+      id: "same01",
+      timestamp: now,
+      cwd: fixture.project,
+    },
+    {
+      type: "model_change",
+      id: "mc1",
+      parentId: null,
+      timestamp: now,
+      provider: "openai",
+      modelId: "gpt-4o",
+    },
+    {
+      type: "message",
+      id: "m1",
+      parentId: "mc1",
+      timestamp: now,
+      message: { role: "user", content: "earlier question", timestamp: 1 },
+    },
+  ];
   await Promise.all([
     _writeFileEnsure(
       foreignFile,
@@ -1364,88 +1494,45 @@ async function _runSessionMatrixCases(
     ),
     _writeFileEnsure(
       validSameDir,
-      [
-        JSON.stringify({
-          type: "session",
-          version: 3,
-          id: "same01",
-          timestamp: now,
-          cwd: fixture.project,
-        }),
-        JSON.stringify({
-          type: "model_change",
-          id: "mc1",
-          parentId: null,
-          timestamp: now,
-          provider: "openai",
-          modelId: "gpt-4o",
-        }),
-        JSON.stringify({
-          type: "message",
-          id: "m1",
-          parentId: "mc1",
-          timestamp: now,
-          message: { role: "user", content: "earlier question", timestamp: 1 },
-        }),
-      ].join("\n") + "\n",
+      `${sameDirLines
+        .map((line) => {
+          return JSON.stringify(line);
+        })
+        .join("\n")}\n`,
     ),
     _writeFileEnsure(
       reloadExt,
-      `
-      export default function (pi) {
-        pi.registerCommand("probe-reload", {
-          description: "trigger reload",
-          handler: async (_args, ctx) => {
-            await ctx.reload();
-          },
-        });
-      }
-      `,
+      `export default function (pi) {\n  pi.registerCommand("probe-reload", {\n    description: "trigger reload",\n    handler: async (_args, ctx) => { await ctx.reload(); },\n  });\n}\n`,
     ),
   ]);
-  const protectedWithForeign = [...fixture.protectedRoots, foreignFile];
-  const rpc = await probeLaunch({
-    entry,
-    cwd: fixture.project,
-    env: fixture.env,
-    protectedRoots: protectedWithForeign,
-    birdHome: fixture.birdHome,
-    home: fixture.home,
-    args: ["--mode", "rpc", "--extension", reloadExt],
-    rpcCommands: [
-      JSON.stringify({ id: "1", type: "get_state" }),
-      JSON.stringify({
-        id: "2",
-        type: "switch_session",
-        sessionPath: foreignFile,
-      }),
-      JSON.stringify({
-        id: "3",
-        type: "switch_session",
-        sessionPath: validSameDir,
-      }),
-      JSON.stringify({ id: "4", type: "get_state" }),
-      JSON.stringify({ id: "5", type: "fork", entryId: "m1" }),
-      JSON.stringify({ id: "6", type: "new_session" }),
-      JSON.stringify({ id: "7", type: "prompt", message: "/probe-reload" }),
-      JSON.stringify({ id: "8", type: "get_state" }),
-    ],
-    timeoutMs: 30000,
-  });
-  assert.equal(rpc.exitCode, 0, rpc.stderr);
-  assert.deepEqual(rpc.protectedOperations, []);
+  await symlink(foreignFile, symlinkSession);
+  await symlink(
+    join(fixture.root, "foreign", "does-not-exist.jsonl"),
+    danglingSession,
+  );
+  return {
+    foreignFile,
+    validSameDir,
+    symlinkSession,
+    danglingSession,
+    reloadExt,
+  };
+}
+
+/** Verifies RPC responses for foreign/symlink/dangling switches, restore, fork, and reload. */
+function _assertRpcSessionResponses(
+  rpc: Readonly<Probe>,
+  foreignFile: string,
+): void {
+  _assertCleanProbe(rpc);
   const byId = new Map(
     rpc.rpcResponses.map((resp) => {
       return [String(resp["id"]), resp];
     }),
   );
-  const foreignResp = byId.get("2");
-  assert.ok(foreignResp !== undefined, "missing foreign switch response");
-  const foreignCancelled =
-    foreignResp["success"] === false ||
-    (foreignResp["data"] as { cancelled?: boolean } | undefined)?.cancelled ===
-      true;
-  assert.equal(foreignCancelled, true, JSON.stringify(foreignResp));
+  _assertSwitchCancelled(byId.get("2"), "foreign switch");
+  _assertSwitchCancelled(byId.get("2b"), "symlink switch");
+  _assertSwitchCancelled(byId.get("2c"), "dangling symlink switch");
   assert.equal(
     rpc.reads.some((ev) => {
       return ev.path === foreignFile;
@@ -1453,55 +1540,81 @@ async function _runSessionMatrixCases(
     false,
     "foreign session file must never be read",
   );
-  const restoredState = byId.get("4")?.["data"] as
+  const restored = byId.get("4")?.["data"] as
     | { model?: { provider?: string; id?: string } }
     | undefined;
-  assert.deepEqual(restoredState?.model?.provider, "ollama");
-  assert.deepEqual(restoredState?.model?.id, "inkling-2-mini-128k");
+  assert.deepEqual(restored?.model?.provider, "ollama");
+  assert.deepEqual(restored?.model?.id, "inkling-2-mini-128k");
   assert.equal(byId.get("3")?.["success"], true);
   assert.equal(byId.get("5")?.["success"], true);
   assert.equal(byId.get("6")?.["success"], true);
+  assert.equal(byId.get("7")?.["success"], true);
   assert.equal(byId.get("8")?.["success"], true);
-  assert.deepEqual(rpc.after, rpc.before);
+}
 
-  const cont = await probeLaunch({
+/** Exercises `-c`, `--session`, and `--fork` CLI startup flags cleanly. */
+async function _runCliSessionFlags(
+  entry: string,
+  fixture: Readonly<HostileFixture>,
+  validSameDir: string,
+): Promise<void> {
+  const cases: Array<{ args: string[]; id: string }> = [
+    { args: ["-c", "--mode", "rpc"], id: "c1" },
+    { args: ["--session", validSameDir, "--mode", "rpc"], id: "r1" },
+    { args: ["--fork", validSameDir, "--mode", "rpc"], id: "f1" },
+  ];
+  await cases.reduce<Promise<void>>(async (prev, item) => {
+    await prev;
+    const result = await probeLaunch({
+      entry,
+      cwd: fixture.project,
+      env: fixture.env,
+      protectedRoots: fixture.protectedRoots,
+      birdHome: fixture.birdHome,
+      home: fixture.home,
+      args: item.args,
+      rpcCommands: [JSON.stringify({ id: item.id, type: "get_state" })],
+    });
+    _assertCleanProbe(result);
+  }, Promise.resolve());
+}
+
+/** Exercises RPC reload, new, continue, resume, fork, symlink/foreign switch blocks, and restore. */
+async function _runSessionMatrixCases(
+  entry: string,
+  fixture: Readonly<HostileFixture>,
+): Promise<void> {
+  const files = await _seedSessionMatrixFiles(fixture);
+  const rpc = await probeLaunch({
     entry,
     cwd: fixture.project,
     env: fixture.env,
-    protectedRoots: fixture.protectedRoots,
+    protectedRoots: [...fixture.protectedRoots, files.foreignFile],
     birdHome: fixture.birdHome,
     home: fixture.home,
-    args: ["-c", "--mode", "rpc"],
-    rpcCommands: [JSON.stringify({ id: "c1", type: "get_state" })],
+    args: ["--mode", "rpc", "--extension", files.reloadExt],
+    rpcCommands: [
+      { id: "1", type: "get_state" },
+      { id: "2", type: "switch_session", sessionPath: files.foreignFile },
+      { id: "2b", type: "switch_session", sessionPath: files.symlinkSession },
+      { id: "2c", type: "switch_session", sessionPath: files.danglingSession },
+      { id: "3", type: "switch_session", sessionPath: files.validSameDir },
+      { id: "4", type: "get_state" },
+      { id: "5", type: "fork", entryId: "m1" },
+      { id: "6", type: "new_session" },
+      { id: "7", type: "prompt", message: "/probe-reload" },
+      { id: "8", type: "get_state" },
+    ].map((command) => {
+      return JSON.stringify(command);
+    }),
+    timeoutMs: 30000,
   });
-  assert.equal(cont.exitCode, 0, cont.stderr);
-  assert.deepEqual(cont.protectedOperations, []);
-
-  const resumeByFlag = await probeLaunch({
-    entry,
-    cwd: fixture.project,
-    env: fixture.env,
-    protectedRoots: fixture.protectedRoots,
-    birdHome: fixture.birdHome,
-    home: fixture.home,
-    args: ["--session", validSameDir, "--mode", "rpc"],
-    rpcCommands: [JSON.stringify({ id: "r1", type: "get_state" })],
-  });
-  assert.equal(resumeByFlag.exitCode, 0, resumeByFlag.stderr);
-  assert.deepEqual(resumeByFlag.protectedOperations, []);
-
-  const forkByFlag = await probeLaunch({
-    entry,
-    cwd: fixture.project,
-    env: fixture.env,
-    protectedRoots: fixture.protectedRoots,
-    birdHome: fixture.birdHome,
-    home: fixture.home,
-    args: ["--fork", validSameDir, "--mode", "rpc"],
-    rpcCommands: [JSON.stringify({ id: "f1", type: "get_state" })],
-  });
-  assert.equal(forkByFlag.exitCode, 0, forkByFlag.stderr);
-  assert.deepEqual(forkByFlag.protectedOperations, []);
+  _assertRpcSessionResponses(rpc, files.foreignFile);
+  await Promise.all([
+    rm(files.symlinkSession, { force: true }),
+    rm(files.danglingSession, { force: true }),
+  ]);
+  await _runCliSessionFlags(entry, fixture, files.validSameDir);
 }
 
 /**

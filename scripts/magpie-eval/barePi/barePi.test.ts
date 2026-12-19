@@ -25,6 +25,7 @@ import {
   buildSterileArmEnv,
   EVAL_HOME_DIR,
   EVAL_NODE_PATH,
+  EVAL_PATH,
   runBarePi,
   validateTaskStdinBytes,
   writeBarePiModelsConfig,
@@ -226,6 +227,7 @@ describe("runBarePi and barePi wrapper", () => {
     expect(probeA.childEnv["PI_PACKAGE_DIR"]).toBe(
       join(evalHomeA, "launch", "package"),
     );
+    expect(probeA.childEnv["PATH"]).toBe(EVAL_PATH);
 
     const realNode = await realpath(process.execPath);
     const realPiBin = await realpath(PI_CLI_LINK);
@@ -367,6 +369,27 @@ describe("runBarePi and barePi wrapper", () => {
     expect(corruptResult.status).toBe(1);
     expect(corruptResult.stderr).toMatch(/digest mismatch/i);
   }, 60000);
+
+  it("ignores ambient PATH in main.ts and always passes EVAL_PATH", async () => {
+    const root = await _makeTempDir("bare-path-");
+    const evalHome = join(root, "eval-home");
+    const cwd = join(root, "app");
+    await mkdir(cwd, { recursive: true });
+    const probe = await probeLaunch({
+      entry: BARE_MAIN,
+      args: [],
+      cwd,
+      env: {
+        PATH: "/ambient/evil/bin:/another/custom/dir",
+        HOME: "/nonexistent",
+        MAGPIE_EVAL_HOME: evalHome,
+      },
+      input: "Reply with OK.\n",
+      birdHome: evalHome,
+    });
+    expect(probe.exitCode, probe.stderr).toBe(0);
+    expect(probe.childEnv["PATH"]).toBe(EVAL_PATH);
+  }, 20000);
 
   it("passes the full Task 6 isolation matrix for magpie-legacy (arm B)", async () => {
     await runIsolationMatrix({

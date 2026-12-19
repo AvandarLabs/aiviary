@@ -4,7 +4,6 @@ import {
   readFile,
   readdir,
   rm,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -44,6 +43,27 @@ describe("launchProbe", () => {
       sentinel: "AMBIENT_SENTINEL_9F42",
     });
     tempDirs.push(fixture.root);
+
+    expect(fixture.env["PI_VCC_CONFIG_PATH"]).toBe(
+      join(fixture.home, ".pi", "agent", "pi-vcc-config.json"),
+    );
+    expect(fixture.env["PI_LOOP_STOP_AFTER"]).toBeDefined();
+    expect(fixture.env["PI_LOOP_TEXT_MIN_PERIOD"]).toBeDefined();
+    expect(fixture.env["PI_LOOP_TEXT_REPEATS"]).toBeDefined();
+    expect(fixture.env["PI_LOOP_TEXT"]).toBe("off");
+    expect(
+      await readFile(
+        join(fixture.home, ".pi", "agent", "pi-vcc-config.json"),
+        "utf8",
+      ),
+    ).toContain(fixture.sentinel);
+    expect(
+      await readFile(
+        join(fixture.project, ".pi", "pi-vcc-config.json"),
+        "utf8",
+      ),
+    ).toContain(fixture.sentinel);
+    expect(fixture.protectedRoots).toContain(fixture.project);
 
     // Positive detection control: a script that deliberately reads a decoy
     // inside a protected root MUST be flagged by the observer.
@@ -108,6 +128,11 @@ describe("launchProbe", () => {
     expect(probe.childEnv["HTTP_PROXY"]).toBeUndefined();
     expect(probe.childEnv["NODE_OPTIONS"]).toBeUndefined();
     expect(probe.childEnv["PI_READ_DIR_LIMIT"]).toBeUndefined();
+    expect(probe.childEnv["PI_VCC_CONFIG_PATH"]).toBeUndefined();
+    expect(probe.childEnv["PI_LOOP_STOP_AFTER"]).toBeUndefined();
+    expect(probe.childEnv["PI_LOOP_TEXT_MIN_PERIOD"]).toBeUndefined();
+    expect(probe.childEnv["PI_LOOP_TEXT_REPEATS"]).toBeUndefined();
+    expect(probe.childEnv["PI_LOOP_TEXT"]).toBeUndefined();
     expect(probe.childEnv["MAGPIE_OFFLINE"]).toBeUndefined();
     expect(probe.childEnv["PI_OFFLINE"]).toBe("1");
     expect(probe.childEnv["PI_SKIP_VERSION_CHECK"]).toBe("1");
@@ -169,7 +194,6 @@ describe("launchProbe", () => {
             key: process.env.OPENAI_API_KEY,
             offline: process.env.PI_OFFLINE,
           }));
-          pi.sendUserMessage;
         });
       }
       `,
@@ -216,9 +240,5 @@ describe("launchProbe", () => {
       offline: string;
     };
     expect(captured).toEqual({ key: "OPTOUT_KEY_123", offline: "1" });
-    // Verify broken symlink fixture support compiles cleanly.
-    const dangling = join(root, "dangling");
-    await symlink(join(root, "missing"), dangling);
-    expect(dangling).toContain("dangling");
   }, 120000);
 });

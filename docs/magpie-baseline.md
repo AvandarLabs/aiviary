@@ -20,27 +20,37 @@ bundle with no production bypass and no real port takeover:
   unmodified caller argv and env before injecting the child-role preload.
 - **Loopback fake Ollama:** An ephemeral in-process HTTP server binds
   `127.0.0.1` on port `0` for `GET /api/tags` and `POST /v1/chat/completions`
-  (SSE and JSON). `observe.mjs` rewrites only `http://localhost:11434` /
-  `http://127.0.0.1:11434` fetches to that ephemeral port and blocks every
-  other outbound socket, TLS, HTTP, HTTPS, fetch, or UDP attempt.
+  (SSE and JSON). `observe.mjs` intercepts `fetch` (`localhost`, `127.0.0.1`),
+  `http.request`/`http.get`, and `net.Socket.prototype.connect` (`localhost`,
+  `127.0.0.1`, and `::1`) on port `11434`, redirecting them to that ephemeral loopback port and blocking
+  every other outbound socket, TLS, HTTP, HTTPS, fetch, or UDP attempt.
 - **Hostile fixture and invariants:** `createHostileFixture()` seeds `HOME`,
   `~/.pi`, all bird homes (`crow`, `magpie`, `magpie-legacy`, `pigeon`), an
-  ancestor directory, and the project directory with settings-selected
-  packages, shell prefixes, extensions, MCP markers, templates, skills, themes,
-  `AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`, trust, auth,
-  hooks, session redirects, keybindings, VCC files, guard variables, proxy and
-  injection markers, invalid project `.pi/settings.json`, legacy
-  `.pi/commands`, and a dangling symlink.
+  ancestor directory, and the full project directory (including `project`
+  itself in `protectedRoots` so newly created siblings are detected) with
+  settings-selected packages, shell prefixes, extensions, MCP markers,
+  templates, skills, themes, `AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`,
+  `APPEND_SYSTEM.md`, trust, auth, hooks, session redirects, keybindings,
+  `pi-vcc-config.json` / `.pi/pi-vcc-config.json` (plus `PI_VCC_CONFIG_PATH`),
+  `PI_READ_DIR_LIMIT` and `PI_LOOP_*` guard variables (`PI_LOOP_THRESHOLD`,
+  `PI_LOOP_WINDOW`, `PI_LOOP_STOP_AFTER`, `PI_LOOP_TEXT_MIN_PERIOD`,
+  `PI_LOOP_TEXT_REPEATS`, `PI_LOOP_TEXT`), proxy and injection markers, invalid
+  project `.pi/settings.json`, legacy `.pi/commands`, and a dangling symlink.
 - **Allowed observations:** Only ancestor `.agents/skills` stat/lstat/access
   checks (never directory enumeration or reads beneath it), absent generated
-  `.pi-isolated-<hex>` component probes, the bird's private `launch*` directory
+  `.pi-isolated-<hex>` component probes under `cwd` and its ancestors
+  (stat/lstat/access/existsSync only; never created, enumerated, or written),
+  `cwd` metadata stats/realpaths, a stat-only `cwd/.git` check during PTY TUI
+  runs (used by pi's footer; never permitted on non-TUI runs or read/written),
+  the bird's private `launch*` directory
   (removed on exit), and its own `agent/sessions/<encoded-cwd>` tree are
   permitted. Before/after snapshots verify exact modes, SHA-256 digests, and
   symlink targets for every protected tree.
 - **Matrix coverage:** `runIsolationMatrix()` exercises a positive decoy-read
   control (in `launchProbe.test.ts`), `--help`, `--version`, `--pi-help`,
   ordinary TUI inside a disposable Python PTY, `--mode json --print`, RPC
-  (`get_state`, foreign `switch_session` cancellation before read using
+  (`get_state`, foreign, symlinked-to-foreign, and dangling-symlink
+  `switch_session` cancellation before read using
   `ctx.sessionManager.getSessionDir()`, same-dir `switch_session` restoring the
   locked model, `fork`, `new_session`, and `ctx.reload()`), `-c`, `--session`,
   `--fork`, failed and signalled launches (confirming no leftover `launch*`

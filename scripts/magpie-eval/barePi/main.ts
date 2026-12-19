@@ -22,7 +22,6 @@ if (rawHome === "") {
   process.exitCode = await runBarePi(process.argv.slice(2), {
     home,
     cwd: process.cwd(),
-    path: process.env["PATH"],
     isStdinTty: process.stdin.isTTY === true,
   });
 }
