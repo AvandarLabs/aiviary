@@ -1,5 +1,8 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import type { Stats } from "node:fs";
+import { lstat, open, readdir, readFile, realpath } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
@@ -16,6 +19,12 @@ export const PINNED_PI_BIN_PATH = "dist/bundle/cli.js" as const;
 
 /** Maximum concurrent file reads while hashing the package inventory. */
 const HASH_BATCH_SIZE = 64;
+
+/** Open flags that refuse symlinks and prevent blocking on FIFOs. */
+export const SAFE_OPEN_FLAGS =
+  constants.O_RDONLY |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_NONBLOCK ?? 0);
 
 /** Verified canonical location of the pinned pi distribution. */
 export type PinnedPi = {
@@ -193,34 +202,56 @@ async function _verifyManifest(
   inventory: Readonly<PinnedPiInventory>,
 ): Promise<void> {
   const manifestPath = join(realRoot, "package.json");
-  await _assertRealRegularFile(realRoot, manifestPath, "package.json");
-  const raw = await readFile(manifestPath, "utf8");
-  let parsedJson: unknown;
+  const manifestStats = await _assertRealRegularFile(
+    realRoot,
+    manifestPath,
+    "package.json",
+  );
+  const raw = (
+    await readVerifiedRegularFile({
+      filePath: manifestPath,
+      expectedStats: manifestStats,
+      label: "Pinned pi package.json",
+    })
+  ).toString("utf8");
+  const parsed = MANIFEST_SCHEMA.safeParse(_parseManifestJson(raw));
+  if (!parsed.success) {
+    throw new Error("Pinned pi package.json must be a JSON object.");
+  }
+  _assertManifestFields(parsed.data, inventory);
+}
+
+/** Parses `package.json` UTF-8 text with context on malformed JSON. */
+function _parseManifestJson(raw: string): unknown {
   try {
-    parsedJson = JSON.parse(raw);
+    return JSON.parse(raw);
   } catch (error: unknown) {
     throw new Error("Pinned pi package.json is not valid JSON.", {
       cause: error,
     });
   }
-  const parsed = MANIFEST_SCHEMA.safeParse(parsedJson);
-  if (!parsed.success) {
-    throw new Error("Pinned pi package.json must be a JSON object.");
-  }
-  const { name, version, bin } = parsed.data;
-  if (name !== inventory.packageName) {
+}
+
+/** Verifies exact `name`, `version`, and `bin.pi` fields against `inventory`. */
+function _assertManifestFields(
+  manifest: Readonly<{ name?: unknown; version?: unknown; bin?: unknown }>,
+  inventory: Readonly<PinnedPiInventory>,
+): void {
+  if (manifest.name !== inventory.packageName) {
     throw new Error(
-      `Unexpected pi package name: expected ${inventory.packageName}, got ${String(name)}.`,
+      `Unexpected pi package name: expected ${inventory.packageName}, got ${String(manifest.name)}.`,
     );
   }
-  if (version !== inventory.version) {
+  if (manifest.version !== inventory.version) {
     throw new Error(
-      `Unexpected pi package version: expected ${inventory.version}, got ${String(version)}.`,
+      `Unexpected pi package version: expected ${inventory.version}, got ${String(manifest.version)}.`,
     );
   }
   const binRecord =
-    typeof bin === "object" && bin !== null && !Array.isArray(bin)
-      ? (bin as Record<string, unknown>)
+    typeof manifest.bin === "object" &&
+    manifest.bin !== null &&
+    !Array.isArray(manifest.bin)
+      ? (manifest.bin as Record<string, unknown>)
       : undefined;
   if (binRecord?.["pi"] !== inventory.binPath) {
     throw new Error(
@@ -247,7 +278,7 @@ async function _assertRealRegularFile(
   realRoot: string,
   filePath: string,
   label: string,
-): Promise<void> {
+): Promise<Stats> {
   const stats = await lstat(filePath);
   if (stats.isSymbolicLink()) {
     throw new Error(`Pinned pi refuses symlinked entry: ${label}`);
@@ -258,6 +289,54 @@ async function _assertRealRegularFile(
   const canonical = await realpath(filePath);
   if (canonical !== filePath || !_isStrictlyWithin(realRoot, canonical)) {
     throw new Error(`Pinned pi entry real path drifted outside root: ${label}`);
+  }
+  return stats;
+}
+
+/** Extracts an errno code from an unknown filesystem error. */
+function _errorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Opens `filePath` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, confirms the open
+ * descriptor is a regular file matching `expectedStats` `(dev, ino)`, and reads
+ * its bytes without reopening the path.
+ *
+ * @param options Canonical path, pre-open `lstat` result, and diagnostic label.
+ * @returns Raw file bytes.
+ */
+export async function readVerifiedRegularFile(
+  options: Readonly<{ filePath: string; expectedStats: Stats; label: string }>,
+): Promise<Buffer> {
+  const { filePath, expectedStats, label } = options;
+  let handle: FileHandle;
+  try {
+    handle = await open(filePath, SAFE_OPEN_FLAGS);
+  } catch (error: unknown) {
+    if (_errorCode(error) === "ELOOP") {
+      throw new Error(`${label} must not be a symlink: ${filePath}`, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+  try {
+    const fdStats = await handle.stat();
+    if (
+      !fdStats.isFile() ||
+      fdStats.dev !== expectedStats.dev ||
+      fdStats.ino !== expectedStats.ino
+    ) {
+      throw new Error(`${label} changed before open: ${filePath}`);
+    }
+    return await handle.readFile();
+  } finally {
+    await handle.close();
   }
 }
 
@@ -351,8 +430,16 @@ async function _verifyFileDigest(
   expectedHex: string,
 ): Promise<void> {
   const filePath = join(realRoot, ...relativePath.split("/"));
-  await _assertRealRegularFile(realRoot, filePath, relativePath);
-  const bytes = await readFile(filePath);
+  const fileStats = await _assertRealRegularFile(
+    realRoot,
+    filePath,
+    relativePath,
+  );
+  const bytes = await readVerifiedRegularFile({
+    filePath,
+    expectedStats: fileStats,
+    label: `Pinned pi entry ${relativePath}`,
+  });
   const actualDigest = createHash("sha256").update(bytes).digest();
   const expectedDigest = Buffer.from(expectedHex, "hex");
   if (

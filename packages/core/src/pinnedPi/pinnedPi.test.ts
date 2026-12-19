@@ -101,8 +101,11 @@ afterEach(async () => {
 describe("resolvePinnedPi", () => {
   it("resolves and verifies the installed pinned pi distribution", async () => {
     const decoy = await _createPathDecoy();
-    const originalPath = process.env["PATH"] ?? "";
-    process.env["PATH"] = `${decoy.binDir}${delimiter}${originalPath}`;
+    const originalPath = process.env["PATH"];
+    process.env["PATH"] =
+      originalPath === undefined
+        ? decoy.binDir
+        : `${decoy.binDir}${delimiter}${originalPath}`;
     try {
       const pinned = await resolvePinnedPi();
       expect(pinned.version).toBe(PINNED_PI_VERSION);
@@ -124,7 +127,11 @@ describe("resolvePinnedPi", () => {
       expect(lockfile).toContain(inventory.tarballIntegrity);
       expect(await decoy.countCalls()).toBe(0);
     } finally {
-      process.env["PATH"] = originalPath;
+      if (originalPath === undefined) {
+        delete process.env["PATH"];
+      } else {
+        process.env["PATH"] = originalPath;
+      }
     }
   });
 

@@ -1,10 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { constants } from "node:fs";
 import {
   lstat,
   mkdir,
   open,
-  readFile,
   readlink,
   realpath,
   rm,
@@ -14,6 +12,7 @@ import {
 } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import {
+  basename,
   dirname,
   isAbsolute,
   join,
@@ -28,6 +27,8 @@ import {
   loadPinnedPiInventory,
   PINNED_PI_BIN_PATH,
   PINNED_PI_VERSION,
+  readVerifiedRegularFile,
+  SAFE_OPEN_FLAGS,
 } from "../pinnedPi/pinnedPi.ts";
 import type { PinnedPi } from "../pinnedPi/pinnedPi.ts";
 
@@ -135,6 +136,25 @@ async function _isAllowedDarwinSystemLink(prefix: string): Promise<boolean> {
   return stats.isSymbolicLink() && stats.uid === 0 && target === expectedTarget;
 }
 
+/** Maps a verified root-owned Darwin `/var`, `/tmp`, or `/etc` alias prefix. */
+export async function normalizeDarwinSystemAlias(
+  cleanPath: string,
+): Promise<string> {
+  if (process.platform !== "darwin") {
+    return cleanPath;
+  }
+  const match = Object.keys(DARWIN_SYSTEM_LINKS).find((prefix) => {
+    return cleanPath === prefix || cleanPath.startsWith(`${prefix}/`);
+  });
+  if (match === undefined || !(await _isAllowedDarwinSystemLink(match))) {
+    return cleanPath;
+  }
+  const target = DARWIN_SYSTEM_LINKS[match];
+  return target === undefined
+    ? cleanPath
+    : join("/", target, cleanPath.slice(match.length));
+}
+
 /**
  * Validates that every existing component in `inputPath` is free of symlinks
  * (excluding macOS root-owned `/var`, `/tmp`, and `/etc` aliases) and creates
@@ -152,47 +172,63 @@ export async function resolveSafeDirectory(
     throw new Error(`${options.label} must not be the filesystem root.`);
   }
   const prefixes = _prefixesFromRoot(normalized);
-  await prefixes.slice(1).reduce(async (previous, prefix) => {
-    await previous;
-    await _checkOrCreateSafeSegment({
-      prefix,
-      label: options.label,
-      createMissing: options.createMissing,
-    });
-  }, Promise.resolve());
-  return realpath(normalized);
+  const expectedCanonical = await prefixes
+    .slice(1)
+    .reduce<Promise<string>>(async (previous, prefix) => {
+      const parentCanonical = await previous;
+      return _checkOrCreateSafeSegment({
+        prefix,
+        parentCanonical,
+        label: options.label,
+        createMissing: options.createMissing,
+      });
+    }, Promise.resolve(root));
+  const actualCanonical = await realpath(normalized);
+  if (actualCanonical !== expectedCanonical) {
+    throw new Error(
+      `${options.label} canonical path drifted during validation: ${normalized}`,
+    );
+  }
+  return actualCanonical;
 }
+
+type CheckSafeSegmentOptions = {
+  prefix: string;
+  parentCanonical: string;
+  label: string;
+  createMissing: boolean;
+};
 
 /** Validates one existing directory prefix or creates it when missing. */
 async function _checkOrCreateSafeSegment(
-  options: Readonly<{ prefix: string; label: string; createMissing: boolean }>,
-): Promise<void> {
+  options: Readonly<CheckSafeSegmentOptions>,
+): Promise<string> {
+  const { prefix, parentCanonical, label, createMissing } = options;
   try {
-    const stats = await lstat(options.prefix);
+    const stats = await lstat(prefix);
     if (stats.isSymbolicLink()) {
-      if (await _isAllowedDarwinSystemLink(options.prefix)) {
-        return;
+      const darwinTarget = DARWIN_SYSTEM_LINKS[prefix];
+      if (
+        darwinTarget !== undefined &&
+        (await _isAllowedDarwinSystemLink(prefix))
+      ) {
+        return join("/", darwinTarget);
       }
-      throw new Error(
-        `${options.label} must not traverse a symlink: ${options.prefix}`,
-      );
+      throw new Error(`${label} must not traverse a symlink: ${prefix}`);
     }
     if (!stats.isDirectory()) {
-      throw new Error(
-        `${options.label} contains a non-directory segment: ${options.prefix}`,
-      );
+      throw new Error(`${label} contains a non-directory segment: ${prefix}`);
     }
   } catch (error: unknown) {
     if (_errorCode(error) !== "ENOENT") {
       throw error;
     }
-    if (!options.createMissing) {
-      throw new Error(`${options.label} does not exist: ${options.prefix}`, {
-        cause: error,
-      });
+    if (!createMissing) {
+      throw new Error(`${label} does not exist: ${prefix}`, { cause: error });
     }
-    await _mkdirVerifiedDirectory(options.prefix, options.label);
+    await _mkdirVerifiedDirectory(prefix, label);
   }
+  return join(parentCanonical, basename(prefix));
 }
 
 /** Creates a `0700` directory and verifies a concurrent creator did not plant a link. */
@@ -233,6 +269,37 @@ async function _collectCwdAncestors(cwd: string): Promise<string[]> {
   return Array.from(ancestorSet);
 }
 
+/** Returns the first existing path matching `configDir` in `cwd` or its ancestors. */
+async function _findCollidingConfigDir(
+  options: Readonly<{ cwd: string; configDir: string }>,
+): Promise<string | undefined> {
+  if (!CONFIG_DIR_PATTERN.test(options.configDir)) {
+    throw new Error(
+      `Invalid private configDir component: ${options.configDir}`,
+    );
+  }
+  const ancestors = await _collectCwdAncestors(options.cwd);
+  return ancestors.reduce<Promise<string | undefined>>(
+    async (previous, ancestor) => {
+      const found = await previous;
+      if (found !== undefined) {
+        return found;
+      }
+      const candidatePath = join(ancestor, options.configDir);
+      try {
+        await lstat(candidatePath);
+        return candidatePath;
+      } catch (error: unknown) {
+        if (_errorCode(error) === "ENOENT") {
+          return undefined;
+        }
+        throw error;
+      }
+    },
+    Promise.resolve(undefined),
+  );
+}
+
 /**
  * Verifies a generated `configDir` component does not exist (including as a
  * dangling symlink) in `cwd` or any of its ancestors.
@@ -242,25 +309,10 @@ async function _collectCwdAncestors(cwd: string): Promise<string[]> {
 export async function assertConfigDirAbsentInTree(
   options: Readonly<{ cwd: string; configDir: string }>,
 ): Promise<void> {
-  if (!CONFIG_DIR_PATTERN.test(options.configDir)) {
-    throw new Error(
-      `Invalid private configDir component: ${options.configDir}`,
-    );
+  const collidingPath = await _findCollidingConfigDir(options);
+  if (collidingPath !== undefined) {
+    throw new Error(`Private configDir collision at ${collidingPath}.`);
   }
-  const ancestors = await _collectCwdAncestors(options.cwd);
-  await ancestors.reduce(async (previous, ancestor) => {
-    await previous;
-    const candidatePath = join(ancestor, options.configDir);
-    try {
-      await lstat(candidatePath);
-      throw new Error(`Private configDir collision at ${candidatePath}.`);
-    } catch (error: unknown) {
-      if (_errorCode(error) === "ENOENT") {
-        return;
-      }
-      throw error;
-    }
-  }, Promise.resolve());
 }
 
 /**
@@ -284,16 +336,14 @@ export async function chooseAbsentConfigDir(
   if (!CONFIG_DIR_PATTERN.test(candidate)) {
     throw new Error(`Generated configDir has invalid format: ${candidate}`);
   }
-  try {
-    await assertConfigDirAbsentInTree({ cwd, configDir: candidate });
+  const collidingPath = await _findCollidingConfigDir({
+    cwd,
+    configDir: candidate,
+  });
+  if (collidingPath === undefined) {
     return candidate;
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "";
-    if (!message.includes("collision")) {
-      throw error;
-    }
-    return chooseAbsentConfigDir(cwd, generateCandidate, remainingAttempts - 1);
   }
+  return chooseAbsentConfigDir(cwd, generateCandidate, remainingAttempts - 1);
 }
 
 /** Allocates `home/launch` exclusively, falling back to `launch-<hex>` on collision. */
@@ -374,7 +424,11 @@ async function _readVerifiedPiManifest(
     throw new Error("Pinned pi package.json is not a regular file.");
   }
   const [manifestBytes, inventory] = await Promise.all([
-    readFile(manifestPath),
+    readVerifiedRegularFile({
+      filePath: manifestPath,
+      expectedStats: manifestStats,
+      label: "Pinned pi package.json",
+    }),
     loadPinnedPiInventory(),
   ]);
   const expectedHex = inventory.files["package.json"];
@@ -444,10 +498,7 @@ function _buildViewManifest(
 async function _readRegularManifestUtf8(filePath: string): Promise<string> {
   let handle: FileHandle;
   try {
-    handle = await open(
-      filePath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-    );
+    handle = await open(filePath, SAFE_OPEN_FLAGS);
   } catch (error: unknown) {
     if (_errorCode(error) === "ELOOP") {
       throw new Error(
@@ -585,6 +636,57 @@ async function _disposeLaunchRoot(
   }
 }
 
+type PopulateLaunchOptions = {
+  pi: Readonly<PinnedPi>;
+  originalManifest: Readonly<Record<string, unknown>>;
+  configDir: string;
+  agentDir: string;
+  packageDir: string;
+};
+
+/** Creates `agent/` and `package/`, writes the view manifest, and links pinned assets. */
+async function _populateLaunchTree(
+  options: Readonly<PopulateLaunchOptions>,
+): Promise<void> {
+  const { pi, originalManifest, configDir, agentDir, packageDir } = options;
+  await mkdir(agentDir, { mode: 0o700 });
+  await mkdir(packageDir, { mode: 0o700 });
+  const viewManifest = _buildViewManifest(originalManifest, configDir);
+  await writeFile(
+    join(packageDir, "package.json"),
+    `${JSON.stringify(viewManifest, undefined, 2)}\n`,
+    { flag: "wx", mode: 0o400 },
+  );
+  await Promise.all(
+    PACKAGE_VIEW_ENTRIES.map((entry) => {
+      return symlink(
+        join(pi.root, entry.name),
+        join(packageDir, entry.name),
+        entry.kind,
+      );
+    }),
+  );
+}
+
+/** Builds a shared, retryable, idempotent disposal callback for `root`. */
+function _createDisposeHandler(
+  realHome: string,
+  root: string,
+): () => Promise<void> {
+  let disposePromise: Promise<void> | undefined;
+  return () => {
+    if (disposePromise === undefined) {
+      disposePromise = _disposeLaunchRoot(realHome, root).catch(
+        (error: unknown) => {
+          disposePromise = undefined;
+          throw error;
+        },
+      );
+    }
+    return disposePromise;
+  };
+}
+
 /**
  * Creates a fresh `0700` launch directory and `PI_PACKAGE_DIR` view under a
  * validated `home` so pi reads an absent random `piConfig.configDir` instead
@@ -609,36 +711,25 @@ export async function createPrivateLaunch(
   const agentDir = join(root, "agent");
   const packageDir = join(root, "package");
   try {
-    await mkdir(agentDir, { mode: 0o700 });
-    await mkdir(packageDir, { mode: 0o700 });
-    const viewManifest = _buildViewManifest(originalManifest, configDir);
-    await writeFile(
-      join(packageDir, "package.json"),
-      `${JSON.stringify(viewManifest, undefined, 2)}\n`,
-      { flag: "wx", mode: 0o400 },
-    );
-    await Promise.all(
-      PACKAGE_VIEW_ENTRIES.map((entry) => {
-        const target = join(options.pi.root, entry.name);
-        const linkPath = join(packageDir, entry.name);
-        return symlink(target, linkPath, entry.kind);
-      }),
-    );
+    await _populateLaunchTree({
+      pi: options.pi,
+      originalManifest,
+      configDir,
+      agentDir,
+      packageDir,
+    });
   } catch (error: unknown) {
-    await _disposeLaunchRoot(realHome, root);
+    try {
+      await _disposeLaunchRoot(realHome, root);
+    } catch {
+      // Preserve the primary setup error if cleanup also fails.
+    }
     throw error;
   }
-  let isDisposed = false;
   return {
     root,
     agentDir,
     packageDir,
-    dispose: async () => {
-      if (isDisposed) {
-        return;
-      }
-      isDisposed = true;
-      await _disposeLaunchRoot(realHome, root);
-    },
+    dispose: _createDisposeHandler(realHome, root),
   };
 }

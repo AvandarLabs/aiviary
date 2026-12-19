@@ -2,6 +2,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -412,5 +413,36 @@ describe("resolveLocalInputs", () => {
       "--append-system-prompt",
       fileUrl,
     ]);
+  });
+
+  it("cleans up materialized prompt files if a later token or theme fails validation", async () => {
+    const cwd = await _makeTempDir("iso-args-cleanup-cwd-");
+    const userHome = await _makeTempDir("iso-args-cleanup-home-");
+    const promptDir = await _makeTempDir("iso-args-cleanup-prompts-");
+
+    await expect(
+      resolveLocalInputs({
+        args: [
+          "--system-prompt",
+          "--agent-dir",
+          "--use-theme",
+          "no-such-theme",
+        ],
+        cwd,
+        userHome,
+        promptDir,
+      }),
+    ).rejects.toThrow(/theme/i);
+    expect(await readdir(promptDir)).toEqual([]);
+
+    await expect(
+      resolveLocalInputs({
+        args: ["--system-prompt", "--agent-dir", "-e", "./missing-ext.ts"],
+        cwd,
+        userHome,
+        promptDir,
+      }),
+    ).rejects.toThrow(/does not exist/i);
+    expect(await readdir(promptDir)).toEqual([]);
   });
 });

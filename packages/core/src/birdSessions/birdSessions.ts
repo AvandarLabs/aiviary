@@ -1,5 +1,4 @@
-import { constants } from "node:fs";
-import type { Stats } from "node:fs";
+import type { Dirent, Stats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -19,8 +18,10 @@ import {
   tokenizeIsolatedArgs,
 } from "../isolatedArgs/isolatedArgs.ts";
 import type { CliToken } from "../isolatedArgs/isolatedArgs.ts";
+import { SAFE_OPEN_FLAGS } from "../pinnedPi/pinnedPi.ts";
 import {
   assertConfigDirAbsentInTree,
+  normalizeDarwinSystemAlias,
   readPrivateConfigDir,
   resolveSafeDirectory,
 } from "../privateLaunch/privateLaunch.ts";
@@ -57,7 +58,54 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const SESSION_PREFIX_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const HEADER_CHUNK_BYTES = 4096;
 const MAX_HEADER_SCAN_BYTES = 1024 * 1024;
-const NOFOLLOW_FLAG = constants.O_NOFOLLOW ?? 0;
+const SESSION_IO_BATCH_SIZE = 64;
+
+type SessionRecord = {
+  path: string;
+  mtimeMs: number;
+  header: ParsedSessionHeader | undefined;
+};
+
+type ValidateContainedFileOptions = {
+  rootDir: string;
+  target: string;
+  requireValidHeader: boolean;
+  requireValidCwd: boolean;
+  configDir?: string;
+};
+
+type ResolveSessionFlagOptions = {
+  flag: string;
+  value: string;
+  cwd: string;
+  userHome: string;
+  paths: Readonly<SafeHomePaths>;
+  records: readonly SessionRecord[];
+  configDir?: string;
+};
+
+type ValidateSessionIdOptions = {
+  value: string;
+  paths: Readonly<SafeHomePaths>;
+  records: readonly SessionRecord[];
+  configDir?: string;
+};
+
+type ValidateEnumeratedOptions = {
+  flags: ReadonlySet<string>;
+  cwd: string;
+  records: readonly SessionRecord[];
+  configDir?: string;
+};
+
+type RewriteSessionTokensOptions = {
+  tokens: readonly CliToken[];
+  cwd: string;
+  userHome: string;
+  paths: Readonly<SafeHomePaths>;
+  records: readonly SessionRecord[];
+  configDir?: string;
+};
 
 const SESSION_HEADER_SCHEMA = z.looseObject({
   type: z.literal("session"),
@@ -127,6 +175,48 @@ export function encodeSessionCwd(cwd: string): string {
   return `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
+/** Maps `items` through `mapper` in bounded batches of `SESSION_IO_BATCH_SIZE`. */
+async function _mapInBatches<T, R>(
+  items: readonly T[],
+  mapper: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const batches: T[][] = [];
+  items.forEach((item, index) => {
+    const batchIndex = Math.floor(index / SESSION_IO_BATCH_SIZE);
+    const batch = batches[batchIndex];
+    if (batch === undefined) {
+      batches.push([item]);
+    } else {
+      batch.push(item);
+    }
+  });
+  return batches.reduce<Promise<R[]>>(async (previous, batch) => {
+    const accumulated = await previous;
+    const mapped = await Promise.all(batch.map(mapper));
+    return [...accumulated, ...mapped];
+  }, Promise.resolve([]));
+}
+
+/** Finds the highest index in `prefixes` that exists according to `lstat`. */
+async function _findLastExistingPrefixIndex(
+  prefixes: readonly string[],
+  index = 1,
+): Promise<number> {
+  const prefix = prefixes[index];
+  if (prefix === undefined) {
+    return prefixes.length - 1;
+  }
+  try {
+    await lstat(prefix);
+    return _findLastExistingPrefixIndex(prefixes, index + 1);
+  } catch (error: unknown) {
+    if (_errorCode(error) === "ENOENT") {
+      return index - 1;
+    }
+    throw error;
+  }
+}
+
 /** Validates existing ancestors of `home` and returns its canonical path without creating it. */
 async function _resolveHomeWithoutCreating(home: string): Promise<string> {
   const normalized = _normalizeClean(home, "home");
@@ -146,22 +236,7 @@ async function _resolveHomeWithoutCreating(home: string): Promise<string> {
     },
     [root],
   );
-  const probe = async (index: number): Promise<number> => {
-    const prefix = prefixes[index];
-    if (prefix === undefined) {
-      return prefixes.length - 1;
-    }
-    try {
-      await lstat(prefix);
-      return probe(index + 1);
-    } catch (error: unknown) {
-      if (_errorCode(error) === "ENOENT") {
-        return index - 1;
-      }
-      throw error;
-    }
-  };
-  const lastExistingIndex = await probe(1);
+  const lastExistingIndex = await _findLastExistingPrefixIndex(prefixes);
   const existingPath = prefixes[lastExistingIndex] ?? root;
   const canonicalExisting =
     existingPath === root
@@ -204,6 +279,19 @@ async function _checkOptionalRealSubdir(
   }
 }
 
+/** Builds a `SafeHomePaths` record when the sessions root does not yet exist. */
+function _missingSessionsPaths(
+  sessionsRoot: string,
+  encoded: string,
+): SafeHomePaths {
+  return {
+    sessionsRoot,
+    cwdSessionDir: join(sessionsRoot, encoded),
+    sessionsRootExists: false,
+    cwdSessionDirExists: false,
+  };
+}
+
 /** Validates `home/agent/sessions/<encoded-cwd>` without following symlinks or creating dirs. */
 async function _inspectBirdSessionPaths(
   home: string,
@@ -217,13 +305,7 @@ async function _inspectBirdSessionPaths(
     "agent directory",
   );
   if (!agent.exists) {
-    const sessionsRoot = join(agent.path, "sessions");
-    return {
-      sessionsRoot,
-      cwdSessionDir: join(sessionsRoot, encoded),
-      sessionsRootExists: false,
-      cwdSessionDirExists: false,
-    };
+    return _missingSessionsPaths(join(agent.path, "sessions"), encoded);
   }
   const sessions = await _checkOptionalRealSubdir(
     agent.path,
@@ -231,12 +313,7 @@ async function _inspectBirdSessionPaths(
     "sessions root",
   );
   if (!sessions.exists) {
-    return {
-      sessionsRoot: sessions.path,
-      cwdSessionDir: join(sessions.path, encoded),
-      sessionsRootExists: false,
-      cwdSessionDirExists: false,
-    };
+    return _missingSessionsPaths(sessions.path, encoded);
   }
   const cwdDir = await _checkOptionalRealSubdir(
     sessions.path,
@@ -251,29 +328,52 @@ async function _inspectBirdSessionPaths(
   };
 }
 
-/** Maps a target path to its relative path inside `rootDir` (without calling `realpath`). */
-function _relativeInsideRoot(
-  cleanInputRoot: string,
+/** Maps a target path to its relative path inside `realRoot` without following user symlinks. */
+async function _relativeInsideRoot(
   realRoot: string,
   cleanTarget: string,
-): string {
-  if (_isStrictlyWithin(realRoot, cleanTarget)) {
-    return relative(realRoot, cleanTarget);
-  }
-  if (
-    cleanInputRoot !== realRoot &&
-    _isStrictlyWithin(cleanInputRoot, cleanTarget)
-  ) {
-    return relative(cleanInputRoot, cleanTarget);
+): Promise<string> {
+  const mappedTarget = await normalizeDarwinSystemAlias(cleanTarget);
+  if (_isStrictlyWithin(realRoot, mappedTarget)) {
+    return relative(realRoot, mappedTarget);
   }
   throw new Error(
     `Session path escapes the allowed session directory: ${cleanTarget}`,
   );
 }
 
+/** Walks `segments` below `current` with `lstat`, returning the verified leaf stats. */
+async function _walkConfinedSegments(
+  segments: readonly string[],
+  cleanTarget: string,
+  index: number,
+  current: string,
+): Promise<Stats> {
+  const segment = segments[index];
+  if (segment === undefined) {
+    throw new Error(`Session target must name a file: ${cleanTarget}`);
+  }
+  const nextPath = join(current, segment);
+  const stats = await lstat(nextPath);
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Session path must not traverse a symlink: ${nextPath}`);
+  }
+  if (index === segments.length - 1) {
+    if (!stats.isFile()) {
+      throw new Error(`Session target must be a regular file: ${nextPath}`);
+    }
+    return stats;
+  }
+  if (!stats.isDirectory()) {
+    throw new Error(
+      `Session directory segment is not a directory: ${nextPath}`,
+    );
+  }
+  return _walkConfinedSegments(segments, cleanTarget, index + 1, nextPath);
+}
+
 /** Walks each segment under `realRoot` with `lstat`, rejecting any symlink or non-file leaf. */
 async function _lstatConfinedFile(
-  cleanInputRoot: string,
   realRoot: string,
   target: string,
 ): Promise<{ canonicalPath: string; stats: Stats }> {
@@ -281,38 +381,11 @@ async function _lstatConfinedFile(
   if (!cleanTarget.endsWith(".jsonl")) {
     throw new Error(`Session target must be a .jsonl file: ${cleanTarget}`);
   }
-  const rel = _relativeInsideRoot(cleanInputRoot, realRoot, cleanTarget);
+  const rel = await _relativeInsideRoot(realRoot, cleanTarget);
   const segments = rel.split(sep).filter((segment) => {
     return segment.length > 0;
   });
-  const walkSegments = async (
-    index: number,
-    current: string,
-  ): Promise<Stats> => {
-    const segment = segments[index];
-    if (segment === undefined) {
-      throw new Error(`Session target must name a file: ${cleanTarget}`);
-    }
-    const nextPath = join(current, segment);
-    const stats = await lstat(nextPath);
-    if (stats.isSymbolicLink()) {
-      throw new Error(`Session path must not traverse a symlink: ${nextPath}`);
-    }
-    const isLeaf = index === segments.length - 1;
-    if (isLeaf) {
-      if (!stats.isFile()) {
-        throw new Error(`Session target must be a regular file: ${nextPath}`);
-      }
-      return stats;
-    }
-    if (!stats.isDirectory()) {
-      throw new Error(
-        `Session directory segment is not a directory: ${nextPath}`,
-      );
-    }
-    return walkSegments(index + 1, nextPath);
-  };
-  const stats = await walkSegments(0, realRoot);
+  const stats = await _walkConfinedSegments(segments, cleanTarget, 0, realRoot);
   const expectedPath = join(realRoot, ...segments);
   const canonicalPath = await realpath(expectedPath);
   if (
@@ -390,12 +463,23 @@ async function _scanHeaderFromHandle(
   return scan(0, "");
 }
 
-/** Opens a verified session file with `O_NOFOLLOW`, checks inode identity, and reads its header. */
+/** Opens a verified session file with `O_NOFOLLOW | O_NONBLOCK`, checks inode identity, and reads its header. */
 async function _readSessionHeaderSafely(
   canonicalPath: string,
   expectedStats: Stats,
 ): Promise<ParsedSessionHeader | undefined> {
-  const handle = await open(canonicalPath, constants.O_RDONLY | NOFOLLOW_FLAG);
+  let handle: FileHandle;
+  try {
+    handle = await open(canonicalPath, SAFE_OPEN_FLAGS);
+  } catch (error: unknown) {
+    if (_errorCode(error) === "ELOOP") {
+      throw new Error(
+        `Session path must not traverse a symlink: ${canonicalPath}`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
   try {
     const fdStats = await handle.stat();
     if (
@@ -440,22 +524,14 @@ async function _assertValidSessionCwd(
 
 /** Validates a single session file inside `rootDir` and returns its canonical path and header. */
 async function _validateContainedSessionFile(
-  options: Readonly<{
-    rootDir: string;
-    target: string;
-    requireValidHeader: boolean;
-    requireValidCwd: boolean;
-    configDir?: string;
-  }>,
+  options: Readonly<ValidateContainedFileOptions>,
 ): Promise<{ canonicalPath: string; header: ParsedSessionHeader | undefined }> {
-  const cleanInputRoot = _normalizeClean(options.rootDir, "sessionDir");
   const realRoot = await resolveSafeDirectory({
-    path: cleanInputRoot,
+    path: _normalizeClean(options.rootDir, "sessionDir"),
     label: "sessionDir",
     createMissing: false,
   });
   const { canonicalPath, stats } = await _lstatConfinedFile(
-    cleanInputRoot,
     realRoot,
     options.target,
   );
@@ -498,6 +574,36 @@ export async function assertBirdSession(
   });
 }
 
+/** Validates one `.jsonl` directory entry directly inside `cwdSessionDir`. */
+async function _checkSafeSessionEntry(
+  cwdSessionDir: string,
+  entry: Dirent,
+): Promise<{ path: string; stats: Stats }> {
+  const fullPath = join(cwdSessionDir, entry.name);
+  if (entry.isSymbolicLink()) {
+    throw new Error(
+      `Session directory contains a symlinked session file: ${fullPath}`,
+    );
+  }
+  const stats = await lstat(fullPath);
+  if (stats.isSymbolicLink()) {
+    throw new Error(
+      `Session directory contains a symlinked session file: ${fullPath}`,
+    );
+  }
+  if (!stats.isFile()) {
+    throw new Error(
+      `Session directory contains a non-regular entry: ${fullPath}`,
+    );
+  }
+  if ((await realpath(fullPath)) !== fullPath) {
+    throw new Error(
+      `Session file alias drifted outside sessionDir: ${fullPath}`,
+    );
+  }
+  return { path: fullPath, stats };
+}
+
 /** Lists and `lstat`-validates every `.jsonl` entry directly inside `cwdSessionDir`. */
 async function _listSafeSessionCandidates(
   cwdSessionDir: string,
@@ -506,56 +612,24 @@ async function _listSafeSessionCandidates(
   const jsonlEntries = entries.filter((entry) => {
     return entry.name.endsWith(".jsonl");
   });
-  return Promise.all(
-    jsonlEntries.map(async (entry) => {
-      const fullPath = join(cwdSessionDir, entry.name);
-      if (entry.isSymbolicLink()) {
-        throw new Error(
-          `Session directory contains a symlinked session file: ${fullPath}`,
-        );
-      }
-      const stats = await lstat(fullPath);
-      if (stats.isSymbolicLink()) {
-        throw new Error(
-          `Session directory contains a symlinked session file: ${fullPath}`,
-        );
-      }
-      if (!stats.isFile()) {
-        throw new Error(
-          `Session directory contains a non-regular entry: ${fullPath}`,
-        );
-      }
-      if ((await realpath(fullPath)) !== fullPath) {
-        throw new Error(
-          `Session file alias drifted outside sessionDir: ${fullPath}`,
-        );
-      }
-      return { path: fullPath, stats };
-    }),
-  );
+  return _mapInBatches(jsonlEntries, (entry) => {
+    return _checkSafeSessionEntry(cwdSessionDir, entry);
+  });
 }
 
 /** Validates every enumerated `.jsonl` candidate in `cwdSessionDir` and returns their headers. */
 async function _readAllSafeSessionHeaders(
   cwdSessionDir: string,
   exists: boolean,
-): Promise<
-  Array<{
-    path: string;
-    mtimeMs: number;
-    header: ParsedSessionHeader | undefined;
-  }>
-> {
+): Promise<SessionRecord[]> {
   if (!exists) {
     return [];
   }
   const candidates = await _listSafeSessionCandidates(cwdSessionDir);
-  return Promise.all(
-    candidates.map(async ({ path, stats }) => {
-      const header = await _readSessionHeaderSafely(path, stats);
-      return { path, mtimeMs: stats.mtimeMs, header };
-    }),
-  );
+  return _mapInBatches(candidates, async ({ path, stats }) => {
+    const header = await _readSessionHeaderSafely(path, stats);
+    return { path, mtimeMs: stats.mtimeMs, header };
+  });
 }
 
 /** Returns true when a `--session` / `--fork` operand is treated as a file path by pi 1.8.0. */
@@ -663,18 +737,7 @@ function _resolveExplicitSessionPath(
 
 /** Resolves one `--session`, `--fork`, `--export`, or `--session-id` flag token. */
 async function _resolveSessionFlagValue(
-  options: Readonly<{
-    flag: string;
-    value: string;
-    cwd: string;
-    userHome: string;
-    paths: Readonly<SafeHomePaths>;
-    records: ReadonlyArray<{
-      path: string;
-      header: ParsedSessionHeader | undefined;
-    }>;
-    configDir?: string;
-  }>,
+  options: Readonly<ResolveSessionFlagOptions>,
 ): Promise<string> {
   const { flag, value, cwd, userHome, paths, records, configDir } = options;
   if (flag === "--session-id") {
@@ -696,15 +759,7 @@ async function _resolveSessionFlagValue(
 
 /** Validates `--session-id <id>` format and any matching existing session file. */
 async function _validateSessionIdOperand(
-  options: Readonly<{
-    value: string;
-    paths: Readonly<SafeHomePaths>;
-    records: ReadonlyArray<{
-      path: string;
-      header: ParsedSessionHeader | undefined;
-    }>;
-    configDir?: string;
-  }>,
+  options: Readonly<ValidateSessionIdOptions>,
 ): Promise<string> {
   const { value, paths, records, configDir } = options;
   if (!SESSION_ID_PATTERN.test(value)) {
@@ -732,55 +787,52 @@ async function _validateSessionIdOperand(
   return value;
 }
 
+/** Validates the newest matching session candidate selected by `-c`/`--continue`. */
+async function _validateContinueCandidate(
+  cwd: string,
+  records: readonly SessionRecord[],
+  configDir: string | undefined,
+): Promise<void> {
+  const resolvedCwd = resolve(cwd);
+  const sorted = [...records].sort((left, right) => {
+    return right.mtimeMs - left.mtimeMs;
+  });
+  const recent = sorted.find((record) => {
+    const headerCwd = record.header?.cwd;
+    return (
+      typeof headerCwd === "string" &&
+      headerCwd !== "" &&
+      resolve(cwd, headerCwd) === resolvedCwd
+    );
+  });
+  if (recent !== undefined) {
+    await _assertValidSessionCwd({
+      header: recent.header,
+      filePath: recent.path,
+      configDir,
+    });
+  }
+}
+
 /** Validates candidates enumerated by `-c`/`--continue` or `-r`/`--resume`. */
 async function _validateEnumeratedSessions(
-  options: Readonly<{
-    flags: ReadonlySet<string>;
-    cwd: string;
-    records: ReadonlyArray<{
-      path: string;
-      mtimeMs: number;
-      header: ParsedSessionHeader | undefined;
-    }>;
-    configDir?: string;
-  }>,
+  options: Readonly<ValidateEnumeratedOptions>,
 ): Promise<void> {
   const { flags, cwd, records, configDir } = options;
-  const resolvedCwd = resolve(cwd);
   if (flags.has("-r") || flags.has("--resume")) {
-    await Promise.all(
-      records.map(async (record) => {
-        if (record.header === undefined) {
-          return;
-        }
+    await _mapInBatches(records, async (record) => {
+      if (record.header !== undefined) {
         await _assertValidSessionCwd({
           header: record.header,
           filePath: record.path,
           configDir,
         });
-      }),
-    );
+      }
+    });
     return;
   }
   if (flags.has("-c") || flags.has("--continue")) {
-    const sorted = [...records].sort((left, right) => {
-      return right.mtimeMs - left.mtimeMs;
-    });
-    const recent = sorted.find((record) => {
-      const headerCwd = record.header?.cwd;
-      return (
-        typeof headerCwd === "string" &&
-        headerCwd !== "" &&
-        resolve(cwd, headerCwd) === resolvedCwd
-      );
-    });
-    if (recent !== undefined) {
-      await _assertValidSessionCwd({
-        header: recent.header,
-        filePath: recent.path,
-        configDir,
-      });
-    }
+    await _validateContinueCandidate(cwd, records, configDir);
   }
 }
 
@@ -836,52 +888,50 @@ function _needsSessionEnumeration(
   });
 }
 
+/** Appends rewritten argv segment(s) for a single token to `rewritten`. */
+async function _appendRewrittenToken(
+  token: CliToken,
+  options: Readonly<RewriteSessionTokensOptions>,
+  rewritten: string[],
+): Promise<void> {
+  if (token.kind === "delimiter") {
+    rewritten.push("--");
+    return;
+  }
+  if (token.kind === "positional") {
+    rewritten.push(token.value);
+    return;
+  }
+  if (token.kind === "file") {
+    rewritten.push(token.raw);
+    return;
+  }
+  rewritten.push(token.flag);
+  if (token.value === undefined) {
+    return;
+  }
+  const nextValue = SESSION_VALUE_FLAGS.has(token.flag)
+    ? await _resolveSessionFlagValue({
+        flag: token.flag,
+        value: token.value,
+        cwd: options.cwd,
+        userHome: options.userHome,
+        paths: options.paths,
+        records: options.records,
+        configDir: options.configDir,
+      })
+    : token.value;
+  rewritten.push(nextValue);
+}
+
 /** Rewrites tokenized arguments, validating session flags in place. */
 async function _rewriteSessionTokens(
-  options: Readonly<{
-    tokens: readonly CliToken[];
-    cwd: string;
-    userHome: string;
-    paths: Readonly<SafeHomePaths>;
-    records: ReadonlyArray<{
-      path: string;
-      header: ParsedSessionHeader | undefined;
-    }>;
-    configDir?: string;
-  }>,
+  options: Readonly<RewriteSessionTokensOptions>,
 ): Promise<string[]> {
-  const { tokens, cwd, userHome, paths, records, configDir } = options;
   const rewritten: string[] = [];
-  await tokens.reduce(async (previous, token) => {
+  await options.tokens.reduce(async (previous, token) => {
     await previous;
-    if (token.kind === "delimiter") {
-      rewritten.push("--");
-      return;
-    }
-    if (token.kind === "positional") {
-      rewritten.push(token.value);
-      return;
-    }
-    if (token.kind === "file") {
-      rewritten.push(token.raw);
-      return;
-    }
-    rewritten.push(token.flag);
-    if (token.value === undefined) {
-      return;
-    }
-    const nextValue = SESSION_VALUE_FLAGS.has(token.flag)
-      ? await _resolveSessionFlagValue({
-          flag: token.flag,
-          value: token.value,
-          cwd,
-          userHome,
-          paths,
-          records,
-          configDir,
-        })
-      : token.value;
-    rewritten.push(nextValue);
+    await _appendRewrittenToken(token, options, rewritten);
   }, Promise.resolve());
   return rewritten;
 }

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -583,5 +584,51 @@ describe("createPrivateLaunch", () => {
       }),
     ).rejects.toThrow();
     await expect(lstat(missingHomeOnBadPi)).rejects.toThrow();
+
+    // Non-collision ENOENT on a path whose name contains "collision" must not retry.
+    let generatorCalls = 0;
+    const missingCollisionPath = join(base, "my-collision-missing");
+    await expect(
+      chooseAbsentConfigDir(missingCollisionPath, () => {
+        generatorCalls += 1;
+        return fallback;
+      }),
+    ).rejects.toThrow(/ENOENT/);
+    expect(generatorCalls).toBe(1);
+  });
+
+  it("shares in-flight dispose, supports retry after failure, and stays idempotent", async () => {
+    const pi = await resolvePinnedPi();
+    const base = await _makeTempDir("private-launch-dispose-");
+    const home = join(base, "home");
+    const cwd = join(base, "cwd");
+    await mkdir(home, { mode: 0o700 });
+    await mkdir(cwd);
+
+    const first = await createPrivateLaunch({ home, cwd, pi });
+    if (process.getuid?.() !== 0) {
+      await chmod(first.root, 0o500);
+      try {
+        await expect(first.dispose()).rejects.toThrow();
+      } finally {
+        await chmod(first.root, 0o700);
+      }
+      expect((await lstat(first.root)).isDirectory()).toBe(true);
+    }
+
+    const firstCall = first.dispose();
+    const secondCall = first.dispose();
+    expect(secondCall).toBe(firstCall);
+    await Promise.all([firstCall, secondCall]);
+    await expect(lstat(first.root)).rejects.toThrow();
+
+    const replacement = await createPrivateLaunch({ home, cwd, pi });
+    try {
+      expect(replacement.root).toBe(first.root);
+      await first.dispose();
+      expect((await lstat(replacement.root)).isDirectory()).toBe(true);
+    } finally {
+      await replacement.dispose();
+    }
   });
 });

@@ -6,6 +6,7 @@ import {
   readdir,
   readFile,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
@@ -193,84 +194,95 @@ function _splitLongEquals(arg: string): { flag: string; hasEquals: boolean } {
   return { flag: arg.slice(0, equalsIndex), hasEquals: true };
 }
 
+type ConsumedOption = {
+  token: CliToken;
+  consumed: number;
+  missingValue: boolean;
+};
+
+/** Builds a `ConsumedOption` for a flag token with an optional consumed value. */
+function _flagResult(
+  flag: string,
+  value: string | undefined,
+  missingValue = false,
+): ConsumedOption {
+  const token: CliToken =
+    value === undefined
+      ? { kind: "flag", flag, afterDelimiter: false }
+      : { kind: "flag", flag, value, afterDelimiter: false };
+  return { token, consumed: value === undefined ? 1 : 2, missingValue };
+}
+
 /** Handles one option argument before `--`, returning the consumed count. */
 function _consumeOption(
   argv: readonly string[],
   index: number,
   arg: string,
-): { token: CliToken; consumed: number; missingValue: boolean } {
+): ConsumedOption {
   const next = argv[index + 1];
-  const { hasEquals } = _splitLongEquals(arg);
-  if (hasEquals || BOOLEAN_FLAGS.has(arg)) {
-    return {
-      token: { kind: "flag", flag: arg, afterDelimiter: false },
-      consumed: 1,
-      missingValue: false,
-    };
+  if (_splitLongEquals(arg).hasEquals || BOOLEAN_FLAGS.has(arg)) {
+    return _flagResult(arg, undefined);
   }
   if (UNCONDITIONAL_VALUE_FLAGS.has(arg)) {
-    if (next !== undefined) {
-      return {
-        token: { kind: "flag", flag: arg, value: next, afterDelimiter: false },
-        consumed: 2,
-        missingValue: false,
-      };
-    }
-    return {
-      token: { kind: "flag", flag: arg, afterDelimiter: false },
-      consumed: 1,
-      missingValue: true,
-    };
+    return _flagResult(arg, next, next === undefined);
   }
   if (CONDITIONAL_VALUE_FLAGS.has(arg)) {
-    if (next !== undefined && !next.startsWith("-")) {
-      return {
-        token: { kind: "flag", flag: arg, value: next, afterDelimiter: false },
-        consumed: 2,
-        missingValue: false,
-      };
-    }
-    return {
-      token: { kind: "flag", flag: arg, afterDelimiter: false },
-      consumed: 1,
-      missingValue: true,
-    };
+    const valid = next !== undefined && !next.startsWith("-");
+    return _flagResult(arg, valid ? next : undefined, !valid);
   }
   if (arg === "--print" || arg === "-p") {
     const takesOperand =
       next !== undefined &&
       !next.startsWith("@") &&
       (!next.startsWith("-") || next.startsWith("---"));
-    return {
-      token: {
-        kind: "flag",
-        flag: arg,
-        value: takesOperand ? next : undefined,
-        afterDelimiter: false,
-      },
-      consumed: takesOperand ? 2 : 1,
-      missingValue: false,
-    };
+    return _flagResult(arg, takesOperand ? next : undefined);
   }
   if (arg === "--list-models" || arg.startsWith("--")) {
     const takesOperand =
       next !== undefined && !next.startsWith("-") && !next.startsWith("@");
-    return {
-      token: {
-        kind: "flag",
-        flag: arg,
-        value: takesOperand ? next : undefined,
-        afterDelimiter: false,
-      },
-      consumed: takesOperand ? 2 : 1,
-      missingValue: false,
-    };
+    return _flagResult(arg, takesOperand ? next : undefined);
   }
-  return {
-    token: { kind: "flag", flag: arg, afterDelimiter: false },
-    consumed: 1,
-    missingValue: false,
-  };
+  return _flagResult(arg, undefined);
+}
+
+/** Advances `state` for one argument in `argv`. */
+function _scanArgument(
+  state: ScanState,
+  argv: readonly string[],
+  arg: string,
+  index: number,
+): ScanState {
+  if (index < state.skipUntil) {
+    return state;
+  }
+  if (state.afterDelimiter) {
+    state.tokens.push(
+      arg.startsWith("@")
+        ? { kind: "file", raw: arg, afterDelimiter: true }
+        : { kind: "positional", value: arg, afterDelimiter: true },
+    );
+    return state;
+  }
+  if (arg === "--") {
+    state.tokens.push({ kind: "delimiter" });
+    state.afterDelimiter = true;
+    return state;
+  }
+  if (arg.startsWith("@")) {
+    state.tokens.push({ kind: "file", raw: arg, afterDelimiter: false });
+    return state;
+  }
+  if (arg.startsWith("-")) {
+    const { token, consumed, missingValue } = _consumeOption(argv, index, arg);
+    state.tokens.push(token);
+    state.skipUntil = index + consumed;
+    if (missingValue) {
+      state.missingValueFlags.push(arg);
+    }
+    return state;
+  }
+  state.tokens.push({ kind: "positional", value: arg, afterDelimiter: false });
+  return state;
 }
 
 /**
@@ -290,44 +302,7 @@ export function tokenizeIsolatedArgs(argv: readonly string[]): {
     missingValueFlags: [],
   };
   const finalState = argv.reduce<ScanState>((state, arg, index) => {
-    if (index < state.skipUntil) {
-      return state;
-    }
-    if (state.afterDelimiter) {
-      const token: CliToken = arg.startsWith("@")
-        ? { kind: "file", raw: arg, afterDelimiter: true }
-        : { kind: "positional", value: arg, afterDelimiter: true };
-      state.tokens.push(token);
-      return state;
-    }
-    if (arg === "--") {
-      state.tokens.push({ kind: "delimiter" });
-      state.afterDelimiter = true;
-      return state;
-    }
-    if (arg.startsWith("@")) {
-      state.tokens.push({ kind: "file", raw: arg, afterDelimiter: false });
-      return state;
-    }
-    if (arg.startsWith("-")) {
-      const { token, consumed, missingValue } = _consumeOption(
-        argv,
-        index,
-        arg,
-      );
-      state.tokens.push(token);
-      state.skipUntil = index + consumed;
-      if (missingValue) {
-        state.missingValueFlags.push(arg);
-      }
-      return state;
-    }
-    state.tokens.push({
-      kind: "positional",
-      value: arg,
-      afterDelimiter: false,
-    });
-    return state;
+    return _scanArgument(state, argv, arg, index);
   }, initial);
   return {
     tokens: finalState.tokens,
@@ -491,14 +466,17 @@ function _isNonlocalSpecifier(value: string): boolean {
   return /^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(trimmed);
 }
 
+/** Options for expanding a user-supplied path against `cwd` and `userHome`. */
+export type ResolveUserPathOptions = {
+  input: string;
+  cwd: string;
+  userHome: string;
+  normalizeUnicodeSpaces?: boolean;
+};
+
 /** Expands `~` against `userHome`, decodes `file://`, and resolves against `cwd`. */
 export function resolveUserPath(
-  options: Readonly<{
-    input: string;
-    cwd: string;
-    userHome: string;
-    normalizeUnicodeSpaces?: boolean;
-  }>,
+  options: Readonly<ResolveUserPathOptions>,
 ): string {
   const { cwd, userHome, normalizeUnicodeSpaces = false } = options;
   let value = normalizeUnicodeSpaces
@@ -586,6 +564,38 @@ async function _hasNestedSkill(dir: string): Promise<boolean> {
   }, Promise.resolve(false));
 }
 
+/** Confirms `resolved` holds a single root `SKILL.md` with no siblings or links. */
+async function _assertSingleSkillDirectory(
+  resolved: string,
+  raw: string,
+): Promise<string> {
+  const entries = await readdir(resolved, { withFileTypes: true });
+  const hasRootSkill = entries.some((entry) => {
+    return entry.name === "SKILL.md" && entry.isFile();
+  });
+  const hasSiblingMarkdown = entries.some((entry) => {
+    return (
+      (entry.name !== "SKILL.md" && entry.name.endsWith(".md")) ||
+      entry.isSymbolicLink()
+    );
+  });
+  const subdirs = entries.filter((entry) => {
+    return entry.isDirectory();
+  });
+  const hasChildSkill = await subdirs.reduce<Promise<boolean>>(
+    async (prev, entry) => {
+      return (await prev) || _hasNestedSkill(join(resolved, entry.name));
+    },
+    Promise.resolve(false),
+  );
+  if (!hasRootSkill || hasSiblingMarkdown || hasChildSkill) {
+    throw new Error(
+      `--skill directory "${raw}" would load implicit sibling skills; pass an explicit SKILL.md file instead.`,
+    );
+  }
+  return join(resolved, "SKILL.md");
+}
+
 /** Resolves `--skill` to an explicit file, rejecting multi-skill sibling directories. */
 async function _resolveSkillInput(
   raw: string,
@@ -606,34 +616,7 @@ async function _resolveSkillInput(
       `--skill target must be a file or single-skill directory: ${raw}`,
     );
   }
-  const entries = await readdir(resolved, { withFileTypes: true });
-  const hasRootSkill = entries.some((entry) => {
-    return entry.name === "SKILL.md" && entry.isFile();
-  });
-  const hasSiblingMarkdown = entries.some((entry) => {
-    return (
-      (entry.name !== "SKILL.md" && entry.name.endsWith(".md")) ||
-      entry.isSymbolicLink()
-    );
-  });
-  const subdirs = entries.filter((entry) => {
-    return entry.isDirectory();
-  });
-  const hasChildSkill = await subdirs.reduce<Promise<boolean>>(
-    async (prev, entry) => {
-      if (await prev) {
-        return true;
-      }
-      return _hasNestedSkill(join(resolved, entry.name));
-    },
-    Promise.resolve(false),
-  );
-  if (!hasRootSkill || hasSiblingMarkdown || hasChildSkill) {
-    throw new Error(
-      `--skill directory "${raw}" would load implicit sibling skills; pass an explicit SKILL.md file instead.`,
-    );
-  }
-  return join(resolved, "SKILL.md");
+  return _assertSingleSkillDirectory(resolved, raw);
 }
 
 /** Stats a local resource path with a clear actionable error when missing. */
@@ -683,29 +666,21 @@ async function _readThemeName(themePath: string): Promise<string | undefined> {
   }
 }
 
-/** Resolves `--system-prompt` / `--append-system-prompt`, materializing colliding literals. */
-async function _resolvePromptOption(
-  options: Readonly<{
-    flag: string;
-    value: string;
-    cwd: string;
-    userHome: string;
-    promptDir?: string;
-  }>,
+type ResolvePromptOptions = {
+  flag: string;
+  value: string;
+  cwd: string;
+  userHome: string;
+  promptDir?: string;
+  materializedPrompts: string[];
+};
+
+/** Writes a colliding literal prompt to a private `0600` file inside `promptDir`. */
+async function _writeMaterializedPrompt(
+  promptDir: string,
+  value: string,
+  materializedPrompts: string[],
 ): Promise<string> {
-  const { flag, value, cwd, userHome, promptDir } = options;
-  const resolvedFile = await _tryResolveExistingFile(value, cwd, userHome);
-  if (resolvedFile !== undefined) {
-    return resolvedFile;
-  }
-  if (value !== EARLY_AGENT_DIR_FLAG) {
-    return value;
-  }
-  if (promptDir === undefined) {
-    throw new Error(
-      `Literal "${EARLY_AGENT_DIR_FLAG}" for ${flag} collides with pi's early --agent-dir scan; pass a prompt file or configure a private promptDir.`,
-    );
-  }
   const safeDir = await resolveSafeDirectory({
     path: promptDir,
     label: "promptDir",
@@ -719,11 +694,30 @@ async function _resolvePromptOption(
     flag: "wx",
     mode: 0o600,
   });
+  materializedPrompts.push(filePath);
   const writtenStats = await lstat(filePath);
   if (writtenStats.isSymbolicLink() || !writtenStats.isFile()) {
     throw new Error(`Materialized prompt file is unsafe: ${filePath}`);
   }
   return filePath;
+}
+
+/** Resolves `--system-prompt` / `--append-system-prompt`, materializing colliding literals. */
+async function _resolvePromptOption(
+  options: Readonly<ResolvePromptOptions>,
+): Promise<string> {
+  const { flag, value, cwd, userHome, promptDir, materializedPrompts } =
+    options;
+  const resolvedFile = await _tryResolveExistingFile(value, cwd, userHome);
+  if (resolvedFile !== undefined || value !== EARLY_AGENT_DIR_FLAG) {
+    return resolvedFile ?? value;
+  }
+  if (promptDir === undefined) {
+    throw new Error(
+      `Literal "${EARLY_AGENT_DIR_FLAG}" for ${flag} collides with pi's early --agent-dir scan; pass a prompt file or configure a private promptDir.`,
+    );
+  }
+  return _writeMaterializedPrompt(promptDir, value, materializedPrompts);
 }
 
 /** Returns an absolute path when `value` points to an existing regular file. */
@@ -774,27 +768,24 @@ function _assertAllowedThemeSelection(
   }
 }
 
+type ResolveFlagValueOptions = {
+  flag: string;
+  value: string;
+  cwd: string;
+  userHome: string;
+  promptDir?: string;
+  allowedThemes: Set<string>;
+  requestedUseThemes: string[];
+  materializedPrompts: string[];
+};
+
+type ResolveTokenContext = Omit<ResolveFlagValueOptions, "flag" | "value">;
+
 /** Resolves a single option's value argument and records explicit theme names. */
 async function _resolveFlagValue(
-  options: Readonly<{
-    flag: string;
-    value: string;
-    cwd: string;
-    userHome: string;
-    promptDir?: string;
-    allowedThemes: Set<string>;
-    requestedUseThemes: string[];
-  }>,
+  options: Readonly<ResolveFlagValueOptions>,
 ): Promise<string> {
-  const {
-    flag,
-    value,
-    cwd,
-    userHome,
-    promptDir,
-    allowedThemes,
-    requestedUseThemes,
-  } = options;
+  const { flag, value, cwd, userHome, allowedThemes } = options;
   if (flag === "--skill") {
     return _resolveSkillInput(value, cwd, userHome);
   }
@@ -805,22 +796,58 @@ async function _resolveFlagValue(
       cwd,
       userHome,
     );
-    if (flag === "--theme") {
-      const themeName = await _readThemeName(resolved);
-      if (themeName !== undefined) {
-        allowedThemes.add(themeName);
-      }
+    const themeName =
+      flag === "--theme" ? await _readThemeName(resolved) : undefined;
+    if (themeName !== undefined) {
+      allowedThemes.add(themeName);
     }
     return resolved;
   }
   if (flag === "--use-theme") {
-    requestedUseThemes.push(value);
+    options.requestedUseThemes.push(value);
     return value;
   }
   if (PROMPT_FLAGS.has(flag)) {
-    return _resolvePromptOption({ flag, value, cwd, userHome, promptDir });
+    return _resolvePromptOption({
+      flag,
+      value,
+      cwd,
+      userHome,
+      promptDir: options.promptDir,
+      materializedPrompts: options.materializedPrompts,
+    });
   }
   return value;
+}
+
+/** Appends the resolved argv segment(s) for a single token to `output`. */
+async function _appendResolvedToken(
+  token: CliToken,
+  context: Readonly<ResolveTokenContext>,
+  output: string[],
+): Promise<void> {
+  if (token.kind === "delimiter") {
+    output.push("--");
+    return;
+  }
+  if (token.kind === "positional") {
+    output.push(token.value);
+    return;
+  }
+  if (token.kind === "file") {
+    output.push(await _resolveAtFile(token.raw, context.cwd, context.userHome));
+    return;
+  }
+  output.push(token.flag);
+  if (token.value !== undefined) {
+    output.push(
+      await _resolveFlagValue({
+        ...context,
+        flag: token.flag,
+        value: token.value,
+      }),
+    );
+  }
 }
 
 /**
@@ -837,45 +864,33 @@ export async function resolveLocalInputs(
 ): Promise<string[]> {
   const { args, cwd, userHome, promptDir, allowedThemeNames = [] } = options;
   const { tokens } = tokenizeIsolatedArgs(args);
-  const allowedThemes = new Set<string>([
-    ...BUILTIN_THEME_NAMES,
-    ...allowedThemeNames,
-  ]);
-  const requestedUseThemes: string[] = [];
+  const context: ResolveTokenContext = {
+    cwd,
+    userHome,
+    promptDir,
+    allowedThemes: new Set<string>([
+      ...BUILTIN_THEME_NAMES,
+      ...allowedThemeNames,
+    ]),
+    requestedUseThemes: [],
+    materializedPrompts: [],
+  };
   const output: string[] = [];
-
-  await tokens.reduce(async (previous, token) => {
-    await previous;
-    if (token.kind === "delimiter") {
-      output.push("--");
-      return;
-    }
-    if (token.kind === "positional") {
-      output.push(token.value);
-      return;
-    }
-    if (token.kind === "file") {
-      output.push(await _resolveAtFile(token.raw, cwd, userHome));
-      return;
-    }
-    output.push(token.flag);
-    if (token.value !== undefined) {
-      output.push(
-        await _resolveFlagValue({
-          flag: token.flag,
-          value: token.value,
-          cwd,
-          userHome,
-          promptDir,
-          allowedThemes,
-          requestedUseThemes,
-        }),
-      );
-    }
-  }, Promise.resolve());
-
-  requestedUseThemes.forEach((selection) => {
-    _assertAllowedThemeSelection(selection, allowedThemes);
-  });
-  return output;
+  try {
+    await tokens.reduce(async (previous, token) => {
+      await previous;
+      await _appendResolvedToken(token, context, output);
+    }, Promise.resolve());
+    context.requestedUseThemes.forEach((selection) => {
+      _assertAllowedThemeSelection(selection, context.allowedThemes);
+    });
+    return output;
+  } catch (error: unknown) {
+    await Promise.allSettled(
+      context.materializedPrompts.map((filePath) => {
+        return unlink(filePath);
+      }),
+    );
+    throw error;
+  }
 }

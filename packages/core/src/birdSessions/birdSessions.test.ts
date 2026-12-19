@@ -15,6 +15,9 @@ const readTracker = vi.hoisted(() => {
   return {
     watchedPrefixes: [] as string[],
     foreignReads: 0,
+    activeOpens: 0,
+    maxConcurrentOpens: 0,
+    lastOpenFlags: undefined as number | undefined,
   };
 });
 
@@ -32,9 +35,29 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
   return {
     ...actual,
-    open: ((path: Parameters<typeof actual.open>[0], ...rest: unknown[]) => {
+    open: (async (
+      path: Parameters<typeof actual.open>[0],
+      flags?: Parameters<typeof actual.open>[1],
+      ...rest: unknown[]
+    ) => {
       recordIfWatched(path);
-      return (actual.open as (...args: unknown[]) => unknown)(path, ...rest);
+      if (typeof flags === "number") {
+        readTracker.lastOpenFlags = flags;
+      }
+      readTracker.activeOpens += 1;
+      readTracker.maxConcurrentOpens = Math.max(
+        readTracker.maxConcurrentOpens,
+        readTracker.activeOpens,
+      );
+      try {
+        return await (actual.open as (...args: unknown[]) => Promise<unknown>)(
+          path,
+          flags,
+          ...rest,
+        );
+      } finally {
+        readTracker.activeOpens -= 1;
+      }
     }) as typeof actual.open,
     readFile: ((
       path: Parameters<typeof actual.readFile>[0],
@@ -87,6 +110,9 @@ async function _writeSession(options: {
 beforeEach(() => {
   readTracker.watchedPrefixes = [];
   readTracker.foreignReads = 0;
+  readTracker.activeOpens = 0;
+  readTracker.maxConcurrentOpens = 0;
+  readTracker.lastOpenFlags = undefined;
 });
 
 afterEach(async () => {
@@ -606,5 +632,125 @@ describe("birdSessions", () => {
         args: ["--continue"],
       }),
     ).rejects.toThrow(/absolute/i);
+  });
+
+  it("accepts un-canonicalized Darwin system alias paths without skipping symlink checks", async () => {
+    const rawParent = process.platform === "darwin" ? "/tmp" : tmpdir();
+    const rawBase = await mkdtemp(join(rawParent, "bird-sessions-raw-"));
+    tempDirs.push(rawBase);
+    const realBase = await realpath(rawBase);
+    if (process.platform === "darwin") {
+      expect(rawBase).not.toBe(realBase);
+    }
+
+    const rawHome = join(rawBase, "home");
+    const realHome = join(realBase, "home");
+    const rawCwd = join(rawBase, "work");
+    const foreignDir = join(realBase, "foreign");
+    await mkdir(rawHome, { mode: 0o700 });
+    await mkdir(rawCwd);
+    await mkdir(foreignDir);
+
+    const encoded = encodeSessionCwd(rawCwd);
+    const rawSessionDir = join(rawHome, "agent", "sessions", encoded);
+    const realSessionDir = join(realHome, "agent", "sessions", encoded);
+    const rawSessionFile = join(rawSessionDir, "2026-12-18_ok.jsonl");
+    const realSessionFile = join(realSessionDir, "2026-12-18_ok.jsonl");
+    await _writeSession({
+      dir: rawSessionDir,
+      fileName: "2026-12-18_ok.jsonl",
+      id: "ok-1",
+      cwd: rawCwd,
+    });
+    const foreignFile = await _writeSession({
+      dir: foreignDir,
+      fileName: "foreign.jsonl",
+      id: "foreign-1",
+      cwd: rawCwd,
+    });
+    readTracker.watchedPrefixes = [foreignDir];
+
+    expect(
+      await resolveSessionArgs({
+        home: rawHome,
+        cwd: rawCwd,
+        args: ["--session", rawSessionFile],
+      }),
+    ).toEqual(["--session-dir", realSessionDir, "--session", realSessionFile]);
+
+    expect(
+      await resolveSessionArgs({
+        home: rawHome,
+        cwd: rawCwd,
+        args: ["--fork", rawSessionFile],
+      }),
+    ).toEqual(["--session-dir", realSessionDir, "--fork", realSessionFile]);
+
+    expect(
+      await resolveSessionArgs({
+        home: rawHome,
+        cwd: rawCwd,
+        args: ["--export", rawSessionFile],
+      }),
+    ).toEqual(["--session-dir", realSessionDir, "--export", realSessionFile]);
+
+    expect(
+      await resolveSessionArgs({
+        home: realHome,
+        cwd: rawCwd,
+        args: ["--session", rawSessionFile],
+      }),
+    ).toEqual(["--session-dir", realSessionDir, "--session", realSessionFile]);
+
+    await expect(
+      assertBirdSession({ sessionDir: rawSessionDir, target: rawSessionFile }),
+    ).resolves.toBeUndefined();
+    await expect(
+      assertBirdSession({ sessionDir: realSessionDir, target: rawSessionFile }),
+    ).resolves.toBeUndefined();
+
+    const rawLink = join(rawSessionDir, "evil-link.jsonl");
+    await symlink(foreignFile, rawLink);
+    readTracker.watchedPrefixes.push(rawLink);
+    await expect(
+      assertBirdSession({ sessionDir: rawSessionDir, target: rawLink }),
+    ).rejects.toThrow(/symlink/i);
+    await expect(
+      resolveSessionArgs({
+        home: rawHome,
+        cwd: rawCwd,
+        args: ["--session", rawLink],
+      }),
+    ).rejects.toThrow(/symlink/i);
+    expect(readTracker.foreignReads).toBe(0);
+  });
+
+  it("bounds concurrent session enumeration I/O to 64 in-flight opens", async () => {
+    const base = await _makeTempDir("bird-sessions-batch-");
+    const home = join(base, "home");
+    const workCwd = join(base, "work");
+    await mkdir(workCwd);
+    const sessionDir = join(
+      home,
+      "agent",
+      "sessions",
+      encodeSessionCwd(workCwd),
+    );
+    await mkdir(sessionDir, { recursive: true });
+    await Promise.all(
+      Array.from({ length: 140 }, (_, index) => {
+        return _writeSession({
+          dir: sessionDir,
+          fileName: `2026-12-18_s${index}.jsonl`,
+          id: `s-${index}`,
+          cwd: workCwd,
+        });
+      }),
+    );
+
+    readTracker.activeOpens = 0;
+    readTracker.maxConcurrentOpens = 0;
+    await resolveSessionArgs({ home, cwd: workCwd, args: ["-c"] });
+    expect(readTracker.maxConcurrentOpens).toBeLessThanOrEqual(64);
   });
 });
