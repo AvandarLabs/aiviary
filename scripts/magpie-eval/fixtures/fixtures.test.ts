@@ -250,4 +250,37 @@ describe("inner repair fixtures and controls", () => {
       await rm(copyRoot, { recursive: true, force: true });
     }
   });
+
+  it("stages exact public file and directory modes under a restrictive non-0022 umask", async () => {
+    const stageRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "fixture-umask-")),
+    );
+    const dest = join(stageRoot, "staged");
+    const modulePath = join(
+      REPO_ROOT,
+      "scripts",
+      "magpie-eval",
+      "fixtures",
+      "fixtures.ts",
+    );
+    try {
+      const script = [
+        `import { loadFixture, stagePublicFixture } from ${JSON.stringify(modulePath)};`,
+        "process.umask(0o077);",
+        `const fixture = await loadFixture("inclusive-date-filter", ${JSON.stringify(REPO_ROOT)});`,
+        `await stagePublicFixture({ fixture, destination: ${JSON.stringify(dest)} });`,
+      ].join("\n");
+      const result = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", script],
+        { cwd: REPO_ROOT, encoding: "utf8", timeout: 15_000 },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const fixture = await loadFixture("inclusive-date-filter", REPO_ROOT);
+      const staged = await hashDirectoryTree(dest);
+      expect(staged.treeHash).toBe(fixture.publicTreeHash);
+    } finally {
+      await rm(stageRoot, { recursive: true, force: true });
+    }
+  });
 });

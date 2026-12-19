@@ -1,10 +1,17 @@
 import { z } from "zod";
 import {
+  buildArmArgv,
+  EVAL_CWD,
   EVAL_HOME_DIR,
+  EVAL_NODE_PATH,
   EVAL_PATH,
   EVAL_WORKSPACE_ROOT,
 } from "../barePi/barePi.ts";
-import { OMITTED_REQUEST_FIELDS } from "../baseline/baseline.ts";
+import type { Arm } from "../barePi/barePi.ts";
+import {
+  COMMON_EVAL_FLAGS,
+  OMITTED_REQUEST_FIELDS,
+} from "../baseline/baseline.ts";
 import {
   ARM_SCHEMA,
   SCHEDULE_MODEL,
@@ -23,11 +30,81 @@ const NATIVE_ID_RE =
 const SEMVER_RE = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[a-z0-9.]{1,24})?$/;
 const UTC_ISO_RE =
   /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{3})?Z$/;
-const CONTAINER_PATH_RE =
-  /^(\/opt\/m2\/(bin|workspace)(\/[A-Za-z0-9._@+-]+){0,12}|\/run\/m2\/home(\/[A-Za-z0-9._@+-]+){0,8}|\/app)$/;
 const LOGICAL_PATH_RE = /^\$(INPUTS|SCRATCH|CAMPAIGN)(\/[A-Za-z0-9._-]+){0,8}$/;
 const MAX_COUNT = 1_000_000_000;
-const LAUNCH_ROOT = `${EVAL_HOME_DIR}/launch`;
+const LAUNCH_ROOT = `${EVAL_HOME_DIR}/launch` as const;
+const SESSION_DIR_PATH = `${EVAL_HOME_DIR}/agent/sessions/--app--` as const;
+const BARE_WRAPPER_PATH =
+  `${EVAL_WORKSPACE_ROOT}/scripts/magpie-eval/barePi/main.ts` as const;
+const LEGACY_WRAPPER_PATH =
+  `${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/src/main.ts` as const;
+const BRANDING_EXT_PATH =
+  `${EVAL_WORKSPACE_ROOT}/packages/core/extensions/branding.ts` as const;
+const MODEL_LOCK_EXT_PATH =
+  `${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/extensions/magpieModelLock.ts` as const;
+const READ_DIR_EXT_PATH =
+  `${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/vendor/read-dir-redirect.ts` as const;
+const LOOP_ABORT_EXT_PATH =
+  `${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/vendor/repetition-loop-abort.ts` as const;
+const LEGACY_SYSTEM_MD_PATH =
+  `${EVAL_WORKSPACE_ROOT}/birds/magpie-legacy/SYSTEM.md` as const;
+const LEGACY_THEME_PATH =
+  `${LAUNCH_ROOT}/agent/themes/magpie-legacy.json` as const;
+
+/** Exact pinned container path to `@earendil-works/pi-coding-agent` CLI entry. */
+export const PINNED_PI_BIN_PATH =
+  `${EVAL_WORKSPACE_ROOT}/node_modules/.pnpm/@earendil-works+pi-coding-agent@1.8.0_@smithy+signature-v4@5.7.5_google-auth-library@10.9.1_ws@8.22.1_zod@4.1.12/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js` as const;
+
+/** Exact pinned container path to `@sting8k/pi-vcc` extension entry. */
+export const PINNED_VCC_ENTRY_PATH =
+  `${EVAL_WORKSPACE_ROOT}/node_modules/.pnpm/@sting8k+pi-vcc@0.13.1_@earendil-works+pi-coding-agent@1.8.0_@smithy+signature-v4@5.7.5_850e2922d308d572401124a642acd544/node_modules/@sting8k/pi-vcc/index.ts` as const;
+
+const ALLOWED_EXTENSION_PATHS = [
+  BRANDING_EXT_PATH,
+  MODEL_LOCK_EXT_PATH,
+  READ_DIR_EXT_PATH,
+  LOOP_ABORT_EXT_PATH,
+  PINNED_VCC_ENTRY_PATH,
+] as const;
+
+/** Closed allowlist of exact deterministic container paths (no wildcards). */
+export const ALLOWED_CONTAINER_PATHS = [
+  EVAL_NODE_PATH,
+  BARE_WRAPPER_PATH,
+  LEGACY_WRAPPER_PATH,
+  PINNED_PI_BIN_PATH,
+  ...ALLOWED_EXTENSION_PATHS,
+  LEGACY_SYSTEM_MD_PATH,
+  LEGACY_THEME_PATH,
+  SESSION_DIR_PATH,
+  EVAL_CWD,
+  `${LAUNCH_ROOT}/home`,
+  `${LAUNCH_ROOT}/xdg/config`,
+  `${LAUNCH_ROOT}/xdg/cache`,
+  `${LAUNCH_ROOT}/xdg/data`,
+  `${LAUNCH_ROOT}/xdg/state`,
+  `${LAUNCH_ROOT}/tmp`,
+  `${LAUNCH_ROOT}/agent`,
+  `${LAUNCH_ROOT}/package`,
+] as const;
+
+/** Ordered calibration probe labels matching Task 16's incremental sequence. */
+export const CALIBRATION_PROBE_LABELS = [
+  "bare",
+  "branding",
+  "theme",
+  "model-lock",
+  "dir-guard",
+  "loop-guard",
+  "vcc",
+  "addendum",
+] as const;
+
+/** All valid `Resource.calibrationLabel` values (probes plus `arm-final`). */
+export const CALIBRATION_LABELS = [
+  ...CALIBRATION_PROBE_LABELS,
+  "arm-final",
+] as const;
 
 const SHA256_SCHEMA = z.string().regex(SHA256_RE);
 const DIGEST_SCHEMA = z.string().regex(DIGEST_RE);
@@ -40,13 +117,8 @@ const SIGNED_INT_SCHEMA = z.number().int().min(-MAX_COUNT).max(MAX_COUNT);
 /** Enumerated run identifier schema (lowercase prefixed token, no secrets). */
 export const RUN_ID_SCHEMA = z.string().regex(RUN_ID_RE);
 
-/** Strict deterministic container path schema (no host paths or traversal). */
-export const CONTAINER_PATH_SCHEMA = z
-  .string()
-  .regex(CONTAINER_PATH_RE)
-  .refine((value) => {
-    return !value.includes("..");
-  });
+/** Strict closed-enum deterministic container path schema (no wildcards). */
+export const CONTAINER_PATH_SCHEMA = z.enum(ALLOWED_CONTAINER_PATHS);
 
 /** Strict logical replay path schema (`$INPUTS`, `$SCRATCH`, or `$CAMPAIGN`). */
 export const LOGICAL_PATH_SCHEMA = z
@@ -181,6 +253,207 @@ const ARGV_FLAG_SCHEMA = z.enum([
   SCHEDULE_MODEL,
 ]);
 const ARGV_TOKEN_SCHEMA = z.union([ARGV_FLAG_SCHEMA, CONTAINER_PATH_SCHEMA]);
+const EXTENSION_PATH_SCHEMA = z.enum(ALLOWED_EXTENSION_PATHS);
+const CALIBRATION_LABEL_SCHEMA = z.enum(CALIBRATION_LABELS);
+
+/** Valid incremental calibration probe label (`bare` through `addendum`). */
+export type CalibrationProbeLabel = (typeof CALIBRATION_PROBE_LABELS)[number];
+
+/** Valid `Resource.calibrationLabel` union. */
+export type CalibrationLabel = z.infer<typeof CALIBRATION_LABEL_SCHEMA>;
+
+/** Allowlisted argv token string type for `wrapperArgv` and `childArgv`. */
+export type ArgvToken = z.infer<typeof ARGV_TOKEN_SCHEMA>;
+
+type ExtensionPath = (typeof ALLOWED_EXTENSION_PATHS)[number];
+
+/** Expected `(kind, path)` entry for one ordered resource in a calibration step. */
+export type OrderedResourceTemplate =
+  | { kind: "extension"; path: ExtensionPath }
+  | { kind: "system-prompt"; path: typeof LEGACY_SYSTEM_MD_PATH }
+  | { kind: "theme"; path: typeof LEGACY_THEME_PATH };
+
+type ProbeMembership = {
+  extensions: readonly ExtensionPath[];
+  hasAddendum: boolean;
+  hasTheme: boolean;
+};
+
+const PROBE_MEMBERSHIP: Readonly<
+  Record<CalibrationProbeLabel, ProbeMembership>
+> = {
+  bare: { extensions: [], hasAddendum: false, hasTheme: false },
+  branding: {
+    extensions: [BRANDING_EXT_PATH],
+    hasAddendum: false,
+    hasTheme: false,
+  },
+  theme: {
+    extensions: [BRANDING_EXT_PATH],
+    hasAddendum: false,
+    hasTheme: true,
+  },
+  "model-lock": {
+    extensions: [BRANDING_EXT_PATH, MODEL_LOCK_EXT_PATH],
+    hasAddendum: false,
+    hasTheme: true,
+  },
+  "dir-guard": {
+    extensions: [BRANDING_EXT_PATH, MODEL_LOCK_EXT_PATH, READ_DIR_EXT_PATH],
+    hasAddendum: false,
+    hasTheme: true,
+  },
+  "loop-guard": {
+    extensions: [
+      BRANDING_EXT_PATH,
+      MODEL_LOCK_EXT_PATH,
+      READ_DIR_EXT_PATH,
+      LOOP_ABORT_EXT_PATH,
+    ],
+    hasAddendum: false,
+    hasTheme: true,
+  },
+  vcc: {
+    extensions: ALLOWED_EXTENSION_PATHS,
+    hasAddendum: false,
+    hasTheme: true,
+  },
+  addendum: {
+    extensions: ALLOWED_EXTENSION_PATHS,
+    hasAddendum: true,
+    hasTheme: true,
+  },
+};
+
+/**
+ * Returns the exact canonical ordered child argv for a calibration probe label
+ * (or final arm launch), keeping `--theme`/`--use-theme` after the addendum.
+ *
+ * @param label Incremental calibration probe label.
+ * @returns Exact ordered array of allowlisted argv tokens.
+ */
+export function buildCalibrationChildArgv(
+  label: CalibrationProbeLabel,
+): ArgvToken[] {
+  const member = PROBE_MEMBERSHIP[label];
+  const extFlags: ArgvToken[] = member.extensions.flatMap((extPath) => {
+    return ["--extension", extPath] as const;
+  });
+  const addendumFlags: ArgvToken[] = member.hasAddendum
+    ? ["--append-system-prompt", LEGACY_SYSTEM_MD_PATH]
+    : [];
+  const themeFlags: ArgvToken[] = member.hasTheme
+    ? ["--theme", LEGACY_THEME_PATH, "--use-theme", "magpie-legacy"]
+    : [];
+  return [
+    EVAL_NODE_PATH,
+    PINNED_PI_BIN_PATH,
+    ...extFlags,
+    ...addendumFlags,
+    ...themeFlags,
+    ...COMMON_EVAL_FLAGS,
+    "--model",
+    SCHEDULE_MODEL,
+    "--models",
+    SCHEDULE_MODEL,
+    "--session-dir",
+    SESSION_DIR_PATH,
+    "--mode",
+    "json",
+    "--print",
+  ];
+}
+
+/**
+ * Returns the exact expected ordered `(kind, path)` resources for `label`.
+ *
+ * @param label Incremental calibration probe label.
+ * @returns Ordered template entries matching `childArgv` order.
+ */
+export function getExpectedOrderedResources(
+  label: CalibrationProbeLabel,
+): OrderedResourceTemplate[] {
+  const member = PROBE_MEMBERSHIP[label];
+  const items: OrderedResourceTemplate[] = member.extensions.map((path) => {
+    return { kind: "extension" as const, path };
+  });
+  if (member.hasAddendum) {
+    items.push({ kind: "system-prompt", path: LEGACY_SYSTEM_MD_PATH });
+  }
+  if (member.hasTheme) {
+    items.push({ kind: "theme", path: LEGACY_THEME_PATH });
+  }
+  return items;
+}
+
+/** Resolves `calibrationLabel` and `arm` to the effective probe template label. */
+function _resolveEffectiveProbeLabel(
+  arm: Arm,
+  calibrationLabel: CalibrationLabel,
+): CalibrationProbeLabel {
+  if (calibrationLabel !== "arm-final") {
+    return calibrationLabel;
+  }
+  return arm === "bare-pi" ? "bare" : "addendum";
+}
+
+/**
+ * Returns the exact allowlisted `wrapperArgv` templates for an arm and
+ * calibration label (wrapper launch and/or direct calibration probe argv).
+ *
+ * @param options Target arm and calibration label.
+ * @returns List of permitted exact `wrapperArgv` arrays.
+ */
+export function buildAllowedWrapperArgv(
+  options: Readonly<{ arm: Arm; calibrationLabel: CalibrationLabel }>,
+): ArgvToken[][] {
+  const { arm, calibrationLabel } = options;
+  if (calibrationLabel === "arm-final") {
+    return [buildArmArgv(arm) as ArgvToken[]];
+  }
+  const direct = buildCalibrationChildArgv(calibrationLabel);
+  if (arm === "bare-pi" && calibrationLabel === "bare") {
+    return [buildArmArgv("bare-pi") as ArgvToken[], direct];
+  }
+  if (arm === "magpie-legacy" && calibrationLabel === "addendum") {
+    return [buildArmArgv("magpie-legacy") as ArgvToken[], direct];
+  }
+  return [direct];
+}
+
+/** Checks element-by-element equality of two string arrays. */
+function _arraysEqual(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((item, index) => {
+      return item === right[index];
+    })
+  );
+}
+
+const ORDERED_RESOURCE_ENTRY_SCHEMA = z.discriminatedUnion("kind", [
+  z.strictObject({
+    order: z.number().int().min(1).max(7),
+    kind: z.literal("extension"),
+    path: EXTENSION_PATH_SCHEMA,
+    sha256: SHA256_SCHEMA,
+  }),
+  z.strictObject({
+    order: z.number().int().min(1).max(7),
+    kind: z.literal("system-prompt"),
+    path: z.literal(LEGACY_SYSTEM_MD_PATH),
+    sha256: SHA256_SCHEMA,
+  }),
+  z.strictObject({
+    order: z.number().int().min(1).max(7),
+    kind: z.literal("theme"),
+    path: z.literal(LEGACY_THEME_PATH),
+    sha256: SHA256_SCHEMA,
+  }),
+]);
 
 const CONTROLLED_ENV_SCHEMA = z.strictObject({
   HOME: z.literal(`${LAUNCH_ROOT}/home`),
@@ -285,29 +558,14 @@ export const CAMPAIGN_SCHEMA = z.strictObject({
   }),
 });
 
-/** Strict version 1 `Resource` schema (elements of `resources.json`). */
-export const RESOURCE_SCHEMA = z.strictObject({
+const RESOURCE_BASE_SCHEMA = z.strictObject({
   schemaVersion: z.literal(EVIDENCE_SCHEMA_VERSION),
   arm: ARM_SCHEMA,
   configId: SHA256_SCHEMA,
-  wrapperArgv: z.array(ARGV_TOKEN_SCHEMA).min(2).max(16),
-  childArgv: z.array(ARGV_TOKEN_SCHEMA).min(10).max(40),
+  wrapperArgv: z.array(ARGV_TOKEN_SCHEMA).min(2).max(35),
+  childArgv: z.array(ARGV_TOKEN_SCHEMA).min(19).max(35),
   controlledEnv: CONTROLLED_ENV_SCHEMA,
-  orderedResources: z
-    .array(
-      z.strictObject({
-        order: z.number().int().min(1).max(16),
-        kind: z.enum(["extension", "system-prompt", "theme"]),
-        path: CONTAINER_PATH_SCHEMA.refine((value) => {
-          return (
-            value.startsWith(`${EVAL_WORKSPACE_ROOT}/`) ||
-            value.startsWith(`${EVAL_HOME_DIR}/`)
-          );
-        }),
-        sha256: SHA256_SCHEMA,
-      }),
-    )
-    .max(16),
+  orderedResources: z.array(ORDERED_RESOURCE_ENTRY_SCHEMA).max(7),
   emptySets: EMPTY_SETS_SCHEMA,
   effectiveProvider: z.strictObject({
     provider: z.literal("ollama"),
@@ -354,22 +612,80 @@ export const RESOURCE_SCHEMA = z.strictObject({
   }),
   initialServerTokens: OBSERVED_INT_SCHEMA,
   calibrationStep: z.number().int().min(0).max(8),
-  calibrationLabel: z.enum([
-    "bare",
-    "branding",
-    "theme",
-    "model-lock",
-    "dir-guard",
-    "loop-guard",
-    "vcc",
-    "addendum",
-    "arm-final",
-  ]),
+  calibrationLabel: CALIBRATION_LABEL_SCHEMA,
   signedCalibrationDeltas: z.strictObject({
     bytes: OBSERVED_SIGNED_INT_SCHEMA,
     serverTokens: OBSERVED_SIGNED_INT_SCHEMA,
   }),
 });
+
+type OrderedResourceEntry = z.infer<typeof ORDERED_RESOURCE_ENTRY_SCHEMA>;
+
+/** Checks `orderedResources` matches exact order, kind, and path for `label`. */
+function _matchesExpectedResources(
+  actual: readonly OrderedResourceEntry[],
+  label: CalibrationProbeLabel,
+): boolean {
+  const expected = getExpectedOrderedResources(label);
+  return (
+    actual.length === expected.length &&
+    actual.every((entry, index) => {
+      const target = expected[index];
+      return (
+        target !== undefined &&
+        entry.order === index + 1 &&
+        entry.kind === target.kind &&
+        entry.path === target.path
+      );
+    })
+  );
+}
+
+/** Enforces exact ordered `wrapperArgv`, `childArgv`, and `orderedResources`. */
+function _validateResourceTemplates(
+  resource: Readonly<z.infer<typeof RESOURCE_BASE_SCHEMA>>,
+  ctx: z.RefinementCtx,
+): void {
+  const effectiveLabel = _resolveEffectiveProbeLabel(
+    resource.arm,
+    resource.calibrationLabel,
+  );
+  if (
+    !_arraysEqual(resource.childArgv, buildCalibrationChildArgv(effectiveLabel))
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["childArgv"],
+      message: "childArgv_template_mismatch",
+    });
+  }
+  const allowedWrappers = buildAllowedWrapperArgv({
+    arm: resource.arm,
+    calibrationLabel: resource.calibrationLabel,
+  });
+  const matchesWrapper = allowedWrappers.some((template) => {
+    return _arraysEqual(resource.wrapperArgv, template);
+  });
+  if (!matchesWrapper) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["wrapperArgv"],
+      message: "wrapperArgv_template_mismatch",
+    });
+  }
+  if (!_matchesExpectedResources(resource.orderedResources, effectiveLabel)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["orderedResources"],
+      message: "orderedResources_template_mismatch",
+    });
+  }
+}
+
+/** Strict version 1 `Resource` schema (elements of `resources.json`). */
+export const RESOURCE_SCHEMA = RESOURCE_BASE_SCHEMA.superRefine(
+  _validateResourceTemplates,
+);
 
 /** Strict schema for `resources.json` array. */
 export const RESOURCES_LIST_SCHEMA = z.array(RESOURCE_SCHEMA).min(1).max(16);

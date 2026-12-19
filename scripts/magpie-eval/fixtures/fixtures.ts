@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import type { Stats } from "node:fs";
 import {
+  chmod,
   lstat,
   mkdir,
   open,
@@ -539,36 +540,46 @@ export async function loadAllFixtures(
   );
 }
 
+/** Copies one verified regular public fixture file and enforces its exact mode. */
+async function _stagePublicFile(
+  publicDir: string,
+  destination: string,
+  entry: Readonly<Extract<TreeEntryDigest, { type: "file" }>>,
+): Promise<void> {
+  const src = join(publicDir, ...entry.path.split("/"));
+  const dst = join(destination, ...entry.path.split("/"));
+  const data = await _statAndReadFile(src, `public fixture ${entry.path}`);
+  if (data.sha256 !== entry.sha256) {
+    throw new Error(
+      `Public fixture file changed during staging: ${entry.path}`,
+    );
+  }
+  await writeFile(dst, data.bytes, { flag: "wx", mode: entry.mode });
+  await chmod(dst, entry.mode);
+}
+
 /** Copies only validated public files/dirs into `destination` and verifies hash. */
 export async function stagePublicFixture(
   options: Readonly<StagePublicFixtureOptions>,
 ): Promise<void> {
   const { fixture, destination } = options;
   await mkdir(destination, { recursive: false, mode: 0o755 });
+  await chmod(destination, 0o755);
   const dirs = fixture.publicTree.filter((entry) => {
     return entry.type === "dir";
   });
   await dirs.reduce(async (previous, entry) => {
     await previous;
-    await mkdir(join(destination, ...entry.path.split("/")), {
-      recursive: false,
-      mode: entry.mode,
-    });
+    const dirPath = join(destination, ...entry.path.split("/"));
+    await mkdir(dirPath, { recursive: false, mode: entry.mode });
+    await chmod(dirPath, entry.mode);
   }, Promise.resolve());
   const files = fixture.publicTree.filter((entry) => {
     return entry.type === "file";
   });
   await Promise.all(
-    files.map(async (entry) => {
-      const src = join(fixture.publicDir, ...entry.path.split("/"));
-      const dst = join(destination, ...entry.path.split("/"));
-      const data = await _statAndReadFile(src, `public fixture ${entry.path}`);
-      if (data.sha256 !== entry.sha256) {
-        throw new Error(
-          `Public fixture file changed during staging: ${entry.path}`,
-        );
-      }
-      await writeFile(dst, data.bytes, { flag: "wx", mode: entry.mode });
+    files.map((entry) => {
+      return _stagePublicFile(fixture.publicDir, destination, entry);
     }),
   );
   const staged = await hashDirectoryTree(destination);

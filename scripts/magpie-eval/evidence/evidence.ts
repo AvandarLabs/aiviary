@@ -8,6 +8,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   unlink,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -88,6 +89,8 @@ const SCRATCH_MARKER_SCHEMA = z.strictObject({
   token: z.string().regex(/^[0-9a-f]{32}$/),
 });
 
+const ISOLATED_CONFIG_TOKEN_RE = /\.?pi-isolated-[0-9a-f]{32}/i;
+
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{4,}/i,
   /authorization\s*:/i,
@@ -95,21 +98,26 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /x-api-key\s*:/i,
   /-----begin\s/i,
   /\bsk-[a-z0-9_-]{4,}/i,
-  /\bgh[pou]_[a-z0-9_]{4,}/i,
+  /(?:^|[^a-z0-9])gh[pousr]_[a-z0-9_]{4,}/i,
+  /github_pat_[a-z0-9_]{4,}/i,
   /\bAKIA[0-9A-Z]{16}\b/,
   /eyJ[A-Za-z0-9_-]{10,}\./,
+  ISOLATED_CONFIG_TOKEN_RE,
   /secret|password|passwd|private_key|api_key|apikey|access_token|refresh_token|client_secret|sentinel/i,
 ];
 
 const HOST_PATH_VALUE_PATTERNS: readonly RegExp[] = [
-  /^\/Users\//i,
-  /^\/home\//i,
-  /^\/private\/(?:tmp|var|etc)\//i,
-  /^\/var\/folders\//i,
-  /^\/root\//i,
-  /^file:\/\//i,
-  /^[A-Za-z]:\\/,
-  /^\\\\/,
+  /\/Users\//i,
+  /(?<!\/run\/m2)\/home\//i,
+  /\/private\/(?:tmp|var|etc)\//i,
+  /\/var\/folders\//i,
+  /\/root\//i,
+  /(?:^|[^a-z0-9_-])\/tmp\//i,
+  /(?:^|[^a-z0-9_-])\/etc\//i,
+  /file:\/\//i,
+  /(?:^|[^A-Za-z0-9])[A-Za-z]:\\/,
+  /\\\\[A-Za-z0-9_.-]+\\/,
+  ISOLATED_CONFIG_TOKEN_RE,
 ];
 
 /** Options accepted by `saveEvidence`. */
@@ -259,12 +267,13 @@ function _assertSafeString(
     throw new Error(`Evidence ${label} rejected: disallowed ${role} pattern.`);
   }
   if (
-    role === "value" &&
     HOST_PATH_VALUE_PATTERNS.some((pattern) => {
       return pattern.test(text);
     })
   ) {
-    throw new Error(`Evidence ${label} rejected: host path pattern in value.`);
+    throw new Error(
+      `Evidence ${label} rejected: host path pattern in ${role}.`,
+    );
   }
   if (
     literals.some((literal) => {
@@ -332,6 +341,11 @@ export function assertNoLeakedBytes(
     throw new Error(`Evidence ${options.label} rejected: NUL byte detected.`);
   }
   const text = Buffer.from(bytes).toString("utf8");
+  if (ISOLATED_CONFIG_TOKEN_RE.test(text)) {
+    throw new Error(
+      `Evidence ${options.label} rejected: isolated config token detected.`,
+    );
+  }
   const hasLiteral = literals.some((literal) => {
     return text.includes(literal);
   });
@@ -872,11 +886,16 @@ export async function createOwnedScratch(
     runId,
     token: randomBytes(16).toString("hex"),
   };
-  await _writeAtomicPrivateFile(
-    scratchDir,
-    SCRATCH_MARKER_NAME,
-    Buffer.from(`${canonicalizeJson(marker)}\n`, "utf8"),
-  );
+  try {
+    await _writeAtomicPrivateFile(
+      scratchDir,
+      SCRATCH_MARKER_NAME,
+      Buffer.from(`${canonicalizeJson(marker)}\n`, "utf8"),
+    );
+  } catch (error: unknown) {
+    await rmdir(scratchDir).catch(() => {});
+    throw error;
+  }
   return scratchDir;
 }
 

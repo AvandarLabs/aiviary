@@ -1,4 +1,4 @@
-import {
+import fsPromises, {
   lstat,
   mkdir,
   mkdtemp,
@@ -9,6 +9,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,13 +23,30 @@ import {
 } from "../barePi/barePi.ts";
 import { buildSchedule } from "../schedule/schedule.ts";
 import {
+  assertNoLeakedBytes,
   cleanupOwnedScratch,
   createOwnedScratch,
   expandLogicalPath,
   readEvidence,
   saveEvidence,
 } from "./evidence.ts";
-import type { Attempt, Campaign, Resource, Summary } from "./schemas.ts";
+import {
+  buildAllowedWrapperArgv,
+  buildCalibrationChildArgv,
+  CALIBRATION_LABELS,
+  getExpectedOrderedResources,
+  PINNED_PI_BIN_PATH,
+  PINNED_VCC_ENTRY_PATH,
+  RESOURCE_SCHEMA,
+} from "./schemas.ts";
+import type {
+  ArgvToken,
+  Attempt,
+  CalibrationLabel,
+  Campaign,
+  Resource,
+  Summary,
+} from "./schemas.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
@@ -38,6 +56,7 @@ const HEX_C = "c".repeat(64);
 const HEX_D = "d".repeat(64);
 const DIG_A = `sha256:${HEX_A}`;
 const DIG_B = `sha256:${HEX_B}`;
+const ISOLATED_TOKEN = `.pi-isolated-${"0123456789abcdef".repeat(2)}`;
 
 /** Builds a valid minimal `Campaign` evidence record. */
 function _makeCampaign(): Campaign {
@@ -105,38 +124,60 @@ function _makeCampaign(): Campaign {
   };
 }
 
-/** Builds a valid `Resource` evidence record for `bare-pi`. */
-function _makeResource(): Resource {
-  const launch = `${EVAL_HOME_DIR}/launch`;
+/** Builds a valid `Summary` evidence record. */
+function _makeSummary(): Summary {
   return {
     schemaVersion: 1,
-    arm: "bare-pi",
+    runId: "run-20261219a",
+    contractId: HEX_A,
+    scheduleId: HEX_B,
+    complete: false,
+    completedPairs: 1,
+    expectedPairs: 11,
+    summarySha256: HEX_D,
+    reasonCodes: ["pair_incomplete"],
+  };
+}
+
+/** Builds a valid `Resource` record for bare-pi, magpie-legacy, or a calibration step. */
+function _makeResource(
+  options: {
+    arm?: "bare-pi" | "magpie-legacy";
+    calibrationLabel?: CalibrationLabel;
+    calibrationStep?: number;
+    directProbe?: boolean;
+  } = {},
+): Resource {
+  const arm = options.arm ?? "bare-pi";
+  const calibrationLabel = options.calibrationLabel ?? "bare";
+  const calibrationStep = options.calibrationStep ?? 0;
+  const effectiveLabel =
+    calibrationLabel === "arm-final"
+      ? arm === "bare-pi"
+        ? "bare"
+        : "addendum"
+      : calibrationLabel;
+  const childArgv = buildCalibrationChildArgv(effectiveLabel);
+  const wrapperArgv: ArgvToken[] =
+    options.directProbe === true
+      ? [...childArgv]
+      : (buildAllowedWrapperArgv({ arm, calibrationLabel })[0] ?? []);
+  const launch = `${EVAL_HOME_DIR}/launch` as const;
+  const orderedResources = getExpectedOrderedResources(effectiveLabel).map(
+    (entry, index) => {
+      return {
+        ...entry,
+        order: index + 1,
+        sha256: HEX_A,
+      };
+    },
+  );
+  return {
+    schemaVersion: 1,
+    arm,
     configId: HEX_A,
-    wrapperArgv: [
-      EVAL_NODE_PATH,
-      `${EVAL_WORKSPACE_ROOT}/scripts/magpie-eval/barePi/main.ts`,
-    ],
-    childArgv: [
-      EVAL_NODE_PATH,
-      `${EVAL_WORKSPACE_ROOT}/node_modules/.pnpm/pi/dist/bundle/cli.js`,
-      "--offline",
-      "--no-approve",
-      "--no-skills",
-      "--no-extensions",
-      "--no-mcp",
-      "--no-prompt-templates",
-      "--no-themes",
-      "--no-context-files",
-      "--model",
-      "ollama/inkling-2-mini-128k",
-      "--models",
-      "ollama/inkling-2-mini-128k",
-      "--session-dir",
-      `${EVAL_HOME_DIR}/agent/sessions/--app--`,
-      "--mode",
-      "json",
-      "--print",
-    ],
+    wrapperArgv,
+    childArgv,
     controlledEnv: {
       HOME: `${launch}/home`,
       USERPROFILE: `${launch}/home`,
@@ -158,7 +199,7 @@ function _makeResource(): Resource {
       TERM: "dumb",
       NO_COLOR: "1",
     },
-    orderedResources: [],
+    orderedResources,
     emptySets: {
       skills: [],
       promptTemplates: [],
@@ -193,8 +234,8 @@ function _makeResource(): Resource {
       totalBytes: 4984,
     },
     initialServerTokens: { status: "observed", value: 900 },
-    calibrationStep: 0,
-    calibrationLabel: "bare",
+    calibrationStep,
+    calibrationLabel,
     signedCalibrationDeltas: {
       bytes: { status: "observed", value: 0 },
       serverTokens: { status: "observed", value: 0 },
@@ -325,12 +366,16 @@ describe("sanitized evidence validation and persistence", () => {
     try {
       const secrets = [
         "sk-live-secret999xyz",
-        "/Users/alice/private/key.pem",
+        "prefix /Users/alice/private/key.pem",
         "Authorization: Bearer topsecret88",
         "my-secret-value-777",
         "Sure! Here is the assistant reply.",
         "Repair src/filter.js raw prompt text",
         "secret_nested_key_42",
+        "ghs_1234567890abcdef",
+        "github_pat_11abcdef0123456789",
+        ISOLATED_TOKEN,
+        "x".repeat(200),
       ] as const;
 
       const cases: Array<{ kind: string; value: unknown; secret: string }> = [
@@ -343,6 +388,21 @@ describe("sanitized evidence validation and persistence", () => {
           kind: "campaign",
           value: { ..._makeCampaign(), machineClass: secrets[1] },
           secret: secrets[1],
+        },
+        {
+          kind: "campaign",
+          value: { ..._makeCampaign(), runId: `run-${secrets[7]}` },
+          secret: secrets[7],
+        },
+        {
+          kind: "campaign",
+          value: { ..._makeCampaign(), runId: secrets[10] },
+          secret: secrets[10],
+        },
+        {
+          kind: "campaign",
+          value: { ..._makeCampaign(), runId: "run-secretkey1234" },
+          secret: "secretkey1234",
         },
         {
           kind: "resources",
@@ -358,11 +418,11 @@ describe("sanitized evidence validation and persistence", () => {
               ..._makeResource(),
               controlledEnv: {
                 ..._makeResource().controlledEnv,
-                HOME: secrets[3],
+                HOME: `/run/m2/home/${secrets[9]}`,
               },
             },
           ],
-          secret: secrets[3],
+          secret: secrets[9],
         },
         {
           kind: "attempt",
@@ -387,6 +447,17 @@ describe("sanitized evidence validation and persistence", () => {
           kind: "attempt",
           value: {
             ..._makeAttempt("complete"),
+            grade: {
+              ..._makeAttempt("complete").grade,
+              nativeRunId: `smevals-${secrets[8]}`,
+            },
+          },
+          secret: secrets[8],
+        },
+        {
+          kind: "attempt",
+          value: {
+            ..._makeAttempt("complete"),
             execution: {
               ..._makeAttempt("complete").execution,
               [secrets[6]]: "oops",
@@ -395,9 +466,34 @@ describe("sanitized evidence validation and persistence", () => {
           secret: secrets[6],
         },
         {
-          kind: "campaign",
-          value: { ..._makeCampaign(), runId: "run-secretkey1234" },
-          secret: "secretkey1234",
+          kind: "summary",
+          value: { ..._makeSummary(), runId: "run-secretkey5678" },
+          secret: "secretkey5678",
+        },
+        {
+          kind: "summary",
+          value: { ..._makeSummary(), runId: secrets[1] },
+          secret: secrets[1],
+        },
+        {
+          kind: "summary",
+          value: { ..._makeSummary(), runId: secrets[8] },
+          secret: secrets[8],
+        },
+        {
+          kind: "summary",
+          value: { ..._makeSummary(), runId: secrets[9] },
+          secret: secrets[9],
+        },
+        {
+          kind: "summary",
+          value: { ..._makeSummary(), runId: secrets[10] },
+          secret: secrets[10],
+        },
+        {
+          kind: "summary",
+          value: { ..._makeSummary(), [secrets[6]]: true },
+          secret: secrets[6],
         },
         {
           kind: "unknown-kind",
@@ -414,11 +510,180 @@ describe("sanitized evidence validation and persistence", () => {
         expect(diagnostics).not.toContain(testCase.secret);
       }, Promise.resolve());
 
+      // Direct leak scanner checks for embedded host paths, GitHub tokens, and isolated config dir.
+      const embeddedLeaks = [
+        "note /Users/alice/repo",
+        "dir=/home/bob/work",
+        "tmp=/private/tmp/leak",
+        "var=/private/var/folders/xx/yy",
+        "path=/tmp/leak.txt",
+        "win C:\\Users\\alice\\key",
+        "unc \\\\fileserver\\share\\a",
+        "uri file:///etc/passwd",
+        "token ghs_1234567890abcdef",
+        "pat github_pat_11abcdef0123456789",
+        "refresh ghr_abcdef123456",
+        `leaked ${ISOLATED_TOKEN} component`,
+      ];
+      embeddedLeaks.forEach((payload) => {
+        const doc = { field: payload };
+        let message = "";
+        try {
+          assertNoLeakedBytes(doc, JSON.stringify(doc), { label: "scan" });
+        } catch (error: unknown) {
+          message = error instanceof Error ? error.message : String(error);
+        }
+        expect(message).not.toBe("");
+        expect(message).not.toContain(payload);
+      });
+
       const savedFiles = await readdir(out);
       expect(savedFiles).toEqual([]);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
+  });
+
+  it("enforces exact allowlisted paths and ordered argv templates for arms and calibration probes", async () => {
+    const legacyManifest = JSON.parse(
+      await readFile(
+        join(REPO_ROOT, "birds", "magpie-legacy", "baseline.v1.json"),
+        "utf8",
+      ),
+    ) as {
+      common: { engine: { resolvedWorkspaceRelPath: string } };
+      vcc: { resolvedWorkspaceRelPath: string };
+    };
+    expect(PINNED_PI_BIN_PATH).toBe(
+      `${EVAL_WORKSPACE_ROOT}/${legacyManifest.common.engine.resolvedWorkspaceRelPath}`,
+    );
+    expect(PINNED_VCC_ENTRY_PATH).toBe(
+      `${EVAL_WORKSPACE_ROOT}/${legacyManifest.vcc.resolvedWorkspaceRelPath}`,
+    );
+
+    // Normal arm-final launches for both arms succeed.
+    expect(
+      RESOURCE_SCHEMA.safeParse(
+        _makeResource({
+          arm: "bare-pi",
+          calibrationLabel: "arm-final",
+          calibrationStep: 0,
+        }),
+      ).success,
+    ).toBe(true);
+    expect(
+      RESOURCE_SCHEMA.safeParse(
+        _makeResource({
+          arm: "magpie-legacy",
+          calibrationLabel: "arm-final",
+          calibrationStep: 8,
+        }),
+      ).success,
+    ).toBe(true);
+
+    // All 8 direct calibration probes (19..35 wrapperArgv tokens) succeed.
+    const probeLabels = CALIBRATION_LABELS.filter((label) => {
+      return label !== "arm-final";
+    });
+    probeLabels.forEach((label, step) => {
+      const resource = _makeResource({
+        arm: label === "bare" ? "bare-pi" : "magpie-legacy",
+        calibrationLabel: label,
+        calibrationStep: step,
+        directProbe: true,
+      });
+      expect(resource.wrapperArgv.length).toBeGreaterThanOrEqual(19);
+      expect(RESOURCE_SCHEMA.safeParse(resource).success, label).toBe(true);
+    });
+
+    // Reject arbitrary wildcards, .pi-isolated, duplicated/reordered flags, and mismatches.
+    const baseLegacy = _makeResource({
+      arm: "magpie-legacy",
+      calibrationLabel: "arm-final",
+      calibrationStep: 8,
+    });
+    const invalidResources: unknown[] = [
+      // Unpinned wildcard path under /opt/m2/workspace/
+      {
+        ..._makeResource(),
+        childArgv: [
+          EVAL_NODE_PATH,
+          `${EVAL_WORKSPACE_ROOT}/node_modules/.pnpm/pi/dist/bundle/cli.js`,
+          ..._makeResource().childArgv.slice(2),
+        ],
+      },
+      // Arbitrary path under /run/m2/home/
+      {
+        ..._makeResource(),
+        wrapperArgv: [EVAL_NODE_PATH, `${EVAL_HOME_DIR}/arbitrary.ts`],
+      },
+      // .pi-isolated-<32hex> in path
+      {
+        ...baseLegacy,
+        orderedResources: [
+          {
+            order: 1,
+            kind: "extension",
+            path: `${EVAL_HOME_DIR}/${ISOLATED_TOKEN}`,
+            sha256: HEX_A,
+          },
+        ],
+      },
+      // Duplicated flag in childArgv
+      {
+        ..._makeResource(),
+        childArgv: [..._makeResource().childArgv, "--offline"],
+      },
+      // Reordered flags (--theme placed before --append-system-prompt)
+      (() => {
+        const swapped = structuredClone(baseLegacy);
+        const promptIndex = swapped.childArgv.indexOf("--append-system-prompt");
+        const themeIndex = swapped.childArgv.indexOf("--theme");
+        const promptPair = swapped.childArgv.slice(
+          promptIndex,
+          promptIndex + 2,
+        );
+        const themeGroup = swapped.childArgv.slice(themeIndex, themeIndex + 4);
+        swapped.childArgv.splice(promptIndex, 6, ...themeGroup, ...promptPair);
+        return swapped;
+      })(),
+      // Swapped extension order in childArgv
+      (() => {
+        const swapped = structuredClone(baseLegacy);
+        const firstExt = swapped.childArgv[3];
+        const secondExt = swapped.childArgv[5];
+        if (firstExt !== undefined && secondExt !== undefined) {
+          swapped.childArgv[3] = secondExt;
+          swapped.childArgv[5] = firstExt;
+        }
+        return swapped;
+      })(),
+      // Mismatched wrapperArgv for bare-pi arm-final (using legacy wrapper)
+      {
+        ..._makeResource({ arm: "bare-pi", calibrationLabel: "arm-final" }),
+        wrapperArgv: baseLegacy.wrapperArgv,
+      },
+      // Mismatched childArgv for calibrationLabel ("bare" with legacy childArgv)
+      {
+        ..._makeResource({
+          arm: "bare-pi",
+          calibrationLabel: "bare",
+          directProbe: true,
+        }),
+        childArgv: baseLegacy.childArgv,
+      },
+      // Extra wrapper arg
+      {
+        ..._makeResource(),
+        wrapperArgv: [..._makeResource().wrapperArgv, "--print"],
+      },
+    ];
+    invalidResources.forEach((candidate, index) => {
+      expect(
+        RESOURCE_SCHEMA.safeParse(candidate).success,
+        `invalid resource case ${index}`,
+      ).toBe(false);
+    });
   });
 
   it("round-trips complete, failed, and incomplete rows with 0700/0600 permissions", async () => {
@@ -430,21 +695,22 @@ describe("sanitized evidence validation and persistence", () => {
     await mkdir(inputs, { mode: 0o700 });
     try {
       const campaign = _makeCampaign();
-      const resources = [_makeResource()];
+      const resources = [
+        _makeResource({
+          arm: "bare-pi",
+          calibrationLabel: "arm-final",
+          calibrationStep: 0,
+        }),
+        _makeResource({
+          arm: "magpie-legacy",
+          calibrationLabel: "arm-final",
+          calibrationStep: 8,
+        }),
+      ];
       const complete = _makeAttempt("complete");
       const failed = _makeAttempt("failed");
       const incomplete = _makeAttempt("incomplete");
-      const summary: Summary = {
-        schemaVersion: 1,
-        runId: campaign.runId,
-        contractId: campaign.contractId,
-        scheduleId: campaign.scheduleId,
-        complete: false,
-        completedPairs: 1,
-        expectedPairs: 11,
-        summarySha256: HEX_D,
-        reasonCodes: ["pair_incomplete"],
-      };
+      const summary = _makeSummary();
 
       await saveEvidence({ out, kind: "campaign", value: campaign, inputs });
       await saveEvidence({ out, kind: "resources", value: resources, inputs });
@@ -495,7 +761,7 @@ describe("sanitized evidence validation and persistence", () => {
     }
   });
 
-  it("rejects repos, symlinks, overlaps, destructive scratch targets, and expands logical paths", async () => {
+  it("rejects repos, symlinks, overlaps, destructive scratch targets, cleans up on marker failure, and expands logical paths", async () => {
     const sandbox = await realpath(
       await mkdtemp(join(tmpdir(), "magpie-ev-paths-")),
     );
@@ -510,7 +776,6 @@ describe("sanitized evidence validation and persistence", () => {
     ]);
     try {
       const campaign = _makeCampaign();
-      // Inside a Git repo (this repository itself).
       await expect(
         saveEvidence({
           out: join(REPO_ROOT, ".tmp-evidence-denied"),
@@ -518,11 +783,9 @@ describe("sanitized evidence validation and persistence", () => {
           value: campaign,
         }),
       ).rejects.toThrow();
-      // Symlink destination.
       await expect(
         saveEvidence({ out: linkOut, kind: "campaign", value: campaign }),
       ).rejects.toThrow();
-      // Overlapping inputs and out.
       await expect(
         saveEvidence({
           out: join(inputs, "nested"),
@@ -539,13 +802,35 @@ describe("sanitized evidence validation and persistence", () => {
           inputs,
         }),
       ).rejects.toThrow();
-      // Destructive roots.
       await expect(
         saveEvidence({ out: "/", kind: "campaign", value: campaign }),
       ).rejects.toThrow();
       await expect(
         saveEvidence({ out: tmpdir(), kind: "campaign", value: campaign }),
       ).rejects.toThrow();
+
+      // Marker creation failure removes the newly created empty scratch directory.
+      const originalOpen = fsPromises.open;
+      fsPromises.open = ((...args: Parameters<typeof originalOpen>) => {
+        if (String(args[0]).includes(".magpie-owned-scratch")) {
+          return Promise.reject(new Error("simulated marker write failure"));
+        }
+        return originalOpen(...args);
+      }) as typeof originalOpen;
+      syncBuiltinESMExports();
+      try {
+        await expect(
+          createOwnedScratch({
+            parentDir: scratchParent,
+            runId: campaign.runId,
+            out,
+          }),
+        ).rejects.toThrow("simulated marker write failure");
+      } finally {
+        fsPromises.open = originalOpen;
+        syncBuiltinESMExports();
+      }
+      expect(await readdir(scratchParent)).toEqual([]);
 
       // Owned scratch lifecycle and safe cleanup.
       const scratchDir = await createOwnedScratch({
@@ -555,7 +840,6 @@ describe("sanitized evidence validation and persistence", () => {
       });
       expect((await lstat(scratchDir)).mode & 0o777).toBe(0o700);
 
-      // Logical path expansion without persisting host mapping.
       const expanded = await expandLogicalPath({
         logicalPath: "$INPUTS/tasks/constraints-scheduling",
         roots: { inputs, scratch: scratchDir, campaign: out },
@@ -569,7 +853,6 @@ describe("sanitized evidence validation and persistence", () => {
       ).rejects.toThrow();
       expect(EVAL_CWD).toBe("/app");
 
-      // Destructive scratch cleanup targets rejected.
       await expect(
         cleanupOwnedScratch({ scratchDir: "/", runId: campaign.runId, out }),
       ).rejects.toThrow();
