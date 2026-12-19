@@ -22,6 +22,10 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CONTROL_SOCKET_ENV = "MAGPIE_OUTER_CONTROL_SOCKET"
 CONTROL_TOKEN_ENV = "MAGPIE_OUTER_CONTROL_TOKEN"
 INSTRUCTION_SHA_ENV = "MAGPIE_OUTER_INSTRUCTION_SHA256"
+WORKER_UID_GID = "10001:10001"
+APP_PROVISION_COMMAND = (
+    f"test -d /app && test ! -L /app && chown {WORKER_UID_GID} /app && chmod 0755 /app"
+)
 
 
 class MagpieStopUnconfirmedError(RuntimeError):
@@ -105,10 +109,19 @@ class MagpieAgent(BaseAgent):
             raise MagpieDispatchError(f"Invalid resolved task container ID: {container_id!r}")
         return container_id
 
+    async def _provision_worker_app_dir(self, environment: BaseEnvironment) -> None:
+        result = await environment.exec(APP_PROVISION_COMMAND, user="0")
+        return_code = getattr(result, "return_code", 1)
+        if return_code != 0:
+            raise MagpieDispatchError(
+                "Failed to provision /app for worker UID 10001:10001 during setup."
+            )
+
     async def setup(self, environment: BaseEnvironment) -> None:
         if self._setup_done:
             raise MagpieDispatchError("Duplicate MagpieAgent.setup() invocation rejected.")
         container_id = await self._resolve_container_id(environment)
+        await self._provision_worker_app_dir(environment)
         reply = await self._send_control(
             {
                 "op": "setup",

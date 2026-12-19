@@ -165,25 +165,52 @@ docker run --rm --platform "$PLATFORM" \
   "$BASE_DEBIAN_IMAGE" \
   sh -c 'set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends libatomic1 patchelf >/dev/null; cp -L /usr/lib/*-linux-gnu/libatomic.so.1 /opt/m2/bin/libatomic.so.1; chmod 0644 /opt/m2/bin/libatomic.so.1; patchelf --set-rpath "\$ORIGIN" /opt/m2/bin/node; chmod 0755 /opt/m2/bin/node'
 
-# 5. Stage read-only Linux workspace (no .git, personal homes, Docker socket, hidden/solutions)
-# and install exact Linux dependencies using pinned pnpm 10.30.3 inside native Linux /tmp/build-ws
+# 5. Stage read-only minimal Linux runtime workspace from an explicit inventory
+# (ONLY packages/core, birds/magpie-legacy, scripts/magpie-eval/barePi, and
+# scripts/magpie-eval/relay/{forwarder,headers}.ts plus frozen node_modules and
+# root package.json; explicitly excluding innerGrade, fixtures, stage, campaign,
+# cli, report, evals, other birds, and all *.test.ts files) and install exact
+# Linux dependencies using pinned pnpm 10.30.3 inside native Linux /tmp/build-ws
 # (avoiding virtiofs chmod/symlink issues on macOS Colima).
-mkdir -p "$TMP_STAGE/workspace-src"
-rsync -a --delete \
-  --exclude '.git' \
-  --exclude 'node_modules' \
-  --exclude '.agents' \
-  --exclude '.claude' \
-  --exclude '.cursor' \
-  --exclude '.opencode' \
-  "$REPO_ROOT/package.json" \
-  "$REPO_ROOT/pnpm-lock.yaml" \
-  "$REPO_ROOT/pnpm-workspace.yaml" \
-  "$REPO_ROOT/tsconfig.base.json" \
-  "$REPO_ROOT/packages" \
-  "$REPO_ROOT/birds" \
-  "$REPO_ROOT/scripts" \
-  "$TMP_STAGE/workspace-src/"
+mkdir -p \
+  "$TMP_STAGE/workspace-src/packages/core/extensions" \
+  "$TMP_STAGE/workspace-src/packages/core/src" \
+  "$TMP_STAGE/workspace-src/birds/magpie-legacy/extensions" \
+  "$TMP_STAGE/workspace-src/birds/magpie-legacy/vendor" \
+  "$TMP_STAGE/workspace-src/birds/magpie-legacy/src" \
+  "$TMP_STAGE/workspace-src/birds/crow" \
+  "$TMP_STAGE/workspace-src/birds/magpie" \
+  "$TMP_STAGE/workspace-src/scripts/magpie-eval/barePi" \
+  "$TMP_STAGE/workspace-src/scripts/magpie-eval/relay"
+
+cp "$REPO_ROOT/package.json" "$TMP_STAGE/workspace-src/package.json"
+cp "$REPO_ROOT/pnpm-lock.yaml" "$TMP_STAGE/workspace-src/pnpm-lock.yaml"
+cp "$REPO_ROOT/pnpm-workspace.yaml" "$TMP_STAGE/workspace-src/pnpm-workspace.yaml"
+# Temporary workspace package manifests for --frozen-lockfile only (deleted before tarring).
+cp "$REPO_ROOT/birds/crow/package.json" "$TMP_STAGE/workspace-src/birds/crow/package.json"
+cp "$REPO_ROOT/birds/magpie/package.json" "$TMP_STAGE/workspace-src/birds/magpie/package.json"
+
+# Explicit packages/core runtime inventory (excluding tests and config).
+cp "$REPO_ROOT/packages/core/package.json" "$TMP_STAGE/workspace-src/packages/core/package.json"
+cp "$REPO_ROOT/packages/core/extensions/branding.ts" "$TMP_STAGE/workspace-src/packages/core/extensions/branding.ts"
+rsync -a --delete --exclude '*.test.ts' \
+  "$REPO_ROOT/packages/core/src/" "$TMP_STAGE/workspace-src/packages/core/src/"
+
+# Explicit birds/magpie-legacy runtime inventory (excluding tests, baseline.v1.json, and config).
+cp "$REPO_ROOT/birds/magpie-legacy/package.json" "$TMP_STAGE/workspace-src/birds/magpie-legacy/package.json"
+cp "$REPO_ROOT/birds/magpie-legacy/SYSTEM.md" "$TMP_STAGE/workspace-src/birds/magpie-legacy/SYSTEM.md"
+cp "$REPO_ROOT/birds/magpie-legacy/extensions/magpieModelLock.ts" "$TMP_STAGE/workspace-src/birds/magpie-legacy/extensions/magpieModelLock.ts"
+cp "$REPO_ROOT/birds/magpie-legacy/vendor/LICENSE" "$TMP_STAGE/workspace-src/birds/magpie-legacy/vendor/LICENSE"
+cp "$REPO_ROOT/birds/magpie-legacy/vendor/read-dir-redirect.ts" "$TMP_STAGE/workspace-src/birds/magpie-legacy/vendor/read-dir-redirect.ts"
+cp "$REPO_ROOT/birds/magpie-legacy/vendor/repetition-loop-abort.ts" "$TMP_STAGE/workspace-src/birds/magpie-legacy/vendor/repetition-loop-abort.ts"
+rsync -a --delete --exclude '*.test.ts' \
+  "$REPO_ROOT/birds/magpie-legacy/src/" "$TMP_STAGE/workspace-src/birds/magpie-legacy/src/"
+
+# Explicit bare-pi wrapper and container forwarder runtime inventory only.
+cp "$REPO_ROOT/scripts/magpie-eval/barePi/main.ts" "$TMP_STAGE/workspace-src/scripts/magpie-eval/barePi/main.ts"
+cp "$REPO_ROOT/scripts/magpie-eval/barePi/barePi.ts" "$TMP_STAGE/workspace-src/scripts/magpie-eval/barePi/barePi.ts"
+cp "$REPO_ROOT/scripts/magpie-eval/relay/forwarder.ts" "$TMP_STAGE/workspace-src/scripts/magpie-eval/relay/forwarder.ts"
+cp "$REPO_ROOT/scripts/magpie-eval/relay/headers.ts" "$TMP_STAGE/workspace-src/scripts/magpie-eval/relay/headers.ts"
 rm -rf "$INPUTS/runtime/workspace"
 
 NODE_DIST_DIR="$TMP_STAGE/node-v${NODE_VERSION}-linux-${NODE_ARCH}"
@@ -193,7 +220,7 @@ docker run --rm --platform "$PLATFORM" \
   -v "$TMP_STAGE/workspace-src:/opt/m2/workspace-src:ro" \
   -v "$NODE_DIST_DIR:/opt/m2/node-full:ro" \
   "$BASE_DEBIAN_IMAGE" \
-  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl libatomic1 >/dev/null; cp -a /opt/m2/workspace-src /tmp/build-ws; cd /tmp/build-ws; export PATH=/opt/m2/node-full/bin:\$PATH; npm install --global --prefix /tmp/pnpm-prefix \"pnpm@${PNPM_VERSION}\" >/dev/null && /tmp/pnpm-prefix/bin/pnpm install --frozen-lockfile && chmod -R a+rX /tmp/build-ws && chmod 0755 /tmp/build-ws && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /tmp/build-ws . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
+  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl libatomic1 >/dev/null; cp -a /opt/m2/workspace-src /tmp/build-ws; cd /tmp/build-ws; export PATH=/opt/m2/node-full/bin:\$PATH; npm install --global --prefix /tmp/pnpm-prefix \"pnpm@${PNPM_VERSION}\" >/dev/null && /tmp/pnpm-prefix/bin/pnpm install --frozen-lockfile --ignore-scripts && rm -rf /tmp/build-ws/birds/crow /tmp/build-ws/birds/magpie /tmp/build-ws/pnpm-lock.yaml /tmp/build-ws/pnpm-workspace.yaml && test ! -e /tmp/build-ws/evals && test ! -e /tmp/build-ws/scripts/magpie-eval/innerGrade && test ! -e /tmp/build-ws/scripts/magpie-eval/fixtures && test ! -e /tmp/build-ws/scripts/magpie-eval/stage && test ! -e /tmp/build-ws/scripts/magpie-eval/campaign && test ! -e /tmp/build-ws/scripts/magpie-eval/cli && test ! -e /tmp/build-ws/scripts/magpie-eval/report && test ! -e /tmp/build-ws/scripts/magpie-eval/relay/relay.ts && test -z \"\$(find /tmp/build-ws/packages /tmp/build-ws/birds /tmp/build-ws/scripts -path '*/node_modules' -prune -o -name '*.test.ts' -print)\" && chmod -R a+rX /tmp/build-ws && chmod 0755 /tmp/build-ws && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /tmp/build-ws . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
 
 # 6. Build/tag and export pinned Docker image archives (.tar) for inner, supervisor, and 3 tasks.
 docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-inner:staged"

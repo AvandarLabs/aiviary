@@ -15,7 +15,10 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { z } from "zod";
-import { assertSafeRequestHeaders, RELAY_AUTH_TOKEN_HEADER } from "./relay.ts";
+import {
+  assertSafeRequestHeaders,
+  RELAY_AUTH_TOKEN_HEADER,
+} from "./headers.ts";
 
 const DEFAULT_LISTEN_HOST = "127.0.0.1" as const;
 const DEFAULT_LISTEN_PORT = 11434 as const;

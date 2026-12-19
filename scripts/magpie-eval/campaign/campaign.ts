@@ -5,7 +5,10 @@ import { z } from "zod";
 import { BARE_PI_LOCKED_MODEL } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
 import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
-import { verifyPrivateSiblingStagedCache } from "../cli/stagedCache.ts";
+import {
+  cloneVerifiedUvCacheToScratch,
+  verifyPrivateSiblingStagedCache,
+} from "../cli/stagedCache.ts";
 import {
   cleanupOwnedScratch,
   createOwnedScratch,
@@ -98,6 +101,7 @@ type SharedSlotExecContext = {
 export type InnerSlotExecContext = SharedSlotExecContext & {
   runsDir: string;
   containerWorkRoot: string;
+  uvCacheDir: string;
 };
 
 /** Context supplied to an outer slot executor callback. */
@@ -105,6 +109,7 @@ export type OuterSlotExecContext = SharedSlotExecContext & {
   jobsDir: string;
   taskDir: string;
   verifierReplayBundleDir: string;
+  uvCacheDir: string;
 };
 
 /** Context supplied to a native inner report callback before cleanup. */
@@ -182,6 +187,7 @@ type RunInnerNativeReportOptions = {
   state: Readonly<ExecutionState>;
   slot: Readonly<Slot>;
   runsDir: string;
+  uvCacheDir: string;
   attempt: Readonly<Attempt>;
   execOptions: Readonly<ExecutePairsOptions>;
 };
@@ -419,7 +425,7 @@ function _buildDefaultRunInnerOptions(
     attemptGroup: ctx.attemptGroup,
     actualOrder: ctx.actualOrder,
     repoRoot: ctx.repoRoot,
-    uvCacheDir: join(ctx.stagedCacheDir, "uv-tools", "smevals-cache"),
+    uvCacheDir: ctx.uvCacheDir,
     uvPythonInstallDir: ctx.uvPythonInstallDir,
     dockerHost: ctx.dockerHost,
     toolPath: ctx.toolPath,
@@ -571,7 +577,7 @@ function _buildDefaultRunOuterOptions(
     attemptGroup: ctx.attemptGroup,
     actualOrder: ctx.actualOrder,
     repoRoot: ctx.repoRoot,
-    uvCacheDir: join(ctx.stagedCacheDir, "uv-tools", "harbor-cache"),
+    uvCacheDir: ctx.uvCacheDir,
     uvPythonInstallDir: ctx.uvPythonInstallDir,
     dockerHost: ctx.dockerHost,
     toolPath: ctx.toolPath,
@@ -646,11 +652,7 @@ function _markInnerReportFault(attempt: Readonly<Attempt>): Attempt {
 async function _runInnerNativeReport(
   options: Readonly<RunInnerNativeReportOptions>,
 ): Promise<Attempt> {
-  const uvCacheDir = join(
-    options.state.stagedCacheDir,
-    "uv-tools",
-    "smevals-cache",
-  );
+  const { uvCacheDir } = options;
   const reportFn =
     options.execOptions.runInnerReport ??
     ((ctx: Readonly<InnerReportContext>) => {
@@ -710,6 +712,43 @@ function _buildSharedSlotContext(
   };
 }
 
+/** Dispatches one inner slot using a disposable scratch copy of smevals cache. */
+async function _dispatchInnerTierSlot(
+  options: Readonly<DispatchTierSlotOptions>,
+  shared: Readonly<SharedSlotExecContext>,
+): Promise<Attempt> {
+  const { state, slot, scratchDir, execOptions } = options;
+  const runsDir = join(scratchDir, "runs");
+  const containerWorkRoot = join(scratchDir, "container");
+  const [, , uvCacheDir] = await Promise.all([
+    mkdir(runsDir, { mode: 0o700 }),
+    mkdir(containerWorkRoot, { mode: 0o700 }),
+    cloneVerifiedUvCacheToScratch({
+      stagedCacheDir: state.stagedCacheDir,
+      cacheName: "smevals-cache",
+      scratchDir,
+    }),
+  ]);
+  const innerCtx: InnerSlotExecContext = {
+    ...shared,
+    runsDir,
+    containerWorkRoot,
+    uvCacheDir,
+  };
+  const attempt =
+    execOptions.runInnerSlot !== undefined
+      ? await execOptions.runInnerSlot(innerCtx)
+      : await _defaultRunInnerSlot(innerCtx, execOptions);
+  return _runInnerNativeReport({
+    state,
+    slot,
+    runsDir,
+    uvCacheDir,
+    attempt,
+    execOptions,
+  });
+}
+
 /** Dispatches one inner or outer slot inside an allocated scratch dir. */
 async function _dispatchTierSlot(
   options: Readonly<DispatchTierSlotOptions>,
@@ -717,34 +756,23 @@ async function _dispatchTierSlot(
   const { state, slot, scratchDir, execOptions } = options;
   const shared = _buildSharedSlotContext(options);
   if (slot.tier === "inner") {
-    const runsDir = join(scratchDir, "runs");
-    const containerWorkRoot = join(scratchDir, "container");
-    await Promise.all([
-      mkdir(runsDir, { mode: 0o700 }),
-      mkdir(containerWorkRoot, { mode: 0o700 }),
-    ]);
-    const innerCtx: InnerSlotExecContext = {
-      ...shared,
-      runsDir,
-      containerWorkRoot,
-    };
-    const attempt =
-      execOptions.runInnerSlot !== undefined
-        ? await execOptions.runInnerSlot(innerCtx)
-        : await _defaultRunInnerSlot(innerCtx, execOptions);
-    return _runInnerNativeReport({
-      state,
-      slot,
-      runsDir,
-      attempt,
-      execOptions,
-    });
+    return _dispatchInnerTierSlot(options, shared);
   }
+  const jobsDir = join(scratchDir, "jobs");
+  const [, uvCacheDir] = await Promise.all([
+    mkdir(jobsDir, { mode: 0o700 }),
+    cloneVerifiedUvCacheToScratch({
+      stagedCacheDir: state.stagedCacheDir,
+      cacheName: "harbor-cache",
+      scratchDir,
+    }),
+  ]);
   const outerCtx: OuterSlotExecContext = {
     ...shared,
-    jobsDir: scratchDir,
+    jobsDir,
     taskDir: join(state.stagedCacheDir, "tasks", slot.task),
     verifierReplayBundleDir: join(state.stagedCacheDir, "verifier"),
+    uvCacheDir,
   };
   return execOptions.runOuterSlot !== undefined
     ? execOptions.runOuterSlot(outerCtx)

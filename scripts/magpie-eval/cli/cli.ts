@@ -52,7 +52,10 @@ import {
   assertNoTaskOverride,
   buildSchedule,
 } from "../schedule/schedule.ts";
-import { stageInputs } from "../stage/stage.ts";
+import {
+  assertUnoccupiedCampaignDestination,
+  stageInputs,
+} from "../stage/stage.ts";
 import type { StageInputsOptions } from "../stage/stage.ts";
 import { parseEvalEnv } from "./env.ts";
 import type { EvalEnv } from "./env.ts";
@@ -1062,6 +1065,7 @@ async function _dispatchStageWithPathCheck(
       "Staged inputs directory must not overlap campaign output directory.",
     );
   }
+  await assertUnoccupiedCampaignDestination(options.canonicalOut);
   return _runStageCommand({
     canonicalInputs: checkedInputs.canonical,
     canonicalOut: options.canonicalOut,

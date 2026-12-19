@@ -27,6 +27,8 @@ import {
   buildDefaultHostToolPath,
   buildDockerControlArgv,
   buildGateFifoCreateArgs,
+  buildWorkerAppProvisionArgs,
+  buildWorkerAppWritePreflightArgv,
   buildWorkerExecArgv,
   createDockerMountTempDir,
   linkDockerComposePlugin,
@@ -1540,5 +1542,188 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
         containerPid: "42;rm -rf /",
       });
     }).toThrow(/PID/i);
+  });
+
+  it("clears inherited container environment variables with env -i before starting the wrapper", async () => {
+    const workerArgv = buildWorkerExecArgv({
+      containerId: "container-env-clean",
+      cwd: "/app",
+      env: {
+        PATH: "/opt/m2/bin:/usr/bin:/bin",
+        TZ: "UTC",
+        LANG: "C.UTF-8",
+        LC_ALL: "C.UTF-8",
+        TERM: "dumb",
+        NO_COLOR: "1",
+        HOME: "/nonexistent",
+        MAGPIE_LEGACY_HOME: "/run/m2/home",
+      },
+      gateFifoPath: "/tmp/magpie-gates/gate-clean",
+      argv: [
+        "/opt/m2/bin/node",
+        "/opt/m2/workspace/birds/magpie-legacy/src/main.ts",
+        "--mode",
+        "json",
+        "--print",
+      ],
+    });
+
+    // Must NOT rely on docker exec -e overrides over an inherited container env.
+    expect(workerArgv).not.toContain("-e");
+    const containerIdx = workerArgv.indexOf("container-env-clean");
+    expect(containerIdx).toBeGreaterThan(-1);
+    const inContainerArgv = workerArgv.slice(containerIdx + 1);
+    // Outer gate starts under empty env -i, and inner exec hands off through env -i.
+    expect(inContainerArgv.slice(0, 4)).toEqual([
+      "/usr/bin/env",
+      "-i",
+      "PATH=/usr/bin:/bin",
+      "/bin/sh",
+    ]);
+    expect(inContainerArgv[4]).toBe("-c");
+    expect(inContainerArgv[5]).toContain('exec /usr/bin/env -i "$@"');
+    expect(inContainerArgv[7]).toBe("/tmp/magpie-gates/gate-clean");
+    expect(inContainerArgv).toContain("MAGPIE_LEGACY_HOME=/run/m2/home");
+    expect(inContainerArgv).toContain("HOME=/nonexistent");
+    const nodeIdx = inContainerArgv.indexOf("/opt/m2/bin/node");
+    expect(nodeIdx).toBeGreaterThan(
+      inContainerArgv.indexOf("HOME=/nonexistent"),
+    );
+    expect(inContainerArgv.slice(nodeIdx)).toEqual([
+      "/opt/m2/bin/node",
+      "/opt/m2/workspace/birds/magpie-legacy/src/main.ts",
+      "--mode",
+      "json",
+      "--print",
+    ]);
+
+    // Reject invalid env keys, NUL values, empty argv, or non-absolute/assignment argv[0].
+    expect(() => {
+      buildWorkerExecArgv({
+        containerId: "container-env-clean",
+        cwd: "/app",
+        env: { "-i": "bad" },
+        gateFifoPath: "/tmp/magpie-gates/gate-clean",
+        argv: ["/opt/m2/bin/node"],
+      });
+    }).toThrow(/env/i);
+    expect(() => {
+      buildWorkerExecArgv({
+        containerId: "container-env-clean",
+        cwd: "/app",
+        env: { TZ: "UTC\0bad" },
+        gateFifoPath: "/tmp/magpie-gates/gate-clean",
+        argv: ["/opt/m2/bin/node"],
+      });
+    }).toThrow(/env/i);
+    expect(() => {
+      buildWorkerExecArgv({
+        containerId: "container-env-clean",
+        cwd: "/app",
+        env: { TZ: "UTC" },
+        gateFifoPath: "/tmp/magpie-gates/gate-clean",
+        argv: ["node", "script.ts"],
+      });
+    }).toThrow(/absolute/i);
+    expect(() => {
+      buildWorkerExecArgv({
+        containerId: "container-env-clean",
+        cwd: "/app",
+        env: { TZ: "UTC" },
+        gateFifoPath: "/tmp/magpie-gates/gate-clean",
+        argv: ["/tmp/FOO=BAR"],
+      });
+    }).toThrow(/executable/i);
+
+    // Execute the exact in-container env -i gate locally under a poisoned parent env
+    // and assert inherited image variables (PYTHON_VERSION, PYTHON_SHA256, PYTHONPATH) vanish.
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const execFileP = promisify(execFile);
+    const gateFile = join(tempRoot, "gate-env-probe.txt");
+    await writeFile(gateFile, "go\n", { mode: 0o600 });
+    const sterileEnv = {
+      PATH: "/opt/m2/bin:/usr/bin:/bin",
+      TZ: "UTC",
+      LANG: "C.UTF-8",
+      LC_ALL: "C.UTF-8",
+      TERM: "dumb",
+      NO_COLOR: "1",
+      HOME: "/nonexistent",
+      MAGPIE_LEGACY_HOME: "/run/m2/home",
+    };
+    const probeArgv = buildWorkerExecArgv({
+      containerId: "container-env-clean",
+      cwd: "/app",
+      env: sterileEnv,
+      gateFifoPath: gateFile,
+      argv: [
+        process.execPath,
+        "-e",
+        "process.stdout.write(JSON.stringify(process.env))",
+      ],
+    });
+    const containerPos = probeArgv.indexOf("container-env-clean");
+    const cmd = probeArgv[containerPos + 1]!;
+    const cmdArgs = probeArgv.slice(containerPos + 2);
+    const { stdout } = await execFileP(cmd, cmdArgs, {
+      env: {
+        PATH: "/usr/bin:/bin",
+        PYTHON_VERSION: "3.11.18",
+        PYTHON_SHA256:
+          "9120e0a653868f6e3698d36cdd99e5a58903ec9469e448f21d98f7b16d8fa290",
+        PYTHONPATH: "/app:",
+        GPG_KEY: "A035C8C1",
+        HOSTNAME: "leaked-host",
+        MAGPIE_WORKER_UID_GID: "10001:10001",
+      },
+    });
+    const observedEnv = JSON.parse(stdout) as Record<string, string>;
+    if (process.platform === "darwin") {
+      delete observedEnv["__CF_USER_TEXT_ENCODING"];
+    }
+    expect(observedEnv).toEqual(sterileEnv);
+    expect(observedEnv["PYTHON_VERSION"]).toBeUndefined();
+    expect(observedEnv["PYTHON_SHA256"]).toBeUndefined();
+    expect(observedEnv["PYTHONPATH"]).toBeUndefined();
+    expect(observedEnv["HOSTNAME"]).toBeUndefined();
+    expect(observedEnv["PWD"]).toBeUndefined();
+    expect(observedEnv["MAGPIE_WORKER_UID_GID"]).toBeUndefined();
+  });
+
+  it("builds non-recursive /app provisioning and disposable UID-10001 write-and-remove preflight commands", () => {
+    const provisionArgs = buildWorkerAppProvisionArgs();
+    const provisionJoined = provisionArgs.join(" ");
+    expect(provisionJoined).toContain("chown 10001:10001");
+    expect(provisionJoined).toContain("chmod 0755");
+    expect(provisionJoined).toContain('test -d "$1"');
+    expect(provisionJoined).toContain('test ! -L "$1"');
+    expect(provisionJoined).not.toContain("-R");
+    expect(provisionArgs.at(-1)).toBe("/app");
+
+    const preflightArgv = buildWorkerAppWritePreflightArgv(
+      "ctr-preflight-1",
+      ".magpie-preflight-0123456789abcdef",
+    );
+    expect(preflightArgv.slice(0, 7)).toEqual([
+      "exec",
+      "-u",
+      WORKER_UID_GID,
+      "-w",
+      "/app",
+      "ctr-preflight-1",
+      "/usr/bin/env",
+    ]);
+    expect(preflightArgv).toContain("-i");
+    expect(preflightArgv.join(" ")).toContain("set -C");
+    expect(preflightArgv.join(" ")).toContain('rm -f "/app/$probe"');
+    expect(preflightArgv.at(-1)).toBe(".magpie-preflight-0123456789abcdef");
+
+    expect(() => {
+      buildWorkerAppWritePreflightArgv("ctr-preflight-1", "../escape");
+    }).toThrow(/probe/i);
+    expect(() => {
+      buildWorkerAppWritePreflightArgv("bad;ctr", ".magpie-preflight-abc");
+    }).toThrow(/container/i);
   });
 });

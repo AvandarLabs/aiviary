@@ -205,7 +205,11 @@ locking:
   rejects host Docker sockets, host home roots, personal dotfiles/bird homes,
   `.git`, `hidden`/`reference`/`solution(s)`, writable runtime mounts, root or
   worker-UID/GID container users, capabilities, or image digest drift before
-  dispatch.
+  dispatch. `buildWorkerExecArgv()` launches the gated worker inside
+  `docker exec -i -u 10001:10001` via `/usr/bin/env -i PATH=/usr/bin:/bin` and
+  hands off via `exec /usr/bin/env -i KEY=VALUE... <abs-executable>` so
+  inherited container variables (`PYTHON_VERSION`, `PYTHON_SHA256`,
+  `PYTHONPATH`, `HOSTNAME`, `PWD`, etc.) never reach the wrapper at startup.
 - **Machine-wide lock and residency (`acquireMachineLock`, `ensureModelResidency`):**
   Acquires an exclusive `O_CREAT | O_EXCL` lock across all campaign
   destinations on the host and serializes slots on that lock so a second slot
@@ -364,8 +368,14 @@ from strictly offline L1 verification:
   `libatomic.so.1` with `$ORIGIN` ELF RUNPATH so `/opt/m2/bin/node` runs
   cleanly under sterile `env -i` across Bookworm, Ubuntu Noble, and Trixie
   containers without modifying outer task images; pnpm `10.30.3` installed via
-  Node's `npm` without `corepack`, `SKIP_SKILLS_INSTALL=1`, archived into
-  deterministic `runtime/workspace.tar.gz`), inner and supervisor images
+  Node's `npm` without `corepack`, `pnpm install --frozen-lockfile --ignore-scripts`,
+  staging ONLY the explicit minimal runtime inventory of `packages/core`,
+  `birds/magpie-legacy`, `scripts/magpie-eval/barePi/{main,barePi}.ts`,
+  `scripts/magpie-eval/relay/{forwarder,headers}.ts`, root `package.json`, and
+  `node_modules` while excluding `innerGrade`, `fixtures`, `stage`, `campaign`,
+  `cli`, `report`, `evals/`, other birds, `relay.ts`, and all `*.test.ts`
+  files before archiving into deterministic `runtime/workspace.tar.gz`), inner
+  and supervisor images
   (recording `raw.Id` consistently across `docker image load` and normalizing
   `parseDockerImageInspectJson` to `Id` whether `RepoDigests` is populated or
   empty), isolated offline uv tool caches (`smevals@0.2.0`, `harbor@0.30.0`,
@@ -406,18 +416,29 @@ from strictly offline L1 verification:
   into `0700` `.docker/cli-plugins/docker-compose` with zero `config.json` and
   zero `DOCKER_CONFIG`) backed by
   the staged `harbor-0.30.0.tar` cache
-  (inner positive/negative controls, outer positive/negative controls running
-  `/solution/solve.sh` and `/tests/test.sh` with `bash` after creating
-  `/tests`, `/solution`, and `/logs/verifier` with `UV_PYTHON_DOWNLOADS=never`
-  and `UV_NO_CONFIG=1`, `test_magpie_harbor.py`, and the short-deadline
-  forced-timeout detached-writer Harbor control extracting verified
-  `workspace.tar.gz`, writing under UID-10001 `/run/m2/home/`, and asserting
-  `beforeBytes > 0`, `timeout === true`, `lateWrites === 0`,
+  (inner positive/negative controls, outer positive/negative controls launching
+  the container in the effective Harbor environment with non-recursive
+  `10001:10001` `/app` provisioning, disposable UID-10001 write-and-remove
+  preflight, positive `/solution/solve.sh` execution strictly under UID
+  `10001:10001` and sterile `env -i` before removing `/solution` and staging
+  verifier replay and `/tests` with `UV_PYTHON_DOWNLOADS=never` and
+  `UV_NO_CONFIG=1`, `test_magpie_harbor.py`, live isolation/readability/env
+  sterility/relay-only reachability and denial controls in `l1Controls.ts`
+  verifying `workspace.tar.gz` inventory, UID-10001 readability boundaries,
+  exact `buildSterileArmEnv` startup env for both arms, relay `/api/tags`, and
+  denial of `/api/pull`, direct Ollama, internet, and other host ports, and the
+  short-deadline forced-timeout detached-writer Harbor control extracting
+  verified `workspace.tar.gz`, writing under UID-10001 `/run/m2/home/`, and
+  asserting `beforeBytes > 0`, `timeout === true`, `lateWrites === 0`,
   `grade.complete === true`, `!grade.timedPass`, and either `valid === true` or
   solely `invalidationReasons: ["accounting_incomplete"]` from the expected
   0-LLM-request detached writer while keeping scored attempts fail-closed) and
-  validates Docker inspect and local Ollama
-  server/client JSON via Zod before marking `gates.L1 = "passed"`.
+  validates Docker inspect and local Ollama server/client JSON via Zod before
+  marking `gates.L1 = "passed"`. `stageInputs()` also reserves the destination
+  and calls `assertUnoccupiedCampaignDestination()` before any mutation so
+  repeat `stage` on an occupied `--out` (`campaign.json`, `resources.json`,
+  `attempts.jsonl`, `summary.json`, `pair-markers.json`, or staged sibling
+  cache) fails closed without modifying existing evidence or cache state.
 - **Recovery commands for missing tasks or images:**
 
 ```sh
@@ -473,17 +494,22 @@ in-container control paths:
 - **Harbor `BaseAgent` adapter (`magpie_harbor.py`):** Subclasses
   `harbor.agents.base.BaseAgent` (`name() == "magpie-harbor"`,
   `version() == "0.1.0"`, keyword `arm` allowlisted to `bare-pi` or
-  `magpie-legacy`, locked to `ollama/inkling-2-mini-128k`). `setup()` binds the
-  exact task container ID to the host-only `0600` Unix control socket once.
-  `run()` captures monotonic `start_ns` at entry, verifies Harbor's
-  canary-stripped `instruction` against `strip_canary(instruction.md)` SHA-256
-  while the supervisor pins and feeds raw `instruction.md` bytes, gates
-  verifier access and serialized replay bundle installation strictly on
-  `stopConfirmed`, and on `asyncio.CancelledError` notifies the supervisor
-  inside `asyncio.shield()` to revoke the live relay, invoke `cancelSlot`
-  unconditionally, await drain and stop confirmation, and raise
-  `MagpieStopUnconfirmedError` (skipping `Verifier.verify()` via
-  `override_error_policy`) if shutdown is unconfirmed.
+  `magpie-legacy`, locked to `ollama/inkling-2-mini-128k`). `setup()` resolves
+  the task container ID, non-recursively provisions `/app` for worker UID
+  `10001:10001` (`test -d /app && test ! -L /app && chown 10001:10001 /app &&
+chmod 0755 /app`, preserving original input files, modes, and verifier
+  isolation), and binds the container ID to the host-only `0600` Unix control
+  socket once (where the host supervisor runs a disposable UID-10001
+  write-and-remove preflight check inside `/app`, rejecting with
+  `app_not_writable` before dispatch if `/app` is not writable). `run()`
+  captures monotonic `start_ns` at entry, verifies Harbor's canary-stripped
+  `instruction` against `strip_canary(instruction.md)` SHA-256 while the
+  supervisor pins and feeds raw `instruction.md` bytes, gates verifier access
+  and serialized replay bundle installation strictly on `stopConfirmed`, and on
+  `asyncio.CancelledError` notifies the supervisor inside `asyncio.shield()` to
+  revoke the live relay, invoke `cancelSlot` unconditionally, await drain and
+  stop confirmation, and raise `MagpieStopUnconfirmedError` (skipping
+  `Verifier.verify()` via `override_error_policy`) if shutdown is unconfirmed.
 - **Native trial reader and timeout diagnostic rule (`runOuter`):** Executes
   `uvx --offline harbor@0.30.0 run` into a fresh `<jobs>/<jobName>` directory
   with `PYTHONPATH` restricted to `evals/magpie/outer`, resolved host
@@ -666,11 +692,19 @@ pnpm magpie-eval report --out "$campaign" [--verbose]
   `uv-tools/*.tar` with `--no-same-owner`, masking container-readable
   permissions (`0755` dirs/executables, `0644` files) on container-mounted trees
   (`runtime`, `tasks`, `verifier`) while keeping private evidence and sibling
-  runtime root `0700`/`0600`, and running `assertNoLeakedBytes` against both
-  host roots before atomic swap. `smoke` and `run` call
+  runtime root `0700`/`0600`, indexing full extracted immutable tree digests
+  (`extractedTrees` covering relative paths, modes, file byte lengths, file
+  SHA-256 digests, and symlink target SHA-256 digests for `runtime/workspace`,
+  `uv-tools/smevals-cache`, and `uv-tools/harbor-cache`), and running
+  `assertNoLeakedBytes` against both host roots before atomic swap. `stage`
+  checks `assertUnoccupiedCampaignDestination()` before any mutation so
+  occupied campaigns are never overwritten. `smoke` and `run` call
   `verifyPrivateSiblingStagedCache()` at preflight to validate
-  `cache-manifest.json` (`runId`, leak scan, and every entry hash) before
-  dispatching any slot.
+  `cache-manifest.json` (`runId`, leak scan, copied entries, absence of extra
+  files, and full `extractedTrees` digests) before dispatching any slot, and
+  clone verified `uv-tools` caches into per-slot disposable scratch via
+  `cloneVerifiedUvCacheToScratch()` so `uvx` runtime writes never mutate the
+  immutable sibling staged cache.
 - **Live L2 calibration wiring (`calibrate`, `runLiveL2Controls`):** Pre-checks
   the installed pinned model digest via `/api/tags` (always available on a cold
   Ollama server) and fails early on digest or `context_length` mismatch only if

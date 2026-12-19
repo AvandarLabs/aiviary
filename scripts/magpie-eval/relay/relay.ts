@@ -15,6 +15,15 @@ import { z } from "zod";
 import { BARE_PI_LOCKED_MODEL } from "../barePi/barePi.ts";
 import type { Arm } from "../barePi/barePi.ts";
 import { assertWire, OMITTED_REQUEST_FIELDS } from "../baseline/baseline.ts";
+import {
+  assertSafeRequestHeaders,
+  RELAY_AUTH_TOKEN_HEADER,
+} from "./headers.ts";
+
+export {
+  assertSafeRequestHeaders,
+  RELAY_AUTH_TOKEN_HEADER,
+} from "./headers.ts";
 
 const DEFAULT_OLLAMA_PORT = 11434 as const;
 const DEFAULT_DRAIN_TIMEOUT_MS = 600_000 as const;
@@ -29,30 +38,9 @@ const ALLOWED_TAG_NAMES = new Set([
   PINNED_MODEL_ID,
   `${PINNED_MODEL_ID}:latest`,
 ]);
-const ALLOWED_HOST_HEADER_RE =
-  /^(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal)(?::[0-9]{1,5})?$/i;
-
-/** Request header name carrying the per-slot secret token for TCP relay auth. */
-export const RELAY_AUTH_TOKEN_HEADER = "x-magpie-relay-token" as const;
 
 const MIN_AUTH_TOKEN_LENGTH = 32;
 const ALLOWED_LISTEN_HOSTS = new Set(["127.0.0.1", "0.0.0.0"]);
-
-const FORBIDDEN_REQUEST_HEADERS = new Set([
-  "proxy-authorization",
-  "proxy-connection",
-  "x-forwarded-host",
-  "x-forwarded-for",
-  "x-forwarded-proto",
-  "forwarded",
-  "x-upstream",
-  "x-ollama-host",
-  "x-real-ip",
-  "x-original-url",
-  "x-rewrite-url",
-  "via",
-  "x-host",
-]);
 
 const WS_RE = /[ \t\r\n]*/y;
 const JSON_STRING_RE = /"(?:[^"\\]|\\.)*"/y;
@@ -459,25 +447,6 @@ function _sendJsonError(
     connection: "close",
   });
   res.end(payload);
-}
-
-/**
- * Rejects disallowed `Host` headers and any proxy or routing override headers
- * (`FORBIDDEN_REQUEST_HEADERS`) on incoming relay or forwarder HTTP requests.
- *
- * @param req Incoming HTTP request whose headers must be validated.
- */
-export function assertSafeRequestHeaders(req: IncomingMessage): void {
-  const host = req.headers.host;
-  if (typeof host !== "string" || !ALLOWED_HOST_HEADER_RE.test(host)) {
-    throw new Error("Disallowed Host header.");
-  }
-  const forbidden = Object.keys(req.headers).find((name) => {
-    return FORBIDDEN_REQUEST_HEADERS.has(name.toLowerCase());
-  });
-  if (forbidden !== undefined) {
-    throw new Error(`Disallowed request header: ${forbidden}`);
-  }
 }
 
 /** Reads an incoming HTTP request body up to `maxBytes` without re-encoding. */

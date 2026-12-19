@@ -15,7 +15,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { buildSterileArmEnv } from "../barePi/barePi.ts";
 import { sha256Hex } from "../baseline/baseline.ts";
+import { resolveSiblingRuntimeDir } from "../campaign/recovery.ts";
 import { readEvidence } from "../evidence/evidence.ts";
 import { CAMPAIGN_SCHEMA } from "../evidence/schemas.ts";
 import { hashDirectoryTree } from "../fixtures/fixtures.ts";
@@ -26,6 +28,13 @@ import {
   OUTER_TASKS,
 } from "../schedule/schedule.ts";
 import { resolveUvPythonInstallDir } from "../supervisor/docker.ts";
+import {
+  assertContainerIsolationProbeResult,
+  assertMinimalRuntimeWorkspaceInventory,
+  assertObservedWrapperEnvMatches,
+  buildContainerIsolationProbeScript,
+  stageMinimalRuntimeWorkspaceTree,
+} from "./l1Controls.ts";
 import {
   buildForcedTimeoutOuterOptions,
   buildOfflineStageUvEnv,
@@ -467,6 +476,9 @@ async function _createSyntheticStage(
     runHarborAdapterTests: async () => {
       return { ok: true };
     },
+    runIsolationAndEnvControls: async () => {
+      return { ok: true };
+    },
     runForcedTimeoutControl: async () => {
       return { ok: true };
     },
@@ -525,10 +537,11 @@ describe("stage offline runtime and verifier replay", () => {
       const persisted = await readEvidence(fx.outDir);
       expect(persisted.campaign.runId).toBe(campaign.runId);
 
-      // 1b. Failing L1 suite controls (inner, Harbor unittest, forced-timeout) block L1 pass.
+      // 1b. Failing L1 suite controls (inner, Harbor unittest, isolation/env, forced-timeout) block L1 pass.
       for (const failingControl of [
         "runInnerControls",
         "runHarborAdapterTests",
+        "runIsolationAndEnvControls",
         "runForcedTimeoutControl",
       ] as const) {
         const failedOut = join(fx.root, `out-fail-${failingControl}`);
@@ -1045,8 +1058,10 @@ describe("stage offline runtime and verifier replay", () => {
       return parseOllamaVersionOutput("not an ollama version");
     }).toThrow();
 
-    // 2. Offline outer control container prep creates /tests and /solution BEFORE docker cp,
-    // and verifier exec pins UV_PYTHON_DOWNLOADS=never and UV_NO_CONFIG=1.
+    // 2. Offline outer control container prep provisions /app for 10001:10001,
+    // runs disposable UID-10001 write-and-remove preflight, executes positive
+    // /solution/solve.sh as UID 10001:10001 (NOT root!) under sterile env -i,
+    // removes /solution, and only then installs verifier replay and /tests.
     const prepCmds = buildOuterControlPrepCommands({
       containerName: "ctr-l1-pos",
       repoRoot: REPO_ROOT,
@@ -1058,12 +1073,66 @@ describe("stage offline runtime and verifier replay", () => {
         mode: "positive",
       },
     });
-    const mkdirIdx = prepCmds.findIndex(([cmd, argv]) => {
+    const runCmd = prepCmds[0];
+    expect(runCmd?.[0]).toBe("docker");
+    expect(runCmd?.[1]).toContain("--network");
+    expect(runCmd?.[1]).toContain("none");
+    expect(runCmd?.[1]).toContain("--workdir");
+    expect(runCmd?.[1]).toContain("/app");
+    expect(runCmd?.[1]).toContain("no-new-privileges:true");
+    expect(
+      runCmd?.[1].some((arg) => {
+        return arg.startsWith("/run/m2/home:") && arg.includes("uid=10001");
+      }),
+    ).toBe(true);
+
+    const provisionIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return (
+        cmd === "docker" &&
+        argv.includes("-u") &&
+        argv.includes("0") &&
+        argv.join(" ").includes("chown 10001:10001") &&
+        !argv.join(" ").includes("-R")
+      );
+    });
+    const preflightIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return (
+        cmd === "docker" &&
+        argv.includes("-u") &&
+        argv.includes("10001:10001") &&
+        argv.join(" ").includes(".magpie-preflight-")
+      );
+    });
+    const mkdirSolIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return (
+        cmd === "docker" && argv.includes("mkdir") && argv.includes("/solution")
+      );
+    });
+    const cpSolIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return (
+        cmd === "docker" &&
+        argv[0] === "cp" &&
+        argv.some((arg) => {
+          return arg.endsWith(":/solution/");
+        })
+      );
+    });
+    const solveIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return cmd === "docker" && argv.includes("/solution/solve.sh");
+    });
+    const rmSolIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return (
+        cmd === "docker" && argv.includes("rm") && argv.includes("/solution")
+      );
+    });
+    const replayIdx = prepCmds.findIndex(([cmd, argv]) => {
+      return cmd === "python3" && argv.includes("install-container");
+    });
+    const mkdirTestsIdx = prepCmds.findIndex(([cmd, argv]) => {
       return (
         cmd === "docker" &&
         argv.includes("mkdir") &&
         argv.includes("/tests") &&
-        argv.includes("/solution") &&
         argv.includes("/logs/verifier")
       );
     });
@@ -1076,18 +1145,28 @@ describe("stage offline runtime and verifier replay", () => {
         })
       );
     });
-    const cpSolIdx = prepCmds.findIndex(([cmd, argv]) => {
-      return (
-        cmd === "docker" &&
-        argv[0] === "cp" &&
-        argv.some((arg) => {
-          return arg.endsWith(":/solution/");
-        })
-      );
-    });
-    expect(mkdirIdx).toBeGreaterThan(-1);
-    expect(cpTestsIdx).toBeGreaterThan(mkdirIdx);
-    expect(cpSolIdx).toBeGreaterThan(mkdirIdx);
+    expect(provisionIdx).toBeGreaterThan(0);
+    expect(preflightIdx).toBeGreaterThan(provisionIdx);
+    expect(mkdirSolIdx).toBeGreaterThan(preflightIdx);
+    expect(cpSolIdx).toBeGreaterThan(mkdirSolIdx);
+    expect(solveIdx).toBeGreaterThan(cpSolIdx);
+    expect(rmSolIdx).toBeGreaterThan(solveIdx);
+    expect(replayIdx).toBeGreaterThan(rmSolIdx);
+    expect(mkdirTestsIdx).toBeGreaterThan(replayIdx);
+    expect(cpTestsIdx).toBeGreaterThan(mkdirTestsIdx);
+
+    const solveArgv = prepCmds[solveIdx]?.[1] ?? [];
+    expect(solveArgv.slice(0, 6)).toEqual([
+      "exec",
+      "-u",
+      "10001:10001",
+      "-w",
+      "/app",
+      "ctr-l1-pos",
+    ]);
+    expect(solveArgv).toContain("/usr/bin/env");
+    expect(solveArgv).toContain("-i");
+    expect(solveArgv.slice(-2)).toEqual(["bash", "/solution/solve.sh"]);
 
     const execArgs = buildOuterControlVerifierExecArgs("ctr-l1-pos");
     expect(execArgs).toContain("UV_OFFLINE=1");
@@ -1493,6 +1572,8 @@ describe("stage offline runtime and verifier replay", () => {
           ollamaVersions: fx.ollamaVersions,
           suiteControls: {
             runInnerControls: fx.suiteControls.runInnerControls,
+            runIsolationAndEnvControls:
+              fx.suiteControls.runIsolationAndEnvControls,
             runForcedTimeoutControl: async (context) => {
               forcedTimeoutCtx = context;
               return { ok: false, reason: "staging_failed" };
@@ -1530,6 +1611,8 @@ describe("stage offline runtime and verifier replay", () => {
           ollamaVersions: fx.ollamaVersions,
           suiteControls: {
             runInnerControls: fx.suiteControls.runInnerControls,
+            runIsolationAndEnvControls:
+              fx.suiteControls.runIsolationAndEnvControls,
             runForcedTimeoutControl: async () => {
               return { ok: false, reason: "staging_failed" };
             },
@@ -1769,6 +1852,337 @@ describe("stage offline runtime and verifier replay", () => {
           ollamaVersions: fx.ollamaVersions,
         }),
       ).rejects.toThrow(/SHA-256 mismatch/);
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("packages ONLY the explicit minimal runtime inventory without grader/fixture/test files and executes both arms and forwarder from it", async () => {
+    // 1. prepare.sh must NOT rsync the entire scripts/ or birds/ directories into workspace-src.
+    const prepText = await readFile(PREPARE_SH, "utf8");
+    expect(prepText).not.toContain('"$REPO_ROOT/scripts"');
+    expect(prepText).not.toContain('"$REPO_ROOT/birds"');
+    expect(prepText).toContain("scripts/magpie-eval/barePi/main.ts");
+    expect(prepText).toContain("scripts/magpie-eval/barePi/barePi.ts");
+    expect(prepText).toContain("scripts/magpie-eval/relay/forwarder.ts");
+    expect(prepText).toContain("scripts/magpie-eval/relay/headers.ts");
+    expect(prepText).toContain("birds/magpie-legacy");
+    expect(prepText).toContain("packages/core");
+    expect(prepText).toContain("--ignore-scripts");
+
+    // 2. Stage minimal runtime tree from repo and verify inventory + real execution of all 3 entrypoints.
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-minimal-runtime-")),
+    );
+    try {
+      const wsDir = join(tempRoot, "workspace");
+      const files = await stageMinimalRuntimeWorkspaceTree({
+        repoRoot: REPO_ROOT,
+        destDir: wsDir,
+      });
+      expect(() => {
+        assertMinimalRuntimeWorkspaceInventory(files);
+      }).not.toThrow();
+
+      // Confirm zero grader/fixture/stage/campaign/cli/report/evals/test files exist.
+      const forbiddenCheck = files.filter((rel) => {
+        return (
+          rel.startsWith("evals/") ||
+          rel.startsWith("scripts/magpie-eval/innerGrade/") ||
+          rel.startsWith("scripts/magpie-eval/fixtures/") ||
+          rel.startsWith("scripts/magpie-eval/stage/") ||
+          rel.startsWith("scripts/magpie-eval/campaign/") ||
+          rel.startsWith("scripts/magpie-eval/cli/") ||
+          rel.startsWith("scripts/magpie-eval/report/") ||
+          rel === "scripts/magpie-eval/relay/relay.ts" ||
+          rel.startsWith("birds/crow/") ||
+          rel.startsWith("birds/magpie/") ||
+          rel.endsWith(".test.ts")
+        );
+      });
+      expect(forbiddenCheck).toEqual([]);
+
+      // Negative inventory checks: reject any grader, fixture, evals, relay.ts, or *.test.ts leak.
+      for (const leaked of [
+        "scripts/magpie-eval/innerGrade/innerGrade.ts",
+        "scripts/magpie-eval/fixtures/fixtures.test.ts",
+        "scripts/magpie-eval/stage/stage.ts",
+        "scripts/magpie-eval/campaign/campaign.ts",
+        "scripts/magpie-eval/cli/cli.ts",
+        "scripts/magpie-eval/report/report.ts",
+        "scripts/magpie-eval/relay/relay.ts",
+        "evals/magpie/inner/graders/check.mjs",
+        "birds/magpie-legacy/src/main.test.ts",
+        "packages/core/src/home/home.test.ts",
+        "birds/crow/src/main.ts",
+      ]) {
+        expect(() => {
+          assertMinimalRuntimeWorkspaceInventory([...files, leaked]);
+        }, `expected inventory rejection for ${leaked}`).toThrow();
+      }
+      expect(() => {
+        assertMinimalRuntimeWorkspaceInventory(
+          files.filter((rel) => {
+            return rel !== "scripts/magpie-eval/relay/forwarder.ts";
+          }),
+        );
+      }).toThrow(/missing/i);
+
+      // Attach read-only symlinks to workspace node_modules so Node resolves @avandar/aiviary-core,
+      // @sting8k/pi-vcc, and zod from the minimal tree WITHOUT touching any excluded scripts/evals!
+      await symlink(
+        join(REPO_ROOT, "node_modules"),
+        join(wsDir, "node_modules"),
+      );
+      await symlink(
+        join(REPO_ROOT, "packages", "core", "node_modules"),
+        join(wsDir, "packages", "core", "node_modules"),
+      );
+      await symlink(
+        join(REPO_ROOT, "birds", "magpie-legacy", "node_modules"),
+        join(wsDir, "birds", "magpie-legacy", "node_modules"),
+      );
+
+      // Arm B (magpie-legacy) resolves and executes --version cleanly from minimal workspace.
+      const legacyOut = execFileSync(
+        process.execPath,
+        [join(wsDir, "birds", "magpie-legacy", "src", "main.ts"), "--version"],
+        { encoding: "utf8" },
+      );
+      expect(legacyOut).toContain("0.1.0");
+
+      // Arm A (bare-pi) resolves @avandar/aiviary-core and executes argument validation cleanly
+      // (exit 1 with bare-pi message, NOT ERR_MODULE_NOT_FOUND).
+      let bareStderr = "";
+      let bareCode = 0;
+      try {
+        execFileSync(
+          process.execPath,
+          [join(wsDir, "scripts", "magpie-eval", "barePi", "main.ts"), "--bad"],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (error: unknown) {
+        const err = error as { status?: number; stderr?: Buffer | string };
+        bareCode = err.status ?? -1;
+        bareStderr = String(err.stderr ?? "");
+      }
+      expect(bareCode).toBe(1);
+      expect(bareStderr).toContain("bare-pi accepts no arguments");
+      expect(bareStderr).not.toContain("ERR_MODULE_NOT_FOUND");
+
+      // Forwarder resolves ./headers.ts and zod and parses CLI args cleanly WITHOUT relay.ts!
+      const fwdCheck = execFileSync(
+        process.execPath,
+        [
+          "-e",
+          `import(${JSON.stringify(join(wsDir, "scripts", "magpie-eval", "relay", "forwarder.ts"))}).then((m) => { const opts = m.parseForwarderArgs(["--socket", "/run/m2/relay/slot.sock", "--port", "11434"]); process.stdout.write(JSON.stringify(opts)); })`,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(JSON.parse(fwdCheck)).toMatchObject({
+        socketPath: "/run/m2/relay/slot.sock",
+        listenPort: 11434,
+      });
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces L1 arm readability, sterile wrapper env, and relay-only reachability/denial checks", () => {
+    const bareEnv = buildSterileArmEnv({ arm: "bare-pi" });
+    const legacyEnv = buildSterileArmEnv({ arm: "magpie-legacy" });
+
+    // 1. Exact sterile wrapper env passes; any inherited image env var rejects.
+    expect(() => {
+      assertObservedWrapperEnvMatches({ arm: "bare-pi", observedEnv: bareEnv });
+      assertObservedWrapperEnvMatches({
+        arm: "magpie-legacy",
+        observedEnv: legacyEnv,
+      });
+    }).not.toThrow();
+
+    for (const leakedKey of [
+      "PYTHON_VERSION",
+      "PYTHON_SHA256",
+      "PYTHONPATH",
+      "HOSTNAME",
+      "PWD",
+      "MAGPIE_WORKER_UID_GID",
+    ]) {
+      expect(() => {
+        assertObservedWrapperEnvMatches({
+          arm: "magpie-legacy",
+          observedEnv: { ...legacyEnv, [leakedKey]: "leaked" },
+        });
+      }, `expected rejection for leaked ${leakedKey}`).toThrow(/env/i);
+    }
+
+    // 2. Container isolation probe script covers readability, test-file scan, env, relay & denials.
+    const probeScript = buildContainerIsolationProbeScript({
+      otherHostPort: 41234,
+      relayHostPort: 41235,
+    });
+    expect(probeScript).toContain("innerGrade");
+    expect(probeScript).toContain("fixtures");
+    expect(probeScript).toContain("127.0.0.1");
+    expect(probeScript).toContain("1.1.1.1");
+    expect(probeScript).toContain("host.docker.internal");
+    expect(probeScript).toContain("/api/pull");
+
+    // 3. Valid probe result passes; every violation fails closed.
+    const validProbe = {
+      uid: 10001,
+      gid: 10001,
+      env: legacyEnv,
+      missingAllowedPaths: [],
+      forbiddenReadablePaths: [],
+      testFilesFound: [],
+      workspaceWritable: false,
+      binWritable: false,
+      relayTagsStatus: 200,
+      relayTagsModels: ["inkling-2-mini-128k:latest"],
+      relayDisallowedRouteDenied: true,
+      directOllamaDenied: true,
+      internetDenied: true,
+      otherHostPortDenied: true,
+    };
+    expect(() => {
+      assertContainerIsolationProbeResult(validProbe, "magpie-legacy");
+    }).not.toThrow();
+
+    const invalidCases: Array<[string, Record<string, unknown>]> = [
+      ["wrong uid", { uid: 0 }],
+      ["leaked env", { env: { ...legacyEnv, PYTHONPATH: "/app:" } }],
+      [
+        "readable grader",
+        {
+          forbiddenReadablePaths: [
+            "/opt/m2/workspace/scripts/magpie-eval/innerGrade",
+          ],
+        },
+      ],
+      [
+        "visible test file",
+        {
+          testFilesFound: [
+            "/opt/m2/workspace/scripts/magpie-eval/fixtures/fixtures.test.ts",
+          ],
+        },
+      ],
+      ["writable workspace", { workspaceWritable: true }],
+      ["writable bin", { binWritable: true }],
+      ["relay unreachable", { relayTagsStatus: 0 }],
+      ["unfiltered extra model", { relayTagsModels: ["other-model:latest"] }],
+      ["disallowed route allowed", { relayDisallowedRouteDenied: false }],
+      ["direct ollama reachable", { directOllamaDenied: false }],
+      ["internet reachable", { internetDenied: false }],
+      ["other host port reachable", { otherHostPortDenied: false }],
+    ];
+    invalidCases.forEach(([label, patch]) => {
+      expect(() => {
+        assertContainerIsolationProbeResult(
+          { ...validProbe, ...patch },
+          "magpie-legacy",
+        );
+      }, `expected failure for ${label}`).toThrow();
+    });
+  });
+
+  it("rejects occupied campaign destinations on repeat stage before any mutation", async () => {
+    const fx = await _createSyntheticStage("magpie-stage-occupied-");
+    try {
+      const cases: Array<{
+        name: string;
+        seed: (
+          outPath: string,
+        ) => Promise<{ watchFile: string; bytes: string }>;
+      }> = [
+        {
+          name: "campaign-json",
+          seed: async (outPath) => {
+            await mkdir(outPath, { recursive: true, mode: 0o700 });
+            const watchFile = join(outPath, "campaign.json");
+            const bytes = '{"runId":"run-existing1"}\n';
+            await writeFile(watchFile, bytes, { mode: 0o600 });
+            return { watchFile, bytes };
+          },
+        },
+        {
+          name: "resources-json",
+          seed: async (outPath) => {
+            await mkdir(outPath, { recursive: true, mode: 0o700 });
+            const watchFile = join(outPath, "resources.json");
+            const bytes = "[]\n";
+            await writeFile(watchFile, bytes, { mode: 0o600 });
+            return { watchFile, bytes };
+          },
+        },
+        {
+          name: "attempts-jsonl",
+          seed: async (outPath) => {
+            await mkdir(outPath, { recursive: true, mode: 0o700 });
+            const watchFile = join(outPath, "attempts.jsonl");
+            const bytes = '{"attempt":1}\n';
+            await writeFile(watchFile, bytes, { mode: 0o600 });
+            return { watchFile, bytes };
+          },
+        },
+        {
+          name: "pair-markers-json",
+          seed: async (outPath) => {
+            const rt = resolveSiblingRuntimeDir(outPath);
+            await mkdir(rt, { recursive: true, mode: 0o700 });
+            const watchFile = join(rt, "pair-markers.json");
+            const bytes = '{"runId":"run-existing1"}\n';
+            await writeFile(watchFile, bytes, { mode: 0o600 });
+            return { watchFile, bytes };
+          },
+        },
+        {
+          name: "staged-sibling-cache",
+          seed: async (outPath) => {
+            const staged = join(resolveSiblingRuntimeDir(outPath), "staged");
+            await mkdir(staged, { recursive: true, mode: 0o755 });
+            const watchFile = join(staged, "cache-manifest.json");
+            const bytes = '{"runId":"run-existing1","entries":{}}\n';
+            await writeFile(watchFile, bytes, { mode: 0o600 });
+            return { watchFile, bytes };
+          },
+        },
+      ];
+
+      await cases.reduce(async (previous, entry) => {
+        await previous;
+        const outPath = join(fx.root, `occupied-${entry.name}`);
+        const { watchFile, bytes } = await entry.seed(outPath);
+        let dockerInspected = 0;
+        let beforePersistCalls = 0;
+        await expect(
+          stageInputs({
+            inputs: fx.inputsDir,
+            out: outPath,
+            manifestPath: fx.manifestPath,
+            repoRoot: REPO_ROOT,
+            dockerInspector: {
+              ...fx.dockerInspector,
+              getHostInfo: async () => {
+                dockerInspected += 1;
+                return fx.dockerInspector.getHostInfo();
+              },
+            },
+            taskVerifier: fx.taskVerifier,
+            controlRunner: fx.controlRunner,
+            suiteControls: fx.suiteControls,
+            ollamaVersions: fx.ollamaVersions,
+            beforePersistCampaign: async () => {
+              beforePersistCalls += 1;
+            },
+          }),
+        ).rejects.toThrow(/occupied|existing/i);
+        expect(dockerInspected).toBe(0);
+        expect(beforePersistCalls).toBe(0);
+        expect(await readFile(watchFile, "utf8")).toBe(bytes);
+      }, Promise.resolve());
     } finally {
       await rm(fx.root, { recursive: true, force: true });
     }

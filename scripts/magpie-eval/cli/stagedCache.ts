@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import {
   chmod,
+  cp,
   lstat,
   mkdir,
   open,
@@ -50,6 +51,38 @@ const UV_TOOL_EXTRACTIONS: ReadonlyArray<readonly [string, string]> = [
   ["harbor-0.30.0.tar", "harbor-cache"],
 ];
 
+const EXTRACTED_TREE_IDS = [
+  "runtime/workspace",
+  "uv-tools/smevals-cache",
+  "uv-tools/harbor-cache",
+] as const;
+
+type ExtractedTreeId = (typeof EXTRACTED_TREE_IDS)[number];
+
+const EXTRACTED_TREE_ID_SET = new Set<string>(EXTRACTED_TREE_IDS);
+
+const EXTRACTED_TREE_SPECS: ReadonlyArray<{
+  readonly treeId: ExtractedTreeId;
+  readonly archiveId: string;
+  readonly allowHostUvPythonSymlinks: boolean;
+}> = [
+  {
+    treeId: "runtime/workspace",
+    archiveId: "runtime/workspace.tar.gz",
+    allowHostUvPythonSymlinks: false,
+  },
+  {
+    treeId: "uv-tools/smevals-cache",
+    archiveId: "uv-tools/smevals-0.2.0.tar",
+    allowHostUvPythonSymlinks: true,
+  },
+  {
+    treeId: "uv-tools/harbor-cache",
+    archiveId: "uv-tools/harbor-0.30.0.tar",
+    allowHostUvPythonSymlinks: true,
+  },
+];
+
 const SAFE_READ_FLAGS =
   constants.O_RDONLY |
   (constants.O_NOFOLLOW ?? 0) |
@@ -61,6 +94,15 @@ const EXCLUSIVE_WRITE_FLAGS =
   constants.O_WRONLY |
   (constants.O_NOFOLLOW ?? 0);
 
+const EXTRACTED_TREE_DIGEST_SCHEMA = z.strictObject({
+  treeSha256: z.string().regex(SHA256_RE),
+  entryCount: z.number().int().min(0),
+  fileCount: z.number().int().min(0),
+  dirCount: z.number().int().min(0),
+  symlinkCount: z.number().int().min(0),
+  totalFileBytes: z.number().int().min(0),
+});
+
 const STAGED_CACHE_MANIFEST_SCHEMA = z.strictObject({
   schemaVersion: z.literal(1),
   runId: RUN_ID_SCHEMA,
@@ -69,9 +111,16 @@ const STAGED_CACHE_MANIFEST_SCHEMA = z.strictObject({
     z.strictObject({
       sha256: z.string().regex(SHA256_RE),
       bytes: z.number().int().min(0),
+      mode: z.number().int().min(0).max(0o777).optional(),
     }),
   ),
+  extractedTrees: z
+    .partialRecord(z.enum(EXTRACTED_TREE_IDS), EXTRACTED_TREE_DIGEST_SCHEMA)
+    .optional(),
 });
+
+/** Validated digest summary for one immutable extracted staged cache tree. */
+export type ExtractedTreeDigest = z.infer<typeof EXTRACTED_TREE_DIGEST_SCHEMA>;
 
 /** Validated schema of `<runtimeDir>/staged/cache-manifest.json`. */
 export type StagedCacheManifest = z.infer<typeof STAGED_CACHE_MANIFEST_SCHEMA>;
@@ -91,7 +140,18 @@ export type VerifyPrivateSiblingStagedCacheOptions = {
   canonicalOut?: string;
 };
 
-type CacheEntryMap = Record<string, { sha256: string; bytes: number }>;
+/** Options accepted by `cloneVerifiedUvCacheToScratch`. */
+export type CloneVerifiedUvCacheOptions = {
+  stagedCacheDir: string;
+  cacheName: "smevals-cache" | "harbor-cache";
+  scratchDir: string;
+};
+
+type CacheEntryMap = Record<
+  string,
+  { sha256: string; bytes: number; mode?: number }
+>;
+type ExtractedTreeMap = Partial<Record<ExtractedTreeId, ExtractedTreeDigest>>;
 
 type WriteAtomicFileOptions = {
   dir: string;
@@ -142,6 +202,7 @@ type WriteValidatedCacheManifestOptions = {
   tmpStaged: string;
   runId: string;
   entries: CacheEntryMap;
+  extractedTrees: ExtractedTreeMap;
   canonicalInputs: string;
   canonicalOut: string;
 };
@@ -313,6 +374,7 @@ async function _copyOneStagedFile(
   options.entries[options.logicalId] = {
     sha256: sha256Hex(bytes),
     bytes: bytes.byteLength,
+    mode: safeMode,
   };
 }
 
@@ -772,10 +834,186 @@ function _assertExpectedArchivesPresent(
   });
 }
 
-/** Populates staged subdirs into `tmpStaged` and extracts verified archives. */
+type TreeRecordTuple =
+  | readonly ["root", "", number]
+  | readonly ["dir", string, number]
+  | readonly ["file", string, number, number, string]
+  | readonly ["symlink", string, string];
+
+type CollectTreeRecordsOptions = {
+  dirPath: string;
+  relPosix: string;
+  treeId: ExtractedTreeId;
+  allowHostUvPythonSymlinks: boolean;
+  records: TreeRecordTuple[];
+  counts: { files: number; dirs: number; symlinks: number; bytes: number };
+};
+
+/** Compares two strings by UTF-16 code units for deterministic sorting. */
+function _compareCodeUnits(left: string, right: string): number {
+  if (left < right) {
+    return -1;
+  }
+  return left > right ? 1 : 0;
+}
+
+/** Checks whether `targetPath` exists without following symlinks. */
+async function _existsNoFollow(targetPath: string): Promise<boolean> {
+  try {
+    await lstat(targetPath);
+    return true;
+  } catch (error: unknown) {
+    if (_errorCode(error) === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** Inspects one non-directory extracted entry (regular file or symlink). */
+async function _recordExtractedLeafEntry(
+  fullPath: string,
+  relPosix: string,
+  options: Readonly<CollectTreeRecordsOptions>,
+): Promise<void> {
+  const stats = await lstat(fullPath);
+  if (stats.isSymbolicLink()) {
+    const linkTarget = await readlink(fullPath);
+    _assertSafeSymlinkTarget({
+      memberNormalized: relPosix,
+      linkTarget,
+      label: options.treeId,
+      allowHostUvPythonSymlinks: options.allowHostUvPythonSymlinks,
+    });
+    options.counts.symlinks += 1;
+    options.records.push(["symlink", relPosix, sha256Hex(linkTarget)]);
+    return;
+  }
+  if (!stats.isFile()) {
+    throw new Error(
+      `Refusing non-regular entry in extracted tree ${options.treeId}: ${relPosix}.`,
+    );
+  }
+  const { bytes, mode } = await _readRegularNoFollow(
+    fullPath,
+    `${options.treeId}/${relPosix}`,
+  );
+  options.counts.files += 1;
+  options.counts.bytes += bytes.byteLength;
+  options.records.push([
+    "file",
+    relPosix,
+    mode,
+    bytes.byteLength,
+    sha256Hex(bytes),
+  ]);
+}
+
+/** Recursively collects deterministic file, dir, and symlink records. */
+async function _collectExtractedTreeRecords(
+  options: Readonly<CollectTreeRecordsOptions>,
+): Promise<void> {
+  const children = await readdir(options.dirPath, { withFileTypes: true });
+  const sorted = [...children].sort((left, right) => {
+    return _compareCodeUnits(left.name, right.name);
+  });
+  const childDirs = sorted.filter((entry) => {
+    return entry.isDirectory();
+  });
+  const childLeaves = sorted.filter((entry) => {
+    return !entry.isDirectory();
+  });
+  const makeRel = (name: string): string => {
+    return options.relPosix === "" ? name : `${options.relPosix}/${name}`;
+  };
+  await _runInBatches(childLeaves, FILE_BATCH_CONCURRENCY, (entry) => {
+    return _recordExtractedLeafEntry(
+      join(options.dirPath, entry.name),
+      makeRel(entry.name),
+      options,
+    );
+  });
+  await _runInBatches(childDirs, DIR_BATCH_CONCURRENCY, async (entry) => {
+    const fullPath = join(options.dirPath, entry.name);
+    const relPosix = makeRel(entry.name);
+    const stats = await lstat(fullPath);
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new Error(
+        `Unexpected non-directory in extracted tree ${options.treeId}: ${relPosix}.`,
+      );
+    }
+    options.counts.dirs += 1;
+    options.records.push(["dir", relPosix, stats.mode & 0o777]);
+    await _collectExtractedTreeRecords({
+      ...options,
+      dirPath: fullPath,
+      relPosix,
+    });
+  });
+}
+
+/** Computes a complete cryptographic digest of an immutable extracted tree. */
+async function _computeExtractedTreeDigest(options: {
+  rootDir: string;
+  treeId: ExtractedTreeId;
+  allowHostUvPythonSymlinks: boolean;
+}): Promise<ExtractedTreeDigest> {
+  const rootStats = await lstat(options.rootDir);
+  if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+    throw new Error(
+      `Extracted tree ${options.treeId} must be a regular non-symlink directory.`,
+    );
+  }
+  const records: TreeRecordTuple[] = [["root", "", rootStats.mode & 0o777]];
+  const counts = { files: 0, dirs: 0, symlinks: 0, bytes: 0 };
+  await _collectExtractedTreeRecords({
+    dirPath: options.rootDir,
+    relPosix: "",
+    treeId: options.treeId,
+    allowHostUvPythonSymlinks: options.allowHostUvPythonSymlinks,
+    records,
+    counts,
+  });
+  records.sort((left, right) => {
+    return (
+      _compareCodeUnits(left[1], right[1]) ||
+      _compareCodeUnits(left[0], right[0])
+    );
+  });
+  return {
+    treeSha256: sha256Hex(JSON.stringify(records)),
+    entryCount: counts.files + counts.dirs + counts.symlinks,
+    fileCount: counts.files,
+    dirCount: counts.dirs,
+    symlinkCount: counts.symlinks,
+    totalFileBytes: counts.bytes,
+  };
+}
+
+/** Indexes every extracted immutable tree present inside `stagedDir`. */
+async function _indexExtractedTrees(
+  stagedDir: string,
+): Promise<ExtractedTreeMap> {
+  const result: ExtractedTreeMap = {};
+  await EXTRACTED_TREE_SPECS.reduce(async (previous, spec) => {
+    await previous;
+    const rootDir = join(stagedDir, ...spec.treeId.split("/"));
+    if (!(await _existsNoFollow(rootDir))) {
+      return;
+    }
+    result[spec.treeId] = await _computeExtractedTreeDigest({
+      rootDir,
+      treeId: spec.treeId,
+      allowHostUvPythonSymlinks: spec.allowHostUvPythonSymlinks,
+    });
+  }, Promise.resolve());
+  return result;
+}
+
+/** Populates staged subdirs into `tmpStaged`, extracts and indexes trees. */
 async function _populateTempStagedCache(
   options: Readonly<PopulateTempStagedCacheOptions>,
-): Promise<void> {
+): Promise<ExtractedTreeMap> {
   const hasWorkspaceArchive = await _isRegularFileNoFollow(
     join(options.canonicalInputs, "runtime", "workspace.tar.gz"),
   );
@@ -808,6 +1046,7 @@ async function _populateTempStagedCache(
     options.entries,
     options.expectedArchiveSha256,
   );
+  return _indexExtractedTrees(options.tmpStaged);
 }
 
 /** Atomically replaces `<runtimeDir>/staged` with validated `tmpStaged`. */
@@ -847,11 +1086,20 @@ async function _swapStagedDirAtomic(
 async function _writeValidatedCacheManifest(
   options: Readonly<WriteValidatedCacheManifestOptions>,
 ): Promise<void> {
-  const checked = STAGED_CACHE_MANIFEST_SCHEMA.safeParse({
-    schemaVersion: 1,
-    runId: options.runId,
-    entries: options.entries,
-  });
+  const payload =
+    Object.keys(options.extractedTrees).length > 0
+      ? {
+          schemaVersion: 1 as const,
+          runId: options.runId,
+          entries: options.entries,
+          extractedTrees: options.extractedTrees,
+        }
+      : {
+          schemaVersion: 1 as const,
+          runId: options.runId,
+          entries: options.entries,
+        };
+  const checked = STAGED_CACHE_MANIFEST_SCHEMA.safeParse(payload);
   if (!checked.success) {
     throw new Error(formatSafeZodError("cache-manifest.json", checked.error));
   }
@@ -923,7 +1171,7 @@ export async function preparePrivateSiblingStagedCache(
   await chmod(tmpStaged, 0o755);
   try {
     const entries: CacheEntryMap = {};
-    await _populateTempStagedCache({
+    const extractedTrees = await _populateTempStagedCache({
       canonicalInputs: options.canonicalInputs,
       tmpStaged,
       entries,
@@ -933,6 +1181,7 @@ export async function preparePrivateSiblingStagedCache(
       tmpStaged,
       runId: options.runId,
       entries,
+      extractedTrees,
       canonicalInputs: options.canonicalInputs,
       canonicalOut: options.canonicalOut,
     });
@@ -951,19 +1200,163 @@ async function _verifyStagedCacheEntries(
   const entryList = Object.entries(entries);
   await _runInBatches(entryList, FILE_BATCH_CONCURRENCY, async ([id, meta]) => {
     const segments = _parseSafeManifestLogicalId(id);
-    const { bytes } = await _readRegularNoFollow(
+    const { bytes, mode } = await _readRegularNoFollow(
       join(canonicalStaged, ...segments),
       `staged cache entry ${id}`,
     );
     if (bytes.byteLength !== meta.bytes || sha256Hex(bytes) !== meta.sha256) {
       throw new Error(`Staged cache entry hash mismatch: ${id}.`);
     }
+    if (meta.mode !== undefined && mode !== meta.mode) {
+      throw new Error(`Staged cache entry mode mismatch: ${id}.`);
+    }
   });
+}
+
+/** Walks non-extracted subtrees and rejects any extra unindexed files. */
+async function _verifyNoExtraNonExtractedEntries(
+  dirPath: string,
+  relPrefix: string,
+  entries: Readonly<CacheEntryMap>,
+): Promise<void> {
+  const children = await readdir(dirPath, { withFileTypes: true });
+  await children.reduce(async (previous, entry) => {
+    await previous;
+    const relPosix = `${relPrefix}/${entry.name}`;
+    if (EXTRACTED_TREE_ID_SET.has(relPosix)) {
+      return;
+    }
+    const fullPath = join(dirPath, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Unexpected symlink in staged cache: ${relPosix}.`);
+    }
+    if (entry.isDirectory()) {
+      await _verifyNoExtraNonExtractedEntries(fullPath, relPosix, entries);
+      return;
+    }
+    if (!entry.isFile() || entries[relPosix] === undefined) {
+      throw new Error(`Unexpected extra entry in staged cache: ${relPosix}.`);
+    }
+  }, Promise.resolve());
+}
+
+/** Verifies top-level staged directory contains only allowed subdirs/manifest. */
+async function _verifyStagedTopLevel(
+  canonicalStaged: string,
+  entries: Readonly<CacheEntryMap>,
+): Promise<void> {
+  const topEntries = await readdir(canonicalStaged, { withFileTypes: true });
+  await topEntries.reduce(async (previous, entry) => {
+    await previous;
+    if (entry.name === "cache-manifest.json") {
+      return;
+    }
+    if (!ALLOWED_STAGED_SUBDIR_SET.has(entry.name)) {
+      throw new Error(
+        `Unexpected top-level staged cache entry: ${entry.name}.`,
+      );
+    }
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      throw new Error(`Staged cache subdir must be directory: ${entry.name}.`);
+    }
+    await _verifyNoExtraNonExtractedEntries(
+      join(canonicalStaged, entry.name),
+      entry.name,
+      entries,
+    );
+  }, Promise.resolve());
+}
+
+/** Asserts every extracted immutable tree matches its manifest digest. */
+async function _verifyExtractedTrees(
+  canonicalStaged: string,
+  manifest: Readonly<StagedCacheManifest>,
+): Promise<void> {
+  await EXTRACTED_TREE_SPECS.reduce(async (previous, spec) => {
+    await previous;
+    const rootDir = join(canonicalStaged, ...spec.treeId.split("/"));
+    const existsOnDisk = await _existsNoFollow(rootDir);
+    const archivePresent = manifest.entries[spec.archiveId] !== undefined;
+    const expected = manifest.extractedTrees?.[spec.treeId];
+    if (!existsOnDisk && !archivePresent && expected === undefined) {
+      return;
+    }
+    if (expected === undefined) {
+      throw new Error(
+        `Missing extractedTrees manifest digest for ${spec.treeId}.`,
+      );
+    }
+    if (!existsOnDisk) {
+      throw new Error(`Missing extracted tree directory: ${spec.treeId}.`);
+    }
+    const actual = await _computeExtractedTreeDigest({
+      rootDir,
+      treeId: spec.treeId,
+      allowHostUvPythonSymlinks: spec.allowHostUvPythonSymlinks,
+    });
+    const matches =
+      actual.treeSha256 === expected.treeSha256 &&
+      actual.entryCount === expected.entryCount &&
+      actual.fileCount === expected.fileCount &&
+      actual.dirCount === expected.dirCount &&
+      actual.symlinkCount === expected.symlinkCount &&
+      actual.totalFileBytes === expected.totalFileBytes;
+    if (!matches) {
+      throw new Error(
+        `Extracted staged cache tree verification mismatch: ${spec.treeId}.`,
+      );
+    }
+  }, Promise.resolve());
+}
+
+/**
+ * Clones a verified immutable `uv-tools` cache (`smevals-cache` or
+ * `harbor-cache`) into a per-slot disposable scratch directory so `uvx` can
+ * create ephemeral environments and lock files without mutating the immutable
+ * sibling staged cache.
+ *
+ * @param options Staged cache dir, target uv cache name, and slot scratch dir.
+ * @returns Path to the writable scratch copy (or staged path when absent in mocks).
+ */
+export async function cloneVerifiedUvCacheToScratch(
+  options: Readonly<CloneVerifiedUvCacheOptions>,
+): Promise<string> {
+  const srcDir = join(options.stagedCacheDir, "uv-tools", options.cacheName);
+  let stats;
+  try {
+    stats = await lstat(srcDir);
+  } catch (error: unknown) {
+    if (_errorCode(error) === "ENOENT") {
+      return srcDir;
+    }
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error(
+      `Staged uv cache ${options.cacheName} must be a regular directory.`,
+    );
+  }
+  const dstParent = join(options.scratchDir, "uv-tools");
+  const dstDir = join(dstParent, options.cacheName);
+  await mkdir(dstParent, { recursive: true, mode: 0o700 });
+  await chmod(dstParent, 0o700);
+  await rm(dstDir, { recursive: true, force: true });
+  try {
+    await cp(srcDir, dstDir, {
+      recursive: true,
+      verbatimSymlinks: true,
+      mode: constants.COPYFILE_FICLONE,
+    });
+  } catch {
+    await cp(srcDir, dstDir, { recursive: true, verbatimSymlinks: true });
+  }
+  return dstDir;
 }
 
 /**
  * Verifies `<stagedCacheDir>/cache-manifest.json` (`schemaVersion`, `runId`,
- * leak scan, and every entry's regular-file byte length and SHA-256 digest)
+ * leak scan, copied regular files, absence of extra files, and full extracted
+ * immutable tree digests for `runtime/workspace/` and `uv-tools/` caches)
  * before `smoke` or `run` dispatches any slot.
  *
  * @param options Staged cache dir, expected `runId`, and optional `out`.
@@ -1002,5 +1395,7 @@ export async function verifyPrivateSiblingStagedCache(
     );
   }
   await _verifyStagedCacheEntries(checked.canonical, manifest.entries);
+  await _verifyStagedTopLevel(checked.canonical, manifest.entries);
+  await _verifyExtractedTrees(checked.canonical, manifest);
   return manifest;
 }

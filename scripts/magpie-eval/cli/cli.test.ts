@@ -43,6 +43,7 @@ import { buildSchedule, loadScheduleManifest } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
 import { buildEvalHelp, parseEvalArgs, parseEvalEnv, runEval } from "./cli.ts";
 import {
+  cloneVerifiedUvCacheToScratch,
   preparePrivateSiblingStagedCache,
   verifyPrivateSiblingStagedCache,
 } from "./stagedCache.ts";
@@ -513,6 +514,49 @@ describe("magpie-eval CLI commands and offline replay", () => {
           ...smokeOut,
         }),
       ).toBe(0);
+
+      // I6: Repeating stage on an occupied campaign after smoke MUST fail closed
+      // BEFORE any mutation, preserving all evidence, runId, and sibling cache!
+      const beforeCampaignBytes = await readFile(join(out, "campaign.json"));
+      const beforeResourcesBytes = await readFile(join(out, "resources.json"));
+      const beforeAttemptsBytes = await readFile(join(out, "attempts.jsonl"));
+      const beforeSummaryBytes = await readFile(join(out, "summary.json"));
+      const beforeCacheBytes = await readFile(
+        join(runtimeDir, "staged", "cache-manifest.json"),
+      );
+      let repeatStageCalled = 0;
+      const repeatStageOut = _captureStreams();
+      expect(
+        await runEval(
+          parseEvalArgs(["stage", "--inputs", inputs, "--out", out]),
+          {
+            ...deps,
+            stageInputs: async () => {
+              repeatStageCalled += 1;
+              throw new Error("stageInputs must not run on occupied out");
+            },
+            ...repeatStageOut,
+          },
+        ),
+      ).toBe(1);
+      expect(repeatStageCalled).toBe(0);
+      expect(repeatStageOut.stdout.join("")).toBe("");
+      expect(repeatStageOut.stderr.join("")).toMatch(/occupied|existing/i);
+      expect(await readFile(join(out, "campaign.json"))).toEqual(
+        beforeCampaignBytes,
+      );
+      expect(await readFile(join(out, "resources.json"))).toEqual(
+        beforeResourcesBytes,
+      );
+      expect(await readFile(join(out, "attempts.jsonl"))).toEqual(
+        beforeAttemptsBytes,
+      );
+      expect(await readFile(join(out, "summary.json"))).toEqual(
+        beforeSummaryBytes,
+      );
+      expect(
+        await readFile(join(runtimeDir, "staged", "cache-manifest.json")),
+      ).toEqual(beforeCacheBytes);
 
       const runOut = _captureStreams();
       expect(
@@ -2009,7 +2053,38 @@ describe("magpie-eval CLI commands and offline replay", () => {
       const unprunedCacheDir = join(stagedDir, "uv-tools", "smevals-cache");
       const prunedCacheDir = join(stagedDir, "uv-tools", "harbor-cache");
 
-      // 3. Both extracted sibling caches MUST run `uvx --offline` against the dead index URL!
+      // I7: Immutable staged uv-tools caches verify before use, and cloning to disposable
+      // scratch lets uvx --offline write environments-v2 without mutating the staged cache!
+      const preRunManifest = await verifyPrivateSiblingStagedCache({
+        stagedCacheDir: stagedDir,
+        expectedRunId: "run-uvreal1",
+        canonicalOut: out,
+      });
+      expect(
+        preRunManifest.extractedTrees?.["uv-tools/smevals-cache"],
+      ).toBeDefined();
+      expect(
+        preRunManifest.extractedTrees?.["uv-tools/harbor-cache"],
+      ).toBeDefined();
+
+      const scratchA = join(sandbox, "scratch-uv-a");
+      const scratchB = join(sandbox, "scratch-uv-b");
+      await mkdir(scratchA, { recursive: true, mode: 0o700 });
+      await mkdir(scratchB, { recursive: true, mode: 0o700 });
+      const writableUnpruned = await cloneVerifiedUvCacheToScratch({
+        stagedCacheDir: stagedDir,
+        cacheName: "smevals-cache",
+        scratchDir: scratchA,
+      });
+      const writablePruned = await cloneVerifiedUvCacheToScratch({
+        stagedCacheDir: stagedDir,
+        cacheName: "harbor-cache",
+        scratchDir: scratchB,
+      });
+      expect(writableUnpruned).not.toBe(unprunedCacheDir);
+      expect(writablePruned).not.toBe(prunedCacheDir);
+
+      // 3. Both cloned scratch caches MUST run `uvx --offline` against the dead index URL!
       const offlineUnpruned = await execFileAsync(
         "uvx",
         ["--offline", "--default-index", indexUrl, "magpietool@0.1.0"],
@@ -2017,7 +2092,7 @@ describe("magpie-eval CLI commands and offline replay", () => {
           env: {
             ...baseUvEnv,
             UV_OFFLINE: "1",
-            UV_CACHE_DIR: unprunedCacheDir,
+            UV_CACHE_DIR: writableUnpruned,
           },
         },
       );
@@ -2030,11 +2105,20 @@ describe("magpie-eval CLI commands and offline replay", () => {
           env: {
             ...baseUvEnv,
             UV_OFFLINE: "1",
-            UV_CACHE_DIR: prunedCacheDir,
+            UV_CACHE_DIR: writablePruned,
           },
         },
       );
       expect(offlinePruned.stdout.trim()).toBe("magpietool 0.1.0");
+
+      // Immutable staged cache STILL passes verification after offline uvx runs!
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-uvreal1",
+          canonicalOut: out,
+        }),
+      ).resolves.toMatchObject({ runId: "run-uvreal1" });
 
       // 4. Container-mounted runtime/workspace.tar.gz MUST STILL reject even archive-v0/*/bin/python absolute symlinks!
       const wsTar = join(inputs, "runtime", "workspace.tar.gz");
@@ -2121,4 +2205,238 @@ describe("magpie-eval CLI commands and offline replay", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it("indexes and verifies extracted runtime/workspace and uv-tools trees and rejects mutations, truncations, mode/symlink changes, or extra files", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-staged-extracted-i7-")),
+    );
+    const inputs = join(sandbox, "inputs");
+    const out = join(sandbox, "campaign");
+    const packRoot = join(sandbox, "pack");
+    try {
+      await mkdir(join(inputs, "runtime"), { recursive: true, mode: 0o700 });
+      await mkdir(join(inputs, "uv-tools"), { recursive: true, mode: 0o700 });
+      await mkdir(join(packRoot, "ws", "scripts"), { recursive: true });
+      await writeFile(
+        join(packRoot, "ws", "scripts", "entry.ts"),
+        "export const ok = true;\n",
+        { mode: 0o644 },
+      );
+      await writeFile(
+        join(packRoot, "ws", "scripts", "other.ts"),
+        "export const other = 1;\n",
+        { mode: 0o644 },
+      );
+      await symlink("entry.ts", join(packRoot, "ws", "scripts", "entry-link"));
+      await execFileAsync("tar", [
+        "-czf",
+        join(inputs, "runtime", "workspace.tar.gz"),
+        "-C",
+        join(packRoot, "ws"),
+        ".",
+      ]);
+
+      await mkdir(join(packRoot, "smevals", "wheels"), { recursive: true });
+      await writeFile(
+        join(packRoot, "smevals", "wheels", "smevals.whl"),
+        "smevals-bytes\n",
+        { mode: 0o644 },
+      );
+      await execFileAsync("tar", [
+        "-cf",
+        join(inputs, "uv-tools", "smevals-0.2.0.tar"),
+        "-C",
+        join(packRoot, "smevals"),
+        ".",
+      ]);
+
+      await mkdir(join(packRoot, "harbor", "wheels"), { recursive: true });
+      await writeFile(
+        join(packRoot, "harbor", "wheels", "harbor.whl"),
+        "harbor-bytes\n",
+        { mode: 0o644 },
+      );
+      await execFileAsync("tar", [
+        "-cf",
+        join(inputs, "uv-tools", "harbor-0.30.0.tar"),
+        "-C",
+        join(packRoot, "harbor"),
+        ".",
+      ]);
+
+      const expectedArchiveSha256 = {
+        "runtime/workspace.tar.gz": sha256Hex(
+          await readFile(join(inputs, "runtime", "workspace.tar.gz")),
+        ),
+        "uv-tools/smevals-0.2.0.tar": sha256Hex(
+          await readFile(join(inputs, "uv-tools", "smevals-0.2.0.tar")),
+        ),
+        "uv-tools/harbor-0.30.0.tar": sha256Hex(
+          await readFile(join(inputs, "uv-tools", "harbor-0.30.0.tar")),
+        ),
+      };
+
+      const restageClean = async (): Promise<string> => {
+        await preparePrivateSiblingStagedCache({
+          canonicalInputs: inputs,
+          canonicalOut: out,
+          runId: "run-i7verify",
+          expectedArchiveSha256,
+        });
+        return join(resolveSiblingRuntimeDir(out), "staged");
+      };
+
+      const stagedDir = await restageClean();
+      const verified = await verifyPrivateSiblingStagedCache({
+        stagedCacheDir: stagedDir,
+        expectedRunId: "run-i7verify",
+        canonicalOut: out,
+      });
+      expect(verified.extractedTrees?.["runtime/workspace"]).toBeDefined();
+      expect(verified.extractedTrees?.["uv-tools/smevals-cache"]).toBeDefined();
+      expect(verified.extractedTrees?.["uv-tools/harbor-cache"]).toBeDefined();
+
+      // 1. Mutate file inside extracted runtime/workspace/.
+      const wsEntry = join(
+        stagedDir,
+        "runtime",
+        "workspace",
+        "scripts",
+        "entry.ts",
+      );
+      await writeFile(wsEntry, "export const ok = false;\n", { mode: 0o644 });
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|tree|mismatch/i);
+
+      // 2. Truncate file inside extracted runtime/workspace/.
+      await restageClean();
+      await writeFile(wsEntry, "", { mode: 0o644 });
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|tree|mismatch/i);
+
+      // 3. Add extra file inside extracted runtime/workspace/.
+      await restageClean();
+      await writeFile(
+        join(stagedDir, "runtime", "workspace", "scripts", "extra.ts"),
+        "export const pwn = true;\n",
+        { mode: 0o644 },
+      );
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|tree|mismatch/i);
+
+      // 4. Change file mode inside extracted runtime/workspace/.
+      await restageClean();
+      await chmod(wsEntry, 0o755);
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|tree|mismatch/i);
+
+      // 5. Retarget symlink inside extracted runtime/workspace/.
+      await restageClean();
+      const wsLink = join(
+        stagedDir,
+        "runtime",
+        "workspace",
+        "scripts",
+        "entry-link",
+      );
+      await rm(wsLink, { force: true });
+      await symlink("other.ts", wsLink);
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|tree|mismatch/i);
+
+      // 6. Mutate file inside extracted uv-tools/harbor-cache/.
+      await restageClean();
+      await writeFile(
+        join(stagedDir, "uv-tools", "harbor-cache", "wheels", "harbor.whl"),
+        "tampered-harbor\n",
+        { mode: 0o644 },
+      );
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|tree|mismatch/i);
+
+      // 7. Truncate file inside extracted uv-tools/smevals-cache/.
+      await restageClean();
+      await writeFile(
+        join(stagedDir, "uv-tools", "smevals-cache", "wheels", "smevals.whl"),
+        "",
+        { mode: 0o644 },
+      );
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|tree|mismatch/i);
+
+      // 8. Add extra file inside extracted uv-tools/harbor-cache/.
+      await restageClean();
+      await writeFile(
+        join(stagedDir, "uv-tools", "harbor-cache", "extra-wheel.whl"),
+        "extra\n",
+        { mode: 0o644 },
+      );
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|tree|mismatch/i);
+
+      // 9. Stripping extractedTrees from cache-manifest.json while archives/trees exist must fail closed.
+      await restageClean();
+      const manifestPath = join(stagedDir, "cache-manifest.json");
+      const rawManifest = JSON.parse(
+        await readFile(manifestPath, "utf8"),
+      ) as Record<string, unknown>;
+      delete rawManifest["extractedTrees"];
+      await writeFile(
+        manifestPath,
+        `${JSON.stringify(rawManifest, undefined, 2)}\n`,
+        {
+          mode: 0o600,
+        },
+      );
+      await expect(
+        verifyPrivateSiblingStagedCache({
+          stagedCacheDir: stagedDir,
+          expectedRunId: "run-i7verify",
+          canonicalOut: out,
+        }),
+      ).rejects.toThrow(/extracted|missing/i);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

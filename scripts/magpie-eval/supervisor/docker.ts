@@ -41,6 +41,8 @@ export const SUPERVISOR_UID_GID = "10002:10002" as const;
 
 const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const CGROUP_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const PROBE_FILE_NAME_RE = /^\.[A-Za-z0-9._-]{4,64}$/;
 const ROOT_USER_RE = /^(?:0|root)(?::.*)?$/i;
 const WORKER_USER_RE = /^(?:10001(?::.*)?|[^:]*:10001)$/;
 const WORKER_PID_RE = /__MAGPIE_WORKER_PID__([0-9]+)\r?\n/;
@@ -278,6 +280,74 @@ export function buildDockerControlArgv(
 }
 
 /**
+ * Builds root control args provisioning `/app` non-recursively for worker UID
+ * `10001:10001` (`mode 0755`) while preserving existing input files and modes.
+ *
+ * @returns Command argv passed to `_execDockerControl` or `buildDockerControlArgv`.
+ */
+export function buildWorkerAppProvisionArgs(): string[] {
+  return [
+    "sh",
+    "-c",
+    'test -d "$1" && test ! -L "$1" && chown 10001:10001 "$1" && chmod 0755 "$1"',
+    "magpie-app-provision",
+    EVAL_CWD,
+  ];
+}
+
+/**
+ * Builds the `docker exec -u 10001:10001` argv performing a disposable
+ * create-write-verify-remove preflight check inside `/app` under sterile env.
+ *
+ * @param containerId Target task container ID.
+ * @param probeFileName Dot-prefixed disposable filename inside `/app`.
+ * @returns Direct `docker` argv array (no host shell).
+ */
+export function buildWorkerAppWritePreflightArgv(
+  containerId: string,
+  probeFileName: string,
+): string[] {
+  _assertValidContainerId(containerId);
+  if (!PROBE_FILE_NAME_RE.test(probeFileName)) {
+    throw new Error(
+      `Invalid /app write preflight probe name: ${probeFileName}`,
+    );
+  }
+  return [
+    "exec",
+    "-u",
+    WORKER_UID_GID,
+    "-w",
+    EVAL_CWD,
+    containerId,
+    "/usr/bin/env",
+    "-i",
+    "PATH=/usr/bin:/bin",
+    "/bin/sh",
+    "-c",
+    'probe="$1"; test -d /app && test ! -L /app && (set -C; printf "ok\\n" > "/app/$probe") && test -f "/app/$probe" && rm -f "/app/$probe" && test ! -e "/app/$probe"',
+    "magpie-app-preflight",
+    probeFileName,
+  ];
+}
+
+/**
+ * Verifies that worker UID `10001:10001` can create, write, and delete a
+ * disposable file inside `/app` of `containerId` before scored dispatch.
+ *
+ * @param containerId Target task container ID.
+ */
+export async function verifyWorkerAppWritable(
+  containerId: string,
+): Promise<void> {
+  const probeFileName = `.magpie-preflight-${randomBytes(8).toString("hex")}`;
+  await execFileAsync(
+    "docker",
+    buildWorkerAppWritePreflightArgv(containerId, probeFileName),
+  );
+}
+
+/**
  * Builds root control args creating a `0644` gate FIFO inside a root-owned
  * `0755` directory without `chown` (safe under `cap_drop: ALL`).
  *
@@ -395,10 +465,43 @@ export function buildAttachErrorFifoCleanupArgv(
   ]);
 }
 
+/** Validates and formats allowlisted `KEY=VALUE` pairs for `env -i`. */
+function _buildSterileEnvAssignments(
+  env: Readonly<Record<string, string>>,
+): string[] {
+  return Object.entries(env).map(([key, value]) => {
+    if (!ENV_KEY_RE.test(key) || value.includes("\0")) {
+      throw new Error(`Invalid sterile worker env entry: ${key}`);
+    }
+    return `${key}=${value}`;
+  });
+}
+
+/** Validates that worker argv begins with an absolute executable path. */
+function _assertAbsoluteWorkerExecutable(argv: readonly string[]): void {
+  const executable = argv[0];
+  if (
+    executable === undefined ||
+    !executable.startsWith("/") ||
+    executable.includes("\0")
+  ) {
+    throw new Error(
+      "Worker exec argv[0] must be a non-empty absolute executable path.",
+    );
+  }
+  if (executable.includes("=")) {
+    throw new Error(
+      "Worker exec executable path must not contain '=' characters.",
+    );
+  }
+}
+
 /**
  * Builds the `docker exec -i -u 10001:10001` argv array for launching an
  * unprivileged worker gated on a root-owned FIFO so UID 10001 never owns or
- * writes to `cgroup.procs`.
+ * writes to `cgroup.procs`. Uses `/usr/bin/env -i` before both the gate shell
+ * and the final `exec` handoff so inherited container variables never reach
+ * the wrapper at startup.
  *
  * @param options Container ID, cwd, sterile env, gate FIFO path, and arm argv.
  * @returns Direct `docker` argv array.
@@ -407,9 +510,8 @@ export function buildWorkerExecArgv(
   options: Readonly<BuildWorkerExecArgvOptions>,
 ): string[] {
   _assertValidContainerId(options.containerId);
-  const envArgs = Object.entries(options.env).flatMap(([key, value]) => {
-    return ["-e", `${key}=${value}`];
-  });
+  _assertAbsoluteWorkerExecutable(options.argv);
+  const envAssignments = _buildSterileEnvAssignments(options.env);
   return [
     "exec",
     "-i",
@@ -417,13 +519,16 @@ export function buildWorkerExecArgv(
     WORKER_UID_GID,
     "-w",
     options.cwd,
-    ...envArgs,
     options.containerId,
-    "sh",
+    "/usr/bin/env",
+    "-i",
+    "PATH=/usr/bin:/bin",
+    "/bin/sh",
     "-c",
-    'printf "__MAGPIE_WORKER_PID__%d\\n" "$$" >&2; read _ < "$1"; shift; exec "$@"',
+    'printf "__MAGPIE_WORKER_PID__%d\\n" "$$" >&2; read _ < "$1"; shift; exec /usr/bin/env -i "$@"',
     "magpie-worker-gate",
     options.gateFifoPath,
+    ...envAssignments,
     ...options.argv,
   ];
 }

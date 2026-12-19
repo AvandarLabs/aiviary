@@ -11,6 +11,8 @@ import {
   readFile,
   realpath,
   rm,
+  rmdir,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { arch as hostArch, platform as hostPlatform, tmpdir } from "node:os";
@@ -20,7 +22,10 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { sha256Hex, verifyBaseline } from "../baseline/baseline.ts";
 import { EXPECTED_MODEL_DIGEST } from "../calibration/calibration.ts";
-import { computeCampaignSourceHashes } from "../campaign/recovery.ts";
+import {
+  computeCampaignSourceHashes,
+  resolveSiblingRuntimeDir,
+} from "../campaign/recovery.ts";
 import { assertSafeEvidencePath, saveEvidence } from "../evidence/evidence.ts";
 import {
   CAMPAIGN_SCHEMA,
@@ -55,12 +60,17 @@ import {
 import type { Slot } from "../schedule/schedule.ts";
 import {
   buildDefaultHostToolPath,
+  buildDockerControlArgv,
+  buildWorkerAppProvisionArgs,
+  buildWorkerAppWritePreflightArgv,
   createDockerDriver,
   createDockerMountTempDir,
   resolveUvPythonInstallDir,
+  WORKER_UID_GID,
 } from "../supervisor/docker.ts";
 import type { SupervisorDockerDriver } from "../supervisor/docker.ts";
 import type { MonotonicClock } from "../supervisor/supervisor.ts";
+import { runLiveIsolationAndEnvControls } from "./l1Controls.ts";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -84,6 +94,22 @@ const SAFE_READ_FLAGS =
   constants.O_RDONLY |
   (constants.O_NOFOLLOW ?? 0) |
   (constants.O_NONBLOCK ?? 0);
+
+const EXCLUSIVE_RESERVE_FLAGS =
+  constants.O_CREAT |
+  constants.O_EXCL |
+  constants.O_WRONLY |
+  (constants.O_NOFOLLOW ?? 0);
+
+const CAMPAIGN_OCCUPIED_FILES = [
+  "campaign.json",
+  "resources.json",
+  "attempts.jsonl",
+  "summary.json",
+] as const;
+
+const RUNTIME_OCCUPIED_NAMES = ["pair-markers.json", "staged"] as const;
+const STAGE_RESERVATION_FILE = ".stage-reservation.lock" as const;
 
 /** Exact verifier Python wheel pins required for offline outer verification. */
 export const REQUIRED_VERIFIER_WHEELS = [
@@ -300,6 +326,7 @@ export type L1ControlVerdict = { ok: true } | { ok: false; reason: ReasonCode };
 export type StageL1SuiteControls = {
   runInnerControls: () => Promise<L1ControlVerdict>;
   runHarborAdapterTests: () => Promise<L1ControlVerdict>;
+  runIsolationAndEnvControls: () => Promise<L1ControlVerdict>;
   runForcedTimeoutControl: (
     context: Readonly<{
       toolPath?: string;
@@ -765,22 +792,91 @@ type PrepareOuterControlContainerOptions = {
   request: Readonly<VerifierControlRequest>;
 };
 
-/** Builds positive-control solution copy and solve commands. */
+const OUTER_CONTROL_SOLVE_ENV = [
+  "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+  "TZ=UTC",
+  "LANG=C.UTF-8",
+  "LC_ALL=C.UTF-8",
+  "TERM=dumb",
+  "NO_COLOR=1",
+  "HOME=/run/m2/home",
+  "TMPDIR=/run/m2/home",
+] as const;
+
+/** Builds positive-control solution copy, UID-10001 solve, and cleanup cmds. */
 function _buildPositiveControlCommands(
   containerName: string,
   taskDir: string,
 ): ReadonlyArray<readonly [string, string[]]> {
   return [
+    ["docker", ["exec", "-u", "0", containerName, "mkdir", "-p", "/solution"]],
     [
       "docker",
       ["cp", `${join(taskDir, "solution")}/.`, `${containerName}:/solution/`],
     ],
-    ["docker", ["exec", containerName, "bash", "/solution/solve.sh"]],
+    [
+      "docker",
+      ["exec", "-u", "0", containerName, "chmod", "-R", "a+rX", "/solution"],
+    ],
+    [
+      "docker",
+      [
+        "exec",
+        "-u",
+        WORKER_UID_GID,
+        "-w",
+        "/app",
+        containerName,
+        "/usr/bin/env",
+        "-i",
+        ...OUTER_CONTROL_SOLVE_ENV,
+        "bash",
+        "/solution/solve.sh",
+      ],
+    ],
+    ["docker", ["exec", "-u", "0", containerName, "rm", "-rf", "/solution"]],
   ];
 }
 
-/** Builds container launch and offline replay install commands. */
+/** Builds effective Harbor container launch, `/app` provision, and preflight. */
 function _buildControlContainerBootstrapCommands(
+  options: Readonly<PrepareOuterControlContainerOptions>,
+): ReadonlyArray<readonly [string, string[]]> {
+  const { containerName, request } = options;
+  return [
+    [
+      "docker",
+      [
+        "run",
+        "-d",
+        "--name",
+        containerName,
+        "--network",
+        "none",
+        "--workdir",
+        "/app",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--tmpfs",
+        "/run/m2/home:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001",
+        request.imageId,
+        "sleep",
+        "300",
+      ],
+    ],
+    [
+      "docker",
+      buildDockerControlArgv(containerName, buildWorkerAppProvisionArgs()),
+    ],
+    [
+      "docker",
+      buildWorkerAppWritePreflightArgv(containerName, ".magpie-preflight-l1"),
+    ],
+  ];
+}
+
+/** Builds post-solution verifier replay and `/tests` staging commands. */
+function _buildControlVerifierStageCommands(
   options: Readonly<PrepareOuterControlContainerOptions>,
 ): ReadonlyArray<readonly [string, string[]]> {
   const { containerName, request } = options;
@@ -792,20 +888,6 @@ function _buildControlContainerBootstrapCommands(
     "replay.py",
   );
   return [
-    [
-      "docker",
-      [
-        "run",
-        "-d",
-        "--name",
-        containerName,
-        "--network",
-        "none",
-        request.imageId,
-        "sleep",
-        "300",
-      ],
-    ],
     [
       "python3",
       [
@@ -819,22 +901,6 @@ function _buildControlContainerBootstrapCommands(
         join(options.inputsDir, "verifier"),
       ],
     ],
-  ];
-}
-
-/**
- * Builds the ordered setup commands for one offline outer control container,
- * creating `/tests` and `/solution` before copying task assets into them.
- *
- * @param options Container name, repo root, inputs root, and control request.
- * @returns Ordered list of `[command, argv]` tuples.
- */
-export function buildOuterControlPrepCommands(
-  options: Readonly<PrepareOuterControlContainerOptions>,
-): ReadonlyArray<readonly [string, string[]]> {
-  const { containerName, request } = options;
-  const prepCommands: Array<readonly [string, string[]]> = [
-    ..._buildControlContainerBootstrapCommands(options),
     [
       "docker",
       [
@@ -845,7 +911,6 @@ export function buildOuterControlPrepCommands(
         "mkdir",
         "-p",
         "/tests",
-        "/solution",
         "/logs/verifier",
       ],
     ],
@@ -854,12 +919,34 @@ export function buildOuterControlPrepCommands(
       ["cp", `${join(request.taskDir, "tests")}/.`, `${containerName}:/tests/`],
     ],
   ];
-  return request.mode === "positive"
+}
+
+/**
+ * Builds the ordered setup commands for one offline outer control container:
+ * starts the container in the effective Harbor environment, provisions `/app`
+ * for `10001:10001`, runs disposable write-and-remove preflight as `10001`,
+ * runs positive `/solution/solve.sh` under UID `10001:10001` with sterile
+ * `env -i` before removing `/solution`, and only then stages verifier replay
+ * and `/tests`.
+ *
+ * @param options Container name, repo root, inputs root, and control request.
+ * @returns Ordered list of `[command, argv]` tuples.
+ */
+export function buildOuterControlPrepCommands(
+  options: Readonly<PrepareOuterControlContainerOptions>,
+): ReadonlyArray<readonly [string, string[]]> {
+  const bootstrap = _buildControlContainerBootstrapCommands(options);
+  const verifierStage = _buildControlVerifierStageCommands(options);
+  return options.request.mode === "positive"
     ? [
-        ...prepCommands,
-        ..._buildPositiveControlCommands(containerName, request.taskDir),
+        ...bootstrap,
+        ..._buildPositiveControlCommands(
+          options.containerName,
+          options.request.taskDir,
+        ),
+        ...verifierStage,
       ]
-    : prepCommands;
+    : [...bootstrap, ...verifierStage];
 }
 
 /**
@@ -1773,7 +1860,30 @@ function _createForcedTimeoutSuiteCheck(
   };
 }
 
-/** Resolves the three required L1 suite control callbacks. */
+/** Builds the isolation, readability, env sterility, and denial L1 control. */
+function _createIsolationAndEnvSuiteCheck(
+  options: Readonly<RunL1SuiteControlsOptions>,
+): () => Promise<L1ControlVerdict> {
+  const override = options.overrides?.runIsolationAndEnvControls;
+  if (override !== undefined) {
+    return override;
+  }
+  return () => {
+    return runLiveIsolationAndEnvControls({
+      inputsDir: options.inputsDir,
+      workspaceArchivePath: join(
+        options.inputsDir,
+        ...options.manifest.runtime.workspaceArchivePath.split("/"),
+      ),
+      taskImageId:
+        options.manifest.tasks["multi-source-data-merger"].image.imageId,
+      supervisorImageId: options.manifest.runtime.supervisorImage.imageId,
+      repoRoot: options.repoRoot,
+    });
+  };
+}
+
+/** Resolves the four required L1 suite control callbacks. */
 function _resolveL1SuiteChecks(
   options: Readonly<RunL1SuiteControlsOptions>,
 ): ReadonlyArray<readonly [string, () => Promise<L1ControlVerdict>]> {
@@ -1799,6 +1909,10 @@ function _resolveL1SuiteChecks(
             options.getOfflineUvEnv,
           );
         }),
+    ],
+    [
+      "isolation, readability, env sterility, and denial controls",
+      _createIsolationAndEnvSuiteCheck(options),
     ],
     ["forced-timeout Harbor control", _createForcedTimeoutSuiteCheck(options)],
   ];
@@ -2218,11 +2332,222 @@ async function _verifyAllStageAssetsAndControls(
   }
 }
 
+/** Extracts an errno code from an unknown filesystem error. */
+function _stageErrorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+/** Returns true iff `targetPath` exists (without following symlinks). */
+async function _existsNoFollow(targetPath: string): Promise<boolean> {
+  try {
+    await lstat(targetPath);
+    return true;
+  } catch (error: unknown) {
+    if (_stageErrorCode(error) === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** Finds any existing campaign evidence file inside `canonicalOut`. */
+async function _findOccupiedCampaignEntry(
+  canonicalOut: string,
+): Promise<string | undefined> {
+  if (!(await _existsNoFollow(canonicalOut))) {
+    return undefined;
+  }
+  const knownHits = await Promise.all(
+    CAMPAIGN_OCCUPIED_FILES.map(async (name) => {
+      return (await _existsNoFollow(join(canonicalOut, name)))
+        ? name
+        : undefined;
+    }),
+  );
+  const foundKnown = knownHits.find((name) => {
+    return name !== undefined;
+  });
+  if (foundKnown !== undefined) {
+    return foundKnown;
+  }
+  const entries = await readdir(canonicalOut);
+  return entries[0];
+}
+
+/** Finds any existing pair marker, staged cache, or scratch in sibling runtime. */
+async function _findOccupiedRuntimeEntry(
+  runtimeDir: string,
+): Promise<string | undefined> {
+  if (!(await _existsNoFollow(runtimeDir))) {
+    return undefined;
+  }
+  const hits = await Promise.all(
+    RUNTIME_OCCUPIED_NAMES.map(async (name) => {
+      return (await _existsNoFollow(join(runtimeDir, name))) ? name : undefined;
+    }),
+  );
+  const found = hits.find((name) => {
+    return name !== undefined;
+  });
+  if (found !== undefined) {
+    return found;
+  }
+  const scratchDir = join(runtimeDir, "scratch");
+  if (await _existsNoFollow(scratchDir)) {
+    const scratchEntries = await readdir(scratchDir);
+    if (scratchEntries.length > 0) {
+      return "scratch";
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Verifies that `canonicalOut` and its private sibling runtime directory do
+ * not already contain an existing campaign (`campaign.json`, `resources.json`,
+ * `attempts.jsonl`, `summary.json`, `pair-markers.json`, or staged sibling
+ * cache), failing closed before any mutation on repeat `stage`.
+ *
+ * @param canonicalOut Canonical destination campaign directory path.
+ */
+export async function assertUnoccupiedCampaignDestination(
+  canonicalOut: string,
+): Promise<void> {
+  const runtimeDir = resolveSiblingRuntimeDir(canonicalOut);
+  const [occupiedOut, occupiedRuntime] = await Promise.all([
+    _findOccupiedCampaignEntry(canonicalOut),
+    _findOccupiedRuntimeEntry(runtimeDir),
+  ]);
+  const occupied = occupiedOut ?? occupiedRuntime;
+  if (occupied !== undefined) {
+    throw new Error(
+      `Refusing to stage into occupied campaign destination: existing ${occupied} found. Use a fresh --out directory for a new campaign.`,
+    );
+  }
+}
+
+/** Atomically reserves a fresh stage destination against concurrent races. */
+async function _reserveStageDestination(
+  canonicalOut: string,
+): Promise<{ release: () => Promise<void> }> {
+  await assertUnoccupiedCampaignDestination(canonicalOut);
+  const runtimeDir = resolveSiblingRuntimeDir(canonicalOut);
+  const checkedRuntime = await assertSafeEvidencePath(
+    runtimeDir,
+    "sibling runtime cache",
+  );
+  const createdRuntimeDir = !checkedRuntime.exists;
+  if (createdRuntimeDir) {
+    await mkdir(checkedRuntime.canonical, { recursive: true, mode: 0o700 });
+  }
+  await chmod(checkedRuntime.canonical, 0o700);
+  const lockPath = join(checkedRuntime.canonical, STAGE_RESERVATION_FILE);
+  let handle;
+  try {
+    handle = await open(lockPath, EXCLUSIVE_RESERVE_FLAGS, 0o600);
+  } catch (error: unknown) {
+    if (_stageErrorCode(error) === "EEXIST") {
+      throw new Error(
+        "Refusing to stage into occupied campaign destination: stage reservation is active.",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  await handle.close();
+  const release = async (): Promise<void> => {
+    await unlink(lockPath).catch(() => {});
+    if (createdRuntimeDir) {
+      await rmdir(checkedRuntime.canonical).catch(() => {});
+    }
+  };
+  try {
+    await assertUnoccupiedCampaignDestination(canonicalOut);
+    return { release };
+  } catch (error: unknown) {
+    await release();
+    throw error;
+  }
+}
+
+/** Persists verified sibling cache and `campaign.json` after L1 checks pass. */
+async function _persistStagedCampaign(options: {
+  stageOptions: Readonly<StageInputsOptions>;
+  canonicalInputs: string;
+  canonicalOut: string;
+  manifest: Readonly<StageManifest>;
+  campaign: Readonly<Campaign>;
+}): Promise<void> {
+  const { stageOptions, canonicalInputs, canonicalOut, manifest, campaign } =
+    options;
+  await assertUnoccupiedCampaignDestination(canonicalOut);
+  if (stageOptions.beforePersistCampaign !== undefined) {
+    await stageOptions.beforePersistCampaign(campaign, {
+      expectedArchiveSha256: {
+        [manifest.runtime.workspaceArchivePath]:
+          manifest.runtime.workspaceArchiveSha256,
+        [manifest.uvTools.smevals.file]: manifest.uvTools.smevals.sha256,
+        [manifest.uvTools.harbor.file]: manifest.uvTools.harbor.sha256,
+      },
+    });
+  }
+  await saveEvidence({
+    out: stageOptions.out,
+    inputs: canonicalInputs,
+    kind: "campaign",
+    value: campaign,
+  });
+}
+
+/** Executes verified offline staging while the destination reservation is held. */
+async function _executeReservedStage(options: {
+  stageOptions: Readonly<StageInputsOptions>;
+  repoRoot: string;
+  canonicalInputs: string;
+  canonicalOut: string;
+}): Promise<Campaign> {
+  const { stageOptions, repoRoot, canonicalInputs, canonicalOut } = options;
+  loadOuterTasks(repoRoot);
+  const manifest = await _requireResolvedStageManifest(
+    repoRoot,
+    stageOptions.manifestPath,
+  );
+  const hostInfo = await _verifyAllStageAssetsAndControls({
+    stageOptions,
+    repoRoot,
+    canonicalInputs,
+    manifest,
+  });
+  const ollamaVersions = await _observeOllamaVersions(stageOptions);
+  const campaign = await _buildStagedCampaign({
+    repoRoot,
+    manifest,
+    hostInfo,
+    ollamaVersions,
+    runId: stageOptions.runId,
+    revision: stageOptions.revision,
+  });
+  await _persistStagedCampaign({
+    stageOptions,
+    canonicalInputs,
+    canonicalOut,
+    manifest,
+    campaign,
+  });
+  return campaign;
+}
+
 /**
  * Verifies all offline staged runtime, image, wheel, Terminal-Bench 2.1 task
  * assets, and required L1 controls (inner, outer, Harbor adapter unittest,
- * forced-timeout detached-writer control) without acquiring network assets.
- * Fails closed on unresolved pins or any control failure; persists `campaign.json`.
+ * isolation/readability/env/denial controls, forced-timeout detached-writer
+ * control) without acquiring network assets. Rejects occupied campaign
+ * destinations before any mutation; fails closed on unresolved pins or any
+ * control failure; persists `campaign.json`.
  *
  * @param options Private `inputs` cache dir, private `out` campaign dir, optional overrides.
  * @returns Validated `Campaign` record with `gates.L1 === "passed"`.
@@ -2235,42 +2560,19 @@ export async function stageInputs(
     options.inputs,
     "stage inputs directory",
   );
-  await assertSafeEvidencePath(options.out, "campaign destination");
-  loadOuterTasks(repoRoot);
-  const manifest = await _requireResolvedStageManifest(
-    repoRoot,
-    options.manifestPath,
+  const { canonical: canonicalOut } = await assertSafeEvidencePath(
+    options.out,
+    "campaign destination",
   );
-  const hostInfo = await _verifyAllStageAssetsAndControls({
-    stageOptions: options,
-    repoRoot,
-    canonicalInputs,
-    manifest,
-  });
-  const ollamaVersions = await _observeOllamaVersions(options);
-  const campaign = await _buildStagedCampaign({
-    repoRoot,
-    manifest,
-    hostInfo,
-    ollamaVersions,
-    runId: options.runId,
-    revision: options.revision,
-  });
-  if (options.beforePersistCampaign !== undefined) {
-    await options.beforePersistCampaign(campaign, {
-      expectedArchiveSha256: {
-        [manifest.runtime.workspaceArchivePath]:
-          manifest.runtime.workspaceArchiveSha256,
-        [manifest.uvTools.smevals.file]: manifest.uvTools.smevals.sha256,
-        [manifest.uvTools.harbor.file]: manifest.uvTools.harbor.sha256,
-      },
+  const reservation = await _reserveStageDestination(canonicalOut);
+  try {
+    return await _executeReservedStage({
+      stageOptions: options,
+      repoRoot,
+      canonicalInputs,
+      canonicalOut,
     });
+  } finally {
+    await reservation.release();
   }
-  await saveEvidence({
-    out: options.out,
-    inputs: canonicalInputs,
-    kind: "campaign",
-    value: campaign,
-  });
-  return campaign;
 }

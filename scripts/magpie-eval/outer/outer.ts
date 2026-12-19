@@ -49,6 +49,7 @@ import {
   resolveDockerHost,
   resolveUvPythonInstallDir,
   SUPERVISOR_UID_GID,
+  verifyWorkerAppWritable,
 } from "../supervisor/docker.ts";
 import { runSlot, stopSlot } from "../supervisor/supervisor.ts";
 import type {
@@ -201,6 +202,7 @@ export type RunOuterOptions = {
   ) => Promise<RunSlotResult>;
   cancelSlot?: (containerId: string) => Promise<void>;
   revokeRelay?: () => void;
+  verifyWorkerAppWritable?: (containerId: string) => Promise<void>;
   installVerifierReplay?: (
     containerId: string,
     bundleDir: string,
@@ -792,6 +794,7 @@ type OuterControlOptions = {
   ) => Promise<RunSlotResult>;
   cancelSlot: (containerId: string) => Promise<void>;
   revokeRelay?: () => void;
+  verifyWorkerAppWritable?: (containerId: string) => Promise<void>;
   installVerifierReplay: (
     containerId: string,
     bundleDir: string,
@@ -981,6 +984,11 @@ async function _handleOuterControlMsg(
   if (msg.op === "setup") {
     if (state.setupDone) {
       return { accepted: false, reason: "duplicate_setup" };
+    }
+    try {
+      await options.verifyWorkerAppWritable?.(msg.containerId);
+    } catch {
+      return { accepted: false, reason: "app_not_writable" };
     }
     state.setupDone = true;
     state.containerId = msg.containerId;
@@ -1445,6 +1453,10 @@ function _createSlotOuterControl(
     options.runOptions.revokeRelay?.();
     relayRef.active?.cutDelivery();
   };
+  const useLiveAppPreflight =
+    options.runOptions.verifyWorkerAppWritable === undefined &&
+    options.runOptions.executeSlot === undefined &&
+    options.runOptions.slotOptions?.driver === undefined;
   return _startOuterControlServer({
     slot: options.slot,
     instructionBytes: options.instructionBytes,
@@ -1461,6 +1473,9 @@ function _createSlotOuterControl(
         });
       }),
     revokeRelay,
+    verifyWorkerAppWritable:
+      options.runOptions.verifyWorkerAppWritable ??
+      (useLiveAppPreflight ? verifyWorkerAppWritable : undefined),
     installVerifierReplay:
       options.runOptions.installVerifierReplay ??
       _createDefaultReplayInstaller(options.outerDir),

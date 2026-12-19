@@ -34,12 +34,22 @@ PINNED_MODEL = "ollama/inkling-2-mini-128k"
 class _FakeEnvironment:
     """Minimal Harbor BaseEnvironment double exposing exec()."""
 
-    def __init__(self, container_id: str = "ctr-fake-1234") -> None:
+    def __init__(
+        self,
+        container_id: str = "ctr-fake-1234",
+        *,
+        fail_app_provision: bool = False,
+    ) -> None:
         self.container_id = container_id
+        self.fail_app_provision = fail_app_provision
         self.exec_calls: list[str] = []
+        self.exec_invocations: list[tuple[str, dict[str, object]]] = []
 
-    async def exec(self, command: str, **_kwargs: object) -> SimpleNamespace:
+    async def exec(self, command: str, **kwargs: object) -> SimpleNamespace:
         self.exec_calls.append(command)
+        self.exec_invocations.append((command, dict(kwargs)))
+        if "chown" in command and self.fail_app_provision:
+            return SimpleNamespace(return_code=1, stdout="", stderr="permission denied")
         return SimpleNamespace(return_code=0, stdout=f"{self.container_id}\n", stderr="")
 
 
@@ -424,6 +434,49 @@ class MagpieHarborAgentTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
         self.assertEqual(result.stdout, payload)
+
+    def test_setup_provisions_app_for_worker_uid_non_recursively_and_fails_closed(self) -> None:
+        server = _FakeHostControlServer(self.socket_path)
+        try:
+            agent = MagpieAgent(
+                logs_dir=self.logs_dir,
+                model_name=PINNED_MODEL,
+                arm="bare-pi",
+            )
+            env = _FakeEnvironment("ctr-app-perm-01")
+            asyncio.run(agent.setup(env))
+
+            self.assertEqual(len(env.exec_invocations), 2)
+            self.assertEqual(env.exec_invocations[0][0], "hostname")
+            provision_cmd, provision_kwargs = env.exec_invocations[1]
+            self.assertEqual(provision_kwargs.get("user"), "0")
+            self.assertIn("test -d /app", provision_cmd)
+            self.assertIn("test ! -L /app", provision_cmd)
+            self.assertIn("chown 10001:10001 /app", provision_cmd)
+            self.assertIn("chmod 0755 /app", provision_cmd)
+            self.assertNotIn("-R", provision_cmd)
+            self.assertNotIn("/tests", provision_cmd)
+            self.assertNotIn("/solution", provision_cmd)
+            self.assertEqual([req["op"] for req in server.requests], ["setup"])
+        finally:
+            server.close()
+
+        # Provisioning failure must raise MagpieDispatchError before contacting supervisor.
+        sock2 = self.root / "control-provision-fail.sock"
+        os.environ["MAGPIE_OUTER_CONTROL_SOCKET"] = str(sock2)
+        server2 = _FakeHostControlServer(sock2)
+        try:
+            agent2 = MagpieAgent(
+                logs_dir=self.logs_dir,
+                model_name=PINNED_MODEL,
+                arm="magpie-legacy",
+            )
+            failing_env = _FakeEnvironment("ctr-app-perm-fail", fail_app_provision=True)
+            with self.assertRaises(MagpieDispatchError):
+                asyncio.run(agent2.setup(failing_env))
+            self.assertEqual(server2.requests, [])
+        finally:
+            server2.close()
 
 
 if __name__ == "__main__":
