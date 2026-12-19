@@ -488,6 +488,16 @@ const EMPTY_SETS_SCHEMA = z.strictObject({
   personalInstructions: z.tuple([]),
 });
 
+/** Strict per-campaign source SHA-256 hashes (separate from immutable arm hashes). */
+export const CAMPAIGN_SOURCE_HASHES_SCHEMA = z.strictObject({
+  schedule: SHA256_SCHEMA,
+  calibration: SHA256_SCHEMA,
+  reducer: SHA256_SCHEMA,
+  evidenceSchemas: SHA256_SCHEMA,
+  reproductionTemplates: SHA256_SCHEMA,
+  adapter: SHA256_SCHEMA,
+});
+
 /** Strict version 1 `Campaign` schema (`campaign.json`). */
 export const CAMPAIGN_SCHEMA = z.strictObject({
   schemaVersion: z.literal(EVIDENCE_SCHEMA_VERSION),
@@ -505,6 +515,7 @@ export const CAMPAIGN_SCHEMA = z.strictObject({
     evidenceManifest: SHA256_SCHEMA,
     tooling: SHA256_SCHEMA,
   }),
+  sourceHashes: CAMPAIGN_SOURCE_HASHES_SCHEMA.optional(),
   machineClass: MACHINE_CLASS_SCHEMA,
   os: OS_SCHEMA,
   arch: ARCH_SCHEMA,

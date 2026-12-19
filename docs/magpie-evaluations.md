@@ -524,3 +524,40 @@ summaries solely from persisted sanitized evidence (`campaign.json`,
   explicitly marks outputs descriptive with no general advantage or leaderboard
   claim). `summarySha256` pins deterministic canonical JSON bytes across input
   row reorderings.
+
+## Durable campaign recovery and serial pair orchestration (D10)
+
+`scripts/magpie-eval/campaign/recovery.ts` and
+`scripts/magpie-eval/campaign/campaign.ts` coordinate Tasks 11 through 21 with
+durable pair recovery, fault retention, and machine-wide lock enforcement:
+
+- **Pre-dispatch recovery and pin verification (`recoverCampaign`,
+  `inspectAndRecoverCampaign`):** Verifies `L1` staging, checks the machine-wide
+  lock (`assertMachineLockClearOrOwned`) without auto-deleting stale or foreign
+  locks, validates `verifyBaseline`, `schedule.v1.json`, `calibration.v1.json`,
+  `cleanInputHashes`, optional `sourceHashes`, and every persisted attempt's
+  slot/budget/`configId` pins against the repository, cleans owned leftover
+  scratch under `<runtimeDir>/scratch` (refusing symlinks or unowned
+  directories and never removing retained evidence in `out`), and atomically
+  recovers any complete pair from two valid matching rows into
+  `<runtimeDir>/pair-markers.json`.
+- **No retry of scored failures; new attempt groups for invalid pairs:** Valid
+  completed pairs (including valid smoke losses) are never replayed. Any torn
+  pair (interrupted before arm 2) or faulted pair preserves its prior rows in
+  `attempts.jsonl` and records its invalid group in `pair-markers.json`; after
+  repair, rerunning executes both arms in canonical `pairOrder` (`AB` or `BA`)
+  under a brand-new `attemptGroup` with zero mixed-group pairs and zero best-of
+  selection.
+- **L3 smoke and L4 completion gates (`executePairs`):** Requires `L1` and
+  `L2` (`activeContext === 131072`, calibrated arm resources) before any slot,
+  and rechecks lock ownership and local Ollama residency (`ensureModelResidency`)
+  before each ordered slot. In `smoke`, validates and recomputes the first inner
+  pair (`inclusive-date-filter`) before permitting the first outer pair
+  (`constraints-scheduling`), and requires actual Harbor verifier execution
+  (`collected > 0`, numeric reward, native trial ID) before setting
+  `gates.L3 = "passed"`. `run` rejects execution until both smoke gates pass,
+  runs native `smevals report` before inner scratch cleanup, removes owned
+  scratch on errors and `SIGINT`/`SIGTERM`/`SIGHUP`, halts immediately on any
+  staging/transport/accounting/privacy/grading fault, and promotes
+  `gates.L4 = "passed"` only after confirming 11 valid pairs (8 inner, 3 outer,
+  16 inner and 6 outer rows) with zero missing slots.

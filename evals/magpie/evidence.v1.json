@@ -27,6 +27,7 @@
       "runId",
       "revision",
       "cleanInputHashes",
+      "sourceHashes",
       "machineClass",
       "os",
       "arch",
