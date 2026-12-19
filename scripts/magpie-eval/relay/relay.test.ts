@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { connect } from "node:net";
+import { createServer as createNetServer, connect } from "node:net";
 import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -12,8 +12,12 @@ import {
   EVAL_HOME_DIR,
 } from "../barePi/barePi.ts";
 import { probeLaunch } from "../launchProbe/launchProbe.ts";
-import { startLoopbackForwarder } from "./forwarder.ts";
-import { resolveLocalUpstream, startRelay } from "./relay.ts";
+import { parseForwarderArgs, startLoopbackForwarder } from "./forwarder.ts";
+import {
+  parseStrictUniqueJson,
+  resolveLocalUpstream,
+  startRelay,
+} from "./relay.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
@@ -661,5 +665,188 @@ describe("Ollama supervisor relay and loopback forwarder", () => {
       await groupRelay.close();
       await upstream.close();
     }
+  });
+
+  it("flushes backpressured SSE responses after upstream end without destroying downstream", async () => {
+    const slotDir = await mkdtemp(join(probeRoot, "slot-flush-"));
+    const socketPath = join(slotDir, "flush.sock");
+    const fullSse = `data: {"choices":[{"delta":{"content":"${"x".repeat(12 * 1024)}"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n`;
+    const upstream = await _startFakeUpstream((_req, _body, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(fullSse);
+    });
+    const relay = await startRelay({
+      upstream: upstream.url,
+      arm: "bare-pi",
+      socketPath,
+      begin: () => {},
+      observe: () => {},
+    });
+    try {
+      const reqBody = Buffer.from(JSON.stringify(validBareRequest), "utf8");
+      const received = await new Promise<string>((resolvePromise, reject) => {
+        const socket = connect({ path: socketPath });
+        const chunks: Buffer[] = [];
+        socket.on("connect", () => {
+          socket.write(
+            `POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${reqBody.byteLength}\r\nConnection: close\r\n\r\n`,
+          );
+          socket.write(reqBody);
+          socket.pause();
+          setTimeout(() => {
+            socket.resume();
+          }, 80);
+        });
+        socket.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        socket.on("end", () => {
+          resolvePromise(Buffer.concat(chunks).toString("utf8"));
+        });
+        socket.on("error", reject);
+      });
+      const bodyStart = received.indexOf("\r\n\r\n");
+      expect(bodyStart).toBeGreaterThan(0);
+      expect(received).toContain("[DONE]");
+      expect(received.length).toBeGreaterThan(fullSse.length);
+    } finally {
+      await relay.close();
+      await upstream.close();
+    }
+  });
+
+  it("does not throw ERR_HTTP_HEADERS_SENT or lock slot when upstream errors after headers sent", async () => {
+    let reqCount = 0;
+    let firstClientGotHead: (() => void) | undefined;
+    const firstClientGotHeadPromise = new Promise<void>((resolvePromise) => {
+      firstClientGotHead = resolvePromise;
+    });
+    const rawUpstream = createNetServer((socket) => {
+      reqCount += 1;
+      if (reqCount === 1) {
+        socket.once("data", () => {
+          socket.pause();
+          const firstChunk =
+            'data: {"choices":[{"delta":{"content":"a"}}]}\n\n';
+          const hexLen = Buffer.byteLength(firstChunk, "utf8").toString(16);
+          socket.write(
+            `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n${hexLen}\r\n${firstChunk}\r\n`,
+          );
+          void firstClientGotHeadPromise.then(() => {
+            socket.resetAndDestroy();
+          });
+        });
+        socket.on("error", () => {});
+        return;
+      }
+      socket.on("data", () => {});
+      const okBody =
+        'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1}}\n\ndata: [DONE]\n\n';
+      setTimeout(() => {
+        if (!socket.destroyed) {
+          socket.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(okBody, "utf8")}\r\nConnection: close\r\n\r\n${okBody}`,
+          );
+        }
+      }, 20);
+    });
+    await new Promise<void>((resolvePromise) => {
+      rawUpstream.listen(0, "127.0.0.1", () => {
+        resolvePromise();
+      });
+    });
+    const addr = rawUpstream.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address.");
+    }
+    const relay = await startRelay({
+      upstream: new URL(`http://127.0.0.1:${addr.port}`),
+      arm: "bare-pi",
+      begin: () => {},
+      observe: () => {},
+    });
+    try {
+      const largeReq = structuredClone(validBareRequest);
+      (largeReq["messages"] as Array<{ content: string }>)[1]!.content =
+        "A".repeat(2 * 1024 * 1024);
+      const largeBody = Buffer.from(JSON.stringify(largeReq), "utf8");
+      const port = Number(relay.url!.port);
+      await new Promise<void>((resolvePromise) => {
+        const client = connect({ host: "127.0.0.1", port });
+        client.on("connect", () => {
+          client.write(
+            `POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${largeBody.byteLength}\r\nConnection: close\r\n\r\n`,
+          );
+          client.write(largeBody);
+        });
+        client.once("data", () => {
+          firstClientGotHead?.();
+        });
+        client.on("close", () => {
+          resolvePromise();
+        });
+        client.on("error", () => {
+          resolvePromise();
+        });
+      });
+
+      // Serial chat slot must be unlocked so a subsequent request succeeds (never 409).
+      const secondRes = await fetch(
+        `${relay.url!.origin}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(validBareRequest),
+        },
+      );
+      expect(secondRes.status).toBe(200);
+      expect(await secondRes.text()).toContain("[DONE]");
+    } finally {
+      await relay.close();
+      await new Promise<void>((resolvePromise) => {
+        rawUpstream.close(() => {
+          resolvePromise();
+        });
+      });
+    }
+  });
+
+  it("parses flat 12,000-item JSON arrays and objects iteratively without stack overflow and rejects invalid forwarder ports", () => {
+    const flatArray = Array.from({ length: 12_000 }, (_unused, index) => {
+      return index;
+    });
+    const parsedArr = parseStrictUniqueJson(
+      Buffer.from(JSON.stringify(flatArray), "utf8"),
+    ) as number[];
+    expect(parsedArr).toHaveLength(12_000);
+    expect(parsedArr[11_999]).toBe(11_999);
+
+    const flatObj: Record<string, number> = {};
+    for (let index = 0; index < 12_000; index += 1) {
+      flatObj[`k${index}`] = index;
+    }
+    const parsedObj = parseStrictUniqueJson(
+      Buffer.from(JSON.stringify(flatObj), "utf8"),
+    ) as Record<string, number>;
+    expect(parsedObj["k11999"]).toBe(11_999);
+
+    const dupTail = `${JSON.stringify(flatObj).slice(0, -1)},"k0":99}`;
+    expect(() => {
+      parseStrictUniqueJson(Buffer.from(dupTail, "utf8"));
+    }).toThrow(/Duplicate JSON key/);
+
+    expect(() => {
+      parseForwarderArgs(["--socket", "/tmp/relay.sock", "--port", ""]);
+    }).toThrow();
+    expect(() => {
+      parseForwarderArgs(["--socket", "/tmp/relay.sock", "--port", "   "]);
+    }).toThrow();
+    expect(() => {
+      parseForwarderArgs(["--socket", "/tmp/relay.sock", "--port", "12abc"]);
+    }).toThrow();
+    expect(
+      parseForwarderArgs(["--socket", "/tmp/relay.sock", "--port", "0"])
+        .listenPort,
+    ).toBe(0);
   });
 });

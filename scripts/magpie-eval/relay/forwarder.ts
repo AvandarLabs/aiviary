@@ -201,10 +201,15 @@ export function parseForwarderArgs(
     strict: true,
     allowPositionals: false,
   });
-  const portValue =
-    parsed.values.port === undefined
-      ? DEFAULT_LISTEN_PORT
-      : Number(parsed.values.port);
+  let portValue: number = DEFAULT_LISTEN_PORT;
+  if (parsed.values.port !== undefined) {
+    if (!/^[0-9]+$/.test(parsed.values.port)) {
+      throw new Error(
+        `Forwarder --port must be an integer between 0 and 65535, got '${parsed.values.port}'.`,
+      );
+    }
+    portValue = Number(parsed.values.port);
+  }
   return FORWARDER_OPTIONS_SCHEMA.parse({
     socketPath: parsed.values.socket,
     listenHost: parsed.values.host ?? DEFAULT_LISTEN_HOST,

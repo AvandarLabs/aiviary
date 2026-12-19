@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -466,7 +466,7 @@ describe("ordered prompt and tool overhead calibration", () => {
 
   it("wires default calibrate(out) probe runner through startRelay and createMeter", async () => {
     const manifest = await loadCalibrationManifest(REPO_ROOT);
-    const tokenCounts = [20, 20, 20, 21, 20, 21, 25, 30, 30];
+    const tokenCounts = [20, 99, 20, 20, 21, 20, 21, 25, 30, 30];
     let upstreamIdx = 0;
     const upstream: Server = createServer(
       (req: IncomingMessage, res: ServerResponse) => {
@@ -525,6 +525,32 @@ describe("ordered prompt and tool overhead calibration", () => {
           });
           expect(res.status).toBe(200);
           await res.text();
+          // Emit a follow-up turn on step 0 to verify capturedBody preserves ONLY the initial request.
+          if (probe.label === "bare") {
+            const followUp = await fetch(
+              `${relayUrl.origin}/v1/chat/completions`,
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  model: "inkling-2-mini-128k",
+                  stream: true,
+                  stream_options: { include_usage: true },
+                  store: false,
+                  max_tokens: 4096,
+                  messages: [
+                    {
+                      role: "user",
+                      content:
+                        "Follow-up prompt must not overwrite initial body.",
+                    },
+                  ],
+                }),
+              },
+            );
+            expect(followUp.status).toBe(200);
+            await followUp.text();
+          }
           return {
             exitCode: 0,
             stdoutLines: [
@@ -536,13 +562,33 @@ describe("ordered prompt and tool overhead calibration", () => {
         },
       });
       expect(resources).toHaveLength(8);
-      expect(upstreamIdx).toBe(9);
+      expect(upstreamIdx).toBe(10);
       const deltas = resources.slice(1).map((r) => {
         return r.signedCalibrationDeltas.serverTokens.status === "observed"
           ? r.signedCalibrationDeltas.serverTokens.value
           : -999;
       });
       expect(deltas).toEqual([0, 0, 1, -1, 1, 4, 5]);
+
+      // Failing relay startup must not leak temporary magpie-cal-probe-* directories.
+      const beforeProbeDirs = new Set(
+        (await readdir(tmpdir())).filter((entry) => {
+          return entry.startsWith("magpie-cal-probe-");
+        }),
+      );
+      await expect(
+        calibrate(defaultOut, {
+          root: REPO_ROOT,
+          upstream: new URL("http://8.8.8.8:11434"),
+          l2Controls: _validL2Controls(),
+        }),
+      ).rejects.toThrow(/non-local/i);
+      const leakedProbeDirs = (await readdir(tmpdir())).filter((entry) => {
+        return (
+          entry.startsWith("magpie-cal-probe-") && !beforeProbeDirs.has(entry)
+        );
+      });
+      expect(leakedProbeDirs).toEqual([]);
     } finally {
       await new Promise<void>((resolvePromise) => {
         upstream.closeAllConnections();

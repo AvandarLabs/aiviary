@@ -170,6 +170,7 @@ export async function acquireMachineLock(
       { cause: error },
     );
   }
+  let wroteLock = false;
   try {
     const payload = `${JSON.stringify({
       pid: process.pid,
@@ -179,8 +180,12 @@ export async function acquireMachineLock(
     })}\n`;
     await handle.writeFile(payload, "utf8");
     await handle.sync();
+    wroteLock = true;
   } finally {
     await handle.close();
+    if (!wroteLock) {
+      await unlink(lockPath).catch(() => {});
+    }
   }
   let released = false;
   return {

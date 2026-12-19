@@ -1247,7 +1247,9 @@ function _runLocalProbeChild(options: {
     child.stdout.on("data", (chunk: Buffer) => {
       chunks.push(chunk);
     });
+    child.stderr.resume();
     child.once("error", reject);
+    child.stdin.on("error", () => {});
     child.stdin.end(Buffer.from(options.neutralInput, "utf8"));
     child.once("close", (code) => {
       const text = Buffer.concat(chunks).toString("utf8");
@@ -1512,31 +1514,48 @@ function _executeProbeAgainstRelay(
   });
 }
 
+/** Tears down relay and temporary probe workspace safely on exit or error. */
+async function _closeDefaultProbeResources(
+  relay: Awaited<ReturnType<typeof startRelay>> | undefined,
+  workspace: Readonly<LocalProbeWorkspace> | undefined,
+): Promise<void> {
+  if (relay !== undefined) {
+    await relay.close();
+  }
+  if (workspace !== undefined) {
+    await rm(workspace.probeDir, { recursive: true, force: true });
+  }
+}
+
 /** Executes one calibration probe against a dedicated `startRelay` + `createMeter`. */
 async function _runOneDefaultProbe(
   options: Readonly<RunOneDefaultProbeOptions>,
 ): Promise<CalibrationProbeObservation> {
   const { probe, manifest, root, upstream, execProbe } = options;
-  const workspace =
-    execProbe === undefined ? await _createProbeWorkspace() : undefined;
-  const meter = createMeter(probe.arm, {
-    packageDir: workspace?.packageDir,
-    cwd: workspace?.cwd,
-  });
-  let capturedBody: Uint8Array | undefined;
-  const relay = await _startCalibrationRelay({
-    probe,
-    manifest,
-    root,
-    upstream,
-    packageDir: workspace?.packageDir,
-    cwd: workspace?.cwd,
-    meter,
-    onCapturedBody: (body) => {
-      capturedBody = body;
-    },
-  });
+  let workspace: LocalProbeWorkspace | undefined;
+  let relay: Awaited<ReturnType<typeof startRelay>> | undefined;
   try {
+    workspace =
+      execProbe === undefined ? await _createProbeWorkspace() : undefined;
+    const meter = createMeter(probe.arm, {
+      packageDir: workspace?.packageDir,
+      cwd: workspace?.cwd,
+    });
+    let capturedBody: Uint8Array | undefined;
+    relay = await _startCalibrationRelay({
+      probe,
+      manifest,
+      root,
+      upstream,
+      packageDir: workspace?.packageDir,
+      cwd: workspace?.cwd,
+      meter,
+      onCapturedBody: (body) => {
+        if (capturedBody === undefined) {
+          capturedBody = body;
+        }
+      },
+    });
     const execResult = await _executeProbeAgainstRelay(
       options,
       workspace,
@@ -1550,10 +1569,7 @@ async function _runOneDefaultProbe(
       capturedBody,
     });
   } finally {
-    await relay.close();
-    if (workspace !== undefined) {
-      await rm(workspace.probeDir, { recursive: true, force: true });
-    }
+    await _closeDefaultProbeResources(relay, workspace);
   }
 }
 

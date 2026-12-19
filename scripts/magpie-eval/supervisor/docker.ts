@@ -303,6 +303,41 @@ export function buildAttachErrorWorkerKillArgv(
 }
 
 /**
+ * Builds the `docker exec -u 10001:10001` fallback kill argv for terminating
+ * worker PIDs from `cgroup.procs` when `cgroup.kill` is unavailable, avoiding
+ * `CAP_KILL` under `cap_drop: ["ALL"]`.
+ *
+ * @param containerId Target task container ID.
+ * @param pids Non-empty list of numeric container-side worker PIDs.
+ * @returns Direct `docker` argv array (no host shell).
+ */
+export function buildCgroupFallbackWorkerKillArgv(
+  containerId: string,
+  pids: readonly string[],
+): string[] {
+  _assertValidContainerId(containerId);
+  if (
+    pids.length === 0 ||
+    pids.some((pid) => {
+      return !/^[0-9]+$/.test(pid);
+    })
+  ) {
+    throw new Error("Fallback cgroup kill requires non-empty numeric PIDs.");
+  }
+  return [
+    "exec",
+    "-u",
+    WORKER_UID_GID,
+    containerId,
+    "sh",
+    "-c",
+    'for p in "$@"; do kill -9 "$p" 2>/dev/null || true; done',
+    "magpie-cgroup-fallback-kill",
+    ...pids,
+  ];
+}
+
+/**
  * Builds the `docker exec -u 0` argv to unlink a root-owned per-exec gate FIFO
  * inside the container if cgroup attachment fails.
  *
@@ -410,6 +445,9 @@ export async function loadRuntimeCompose(
   const stats = await lstat(composePath);
   if (stats.isSymbolicLink() || !stats.isFile()) {
     throw new Error("runtime/compose.yaml must be a regular non-symlink file.");
+  }
+  if ((await realpath(composePath)) !== composePath) {
+    throw new Error("runtime/compose.yaml must not traverse symlinks.");
   }
   const parsed = RUNTIME_COMPOSE_SCHEMA.parse(
     parseYaml(await readFile(composePath, "utf8")),
@@ -623,12 +661,12 @@ function _attachWorkerCgroupGate(options: {
   });
 }
 
-interface CleanupFailedGateAttachOptions {
+type CleanupFailedGateAttachOptions = {
   containerId: string;
   pid: string;
   gateFifoPath: string;
   killLocalChild: () => void;
-}
+};
 
 /** Kills a gated worker as UID 10001 and unlinks its root-owned gate FIFO. */
 function _cleanupFailedGateAttach(
@@ -648,6 +686,20 @@ function _cleanupFailedGateAttach(
     ),
   ]).finally(() => {
     options.killLocalChild();
+  });
+}
+
+/** Awaits exit or spawn error of a child process and flushes buffered stdout. */
+function _awaitWorkerChildExit(
+  child: ReturnType<typeof spawn>,
+  flushStdout: () => void,
+): Promise<{ exitCode: number | null; signal: WorkerExitSignal | null }> {
+  return new Promise((resolvePromise, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      flushStdout();
+      resolvePromise({ exitCode: code, signal: _normalizeSignal(signal) });
+    });
   });
 }
 
@@ -688,14 +740,9 @@ function _spawnGatedWorkerProcess(
       });
     },
   });
+  child.stdin.on("error", () => {});
   child.stdin.end(Buffer.from(options.input));
-  return new Promise((resolvePromise, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) => {
-      flushStdout();
-      resolvePromise({ exitCode: code, signal: _normalizeSignal(signal) });
-    });
-  });
+  return _awaitWorkerChildExit(child, flushStdout);
 }
 
 /** Spawns the unprivileged worker gated on root-owned cgroup placement. */
@@ -757,13 +804,24 @@ async function _killLiveCgroup(
 ): Promise<KillCgroupResult> {
   _assertValidCgroupName(cgroupName);
   const cgroupPath = `/sys/fs/cgroup/${cgroupName}`;
-  await _execDockerControl(containerId, [
+  const output = await _execDockerControl(containerId, [
     "sh",
     "-c",
-    'if [ -w "$1/cgroup.kill" ]; then printf "1\\n" > "$1/cgroup.kill"; else for p in $(cat "$1/cgroup.procs"); do kill -9 "$p" 2>/dev/null || true; done; fi',
+    'if [ -w "$1/cgroup.kill" ]; then printf "1\\n" > "$1/cgroup.kill"; else printf "__MAGPIE_FALLBACK_KILL__\\n"; cat "$1/cgroup.procs" 2>/dev/null || true; fi',
     "magpie-kill",
     cgroupPath,
   ]);
+  if (output.startsWith("__MAGPIE_FALLBACK_KILL__")) {
+    const pids = output.split(/\s+/).filter((token) => {
+      return /^[0-9]+$/.test(token);
+    });
+    if (pids.length > 0) {
+      await execFileAsync(
+        "docker",
+        buildCgroupFallbackWorkerKillArgv(containerId, pids),
+      ).catch(() => {});
+    }
+  }
   const confirmed = await _pollCgroupEmpty(
     containerId,
     cgroupPath,

@@ -333,33 +333,33 @@ function _scanJsonString(
   return { value: parsed, nextIndex: JSON_STRING_RE.lastIndex };
 }
 
-/** Recursively scans a JSON array and rejects syntax errors or deep nesting. */
+/** Iteratively scans a JSON array and rejects syntax errors or deep nesting. */
 function _scanJsonArray(text: string, index: number, depth: number): number {
-  const start = _skipWs(text, index + 1);
-  if (text[start] === "]") {
-    return start + 1;
+  let pos = _skipWs(text, index + 1);
+  if (text[pos] === "]") {
+    return pos + 1;
   }
-  const scanItem = (pos: number): number => {
-    const afterValue = _skipWs(text, _scanJsonValue(text, pos, depth + 1));
-    if (text[afterValue] === ",") {
-      return scanItem(_skipWs(text, afterValue + 1));
+  while (true) {
+    pos = _skipWs(text, _scanJsonValue(text, pos, depth + 1));
+    if (text[pos] === ",") {
+      pos = _skipWs(text, pos + 1);
+      continue;
     }
-    if (text[afterValue] === "]") {
-      return afterValue + 1;
+    if (text[pos] === "]") {
+      return pos + 1;
     }
     throw new Error("Malformed JSON array in request body.");
-  };
-  return scanItem(start);
+  }
 }
 
-/** Recursively scans a JSON object and rejects any duplicate key. */
+/** Iteratively scans a JSON object and rejects any duplicate key. */
 function _scanJsonObject(text: string, index: number, depth: number): number {
   const seenKeys = new Set<string>();
-  const start = _skipWs(text, index + 1);
-  if (text[start] === "}") {
-    return start + 1;
+  let pos = _skipWs(text, index + 1);
+  if (text[pos] === "}") {
+    return pos + 1;
   }
-  const scanEntry = (pos: number): number => {
+  while (true) {
     if (text[pos] !== '"') {
       throw new Error("Expected JSON object key.");
     }
@@ -372,19 +372,19 @@ function _scanJsonObject(text: string, index: number, depth: number): number {
     if (text[colonPos] !== ":") {
       throw new Error("Expected ':' after JSON object key.");
     }
-    const afterVal = _skipWs(
+    pos = _skipWs(
       text,
       _scanJsonValue(text, _skipWs(text, colonPos + 1), depth + 1),
     );
-    if (text[afterVal] === ",") {
-      return scanEntry(_skipWs(text, afterVal + 1));
+    if (text[pos] === ",") {
+      pos = _skipWs(text, pos + 1);
+      continue;
     }
-    if (text[afterVal] === "}") {
-      return afterVal + 1;
+    if (text[pos] === "}") {
+      return pos + 1;
     }
     throw new Error("Malformed JSON object in request body.");
-  };
-  return scanEntry(start);
+  }
 }
 
 /** Dispatches a single JSON value scan with depth limit enforcement. */
@@ -434,6 +434,10 @@ function _sendJsonError(
   code: string,
 ): void {
   if (res.destroyed || res.writableEnded) {
+    return;
+  }
+  if (res.headersSent) {
+    res.destroy();
     return;
   }
   const payload = Buffer.from(JSON.stringify({ error: code }), "utf8");
@@ -657,8 +661,7 @@ type FinishChatSummary = {
   error: boolean;
 };
 
-/** Attaches upstream `end`, `error`, and `close` handlers for one chat stream. */
-function _attachUpstreamEndHandlers(options: {
+type AttachUpstreamHandlersOptions = {
   state: RelayState;
   statusCode: number;
   upstreamRes: IncomingMessage;
@@ -667,59 +670,61 @@ function _attachUpstreamEndHandlers(options: {
   wasInterrupted: () => boolean;
   onDrain: () => void;
   onFinished: (summary: Readonly<FinishChatSummary>) => void;
-}): void {
-  const {
-    state,
-    statusCode,
-    upstreamRes,
-    res,
-    isDownstreamOpen,
-    wasInterrupted,
-    onDrain,
-    onFinished,
-  } = options;
-  upstreamRes.on("end", () => {
-    res.off("drain", onDrain);
-    if (isDownstreamOpen() && !state.deliveryCut && !res.destroyed) {
-      res.end();
-    }
-    onFinished({
-      statusCode,
-      interrupted: wasInterrupted(),
-      endedCleanly: true,
-      drainTimedOut: false,
-      error: false,
-    });
-  });
+};
+
+type AttachUpstreamStreamOptions = AttachUpstreamHandlersOptions & {
+  requestOrdinal: number;
+};
+
+/** Attaches upstream `end`, `error`, and `close` handlers for one chat stream. */
+function _attachUpstreamEndHandlers(
+  options: Readonly<AttachUpstreamHandlersOptions>,
+): void {
+  let ended = false;
   const onFailure = (): void => {
-    res.off("drain", onDrain);
-    if (isDownstreamOpen() && !res.destroyed) {
-      res.destroy();
+    if (ended) {
+      return;
     }
-    onFinished({
-      statusCode,
-      interrupted: wasInterrupted(),
+    options.res.off("drain", options.onDrain);
+    if (options.isDownstreamOpen() && !options.res.destroyed) {
+      options.res.destroy();
+    }
+    options.onFinished({
+      statusCode: options.statusCode,
+      interrupted: options.wasInterrupted(),
       endedCleanly: false,
       drainTimedOut: false,
       error: true,
     });
   };
-  upstreamRes.on("error", onFailure);
-  upstreamRes.on("close", onFailure);
+  options.upstreamRes.on("end", () => {
+    ended = true;
+    options.upstreamRes.off("close", onFailure);
+    options.upstreamRes.off("error", onFailure);
+    options.res.off("drain", options.onDrain);
+    if (
+      options.isDownstreamOpen() &&
+      !options.state.deliveryCut &&
+      !options.res.destroyed
+    ) {
+      options.res.end();
+    }
+    options.onFinished({
+      statusCode: options.statusCode,
+      interrupted: options.wasInterrupted(),
+      endedCleanly: true,
+      drainTimedOut: false,
+      error: false,
+    });
+  });
+  options.upstreamRes.on("error", onFailure);
+  options.upstreamRes.on("close", onFailure);
 }
 
 /** Attaches upstream chunk and completion handlers with backpressure and cutoff. */
-function _attachUpstreamStream(options: {
-  state: RelayState;
-  requestOrdinal: number;
-  statusCode: number;
-  upstreamRes: IncomingMessage;
-  res: ServerResponse;
-  isDownstreamOpen: () => boolean;
-  wasInterrupted: () => boolean;
-  onDrain: () => void;
-  onFinished: (summary: Readonly<FinishChatSummary>) => void;
-}): void {
+function _attachUpstreamStream(
+  options: Readonly<AttachUpstreamStreamOptions>,
+): void {
   const { state, requestOrdinal, upstreamRes, res, isDownstreamOpen, onDrain } =
     options;
   upstreamRes.on("data", (chunk: Buffer) => {
@@ -735,27 +740,34 @@ function _attachUpstreamStream(options: {
   _attachUpstreamEndHandlers(options);
 }
 
-/** Pipes one upstream chat response to `observe` and (until cut) to `res`. */
-function _pipeChatResponse(
+/** Rejects a 3xx upstream redirect response without following it. */
+function _rejectUpstreamRedirect(
+  upstreamRes: IncomingMessage,
+  res: ServerResponse,
+  onFinished: (summary: Readonly<FinishChatSummary>) => void,
+): void {
+  upstreamRes.destroy();
+  _sendJsonError(res, 502, "upstream_redirect_denied");
+  onFinished({
+    statusCode: 502,
+    interrupted: false,
+    endedCleanly: false,
+    drainTimedOut: false,
+    error: true,
+  });
+}
+
+/** Binds downstream close/error/cut listeners and returns backpressure helpers. */
+function _bindDownstreamLifecycle(
   state: RelayState,
   upstreamRes: IncomingMessage,
   res: ServerResponse,
   chat: ActiveChatState,
-  onFinished: (summary: Readonly<FinishChatSummary>) => void,
-): void {
-  const status = upstreamRes.statusCode ?? 502;
-  if (status >= 300 && status < 400) {
-    upstreamRes.destroy();
-    _sendJsonError(res, 502, "upstream_redirect_denied");
-    onFinished({
-      statusCode: 502,
-      interrupted: false,
-      endedCleanly: false,
-      drainTimedOut: false,
-      error: true,
-    });
-    return;
-  }
+): {
+  onDrain: () => void;
+  isDownstreamOpen: () => boolean;
+  wasInterrupted: () => boolean;
+} {
   let downstreamOpen = !state.deliveryCut && !res.destroyed;
   let interrupted = state.deliveryCut || res.destroyed;
   const onDrain = (): void => {
@@ -776,7 +788,32 @@ function _pipeChatResponse(
   chat.onCut = detachDownstream;
   res.once("close", detachDownstream);
   res.once("error", detachDownstream);
-  if (downstreamOpen) {
+  return {
+    onDrain,
+    isDownstreamOpen: () => {
+      return downstreamOpen;
+    },
+    wasInterrupted: () => {
+      return interrupted || state.deliveryCut;
+    },
+  };
+}
+
+/** Pipes one upstream chat response to `observe` and (until cut) to `res`. */
+function _pipeChatResponse(
+  state: RelayState,
+  upstreamRes: IncomingMessage,
+  res: ServerResponse,
+  chat: ActiveChatState,
+  onFinished: (summary: Readonly<FinishChatSummary>) => void,
+): void {
+  const status = upstreamRes.statusCode ?? 502;
+  if (status >= 300 && status < 400) {
+    _rejectUpstreamRedirect(upstreamRes, res, onFinished);
+    return;
+  }
+  const lifecycle = _bindDownstreamLifecycle(state, upstreamRes, res, chat);
+  if (lifecycle.isDownstreamOpen()) {
     _writeDownstreamHead(upstreamRes, res, status);
   }
   _attachUpstreamStream({
@@ -785,13 +822,9 @@ function _pipeChatResponse(
     statusCode: status,
     upstreamRes,
     res,
-    isDownstreamOpen: () => {
-      return downstreamOpen;
-    },
-    wasInterrupted: () => {
-      return interrupted || state.deliveryCut;
-    },
-    onDrain,
+    isDownstreamOpen: lifecycle.isDownstreamOpen,
+    wasInterrupted: lifecycle.wasInterrupted,
+    onDrain: lifecycle.onDrain,
     onFinished,
   });
 }
@@ -841,13 +874,44 @@ function _completeChatSlot(
   });
 }
 
-/** Forwards verified original chat bytes to the pinned upstream and tracks drain. */
-function _forwardChatRequest(
+type CreateActiveChatOptions = {
+  requestOrdinal: number;
+  upstreamReq: ClientRequest;
+  donePromise: Promise<void>;
+  finish: (summary: Readonly<FinishChatSummary>) => void;
+};
+
+/** Constructs the mutable active-chat tracking record for one in-flight call. */
+function _createActiveChatState(
+  options: Readonly<CreateActiveChatOptions>,
+): ActiveChatState {
+  const chat: ActiveChatState = {
+    requestOrdinal: options.requestOrdinal,
+    upstreamReq: options.upstreamReq,
+    upstreamRes: undefined,
+    donePromise: options.donePromise,
+    onCut: () => {},
+    onDrainTimeout: () => {
+      options.finish({
+        statusCode: chat.upstreamRes?.statusCode ?? 0,
+        interrupted: true,
+        endedCleanly: false,
+        drainTimedOut: true,
+        error: true,
+      });
+    },
+  };
+  return chat;
+}
+
+/** Creates a single-fire chat completion callback paired with its drain promise. */
+function _createChatSettlement(
   state: RelayState,
   requestOrdinal: number,
-  rawBody: Buffer,
-  res: ServerResponse,
-): void {
+): {
+  donePromise: Promise<void>;
+  finish: (summary: Readonly<FinishChatSummary>) => void;
+} {
   let resolveDone: (() => void) | undefined;
   let settled = false;
   const donePromise = new Promise<void>((resolvePromise) => {
@@ -861,26 +925,27 @@ function _forwardChatRequest(
     _completeChatSlot(state, requestOrdinal, summary);
     resolveDone?.();
   };
+  return { donePromise, finish };
+}
+
+/** Forwards verified original chat bytes to the pinned upstream and tracks drain. */
+function _forwardChatRequest(
+  state: RelayState,
+  requestOrdinal: number,
+  rawBody: Buffer,
+  res: ServerResponse,
+): void {
+  const { donePromise, finish } = _createChatSettlement(state, requestOrdinal);
   const upstreamReq = _openUpstreamChatRequest(
     state.pinned,
     rawBody.byteLength,
   );
-  const chat: ActiveChatState = {
+  const chat = _createActiveChatState({
     requestOrdinal,
     upstreamReq,
-    upstreamRes: undefined,
     donePromise,
-    onCut: () => {},
-    onDrainTimeout: () => {
-      finish({
-        statusCode: chat.upstreamRes?.statusCode ?? 0,
-        interrupted: true,
-        endedCleanly: false,
-        drainTimedOut: true,
-        error: true,
-      });
-    },
-  };
+    finish,
+  });
   state.activeChat = chat;
   upstreamReq.on("response", (upstreamRes) => {
     chat.upstreamRes = upstreamRes;
@@ -1116,23 +1181,13 @@ async function _drainActiveChat(state: RelayState): Promise<void> {
   }
 }
 
-/**
- * Starts the supervised Ollama relay pinned to a verified local upstream.
- * Exposes only filtered `GET /api/tags` and strictly validated serial
- * `POST /v1/chat/completions`, preserving exact forwarded bytes and supporting
- * independent delivery cutoff (`cutDelivery`) and upstream measurement drain.
- *
- * @param options Upstream URL, arm identity, request/chunk callbacks, and socket options.
- * @returns Running `Relay` control handle.
- */
-export async function startRelay(
+/** Creates the initial mutable `RelayState` for a bound relay server. */
+function _createInitialRelayState(
+  pinned: Readonly<PinnedLocalUpstream>,
   options: Readonly<StartRelayOptions>,
-): Promise<Relay> {
-  const pinned = await resolveLocalUpstream(options.upstream, {
-    lookup: options.lookup,
-  });
-  const server = createServer();
-  const state: RelayState = {
+  server: Server,
+): RelayState {
+  return {
     pinned,
     options,
     server,
@@ -1146,27 +1201,15 @@ export async function startRelay(
     closed: false,
     revokePromise: undefined,
   };
-  server.on("connection", (socket) => {
-    state.clientSockets.add(socket);
-    socket.once("close", () => {
-      state.clientSockets.delete(socket);
-    });
-  });
-  server.on("request", (req, res) => {
-    void _handleIncomingRequest(state, req, res).catch(() => {
-      _sendJsonError(res, 500, "relay_internal_error");
-    });
-  });
-  const url = await _listenRelayServer(
-    server,
-    options.socketPath,
-    options.socketMode,
-  );
+}
+
+/** Builds the public `Relay` control handle backed by `state`. */
+function _createRelayHandle(state: RelayState, url: URL | undefined): Relay {
   return {
     url,
-    socketPath: options.socketPath,
-    upstreamHost: pinned.address,
-    upstreamPort: pinned.port,
+    socketPath: state.options.socketPath,
+    upstreamHost: state.pinned.address,
+    upstreamPort: state.pinned.port,
     cutDelivery: () => {
       _cutRelayDelivery(state);
     },
@@ -1184,4 +1227,40 @@ export async function startRelay(
       return state.deliveryCut;
     },
   };
+}
+
+/**
+ * Starts the supervised Ollama relay pinned to a verified local upstream.
+ * Exposes only filtered `GET /api/tags` and strictly validated serial
+ * `POST /v1/chat/completions`, preserving exact forwarded bytes and supporting
+ * independent delivery cutoff (`cutDelivery`) and upstream measurement drain.
+ *
+ * @param options Upstream URL, arm identity, request/chunk callbacks, and socket options.
+ * @returns Running `Relay` control handle.
+ */
+export async function startRelay(
+  options: Readonly<StartRelayOptions>,
+): Promise<Relay> {
+  const pinned = await resolveLocalUpstream(options.upstream, {
+    lookup: options.lookup,
+  });
+  const server = createServer();
+  const state = _createInitialRelayState(pinned, options, server);
+  server.on("connection", (socket) => {
+    state.clientSockets.add(socket);
+    socket.once("close", () => {
+      state.clientSockets.delete(socket);
+    });
+  });
+  server.on("request", (req, res) => {
+    void _handleIncomingRequest(state, req, res).catch(() => {
+      _sendJsonError(res, 500, "relay_internal_error");
+    });
+  });
+  const url = await _listenRelayServer(
+    server,
+    options.socketPath,
+    options.socketMode,
+  );
+  return _createRelayHandle(state, url);
 }

@@ -228,26 +228,11 @@ function _measureTaskBytes(request: unknown): number {
   return Buffer.byteLength(canonicalizeJson(userMessage.content), "utf8");
 }
 
-/**
- * Extracts content-free initial-request measurements (hashes, byte counts,
- * defaults, omissions, and task bytes) without retaining any prompt text.
- *
- * @param body Raw UTF-8 JSON bytes of the first chat-completion request.
- * @param options Optional arm and declared path substitutions.
- * @returns Validated `InitialInput` summary.
- */
-export function measureInitial(
-  body: Uint8Array,
-  options: Readonly<MeasureInitialOptions> = {},
+/** Assembles the content-free `InitialInput` summary from a wire fingerprint. */
+function _assembleInitialInput(
+  wire: ReturnType<typeof extractWireFingerprint>,
+  parsed: unknown,
 ): InitialInput {
-  const parsed = parseStrictUniqueJson(body);
-  const arm = options.arm ?? "bare-pi";
-  const wire = extractWireFingerprint({
-    arm,
-    request: parsed,
-    packageDir: options.packageDir,
-    cwd: options.cwd,
-  });
   const toolFingerprints = wire.tools.map((tool) => {
     return {
       name: TOOL_NAME_SCHEMA.parse(tool.name),
@@ -261,7 +246,6 @@ export function measureInitial(
   const addendumSection = wire.systemPrompt.sections.find((sec) => {
     return sec.name === ("addendum" as PromptSectionName);
   });
-  const addendumBytes = addendumSection?.bytes ?? 0;
   const rawRecord = parsed as Record<string, unknown>;
   const omittedRequestFields = OMITTED_REQUEST_FIELDS.filter((field) => {
     return !Object.prototype.hasOwnProperty.call(rawRecord, field);
@@ -276,7 +260,7 @@ export function measureInitial(
     resourceByteCounts: {
       systemPromptBytes: wire.systemPrompt.bytes,
       toolsTotalBytes,
-      addendumBytes,
+      addendumBytes: addendumSection?.bytes ?? 0,
       totalBytes: wire.systemPrompt.bytes + toolsTotalBytes,
     },
     effectiveRequestDefaults: {
@@ -289,6 +273,28 @@ export function measureInitial(
     omittedRequestFields,
     taskBytes: _measureTaskBytes(parsed),
   };
+}
+
+/**
+ * Extracts content-free initial-request measurements (hashes, byte counts,
+ * defaults, omissions, and task bytes) without retaining any prompt text.
+ *
+ * @param body Raw UTF-8 JSON bytes of the first chat-completion request.
+ * @param options Optional arm and declared path substitutions.
+ * @returns Validated `InitialInput` summary.
+ */
+export function measureInitial(
+  body: Uint8Array,
+  options: Readonly<MeasureInitialOptions> = {},
+): InitialInput {
+  const parsed = parseStrictUniqueJson(body);
+  const wire = extractWireFingerprint({
+    arm: options.arm ?? "bare-pi",
+    request: parsed,
+    packageDir: options.packageDir,
+    cwd: options.cwd,
+  });
+  return _assembleInitialInput(wire, parsed);
 }
 
 /** Extracts final upstream usage integers from one parsed SSE/JSON object. */
@@ -805,11 +811,7 @@ type TokenAccountingSummary = {
   anyDrainFailed: boolean;
 };
 
-/** Reconciles one upstream request's usage with an optional aligned pi usage. */
-function _reconcileSingleRequest(
-  upstream: Readonly<UpstreamUsageRecord>,
-  piUsage: Readonly<PiUsageRecord> | undefined,
-):
+type ReconciledRequestResult =
   | {
       ok: true;
       promptTotal: number;
@@ -818,7 +820,40 @@ function _reconcileSingleRequest(
       cacheWrite: number;
       output: number;
     }
-  | { ok: false } {
+  | { ok: false };
+
+/** Returns true iff a pi assistant usage record matches authoritative upstream counts. */
+function _matchesPiUsage(
+  upstream: Readonly<UpstreamUsageRecord>,
+  piUsage: Readonly<PiUsageRecord>,
+): boolean {
+  const piPromptTotal = piUsage.input + piUsage.cacheRead + piUsage.cacheWrite;
+  if (
+    piPromptTotal !== upstream.promptTokens ||
+    piUsage.output !== upstream.completionTokens
+  ) {
+    return false;
+  }
+  if (
+    upstream.cachedTokens !== undefined &&
+    upstream.cachedTokens !== piUsage.cacheRead
+  ) {
+    return false;
+  }
+  if (
+    upstream.cacheWriteTokens !== undefined &&
+    upstream.cacheWriteTokens !== piUsage.cacheWrite
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Reconciles one upstream request's usage with an optional aligned pi usage. */
+function _reconcileSingleRequest(
+  upstream: Readonly<UpstreamUsageRecord>,
+  piUsage: Readonly<PiUsageRecord> | undefined,
+): ReconciledRequestResult {
   const upCached = upstream.cachedTokens ?? 0;
   const upWrite = upstream.cacheWriteTokens ?? 0;
   if (upCached + upWrite > upstream.promptTokens) {
@@ -834,23 +869,7 @@ function _reconcileSingleRequest(
       output: upstream.completionTokens,
     };
   }
-  const piPromptTotal = piUsage.input + piUsage.cacheRead + piUsage.cacheWrite;
-  if (
-    piPromptTotal !== upstream.promptTokens ||
-    piUsage.output !== upstream.completionTokens
-  ) {
-    return { ok: false };
-  }
-  if (
-    upstream.cachedTokens !== undefined &&
-    upstream.cachedTokens !== piUsage.cacheRead
-  ) {
-    return { ok: false };
-  }
-  if (
-    upstream.cacheWriteTokens !== undefined &&
-    upstream.cacheWriteTokens !== piUsage.cacheWrite
-  ) {
+  if (!_matchesPiUsage(upstream, piUsage)) {
     return { ok: false };
   }
   return {
@@ -1272,36 +1291,39 @@ function _handleRelayEnd(
   target.closed = true;
 }
 
-/**
- * Creates a per-slot authoritative usage and event accounting meter for `arm`.
- * Reconciles relay SSE final usage frames (including compaction and drained
- * tails) against pi JSONL events without retaining raw prompt/reply content.
- *
- * @param arm Target evaluation arm (`"bare-pi"` or `"magpie-legacy"`).
- * @param options Optional path substitution overrides for initial fingerprinting.
- * @returns Stateful `Meter` instance.
- */
-export function createMeter(
-  arm: Arm,
-  options: Readonly<MeasureInitialOptions> = {},
-): Meter {
-  const state = _createInitialState(arm, options);
+/** Feeds one raw chunk from `observe(chunk)` into the active tracked request. */
+function _observeRawChunk(state: MeterState, chunk: Uint8Array): void {
+  const active = state.activeRequest;
+  if (active === undefined) {
+    return;
+  }
+  state.lastObserveChunkRef = chunk;
+  state.lastObserveDelivered = !state.deliveryCut;
+  if (!state.deliveryCut) {
+    state.deliveredBytes += chunk.byteLength;
+  }
+  _feedRequestBytes(active, chunk, false);
+}
+
+/** Builds the relay-facing callback methods for a `Meter` instance. */
+function _createMeterRelayMethods(
+  state: MeterState,
+): Pick<
+  Meter,
+  | "begin"
+  | "observe"
+  | "onRequestStart"
+  | "onRequestBytes"
+  | "onRequestEnd"
+  | "markDeliveryCut"
+> {
   return {
     begin: (body) => {
       state.lastBeginBodyRef = body;
       _startTrackedRequest(state, body);
     },
     observe: (chunk) => {
-      const active = state.activeRequest;
-      if (active === undefined) {
-        return;
-      }
-      state.lastObserveChunkRef = chunk;
-      state.lastObserveDelivered = !state.deliveryCut;
-      if (!state.deliveryCut) {
-        state.deliveredBytes += chunk.byteLength;
-      }
-      _feedRequestBytes(active, chunk, false);
+      _observeRawChunk(state, chunk);
     },
     onRequestStart: (event) => {
       _handleRelayStart(state, event);
@@ -1315,6 +1337,22 @@ export function createMeter(
     markDeliveryCut: () => {
       state.deliveryCut = true;
     },
+  };
+}
+
+/** Builds the pi-event and finalization methods for a `Meter` instance. */
+function _createMeterLifecycleMethods(
+  state: MeterState,
+): Pick<
+  Meter,
+  | "event"
+  | "recordProcessExit"
+  | "initial"
+  | "finish"
+  | "isComplete"
+  | "getFailureReasons"
+> {
+  return {
     event: (line) => {
       _consumePiEventLine(state, line);
     },
@@ -1337,5 +1375,25 @@ export function createMeter(
       _finalizeExecution(state);
       return [...state.lastFailureReasons];
     },
+  };
+}
+
+/**
+ * Creates a per-slot authoritative usage and event accounting meter for `arm`.
+ * Reconciles relay SSE final usage frames (including compaction and drained
+ * tails) against pi JSONL events without retaining raw prompt/reply content.
+ *
+ * @param arm Target evaluation arm (`"bare-pi"` or `"magpie-legacy"`).
+ * @param options Optional path substitution overrides for initial fingerprinting.
+ * @returns Stateful `Meter` instance.
+ */
+export function createMeter(
+  arm: Arm,
+  options: Readonly<MeasureInitialOptions> = {},
+): Meter {
+  const state = _createInitialState(arm, options);
+  return {
+    ..._createMeterRelayMethods(state),
+    ..._createMeterLifecycleMethods(state),
   };
 }

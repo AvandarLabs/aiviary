@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,7 @@ import {
   assertContainerIsolation,
   buildAttachErrorFifoCleanupArgv,
   buildAttachErrorWorkerKillArgv,
+  buildCgroupFallbackWorkerKillArgv,
   buildDockerControlArgv,
   buildGateFifoCreateArgs,
   buildWorkerExecArgv,
@@ -806,6 +807,34 @@ describe("slot supervisor, deadline freeze, and container isolation", () => {
     expect(unlinkArgv.join(" ")).toContain('rm -f "$1"');
     expect(unlinkArgv).toContain("/tmp/magpie-gates/gate-abc");
     expect(unlinkArgv.join(" ")).not.toContain("kill");
+
+    const fallbackKillArgv = buildCgroupFallbackWorkerKillArgv("container-1", [
+      "101",
+      "202",
+    ]);
+    expect(fallbackKillArgv.slice(0, 4)).toEqual([
+      "exec",
+      "-u",
+      WORKER_UID_GID,
+      "container-1",
+    ]);
+    expect(fallbackKillArgv.join(" ")).toContain('kill -9 "$p"');
+    expect(fallbackKillArgv).toContain("101");
+    expect(fallbackKillArgv).toContain("202");
+    expect(() => {
+      buildCgroupFallbackWorkerKillArgv("container-1", []);
+    }).toThrow();
+    expect(() => {
+      buildCgroupFallbackWorkerKillArgv("container-1", ["101;bad"]);
+    }).toThrow();
+
+    const badRepoRoot = await mkdtemp(join(tempRoot, "symlink-compose-"));
+    await mkdir(join(badRepoRoot, "evals", "magpie"), { recursive: true });
+    await symlink(
+      join(REPO_ROOT, "evals", "magpie", "runtime"),
+      join(badRepoRoot, "evals", "magpie", "runtime"),
+    );
+    await expect(loadRuntimeCompose(badRepoRoot)).rejects.toThrow(/symlink/i);
 
     const workerArgv = buildWorkerExecArgv({
       containerId: "container-1",
