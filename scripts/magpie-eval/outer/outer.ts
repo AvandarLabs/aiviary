@@ -832,18 +832,38 @@ type PytestCollectionHeader = {
   selected?: number;
 };
 
+type LocatedPytestSession = {
+  prefix: string;
+  summary?: RegExpExecArray;
+  hasPriorSession: boolean;
+};
+
 type PytestSessionParseResult = {
   counts?: VerifierTestCounts;
   expectedSelected?: number;
+  hasPriorSession: boolean;
   conflict: boolean;
 };
 
-/** Locates the final pytest session (splitting at the last start/collection boundary). */
-function _locateFinalPytestSession(text: string): {
-  prefix: string;
-  summary?: RegExpExecArray;
-} {
-  const lastBanner = [...text.matchAll(PYTEST_SESSION_START_RE)].at(-1);
+/** Returns true iff text preceding the final banner shows an earlier session. */
+function _hasPriorPytestSessionMarker(beforeText: string): boolean {
+  if (beforeText === "") {
+    return false;
+  }
+  return (
+    [...beforeText.matchAll(PYTEST_SUMMARY_LINE_RE)].length > 0 ||
+    [...beforeText.matchAll(PYTEST_COLLECTED_LINE_RE)].length > 0
+  );
+}
+
+/** Locates the final pytest session and notes whether an earlier session ran. */
+function _locateFinalPytestSession(text: string): LocatedPytestSession {
+  const banners = [...text.matchAll(PYTEST_SESSION_START_RE)];
+  const lastBanner = banners.at(-1);
+  const beforeBanner =
+    lastBanner === undefined ? "" : text.slice(0, lastBanner.index ?? 0);
+  const hasPriorBeforeBanner =
+    banners.length > 1 || _hasPriorPytestSessionMarker(beforeBanner);
   const scope =
     lastBanner === undefined
       ? text
@@ -851,37 +871,46 @@ function _locateFinalPytestSession(text: string): {
   const summaries = [...scope.matchAll(PYTEST_SUMMARY_LINE_RE)];
   const lastSummary = summaries.at(-1);
   if (lastSummary === undefined) {
-    return { prefix: scope };
+    return { prefix: scope, hasPriorSession: hasPriorBeforeBanner };
   }
   const summaryStart = lastSummary.index ?? 0;
   const tail = scope.slice(summaryStart + lastSummary[0].length);
   if ([...tail.matchAll(PYTEST_COLLECTED_LINE_RE)].length > 0) {
-    return { prefix: tail };
+    return { prefix: tail, hasPriorSession: true };
   }
   const prevSummary = summaries.length >= 2 ? summaries.at(-2) : undefined;
   const afterPrev =
     prevSummary === undefined
       ? 0
       : (prevSummary.index ?? 0) + prevSummary[0].length;
-  return { prefix: scope.slice(afterPrev, summaryStart), summary: lastSummary };
+  return {
+    prefix: scope.slice(afterPrev, summaryStart),
+    summary: lastSummary,
+    hasPriorSession: hasPriorBeforeBanner || prevSummary !== undefined,
+  };
 }
 
-/** Parses an explicit pytest `collected N items` header inside a session. */
-function _parsePytestCollectionHeader(
-  sessionPrefix: string,
-): PytestCollectionHeader | undefined {
-  const match = [...sessionPrefix.matchAll(PYTEST_COLLECTED_LINE_RE)][0];
+/** Parses the final explicit pytest `collected N items` header in a session. */
+function _parsePytestCollectionHeader(sessionPrefix: string): {
+  header?: PytestCollectionHeader;
+  hasPriorCollection: boolean;
+} {
+  const matches = [...sessionPrefix.matchAll(PYTEST_COLLECTED_LINE_RE)];
+  const match = matches.at(-1);
   if (match === undefined) {
-    return undefined;
+    return { hasPriorCollection: false };
   }
   const suffix = match[2] ?? "";
   return {
-    collected: Number.parseInt(match[1] ?? "0", 10),
-    deselected: _extractOptionalPytestCount(
-      suffix,
-      /\b([0-9]+)\s+deselected\b/i,
-    ),
-    selected: _extractOptionalPytestCount(suffix, /\b([0-9]+)\s+selected\b/i),
+    header: {
+      collected: Number.parseInt(match[1] ?? "0", 10),
+      deselected: _extractOptionalPytestCount(
+        suffix,
+        /\b([0-9]+)\s+deselected\b/i,
+      ),
+      selected: _extractOptionalPytestCount(suffix, /\b([0-9]+)\s+selected\b/i),
+    },
+    hasPriorCollection: matches.length > 1,
   };
 }
 
@@ -936,43 +965,56 @@ function _extractPytestSummaryCategories(body: string): {
   };
 }
 
-/** Builds a zero-test `PytestSessionParseResult` for `no tests ran` / 0-selected logs. */
-function _zeroPytestSessionResult(): PytestSessionParseResult {
+/** Builds a zero-test result for `no tests ran` or 0-selected sessions. */
+function _zeroPytestSessionResult(
+  hasPriorSession: boolean,
+): PytestSessionParseResult {
   return {
     counts: { collected: 0, passed: 0, failed: 0 },
     expectedSelected: 0,
+    hasPriorSession,
     conflict: false,
   };
 }
 
 /** Parses a final pytest session that ended without an anchored summary line. */
 function _parseUnanchoredPytestSession(
-  prefix: string,
+  session: Readonly<LocatedPytestSession>,
 ): PytestSessionParseResult {
-  const header = _parsePytestCollectionHeader(prefix);
+  const { header, hasPriorCollection } = _parsePytestCollectionHeader(
+    session.prefix,
+  );
+  const hasPriorSession = session.hasPriorSession || hasPriorCollection;
   if (header !== undefined) {
     const resolved = _resolvePytestExpectedCount(header, undefined);
     if (resolved.conflict) {
-      return { conflict: true };
+      return { hasPriorSession, conflict: true };
     }
     if (resolved.expected === 0) {
-      return _zeroPytestSessionResult();
+      return _zeroPytestSessionResult(hasPriorSession);
     }
-    return { expectedSelected: resolved.expected, conflict: false };
+    return {
+      expectedSelected: resolved.expected,
+      hasPriorSession,
+      conflict: false,
+    };
   }
-  if (/\bno tests ran\b/i.test(prefix)) {
-    return _zeroPytestSessionResult();
+  if (/\bno tests ran\b/i.test(session.prefix)) {
+    return _zeroPytestSessionResult(hasPriorSession);
   }
-  return { conflict: false };
+  return { hasPriorSession, conflict: false };
 }
 
 /** Parses counts and expected selection strictly from the final pytest session. */
 function _parseFinalPytestSession(text: string): PytestSessionParseResult {
   const session = _locateFinalPytestSession(text);
   if (session.summary === undefined) {
-    return _parseUnanchoredPytestSession(session.prefix);
+    return _parseUnanchoredPytestSession(session);
   }
-  const header = _parsePytestCollectionHeader(session.prefix);
+  const { header, hasPriorCollection } = _parsePytestCollectionHeader(
+    session.prefix,
+  );
+  const hasPriorSession = session.hasPriorSession || hasPriorCollection;
   const body = session.summary[1] ?? "";
   const summaryDeselected = _extractOptionalPytestCount(
     body,
@@ -980,25 +1022,26 @@ function _parseFinalPytestSession(text: string): PytestSessionParseResult {
   );
   const resolved = _resolvePytestExpectedCount(header, summaryDeselected);
   if (resolved.conflict) {
-    return { conflict: true };
+    return { hasPriorSession, conflict: true };
   }
   if (/\bno tests ran\b/i.test(body)) {
     return resolved.expected !== undefined && resolved.expected !== 0
-      ? { conflict: true }
-      : _zeroPytestSessionResult();
+      ? { hasPriorSession, conflict: true }
+      : _zeroPytestSessionResult(hasPriorSession);
   }
   const cats = _extractPytestSummaryCategories(body);
   if (resolved.expected !== undefined && cats.total !== resolved.expected) {
-    return { conflict: true };
+    return { hasPriorSession, conflict: true };
   }
   if (cats.total === 0) {
     return resolved.expected === 0 || (summaryDeselected ?? 0) > 0
-      ? _zeroPytestSessionResult()
-      : { conflict: false };
+      ? _zeroPytestSessionResult(hasPriorSession)
+      : { hasPriorSession, conflict: false };
   }
   return {
     counts: _buildVerifierCounts({ collected: cats.total, ...cats }),
     expectedSelected: resolved.expected,
+    hasPriorSession,
     conflict: false,
   };
 }
@@ -1068,8 +1111,9 @@ function _reconcileVerifierSources(
   }
   if (ctrf.counts !== undefined) {
     if (
-      pytest.expectedSelected !== undefined &&
-      ctrf.counts.collected !== pytest.expectedSelected
+      pytest.hasPriorSession ||
+      (pytest.expectedSelected !== undefined &&
+        ctrf.counts.collected !== pytest.expectedSelected)
     ) {
       return { conflict: true };
     }

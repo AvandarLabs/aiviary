@@ -573,12 +573,13 @@ chmod 0755 /app`, preserving original input files, modes, and verifier
   written by Harbor `0.30.0`), arm, model, and `"magpie-harbor"` identity,
   reconciling native process exit status/signal, typed Harbor exceptions,
   `result.json` vs `verifier/reward.txt` agreement, all available final
-  verifier test count sources (identifying the final pytest session first so an
-  earlier completed session can never satisfy a later unfinished session,
-  reconciling CTRF summary and anchored pytest summary when both exist, and
-  carrying the final session's `collected - deselected` expected count into
-  reconciliation so an agreeing complete CTRF result is preserved without an
-  anchored stdout banner while missing or mismatched outcomes fault), and coherent binary reward
+  verifier test count sources (resolving the final pytest session and its last
+  `collected` header before comparing either source, reconciling CTRF summary
+  and anchored pytest summary when both exist, preserving a single-session
+  complete CTRF result matching `collected - deselected` without an anchored
+  stdout banner, and faulting whenever an earlier session or collection
+  preceded an unanchored final session or reported outcomes are missing or
+  mismatched), and coherent binary reward
   (`0` vs `1`) where reported categories account for all collected tests and
   explain binary failure (`failed > 0` for reward `0`, all collected passed for
   reward `1`). Tracks each outer slot's Harbor Compose project from creation
