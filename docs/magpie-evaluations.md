@@ -79,3 +79,39 @@ evaluation order, allowlisted task digests, and fixed budgets, where A is
   and `assertNoTaskOverride()` reject tampered manifests, extra slots, unequal
   pair inputs, digest or budget changes, arbitrary task lists, globs, tier
   overrides, and model overrides.
+
+## Sanitized evidence and privacy boundary (D10)
+
+`evals/magpie/evidence.v1.json`, `scripts/magpie-eval/evidence/schemas.ts`, and
+`scripts/magpie-eval/evidence/evidence.ts` define strict version 1 Zod schemas
+and atomic private persistence for retained campaign evidence:
+
+- **Schemas (`schemas.ts`):** `CAMPAIGN_SCHEMA`, `RESOURCE_SCHEMA`,
+  `EXECUTION_SCHEMA`, `GRADE_SCHEMA` (with boolean `complete`, `timedPass`, and
+  `successAfterTimeout`), `ATTEMPT_SCHEMA` (embedding `SLOT_SCHEMA`), and
+  `SUMMARY_SCHEMA` use `z.strictObject` everywhere with bounded numbers, SHA-256
+  digests, typed enums, prefixed logical IDs, exact allowlisted argv and env
+  templates (`AIVIARY_BRAND_SHA256` instead of raw brand text), and
+  deterministic container paths. Unconstrained strings and unknown keys are
+  rejected. Unobserved diagnostics use tagged unknowns
+  (`{ status: "unknown", reason }`); zero is permitted only as an observed count
+  (`{ status: "observed", value: 0 }`).
+- **Pre-write and post-read leak scanning:** Both `saveEvidence()` and
+  `readEvidence()` validate with strict schemas and run `assertNoLeakedBytes()`
+  recursively over parsed keys, values, and UTF-8 bytes to block host paths,
+  headers, credentials, tokens, control characters, and caller sentinels. Raw
+  Zod errors are never rendered: thrown diagnostics include only safe field
+  paths and fixed error codes (never received values or unknown key names).
+- **Private atomic persistence:** Retained files (`campaign.json`,
+  `resources.json`, `attempts.jsonl`, and derived `summary.json`) are stored
+  only in a private `0700` directory outside every Git repository with `0600`
+  file permissions, written via exclusive temporaries
+  (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`), `fsync`, and atomic `rename`.
+  Validation and leak scanning run before creating or writing any file.
+- **Logical tokens and owned scratch:** Host paths are never persisted; logical
+  tokens `$INPUTS`, `$SCRATCH`, and `$CAMPAIGN` are expanded at replay time via
+  `expandLogicalPath()`. Disposable native scratch directories are allocated
+  separately from retained evidence via `createOwnedScratch()` (stamped with
+  `.magpie-owned-scratch`) and removed via `cleanupOwnedScratch()`. Both reject
+  symlinks, paths inside Git repositories, overlapping input/output/scratch
+  paths, and destructive cleanup targets.
