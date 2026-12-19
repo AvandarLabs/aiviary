@@ -1,8 +1,19 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { arch as hostArch, platform as hostPlatform } from "node:os";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { arch as hostArch, platform as hostPlatform, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -15,8 +26,20 @@ import {
   EVIDENCE_SCHEMA_VERSION,
 } from "../evidence/schemas.ts";
 import type { Campaign, ReasonCode } from "../evidence/schemas.ts";
-import { hashDirectoryTree } from "../fixtures/fixtures.ts";
 import {
+  hashDirectoryTree,
+  loadAllFixtures,
+  stagePublicFixture,
+} from "../fixtures/fixtures.ts";
+import {
+  gradeFixture,
+  inspectLocalDirectoryTree,
+  snapshotFixture,
+} from "../innerGrade/innerGrade.ts";
+import { parseVerifierTestCounts, runOuter } from "../outer/outer.ts";
+import { resolveLocalUpstream } from "../relay/relay.ts";
+import {
+  buildSchedule,
   loadOuterTasks,
   loadScheduleManifest,
   OUTER_TASK_IDS,
@@ -26,9 +49,11 @@ import {
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
+const DEFAULT_UPSTREAM_URL = new URL("http://127.0.0.1:11434");
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const GIT_SHA_RE = /^[0-9a-f]{40}$/;
+const SEMVER_RE = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[a-z0-9.]{1,24})?$/;
 
 const SAFE_READ_FLAGS =
   constants.O_RDONLY |
@@ -79,9 +104,11 @@ const PINNED_OUTER_TASK_STAGE_SCHEMA = z.strictObject({
   image: PINNED_IMAGE_SCHEMA,
 });
 
-const STAGE_MANIFEST_RESOLVED_SCHEMA = z.strictObject({
+/** Strict schema for a resolved `stage.v1.json` manifest (aligned with template). */
+export const STAGE_MANIFEST_RESOLVED_SCHEMA = z.strictObject({
   schemaVersion: z.literal(1),
   status: z.literal("resolved"),
+  note: z.string().min(1).optional(),
   platform: PLATFORM_SCHEMA,
   platformDigest: DIGEST_SCHEMA,
   dockerContext: z.string().min(1),
@@ -110,14 +137,31 @@ const STAGE_MANIFEST_RESOLVED_SCHEMA = z.strictObject({
     uvVersion: z.literal("0.9.5"),
     pythonVersion: z.literal("3.13"),
     aptCurl: PINNED_FILE_SCHEMA,
+    aptPackagesIndex: PINNED_FILE_SCHEMA,
     uvInstaller: PINNED_URL_FILE_SCHEMA,
     uvDistribution: PINNED_URL_FILE_SCHEMA,
     pythonArchive: PINNED_FILE_SCHEMA,
     wheels: z.strictObject({
-      pytest: PINNED_FILE_SCHEMA,
-      "pytest-json-ctrf": PINNED_FILE_SCHEMA,
-      pandas: PINNED_FILE_SCHEMA,
-      pyarrow: PINNED_FILE_SCHEMA,
+      pytest: z.strictObject({
+        version: z.literal("8.4.1"),
+        file: z.string().min(1),
+        sha256: SHA256_SCHEMA,
+      }),
+      "pytest-json-ctrf": z.strictObject({
+        version: z.literal("0.3.5"),
+        file: z.string().min(1),
+        sha256: SHA256_SCHEMA,
+      }),
+      pandas: z.strictObject({
+        version: z.literal("2.3.3"),
+        file: z.string().min(1),
+        sha256: SHA256_SCHEMA,
+      }),
+      pyarrow: z.strictObject({
+        version: z.literal("22.0.0"),
+        file: z.string().min(1),
+        sha256: SHA256_SCHEMA,
+      }),
     }),
   }),
   tasks: z.strictObject({
@@ -202,6 +246,22 @@ export type VerifierControlRunner = (
   request: Readonly<VerifierControlRequest>,
 ) => Promise<VerifierControlOutcome>;
 
+/** Result of one L1 control suite check. */
+export type L1ControlVerdict = { ok: true } | { ok: false; reason: ReasonCode };
+
+/** Required L1 suite controls executed before `gates.L1` can be marked passed. */
+export type StageL1SuiteControls = {
+  runInnerControls: () => Promise<L1ControlVerdict>;
+  runHarborAdapterTests: () => Promise<L1ControlVerdict>;
+  runForcedTimeoutControl: () => Promise<L1ControlVerdict>;
+};
+
+/** Observed local Ollama server and client semver versions. */
+export type OllamaVersionObservation = {
+  server: string;
+  client: string;
+};
+
 /** Input to `classifyVerifierControl` validating one control job outcome. */
 export type ClassifyVerifierControlOptions = VerifierControlOutcome & {
   mode: "negative" | "positive";
@@ -216,9 +276,12 @@ export type StageInputsOptions = {
   repoRoot?: string;
   runId?: string;
   revision?: string;
+  upstream?: URL;
+  ollamaVersions?: Readonly<OllamaVersionObservation>;
   dockerInspector?: Readonly<DockerStageInspector>;
   taskVerifier?: StagedTaskVerifier;
   controlRunner?: VerifierControlRunner;
+  suiteControls?: Partial<StageL1SuiteControls>;
 };
 
 const VERIFY_TASK_JSON_SCHEMA = z.strictObject({
@@ -280,17 +343,23 @@ async function _verifyPinnedFile(
 }
 
 /**
- * Loads `stage.v1.json` without following symlinks, accepting either a fully
- * resolved manifest or the checked-in `status: "unresolved"` template.
+ * Loads `stage.v1.json` without following symlinks (`lstat` before `realpath`),
+ * accepting either a fully resolved manifest or the checked-in unresolved template.
  *
- * @param manifestPath Absolute path to `stage.v1.json`.
+ * @param manifestPath Absolute non-symlink path to `stage.v1.json`.
  * @returns Validated resolved or unresolved stage manifest.
  */
 export async function loadStageManifest(
   manifestPath: string,
 ): Promise<AnyStageManifest> {
-  const canonical = await realpath(manifestPath);
-  const bytes = await _readRegularNoFollow(canonical, "stage.v1.json");
+  const stats = await lstat(manifestPath);
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error("stage.v1.json must be a regular non-symlink file.");
+  }
+  if ((await realpath(manifestPath)) !== manifestPath) {
+    throw new Error("stage.v1.json traversed an unexpected symlink.");
+  }
+  const bytes = await _readRegularNoFollow(manifestPath, "stage.v1.json");
   const raw: unknown = JSON.parse(bytes.toString("utf8"));
   const unresolved = STAGE_MANIFEST_UNRESOLVED_SCHEMA.safeParse(raw);
   if (unresolved.success) {
@@ -313,7 +382,7 @@ export async function loadStageManifest(
  */
 export function classifyVerifierControl(
   options: Readonly<ClassifyVerifierControlOptions>,
-): { ok: true } | { ok: false; reason: ReasonCode } {
+): L1ControlVerdict {
   if (
     options.testShBeforeSha256 !== options.expectedTestShSha256 ||
     options.testShAfterSha256 !== options.expectedTestShSha256
@@ -415,6 +484,315 @@ function _createDefaultTaskVerifier(repoRoot: string): StagedTaskVerifier {
   };
 }
 
+type RunOneInnerControlOptions = {
+  repoRoot: string;
+  workRoot: string;
+  imageDigest: string;
+  nodeBinDirHost: string;
+  fixture: Awaited<ReturnType<typeof loadAllFixtures>>[number];
+  applyRef: boolean;
+};
+
+/** Runs one buggy or reference inner grading control inside `innerImage`. */
+async function _runOneInnerControl(
+  options: Readonly<RunOneInnerControlOptions>,
+) {
+  const { fixture, applyRef } = options;
+  const label = applyRef ? "pos" : "neg";
+  const ctrDir = join(options.workRoot, `${fixture.id}-${label}-ctr`);
+  const runDir = join(options.workRoot, `${fixture.id}-${label}-run`);
+  await mkdir(runDir, { mode: 0o700 });
+  await stagePublicFixture({ fixture, destination: ctrDir });
+  if (applyRef) {
+    const target = join(ctrDir, ...fixture.allowedPath.split("/"));
+    await writeFile(target, await readFile(fixture.referencePath), {
+      mode: 0o644,
+    });
+    await chmod(target, 0o644);
+  }
+  await snapshotFixture({
+    id: fixture.id,
+    containerId: `l1-${fixture.id}-${label}`,
+    runDir,
+    repoRoot: options.repoRoot,
+    driver: {
+      confirmStopped: async () => {},
+      inspectContainerTree: (_id, allowedPath) => {
+        return inspectLocalDirectoryTree(ctrDir, allowedPath);
+      },
+    },
+  });
+  return gradeFixture({
+    id: fixture.id,
+    runDir,
+    imageDigest: options.imageDigest,
+    nodeBinDirHost: options.nodeBinDirHost,
+    repoRoot: options.repoRoot,
+  });
+}
+
+/** Runs default offline inner buggy/reference controls inside `innerImage`. */
+async function _runDefaultInnerControls(options: {
+  repoRoot: string;
+  inputsDir: string;
+  imageDigest: string;
+}): Promise<L1ControlVerdict> {
+  const fixtures = await loadAllFixtures(options.repoRoot);
+  const workRoot = await realpath(
+    await mkdtemp(join(tmpdir(), "magpie-l1-inner-")),
+  );
+  const nodeBinDirHost = join(options.inputsDir, "runtime", "bin");
+  try {
+    const verdicts = await Promise.all(
+      fixtures.map(async (fixture) => {
+        const [neg, pos] = await Promise.all([
+          _runOneInnerControl({
+            ...options,
+            workRoot,
+            nodeBinDirHost,
+            fixture,
+            applyRef: false,
+          }),
+          _runOneInnerControl({
+            ...options,
+            workRoot,
+            nodeBinDirHost,
+            fixture,
+            applyRef: true,
+          }),
+        ]);
+        return (
+          neg.complete && neg.reward === 0 && pos.complete && pos.reward === 1
+        );
+      }),
+    );
+    return verdicts.every(Boolean)
+      ? { ok: true }
+      : { ok: false, reason: "grader_failed" };
+  } catch {
+    return { ok: false, reason: "grader_failed" };
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+  }
+}
+
+/** Runs `test_magpie_harbor.py` via the exact pinned offline Harbor unittest CLI. */
+async function _runDefaultHarborAdapterTests(
+  repoRoot: string,
+): Promise<L1ControlVerdict> {
+  try {
+    await execFileAsync(
+      "uv",
+      [
+        "run",
+        "--offline",
+        "--no-project",
+        "--with",
+        "harbor==0.30.0",
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        join(repoRoot, "evals", "magpie", "outer"),
+        "-p",
+        "test_magpie_harbor.py",
+      ],
+      { cwd: repoRoot },
+    );
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: "staging_failed" };
+  }
+}
+
+type PrepareOuterControlContainerOptions = {
+  containerName: string;
+  repoRoot: string;
+  inputsDir: string;
+  request: Readonly<VerifierControlRequest>;
+};
+
+/** Copies known-good solution into positive control container and runs it. */
+async function _applyPositiveControlSolution(
+  containerName: string,
+  taskDir: string,
+): Promise<void> {
+  await execFileAsync("docker", [
+    "cp",
+    `${join(taskDir, "solution")}/.`,
+    `${containerName}:/solution/`,
+  ]);
+  await execFileAsync("docker", [
+    "exec",
+    containerName,
+    "sh",
+    "/solution/solve.sh",
+  ]);
+}
+
+/** Starts an offline control container, installs replay bundle, copies tests. */
+async function _prepareOuterControlContainer(
+  options: Readonly<PrepareOuterControlContainerOptions>,
+): Promise<void> {
+  const { containerName, request } = options;
+  const replayPy = join(
+    options.repoRoot,
+    "evals",
+    "magpie",
+    "outer",
+    "replay.py",
+  );
+  await execFileAsync("docker", [
+    "run",
+    "-d",
+    "--name",
+    containerName,
+    "--network",
+    "none",
+    request.imageId,
+    "sleep",
+    "300",
+  ]);
+  await execFileAsync("python3", [
+    "-B",
+    replayPy,
+    "install-container",
+    "--stop-confirmed",
+    "--container-id",
+    containerName,
+    "--bundle",
+    join(options.inputsDir, "verifier"),
+  ]);
+  await execFileAsync("docker", [
+    "cp",
+    `${join(request.taskDir, "tests")}/.`,
+    `${containerName}:/tests/`,
+  ]);
+  if (request.mode === "positive") {
+    await _applyPositiveControlSolution(containerName, request.taskDir);
+  }
+}
+
+/** Runs unchanged `/tests/test.sh` offline inside the prepared control container. */
+async function _execOuterControlVerifier(
+  containerName: string,
+): Promise<{ stdout: string; reward: number | null }> {
+  const { stdout } = await execFileAsync("docker", [
+    "exec",
+    "-e",
+    "UV_OFFLINE=1",
+    "-e",
+    "UV_NO_INDEX=1",
+    "-e",
+    "UV_FIND_LINKS=/run/m2/verifier-replay/wheels",
+    "-e",
+    "UV_CACHE_DIR=/run/m2/verifier-replay/uv-cache",
+    "-e",
+    "UV_PYTHON_INSTALL_DIR=/run/m2/verifier-replay/python",
+    containerName,
+    "sh",
+    "/tests/test.sh",
+  ]).catch((err: unknown) => {
+    return { stdout: String((err as { stdout?: unknown })?.stdout ?? "") };
+  });
+  const rewardRaw = await execFileAsync("docker", [
+    "exec",
+    containerName,
+    "cat",
+    "/logs/verifier/reward.txt",
+  ]).catch(() => {
+    return { stdout: "" };
+  });
+  const parsedReward = Number(rewardRaw.stdout.trim());
+  const reward =
+    rewardRaw.stdout.trim() !== "" && Number.isFinite(parsedReward)
+      ? parsedReward
+      : null;
+  return { stdout, reward };
+}
+
+/** Runs one offline outer positive/negative Docker control with `replay.py`. */
+async function _runDefaultOuterControl(options: {
+  repoRoot: string;
+  inputsDir: string;
+  request: Readonly<VerifierControlRequest>;
+}): Promise<VerifierControlOutcome> {
+  const { request } = options;
+  const testShPath = join(request.taskDir, "tests", "test.sh");
+  const testShBeforeSha256 = sha256Hex(await readFile(testShPath));
+  const containerName = `magpie-l1-${request.taskId}-${request.mode}-${randomBytes(4).toString("hex")}`;
+  try {
+    await _prepareOuterControlContainer({ ...options, containerName });
+    const { stdout, reward } = await _execOuterControlVerifier(containerName);
+    const counts = parseVerifierTestCounts({ stdoutText: stdout });
+    return {
+      bootstrapOk: true,
+      collected: counts?.collected ?? 0,
+      passed: counts?.passed ?? 0,
+      failed: counts?.failed ?? 0,
+      reward,
+      testShBeforeSha256,
+      testShAfterSha256: sha256Hex(await readFile(testShPath)),
+    };
+  } catch {
+    return {
+      bootstrapOk: false,
+      collected: 0,
+      passed: 0,
+      failed: 0,
+      reward: null,
+      testShBeforeSha256,
+      testShAfterSha256: sha256Hex(await readFile(testShPath)),
+    };
+  } finally {
+    await execFileAsync("docker", ["rm", "-f", containerName]).catch(() => {});
+  }
+}
+
+/** Runs the forced-timeout detached-writer Harbor control through real Harbor. */
+async function _runDefaultForcedTimeoutControl(options: {
+  repoRoot: string;
+  inputsDir: string;
+  manifest: Readonly<StageManifest>;
+}): Promise<L1ControlVerdict> {
+  const workRoot = await realpath(
+    await mkdtemp(join(tmpdir(), "magpie-l1-timeout-")),
+  );
+  try {
+    const baseline = await verifyBaseline(options.repoRoot);
+    const outerSlot = buildSchedule(baseline.commonId, {
+      root: options.repoRoot,
+    }).find((item) => {
+      return item.tier === "outer";
+    });
+    if (outerSlot === undefined) {
+      return { ok: false, reason: "staging_failed" };
+    }
+    const jobsDir = join(workRoot, "jobs");
+    await mkdir(jobsDir, { mode: 0o700 });
+    const row = await runOuter({
+      slot: outerSlot,
+      taskDir: join(options.inputsDir, "tasks", outerSlot.task),
+      jobs: jobsDir,
+      repoRoot: options.repoRoot,
+      taskImage: options.manifest.tasks["constraints-scheduling"].image.imageId,
+      supervisorImage: options.manifest.runtime.supervisorImage.imageId,
+      stagedRuntime: join(options.inputsDir, "runtime", "workspace"),
+      stagedNode: join(options.inputsDir, "runtime", "bin"),
+      verifierReplayBundleDir: join(options.inputsDir, "verifier"),
+    });
+    return row.grade.complete && !row.grade.timedPass
+      ? { ok: true }
+      : { ok: false, reason: "staging_failed" };
+  } catch {
+    return { ok: false, reason: "staging_failed" };
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+  }
+}
+
 type VerifyStagedImageOptions = {
   inputsDir: string;
   pinned: Readonly<z.infer<typeof PINNED_IMAGE_SCHEMA>>;
@@ -466,6 +844,11 @@ function _collectPinnedDepFiles(
       manifest.verifierDeps.aptCurl.file,
       manifest.verifierDeps.aptCurl.sha256,
       "apt curl",
+    ],
+    [
+      manifest.verifierDeps.aptPackagesIndex.file,
+      manifest.verifierDeps.aptPackagesIndex.sha256,
+      "apt Packages index",
     ],
     [
       manifest.verifierDeps.uvInstaller.file,
@@ -536,7 +919,7 @@ type VerifyStagedOuterTasksOptions = {
   manifest: Readonly<StageManifest>;
   inspector: Readonly<DockerStageInspector>;
   taskVerifier: StagedTaskVerifier;
-  controlRunner?: VerifierControlRunner;
+  controlRunner: VerifierControlRunner;
 };
 
 /** Verifies exact 3-task directory allowlist inside `$inputs/tasks`. */
@@ -561,60 +944,6 @@ async function _assertExactTaskDirs(tasksDir: string): Promise<void> {
       `Staged tasks directory must contain exactly [${expectedNames.join(", ")}], found [${present.join(", ")}].`,
     );
   }
-}
-
-/** Verifies one allowlisted outer task directory, image, and offline controls. */
-async function _verifyOneOuterTask(
-  options: Readonly<VerifyStagedOuterTasksOptions>,
-  allowlisted: Readonly<(typeof OUTER_TASKS)[number]>,
-): Promise<void> {
-  const pinned = options.manifest.tasks[allowlisted.id];
-  if (pinned.harborDigest !== allowlisted.digest) {
-    throw new Error(
-      `Manifest digest for ${allowlisted.id} does not match tasks.v1.json.`,
-    );
-  }
-  const taskDir = join(options.inputsDir, "tasks", allowlisted.id);
-  const actual = await options.taskVerifier(taskDir, allowlisted.id);
-  const hashesMatch =
-    actual.harborDigest === allowlisted.digest &&
-    actual.instructionSha256 === pinned.instructionSha256 &&
-    actual.environmentTreeSha256 === pinned.environmentTreeSha256 &&
-    actual.testsTreeSha256 === pinned.testsTreeSha256 &&
-    actual.testShSha256 === pinned.testShSha256;
-  if (!hashesMatch) {
-    throw new Error(
-      `Staged outer task ${allowlisted.id} hash verification failed.`,
-    );
-  }
-  await _verifyStagedImage({
-    inputsDir: options.inputsDir,
-    pinned: pinned.image,
-    expectedPlatform: options.manifest.platform,
-    inspector: options.inspector,
-    label: `outer image ${allowlisted.id}`,
-  });
-  if (options.controlRunner !== undefined) {
-    await _verifyTaskControls({
-      taskId: allowlisted.id,
-      taskDir,
-      imageId: pinned.image.imageId,
-      expectedTestShSha256: pinned.testShSha256,
-      controlRunner: options.controlRunner,
-    });
-  }
-}
-
-/** Verifies exact 3-task directory allowlist, digests, images, and controls. */
-async function _verifyStagedOuterTasks(
-  options: Readonly<VerifyStagedOuterTasksOptions>,
-): Promise<void> {
-  await _assertExactTaskDirs(join(options.inputsDir, "tasks"));
-  await Promise.all(
-    OUTER_TASKS.map((allowlisted) => {
-      return _verifyOneOuterTask(options, allowlisted);
-    }),
-  );
 }
 
 type VerifyTaskControlsOptions = {
@@ -650,6 +979,142 @@ async function _verifyTaskControls(
       }
     }),
   );
+}
+
+/** Verifies one allowlisted outer task directory, image, and offline controls. */
+async function _verifyOneOuterTask(
+  options: Readonly<VerifyStagedOuterTasksOptions>,
+  allowlisted: Readonly<(typeof OUTER_TASKS)[number]>,
+): Promise<void> {
+  const pinned = options.manifest.tasks[allowlisted.id];
+  if (pinned.harborDigest !== allowlisted.digest) {
+    throw new Error(
+      `Manifest digest for ${allowlisted.id} does not match tasks.v1.json.`,
+    );
+  }
+  const taskDir = join(options.inputsDir, "tasks", allowlisted.id);
+  const actual = await options.taskVerifier(taskDir, allowlisted.id);
+  const hashesMatch =
+    actual.harborDigest === allowlisted.digest &&
+    actual.instructionSha256 === pinned.instructionSha256 &&
+    actual.environmentTreeSha256 === pinned.environmentTreeSha256 &&
+    actual.testsTreeSha256 === pinned.testsTreeSha256 &&
+    actual.testShSha256 === pinned.testShSha256;
+  if (!hashesMatch) {
+    throw new Error(
+      `Staged outer task ${allowlisted.id} hash verification failed.`,
+    );
+  }
+  await _verifyStagedImage({
+    inputsDir: options.inputsDir,
+    pinned: pinned.image,
+    expectedPlatform: options.manifest.platform,
+    inspector: options.inspector,
+    label: `outer image ${allowlisted.id}`,
+  });
+  await _verifyTaskControls({
+    taskId: allowlisted.id,
+    taskDir,
+    imageId: pinned.image.imageId,
+    expectedTestShSha256: pinned.testShSha256,
+    controlRunner: options.controlRunner,
+  });
+}
+
+/** Verifies exact 3-task directory allowlist, digests, images, and controls. */
+async function _verifyStagedOuterTasks(
+  options: Readonly<VerifyStagedOuterTasksOptions>,
+): Promise<void> {
+  await _assertExactTaskDirs(join(options.inputsDir, "tasks"));
+  await Promise.all(
+    OUTER_TASKS.map((allowlisted) => {
+      return _verifyOneOuterTask(options, allowlisted);
+    }),
+  );
+}
+
+type RunL1SuiteControlsOptions = {
+  repoRoot: string;
+  inputsDir: string;
+  manifest: Readonly<StageManifest>;
+  overrides?: Partial<StageL1SuiteControls>;
+};
+
+/** Runs all required L1 suite controls (inner, Harbor unittest, forced timeout). */
+async function _runRequiredL1SuiteControls(
+  options: Readonly<RunL1SuiteControlsOptions>,
+): Promise<void> {
+  const checks: ReadonlyArray<
+    readonly [string, () => Promise<L1ControlVerdict>]
+  > = [
+    [
+      "inner offline controls",
+      options.overrides?.runInnerControls ??
+        (() => {
+          return _runDefaultInnerControls({
+            repoRoot: options.repoRoot,
+            inputsDir: options.inputsDir,
+            imageDigest: options.manifest.runtime.innerImage.imageId,
+          });
+        }),
+    ],
+    [
+      "Harbor adapter tests",
+      options.overrides?.runHarborAdapterTests ??
+        (() => {
+          return _runDefaultHarborAdapterTests(options.repoRoot);
+        }),
+    ],
+    [
+      "forced-timeout Harbor control",
+      options.overrides?.runForcedTimeoutControl ??
+        (() => {
+          return _runDefaultForcedTimeoutControl({
+            repoRoot: options.repoRoot,
+            inputsDir: options.inputsDir,
+            manifest: options.manifest,
+          });
+        }),
+    ],
+  ];
+  await checks.reduce(async (previous, [label, runCheck]) => {
+    await previous;
+    const verdict = await runCheck();
+    if (!verdict.ok) {
+      throw new Error(`L1 ${label} failed (${verdict.reason}).`);
+    }
+  }, Promise.resolve());
+}
+
+/** Observes actual local Ollama server and client semver versions. */
+async function _observeOllamaVersions(
+  options: Readonly<StageInputsOptions>,
+): Promise<OllamaVersionObservation> {
+  if (options.ollamaVersions !== undefined) {
+    return {
+      server: z.string().regex(SEMVER_RE).parse(options.ollamaVersions.server),
+      client: z.string().regex(SEMVER_RE).parse(options.ollamaVersions.client),
+    };
+  }
+  const pinned = await resolveLocalUpstream(
+    options.upstream ?? DEFAULT_UPSTREAM_URL,
+  );
+  const host = pinned.family === 6 ? `[${pinned.address}]` : pinned.address;
+  const res = await fetch(`http://${host}:${pinned.port}/api/version`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Local Ollama /api/version returned HTTP ${res.status}.`);
+  }
+  const body = (await res.json()) as { version?: unknown };
+  const server = z.string().regex(SEMVER_RE).parse(body.version);
+  const { stdout } = await execFileAsync("ollama", ["--version"]);
+  const clientMatch = /([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?)/.exec(stdout);
+  if (clientMatch === null) {
+    throw new Error("Unable to parse local ollama client version.");
+  }
+  return { server, client: clientMatch[1] ?? server };
 }
 
 /** Computes clean input manifest hashes from the repository for `Campaign`. */
@@ -734,14 +1199,16 @@ type BuildStagedCampaignOptions = {
   repoRoot: string;
   manifest: Readonly<StageManifest>;
   hostInfo: Readonly<DockerHostInfo>;
+  ollamaVersions: Readonly<OllamaVersionObservation>;
   runId?: string;
   revision?: string;
 };
 
-/** Builds the `versions` and `digests` blocks of `Campaign` from `manifest`. */
+/** Builds the `versions` and `digests` blocks of `Campaign` from observed inputs. */
 function _buildCampaignPins(
   manifest: Readonly<StageManifest>,
   hostInfo: Readonly<DockerHostInfo>,
+  ollamaVersions: Readonly<OllamaVersionObservation>,
 ): Pick<Campaign, "versions" | "digests"> {
   return {
     versions: {
@@ -753,8 +1220,8 @@ function _buildCampaignPins(
       harbor: manifest.uvTools.harbor.version,
       pi: "1.8.0",
       piVcc: "0.13.1",
-      ollamaServer: "0.40.21",
-      ollamaClient: "0.40.23",
+      ollamaServer: ollamaVersions.server,
+      ollamaClient: ollamaVersions.client,
       docker: hostInfo.dockerVersion,
     },
     digests: {
@@ -793,7 +1260,11 @@ async function _buildStagedCampaign(
     machineClass: _detectMachineClass(),
     os: hostPlatform() === "linux" ? "linux" : "darwin",
     arch: hostArch() === "x64" ? "x64" : "arm64",
-    ..._buildCampaignPins(options.manifest, options.hostInfo),
+    ..._buildCampaignPins(
+      options.manifest,
+      options.hostInfo,
+      options.ollamaVersions,
+    ),
     configuredContext: 131072,
     activeContext: { status: "unknown", reason: "unobserved" },
     outputLimit: 32768,
@@ -832,10 +1303,70 @@ async function _requireResolvedStageManifest(
   return loaded;
 }
 
+type VerifyStageAssetsOptions = {
+  stageOptions: Readonly<StageInputsOptions>;
+  repoRoot: string;
+  canonicalInputs: string;
+  manifest: Readonly<StageManifest>;
+};
+
+/** Verifies host Docker platform matches the pinned manifest with Compose. */
+async function _verifyHostDockerPlatform(
+  inspector: Readonly<DockerStageInspector>,
+  expectedPlatform: string,
+): Promise<DockerHostInfo> {
+  const hostInfo = await inspector.getHostInfo();
+  if (!hostInfo.composeAvailable || hostInfo.platform !== expectedPlatform) {
+    throw new Error(
+      `Host Docker platform mismatch: expected ${expectedPlatform} with Compose, got ${hostInfo.platform}.`,
+    );
+  }
+  return hostInfo;
+}
+
+/** Verifies host Docker platform, dependencies, tasks, and L1 controls. */
+async function _verifyAllStageAssetsAndControls(
+  options: Readonly<VerifyStageAssetsOptions>,
+): Promise<DockerHostInfo> {
+  const { stageOptions, repoRoot, canonicalInputs, manifest } = options;
+  const inspector =
+    stageOptions.dockerInspector ?? _createDefaultDockerInspector();
+  const hostInfo = await _verifyHostDockerPlatform(
+    inspector,
+    manifest.platform,
+  );
+  await _verifyStagedDependencies(canonicalInputs, manifest, inspector);
+  const controlRunner =
+    stageOptions.controlRunner ??
+    ((request: Readonly<VerifierControlRequest>) => {
+      return _runDefaultOuterControl({
+        repoRoot,
+        inputsDir: canonicalInputs,
+        request,
+      });
+    });
+  await _verifyStagedOuterTasks({
+    inputsDir: canonicalInputs,
+    manifest,
+    inspector,
+    taskVerifier:
+      stageOptions.taskVerifier ?? _createDefaultTaskVerifier(repoRoot),
+    controlRunner,
+  });
+  await _runRequiredL1SuiteControls({
+    repoRoot,
+    inputsDir: canonicalInputs,
+    manifest,
+    overrides: stageOptions.suiteControls,
+  });
+  return hostInfo;
+}
+
 /**
- * Verifies all offline staged runtime, image, wheel, and Terminal-Bench 2.1
- * task assets without acquiring anything from the network, fails closed on
- * unresolved pins or platform/digest/control drift, and persists `campaign.json`.
+ * Verifies all offline staged runtime, image, wheel, Terminal-Bench 2.1 task
+ * assets, and required L1 controls (inner, outer, Harbor adapter unittest,
+ * forced-timeout detached-writer control) without acquiring network assets.
+ * Fails closed on unresolved pins or any control failure; persists `campaign.json`.
  *
  * @param options Private `inputs` cache dir, private `out` campaign dir, optional overrides.
  * @returns Validated `Campaign` record with `gates.L1 === "passed"`.
@@ -854,25 +1385,18 @@ export async function stageInputs(
     repoRoot,
     options.manifestPath,
   );
-  const inspector = options.dockerInspector ?? _createDefaultDockerInspector();
-  const hostInfo = await inspector.getHostInfo();
-  if (!hostInfo.composeAvailable || hostInfo.platform !== manifest.platform) {
-    throw new Error(
-      `Host Docker platform mismatch: expected ${manifest.platform} with Compose, got ${hostInfo.platform}.`,
-    );
-  }
-  await _verifyStagedDependencies(canonicalInputs, manifest, inspector);
-  await _verifyStagedOuterTasks({
-    inputsDir: canonicalInputs,
+  const hostInfo = await _verifyAllStageAssetsAndControls({
+    stageOptions: options,
+    repoRoot,
+    canonicalInputs,
     manifest,
-    inspector,
-    taskVerifier: options.taskVerifier ?? _createDefaultTaskVerifier(repoRoot),
-    controlRunner: options.controlRunner,
   });
+  const ollamaVersions = await _observeOllamaVersions(options);
   const campaign = await _buildStagedCampaign({
     repoRoot,
     manifest,
     hostInfo,
+    ollamaVersions,
     runId: options.runId,
     revision: options.revision,
   });

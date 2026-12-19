@@ -3,8 +3,39 @@ services:
     image: ${MAGPIE_TASK_IMAGE:?MAGPIE_TASK_IMAGE must be pinned by digest}
     pull_policy: never
     network_mode: none
-    user: "10002:10002"
     working_dir: /app
+    privileged: false
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      TZ: UTC
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+      TERM: dumb
+      NO_COLOR: "1"
+      MAGPIE_WORKER_UID_GID: "10001:10001"
+      PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - type: bind
+        source: ${MAGPIE_STAGED_RUNTIME:?MAGPIE_STAGED_RUNTIME is required}
+        target: /opt/m2/workspace
+        read_only: true
+      - type: bind
+        source: ${MAGPIE_STAGED_NODE:?MAGPIE_STAGED_NODE is required}
+        target: /opt/m2/bin
+        read_only: true
+    tmpfs:
+      - /run/m2/home:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001
+
+  forwarder:
+    image: ${MAGPIE_SUPERVISOR_IMAGE:?MAGPIE_SUPERVISOR_IMAGE must be pinned by digest}
+    pull_policy: never
+    network_mode: "service:main"
+    user: "10002:10002"
+    read_only: true
     privileged: false
     cap_drop:
       - ALL
@@ -17,14 +48,8 @@ services:
         max-file: "3"
     environment:
       TZ: UTC
-      LANG: C.UTF-8
-      LC_ALL: C.UTF-8
-      TERM: dumb
-      NO_COLOR: "1"
-      HOME: /nonexistent
-      MAGPIE_FORWARDER_UID_GID: "10002:10002"
-      MAGPIE_WORKER_UID_GID: "10001:10001"
-      PATH: /opt/m2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      MAGPIE_SLOT_SOCKET: /run/m2/relay/slot.sock
+      MAGPIE_LOOPBACK_PORT: "11434"
     volumes:
       - type: bind
         source: ${MAGPIE_STAGED_RUNTIME:?MAGPIE_STAGED_RUNTIME is required}
@@ -37,8 +62,11 @@ services:
       - type: volume
         source: slot_relay
         target: /run/m2/relay
-    tmpfs:
-      - /run/m2/home:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001
+    command:
+      - /opt/m2/bin/node
+      - --input-type=module
+      - -e
+      - "import { startLoopbackForwarder } from '/opt/m2/workspace/scripts/magpie-eval/relay/forwarder.ts'; await startLoopbackForwarder({ socketPath: process.env.MAGPIE_SLOT_SOCKET, port: 11434 });"
 
 volumes:
   slot_relay:

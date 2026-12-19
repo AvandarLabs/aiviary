@@ -154,6 +154,7 @@ export type GradeContainerInvocation = {
   timeoutMs: number;
   imageDigest?: string;
   nodePathInContainer: string;
+  nodeBinDirHost?: string;
 };
 
 /** Raw execution result returned by an offline grading container runner. */
@@ -187,6 +188,7 @@ export type GradeFixtureOptions = {
   timeoutMs?: number;
   imageDigest?: string;
   nodePathInContainer?: string;
+  nodeBinDirHost?: string;
   agentTimedOut?: boolean;
   nativeRunId?: string | null;
   nativeGradeOrTrialId?: string | null;
@@ -198,6 +200,7 @@ export type BuildGradingContainerArgvOptions = {
   imageDigest: string;
   workDirHost: string;
   nodePathInContainer: string;
+  nodeBinDirHost?: string;
   containerName?: string;
 };
 
@@ -218,6 +221,7 @@ export type RunInnerCheckerOptions = {
   runner?: GradeContainerRunner;
   timeoutMs?: number;
   imageDigest?: string;
+  nodeBinDirHost?: string;
   repoRoot?: string;
 };
 
@@ -259,6 +263,7 @@ const CHECKER_ENV_SCHEMA = z.strictObject({
   task: z.enum(INNER_FIXTURE_IDS),
   fixture: z.enum(INNER_FIXTURE_IDS).optional(),
   imageDigest: z.string().regex(IMAGE_DIGEST_RE).optional(),
+  nodeBinDirHost: z.string().min(1).optional(),
 });
 
 /** Extracts an errno code from an unknown filesystem error. */
@@ -817,6 +822,10 @@ export function buildGradingContainerArgv(
     options.containerName !== undefined
       ? ["--name", options.containerName]
       : [];
+  const nodeBinArgs =
+    options.nodeBinDirHost !== undefined
+      ? ["-v", `${options.nodeBinDirHost}:/opt/m2/bin:ro`]
+      : [];
   return [
     "run",
     "--rm",
@@ -833,6 +842,7 @@ export function buildGradingContainerArgv(
     WORKER_UID_GID,
     "--tmpfs",
     "/tmp:rw,noexec,nosuid,nodev,mode=0700",
+    ...nodeBinArgs,
     "-v",
     `${options.workDirHost}:/work:ro`,
     "-w",
@@ -964,6 +974,7 @@ async function _runInOfflineDockerGrader(
       imageDigest: invocation.imageDigest,
       workDirHost: workDir,
       nodePathInContainer: invocation.nodePathInContainer,
+      nodeBinDirHost: invocation.nodeBinDirHost,
       containerName,
     });
     return await _spawnGradingDocker(argv, containerName, invocation.timeoutMs);
@@ -1303,6 +1314,7 @@ export async function gradeFixture(
     timeoutMs: options.timeoutMs ?? DEFAULT_GRADING_CEILING_MS,
     imageDigest: options.imageDigest,
     nodePathInContainer: options.nodePathInContainer ?? EVAL_NODE_PATH,
+    nodeBinDirHost: options.nodeBinDirHost,
   });
   return _classifyContainerResult({
     fixtureId: fixture.id,
@@ -1381,6 +1393,7 @@ export async function runInnerChecker(
     task: options.env.SMEVALS_TASK,
     fixture: options.env.SMEVALS_TASK_FIXTURE,
     imageDigest: options.imageDigest ?? options.env.MAGPIE_INNER_GRADER_IMAGE,
+    nodeBinDirHost: options.nodeBinDirHost ?? options.env.MAGPIE_STAGED_NODE,
   });
   if (
     !parsedEnv.success ||
@@ -1401,6 +1414,7 @@ export async function runInnerChecker(
     runner: options.runner,
     timeoutMs: options.timeoutMs,
     imageDigest: parsedEnv.data.imageDigest,
+    nodeBinDirHost: parsedEnv.data.nodeBinDirHost,
     repoRoot: options.repoRoot,
   });
   return formatCheckerResult(grade);

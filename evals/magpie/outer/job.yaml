@@ -11,3 +11,12 @@ environment:
     - ./compose.yaml
 verifier:
   disable: false
+  env:
+    UV_OFFLINE: "1"
+    UV_NO_INDEX: "1"
+    UV_NO_CONFIG: "1"
+    UV_PYTHON_DOWNLOADS: "never"
+    UV_FIND_LINKS: /run/m2/verifier-replay/wheels
+    UV_CACHE_DIR: /run/m2/verifier-replay/uv-cache
+    UV_PYTHON_INSTALL_DIR: /run/m2/verifier-replay/python
+    MAGPIE_REPLAY_MANIFEST: /run/m2/verifier-replay/replay-manifest.json

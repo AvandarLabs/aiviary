@@ -12,14 +12,14 @@
   "uvTools": {
     "smevals": {
       "version": "0.2.0",
-      "file": "uv-tools/smevals-0.2.0",
+      "file": "uv-tools/smevals-0.2.0.tar",
       "sha256": {
         "status": "unresolved"
       }
     },
     "harbor": {
       "version": "0.30.0",
-      "file": "uv-tools/harbor-0.30.0",
+      "file": "uv-tools/harbor-0.30.0.tar",
       "sha256": {
         "status": "unresolved"
       }
@@ -69,6 +69,12 @@
     "pythonVersion": "3.13",
     "aptCurl": {
       "file": "verifier/apt/curl.deb",
+      "sha256": {
+        "status": "unresolved"
+      }
+    },
+    "aptPackagesIndex": {
+      "file": "verifier/apt/Packages",
       "sha256": {
         "status": "unresolved"
       }

@@ -270,6 +270,9 @@ async function _readRegularFileSafe(
   if (stats.isSymbolicLink() || !stats.isFile()) {
     throw new Error(`${label} must be a regular non-symlink file.`);
   }
+  if ((await realpath(filePath)) !== filePath) {
+    throw new Error(`${label} traversed an unexpected symlink.`);
+  }
   const handle = await open(filePath, SAFE_READ_FLAGS);
   try {
     const fdStats = await handle.stat();
@@ -506,10 +509,12 @@ function _slotResultToRunnerReply(
   ) {
     return { accepted: true, status: "completed", exitCode: 0 };
   }
+  const rawExit = result.execution.exitCode;
+  const failedExit = rawExit !== null && rawExit !== 0 ? rawExit : 1;
   return {
     accepted: true,
     status: "failed",
-    exitCode: result.execution.exitCode ?? 1,
+    exitCode: failedExit,
   };
 }
 
@@ -1030,6 +1035,37 @@ export async function runNativeSmevalsReport(
   }
 }
 
+/** Snapshots a confirmed-stopped inner container or degrades to `stop_unconfirmed`. */
+async function _snapshotStoppedInner(
+  options: Readonly<RunInnerOptions>,
+  fixtureId: InnerFixtureId,
+  containerId: string,
+  runDir: string,
+  result: Readonly<RunSlotResult>,
+): Promise<RunSlotResult> {
+  if (!result.stopConfirmed) {
+    return result;
+  }
+  try {
+    await snapshotFixture({
+      id: fixtureId,
+      containerId,
+      runDir,
+      supervisorDriver: options.slotOptions?.driver,
+      repoRoot: options.repoRoot,
+    });
+    return result;
+  } catch {
+    return {
+      ...result,
+      stopConfirmed: false,
+      failureReasons: [
+        ...new Set<ReasonCode>([...result.failureReasons, "stop_unconfirmed"]),
+      ],
+    };
+  }
+}
+
 /** Default parent slot executor composing Tasks 10, 15, and 17. */
 async function _defaultExecuteInnerSlot(
   options: Readonly<RunInnerOptions>,
@@ -1056,13 +1092,13 @@ async function _defaultExecuteInnerSlot(
     startNs: process.hrtime.bigint(),
     repoRoot: options.repoRoot,
   });
-  await snapshotFixture({
-    id: fixture.id,
-    containerId: options.containerId,
+  return _snapshotStoppedInner(
+    options,
+    fixture.id,
+    options.containerId,
     runDir,
-    repoRoot: options.repoRoot,
-  });
-  return result;
+    result,
+  );
 }
 
 type BuildInnerAttemptOptions = {

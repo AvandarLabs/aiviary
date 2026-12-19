@@ -597,6 +597,65 @@ describe("inner smevals driver and runner reconciliation", () => {
           repoRoot: REPO_ROOT,
         }),
       ).rejects.toThrow();
+
+      // 5. Never return exitCode 0 when stopConfirmed is false or coverage is partial;
+      // retain telemetry in an invalid Attempt instead of discarding it.
+      const unconfirmedRuns = join(tempRoot, "runs-unconfirmed");
+      await mkdir(unconfirmedRuns, { mode: 0o700 });
+      let unconfirmedExit = 0;
+      let unconfirmedOut = "";
+      const unconfirmedRow = await runInner({
+        slot,
+        runs: unconfirmedRuns,
+        campaignId: RUN_ID,
+        configId: CONFIG_ID,
+        repoRoot: REPO_ROOT,
+        autoRecoverMissingGrade: false,
+        executeSlot: async () => {
+          return _makeFakeSlotResult({
+            exitCode: 0,
+            stopConfirmed: false,
+            coverage: "partial",
+          });
+        },
+        runProcess: async (inv) => {
+          const runDir = await _createSmevalsRunDir(unconfirmedRuns, slot);
+          unconfirmedExit = await runInnerRunner(slot.arm, {
+            argv: [],
+            env: {
+              ...inv.env,
+              SMEVALS_MODEL: slot.model,
+              SMEVALS_TASK: slot.task,
+              SMEVALS_TASK_FIXTURE: slot.task,
+              SMEVALS_PROMPT: fixture.prompt,
+              SMEVALS_RUN_DIR: runDir,
+            },
+            repoRoot: REPO_ROOT,
+            writeStdout: (chunk) => {
+              unconfirmedOut += chunk;
+            },
+          });
+          await _writeNativeRecords({
+            runDir,
+            slot,
+            prompt: fixture.prompt,
+            runnerExitCode: unconfirmedExit,
+            outputText: unconfirmedOut,
+          });
+          return { exitCode: 1, stdout: "", stderr: "unconfirmed stop" };
+        },
+      });
+      expect(unconfirmedOut).toBe("failed\n");
+      expect(unconfirmedExit).toBe(1);
+      expect(unconfirmedRow.valid).toBe(false);
+      expect(unconfirmedRow.invalidationReasons).toContain("stop_unconfirmed");
+      expect(unconfirmedRow.invalidationReasons).toContain(
+        "accounting_incomplete",
+      );
+      expect(unconfirmedRow.execution.firstPromptTokens).toEqual({
+        status: "observed",
+        value: 120,
+      });
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

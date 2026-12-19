@@ -532,11 +532,13 @@ describe("innerGrade offline snapshot and grading", () => {
     expect(checkerStat.isFile()).toBe(true);
     expect((checkerStat.mode & 0o111) !== 0).toBe(true);
 
-    // 2. Verify Docker grading container argv enforces offline unprivileged isolation.
+    // 2. Verify Docker grading container argv enforces offline unprivileged isolation
+    // and mounts /opt/m2/bin:ro when nodeBinDirHost is staged outside innerImage.
     const dockerArgv = buildGradingContainerArgv({
       imageDigest: `node@sha256:${"a".repeat(64)}`,
       workDirHost: "/tmp/example-work",
       nodePathInContainer: "/opt/m2/bin/node",
+      nodeBinDirHost: "/tmp/staged-node/bin",
     });
     expect(dockerArgv).toContain("--network");
     expect(dockerArgv).toContain("none");
@@ -545,6 +547,7 @@ describe("innerGrade offline snapshot and grading", () => {
     expect(dockerArgv).toContain("no-new-privileges:true");
     expect(dockerArgv).toContain("10001:10001");
     expect(dockerArgv).toContain("--read-only");
+    expect(dockerArgv).toContain("/tmp/staged-node/bin:/opt/m2/bin:ro");
 
     // 3. Verify TAP parser extracts exact counts.
     const tap = parseNodeTapOutput(

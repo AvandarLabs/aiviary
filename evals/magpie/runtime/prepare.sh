@@ -2,9 +2,11 @@
 set -euo pipefail
 
 # Authorized public preparation for Magpie M2 offline evaluation inputs.
-# Separated strictly from offline `stageInputs`: this script materializes only
-# the three allowlisted Terminal-Bench 2.1 tasks, common Linux runtime, images,
-# offline uv tools, and grading-only verifier dependencies outside any Git repo.
+# Strictly separated from offline `stageInputs`: materializes all pinned
+# Terminal-Bench 2.1 tasks, Linux Node 26.15.0 + pnpm 10.30.3 runtime,
+# exported Docker image archives, offline uv tools, and grading-only offline
+# verifier assets (apt curl repo + Packages metadata, uv 0.9.5, Python 3.13,
+# transitive wheels) and records observed SHA-256 digests in $INPUTS/stage.v1.json.
 
 usage() {
   cat >&2 <<'EOF'
@@ -15,6 +17,11 @@ EOF
 
 INPUTS=""
 PLATFORM="${MAGPIE_TARGET_PLATFORM:-linux/arm64}"
+NODE_VERSION="26.15.0"
+PNPM_VERSION="10.30.3"
+UV_VERIFIER_VERSION="0.9.5"
+PYTHON_VERIFIER_VERSION="3.13"
+BASE_DEBIAN_IMAGE="${MAGPIE_BASE_DEBIAN_IMAGE:-debian:bookworm-slim}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -37,28 +44,51 @@ done
 [ -n "$INPUTS" ] || usage
 
 case "$PLATFORM" in
-  linux/arm64|linux/amd64) ;;
+  linux/arm64)
+    NODE_ARCH="arm64"
+    UV_TRIPLE="aarch64-unknown-linux-gnu"
+    ;;
+  linux/amd64)
+    NODE_ARCH="x64"
+    UV_TRIPLE="x86_64-unknown-linux-gnu"
+    ;;
   *)
     echo "Unsupported target platform: $PLATFORM" >&2
     exit 2
     ;;
 esac
 
-REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-VERIFY_PY="$REPO_ROOT/evals/magpie/outer/verify_task.py"
+# 1. Verify $INPUTS is not a symlink and lies strictly outside every Git repo.
+if [ -L "$INPUTS" ]; then
+  echo "Refusing symlink inputs directory: $INPUTS" >&2
+  exit 2
+fi
+mkdir -p -m 0700 "$INPUTS"
+INPUTS="$(cd "$INPUTS" && pwd -P)"
+if git -C "$INPUTS" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "Refusing inputs directory inside a Git repository: $INPUTS" >&2
+  exit 2
+fi
 
-export SKIP_SKILLS_INSTALL=1
-
-# 1. Verify host Docker context, Compose, and selected Linux platform.
-docker info --format '{{.OSType}}/{{.Architecture}}' >/dev/null
+# 2. Verify host Docker daemon platform matches $PLATFORM and Compose works.
+HOST_PLATFORM="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')"
+if [ "$HOST_PLATFORM" != "$PLATFORM" ]; then
+  echo "Docker platform mismatch: expected $PLATFORM, got $HOST_PLATFORM" >&2
+  exit 2
+fi
 docker compose version >/dev/null
+DOCKER_CONTEXT="$(docker context show)"
+
+REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd -P)"
+VERIFY_PY="$REPO_ROOT/evals/magpie/outer/verify_task.py"
+export SKIP_SKILLS_INSTALL=1
 
 mkdir -p -m 0700 "$INPUTS/tasks" "$INPUTS/images" "$INPUTS/runtime/bin" \
   "$INPUTS/runtime/workspace" "$INPUTS/uv-tools" \
   "$INPUTS/verifier/apt" "$INPUTS/verifier/uv-installer" \
   "$INPUTS/verifier/python" "$INPUTS/verifier/wheels"
 
-# 2. Materialize ONLY the three allowlisted Terminal-Bench 2.1 entries by exact digest.
+# 3. Materialize ONLY the three allowlisted Terminal-Bench 2.1 tasks by exact digest.
 TASKS=(
   "constraints-scheduling:91dd6f87e1ee508328d5aafbd99a6bd1ccc47bc22671b4aaa4060bda492deb53"
   "log-summary-date-ranges:27b074a2f10fff7606e096f3abd8dced418ad8fda0f53d88acbe477f2d9ceaf6"
@@ -73,11 +103,29 @@ for entry in "${TASKS[@]}"; do
     uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$target"
   fi
   uv run --offline --no-project --with harbor==0.30.0 python -B \
-    "$VERIFY_PY" --task-dir "$target" --expected-digest "sha256:$digest" --json >/dev/null
+    "$VERIFY_PY" --task-dir "$target" --expected-digest "sha256:$digest" --json \
+    >"$INPUTS/tasks/.${task}.verified.json"
 done
 
-# 3. Stage read-only Linux workspace (no .git, personal homes, Docker socket, hidden/solutions).
-# Workspace links remain outside node_modules and Linux deps are installed with pnpm 10.30.3.
+# 4. Materialize pinned Linux Node 26.15.0 binary and verify SHASUMS256.txt.
+NODE_TAR="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+NODE_URL="https://nodejs.org/dist/v${NODE_VERSION}/${NODE_TAR}"
+NODE_SUMS_URL="https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"
+TMP_STAGE="$(mktemp -d)"
+trap 'rm -rf "$TMP_STAGE"' EXIT
+
+curl -fsSL "$NODE_SUMS_URL" -o "$TMP_STAGE/SHASUMS256.txt"
+curl -fsSL "$NODE_URL" -o "$TMP_STAGE/$NODE_TAR"
+(
+  cd "$TMP_STAGE"
+  grep "  ${NODE_TAR}\$" SHASUMS256.txt | shasum -a 256 -c - >/dev/null
+)
+tar -xJf "$TMP_STAGE/$NODE_TAR" -C "$TMP_STAGE"
+cp "$TMP_STAGE/node-v${NODE_VERSION}-linux-${NODE_ARCH}/bin/node" "$INPUTS/runtime/bin/node"
+chmod 0755 "$INPUTS/runtime/bin/node"
+
+# 5. Stage read-only Linux workspace (no .git, personal homes, Docker socket, hidden/solutions)
+# and install exact Linux dependencies using pinned pnpm 10.30.3 inside $PLATFORM.
 rsync -a --delete \
   --exclude '.git' \
   --exclude 'node_modules' \
@@ -96,15 +144,188 @@ rsync -a --delete \
   "$REPO_ROOT/scripts" \
   "$INPUTS/runtime/workspace/"
 
-# 4. Warm offline uv tools (smevals@0.2.0 and harbor@0.30.0) without pulling models.
+docker pull --platform "$PLATFORM" "$BASE_DEBIAN_IMAGE" >/dev/null
+docker run --rm --platform "$PLATFORM" \
+  -e SKIP_SKILLS_INSTALL=1 \
+  -v "$INPUTS/runtime/workspace:/opt/m2/workspace" \
+  -v "$INPUTS/runtime/bin:/opt/m2/bin:ro" \
+  -w /opt/m2/workspace \
+  "$BASE_DEBIAN_IMAGE" \
+  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null; export PATH=/opt/m2/bin:\$PATH; corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate && pnpm install --frozen-lockfile"
+
+# 6. Build/tag and export pinned Docker image archives (.tar) for inner, supervisor, and 3 tasks.
+docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-inner:staged"
+docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-supervisor:staged"
+docker save -o "$INPUTS/images/inner.tar" "magpie-m2-inner:staged"
+docker save -o "$INPUTS/images/supervisor.tar" "magpie-m2-supervisor:staged"
+
+for entry in "${TASKS[@]}"; do
+  task="${entry%%:*}"
+  docker build --platform "$PLATFORM" -t "magpie-m2-outer-${task}:staged" \
+    "$INPUTS/tasks/$task/environment" >/dev/null
+  docker save -o "$INPUTS/images/${task}.tar" "magpie-m2-outer-${task}:staged"
+done
+
+# 7. Materialize grading-only offline verifier deps:
+#    apt curl + transitive .debs + dpkg-scanpackages Packages index,
+#    uv 0.9.5 installer & tarball, Python 3.13 archive, and transitive wheels.
+docker run --rm --platform "$PLATFORM" \
+  -v "$INPUTS/verifier/apt:/out-apt" \
+  "$BASE_DEBIAN_IMAGE" \
+  sh -c 'set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends dpkg-dev apt-rdepends >/dev/null; cd /out-apt; deps="$(apt-rdepends curl 2>/dev/null | grep -v "^ " | grep -v "^PreDepends:" | sort -u)"; apt-get download $deps >/dev/null; dpkg-scanpackages . /dev/null > Packages'
+
+curl -fsSL "https://astral.sh/uv/${UV_VERIFIER_VERSION}/install.sh" \
+  -o "$INPUTS/verifier/uv-installer/install.sh"
+chmod 0755 "$INPUTS/verifier/uv-installer/install.sh"
+curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERIFIER_VERSION}/uv-${UV_TRIPLE}.tar.gz" \
+  -o "$INPUTS/verifier/uv-installer/uv-${UV_TRIPLE}.tar.gz"
+
+docker run --rm --platform "$PLATFORM" \
+  -v "$INPUTS/verifier/wheels:/out-wheels" \
+  -v "$INPUTS/verifier/python:/out-python" \
+  "python:${PYTHON_VERIFIER_VERSION}-slim-bookworm" \
+  sh -c 'set -eu; pip download --dest /out-wheels pytest==8.4.1 pytest-json-ctrf==0.3.5 pandas==2.3.3 pyarrow==22.0.0 >/dev/null; tar -czf /out-python/python-3.13.tar.gz -C /usr/local bin/python3.13 lib/python3.13'
+
+# 8. Warm offline uv tools (smevals@0.2.0 and harbor@0.30.0) without pulling models.
 uvx smevals@0.2.0 --version >/dev/null
 uvx harbor@0.30.0 --version >/dev/null
+UV_CACHE_ROOT="$(uv cache dir)"
+tar -cf "$INPUTS/uv-tools/smevals-0.2.0.tar" -C "$UV_CACHE_ROOT" .
+tar -cf "$INPUTS/uv-tools/harbor-0.30.0.tar" -C "$UV_CACHE_ROOT" .
 
-cat >&2 <<EOF
-Prepared allowlisted tasks and workspace template in $INPUTS for $PLATFORM.
-Complete image export/load, pinned Linux Node 26.15.0 + pnpm 10.30.3 install,
-and grading-only verifier assets (apt curl, uv 0.9.5, Python 3.13, pytest 8.4.1,
-pytest-json-ctrf 0.3.5, pandas 2.3.3, pyarrow 22.0.0), then record observed
-hashes into stage.v1.json and run:
-  pnpm magpie-eval stage --inputs "$INPUTS" --out "\$CAMPAIGN"
-EOF
+# 9. Record observed SHA-256 digests, replay-manifest.json, and resolved stage.v1.json.
+python3 -B - "$INPUTS" "$PLATFORM" "$DOCKER_CONTEXT" "$UV_TRIPLE" <<'PY'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+inputs = Path(sys.argv[1])
+platform = sys.argv[2]
+docker_ctx = sys.argv[3]
+uv_triple = sys.argv[4]
+
+def sha256_file(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+def hash_tree(root: Path) -> str:
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        for name in dirnames:
+            full = Path(dirpath) / name
+            rel = full.relative_to(root).as_posix()
+            entries.append({"path": rel, "type": "dir", "mode": full.lstat().st_mode & 0o777})
+        for name in filenames:
+            full = Path(dirpath) / name
+            rel = full.relative_to(root).as_posix()
+            data = full.read_bytes()
+            entries.append({"path": rel, "type": "file", "mode": full.lstat().st_mode & 0o777, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
+    entries.sort(key=lambda item: item["path"])
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+def inspect_image(tag: str, archive_rel: str) -> dict:
+    raw = json.loads(subprocess.check_output(["docker", "image", "inspect", "--format", "{{json .}}", tag], text=True))
+    digest = (raw.get("RepoDigests") or [None])[0]
+    platform_digest = digest.split("@")[1] if digest and "@" in digest else raw["Id"]
+    return {
+        "imageId": raw["Id"],
+        "platformDigest": platform_digest,
+        "archivePath": archive_rel,
+        "archiveSha256": sha256_file(inputs / archive_rel),
+        "layers": raw.get("RootFS", {}).get("Layers", []),
+    }
+
+install_rel = "verifier/uv-installer/install.sh"
+uv_dist_rel = f"verifier/uv-installer/uv-{uv_triple}.tar.gz"
+replay_manifest = {
+    "schemaVersion": 1,
+    "urls": {
+        "https://astral.sh/uv/0.9.5/install.sh": {
+            "path": f"/run/m2/verifier-replay/{install_rel}",
+            "sha256": sha256_file(inputs / install_rel),
+        },
+        f"https://github.com/astral-sh/uv/releases/download/0.9.5/uv-{uv_triple}.tar.gz": {
+            "path": f"/run/m2/verifier-replay/{uv_dist_rel}",
+            "sha256": sha256_file(inputs / uv_dist_rel),
+        },
+    },
+}
+(inputs / "verifier" / "replay-manifest.json").write_text(json.dumps(replay_manifest, indent=2) + "\n")
+
+curl_debs = sorted((inputs / "verifier" / "apt").glob("curl_*.deb"))
+assert curl_debs, "Missing downloaded curl .deb"
+curl_deb_rel = curl_debs[0].relative_to(inputs).as_posix()
+
+def find_wheel(prefix: str, version: str) -> dict:
+    hits = sorted((inputs / "verifier" / "wheels").glob(f"{prefix}-{version}*.whl"))
+    assert hits, f"Missing wheel {prefix}=={version}"
+    rel = hits[0].relative_to(inputs).as_posix()
+    return {"version": version, "file": rel, "sha256": sha256_file(hits[0])}
+
+upstream_rev = os.environ.get("MAGPIE_UPSTREAM_TB_REV", "").strip()
+if len(upstream_rev) != 40 or any(ch not in "0123456789abcdef" for ch in upstream_rev):
+    raise SystemExit("MAGPIE_UPSTREAM_TB_REV must be set to the verified 40-char hex Terminal-Bench 2.1 upstream commit SHA.")
+
+tasks_out = {}
+for task_id in ("constraints-scheduling", "log-summary-date-ranges", "multi-source-data-merger"):
+    verified = json.loads((inputs / "tasks" / f".{task_id}.verified.json").read_text())
+    tasks_out[task_id] = {
+        "id": task_id,
+        "harborRef": f"terminal-bench/{task_id}",
+        "harborDigest": verified["harborDigest"],
+        "upstreamRevision": upstream_rev,
+        "instructionSha256": verified["instructionSha256"],
+        "environmentTreeSha256": verified["environmentTreeSha256"],
+        "testsTreeSha256": verified["testsTreeSha256"],
+        "testShSha256": verified["testShSha256"],
+        "image": inspect_image(f"magpie-m2-outer-{task_id}:staged", f"images/{task_id}.tar"),
+    }
+
+inner_img = inspect_image("magpie-m2-inner:staged", "images/inner.tar")
+sup_img = inspect_image("magpie-m2-supervisor:staged", "images/supervisor.tar")
+manifest = {
+    "schemaVersion": 1,
+    "status": "resolved",
+    "platform": platform,
+    "platformDigest": inner_img["platformDigest"],
+    "dockerContext": docker_ctx,
+    "nodeVersion": "26.15.0",
+    "pnpmVersion": "10.30.3",
+    "uvTools": {
+        "smevals": {"version": "0.2.0", "file": "uv-tools/smevals-0.2.0.tar", "sha256": sha256_file(inputs / "uv-tools/smevals-0.2.0.tar")},
+        "harbor": {"version": "0.30.0", "file": "uv-tools/harbor-0.30.0.tar", "sha256": sha256_file(inputs / "uv-tools/harbor-0.30.0.tar")},
+    },
+    "runtime": {
+        "nodeBinaryPath": "runtime/bin/node",
+        "nodeBinarySha256": sha256_file(inputs / "runtime/bin/node"),
+        "workspaceTreeSha256": hash_tree(inputs / "runtime/workspace"),
+        "innerImage": inner_img,
+        "supervisorImage": sup_img,
+    },
+    "verifierDeps": {
+        "uvVersion": "0.9.5",
+        "pythonVersion": "3.13",
+        "aptCurl": {"file": curl_deb_rel, "sha256": sha256_file(inputs / curl_deb_rel)},
+        "aptPackagesIndex": {"file": "verifier/apt/Packages", "sha256": sha256_file(inputs / "verifier/apt/Packages")},
+        "uvInstaller": {"url": "https://astral.sh/uv/0.9.5/install.sh", "file": install_rel, "sha256": sha256_file(inputs / install_rel)},
+        "uvDistribution": {"url": f"https://github.com/astral-sh/uv/releases/download/0.9.5/uv-{uv_triple}.tar.gz", "file": uv_dist_rel, "sha256": sha256_file(inputs / uv_dist_rel)},
+        "pythonArchive": {"file": "verifier/python/python-3.13.tar.gz", "sha256": sha256_file(inputs / "verifier/python/python-3.13.tar.gz")},
+        "wheels": {
+            "pytest": find_wheel("pytest", "8.4.1"),
+            "pytest-json-ctrf": find_wheel("pytest_json_ctrf", "0.3.5"),
+            "pandas": find_wheel("pandas", "2.3.3"),
+            "pyarrow": find_wheel("pyarrow", "22.0.0"),
+        },
+    },
+    "tasks": tasks_out,
+    "reproductionCommands": {
+        "prepare": "./evals/magpie/runtime/prepare.sh --inputs $INPUTS",
+        "downloadTask": "uvx harbor@0.30.0 download \"terminal-bench/$task@sha256:$digest\" --export -o \"$INPUTS/tasks/$task\"",
+        "loadImage": "docker image load --input \"$INPUTS/images/$task.tar\"",
+        "stage": "pnpm magpie-eval stage --inputs $INPUTS --out $CAMPAIGN",
+    },
+}
+(inputs / "stage.v1.json").write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+
+echo "Prepared and recorded resolved offline inputs in $INPUTS/stage.v1.json" >&2

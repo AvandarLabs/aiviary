@@ -6,6 +6,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -22,11 +23,13 @@ import {
   classifyVerifierControl,
   loadStageManifest,
   REQUIRED_VERIFIER_WHEELS,
+  STAGE_MANIFEST_RESOLVED_SCHEMA,
   stageInputs,
 } from "./stage.ts";
 import type {
   DockerStageInspector,
   StagedTaskVerifier,
+  StageL1SuiteControls,
   StageManifest,
   VerifierControlRunner,
 } from "./stage.ts";
@@ -60,6 +63,8 @@ type SyntheticStageFixture = {
   dockerInspector: DockerStageInspector;
   taskVerifier: StagedTaskVerifier;
   controlRunner: VerifierControlRunner;
+  suiteControls: StageL1SuiteControls;
+  ollamaVersions: { server: string; client: string };
 };
 
 /** Builds a complete, verified synthetic offline staging directory for tests. */
@@ -105,9 +110,13 @@ async function _createSyntheticStage(
     mode: 0o644,
   });
 
-  // Verifier offline dependencies: apt curl, uv 0.9.5 installer/dist, Python 3.13, wheels.
+  // Verifier offline dependencies: apt curl + Packages metadata, uv 0.9.5, Python 3.13, wheels.
   const aptDeb = join(inputsDir, "verifier", "apt", "curl_8.5.0_arm64.deb");
   await writeFile(aptDeb, "synthetic-curl-deb\n", { mode: 0o644 });
+  const aptPackages = join(inputsDir, "verifier", "apt", "Packages");
+  await writeFile(aptPackages, "Package: curl\nVersion: 8.5.0\n", {
+    mode: 0o644,
+  });
   const uvInstallSh = join(inputsDir, "verifier", "uv-installer", "install.sh");
   await writeFile(uvInstallSh, "#!/bin/sh\necho uv 0.9.5\n", { mode: 0o755 });
   const uvDist = join(
@@ -120,13 +129,17 @@ async function _createSyntheticStage(
   const pyDist = join(inputsDir, "verifier", "python", "python-3.13.tar.gz");
   await writeFile(pyDist, "synthetic-python-3.13\n", { mode: 0o644 });
 
-  const wheelsRecord: Record<string, { file: string; sha256: string }> = {};
+  const wheelsRecord: Record<
+    string,
+    { version: string; file: string; sha256: string }
+  > = {};
   for (const wheel of REQUIRED_VERIFIER_WHEELS) {
     const fileName = `${wheel.name.replace(/-/g, "_")}-${wheel.version}-py3-none-any.whl`;
     const filePath = join(inputsDir, "verifier", "wheels", fileName);
     const content = `wheel:${wheel.name}==${wheel.version}\n`;
     await writeFile(filePath, content, { mode: 0o644 });
     wheelsRecord[wheel.name] = {
+      version: wheel.version,
       file: `verifier/wheels/${fileName}`,
       sha256: sha256Hex(content),
     };
@@ -298,6 +311,10 @@ async function _createSyntheticStage(
         file: "verifier/apt/curl_8.5.0_arm64.deb",
         sha256: sha256Hex(await readFile(aptDeb)),
       },
+      aptPackagesIndex: {
+        file: "verifier/apt/Packages",
+        sha256: sha256Hex(await readFile(aptPackages)),
+      },
       uvInstaller: {
         url: "https://astral.sh/uv/0.9.5/install.sh",
         file: "verifier/uv-installer/install.sh",
@@ -388,6 +405,18 @@ async function _createSyntheticStage(
     };
   };
 
+  const suiteControls: StageL1SuiteControls = {
+    runInnerControls: async () => {
+      return { ok: true };
+    },
+    runHarborAdapterTests: async () => {
+      return { ok: true };
+    },
+    runForcedTimeoutControl: async () => {
+      return { ok: true };
+    },
+  };
+
   return {
     root,
     inputsDir,
@@ -397,6 +426,8 @@ async function _createSyntheticStage(
     dockerInspector,
     taskVerifier,
     controlRunner,
+    suiteControls,
+    ollamaVersions: { server: "0.41.2", client: "0.41.5" },
   };
 }
 
@@ -404,7 +435,7 @@ describe("stage offline runtime and verifier replay", () => {
   it("requires the pinned platform and actual offline tests", async () => {
     const fx = await _createSyntheticStage("magpie-stage-main-");
     try {
-      // 1. Happy path against complete synthetic offline inputs.
+      // 1. Happy path against complete synthetic offline inputs + observed Ollama versions.
       const campaign = await stageInputs({
         inputs: fx.inputsDir,
         out: fx.outDir,
@@ -413,13 +444,45 @@ describe("stage offline runtime and verifier replay", () => {
         dockerInspector: fx.dockerInspector,
         taskVerifier: fx.taskVerifier,
         controlRunner: fx.controlRunner,
+        suiteControls: fx.suiteControls,
+        ollamaVersions: fx.ollamaVersions,
       });
       expect(CAMPAIGN_SCHEMA.safeParse(campaign).success).toBe(true);
       expect(campaign.gates.L1).toBe("passed");
+      expect(campaign.versions.ollamaServer).toBe("0.41.2");
+      expect(campaign.versions.ollamaClient).toBe("0.41.5");
       const acceptedTasks = Object.keys(campaign.digests.outerImages);
       expect(acceptedTasks).toEqual(orderedIds);
       const persisted = await readEvidence(fx.outDir);
       expect(persisted.campaign.runId).toBe(campaign.runId);
+
+      // 1b. Failing L1 suite controls (inner, Harbor unittest, forced-timeout) block L1 pass.
+      for (const failingControl of [
+        "runInnerControls",
+        "runHarborAdapterTests",
+        "runForcedTimeoutControl",
+      ] as const) {
+        const failedOut = join(fx.root, `out-fail-${failingControl}`);
+        await expect(
+          stageInputs({
+            inputs: fx.inputsDir,
+            out: failedOut,
+            manifestPath: fx.manifestPath,
+            repoRoot: REPO_ROOT,
+            dockerInspector: fx.dockerInspector,
+            taskVerifier: fx.taskVerifier,
+            controlRunner: fx.controlRunner,
+            ollamaVersions: fx.ollamaVersions,
+            suiteControls: {
+              ...fx.suiteControls,
+              [failingControl]: async () => {
+                return { ok: false, reason: "staging_failed" };
+              },
+            },
+          }),
+        ).rejects.toThrow();
+        await expect(lstat(join(failedOut, "campaign.json"))).rejects.toThrow();
+      }
 
       // 2. Reject a fourth task directory under $inputs/tasks.
       const extraTaskDir = join(fx.inputsDir, "tasks", "unexpected-fourth");
@@ -433,6 +496,8 @@ describe("stage offline runtime and verifier replay", () => {
           dockerInspector: fx.dockerInspector,
           taskVerifier: fx.taskVerifier,
           controlRunner: fx.controlRunner,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
         }),
       ).rejects.toThrow();
       await rm(extraTaskDir, { recursive: true, force: true });
@@ -450,6 +515,8 @@ describe("stage offline runtime and verifier replay", () => {
             return { ...base, harborDigest: "sha256:1234" };
           },
           controlRunner: fx.controlRunner,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
         }),
       ).rejects.toThrow();
 
@@ -471,6 +538,8 @@ describe("stage offline runtime and verifier replay", () => {
           dockerInspector: fx.dockerInspector,
           taskVerifier: fx.taskVerifier,
           controlRunner: fx.controlRunner,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
         }),
       ).rejects.toThrow();
       await writeFile(instrPath, origInstr, { mode: 0o644 });
@@ -491,6 +560,8 @@ describe("stage offline runtime and verifier replay", () => {
           },
           taskVerifier: fx.taskVerifier,
           controlRunner: fx.controlRunner,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
         }),
       ).rejects.toThrow();
 
@@ -514,6 +585,8 @@ describe("stage offline runtime and verifier replay", () => {
           },
           taskVerifier: fx.taskVerifier,
           controlRunner: fx.controlRunner,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
         }),
       ).rejects.toThrow();
 
@@ -533,6 +606,8 @@ describe("stage offline runtime and verifier replay", () => {
           dockerInspector: fx.dockerInspector,
           taskVerifier: fx.taskVerifier,
           controlRunner: fx.controlRunner,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
         }),
       ).rejects.toThrow();
       await writeFile(pyarrowPath, pyarrowBytes, { mode: 0o644 });
@@ -560,6 +635,8 @@ describe("stage offline runtime and verifier replay", () => {
           repoRoot: REPO_ROOT,
           dockerInspector: fx.dockerInspector,
           taskVerifier: fx.taskVerifier,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
           controlRunner: async (opts) => {
             const base = await fx.controlRunner(opts);
             if (opts.mode === "negative") {
@@ -597,7 +674,7 @@ describe("stage offline runtime and verifier replay", () => {
         { mode: 0o600 },
       );
 
-      // 1. Pinned URL + allowed flags returns exact cached bytes.
+      // 1. Pinned URL + uv install.sh flags (--proto =https, --tlsv1.2, --retry 3) returns exact cached bytes.
       const fetched = execFileSync(
         "python3",
         [
@@ -607,6 +684,11 @@ describe("stage offline runtime and verifier replay", () => {
           "--manifest",
           manifestPath,
           "--",
+          "--proto",
+          "=https",
+          "--tlsv1.2",
+          "--retry",
+          "3",
           "-LsSf",
           "https://astral.sh/uv/0.9.5/install.sh",
         ],
@@ -700,8 +782,11 @@ describe("stage offline runtime and verifier replay", () => {
       );
       expect(JSON.parse(stagedEnvJson)).toMatchObject({
         UV_OFFLINE: "1",
+        UV_NO_INDEX: "1",
         UV_NO_CONFIG: "1",
         UV_PYTHON_DOWNLOADS: "never",
+        UV_FIND_LINKS: join(tempRoot, "bundle-ok", "wheels"),
+        UV_CACHE_DIR: join(tempRoot, "bundle-ok", "uv-cache"),
       });
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
@@ -755,14 +840,64 @@ describe("stage offline runtime and verifier replay", () => {
     }
   });
 
-  it("fails closed on checked-in unresolved stage.v1.json and validates prepare.sh", async () => {
+  it("fails closed on checked-in unresolved stage.v1.json, aligns resolved schema, rejects symlink manifest, and validates prepare.sh", async () => {
     const checkedIn = await loadStageManifest(CHECKED_IN_STAGE_MANIFEST);
     expect(checkedIn.status).toBe("unresolved");
+
+    // Flip a deep copy of checked-in stage.v1.json to status="resolved" with valid hashes
+    // and assert it validates cleanly against STAGE_MANIFEST_RESOLVED_SCHEMA.
+    const rawTemplate = JSON.parse(
+      await readFile(CHECKED_IN_STAGE_MANIFEST, "utf8"),
+    ) as Record<string, unknown>;
+    const resolvePlaceholders = (node: unknown, key = ""): unknown => {
+      if (
+        typeof node === "object" &&
+        node !== null &&
+        !Array.isArray(node) &&
+        Object.keys(node as Record<string, unknown>).length === 1 &&
+        (node as Record<string, unknown>).status === "unresolved"
+      ) {
+        if (key === "layers") {
+          return [`sha256:${"a".repeat(64)}`];
+        }
+        if (key === "upstreamRevision") {
+          return "1".repeat(40);
+        }
+        if (key === "platformDigest" || key === "imageId") {
+          return `sha256:${"2".repeat(64)}`;
+        }
+        return "3".repeat(64);
+      }
+      if (typeof node === "object" && node !== null && !Array.isArray(node)) {
+        return Object.fromEntries(
+          Object.entries(node as Record<string, unknown>).map(([k, v]) => {
+            return [k, resolvePlaceholders(v, k)];
+          }),
+        );
+      }
+      return node;
+    };
+    const populated = {
+      ...(resolvePlaceholders(rawTemplate) as Record<string, unknown>),
+      status: "resolved",
+    };
+    const parsedResolved = STAGE_MANIFEST_RESOLVED_SCHEMA.safeParse(populated);
+    expect(
+      parsedResolved.success,
+      parsedResolved.success ? "" : JSON.stringify(parsedResolved.error.issues),
+    ).toBe(true);
 
     const tempRoot = await realpath(
       await mkdtemp(join(tmpdir(), "magpie-stage-unresolved-")),
     );
     try {
+      // Symlinked stage.v1.json must be rejected by loadStageManifest before realpath.
+      const linkedManifest = join(tempRoot, "linked-stage.v1.json");
+      await symlink(CHECKED_IN_STAGE_MANIFEST, linkedManifest);
+      await expect(loadStageManifest(linkedManifest)).rejects.toThrow(
+        /symlink/i,
+      );
+
       const inputsDir = join(tempRoot, "inputs");
       const outDir = join(tempRoot, "out");
       await mkdir(inputsDir, { mode: 0o700 });
@@ -781,5 +916,22 @@ describe("stage offline runtime and verifier replay", () => {
     expect(prepStat.isFile()).toBe(true);
     expect((prepStat.mode & 0o111) !== 0).toBe(true);
     execFileSync("bash", ["-n", PREPARE_SH], { stdio: "pipe" });
+    const prepText = await readFile(PREPARE_SH, "utf8");
+    expect(prepText).toContain("is-inside-work-tree");
+    expect(prepText).toContain("docker save");
+    expect(prepText).toContain("dpkg-scanpackages");
+    expect(prepText).toContain('NODE_VERSION="26.15.0"');
+    expect(prepText).toContain("node-v${NODE_VERSION}-linux");
+
+    // Verify prepare.sh rejects an --inputs directory inside this Git repository.
+    let insideRepoExit = 0;
+    try {
+      execFileSync(PREPARE_SH, ["--inputs", REPO_ROOT], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error: unknown) {
+      insideRepoExit = (error as { status?: number }).status ?? -1;
+    }
+    expect(insideRepoExit).toBe(2);
   });
 });

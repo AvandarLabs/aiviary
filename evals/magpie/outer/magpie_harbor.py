@@ -113,11 +113,11 @@ class MagpieAgent(BaseAgent):
         self._container_id = container_id
         self._setup_done = True
 
-    async def _notify_cancel_shielded(self) -> None:
+    async def _notify_cancel_shielded(self) -> dict[str, Any] | None:
         if self._container_id is None:
-            return
+            return None
         try:
-            await self._send_control(
+            return await self._send_control(
                 {
                     "op": "cancel",
                     "token": self._token,
@@ -127,7 +127,7 @@ class MagpieAgent(BaseAgent):
                 }
             )
         except Exception:
-            pass
+            return None
 
     async def run(
         self,
@@ -143,7 +143,7 @@ class MagpieAgent(BaseAgent):
         actual_sha = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
         if actual_sha != self._expected_instruction_sha256:
             raise ValueError(
-                "Harbor instruction bytes did not match pinned instruction.md SHA-256."
+                "Harbor instruction bytes did not match pinned stripped instruction SHA-256."
             )
         self._dispatched = True
         try:
@@ -159,7 +159,11 @@ class MagpieAgent(BaseAgent):
                 }
             )
         except asyncio.CancelledError:
-            await asyncio.shield(self._notify_cancel_shielded())
+            cancel_reply = await asyncio.shield(self._notify_cancel_shielded())
+            if cancel_reply is None or not cancel_reply.get("accepted"):
+                raise RuntimeError(
+                    "Supervisor could not confirm shutdown on cancellation (stop_unconfirmed)."
+                )
             raise
         if not reply.get("accepted"):
             raise RuntimeError(

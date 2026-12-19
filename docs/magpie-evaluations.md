@@ -346,16 +346,19 @@ from strictly offline L1 verification:
   the hex digest with `sha256:` exactly once, alongside unfollowed SHA-256
   checks of `instruction.md`, `environment/`, `tests/`, and `tests/test.sh`.
 - **Grading-only offline replay (`replay.py`, `classifyVerifierControl`):**
-  Supplies a sealed local apt source for `curl`, exact `uv 0.9.5` installer and
-  distribution archives, Python `3.13`, and offline wheels (`pytest==8.4.1`,
+  Supplies a sealed local apt source for `curl` (including `dpkg-scanpackages`
+  `Packages` metadata), exact `uv 0.9.5` installer and distribution archives,
+  Python `3.13`, and offline transitive wheels (`pytest==8.4.1`,
   `pytest-json-ctrf==0.3.5`, `pandas==2.3.3`, `pyarrow==22.0.0`) with
-  `UV_OFFLINE=1` only after confirmed worker stop (`--stop-confirmed`). The
-  grading `curl-shim` routes only exact pinned URLs and allowlisted flags to
-  SHA-256-verified local bytes, preserving failure statuses and rejecting every
-  uncached URL. Positive and negative offline controls prove unchanged
-  `tests/test.sh`, real collected test counts (> 0), and expected rewards; a
-  bootstrap error or zero collected tests (even with reward `0`) is classified
-  as an infrastructure fault (`bootstrap_failed` or `no_tests_collected`).
+  `UV_OFFLINE=1`, `UV_NO_INDEX=1`, and `UV_FIND_LINKS` only after confirmed
+  worker stop (`--stop-confirmed`). The grading `curl-shim` supports the flags
+  used by `uv`'s `install.sh` (`--proto =https`, `--tlsv1.2`, `--retry`, etc.)
+  and routes only exact pinned URLs to SHA-256-verified local bytes, preserving
+  failure statuses and rejecting every uncached URL. `stageInputs()` executes
+  all required L1 controls (inner positive/negative controls, outer
+  positive/negative controls, `test_magpie_harbor.py`, and the forced-timeout
+  detached-writer Harbor control) and observes local Ollama server/client
+  versions before marking `gates.L1 = "passed"`.
 - **Recovery commands for missing tasks or images:**
 
 ```sh
@@ -375,33 +378,40 @@ in-container control paths:
 - **Sealed local job and Compose pins (`job.yaml`, `compose.yaml`,
   `verifyOuterJobConfig`):** Pins Harbor `schema_version: 2`, `n_samples: 1`,
   `n_concurrent_trials: 1`, `timeout_multiplier: 1.0`, `retry.max_retries: 0`,
-  `environment.force_build: false`, `verifier.disable: false`, and
-  `environment.extra_docker_compose: ["./compose.yaml"]`. `compose.yaml`
-  overrides `main` with digest-pinned `${MAGPIE_TASK_IMAGE}`,
-  `pull_policy: never`, `network_mode: none`, non-root `user: "10002:10002"`,
-  `working_dir: /app`, `privileged: false`, `cap_drop: ["ALL"]`,
-  `security_opt: ["no-new-privileges:true"]`, private `local` logging,
-  read-only `/opt/m2/workspace` and `/opt/m2/bin`, per-slot `/run/m2/relay`,
-  and `0700` tmpfs `/run/m2/home` owned by `10001:10001`.
+  `environment.force_build: false`, `verifier.disable: false`, offline
+  `verifier.env` (`UV_OFFLINE=1`, `UV_NO_INDEX=1`, `UV_FIND_LINKS`,
+  `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `MAGPIE_REPLAY_MANIFEST`), and
+  `environment.extra_docker_compose: ["./compose.yaml"]` (verified to resolve
+  to `composePath`). `compose.yaml` configures `main` with digest-pinned
+  `${MAGPIE_TASK_IMAGE}`, `pull_policy: never`, `network_mode: none`,
+  `working_dir: /app`, `privileged: false`, local logging, read-only
+  `/opt/m2/workspace` and `/opt/m2/bin`, and `0700` tmpfs `/run/m2/home` owned
+  by `10001:10001` without blocking Harbor's `Verifier.verify()` default user;
+  a companion `forwarder` service (`network_mode: "service:main"`,
+  `user: "10002:10002"`, `read_only: true`, `cap_drop: ["ALL"]`,
+  `no-new-privileges:true`) binds container `127.0.0.1:11434` to
+  `/run/m2/relay/slot.sock`.
 - **Harbor `BaseAgent` adapter (`magpie_harbor.py`):** Subclasses
   `harbor.agents.base.BaseAgent` (`name() == "magpie-harbor"`,
   `version() == "0.1.0"`, keyword `arm` allowlisted to `bare-pi` or
   `magpie-legacy`, locked to `ollama/inkling-2-mini-128k`). `setup()` binds the
   exact task container ID to the host-only `0600` Unix control socket once.
-  `run()` captures monotonic `start_ns` at entry, verifies `instruction` bytes
-  against the pinned raw `instruction.md` SHA-256 (rejecting extra text or
-  duplicate dispatch), dispatches immediately over the host-only socket, and on
-  `asyncio.CancelledError` notifies the supervisor inside `asyncio.shield()` to
-  confirm shutdown and relay revocation before propagating cancellation so
-  Harbor still runs verification while the supervisor collector stays alive.
+  `run()` captures monotonic `start_ns` at entry, verifies Harbor's
+  canary-stripped `instruction` against `strip_canary(instruction.md)` SHA-256
+  while the supervisor pins and feeds raw `instruction.md` bytes, gates
+  verifier access and replay bundle installation strictly on `stopConfirmed`,
+  and on `asyncio.CancelledError` notifies the supervisor inside
+  `asyncio.shield()` to revoke the relay, await drain and stop confirmation,
+  and raise if shutdown is unconfirmed.
 - **Native trial reader and timeout diagnostic rule (`runOuter`):** Executes
-  `uvx --offline harbor@0.30.0 run` with `PYTHONPATH` restricted to
-  `evals/magpie/outer`, reads `result.json`, `verifier/reward.txt`, and pytest
-  / CTRF test counts (`parseVerifierTestCounts`) even after agent failure or
-  timeout, and reconciles with parent telemetry. Any supervisor or Harbor agent
-  timeout is final: a timed-out trial with verifier reward `1` records
-  `timedPass: false` and `successAfterTimeout: true`. Missing reward or zero
-  collected tests marks the grade incomplete (`missing_reward` or
+  `uvx --offline harbor@0.30.0 run` into a fresh `<jobs>/<jobName>` directory
+  with `PYTHONPATH` restricted to `evals/magpie/outer`, requires exactly one
+  trial directory, reads `result.json`, `verifier/reward.txt`, and CTRF or
+  anchored pytest summary counts (`parseVerifierTestCounts`) even after agent
+  failure or timeout, and reconciles with parent telemetry. Any supervisor or
+  Harbor agent timeout is final: a timed-out trial with verifier reward `1`
+  records `timedPass: false` and `successAfterTimeout: true`. Missing reward or
+  zero collected tests marks the grade incomplete (`missing_reward` or
   `no_tests_collected`).
 - **Adapter unit test command (required at stage):**
 

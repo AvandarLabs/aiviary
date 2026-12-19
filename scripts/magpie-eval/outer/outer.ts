@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import {
@@ -15,6 +15,7 @@ import type { Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { EVAL_CWD, EVAL_PATH } from "../barePi/barePi.ts";
@@ -47,6 +48,7 @@ import type {
   RunSlotResult,
 } from "../supervisor/supervisor.ts";
 
+const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
 const HARBOR_PIN = "harbor@0.30.0" as const;
@@ -58,6 +60,9 @@ const CONTROL_TOKEN_ENV = "MAGPIE_OUTER_CONTROL_TOKEN" as const;
 const INSTRUCTION_SHA_ENV = "MAGPIE_OUTER_INSTRUCTION_SHA256" as const;
 const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const CANARY_LINE_RE = /^(?:<!--.*canary.*-->|#.*canary.*)$/i;
+const PYTEST_SUMMARY_LINE_RE =
+  /^=+\s+(.+?)\s+in\s+[0-9.]+s(?:\s+\([^)]*\))?\s*=+$/m;
 const MAX_CONTROL_MSG_BYTES = 1024 * 1024;
 const DEFAULT_HARBOR_TIMEOUT_MS = 3_600_000;
 
@@ -132,6 +137,7 @@ export type BuildHarborToolEnvOptions = {
   controlToken: string;
   instructionSha256: string;
   taskImage?: string;
+  supervisorImage?: string;
   stagedRuntime?: string;
   stagedNode?: string;
   path?: string;
@@ -167,8 +173,10 @@ export type RunOuterOptions = {
   uvToolDir?: string;
   toolPath?: string;
   taskImage?: string;
+  supervisorImage?: string;
   stagedRuntime?: string;
   stagedNode?: string;
+  verifierReplayBundleDir?: string;
   slotOptions?: Partial<RunSlotOptions>;
   executeSlot?: (
     context: Readonly<{
@@ -178,6 +186,11 @@ export type RunOuterOptions = {
     }>,
   ) => Promise<RunSlotResult>;
   cancelSlot?: (containerId: string) => Promise<void>;
+  revokeRelay?: () => void;
+  installVerifierReplay?: (
+    containerId: string,
+    bundleDir: string,
+  ) => Promise<void>;
   runProcess?: OuterProcessRunner;
 };
 
@@ -196,6 +209,7 @@ const OUTER_JOB_YAML_SCHEMA = z.strictObject({
   }),
   verifier: z.strictObject({
     disable: z.literal(false),
+    env: z.record(z.string(), z.string()).optional(),
   }),
 });
 
@@ -206,24 +220,37 @@ const COMPOSE_VOLUME_SCHEMA = z.strictObject({
   read_only: z.boolean().optional(),
 });
 
+const LOGGING_SCHEMA = z.strictObject({
+  driver: z.literal("local"),
+  options: z.record(z.string(), z.string()),
+});
+
 const OUTER_COMPOSE_SCHEMA = z.strictObject({
   services: z.strictObject({
     main: z.strictObject({
       image: z.string().min(1),
       pull_policy: z.literal("never"),
       network_mode: z.literal("none"),
-      user: z.literal(SUPERVISOR_UID_GID),
       working_dir: z.literal(EVAL_CWD),
       privileged: z.literal(false),
-      cap_drop: z.array(z.string()).min(1),
-      security_opt: z.array(z.string()).min(1),
-      logging: z.strictObject({
-        driver: z.literal("local"),
-        options: z.record(z.string(), z.string()),
-      }),
+      logging: LOGGING_SCHEMA,
       environment: z.record(z.string(), z.string()),
       volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
       tmpfs: z.array(z.string()).min(1),
+    }),
+    forwarder: z.strictObject({
+      image: z.string().min(1),
+      pull_policy: z.literal("never"),
+      network_mode: z.literal("service:main"),
+      user: z.literal(SUPERVISOR_UID_GID),
+      read_only: z.literal(true),
+      privileged: z.literal(false),
+      cap_drop: z.array(z.string()).min(1),
+      security_opt: z.array(z.string()).min(1),
+      logging: LOGGING_SCHEMA,
+      environment: z.record(z.string(), z.string()),
+      volumes: z.array(COMPOSE_VOLUME_SCHEMA).min(1),
+      command: z.array(z.string().min(1)).min(1),
     }),
   }),
   volumes: z.strictObject({
@@ -288,6 +315,29 @@ const CTRF_SCHEMA = z.looseObject({
 });
 
 type TrialResultRecord = z.infer<typeof TRIAL_RESULT_SCHEMA>;
+type OuterComposeDoc = z.infer<typeof OUTER_COMPOSE_SCHEMA>;
+
+/**
+ * Mirrors Harbor 0.30.0 `harbor.models.task.task.strip_canary` by removing
+ * leading canary comment lines and any immediately following blank lines.
+ *
+ * @param text Raw UTF-8 text read from `instruction.md`.
+ * @returns Stripped instruction string matching Harbor's loader output.
+ */
+export function stripHarborCanary(text: string): string {
+  const lines = text.split("\n");
+  const afterCanary = lines.findIndex((line) => {
+    return !CANARY_LINE_RE.test(line.trim());
+  });
+  if (afterCanary === -1) {
+    return "";
+  }
+  const remaining = lines.slice(afterCanary);
+  const firstNonBlank = remaining.findIndex((line) => {
+    return line.trim() !== "";
+  });
+  return firstNonBlank === -1 ? "" : remaining.slice(firstNonBlank).join("\n");
+}
 
 /** Extracts an errno code from an unknown filesystem error. */
 function _errorCode(error: unknown): string | undefined {
@@ -296,6 +346,19 @@ function _errorCode(error: unknown): string | undefined {
     return typeof code === "string" ? code : undefined;
   }
   return undefined;
+}
+
+/** Returns true iff `targetPath` exists without following symlinks. */
+async function _pathExistsNoFollow(targetPath: string): Promise<boolean> {
+  try {
+    await lstat(targetPath);
+    return true;
+  } catch (error: unknown) {
+    if (_errorCode(error) === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
 }
 
 /** Asserts `dirPath` is an existing canonical non-symlink directory. */
@@ -364,10 +427,38 @@ async function _readOptionalUtf8(
   }
 }
 
+/** Validates isolation invariants on `services.main` and `services.forwarder`. */
+function _assertSafeOuterCompose(doc: Readonly<OuterComposeDoc>): void {
+  const { main, forwarder } = doc.services;
+  const wsMount = main.volumes.find((vol) => {
+    return vol.target === "/opt/m2/workspace";
+  });
+  const homeTmpfs = main.tmpfs.find((entry) => {
+    return entry.startsWith("/run/m2/home:");
+  });
+  const fwdHasNoNewPrivs = forwarder.security_opt.some((opt) => {
+    return opt === "no-new-privileges:true" || opt === "no-new-privileges";
+  });
+  const fwdHasRelay = forwarder.volumes.some((vol) => {
+    return vol.target === "/run/m2/relay" && vol.source === "slot_relay";
+  });
+  if (
+    wsMount?.read_only !== true ||
+    homeTmpfs === undefined ||
+    !homeTmpfs.includes("uid=10001") ||
+    main.environment.HOME === "/nonexistent" ||
+    !forwarder.cap_drop.includes("ALL") ||
+    !fwdHasNoNewPrivs ||
+    !fwdHasRelay
+  ) {
+    throw new Error("outer/compose.yaml violates container isolation rules.");
+  }
+}
+
 /**
  * Verifies local Harbor `job.yaml` (schema_version 2, 1 sample, concurrency 1,
- * 0 retries, multiplier 1, no extra instructions) and `compose.yaml` (`main`
- * service offline, pull disabled, unprivileged, read-only runtime mounts).
+ * 0 retries, multiplier 1, no extra instructions, exact compose reference) and
+ * `compose.yaml` (`main` offline + `forwarder` loopback relay sidecar).
  *
  * @param options Absolute paths to `job.yaml` and `compose.yaml`.
  */
@@ -384,6 +475,19 @@ export async function verifyOuterJobConfig(
   if (!jobParsed.success) {
     throw new Error("outer/job.yaml failed strict Harbor v2 schema checks.");
   }
+  const composeRef = jobParsed.data.environment.extra_docker_compose[0] ?? "";
+  const resolvedRef = resolve(dirname(options.jobConfigPath), composeRef);
+  const [canonicalRef, canonicalCompose] = await Promise.all([
+    realpath(resolvedRef).catch(() => {
+      return "";
+    }),
+    realpath(options.composePath),
+  ]);
+  if (canonicalRef !== canonicalCompose) {
+    throw new Error(
+      "outer/job.yaml extra_docker_compose[0] must resolve to composePath.",
+    );
+  }
   const composeParsed = OUTER_COMPOSE_SCHEMA.safeParse(
     parseYaml(composeBytes.toString("utf8")),
   );
@@ -392,25 +496,7 @@ export async function verifyOuterJobConfig(
       "outer/compose.yaml failed strict isolation schema checks.",
     );
   }
-  const main = composeParsed.data.services.main;
-  const hasNoNewPrivs = main.security_opt.some((opt) => {
-    return opt === "no-new-privileges:true" || opt === "no-new-privileges";
-  });
-  const wsMount = main.volumes.find((vol) => {
-    return vol.target === "/opt/m2/workspace";
-  });
-  const homeTmpfs = main.tmpfs.find((entry) => {
-    return entry.startsWith("/run/m2/home:");
-  });
-  if (
-    !main.cap_drop.includes("ALL") ||
-    !hasNoNewPrivs ||
-    wsMount?.read_only !== true ||
-    homeTmpfs === undefined ||
-    !homeTmpfs.includes("uid=10001")
-  ) {
-    throw new Error("outer/compose.yaml violates container isolation rules.");
-  }
+  _assertSafeOuterCompose(composeParsed.data);
 }
 
 /**
@@ -488,6 +574,7 @@ export function buildHarborToolEnv(
     ["UV_PYTHON_INSTALL_DIR", options.uvPythonInstallDir],
     ["UV_TOOL_DIR", options.uvToolDir],
     ["MAGPIE_TASK_IMAGE", options.taskImage],
+    ["MAGPIE_SUPERVISOR_IMAGE", options.supervisorImage],
     ["MAGPIE_STAGED_RUNTIME", options.stagedRuntime],
     ["MAGPIE_STAGED_NODE", options.stagedNode],
   ];
@@ -499,8 +586,35 @@ export function buildHarborToolEnv(
   return env;
 }
 
+/** Parses counts from an anchored pytest `=== ... in Xs ===` summary line. */
+function _parseAnchoredPytestSummary(
+  text: string,
+): VerifierTestCounts | undefined {
+  if (/\bno tests ran\b/i.test(text) || /\bcollected 0 items\b/i.test(text)) {
+    return { collected: 0, passed: 0, failed: 0 };
+  }
+  const summaryMatch = PYTEST_SUMMARY_LINE_RE.exec(text);
+  if (summaryMatch === null) {
+    return undefined;
+  }
+  const body = summaryMatch[1] ?? "";
+  const passedMatch = /\b([0-9]+)\s+passed\b/.exec(body);
+  const failedMatch = /\b([0-9]+)\s+failed\b/.exec(body);
+  const errorMatch = /\b([0-9]+)\s+errors?\b/.exec(body);
+  if (passedMatch === null && failedMatch === null && errorMatch === null) {
+    return undefined;
+  }
+  const passed =
+    passedMatch === null ? 0 : Number.parseInt(passedMatch[1] ?? "0", 10);
+  const failed =
+    (failedMatch === null ? 0 : Number.parseInt(failedMatch[1] ?? "0", 10)) +
+    (errorMatch === null ? 0 : Number.parseInt(errorMatch[1] ?? "0", 10));
+  return { collected: passed + failed, passed, failed };
+}
+
 /**
- * Extracts actual pytest test counts from verifier CTRF JSON or pytest stdout.
+ * Extracts actual pytest test counts from verifier CTRF JSON or an anchored
+ * pytest summary line (ignoring bootstrap/apt log noise).
  *
  * @param input Optional CTRF JSON text and/or pytest stdout log text.
  * @returns Parsed `{ collected, passed, failed }` or `undefined` when absent.
@@ -520,25 +634,10 @@ export function parseVerifierTestCounts(
         };
       }
     } catch {
-      // Fall through to pytest stdout summary parsing.
+      // Fall through to anchored pytest summary parsing.
     }
   }
-  const text = input.stdoutText ?? "";
-  if (/\bno tests ran\b/i.test(text) || /\bcollected 0 items\b/i.test(text)) {
-    return { collected: 0, passed: 0, failed: 0 };
-  }
-  const passedMatch = /\b([0-9]+)\s+passed\b/.exec(text);
-  const failedMatch = /\b([0-9]+)\s+failed\b/.exec(text);
-  const errorMatch = /\b([0-9]+)\s+errors?\b/.exec(text);
-  if (passedMatch === null && failedMatch === null && errorMatch === null) {
-    return undefined;
-  }
-  const passed =
-    passedMatch === null ? 0 : Number.parseInt(passedMatch[1] ?? "0", 10);
-  const failed =
-    (failedMatch === null ? 0 : Number.parseInt(failedMatch[1] ?? "0", 10)) +
-    (errorMatch === null ? 0 : Number.parseInt(errorMatch[1] ?? "0", 10));
-  return { collected: passed + failed, passed, failed };
+  return _parseAnchoredPytestSummary(input.stdoutText ?? "");
 }
 
 /** Default native process runner spawning `uvx` without a shell. */
@@ -579,17 +678,24 @@ type OuterControlState = {
   setupDone: boolean;
   dispatched: boolean;
   nativeCancelled: boolean;
+  inFlightRun?: Promise<RunSlotResult | undefined>;
   slotResult?: RunSlotResult;
 };
 
 type OuterControlOptions = {
   slot: Readonly<Slot>;
   instructionBytes: Buffer;
-  instructionSha256: string;
+  expectedStrippedSha256: string;
+  verifierReplayBundleDir?: string;
   executeSlot: (
     ctx: Readonly<{ containerId: string; input: Buffer; startNs: bigint }>,
   ) => Promise<RunSlotResult>;
   cancelSlot: (containerId: string) => Promise<void>;
+  revokeRelay?: () => void;
+  installVerifierReplay: (
+    containerId: string,
+    bundleDir: string,
+  ) => Promise<void>;
 };
 
 /** Clamps adapter monotonic `startNs` safely against host `hrtime.bigint()`. */
@@ -609,7 +715,26 @@ type ControlReply = {
   exitCode?: number | null;
 };
 
-/** Executes the validated `"run"` op once and returns the adapter reply. */
+/** Installs grading-only offline verifier replay after confirmed worker stop. */
+async function _installReplayPostStop(
+  containerId: string,
+  options: Readonly<OuterControlOptions>,
+): Promise<boolean> {
+  if (options.verifierReplayBundleDir === undefined) {
+    return true;
+  }
+  try {
+    await options.installVerifierReplay(
+      containerId,
+      options.verifierReplayBundleDir,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Executes the validated `"run"` op once and gates verifier on confirmed stop. */
 async function _handleOuterRunOp(
   msg: Readonly<Extract<z.infer<typeof CONTROL_MSG_SCHEMA>, { op: "run" }>>,
   state: OuterControlState,
@@ -619,22 +744,70 @@ async function _handleOuterRunOp(
     !state.setupDone ||
     state.dispatched ||
     state.containerId !== msg.containerId ||
-    msg.instructionSha256 !== options.instructionSha256
+    msg.instructionSha256 !== options.expectedStrippedSha256
   ) {
     return { accepted: false, reason: "dispatch_rejected" };
   }
   state.dispatched = true;
-  const result = await options.executeSlot({
-    containerId: msg.containerId,
-    input: options.instructionBytes,
-    startNs: _resolveSafeStartNs(msg.startNs),
-  });
-  state.slotResult = result;
+  const runPromise = options
+    .executeSlot({
+      containerId: msg.containerId,
+      input: options.instructionBytes,
+      startNs: _resolveSafeStartNs(msg.startNs),
+    })
+    .then((result) => {
+      state.slotResult = result;
+      return result;
+    });
+  state.inFlightRun = runPromise;
+  const result = await runPromise;
+  if (!result.stopConfirmed) {
+    return {
+      accepted: false,
+      reason: "stop_unconfirmed",
+      status: "failed",
+      exitCode: result.execution.exitCode,
+    };
+  }
+  const replayReady = await _installReplayPostStop(msg.containerId, options);
+  if (!replayReady) {
+    return { accepted: false, reason: "replay_install_failed" };
+  }
   return {
     accepted: true,
     status: result.execution.supervisorTimeout ? "timed_out" : "completed",
     exitCode: result.execution.exitCode,
   };
+}
+
+/** Handles `"cancel"` by revoking relay, stopping container, awaiting drain. */
+async function _handleOuterCancelOp(
+  msg: Readonly<Extract<z.infer<typeof CONTROL_MSG_SCHEMA>, { op: "cancel" }>>,
+  state: OuterControlState,
+  options: Readonly<OuterControlOptions>,
+): Promise<ControlReply> {
+  state.nativeCancelled = true;
+  options.revokeRelay?.();
+  let cancelStopOk = true;
+  if (state.containerId === msg.containerId) {
+    try {
+      await options.cancelSlot(msg.containerId);
+    } catch {
+      cancelStopOk = false;
+    }
+  }
+  if (state.inFlightRun !== undefined) {
+    await state.inFlightRun.catch(() => {});
+  }
+  const stopConfirmed =
+    cancelStopOk && (state.slotResult?.stopConfirmed ?? true);
+  if (!stopConfirmed) {
+    return { accepted: false, reason: "stop_unconfirmed" };
+  }
+  const replayReady = await _installReplayPostStop(msg.containerId, options);
+  return replayReady
+    ? { accepted: true, status: "cancelled" }
+    : { accepted: false, reason: "replay_install_failed" };
 }
 
 /** Handles one validated message on the host-only outer control socket. */
@@ -669,11 +842,7 @@ async function _handleOuterControlMsg(
     return { accepted: true, status: "ready" };
   }
   if (msg.op === "cancel") {
-    state.nativeCancelled = true;
-    if (state.containerId === msg.containerId) {
-      await options.cancelSlot(msg.containerId).catch(() => {});
-    }
-    return { accepted: true, status: "cancelled" };
+    return _handleOuterCancelOp(msg, state, options);
   }
   return _handleOuterRunOp(msg, state, options);
 }
@@ -756,21 +925,17 @@ async function _startOuterControlServer(
   };
 }
 
-/** Locates the single native Harbor trial directory under `<jobs>/<jobName>`. */
-async function _findTrialDir(
+/** Requires exactly one native Harbor trial directory under `<jobs>/<jobName>`. */
+async function _findSingleTrialDir(
   jobsDir: string,
   jobName: string,
-): Promise<string | undefined> {
+): Promise<string> {
   const jobRoot = join(jobsDir, jobName);
-  let dirents;
-  try {
-    dirents = await readdir(jobRoot, { withFileTypes: true });
-  } catch (error: unknown) {
-    if (_errorCode(error) === "ENOENT") {
-      return undefined;
-    }
-    throw error;
-  }
+  const dirents = await readdir(jobRoot, { withFileTypes: true }).catch(() => {
+    throw new Error(
+      `Expected exactly one trial directory under ${jobName}, found none.`,
+    );
+  });
   const dirs = dirents
     .filter((entry) => {
       return entry.isDirectory() && !entry.name.startsWith(".");
@@ -779,6 +944,11 @@ async function _findTrialDir(
       return join(jobRoot, entry.name);
     })
     .sort();
+  if (dirs.length !== 1 || dirs[0] === undefined) {
+    throw new Error(
+      `Expected exactly one trial directory under ${jobName}, found ${dirs.length}.`,
+    );
+  }
   return dirs[0];
 }
 
@@ -824,16 +994,7 @@ async function _readNativeTrialEvidence(
   jobName: string,
 ): Promise<NativeTrialEvidence> {
   const nativeRunId = `harbor-${sha256Hex(jobName).slice(0, 16)}`;
-  const trialDir = await _findTrialDir(jobsDir, jobName);
-  if (trialDir === undefined) {
-    return {
-      nativeRunId,
-      nativeTrialId: null,
-      nativeAgentTimeout: false,
-      verifierTimeout: false,
-      reward: null,
-    };
-  }
+  const trialDir = await _findSingleTrialDir(jobsDir, jobName);
   const relTrial = relative(jobsDir, trialDir).split(sep).join("/");
   const nativeTrialId = `trial-${sha256Hex(relTrial).slice(0, 16)}`;
   const [resultText, rewardTxt, stdoutText, ctrfJson] = await Promise.all([
@@ -1031,12 +1192,32 @@ function _assembleOuterAttempt(
   });
 }
 
+/** Default installer invoking `evals/magpie/outer/replay.py install-container`. */
+function _createDefaultReplayInstaller(
+  outerDir: string,
+): (containerId: string, bundleDir: string) => Promise<void> {
+  const replayScript = join(outerDir, "replay.py");
+  return async (containerId, bundleDir) => {
+    await execFileAsync("python3", [
+      "-B",
+      replayScript,
+      "install-container",
+      "--stop-confirmed",
+      "--container-id",
+      containerId,
+      "--bundle",
+      bundleDir,
+    ]);
+  };
+}
+
 type CreateSlotOuterControlOptions = {
   runOptions: Readonly<RunOuterOptions>;
   slot: Readonly<Slot>;
   repoRoot: string;
+  outerDir: string;
   instructionBytes: Buffer;
-  instructionSha256: string;
+  expectedStrippedSha256: string;
 };
 
 /** Creates the parent control server bound to one verified outer slot. */
@@ -1046,7 +1227,8 @@ function _createSlotOuterControl(
   return _startOuterControlServer({
     slot: options.slot,
     instructionBytes: options.instructionBytes,
-    instructionSha256: options.instructionSha256,
+    expectedStrippedSha256: options.expectedStrippedSha256,
+    verifierReplayBundleDir: options.runOptions.verifierReplayBundleDir,
     executeSlot:
       options.runOptions.executeSlot ??
       ((ctx) => {
@@ -1062,12 +1244,18 @@ function _createSlotOuterControl(
     cancelSlot:
       options.runOptions.cancelSlot ??
       ((containerId) => {
-        return stopSlot(containerId);
+        return stopSlot(containerId, {
+          driver: options.runOptions.slotOptions?.driver,
+        });
       }),
+    revokeRelay: options.runOptions.revokeRelay,
+    installVerifierReplay:
+      options.runOptions.installVerifierReplay ??
+      _createDefaultReplayInstaller(options.outerDir),
   });
 }
 
-/** Validates slot, local job/compose pins, and canonical task/jobs roots. */
+/** Validates slot, local job/compose pins, fresh job dir, and canonical roots. */
 async function _validateOuterPaths(options: Readonly<RunOuterOptions>) {
   const slot = SLOT_SCHEMA.parse(options.slot);
   if (slot.tier !== "outer") {
@@ -1085,8 +1273,15 @@ async function _validateOuterPaths(options: Readonly<RunOuterOptions>) {
     _assertCanonicalDir(options.taskDir, "taskDir"),
     _assertCanonicalDir(options.jobs, "jobs dir"),
   ]);
+  const jobName = `${slot.pairId}-${slot.arm}`;
+  if (await _pathExistsNoFollow(join(canonicalJobs, jobName))) {
+    throw new Error(
+      `Outer Harbor job directory already exists for slot ${jobName}.`,
+    );
+  }
   return {
     slot,
+    jobName,
     repoRoot,
     outerDir,
     jobConfigPath,
@@ -1103,14 +1298,18 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
     "instruction.md",
   );
   const instructionSha256 = sha256Hex(instructionBytes);
+  const expectedStrippedSha256 = sha256Hex(
+    stripHarborCanary(instructionBytes.toString("utf8")),
+  );
   const [testsTree, control, emptyHome] = await Promise.all([
     hashDirectoryTree(join(paths.canonicalTaskDir, "tests")),
     _createSlotOuterControl({
       runOptions: options,
       slot: paths.slot,
       repoRoot: paths.repoRoot,
+      outerDir: paths.outerDir,
       instructionBytes,
-      instructionSha256,
+      expectedStrippedSha256,
     }),
     mkdtemp(join(tmpdir(), "magpie-harbor-home-")).then((dir) => {
       return realpath(dir);
@@ -1120,6 +1319,7 @@ async function _prepareOuterRun(options: Readonly<RunOuterOptions>) {
     ...paths,
     instructionBytes,
     instructionSha256,
+    expectedStrippedSha256,
     verifierHash: testsTree.treeHash,
     control,
     emptyHome,
@@ -1132,7 +1332,6 @@ type PreparedOuterRun = Awaited<ReturnType<typeof _prepareOuterRun>>;
 async function _invokeHarborRun(
   options: Readonly<RunOuterOptions>,
   prep: Readonly<PreparedOuterRun>,
-  jobName: string,
 ): Promise<{ slotResult: RunSlotResult; nativeCancelled: boolean }> {
   const runner = options.runProcess ?? _spawnHarborProcess;
   await runner({
@@ -1141,7 +1340,7 @@ async function _invokeHarborRun(
       taskDir: prep.canonicalTaskDir,
       arm: prep.slot.arm,
       jobConfig: prep.jobConfigPath,
-      jobName,
+      jobName: prep.jobName,
       jobsDir: prep.canonicalJobs,
     }),
     cwd: prep.outerDir,
@@ -1153,14 +1352,18 @@ async function _invokeHarborRun(
       moduleRoot: prep.outerDir,
       controlSocket: prep.control.socketPath,
       controlToken: prep.control.token,
-      instructionSha256: prep.instructionSha256,
+      instructionSha256: prep.expectedStrippedSha256,
       taskImage: options.taskImage,
+      supervisorImage: options.supervisorImage,
       stagedRuntime: options.stagedRuntime,
       stagedNode: options.stagedNode,
       path: options.toolPath,
     }),
   });
   const state = prep.control.getState();
+  if (state.inFlightRun !== undefined) {
+    await state.inFlightRun.catch(() => {});
+  }
   if (!state.dispatched || state.slotResult === undefined) {
     throw new Error(
       "Outer Harbor trial did not complete a validated supervisor dispatch.",
@@ -1174,9 +1377,10 @@ async function _invokeHarborRun(
 
 /**
  * Bridges one sealed `uvx --offline harbor@0.30.0 run` trial to the host
- * supervisor, validates local job/compose pins and raw instruction bytes,
- * reconciles native trial results/reward/counts even after failure or timeout,
- * and keeps reward after agent timeout diagnostic only.
+ * supervisor, validates local job/compose pins and canary-stripped/raw
+ * instruction hashes, gates verifier access on confirmed shutdown and relay
+ * revocation, reconciles native trial results/reward/counts even after failure
+ * or timeout, and keeps reward after agent timeout diagnostic only.
  *
  * @param options Scheduled outer `slot`, staged `taskDir`, private `jobs` root.
  * @returns Schema-validated sanitized `Attempt` record.
@@ -1185,10 +1389,12 @@ export async function runOuter(
   options: Readonly<RunOuterOptions>,
 ): Promise<Attempt> {
   const prep = await _prepareOuterRun(options);
-  const jobName = `${prep.slot.pairId}-${prep.slot.arm}`;
   try {
-    const dispatched = await _invokeHarborRun(options, prep, jobName);
-    const trial = await _readNativeTrialEvidence(prep.canonicalJobs, jobName);
+    const dispatched = await _invokeHarborRun(options, prep);
+    const trial = await _readNativeTrialEvidence(
+      prep.canonicalJobs,
+      prep.jobName,
+    );
     const nativeTimeout =
       trial.nativeAgentTimeout || dispatched.nativeCancelled;
     const execution: Execution = {

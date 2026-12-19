@@ -9,11 +9,36 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
 ALLOWED_SHORT_FLAGS = frozenset({"f", "s", "S", "L"})
-ALLOWED_LONG_FLAGS = frozenset({"--fail", "--silent", "--show-error", "--location"})
+ALLOWED_LONG_NO_VALUE_FLAGS = frozenset(
+    {
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--tlsv1.2",
+        "--tlsv1.3",
+        "--compressed",
+    }
+)
+ALLOWED_VALUE_FLAGS = frozenset(
+    {
+        "-H",
+        "--header",
+        "-A",
+        "--user-agent",
+        "--retry",
+        "--retry-delay",
+        "--retry-max-time",
+        "--connect-timeout",
+        "--max-time",
+    }
+)
+ALLOWED_PROTOS = frozenset({"=https", "https"})
 OUTPUT_FLAGS = frozenset({"-o", "--output"})
 
 
@@ -42,8 +67,13 @@ def _read_regular_no_follow(file_path: Path, label: str) -> bytes:
         os.close(fd)
 
 
+def _validate_proto(proto_value: str) -> None:
+    if proto_value not in ALLOWED_PROTOS:
+        raise ValueError(f"Disallowed curl --proto value in replay shim: {proto_value}")
+
+
 def _parse_curl_shim_args(curl_args: list[str]) -> tuple[str, Path | None]:
-    """Validate curl flags strictly and extract the single requested URL and output path."""
+    """Validate curl flags strictly (including uv install.sh flags) and extract URL/output."""
     url: str | None = None
     output_path: Path | None = None
     index = 0
@@ -59,7 +89,25 @@ def _parse_curl_shim_args(curl_args: list[str]) -> tuple[str, Path | None]:
             output_path = Path(token.split("=", 1)[1])
             index += 1
             continue
-        if token in ALLOWED_LONG_FLAGS:
+        if token == "--proto":
+            if index + 1 >= len(curl_args):
+                raise ValueError("Missing value after --proto.")
+            _validate_proto(curl_args[index + 1])
+            index += 2
+            continue
+        if token.startswith("--proto="):
+            _validate_proto(token.split("=", 1)[1])
+            index += 1
+            continue
+        if token in ALLOWED_VALUE_FLAGS:
+            if index + 1 >= len(curl_args):
+                raise ValueError(f"Missing value after {token}.")
+            index += 2
+            continue
+        if any(token.startswith(f"{flag}=") for flag in ALLOWED_VALUE_FLAGS if flag.startswith("--")):
+            index += 1
+            continue
+        if token in ALLOWED_LONG_NO_VALUE_FLAGS:
             index += 1
             continue
         if token.startswith("-") and not token.startswith("--") and len(token) > 1:
@@ -123,13 +171,54 @@ def stage_grading_bundle(
     if dest_dir.exists():
         raise ValueError("Grading destination must be fresh.")
     shutil.copytree(source_dir, dest_dir, symlinks=False)
+    (dest_dir / "uv-cache").mkdir(mode=0o755, exist_ok=True)
     return {
         "UV_OFFLINE": "1",
+        "UV_NO_INDEX": "1",
         "UV_NO_CONFIG": "1",
         "UV_PYTHON_DOWNLOADS": "never",
-        "UV_CACHE_DIR": str(dest_dir / "wheels"),
+        "UV_FIND_LINKS": str(dest_dir / "wheels"),
+        "UV_CACHE_DIR": str(dest_dir / "uv-cache"),
         "UV_PYTHON_INSTALL_DIR": str(dest_dir / "python"),
+        "MAGPIE_REPLAY_MANIFEST": str(dest_dir / "replay-manifest.json"),
     }
+
+
+def install_grading_replay_into_container(
+    *,
+    stop_confirmed: bool,
+    container_id: str,
+    bundle_dir: Path,
+) -> None:
+    """Copy sealed offline apt/curl/uv/wheel replay bundle into a stopped container."""
+    if not stop_confirmed:
+        raise ValueError("Refusing to install replay bundle before confirmed worker stop.")
+    target = "/run/m2/verifier-replay"
+    replay_src = Path(__file__).resolve()
+    subprocess.run(
+        ["docker", "exec", "-u", "0", container_id, "mkdir", "-p", "-m", "0755", target],
+        check=True,
+    )
+    subprocess.run(
+        ["docker", "cp", f"{bundle_dir}/.", f"{container_id}:{target}/"],
+        check=True,
+    )
+    subprocess.run(
+        ["docker", "cp", str(replay_src), f"{container_id}:{target}/replay.py"],
+        check=True,
+    )
+    setup_cmd = (
+        f'chmod 0755 "{target}/replay.py" && '
+        'rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources && '
+        f'printf "deb [trusted=yes] file://{target}/apt ./\\n" > /etc/apt/sources.list && '
+        'printf "#!/bin/sh\\nexec python3 -B /run/m2/verifier-replay/replay.py curl-shim '
+        '--manifest /run/m2/verifier-replay/replay-manifest.json -- \\"\\$@\\"\\n" '
+        '> /usr/local/bin/curl && chmod 0755 /usr/local/bin/curl'
+    )
+    subprocess.run(
+        ["docker", "exec", "-u", "0", container_id, "sh", "-c", setup_cmd],
+        check=True,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -144,6 +233,11 @@ def main(argv: list[str] | None = None) -> int:
     stage_cmd.add_argument("--stop-confirmed", action="store_true")
     stage_cmd.add_argument("--source", required=True, type=Path)
     stage_cmd.add_argument("--dest", required=True, type=Path)
+
+    install_cmd = sub.add_parser("install-container", help="Install replay bundle in stopped container.")
+    install_cmd.add_argument("--stop-confirmed", action="store_true")
+    install_cmd.add_argument("--container-id", required=True)
+    install_cmd.add_argument("--bundle", required=True, type=Path)
 
     args = parser.parse_args(argv)
     if args.cmd == "curl-shim":
@@ -162,6 +256,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except Exception as exc:
             sys.stderr.write(f"stage-bundle error: {exc}\n")
+            return 1
+    if args.cmd == "install-container":
+        try:
+            install_grading_replay_into_container(
+                stop_confirmed=args.stop_confirmed,
+                container_id=args.container_id,
+                bundle_dir=args.bundle,
+            )
+            return 0
+        except Exception as exc:
+            sys.stderr.write(f"install-container error: {exc}\n")
             return 1
     return 2
 
