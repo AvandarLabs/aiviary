@@ -7,6 +7,7 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   symlink,
   unlink,
@@ -626,4 +627,25 @@ describe("baseline manifests and wire goldens", () => {
       "magpie-legacy.v1.json",
     ]);
   });
+
+  it("rejects symlinked evals/magpie/goldens and scripts/magpie-eval/barePi directories", async () => {
+    const workspace = await _createWorkspaceCopy();
+    try {
+      const goldensDir = join(workspace, "evals", "magpie", "goldens");
+      const movedGoldens = join(workspace, "moved-goldens");
+      await rename(goldensDir, movedGoldens);
+      await symlink(movedGoldens, goldensDir);
+      await expect(verifyBaseline(workspace)).rejects.toThrow();
+      await unlink(goldensDir);
+      await rename(movedGoldens, goldensDir);
+
+      const barePiDir = join(workspace, "scripts", "magpie-eval", "barePi");
+      const movedBarePi = join(workspace, "moved-barePi");
+      await rename(barePiDir, movedBarePi);
+      await symlink(movedBarePi, barePiDir);
+      await expect(verifyBaseline(workspace)).rejects.toThrow();
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

@@ -6,7 +6,9 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -281,6 +283,49 @@ describe("inner repair fixtures and controls", () => {
       expect(staged.treeHash).toBe(fixture.publicTreeHash);
     } finally {
       await rm(stageRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects symlinked fixture root and symlinked ancestor directories", async () => {
+    const copyRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "fixture-symlink-")),
+    );
+    try {
+      await mkdir(join(copyRoot, "evals", "magpie"), { recursive: true });
+      await cp(
+        join(REPO_ROOT, "evals", "magpie", "inner"),
+        join(copyRoot, "evals", "magpie", "inner"),
+        { recursive: true },
+      );
+      const innerDir = join(copyRoot, "evals", "magpie", "inner");
+
+      // 1. Direct symlinked fixture root passed to hashDirectoryTree.
+      const realFixture = join(innerDir, "fixtures", "inclusive-date-filter");
+      const linkedFixture = join(copyRoot, "linked-fixture-root");
+      await symlink(realFixture, linkedFixture);
+      await expect(hashDirectoryTree(linkedFixture)).rejects.toThrow();
+
+      // 2. Symlinked `hidden` ancestor directory under evals/magpie/inner.
+      const hiddenDir = join(innerDir, "hidden");
+      const movedHidden = join(copyRoot, "moved-hidden");
+      await rename(hiddenDir, movedHidden);
+      await symlink(movedHidden, hiddenDir);
+      await expect(
+        loadFixture("inclusive-date-filter", copyRoot),
+      ).rejects.toThrow();
+      await rm(hiddenDir);
+      await rename(movedHidden, hiddenDir);
+
+      // 3. Symlinked `fixtures` ancestor directory under evals/magpie/inner.
+      const fixturesDir = join(innerDir, "fixtures");
+      const movedFixtures = join(copyRoot, "moved-fixtures");
+      await rename(fixturesDir, movedFixtures);
+      await symlink(movedFixtures, fixturesDir);
+      await expect(
+        loadFixture("inclusive-date-filter", copyRoot),
+      ).rejects.toThrow();
+    } finally {
+      await rm(copyRoot, { recursive: true, force: true });
     }
   });
 });

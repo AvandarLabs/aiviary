@@ -821,11 +821,27 @@ async function _hashInstalledPackageDir(
   return pending;
 }
 
+/** Asserts `dirPath` is a non-symlink regular directory with no symlinked ancestors. */
+async function _assertCanonicalDirectory(
+  dirPath: string,
+  label: string,
+): Promise<void> {
+  const stats = await lstat(dirPath);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error(`${label} must be a regular non-symlink directory.`);
+  }
+  const canonical = await realpath(dirPath);
+  if (canonical !== dirPath) {
+    throw new Error(`${label} traversed an unexpected symlink.`);
+  }
+}
+
 /** Collects and hashes shared `packages/core` runtime files (excluding tests/docs). */
 async function _hashSharedCoreClosure(
   realRoot: string,
 ): Promise<Record<string, string>> {
   const coreRoot = join(realRoot, "packages", "core");
+  await _assertCanonicalDirectory(coreRoot, "packages/core");
   const relFiles = await _collectRegularFiles({
     rootDir: coreRoot,
     currentDir: coreRoot,
@@ -853,6 +869,7 @@ async function _hashBareOwnedInputs(
   realRoot: string,
 ): Promise<Record<string, string>> {
   const bareRoot = join(realRoot, "scripts", "magpie-eval", "barePi");
+  await _assertCanonicalDirectory(bareRoot, "scripts/magpie-eval/barePi");
   const relFiles = await _collectRegularFiles({
     rootDir: bareRoot,
     currentDir: bareRoot,
@@ -879,6 +896,7 @@ async function _hashLegacyOwnedInputs(
   realRoot: string,
 ): Promise<Record<string, string>> {
   const legacyRoot = join(realRoot, "birds", "magpie-legacy");
+  await _assertCanonicalDirectory(legacyRoot, "birds/magpie-legacy");
   const relFiles = await _collectRegularFiles({
     rootDir: legacyRoot,
     currentDir: legacyRoot,
@@ -1677,6 +1695,10 @@ async function _readJsonWithSchema<T>(
   const stats = await lstat(filePath);
   if (stats.isSymbolicLink() || !stats.isFile()) {
     throw new Error(`${label} must be a regular non-symlink file.`);
+  }
+  const canonical = await realpath(filePath);
+  if (canonical !== filePath) {
+    throw new Error(`${label} traversed an unexpected symlink.`);
   }
   const raw = (await _readRegularFileNoFollow(filePath, stats, label)).toString(
     "utf8",

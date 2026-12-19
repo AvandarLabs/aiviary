@@ -639,11 +639,14 @@ async function _ensurePrivateOutDir(
 ): Promise<void> {
   if (!exists) {
     await mkdir(canonicalOut, { recursive: true, mode: 0o700 });
-    return;
   }
   const stats = await lstat(canonicalOut);
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
     throw new Error("Evidence destination must be a regular directory.");
+  }
+  const canonical = await realpath(canonicalOut);
+  if (canonical !== canonicalOut) {
+    throw new Error("Evidence destination traversed an unexpected symlink.");
   }
   if ((stats.mode & 0o777) !== 0o700) {
     throw new Error("Evidence destination directory must have mode 0700.");

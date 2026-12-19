@@ -869,6 +869,47 @@ describe("sanitized evidence validation and persistence", () => {
 
       await cleanupOwnedScratch({ scratchDir, runId: campaign.runId, out });
       await expect(lstat(scratchDir)).rejects.toThrow();
+
+      // Post-creation verification rejects non-0700 or symlinked fresh destinations.
+      const racedModeOut = join(sandbox, "raced-mode-out");
+      const racedLinkTarget = join(sandbox, "raced-link-target");
+      const racedLinkOut = join(sandbox, "raced-link-out");
+      await mkdir(racedLinkTarget, { mode: 0o700 });
+      const originalMkdir = fsPromises.mkdir;
+      fsPromises.mkdir = (async (...args: Parameters<typeof originalMkdir>) => {
+        const target = String(args[0]);
+        if (target === racedModeOut) {
+          await originalMkdir(racedModeOut, { mode: 0o755 });
+          return racedModeOut;
+        }
+        if (target === racedLinkOut) {
+          await symlink(racedLinkTarget, racedLinkOut);
+          return racedLinkOut;
+        }
+        return originalMkdir(...args);
+      }) as typeof originalMkdir;
+      syncBuiltinESMExports();
+      try {
+        await expect(
+          saveEvidence({
+            out: racedModeOut,
+            kind: "campaign",
+            value: campaign,
+          }),
+        ).rejects.toThrow();
+        await expect(
+          saveEvidence({
+            out: racedLinkOut,
+            kind: "campaign",
+            value: campaign,
+          }),
+        ).rejects.toThrow();
+      } finally {
+        fsPromises.mkdir = originalMkdir;
+        syncBuiltinESMExports();
+      }
+      expect(await readdir(racedModeOut)).toEqual([]);
+      expect(await readdir(racedLinkTarget)).toEqual([]);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

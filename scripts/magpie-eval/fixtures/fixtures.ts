@@ -181,6 +181,21 @@ async function _readRegularFile(
   }
 }
 
+/** Asserts `dirPath` is a non-symlink regular directory with no symlinked ancestors. */
+async function _assertCanonicalDirectory(
+  dirPath: string,
+  label: string,
+): Promise<void> {
+  const stats = await lstat(dirPath);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error(`${label} must be a regular non-symlink directory.`);
+  }
+  const canonical = await realpath(dirPath);
+  if (canonical !== dirPath) {
+    throw new Error(`${label} traversed an unexpected symlink.`);
+  }
+}
+
 /** Stats and reads a verified regular non-symlink file, returning bytes and mode. */
 async function _statAndReadFile(
   filePath: string,
@@ -189,6 +204,10 @@ async function _statAndReadFile(
   const stats = await lstat(filePath);
   if (stats.isSymbolicLink() || !stats.isFile()) {
     throw new Error(`${label} must be a regular non-symlink file.`);
+  }
+  const canonical = await realpath(filePath);
+  if (canonical !== filePath) {
+    throw new Error(`${label} traversed an unexpected symlink.`);
   }
   const bytes = await _readRegularFile(filePath, stats, label);
   return { bytes, mode: stats.mode & 0o777, sha256: sha256Hex(bytes) };
@@ -248,11 +267,11 @@ async function _walkTreeEntries(
 export async function hashDirectoryTree(
   dir: string,
 ): Promise<{ entries: TreeEntryDigest[]; treeHash: string }> {
-  const realDir = await realpath(dir);
-  const rootStats = await lstat(realDir);
+  const rootStats = await lstat(dir);
   if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
     throw new Error("Fixture tree root must be a regular directory.");
   }
+  const realDir = await realpath(dir);
   const entries = (await _walkTreeEntries(realDir, realDir)).sort(
     (left, right) => {
       return _compareCodeUnits(left.path, right.path);
@@ -397,6 +416,7 @@ async function _computeFixtureRecord(
   const publicDir = join(innerRoot, "fixtures", id);
   const hiddenPath = join(innerRoot, "hidden", `${id}.test.mjs`);
   const referencePath = join(innerRoot, "reference", id, fileName);
+  await _assertCanonicalDirectory(publicDir, `public fixture directory ${id}`);
   const [taskYaml, publicTree, hiddenFile, referenceFile] = await Promise.all([
     _loadTaskYaml(innerRoot, id),
     hashDirectoryTree(publicDir),
