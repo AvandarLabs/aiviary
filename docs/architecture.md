@@ -125,6 +125,24 @@ internal helpers in `packages/core/src/`:
   keeps literal text, argument order, and post-delimiter data intact with no
   state carried across launches. Ordinary `parseBirdRequest()` stays unchanged
   for opt-out birds.
+- **Session confinement (`src/birdSessions/`):** `encodeSessionCwd()` mirrors pi
+  1.8.0's `dist/core/session-manager.js` directory encoding (resolve `cwd`,
+  strip one leading slash or backslash, replace every `/`, `\`, and `:` with
+  `-`, and wrap in `--`). `resolveSessionArgs()` validates `home`, `agent/`,
+  `sessions/`, and `<encoded-cwd>` without following symlinks, prepends one
+  absolute `--session-dir <home>/agent/sessions/<encoded-cwd>` (preserving
+  deliberate `--no-session`, new sessions, `-c`/`--continue`, `-r`/`--resume`,
+  `--session`, `--session-id`, and `--fork`, and never auto-resuming), and
+  confines explicit path-based reads (including `--export`) to the bird's
+  `agent/sessions` root. It rejects `..` traversal, prefix lookalikes, symlinked
+  directories or `.jsonl` files (including dangling targets) in enumerated or
+  selected paths before reading, foreign absolute paths, ambiguous session IDs,
+  and invalid session IDs, opening verified headers with `O_NOFOLLOW` and inode
+  checks. Before session replacement, `resolveSessionArgs()` and the exported
+  `assertBirdSession()` (for the model-lock extension's `session_before_switch`
+  hook) validate the target session's destination `cwd` and, when given the
+  private view's `packageDir`, confirm via `readPrivateConfigDir()` that the
+  generated `configDir` component is absent across that destination tree.
 
 Magpie opts into a fixed model through `BirdDefinition.lockedModel`. Its entry
 point refreshes the Ollama provider entry in `models.json` in Magpie's own agent
