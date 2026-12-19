@@ -364,3 +364,47 @@ uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$i
 docker image load --input "$inputs/images/$task.tar"
 pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
 ```
+
+## Isolated Harbor trial bridge and timeout verification (D9, D10)
+
+`evals/magpie/outer/{magpie_harbor.py,job.yaml,compose.yaml,test_magpie_harbor.py}`
+and `scripts/magpie-eval/outer/outer.ts` bridge one sealed Harbor `0.30.0`
+trial to the host supervisor without leaking prompts, credentials, or
+in-container control paths:
+
+- **Sealed local job and Compose pins (`job.yaml`, `compose.yaml`,
+  `verifyOuterJobConfig`):** Pins Harbor `schema_version: 2`, `n_samples: 1`,
+  `n_concurrent_trials: 1`, `timeout_multiplier: 1.0`, `retry.max_retries: 0`,
+  `environment.force_build: false`, `verifier.disable: false`, and
+  `environment.extra_docker_compose: ["./compose.yaml"]`. `compose.yaml`
+  overrides `main` with digest-pinned `${MAGPIE_TASK_IMAGE}`,
+  `pull_policy: never`, `network_mode: none`, non-root `user: "10002:10002"`,
+  `working_dir: /app`, `privileged: false`, `cap_drop: ["ALL"]`,
+  `security_opt: ["no-new-privileges:true"]`, private `local` logging,
+  read-only `/opt/m2/workspace` and `/opt/m2/bin`, per-slot `/run/m2/relay`,
+  and `0700` tmpfs `/run/m2/home` owned by `10001:10001`.
+- **Harbor `BaseAgent` adapter (`magpie_harbor.py`):** Subclasses
+  `harbor.agents.base.BaseAgent` (`name() == "magpie-harbor"`,
+  `version() == "0.1.0"`, keyword `arm` allowlisted to `bare-pi` or
+  `magpie-legacy`, locked to `ollama/inkling-2-mini-128k`). `setup()` binds the
+  exact task container ID to the host-only `0600` Unix control socket once.
+  `run()` captures monotonic `start_ns` at entry, verifies `instruction` bytes
+  against the pinned raw `instruction.md` SHA-256 (rejecting extra text or
+  duplicate dispatch), dispatches immediately over the host-only socket, and on
+  `asyncio.CancelledError` notifies the supervisor inside `asyncio.shield()` to
+  confirm shutdown and relay revocation before propagating cancellation so
+  Harbor still runs verification while the supervisor collector stays alive.
+- **Native trial reader and timeout diagnostic rule (`runOuter`):** Executes
+  `uvx --offline harbor@0.30.0 run` with `PYTHONPATH` restricted to
+  `evals/magpie/outer`, reads `result.json`, `verifier/reward.txt`, and pytest
+  / CTRF test counts (`parseVerifierTestCounts`) even after agent failure or
+  timeout, and reconciles with parent telemetry. Any supervisor or Harbor agent
+  timeout is final: a timed-out trial with verifier reward `1` records
+  `timedPass: false` and `successAfterTimeout: true`. Missing reward or zero
+  collected tests marks the grade incomplete (`missing_reward` or
+  `no_tests_collected`).
+- **Adapter unit test command (required at stage):**
+
+```sh
+uv run --offline --no-project --with harbor==0.30.0 python -B -m unittest discover -s evals/magpie/outer -p test_magpie_harbor.py
+```

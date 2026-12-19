@@ -1,0 +1,45 @@
+services:
+  main:
+    image: ${MAGPIE_TASK_IMAGE:?MAGPIE_TASK_IMAGE must be pinned by digest}
+    pull_policy: never
+    network_mode: none
+    user: "10002:10002"
+    working_dir: /app
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      TZ: UTC
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+      TERM: dumb
+      NO_COLOR: "1"
+      HOME: /nonexistent
+      MAGPIE_FORWARDER_UID_GID: "10002:10002"
+      MAGPIE_WORKER_UID_GID: "10001:10001"
+      PATH: /opt/m2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - type: bind
+        source: ${MAGPIE_STAGED_RUNTIME:?MAGPIE_STAGED_RUNTIME is required}
+        target: /opt/m2/workspace
+        read_only: true
+      - type: bind
+        source: ${MAGPIE_STAGED_NODE:?MAGPIE_STAGED_NODE is required}
+        target: /opt/m2/bin
+        read_only: true
+      - type: volume
+        source: slot_relay
+        target: /run/m2/relay
+    tmpfs:
+      - /run/m2/home:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001
+
+volumes:
+  slot_relay:
+    driver: local
