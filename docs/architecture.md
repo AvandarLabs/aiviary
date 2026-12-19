@@ -88,6 +88,21 @@ internal helpers in `packages/core/src/`:
   `runPinnedPi()` invokes the canonical `process.execPath` and verified real CLI
   path directly with an argv array, `shell: false`, and no PATH lookup for `pi`,
   global install, `npx`, or caller-supplied executable override.
+- **Private package view (`src/privateLaunch/`):** `createPrivateLaunch()`
+  validates the bird home against escaping `..` segments and unsafe symlink
+  traversals, allocates an exclusive `0700` `launch` directory (using a fresh
+  random `launch-<hex>` sibling only on real-directory collision for concurrent
+  ordinary launches, and always giving `<home>/launch` on a fresh evaluation
+  home), creates `agent/` and `package/`, copies the verified `package.json`
+  with only `piConfig.configDir` changed to a random absent single component
+  checked with `lstat` across `cwd` and its ancestors (including dangling
+  links), and symlinks the pinned read-only `README.md`, `CHANGELOG.md`,
+  `docs`, `examples`, `schemas`, and `dist` entries from the verified package
+  root. Setting `PI_PACKAGE_DIR` to `package/` prevents pi's startup migrations
+  and settings loads from reading or renaming project `.pi/` state without
+  touching project or package files. `verifyPrivateLaunchBeforeSpawn()` rechecks
+  the view and `configDir` absence immediately before spawn, and `dispose()` (as
+  well as partial-creation failure handling) deletes only the owned launch tree.
 
 Magpie opts into a fixed model through `BirdDefinition.lockedModel`. Its entry
 point refreshes the Ollama provider entry in `models.json` in Magpie's own agent
