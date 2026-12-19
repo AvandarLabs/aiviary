@@ -145,22 +145,56 @@ internal helpers in `packages/core/src/`:
   private view's `packageDir`, confirm via `readPrivateConfigDir()` that the
   generated `configDir` component is absent across that destination tree.
 
-Magpie opts into a fixed model through `BirdDefinition.lockedModel`. Its entry
-point refreshes the Ollama provider entry in `models.json` in Magpie's own agent
-directory on each launch for the `inkling-2-mini-128k` model at a 131072-token
-context window, preserving other provider entries. An unreadable registry is
-left untouched and prevents launch. Magpie then verifies Ollama reports that
-model before a session starts. Magpie keeps the base model prescribed through
-M9; M10 re-evaluates the adapter after the harness is built out. pi receives the
-fixed model and single-model selection set;
-`--model`, `--provider`, and `--models` are refused, and Magpie's
-`model_select` extension reverts in-session changes. The model must already
-exist locally: Magpie never downloads it. Its model-lock extension works
-alongside only the pinned repetition-loop and read-directory guards from
-`alisorcorp/pi-small-model-addons` commit
-`e251d0bb5b650b30b395b61cd8de901533b3944a`, and `@sting8k/pi-vcc` 0.13.1.
-The pinned addon sources live in `birds/magpie/vendor/` and are passed to pi
-explicitly.
+- **Isolated launcher (`src/isolatedPi/`):** Birds opt in by setting
+  `BirdDefinition.isolation` (`writeModels` and `checkModel`) alongside
+  `lockedModel` and an explicit ordered `extensionPaths` list. `runBird()`
+  branches before ordinary home preparation, parses arguments once via
+  `parseIsolatedArgs()`, serves `--help` and `--version` with no preparation or
+  network, runs `--pi-help` inside a fresh private package view without calling
+  `writeModels` or `checkModel`, and checks model readiness only before a real
+  launch. `runIsolatedPi()` (and `IsolatedOptions`, exported from `src/index.ts`
+  alongside additive `Output`, `askIfMissing`, and `selectOption`) composes the
+  pinned engine check, private package view, sterile allowlisted environment
+  (terminal, locale, `PATH`, and shell essentials only, private `HOME`,
+  `USERPROFILE`, XDG roots, temp dirs, `PI_CODING_AGENT_DIR`, `PI_PACKAGE_DIR`,
+  `PI_OFFLINE=1`, `PI_SKIP_VERSION_CHECK=1`, and bird-only `AIVIARY_BRAND` /
+  `AIVIARY_BIRD_VERSION`), exclusive `settings.json` (`enableAnalytics: false`),
+  exclusive `models.json` via `writeModels`, generated theme written exclusively
+  and passed with `--theme` / `--use-theme`, explicit ordered extensions
+  (prepending core branding once without calling `findBirdResources()`),
+  `SYSTEM.md` via `--append-system-prompt`, local input resolution (passing a
+  private `promptDir` for literal `--agent-dir` prompts), and session
+  confinement (passing `packageDir` for live `configDir` checks). The final argv
+  emits the fixed discovery-disabling flags (`--offline --no-approve --no-skills
+--no-extensions --no-mcp --no-prompt-templates --no-themes
+--no-context-files`), `--model` and `--models`, then the resolved session
+  arguments. Birdless calls accept only `--mode json --print` with a fresh,
+  unoccupied home. `runPinnedPi()` forwards `SIGINT`, `SIGTERM`, and `SIGHUP`,
+  waits for the child to exit, relays its exit code, and `runIsolatedPi()`
+  disposes the private launch tree in `finally`. Ordinary opt-out birds remain
+  unchanged; ordinary isolation does not sandbox commands a person runs or
+  explicitly trusted local extensions.
+
+Magpie opts into both `BirdDefinition.lockedModel` and
+`BirdDefinition.isolation`. Instead of reading or merging persistent
+`~/.magpie/agent/models.json` or `settings.json`, `writeMagpieModelsConfig()`
+writes an exclusive fresh Ollama-only `models.json` inside each launch's private
+agent directory for `inkling-2-mini-128k` (131072-token context window, 32768
+max tokens, `input: ["text"]`, `compat.maxTokensField: "max_tokens"`).
+`checkMagpieModel()` verifies `http://localhost:11434/api/tags` reports that
+model within 3000 ms with HTTP redirects denied before a session starts. Magpie
+keeps the base model prescribed through M9; M10 re-evaluates the adapter after
+the harness is built out. `--model`, `--provider`, and `--models` are refused,
+and Magpie's `magpieModelLock.ts` extension guards `session_before_switch` with
+`assertBirdSession()` (using `ctx.sessionManager.getSessionDir()` and
+`PI_PACKAGE_DIR`) before opening the target session, reasserts the lock on
+`session_start` and `model_select` via `restoreMagpieModel()`, and blocks
+generation (`input`, `before_agent_start`, and `agent_start`) if restoration is
+unavailable. Its explicit extension order is core branding,
+`extensions/magpieModelLock.ts`, `vendor/read-dir-redirect.ts`,
+`vendor/repetition-loop-abort.ts` (from `alisorcorp/pi-small-model-addons`
+commit `e251d0bb5b650b30b395b61cd8de901533b3944a`), and the resolved
+`@sting8k/pi-vcc` 0.13.1 entry.
 
 ### What makes a bird its own program
 

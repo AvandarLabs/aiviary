@@ -12,6 +12,21 @@ import type { PinnedPi } from "../pinnedPi/pinnedPi.ts";
 /** The pi package every bird runs on. */
 export const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 
+/** Result of checking whether a bird's fixed model is ready to serve. */
+export type BirdModelReadiness =
+  | { available: true }
+  | { available: false; message: string; fix: string };
+
+/**
+ * Callbacks supplied by a bird that opts into isolated per-launch execution.
+ */
+export type BirdIsolation = {
+  /** Writes the bird's fresh `models.json` into the private agent directory. */
+  writeModels: (agentDir: string) => Promise<void>;
+  /** Checks model readiness before starting a session (skipped for help). */
+  checkModel: () => Promise<BirdModelReadiness>;
+};
+
 /**
  * A bird: its brand, and the package directory its resources live in.
  *
@@ -32,6 +47,8 @@ export type BirdDefinition = {
   lockedModel?: { provider: string; id: string };
   /** Additional extensions outside the bird's auto-discovered directory. */
   extensionPaths?: readonly string[];
+  /** Opt-in isolated launch policy that avoids ambient discovery and merges. */
+  isolation?: BirdIsolation;
 };
 
 /** The resources a bird ships, found on disk. */
@@ -270,9 +287,67 @@ export type PinnedPiRunOptions = {
   stdio?: "inherit" | "ignore";
 };
 
+/** Termination signals forwarded from the wrapper to the pinned pi child. */
+const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = [
+  "SIGINT",
+  "SIGTERM",
+  "SIGHUP",
+];
+
+type SpawnPinnedOptions = {
+  execPath: string;
+  realCliPath: string;
+  args: readonly string[];
+  env: Readonly<Record<string, string | undefined>>;
+  cwd?: string;
+  stdio: "inherit" | "ignore";
+};
+
+/** Spawns a pinned child, forwards termination signals, and waits for exit. */
+function _spawnWithSignalForwarding(
+  options: Readonly<SpawnPinnedOptions>,
+): Promise<number> {
+  const { execPath, realCliPath, args, env, cwd, stdio } = options;
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(execPath, [realCliPath, ...args], {
+      stdio,
+      env,
+      cwd,
+      shell: false,
+    });
+    const listeners = FORWARDED_SIGNALS.map((signal) => {
+      const onSignal = (): void => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill(signal);
+          } catch {
+            // Child may have exited before the signal was delivered.
+          }
+        }
+      };
+      process.on(signal, onSignal);
+      return { signal, onSignal };
+    });
+    const detachListeners = (): void => {
+      listeners.forEach(({ signal, onSignal }) => {
+        process.off(signal, onSignal);
+      });
+    };
+    child.on("error", (error) => {
+      detachListeners();
+      reject(error);
+    });
+    child.on("exit", (code, signal) => {
+      detachListeners();
+      resolvePromise(signal ? signalToExitCode(signal) : (code ?? 0));
+    });
+  });
+}
+
 /**
  * Runs a verified pinned pi binary using the canonical Node executable and
- * verified real CLI path, without a shell or PATH lookup.
+ * verified real CLI path, without a shell or PATH lookup, forwarding
+ * termination signals and waiting for the child to exit.
  *
  * @param options Verified pi metadata, argv array, environment, and cwd.
  * @returns The child process exit code, or `128 + signal` on signal exit.
@@ -306,17 +381,13 @@ export async function runPinnedPi(
       "Pinned pi executable path does not match its verified real path.",
     );
   }
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(execPath, [realCliPath, ...args], {
-      stdio,
-      env,
-      cwd,
-      shell: false,
-    });
-    child.on("error", reject);
-    child.on("exit", (code, signal) => {
-      resolvePromise(signal ? signalToExitCode(signal) : (code ?? 0));
-    });
+  return _spawnWithSignalForwarding({
+    execPath,
+    realCliPath,
+    args,
+    env,
+    cwd,
+    stdio,
   });
 }
 

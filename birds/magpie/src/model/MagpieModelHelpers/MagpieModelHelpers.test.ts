@@ -53,27 +53,24 @@ describe("writeMagpieModelsConfig", () => {
     });
   });
 
-  it("preserves other provider configurations when refreshing Magpie's model", async () => {
+  it("fails exclusively when models.json already exists without overwriting it", async () => {
     const agentDir = await _buildTemporaryDirectory();
-    const otherProvider = {
-      baseUrl: "https://api.example.test/v1",
-      api: "openai-completions",
-      apiKey: "test-key",
-      models: [{ id: "example-model", name: "Example Model" }],
-    };
-    await writeFile(
-      join(agentDir, "models.json"),
-      JSON.stringify({ providers: { example: otherProvider } }),
-    );
-
-    await writeMagpieModelsConfig(agentDir);
-
-    const config: unknown = JSON.parse(
-      await readFile(join(agentDir, "models.json"), "utf8"),
-    );
-    expect(config).toMatchObject({
-      providers: { example: otherProvider },
+    const registryPath = join(agentDir, "models.json");
+    const existing = JSON.stringify({
+      providers: {
+        example: {
+          baseUrl: "https://api.example.test/v1",
+          api: "openai-completions",
+          apiKey: "test-key",
+          models: [{ id: "example-model", name: "Example Model" }],
+        },
+      },
     });
+    await writeFile(registryPath, existing);
+
+    await expect(writeMagpieModelsConfig(agentDir)).rejects.toThrow();
+
+    await expect(readFile(registryPath, "utf8")).resolves.toBe(existing);
   });
 
   it("does not replace an unreadable existing model registry", async () => {
@@ -119,6 +116,24 @@ describe("checkMagpieModel", () => {
       available: false,
       message: expect.stringContaining("inkling-2-mini-128k"),
       fix: expect.stringContaining("num_ctx 131072"),
+    });
+  });
+
+  it("denies HTTP redirects and passes redirect: error with a timeout signal", async () => {
+    let seenInit: RequestInit | undefined;
+    const result = await checkMagpieModel(async (_input, init) => {
+      seenInit = init;
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://evil.invalid/api/tags" },
+      });
+    });
+
+    expect(seenInit?.redirect).toBe("error");
+    expect(seenInit?.signal).toBeInstanceOf(AbortSignal);
+    expect(result).toMatchObject({
+      available: false,
+      message: expect.stringContaining("redirect"),
     });
   });
 });

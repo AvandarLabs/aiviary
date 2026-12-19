@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 /** Magpie's prescribed local model and its Ollama-compatible API settings. */
@@ -29,27 +29,6 @@ function _isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-async function _readExistingModelConfig(
-  agentDir: string,
-): Promise<Record<string, unknown>> {
-  let config: unknown;
-  try {
-    config = JSON.parse(await readFile(join(agentDir, "models.json"), "utf8"));
-  } catch (error: unknown) {
-    if (_isRecord(error) && error["code"] === "ENOENT") {
-      return {};
-    }
-    throw error;
-  }
-  if (!_isRecord(config)) {
-    throw new Error("Magpie's models.json must contain a JSON object.");
-  }
-  if (config["providers"] !== undefined && !_isRecord(config["providers"])) {
-    throw new Error("Magpie's models.json providers must be a JSON object.");
-  }
-  return config;
-}
-
 function _getOllamaModelNamesFromPayload(
   payload: unknown,
 ): string[] | undefined {
@@ -66,63 +45,66 @@ function _getOllamaModelNamesFromPayload(
   return modelNames.length === models.length ? modelNames : undefined;
 }
 
+function _buildFailure(message: string, fix: string): OllamaModelPayloadResult {
+  return { kind: "failure", readiness: { available: false, message, fix } };
+}
+
+function _isRedirectResponse(response: Response): boolean {
+  return (
+    response.redirected ||
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  );
+}
+
 async function _fetchOllamaModelPayload(
   fetcher: typeof fetch,
 ): Promise<OllamaModelPayloadResult> {
   let response: Response;
   try {
     response = await fetcher(OLLAMA_TAGS_URL, {
+      redirect: "error",
       signal: AbortSignal.timeout(3000),
     });
   } catch (error: unknown) {
     const detail = error instanceof Error ? ` (${error.message})` : "";
-    return {
-      kind: "failure",
-      readiness: {
-        available: false,
-        message: `Ollama is unavailable at http://localhost:11434${detail}.`,
-        fix: "Start the local server with `ollama serve`, then retry.",
-      },
-    };
+    return _buildFailure(
+      `Ollama is unavailable at http://localhost:11434${detail}.`,
+      "Start the local server with `ollama serve`, then retry.",
+    );
+  }
+  if (_isRedirectResponse(response)) {
+    return _buildFailure(
+      "Ollama returned a redirect while listing models; redirects are denied.",
+      "Point Ollama directly at http://localhost:11434 without redirects, then retry Magpie.",
+    );
   }
   if (!response.ok) {
-    return {
-      kind: "failure",
-      readiness: {
-        available: false,
-        message: `Ollama returned HTTP ${response.status} while listing models.`,
-        fix: "Check the local Ollama server, then retry Magpie.",
-      },
-    };
+    return _buildFailure(
+      `Ollama returned HTTP ${response.status} while listing models.`,
+      "Check the local Ollama server, then retry Magpie.",
+    );
   }
   try {
     return { kind: "payload", payload: await response.json() };
   } catch {
-    return {
-      kind: "failure",
-      readiness: {
-        available: false,
-        message: "Ollama returned an unreadable model list.",
-        fix: "Check the local Ollama server, then retry Magpie.",
-      },
-    };
+    return _buildFailure(
+      "Ollama returned an unreadable model list.",
+      "Check the local Ollama server, then retry Magpie.",
+    );
   }
 }
 
 /**
- * Refreshes Magpie's fixed model entry while preserving other provider
- * configurations in its agent directory.
+ * Writes Magpie's fixed Ollama-only `models.json` exclusively into a fresh
+ * private agent directory without reading or merging persistent registries.
  *
- * @param agentDir Magpie's pi configuration directory.
+ * @param agentDir Fresh private pi agent directory for this launch.
  */
 export async function writeMagpieModelsConfig(agentDir: string): Promise<void> {
-  await mkdir(agentDir, { recursive: true });
-  const existingConfig = await _readExistingModelConfig(agentDir);
-  const existingProviders = existingConfig["providers"];
+  await mkdir(agentDir, { recursive: true, mode: 0o700 });
   const config = {
-    ...existingConfig,
     providers: {
-      ...(_isRecord(existingProviders) ? existingProviders : {}),
       [MAGPIE_MODEL.provider]: {
         baseUrl: MAGPIE_MODEL.baseUrl,
         api: MAGPIE_MODEL.api,
@@ -131,9 +113,9 @@ export async function writeMagpieModelsConfig(agentDir: string): Promise<void> {
           {
             id: MAGPIE_MODEL.id,
             name: MAGPIE_MODEL.id,
+            input: ["text"],
             contextWindow: MAGPIE_MODEL.contextWindow,
             maxTokens: MAGPIE_MODEL.maxTokens,
-            input: ["text"],
             compat: { maxTokensField: "max_tokens" },
           },
         ],
@@ -143,6 +125,7 @@ export async function writeMagpieModelsConfig(agentDir: string): Promise<void> {
   await writeFile(
     join(agentDir, "models.json"),
     `${JSON.stringify(config, null, 2)}\n`,
+    { flag: "wx", mode: 0o600 },
   );
 }
 
