@@ -209,6 +209,31 @@ def build_curl_wrapper_script(target: str = "/run/m2/verifier-replay") -> str:
     )
 
 
+def build_replay_setup_script(target: str = "/run/m2/verifier-replay") -> str:
+    """Return the in-container setup script configuring per-distro apt, Python, and curl-shim."""
+    wrapper_script = build_curl_wrapper_script(target)
+    return (
+        "set -eu\n"
+        f'chmod 0755 "{target}/replay.py"\n'
+        f'if [ -f "{target}/python/python-3.13.tar.gz" ]; then '
+        f'tar -xzf "{target}/python/python-3.13.tar.gz" -C "{target}/python" && '
+        f'rm -f "{target}/python/python-3.13.tar.gz"; fi\n'
+        "rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources\n"
+        f'APT_DIR="{target}/apt"\n'
+        "if [ -f /etc/os-release ]; then\n"
+        '  CODENAME="$(. /etc/os-release && printf \'%s\' "${VERSION_CODENAME:-}")"\n'
+        f'  if [ -n "$CODENAME" ] && [ -d "{target}/apt-${{CODENAME}}" ]; then\n'
+        f'    APT_DIR="{target}/apt-${{CODENAME}}"\n'
+        "  fi\n"
+        "fi\n"
+        'printf "deb [trusted=yes] file://%s ./\\n" "$APT_DIR" > /etc/apt/sources.list\n'
+        "cat <<'MAGPIE_CURL_SHIM_EOF' > /usr/local/bin/curl\n"
+        f"{wrapper_script}"
+        "MAGPIE_CURL_SHIM_EOF\n"
+        "chmod 0755 /usr/local/bin/curl\n"
+    )
+
+
 def install_grading_replay_into_container(
     *,
     stop_confirmed: bool,
@@ -252,19 +277,7 @@ def install_grading_replay_into_container(
         ["docker", "cp", str(replay_src), f"{container_id}:{target}/replay.py"],
         check=True,
     )
-    wrapper_script = build_curl_wrapper_script(target)
-    setup_cmd = (
-        "set -eu\n"
-        f'chmod 0755 "{target}/replay.py"\n'
-        f'if [ -f "{target}/python/python-3.13.tar.gz" ]; then '
-        f'tar -xzf "{target}/python/python-3.13.tar.gz" -C "{target}/python"; fi\n'
-        "rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources\n"
-        f'printf "deb [trusted=yes] file://{target}/apt ./\\n" > /etc/apt/sources.list\n'
-        "cat <<'MAGPIE_CURL_SHIM_EOF' > /usr/local/bin/curl\n"
-        f"{wrapper_script}"
-        "MAGPIE_CURL_SHIM_EOF\n"
-        "chmod 0755 /usr/local/bin/curl\n"
-    )
+    setup_cmd = build_replay_setup_script(target)
     subprocess.run(
         ["docker", "exec", "-u", "0", container_id, "sh", "-c", setup_cmd],
         check=True,

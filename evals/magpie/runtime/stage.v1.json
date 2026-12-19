@@ -1,11 +1,8 @@
 {
   "schemaVersion": 1,
-  "status": "unresolved",
-  "note": "Populated only by running evals/magpie/runtime/prepare.sh against authorized public inputs. Never commit guessed pins or moving tags; stageInputs fails closed while status is unresolved.",
+  "status": "resolved",
   "platform": "linux/arm64",
-  "platformDigest": {
-    "status": "unresolved"
-  },
+  "platformDigest": "sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
   "dockerContext": "colima",
   "nodeVersion": "26.15.0",
   "pnpmVersion": "10.30.3",
@@ -13,121 +10,112 @@
     "smevals": {
       "version": "0.2.0",
       "file": "uv-tools/smevals-0.2.0.tar",
-      "sha256": {
-        "status": "unresolved"
-      }
+      "sha256": "0719da0de84ca023239d8b9f5b8bc39f9d1f97831d2f9dfd8c634dd379a1de0d"
     },
     "harbor": {
       "version": "0.30.0",
       "file": "uv-tools/harbor-0.30.0.tar",
-      "sha256": {
-        "status": "unresolved"
-      }
+      "sha256": "7bd9dcf38c73c7b3094857b79dfcf3b684a5c51ca8086a9797b490bbd77bb609"
     }
   },
   "runtime": {
     "nodeBinaryPath": "runtime/bin/node",
-    "nodeBinarySha256": {
-      "status": "unresolved"
-    },
-    "workspaceArchivePath": "runtime/workspace.tar.gz",
-    "workspaceArchiveSha256": {
-      "status": "unresolved"
-    },
-    "innerImage": {
-      "imageId": {
-        "status": "unresolved"
-      },
-      "platformDigest": {
-        "status": "unresolved"
-      },
-      "archivePath": "images/inner.tar",
-      "archiveSha256": {
-        "status": "unresolved"
-      },
-      "layers": {
-        "status": "unresolved"
+    "nodeBinarySha256": "7ea72b3b6a737957b57ecd06b628949cb397ce8904c39866acf0a5f57811fdc1",
+    "nodeSharedLibs": [
+      {
+        "file": "runtime/bin/libatomic.so.1",
+        "sha256": "c90c21008853899dfa102eeaa43b703c2bf41553dd56b13aac6da2803d5884b7"
       }
+    ],
+    "workspaceArchivePath": "runtime/workspace.tar.gz",
+    "workspaceArchiveSha256": "86a333c46f308ae723f5592351364b6a39df318f043c5706ba28d8a90ddb60fd",
+    "innerImage": {
+      "imageId": "sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
+      "platformDigest": "sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
+      "archivePath": "images/inner.tar",
+      "archiveSha256": "383eb1551b47f079b31a5a2c73a896d29a4f701fbc1bd64529d8fbfc945196c1",
+      "layers": [
+        "sha256:e190899ff2103984cdf33e14b1584bff1cd30442db39125a0dd16780cd59f0bf"
+      ]
     },
     "supervisorImage": {
-      "imageId": {
-        "status": "unresolved"
-      },
-      "platformDigest": {
-        "status": "unresolved"
-      },
+      "imageId": "sha256:f7872852047b4a6f4fb2ee9fa28e7db3714979b3a8124e8c0158aa8cfd940391",
+      "platformDigest": "sha256:f7872852047b4a6f4fb2ee9fa28e7db3714979b3a8124e8c0158aa8cfd940391",
       "archivePath": "images/supervisor.tar",
-      "archiveSha256": {
-        "status": "unresolved"
-      },
-      "layers": {
-        "status": "unresolved"
-      }
+      "archiveSha256": "504c62dfe0393a8bffc9d7edc4f5c810dceeb67245a5214ae1e7fd87e005320c",
+      "layers": [
+        "sha256:e190899ff2103984cdf33e14b1584bff1cd30442db39125a0dd16780cd59f0bf",
+        "sha256:c8a0fe60ea25855e06ca6e17407541f81d7bb1ce8f28693ba5c34babb6a1ac4d"
+      ]
     }
   },
   "verifierDeps": {
     "uvVersion": "0.9.5",
     "pythonVersion": "3.13",
     "aptCurl": {
-      "file": "verifier/apt/curl.deb",
-      "sha256": {
-        "status": "unresolved"
-      }
+      "file": "verifier/apt/curl_7.88.1-10+deb12u15_arm64.deb",
+      "sha256": "880d20cb636d2c36b2f57c58ab284b442a1680365b488d3e696c147c4d84ef25"
     },
     "aptPackagesIndex": {
       "file": "verifier/apt/Packages",
-      "sha256": {
-        "status": "unresolved"
+      "sha256": "5db7827af86e3a631379290d9e768b567abdeeaf57ecccec075c379c513b67c7"
+    },
+    "aptReposByCodename": {
+      "noble": {
+        "aptCurl": {
+          "file": "verifier/apt-noble/curl_8.5.0-2ubuntu10.17_arm64.deb",
+          "sha256": "61e49e4502a1d392f7feac55d1b49dcfb5c5ef39812522d3ff3f3c808708e6bb"
+        },
+        "aptPackagesIndex": {
+          "file": "verifier/apt-noble/Packages",
+          "sha256": "a105756c6216418aab2041acaf629f88869d141d8b5f32ad409c6bd0f88487da"
+        }
+      },
+      "trixie": {
+        "aptCurl": {
+          "file": "verifier/apt-trixie/curl_8.14.1-2+deb13u7_arm64.deb",
+          "sha256": "74ebbb84889bc8f06cdf62e1b4bd34a1d08a6a17a0451e53ec1a04e31af52648"
+        },
+        "aptPackagesIndex": {
+          "file": "verifier/apt-trixie/Packages",
+          "sha256": "dcaae41f7d380275f953206299fe6e5529da854f2bb9974e09eda4e8cef002dc"
+        }
       }
     },
     "uvInstaller": {
       "url": "https://astral.sh/uv/0.9.5/install.sh",
       "file": "verifier/uv-installer/install.sh",
-      "sha256": {
-        "status": "unresolved"
-      }
+      "sha256": "8402ab80d2ef54d7044a71ea4e4e1e8db3b20c87c7bffbc30bff59f1e80ebbd5"
     },
     "uvDistribution": {
       "url": "https://github.com/astral-sh/uv/releases/download/0.9.5/uv-aarch64-unknown-linux-gnu.tar.gz",
       "file": "verifier/uv-installer/uv-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": {
-        "status": "unresolved"
-      }
+      "sha256": "9db0c2f6683099f86bfeea47f4134e915f382512278de95b2a0e625957594ff3"
     },
     "pythonArchive": {
       "file": "verifier/python/python-3.13.tar.gz",
-      "sha256": {
-        "status": "unresolved"
-      }
+      "sha256": "f0fe9cdc94fa460d761afde05dd344581116d54698c676c101e5a9556abc0620"
     },
     "wheels": {
       "pytest": {
         "version": "8.4.1",
         "file": "verifier/wheels/pytest-8.4.1-py3-none-any.whl",
-        "sha256": {
-          "status": "unresolved"
-        }
+        "sha256": "539c70ba6fcead8e78eebbf1115e8b589e7565830d7d006a8723f19ac8a0afb7"
       },
       "pytest-json-ctrf": {
         "version": "0.3.5",
         "file": "verifier/wheels/pytest_json_ctrf-0.3.5-py3-none-any.whl",
-        "sha256": {
-          "status": "unresolved"
-        }
+        "sha256": "e82fd1d69be2f92385bc33540063e5ad7b17b36de67764c84f3ceb9815a895e9"
       },
       "pandas": {
         "version": "2.3.3",
-        "file": "verifier/wheels/pandas-2.3.3.whl",
-        "sha256": {
-          "status": "unresolved"
-        }
+        "file": "verifier/wheels/pandas-2.3.3-cp313-cp313-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl",
+        "sha256": "e32e7cc9af0f1cc15548288a51a3b681cc2a219faa838e995f7dc53dbab1062d"
       },
       "pyarrow": {
         "version": "22.0.0",
-        "file": "verifier/wheels/pyarrow-22.0.0.whl",
-        "sha256": {
-          "status": "unresolved"
-        }
+        "file": "verifier/wheels/pyarrow-22.0.0-cp313-cp313-manylinux_2_28_aarch64.whl",
+        "sha256": "ce20fe000754f477c8a9125543f1936ea5b8867c5406757c224d745ed033e691"
       }
     }
   },
@@ -136,111 +124,80 @@
       "id": "constraints-scheduling",
       "harborRef": "terminal-bench/constraints-scheduling",
       "harborDigest": "sha256:91dd6f87e1ee508328d5aafbd99a6bd1ccc47bc22671b4aaa4060bda492deb53",
-      "upstreamRevision": {
-        "status": "unresolved"
-      },
-      "instructionSha256": {
-        "status": "unresolved"
-      },
-      "environmentTreeSha256": {
-        "status": "unresolved"
-      },
-      "testsTreeSha256": {
-        "status": "unresolved"
-      },
-      "testShSha256": {
-        "status": "unresolved"
-      },
+      "upstreamRevision": "12b7565679ce5006230b820666353673a133db93",
+      "instructionSha256": "342def78177f9bc41bea4d11af679bc385a9dda2ac8a1e425be384a5b7f937b6",
+      "environmentTreeSha256": "bd53f5b1c51862ae83a14a7ca6956510e6585fed45789c56526b02ba77604bfb",
+      "testsTreeSha256": "2cd471005d91d747d62af27658d75df702979b4ba9dbd22bf30de80187302a6b",
+      "testShSha256": "4770437ea96c3cc84684b4f99d55fb148fcac09f9ea1e8ef49de487716e6c334",
       "image": {
-        "imageId": {
-          "status": "unresolved"
-        },
-        "platformDigest": {
-          "status": "unresolved"
-        },
+        "imageId": "sha256:19ac3d5c895c6872f87ce17c3797d207a88174e29c6273b44f2b5c2b3b387e25",
+        "platformDigest": "sha256:19ac3d5c895c6872f87ce17c3797d207a88174e29c6273b44f2b5c2b3b387e25",
         "archivePath": "images/constraints-scheduling.tar",
-        "archiveSha256": {
-          "status": "unresolved"
-        },
-        "layers": {
-          "status": "unresolved"
-        }
+        "archiveSha256": "38ffc11c3ae75041cfb1c6b051509aad07711555c2d646ac4c4b15a0067fd57b",
+        "layers": [
+          "sha256:93bb92b1d7d14f0b2945b4a1bc21a15e87da69aef1297b9f5bc3de72e72e8791",
+          "sha256:68e4cf6ee1a3eb90d5ab9d451e41f053664f51891ccb2880830c3de8ff61f14e",
+          "sha256:a2342047a193b3cc412dd01b58d1c86162a40b2a2e79bfcdabd7cad7990f05a4",
+          "sha256:771054f58fe0b697592aed20757295c9cf797079eff7349a27fa08b791044add"
+        ]
       }
     },
     "log-summary-date-ranges": {
       "id": "log-summary-date-ranges",
       "harborRef": "terminal-bench/log-summary-date-ranges",
       "harborDigest": "sha256:27b074a2f10fff7606e096f3abd8dced418ad8fda0f53d88acbe477f2d9ceaf6",
-      "upstreamRevision": {
-        "status": "unresolved"
-      },
-      "instructionSha256": {
-        "status": "unresolved"
-      },
-      "environmentTreeSha256": {
-        "status": "unresolved"
-      },
-      "testsTreeSha256": {
-        "status": "unresolved"
-      },
-      "testShSha256": {
-        "status": "unresolved"
-      },
+      "upstreamRevision": "12b7565679ce5006230b820666353673a133db93",
+      "instructionSha256": "c1d4516ad4ec2238209740eaf01291df9ab48b0028a3fc5df383c6f831453484",
+      "environmentTreeSha256": "44138a2cd0c4f265b45b0bcbb8de6963cf5d4abf265d5a55ab465a544f1f7f05",
+      "testsTreeSha256": "33a3506832640673b38bdb9fb3d6f59f6a8e571725f11cecd3e72954e7f937a8",
+      "testShSha256": "4770437ea96c3cc84684b4f99d55fb148fcac09f9ea1e8ef49de487716e6c334",
       "image": {
-        "imageId": {
-          "status": "unresolved"
-        },
-        "platformDigest": {
-          "status": "unresolved"
-        },
+        "imageId": "sha256:05e8f72b126f23bbdd4805d39dfc67f487c0eb1ba1c8099d40a0aebca464d44b",
+        "platformDigest": "sha256:05e8f72b126f23bbdd4805d39dfc67f487c0eb1ba1c8099d40a0aebca464d44b",
         "archivePath": "images/log-summary-date-ranges.tar",
-        "archiveSha256": {
-          "status": "unresolved"
-        },
-        "layers": {
-          "status": "unresolved"
-        }
+        "archiveSha256": "2569117136cfeb52c267e075d560d3d04ca7c7ec22501d548a1e053d23286978",
+        "layers": [
+          "sha256:e190899ff2103984cdf33e14b1584bff1cd30442db39125a0dd16780cd59f0bf",
+          "sha256:67938ba99ecb728337f8d75dbeb888dd0d15eedc2d1efd865c4295837e73196e",
+          "sha256:d10b4699fa1a135bc8ee48a872bb9cbd4b4c9621e5596c86ba264556604af8b6",
+          "sha256:8d3e104842c1a778ccb7f6b4aea7d1ee14c696c0915671f212d3fc3a35a281fc",
+          "sha256:8fbe6a117297002a5e637ce9d85dd0cc1221da689912f51001d22fdfdf6fea21",
+          "sha256:37047efac56524dbe74c67f2dd23a465b754017537b6f4bbf2c8b80e900538f1",
+          "sha256:d5371e9c8e451c1165ab2129281fd96cd6853e66f40135e4c41fe90e2c32909b",
+          "sha256:04d0c52d081a2a03fb7b97e579fe9e3668d18457b5106692c394e26468c0552b"
+        ]
       }
     },
     "multi-source-data-merger": {
       "id": "multi-source-data-merger",
       "harborRef": "terminal-bench/multi-source-data-merger",
       "harborDigest": "sha256:70367c38732e1beda7b229968a48d60242277c2fa4db91339c3f064c4c230d49",
-      "upstreamRevision": {
-        "status": "unresolved"
-      },
-      "instructionSha256": {
-        "status": "unresolved"
-      },
-      "environmentTreeSha256": {
-        "status": "unresolved"
-      },
-      "testsTreeSha256": {
-        "status": "unresolved"
-      },
-      "testShSha256": {
-        "status": "unresolved"
-      },
+      "upstreamRevision": "12b7565679ce5006230b820666353673a133db93",
+      "instructionSha256": "d1d28bb6e37f7a255a1b7f78aae8591f35c0494f33e4913392424ad954aab944",
+      "environmentTreeSha256": "612ba2d3be1ccfcc55f54080bce851df8c500ffb77ce8060d9f28977aa59892e",
+      "testsTreeSha256": "d1e35dee48e7c9e5a0f87e6b983ba08068e394c93e465995aaff4d9fb3640aac",
+      "testShSha256": "d5a00e64413c0e1ae452f38a1aa1a47c3ed7b4416bbfccae1a4c053025a336d1",
       "image": {
-        "imageId": {
-          "status": "unresolved"
-        },
-        "platformDigest": {
-          "status": "unresolved"
-        },
+        "imageId": "sha256:5be45dbd531a8fc0cad1fd7435c470962309157b4af1afb8ad202a704e808e22",
+        "platformDigest": "sha256:5be45dbd531a8fc0cad1fd7435c470962309157b4af1afb8ad202a704e808e22",
         "archivePath": "images/multi-source-data-merger.tar",
-        "archiveSha256": {
-          "status": "unresolved"
-        },
-        "layers": {
-          "status": "unresolved"
-        }
+        "archiveSha256": "be7a700a468da245eadb20c360cd0166080119599e7d37f07c9116b412bc4af4",
+        "layers": [
+          "sha256:5de7abcf0b931c66a9dd4d75fc69ae8b34866bcb2adf1e550e9a12a3bd156879",
+          "sha256:b7abb0826ad729171e6f80319691ccc7dc08d5c614085551fc84421f04929c38",
+          "sha256:f0f183d063b08555ef61ceda52ebd07f61ec3d985791e2c0f068723265c1b98c",
+          "sha256:1a7d3e7b5a62ce9fc155e518a75f172be128285b6156c0d2058fc0db2f448d38",
+          "sha256:f02a944a1c78b1c9da21897086e726886c205ca0218b63530cb568c9683468be",
+          "sha256:80d60c16da778d330d1c84911b9bf733e00e74aadca3ddab472c747800556349",
+          "sha256:f75844bca832b93db753653f8f9be2781cada90a01c108e41f6eae8e38a64021",
+          "sha256:53d4c2a4a8cc9749ece3e784869a501fc4f7bb5364a44126fd125143b902a8dc"
+        ]
       }
     }
   },
   "reproductionCommands": {
     "prepare": "MAGPIE_UPSTREAM_TB_REV=\"$rev\" ./evals/magpie/runtime/prepare.sh --inputs \"$INPUTS\"",
-    "downloadTask": "uvx harbor@0.30.0 download \"terminal-bench/$task@sha256:$digest\" --export -o \"$INPUTS/tasks/$task\"",
+    "downloadTask": "uvx harbor@0.30.0 download \"terminal-bench/$task@sha256:$digest\" --export -o \"$INPUTS/tasks\"",
     "loadImage": "docker image load --input \"$INPUTS/images/$task.tar\"",
     "stage": "pnpm magpie-eval stage --inputs $INPUTS --out $CAMPAIGN"
   }

@@ -909,48 +909,10 @@ describe("stage offline runtime and verifier replay", () => {
     }
   });
 
-  it("fails closed on checked-in unresolved stage.v1.json, aligns resolved schema, rejects symlink manifest, and validates prepare.sh", async () => {
+  it("validates checked-in stage.v1.json, fails closed on unresolved and symlink manifests, and validates prepare.sh", async () => {
     const checkedIn = await loadStageManifest(CHECKED_IN_STAGE_MANIFEST);
-    expect(checkedIn.status).toBe("unresolved");
-
-    // Flip a deep copy of checked-in stage.v1.json to status="resolved" with valid hashes
-    // and assert it validates cleanly against STAGE_MANIFEST_RESOLVED_SCHEMA.
-    const rawTemplate = JSON.parse(
-      await readFile(CHECKED_IN_STAGE_MANIFEST, "utf8"),
-    ) as Record<string, unknown>;
-    const resolvePlaceholders = (node: unknown, key = ""): unknown => {
-      if (
-        typeof node === "object" &&
-        node !== null &&
-        !Array.isArray(node) &&
-        Object.keys(node as Record<string, unknown>).length === 1 &&
-        (node as Record<string, unknown>).status === "unresolved"
-      ) {
-        if (key === "layers") {
-          return [`sha256:${"a".repeat(64)}`];
-        }
-        if (key === "upstreamRevision") {
-          return "1".repeat(40);
-        }
-        if (key === "platformDigest" || key === "imageId") {
-          return `sha256:${"2".repeat(64)}`;
-        }
-        return "3".repeat(64);
-      }
-      if (typeof node === "object" && node !== null && !Array.isArray(node)) {
-        return Object.fromEntries(
-          Object.entries(node as Record<string, unknown>).map(([k, v]) => {
-            return [k, resolvePlaceholders(v, k)];
-          }),
-        );
-      }
-      return node;
-    };
-    const populated = {
-      ...(resolvePlaceholders(rawTemplate) as Record<string, unknown>),
-      status: "resolved",
-    };
-    const parsedResolved = STAGE_MANIFEST_RESOLVED_SCHEMA.safeParse(populated);
+    expect(checkedIn.status).toBe("resolved");
+    const parsedResolved = STAGE_MANIFEST_RESOLVED_SCHEMA.safeParse(checkedIn);
     expect(
       parsedResolved.success,
       parsedResolved.success ? "" : JSON.stringify(parsedResolved.error.issues),
@@ -967,6 +929,13 @@ describe("stage offline runtime and verifier replay", () => {
         /symlink/i,
       );
 
+      // Synthetic unresolved stage.v1.json must fail closed before staging.
+      const unresolvedManifest = join(tempRoot, "unresolved-stage.v1.json");
+      await writeFile(
+        unresolvedManifest,
+        JSON.stringify({ schemaVersion: 1, status: "unresolved" }, null, 2),
+        { mode: 0o600 },
+      );
       const inputsDir = join(tempRoot, "inputs");
       const outDir = join(tempRoot, "out");
       await mkdir(inputsDir, { mode: 0o700 });
@@ -974,6 +943,7 @@ describe("stage offline runtime and verifier replay", () => {
         stageInputs({
           inputs: inputsDir,
           out: outDir,
+          manifestPath: unresolvedManifest,
           repoRoot: REPO_ROOT,
         }),
       ).rejects.toThrow(/unresolved/i);
@@ -992,7 +962,7 @@ describe("stage offline runtime and verifier replay", () => {
     expect(prepText).toContain('NODE_VERSION="26.15.0"');
     expect(prepText).toContain("node-v${NODE_VERSION}-linux");
     expect(prepText).toContain("workspace.tar.gz");
-    expect(prepText).toContain("apt-cache show");
+    expect(prepText).toContain("--download-only");
     expect(prepText).toContain("uv python install");
     expect(prepText).toContain("uv-smevals");
     expect(prepText).toContain("uv-harbor");
@@ -1642,6 +1612,163 @@ describe("stage offline runtime and verifier replay", () => {
       };
       await writeFile(replayPath, JSON.stringify(extraUrl), { mode: 0o644 });
       await runStageReject("extra-url");
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("exports Harbor tasks to parent tasks dir, runs outer controls with bash, and pins per-distro apt replay repos", async () => {
+    // 1. prepare.sh passes -o "$INPUTS/tasks" (not nested "$target"), builds per-distro apt curl repos,
+    // stages TMP_STAGE under $INPUTS (Colima-mountable), and bundles libatomic.so.1 with $ORIGIN rpath.
+    const prepText = await readFile(PREPARE_SH, "utf8");
+    expect(prepText).toContain('--export -o "$INPUTS/tasks"');
+    expect(prepText).not.toContain('--export -o "$target"');
+    expect(prepText).toContain("apt-noble");
+    expect(prepText).toContain("apt-trixie");
+    expect(prepText).toContain('mktemp -d "$INPUTS/.tmp-prepare-');
+    expect(prepText).toContain("libatomic.so.1");
+    expect(prepText).toContain("patchelf --set-rpath");
+    expect(prepText).toContain("/tmp/build-ws");
+
+    // 2. Outer control prep and verifier exec invoke bash (required for pipefail and source).
+    const prepCmds = buildOuterControlPrepCommands({
+      containerName: "ctr-l1-bash",
+      repoRoot: REPO_ROOT,
+      inputsDir: "/tmp/staged-inputs",
+      request: {
+        taskId: "constraints-scheduling",
+        taskDir: "/tmp/staged-inputs/tasks/constraints-scheduling",
+        imageId: `sha256:${"1".repeat(64)}`,
+        mode: "positive",
+      },
+    });
+    const solveCmd = prepCmds.find(([cmd, argv]) => {
+      return cmd === "docker" && argv.includes("/solution/solve.sh");
+    });
+    expect(solveCmd).toBeDefined();
+    expect(solveCmd?.[1]).toContain("bash");
+    expect(solveCmd?.[1]).not.toContain("sh");
+
+    const verifyArgs = buildOuterControlVerifierExecArgs("ctr-l1-bash");
+    expect(verifyArgs.slice(-2)).toEqual(["bash", "/tests/test.sh"]);
+
+    // 3. replay.py selects per-codename apt repo from /etc/os-release with fallback to apt.
+    const replaySetup = execFileSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `import importlib.util; s = importlib.util.spec_from_file_location("replay", ${JSON.stringify(REPLAY_PY)}); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.build_replay_setup_script("/run/m2/verifier-replay"))`,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(replaySetup).toContain("/etc/os-release");
+    expect(replaySetup).toContain("apt-${CODENAME}");
+    expect(replaySetup).toContain(
+      'rm -f "/run/m2/verifier-replay/python/python-3.13.tar.gz"',
+    );
+
+    // 4. stageInputs verifies optional verifierDeps.aptReposByCodename and rejects tampering.
+    const fx = await _createSyntheticStage("magpie-stage-apt-codename-");
+    try {
+      const nobleDir = join(fx.inputsDir, "verifier", "apt-noble");
+      await mkdir(nobleDir, { mode: 0o700 });
+      const nobleCurl = Buffer.from("noble-curl-deb");
+      const noblePkg = Buffer.from("Package: curl\n");
+      await writeFile(join(nobleDir, "curl_8.5.0.deb"), nobleCurl, {
+        mode: 0o644,
+      });
+      await writeFile(join(nobleDir, "Packages"), noblePkg, { mode: 0o644 });
+
+      const libAtomicBytes = Buffer.from("fake-libatomic");
+      await writeFile(
+        join(fx.inputsDir, "runtime", "bin", "libatomic.so.1"),
+        libAtomicBytes,
+        { mode: 0o644 },
+      );
+      const withCodename = {
+        ...fx.manifest,
+        runtime: {
+          ...fx.manifest.runtime,
+          nodeSharedLibs: [
+            {
+              file: "runtime/bin/libatomic.so.1",
+              sha256: sha256Hex(libAtomicBytes),
+            },
+          ],
+        },
+        verifierDeps: {
+          ...fx.manifest.verifierDeps,
+          aptReposByCodename: {
+            noble: {
+              aptCurl: {
+                file: "verifier/apt-noble/curl_8.5.0.deb",
+                sha256: sha256Hex(nobleCurl),
+              },
+              aptPackagesIndex: {
+                file: "verifier/apt-noble/Packages",
+                sha256: sha256Hex(noblePkg),
+              },
+            },
+          },
+        },
+      };
+      await writeFile(fx.manifestPath, JSON.stringify(withCodename, null, 2), {
+        mode: 0o600,
+      });
+      const campaign = await stageInputs({
+        inputs: fx.inputsDir,
+        out: join(fx.root, "out-codename-ok"),
+        manifestPath: fx.manifestPath,
+        repoRoot: REPO_ROOT,
+        dockerInspector: fx.dockerInspector,
+        taskVerifier: fx.taskVerifier,
+        controlRunner: fx.controlRunner,
+        suiteControls: fx.suiteControls,
+        ollamaVersions: fx.ollamaVersions,
+      });
+      expect(campaign.gates.L1).toBe("passed");
+
+      // Tampering a pinned nodeSharedLibs file must fail closed.
+      await writeFile(
+        join(fx.inputsDir, "runtime", "bin", "libatomic.so.1"),
+        "tampered-lib",
+        { mode: 0o644 },
+      );
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-lib-bad"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
+        }),
+      ).rejects.toThrow(/SHA-256 mismatch/);
+      await writeFile(
+        join(fx.inputsDir, "runtime", "bin", "libatomic.so.1"),
+        libAtomicBytes,
+        { mode: 0o644 },
+      );
+
+      // Tampering a codename apt Packages file must fail closed.
+      await writeFile(join(nobleDir, "Packages"), "tampered", { mode: 0o644 });
+      await expect(
+        stageInputs({
+          inputs: fx.inputsDir,
+          out: join(fx.root, "out-codename-bad"),
+          manifestPath: fx.manifestPath,
+          repoRoot: REPO_ROOT,
+          dockerInspector: fx.dockerInspector,
+          taskVerifier: fx.taskVerifier,
+          controlRunner: fx.controlRunner,
+          suiteControls: fx.suiteControls,
+          ollamaVersions: fx.ollamaVersions,
+        }),
+      ).rejects.toThrow(/SHA-256 mismatch/);
     } finally {
       await rm(fx.root, { recursive: true, force: true });
     }

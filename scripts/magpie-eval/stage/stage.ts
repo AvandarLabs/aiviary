@@ -164,6 +164,7 @@ export const STAGE_MANIFEST_RESOLVED_SCHEMA = z.strictObject({
   runtime: z.strictObject({
     nodeBinaryPath: z.string().min(1),
     nodeBinarySha256: SHA256_SCHEMA,
+    nodeSharedLibs: z.array(PINNED_FILE_SCHEMA).optional(),
     workspaceArchivePath: z.string().min(1),
     workspaceArchiveSha256: SHA256_SCHEMA,
     innerImage: PINNED_IMAGE_SCHEMA,
@@ -174,6 +175,15 @@ export const STAGE_MANIFEST_RESOLVED_SCHEMA = z.strictObject({
     pythonVersion: z.literal("3.13"),
     aptCurl: PINNED_FILE_SCHEMA,
     aptPackagesIndex: PINNED_FILE_SCHEMA,
+    aptReposByCodename: z
+      .record(
+        z.string().regex(/^[a-z0-9-]+$/),
+        z.strictObject({
+          aptCurl: PINNED_FILE_SCHEMA,
+          aptPackagesIndex: PINNED_FILE_SCHEMA,
+        }),
+      )
+      .optional(),
     uvInstaller: PINNED_URL_FILE_SCHEMA,
     uvDistribution: PINNED_URL_FILE_SCHEMA,
     pythonArchive: PINNED_FILE_SCHEMA,
@@ -764,7 +774,7 @@ function _buildPositiveControlCommands(
       "docker",
       ["cp", `${join(taskDir, "solution")}/.`, `${containerName}:/solution/`],
     ],
-    ["docker", ["exec", containerName, "sh", "/solution/solve.sh"]],
+    ["docker", ["exec", containerName, "bash", "/solution/solve.sh"]],
   ];
 }
 
@@ -878,7 +888,7 @@ export function buildOuterControlVerifierExecArgs(
     "-e",
     "UV_PYTHON_INSTALL_DIR=/run/m2/verifier-replay/python",
     containerName,
-    "sh",
+    "bash",
     "/tests/test.sh",
   ];
 }
@@ -1394,6 +1404,39 @@ async function _verifyStagedImage(
   }
 }
 
+/** Collects optional pinned shared libraries alongside Linux node binary. */
+function _collectRuntimeSharedLibFiles(
+  manifest: Readonly<StageManifest>,
+): ReadonlyArray<readonly [string, string, string]> {
+  return (manifest.runtime.nodeSharedLibs ?? []).map((entry) => {
+    return [
+      entry.file,
+      entry.sha256,
+      `runtime shared lib ${entry.file}`,
+    ] as const;
+  });
+}
+
+/** Collects optional per-codename apt curl and Packages index pins. */
+function _collectAptByCodenameFiles(
+  manifest: Readonly<StageManifest>,
+): ReadonlyArray<readonly [string, string, string]> {
+  const byCodename = manifest.verifierDeps.aptReposByCodename;
+  if (byCodename === undefined) {
+    return [];
+  }
+  return Object.entries(byCodename).flatMap(([codename, repo]) => {
+    return [
+      [repo.aptCurl.file, repo.aptCurl.sha256, `apt curl (${codename})`],
+      [
+        repo.aptPackagesIndex.file,
+        repo.aptPackagesIndex.sha256,
+        `apt Packages index (${codename})`,
+      ],
+    ] as const;
+  });
+}
+
 /** Collects pinned file checksum tuples for uv tools and verifier deps. */
 function _collectPinnedDepFiles(
   manifest: Readonly<StageManifest>,
@@ -1411,6 +1454,8 @@ function _collectPinnedDepFiles(
       manifest.verifierDeps.aptPackagesIndex.sha256,
       "apt Packages index",
     ],
+    ..._collectRuntimeSharedLibFiles(manifest),
+    ..._collectAptByCodenameFiles(manifest),
     [
       manifest.verifierDeps.uvInstaller.file,
       manifest.verifierDeps.uvInstaller.sha256,

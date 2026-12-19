@@ -336,37 +336,44 @@ from strictly offline L1 verification:
 - **Preparation vs offline staging (`prepare.sh`, `stage.v1.json`,
   `stageInputs`):** `prepare.sh` requires `MAGPIE_UPSTREAM_TB_REV` at startup,
   verifies `$INPUTS` lies outside every Git repository before creating it (mode
-  `0700` on `$INPUTS` with `0755` on `runtime/bin` and `runtime/workspace` plus
-  `chmod -R a+rX` before archiving `workspace.tar.gz` so container UIDs `10001`
-  and `10002` can read `/opt/m2/bin:ro` and `/opt/m2/workspace:ro`), then
-  materializes only the three allowlisted
+  `0700` on `$INPUTS` with `0755` on `runtime/bin` plus `chmod -R a+rX` inside
+  a native Linux `/tmp/build-ws` staging container before archiving
+  `workspace.tar.gz` so container UIDs `10001` and `10002` can read
+  `/opt/m2/bin:ro` and `/opt/m2/workspace:ro` without macOS Colima virtiofs
+  `chmod`/symlink issues), then materializes only the three allowlisted
   Terminal-Bench 2.1 entries (`constraints-scheduling`,
   `log-summary-date-ranges`, `multi-source-data-merger`) by exact Harbor
-  content digest, the read-only Linux runtime (Node `26.15.0`, pnpm `10.30.3`
-  installed via Node's `npm` without `corepack`, `SKIP_SKILLS_INSTALL=1`,
-  archived into deterministic `runtime/workspace.tar.gz` so `stageInputs()`
-  verifies the tarball SHA-256 without walking pnpm `node_modules` symlinks),
-  inner and supervisor images (recording `raw.Id` consistently across
-  `docker image load` and normalizing `parseDockerImageInspectJson` to `Id`
-  whether `RepoDigests` is populated or empty), isolated offline uv tool caches
-  (`smevals@0.2.0`, `harbor@0.30.0`, pruning ephemeral `environments-v*` venvs
-  with `uv cache prune` before archiving), and grading-only verifier assets (filtering virtual apt
-  packages via `apt-cache` and packaging standalone Python `3.13` via
+  content digest (`--export -o "$INPUTS/tasks"`), the read-only Linux runtime
+  (Node `26.15.0` verified against `SHASUMS256.txt` plus bundled
+  `libatomic.so.1` with `$ORIGIN` ELF RUNPATH so `/opt/m2/bin/node` runs
+  cleanly under sterile `env -i` across Bookworm, Ubuntu Noble, and Trixie
+  containers without modifying outer task images; pnpm `10.30.3` installed via
+  Node's `npm` without `corepack`, `SKIP_SKILLS_INSTALL=1`, archived into
+  deterministic `runtime/workspace.tar.gz`), inner and supervisor images
+  (recording `raw.Id` consistently across `docker image load` and normalizing
+  `parseDockerImageInspectJson` to `Id` whether `RepoDigests` is populated or
+  empty), isolated offline uv tool caches (`smevals@0.2.0`, `harbor@0.30.0`,
+  pruning ephemeral `environments-v*` venvs with `uv cache prune` before
+  archiving), and grading-only verifier assets (per-distro `apt-get install -y
+--download-only curl` repositories + `Packages` indexes for Bookworm, Ubuntu
+  24.04 Noble, and Debian Trixie, plus standalone Python `3.13` via
   `uv python install`) without mounting developer checkouts, personal homes,
   Docker sockets, solutions, or hidden inputs into worker mounts. The
-  checked-in `stage.v1.json` ships with explicit `status: "unresolved"` markers
-  until observed hashes are generated from verified local assets;
-  `stageInputs()` never acquires network assets and fails closed whenever any
-  pin is unresolved or mismatched, while remaining testable against synthetic
-  manifests.
+  checked-in `stage.v1.json` records verified local asset hashes (`status:
+"resolved"`); `stageInputs()` never acquires network assets and fails closed
+  whenever any pin is unresolved or mismatched, while remaining testable
+  against synthetic manifests.
 - **Task digest verification (`verify_task.py`):** Calls
   `harbor.publisher.packager.Packager.compute_content_hash(path)` and prefixes
   the hex digest with `sha256:` exactly once, alongside unfollowed SHA-256
   checks of `instruction.md`, `environment/`, `tests/`, and `tests/test.sh`.
 - **Grading-only offline replay (`replay.py`, `classifyVerifierControl`):**
-  Supplies a sealed local apt source for `curl` (including `dpkg-scanpackages`
-  `Packages` metadata), exact `uv 0.9.5` installer and distribution archives,
-  Python `3.13`, and offline transitive wheels (`pytest==8.4.1`,
+  Supplies sealed local per-distro apt sources for `curl` (`apt` for Bookworm,
+  `apt-noble` for Ubuntu 24.04, `apt-trixie` for Debian Trixie, selected via
+  `/etc/os-release` `VERSION_CODENAME` with `dpkg-scanpackages` `Packages`
+  metadata), exact `uv 0.9.5` installer and distribution archives, standalone
+  Python `3.13` (removing the `.tar.gz` archive from `UV_PYTHON_INSTALL_DIR`
+  after unpacking), and offline transitive wheels (`pytest==8.4.1`,
   `pytest-json-ctrf==0.3.5`, `pandas==2.3.3`, `pyarrow==22.0.0`) with
   `UV_OFFLINE=1`, `UV_NO_INDEX=1`, and `UV_FIND_LINKS` only after confirmed
   worker stop (`--stop-confirmed`). The grading `curl-shim` supports the flags
@@ -383,7 +390,8 @@ from strictly offline L1 verification:
   into `0700` `.docker/cli-plugins/docker-compose` with zero `config.json` and
   zero `DOCKER_CONFIG`) backed by
   the staged `harbor-0.30.0.tar` cache
-  (inner positive/negative controls, outer positive/negative controls creating
+  (inner positive/negative controls, outer positive/negative controls running
+  `/solution/solve.sh` and `/tests/test.sh` with `bash` after creating
   `/tests`, `/solution`, and `/logs/verifier` with `UV_PYTHON_DOWNLOADS=never`
   and `UV_NO_CONFIG=1`, `test_magpie_harbor.py`, and the short-deadline
   forced-timeout detached-writer Harbor control extracting verified
@@ -398,7 +406,7 @@ from strictly offline L1 verification:
 
 ```sh
 MAGPIE_UPSTREAM_TB_REV="$rev" ./evals/magpie/runtime/prepare.sh --inputs "$inputs"
-uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$inputs/tasks/$task"
+uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$inputs/tasks"
 docker image load --input "$inputs/images/$task.tar"
 pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
 ```
@@ -682,15 +690,35 @@ pnpm magpie-eval report --out "$campaign" [--verbose]
 
 ### Preparation recipes and verification status
 
-- **Authorized preparation outside scoring:**
+- **Authorized preparation outside scoring (validated on `linux/arm64`, Docker
+  29.5.2 on Colima, Ollama server `0.40.21` / client `0.40.23`, upstream
+  Terminal-Bench 2.1 revision `12b7565679ce5006230b820666353673a133db93`):**
 
 ```sh
-MAGPIE_UPSTREAM_TB_REV="$rev" bash evals/magpie/runtime/prepare.sh --inputs "$inputs"
-uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$inputs/tasks/$task"
+MAGPIE_UPSTREAM_TB_REV="12b7565679ce5006230b820666353673a133db93" bash evals/magpie/runtime/prepare.sh --inputs "$inputs"
+uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$inputs/tasks"
 docker image load --input "$inputs/images/$task.tar"
 pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
 ```
 
+- **Resolved staging pins (`evals/magpie/runtime/stage.v1.json`):**
+  - Linux runtime: `node` `26.15.0` (`sha256:7ea72b3b6a737957b57ecd06b628949cb397ce8904c39866acf0a5f57811fdc1`),
+    `libatomic.so.1` (`sha256:c90c21008853899dfa102eeaa43b703c2bf41553dd56b13aac6da2803d5884b7`),
+    `workspace.tar.gz` (`sha256:86a333c46f308ae723f5592351364b6a39df318f043c5706ba28d8a90ddb60fd`).
+  - Staged images: `inner.tar` (`sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c`),
+    `supervisor.tar` (`sha256:f7872852047b4a6f4fb2ee9fa28e7db3714979b3a8124e8c0158aa8cfd940391`),
+    `constraints-scheduling.tar` (`sha256:19ac3d5c895c6872f87ce17c3797d207a88174e29c6273b44f2b5c2b3b387e25`),
+    `log-summary-date-ranges.tar` (`sha256:05e8f72b126f23bbdd4805d39dfc67f487c0eb1ba1c8099d40a0aebca464d44b`),
+    `multi-source-data-merger.tar` (`sha256:5be45dbd531a8fc0cad1fd7435c470962309157b4af1afb8ad202a704e808e22`).
+  - Offline `uv` caches and verifier bundle: `smevals-0.2.0.tar`
+    (`sha256:0719da0de84ca023239d8b9f5b8bc39f9d1f97831d2f9dfd8c634dd379a1de0d`),
+    `harbor-0.30.0.tar` (`sha256:7bd9dcf38c73c7b3094857b79dfcf3b684a5c51ca8086a9797b490bbd77bb609`),
+    `uv 0.9.5` `install.sh` (`sha256:8402ab80d2ef54d7044a71ea4e4e1e8db3b20c87c7bffbc30bff59f1e80ebbd5`),
+    `uv-aarch64-unknown-linux-gnu.tar.gz` (`sha256:9db0c2f6683099f86bfeea47f4134e915f382512278de95b2a0e625957594ff3`),
+    `python-3.13.tar.gz` (`sha256:f0fe9cdc94fa460d761afde05dd344581116d54698c676c101e5a9556abc0620`),
+    per-distro `curl` apt repos (`bookworm`, `noble`, `trixie`), and transitive
+    wheels (`pytest==8.4.1`, `pytest-json-ctrf==0.3.5`, `pandas==2.3.3`,
+    `pyarrow==22.0.0`).
 - **Automated check results vs live gates:** `pnpm check` (format, lint, type
   check, workspace tests, and script tests) plus
   `uv run --offline --no-project --with harbor==0.30.0 python -B -m unittest discover -s evals/magpie/outer -p test_magpie_harbor.py`

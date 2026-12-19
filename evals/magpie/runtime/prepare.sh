@@ -113,10 +113,12 @@ export SKIP_SKILLS_INSTALL=1
 
 mkdir -p "$INPUTS/tasks" "$INPUTS/images" "$INPUTS/runtime/bin" \
   "$INPUTS/runtime/workspace" "$INPUTS/uv-tools" \
-  "$INPUTS/verifier/apt" "$INPUTS/verifier/uv-installer" \
+  "$INPUTS/verifier/apt" "$INPUTS/verifier/apt-noble" \
+  "$INPUTS/verifier/apt-trixie" "$INPUTS/verifier/uv-installer" \
   "$INPUTS/verifier/python" "$INPUTS/verifier/wheels"
 chmod 0700 "$INPUTS/tasks" "$INPUTS/images" "$INPUTS/uv-tools" \
   "$INPUTS/verifier" "$INPUTS/verifier/apt" \
+  "$INPUTS/verifier/apt-noble" "$INPUTS/verifier/apt-trixie" \
   "$INPUTS/verifier/uv-installer" "$INPUTS/verifier/python" \
   "$INPUTS/verifier/wheels"
 chmod 0755 "$INPUTS/runtime" "$INPUTS/runtime/bin" "$INPUTS/runtime/workspace"
@@ -133,7 +135,7 @@ for entry in "${TASKS[@]}"; do
   digest="${entry#*:}"
   target="$INPUTS/tasks/$task"
   if [ ! -d "$target" ]; then
-    uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$target"
+    uvx harbor@0.30.0 download "terminal-bench/$task@sha256:$digest" --export -o "$INPUTS/tasks"
   fi
   uv run --offline --no-project --with harbor==0.30.0 python -B \
     "$VERIFY_PY" --task-dir "$target" --expected-digest "sha256:$digest" --json \
@@ -144,7 +146,7 @@ done
 NODE_TAR="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
 NODE_URL="https://nodejs.org/dist/v${NODE_VERSION}/${NODE_TAR}"
 NODE_SUMS_URL="https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"
-TMP_STAGE="$(mktemp -d)"
+TMP_STAGE="$(mktemp -d "$INPUTS/.tmp-prepare-XXXXXX")"
 trap 'rm -rf "$TMP_STAGE"' EXIT
 
 curl -fsSL "$NODE_SUMS_URL" -o "$TMP_STAGE/SHASUMS256.txt"
@@ -157,8 +159,16 @@ tar -xJf "$TMP_STAGE/$NODE_TAR" -C "$TMP_STAGE"
 cp "$TMP_STAGE/node-v${NODE_VERSION}-linux-${NODE_ARCH}/bin/node" "$INPUTS/runtime/bin/node"
 chmod 0755 "$INPUTS/runtime/bin/node"
 
+docker pull --platform "$PLATFORM" "$BASE_DEBIAN_IMAGE" >/dev/null
+docker run --rm --platform "$PLATFORM" \
+  -v "$INPUTS/runtime/bin:/opt/m2/bin" \
+  "$BASE_DEBIAN_IMAGE" \
+  sh -c 'set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends libatomic1 patchelf >/dev/null; cp -L /usr/lib/*-linux-gnu/libatomic.so.1 /opt/m2/bin/libatomic.so.1; chmod 0644 /opt/m2/bin/libatomic.so.1; patchelf --set-rpath "\$ORIGIN" /opt/m2/bin/node; chmod 0755 /opt/m2/bin/node'
+
 # 5. Stage read-only Linux workspace (no .git, personal homes, Docker socket, hidden/solutions)
-# and install exact Linux dependencies using pinned pnpm 10.30.3 inside $PLATFORM.
+# and install exact Linux dependencies using pinned pnpm 10.30.3 inside native Linux /tmp/build-ws
+# (avoiding virtiofs chmod/symlink issues on macOS Colima).
+mkdir -p "$TMP_STAGE/workspace-src"
 rsync -a --delete \
   --exclude '.git' \
   --exclude 'node_modules' \
@@ -173,17 +183,17 @@ rsync -a --delete \
   "$REPO_ROOT/packages" \
   "$REPO_ROOT/birds" \
   "$REPO_ROOT/scripts" \
-  "$INPUTS/runtime/workspace/"
+  "$TMP_STAGE/workspace-src/"
+rm -rf "$INPUTS/runtime/workspace"
 
-docker pull --platform "$PLATFORM" "$BASE_DEBIAN_IMAGE" >/dev/null
 NODE_DIST_DIR="$TMP_STAGE/node-v${NODE_VERSION}-linux-${NODE_ARCH}"
 docker run --rm --platform "$PLATFORM" \
   -e SKIP_SKILLS_INSTALL=1 \
   -v "$INPUTS/runtime:/opt/m2/runtime" \
+  -v "$TMP_STAGE/workspace-src:/opt/m2/workspace-src:ro" \
   -v "$NODE_DIST_DIR:/opt/m2/node-full:ro" \
-  -w /opt/m2/runtime/workspace \
   "$BASE_DEBIAN_IMAGE" \
-  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null; export PATH=/opt/m2/node-full/bin:\$PATH; npm install --global --prefix /tmp/pnpm-prefix \"pnpm@${PNPM_VERSION}\" >/dev/null && /tmp/pnpm-prefix/bin/pnpm install --frozen-lockfile && chmod -R a+rX /opt/m2/runtime/workspace && chmod 0755 /opt/m2/runtime/workspace && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /opt/m2/runtime/workspace . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
+  sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl libatomic1 >/dev/null; cp -a /opt/m2/workspace-src /tmp/build-ws; cd /tmp/build-ws; export PATH=/opt/m2/node-full/bin:\$PATH; npm install --global --prefix /tmp/pnpm-prefix \"pnpm@${PNPM_VERSION}\" >/dev/null && /tmp/pnpm-prefix/bin/pnpm install --frozen-lockfile && chmod -R a+rX /tmp/build-ws && chmod 0755 /tmp/build-ws && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /tmp/build-ws . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
 
 # 6. Build/tag and export pinned Docker image archives (.tar) for inner, supervisor, and 3 tasks.
 docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-inner:staged"
@@ -205,13 +215,23 @@ for entry in "${TASKS[@]}"; do
 done
 
 # 7. Materialize grading-only offline verifier deps:
-#    apt curl + concrete transitive .debs (virtual packages filtered) + Packages index,
+#    per-distro apt curl + exact transitive .debs (Depends + Recommends on clean base image)
+#    + Packages index for bookworm, noble (ubuntu:24.04), and trixie (python:3.11-slim),
 #    uv 0.9.5 installer & tarball, standalone Python 3.13 via `uv python install`,
 #    and transitive wheels.
-docker run --rm --platform "$PLATFORM" \
-  -v "$INPUTS/verifier/apt:/out-apt" \
-  "$BASE_DEBIAN_IMAGE" \
-  sh -c 'set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends dpkg-dev apt-rdepends >/dev/null; cd /out-apt; raw_deps="$(apt-rdepends curl 2>/dev/null | grep -v "^ " | grep -v "^PreDepends:" | sort -u)"; real_deps=""; for pkg in $raw_deps; do if apt-cache show "$pkg" 2>/dev/null | grep -q "^Filename:"; then real_deps="$real_deps $pkg"; fi; done; apt-get download $real_deps >/dev/null; dpkg-scanpackages . /dev/null > Packages'
+prepare_apt_curl_repo() {
+  local base_image="$1"
+  local out_dir="$2"
+  rm -rf "$out_dir"/*
+  docker run --rm --platform "$PLATFORM" \
+    -v "$out_dir:/out-apt" \
+    "$base_image" \
+    sh -c 'set -eu; apt-get update -qq; apt-get install -y -qq --download-only -o Dir::Cache::Archives=/out-apt curl >/dev/null; rm -rf /out-apt/lock /out-apt/partial; apt-get install -y -qq --no-install-recommends dpkg-dev >/dev/null; cd /out-apt; dpkg-scanpackages . /dev/null > Packages'
+}
+
+prepare_apt_curl_repo "$BASE_DEBIAN_IMAGE" "$INPUTS/verifier/apt"
+prepare_apt_curl_repo "ubuntu:24.04" "$INPUTS/verifier/apt-noble"
+prepare_apt_curl_repo "debian:trixie-slim" "$INPUTS/verifier/apt-trixie"
 
 curl -fsSL "https://astral.sh/uv/${UV_VERIFIER_VERSION}/install.sh" \
   -o "$INPUTS/verifier/uv-installer/install.sh"
@@ -244,6 +264,7 @@ UV_CACHE_DIR="$TMP_STAGE/uv-harbor" uvx harbor@0.30.0 --version >/dev/null
 rm -rf "$TMP_STAGE/uv-harbor"/environments-v*
 UV_CACHE_DIR="$TMP_STAGE/uv-harbor" uv cache prune --no-config -q >/dev/null
 COPYFILE_DISABLE=1 tar -cf "$INPUTS/uv-tools/harbor-0.30.0.tar" -C "$TMP_STAGE/uv-harbor" .
+rm -rf "$TMP_STAGE"
 
 # 9. Record observed SHA-256 digests, replay-manifest.json, and resolved stage.v1.json.
 python3 -B - "$INPUTS" "$PLATFORM" "$DOCKER_CONTEXT" "$UV_TRIPLE" <<'PY'
@@ -289,6 +310,22 @@ curl_debs = sorted((inputs / "verifier" / "apt").glob("curl_*.deb"))
 assert curl_debs, "Missing downloaded curl .deb"
 curl_deb_rel = curl_debs[0].relative_to(inputs).as_posix()
 
+def inspect_codename_apt(codename: str) -> dict:
+    apt_dir = inputs / "verifier" / f"apt-{codename}"
+    debs = sorted(apt_dir.glob("curl_*.deb"))
+    assert debs, f"Missing downloaded curl .deb for {codename}"
+    deb_rel = debs[0].relative_to(inputs).as_posix()
+    pkg_rel = (apt_dir / "Packages").relative_to(inputs).as_posix()
+    return {
+        "aptCurl": {"file": deb_rel, "sha256": sha256_file(inputs / deb_rel)},
+        "aptPackagesIndex": {"file": pkg_rel, "sha256": sha256_file(inputs / pkg_rel)},
+    }
+
+apt_repos_by_codename = {
+    "noble": inspect_codename_apt("noble"),
+    "trixie": inspect_codename_apt("trixie"),
+}
+
 def find_wheel(prefix: str, version: str) -> dict:
     hits = sorted((inputs / "verifier" / "wheels").glob(f"{prefix}-{version}*.whl"))
     assert hits, f"Missing wheel {prefix}=={version}"
@@ -331,6 +368,9 @@ manifest = {
     "runtime": {
         "nodeBinaryPath": "runtime/bin/node",
         "nodeBinarySha256": sha256_file(inputs / "runtime/bin/node"),
+        "nodeSharedLibs": [
+            {"file": "runtime/bin/libatomic.so.1", "sha256": sha256_file(inputs / "runtime/bin/libatomic.so.1")},
+        ],
         "workspaceArchivePath": "runtime/workspace.tar.gz",
         "workspaceArchiveSha256": sha256_file(inputs / "runtime/workspace.tar.gz"),
         "innerImage": inner_img,
@@ -341,6 +381,7 @@ manifest = {
         "pythonVersion": "3.13",
         "aptCurl": {"file": curl_deb_rel, "sha256": sha256_file(inputs / curl_deb_rel)},
         "aptPackagesIndex": {"file": "verifier/apt/Packages", "sha256": sha256_file(inputs / "verifier/apt/Packages")},
+        "aptReposByCodename": apt_repos_by_codename,
         "uvInstaller": {"url": "https://astral.sh/uv/0.9.5/install.sh", "file": install_rel, "sha256": sha256_file(inputs / install_rel)},
         "uvDistribution": {"url": f"https://github.com/astral-sh/uv/releases/download/0.9.5/uv-{uv_triple}.tar.gz", "file": uv_dist_rel, "sha256": sha256_file(inputs / uv_dist_rel)},
         "pythonArchive": {"file": "verifier/python/python-3.13.tar.gz", "sha256": sha256_file(inputs / "verifier/python/python-3.13.tar.gz")},
@@ -354,7 +395,7 @@ manifest = {
     "tasks": tasks_out,
     "reproductionCommands": {
         "prepare": 'MAGPIE_UPSTREAM_TB_REV="$rev" ./evals/magpie/runtime/prepare.sh --inputs "$INPUTS"',
-        "downloadTask": "uvx harbor@0.30.0 download \"terminal-bench/$task@sha256:$digest\" --export -o \"$INPUTS/tasks/$task\"",
+        "downloadTask": "uvx harbor@0.30.0 download \"terminal-bench/$task@sha256:$digest\" --export -o \"$INPUTS/tasks\"",
         "loadImage": "docker image load --input \"$INPUTS/images/$task.tar\"",
         "stage": "pnpm magpie-eval stage --inputs $INPUTS --out $CAMPAIGN",
     },
