@@ -80,3 +80,31 @@ resources, or running Git at runtime:
   only the two `vendor/*.ts` ignore entries. Discovered automatically by
   `pnpm birds list --bin-dir <dir>` and verified by
   `scripts/magpie-eval/legacyBin/legacyBin.test.ts`.
+
+## Clean `bare-pi` reference wrapper (arm A)
+
+`scripts/magpie-eval/barePi/` implements the evaluation-only entry point for
+arm A (`bare-pi`) without bird setup, branding, themes, extensions, or imports
+from either bird package:
+
+- **Direct wrapper argv (`buildArmArgv`):** Resolves `"bare-pi"` to
+  `["/opt/m2/bin/node", "/opt/m2/workspace/scripts/magpie-eval/barePi/main.ts"]`
+  (empty arguments) and `"magpie-legacy"` to
+  `["/opt/m2/bin/node", "/opt/m2/workspace/birds/magpie-legacy/src/main.ts", "--mode", "json", "--print"]`.
+- **Strict inputs and sterile state:** `runBarePi()` rejects every CLI argument
+  and TTY stdin, calls `assertUnoccupiedEvalHome()` before launch so no
+  preexisting session or `launch/package` view can be reused, constructs a
+  sterile environment (`buildSterileArmEnv()` with UTC, `C.UTF-8`, fixed
+  `PATH`, `HOME=/nonexistent`, and `MAGPIE_LEGACY_HOME` for arm B only), and
+  provides `validateTaskStdinBytes()` for non-empty, NUL-free UTF-8 task bytes
+  up to 1 MiB. Outside containers, `main.ts` reads only the optional
+  `MAGPIE_EVAL_HOME` override (defaulting to `/run/m2/home`).
+- **Independent provider writer:** `writeBarePiModelsConfig()` exclusively
+  writes arm A's Ollama-only `models.json` (`flag: "wx"`, mode `0600`) for
+  `ollama/inkling-2-mini-128k` and delegates to core's `runIsolatedPi()` with
+  no `bird` and `["--mode", "json", "--print"]`, producing the exact bare child
+  argv and a fresh on-disk session under `<home>/agent/sessions/<encoded-cwd>`.
+  `barePi.test.ts` verifies stock-only tools (`read`, `bash`, `edit`, `write`),
+  zero extensions/branding, exact argv, PATH decoy rejection, corrupt bin
+  digest rejection, occupied-home retry rejection, real sessions for both arms,
+  and runs `magpie-legacy` through the full Task 6 isolation matrix.
