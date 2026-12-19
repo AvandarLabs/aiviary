@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 1,
+  "scheduleId": "e5836c21f04c913984b43bdbadac03529bbbcbe6c9848af5c3a1a258c710802c",
+  "model": "ollama/inkling-2-mini-128k",
+  "clock": "UTC",
+  "runtime": "node-26.15.0-linux-pnpm-10.30.3-pi-1.8.0",
+  "excludedFromAgentCeiling": [
+    "staging",
+    "model-warm-up",
+    "calibration",
+    "verifier",
+    "drain",
+    "cleanup"
+  ],
+  "smokePairIds": [
+    "inner-r1-01-inclusive-date-filter",
+    "outer-r1-01-constraints-scheduling"
+  ],
+  "totals": {
+    "innerSlots": 16,
+    "outerSlots": 6,
+    "totalSlots": 22,
+    "innerAgentSeconds": 4800,
+    "outerAgentSeconds": 6000,
+    "totalAgentSeconds": 10800
+  },
+  "pairs": [
+    {
+      "pairId": "inner-r1-01-inclusive-date-filter",
+      "tier": "inner",
+      "task": "inclusive-date-filter",
+      "digest": "sha256:76a0a5e20c1e6abaf3ebc1600fc20cc013148af7efc850161f5bbcf71c02a97c",
+      "round": 1,
+      "pairOrder": "AB",
+      "arms": ["bare-pi", "magpie-legacy"],
+      "agentSeconds": 300,
+      "verifierSeconds": 60,
+      "smoke": true
+    },
+    {
+      "pairId": "outer-r1-01-constraints-scheduling",
+      "tier": "outer",
+      "task": "constraints-scheduling",
+      "digest": "sha256:91dd6f87e1ee508328d5aafbd99a6bd1ccc47bc22671b4aaa4060bda492deb53",
+      "round": 1,
+      "pairOrder": "AB",
+      "arms": ["bare-pi", "magpie-legacy"],
+      "agentSeconds": 1200,
+      "verifierSeconds": 1200,
+      "smoke": true
+    },
+    {
+      "pairId": "inner-r1-02-stable-dedupe",
+      "tier": "inner",
+      "task": "stable-dedupe",
+      "digest": "sha256:5260b32fad3eec0f09171327de3b7f41a58180e73d19ca7e0963c9d59b248f16",
+      "round": 1,
+      "pairOrder": "BA",
+      "arms": ["magpie-legacy", "bare-pi"],
+      "agentSeconds": 300,
+      "verifierSeconds": 60,
+      "smoke": false
+    },
+    {
+      "pairId": "inner-r1-03-csv-quoted-fields",
+      "tier": "inner",
+      "task": "csv-quoted-fields",
+      "digest": "sha256:8a30b7fe7e6b522487b543c58eba33e061a402043eaa13325e1e8adf48e6d1fb",
+      "round": 1,
+      "pairOrder": "AB",
+      "arms": ["bare-pi", "magpie-legacy"],
+      "agentSeconds": 300,
+      "verifierSeconds": 60,
+      "smoke": false
+    },
+    {
+      "pairId": "inner-r1-04-cli-exit-status",
+      "tier": "inner",
+      "task": "cli-exit-status",
+      "digest": "sha256:64be3391bfebb51ed492a629c9431fda99d786535cbfccceb1e6b6475806a750",
+      "round": 1,
+      "pairOrder": "BA",
+      "arms": ["magpie-legacy", "bare-pi"],
+      "agentSeconds": 300,
+      "verifierSeconds": 60,
+      "smoke": false
+    },
+    {
+      "pairId": "inner-r2-01-inclusive-date-filter",
+      "tier": "inner",
+      "task": "inclusive-date-filter",
+      "digest": "sha256:76a0a5e20c1e6abaf3ebc1600fc20cc013148af7efc850161f5bbcf71c02a97c",
+      "round": 2,
+      "pairOrder": "BA",
+      "arms": ["magpie-legacy", "bare-pi"],
+      "agentSeconds": 300,
+      "verifierSeconds": 60,
+      "smoke": false
+    },
+    {
+      "pairId": "inner-r2-02-stable-dedupe",
+      "tier": "inner",
+      "task": "stable-dedupe",
+      "digest": "sha256:5260b32fad3eec0f09171327de3b7f41a58180e73d19ca7e0963c9d59b248f16",
+      "round": 2,
+      "pairOrder": "AB",
+      "arms": ["bare-pi", "magpie-legacy"],
+      "agentSeconds": 300,
+      "verifierSeconds": 60,
+      "smoke": false
+    },
+    {
+      "pairId": "inner-r2-03-csv-quoted-fields",
+      "tier": "inner",
+      "task": "csv-quoted-fields",
+      "digest": "sha256:8a30b7fe7e6b522487b543c58eba33e061a402043eaa13325e1e8adf48e6d1fb",
+      "round": 2,
+      "pairOrder": "BA",
+      "arms": ["magpie-legacy", "bare-pi"],
+      "agentSeconds": 300,
+      "verifierSeconds": 60,
+      "smoke": false
+    },
+    {
+      "pairId": "inner-r2-04-cli-exit-status",
+      "tier": "inner",
+      "task": "cli-exit-status",
+      "digest": "sha256:64be3391bfebb51ed492a629c9431fda99d786535cbfccceb1e6b6475806a750",
+      "round": 2,
+      "pairOrder": "AB",
+      "arms": ["bare-pi", "magpie-legacy"],
+      "agentSeconds": 300,
+      "verifierSeconds": 60,
+      "smoke": false
+    },
+    {
+      "pairId": "outer-r1-02-log-summary-date-ranges",
+      "tier": "outer",
+      "task": "log-summary-date-ranges",
+      "digest": "sha256:27b074a2f10fff7606e096f3abd8dced418ad8fda0f53d88acbe477f2d9ceaf6",
+      "round": 1,
+      "pairOrder": "BA",
+      "arms": ["magpie-legacy", "bare-pi"],
+      "agentSeconds": 900,
+      "verifierSeconds": 900,
+      "smoke": false
+    },
+    {
+      "pairId": "outer-r1-03-multi-source-data-merger",
+      "tier": "outer",
+      "task": "multi-source-data-merger",
+      "digest": "sha256:70367c38732e1beda7b229968a48d60242277c2fa4db91339c3f064c4c230d49",
+      "round": 1,
+      "pairOrder": "AB",
+      "arms": ["bare-pi", "magpie-legacy"],
+      "agentSeconds": 900,
+      "verifierSeconds": 900,
+      "smoke": false
+    }
+  ]
+}

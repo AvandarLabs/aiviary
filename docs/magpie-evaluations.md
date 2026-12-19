@@ -40,3 +40,42 @@ hidden tests and reference implementations kept strictly outside public copies:
   hash matches `publicTreeHash` identically across both arms. Fixtures remain
   immutable before calibration; hidden and reference bytes are never copied into
   agent workspaces.
+
+## Fixed schedule and pairing contract (D9, D10)
+
+`evals/magpie/outer/tasks.v1.json`, `evals/magpie/schedule.v1.json`, and
+`scripts/magpie-eval/schedule/schedule.ts` lock the 11-pair (22-slot) serial
+evaluation order, allowlisted task digests, and fixed budgets, where A is
+`bare-pi` and B is `magpie-legacy`:
+
+| Pair | Tier  | Round | Task                       | Order | Agent / verifier (s) | Smoke |
+| ---: | ----- | ----: | -------------------------- | ----- | -------------------: | ----- |
+|    1 | inner |     1 | `inclusive-date-filter`    | AB    |             300 / 60 | yes   |
+|    2 | outer |     1 | `constraints-scheduling`   | AB    |          1200 / 1200 | yes   |
+|    3 | inner |     1 | `stable-dedupe`            | BA    |             300 / 60 | no    |
+|    4 | inner |     1 | `csv-quoted-fields`        | AB    |             300 / 60 | no    |
+|    5 | inner |     1 | `cli-exit-status`          | BA    |             300 / 60 | no    |
+|    6 | inner |     2 | `inclusive-date-filter`    | BA    |             300 / 60 | no    |
+|    7 | inner |     2 | `stable-dedupe`            | AB    |             300 / 60 | no    |
+|    8 | inner |     2 | `csv-quoted-fields`        | BA    |             300 / 60 | no    |
+|    9 | inner |     2 | `cli-exit-status`          | AB    |             300 / 60 | no    |
+|   10 | outer |     1 | `log-summary-date-ranges`  | BA    |            900 / 900 | no    |
+|   11 | outer |     1 | `multi-source-data-merger` | AB    |            900 / 900 | no    |
+
+- **Outer allowlist (`evals/magpie/outer/tasks.v1.json`):** Pins only the three
+  `terminal-bench/` entries from Terminal-Bench 2.1 with full `sha256:` Harbor
+  content digests (`constraints-scheduling`, `log-summary-date-ranges`,
+  `multi-source-data-merger`) and an independent 600 s container build ceiling.
+- **Ceilings and exclusions:** Inner spans 16 slots (4800 s agent), outer spans
+  6 slots (6000 s agent), and the combined serial ceiling is 22 slots
+  (10800 s agent). Staging, model warm-up, calibration, verifier execution,
+  stream drain, and cleanup stay outside these agent ceilings.
+- **Interleaving and binding:** Only the first outer pair is moved immediately
+  after inner pair 1 so both L3 smoke pairs finish before repeats; the remaining
+  inner pairs follow in round order, then the remaining outer pairs. Every
+  adjacent pair binds both arms to identical `commonId`, `digest`, `model`
+  (`ollama/inkling-2-mini-128k`), `clock` (`UTC`), `runtime`, `agentSeconds`,
+  and `verifierSeconds`. `buildSchedule(commonId)`, `assertCanonicalSchedule()`,
+  and `assertNoTaskOverride()` reject tampered manifests, extra slots, unequal
+  pair inputs, digest or budget changes, arbitrary task lists, globs, tier
+  overrides, and model overrides.

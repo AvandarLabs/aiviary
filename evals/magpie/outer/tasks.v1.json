@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "dataset": "terminal-bench-2.1",
+  "namespace": "terminal-bench",
+  "buildLimitSeconds": 600,
+  "tasks": [
+    {
+      "id": "constraints-scheduling",
+      "harborRef": "terminal-bench/constraints-scheduling",
+      "digest": "sha256:91dd6f87e1ee508328d5aafbd99a6bd1ccc47bc22671b4aaa4060bda492deb53",
+      "agentSeconds": 1200,
+      "verifierSeconds": 1200,
+      "buildLimitSeconds": 600
+    },
+    {
+      "id": "log-summary-date-ranges",
+      "harborRef": "terminal-bench/log-summary-date-ranges",
+      "digest": "sha256:27b074a2f10fff7606e096f3abd8dced418ad8fda0f53d88acbe477f2d9ceaf6",
+      "agentSeconds": 900,
+      "verifierSeconds": 900,
+      "buildLimitSeconds": 600
+    },
+    {
+      "id": "multi-source-data-merger",
+      "harborRef": "terminal-bench/multi-source-data-merger",
+      "digest": "sha256:70367c38732e1beda7b229968a48d60242277c2fa4db91339c3f064c4c230d49",
+      "agentSeconds": 900,
+      "verifierSeconds": 900,
+      "buildLimitSeconds": 600
+    }
+  ]
+}
