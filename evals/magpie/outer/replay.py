@@ -75,52 +75,59 @@ def _validate_proto(proto_value: str) -> None:
         raise ValueError(f"Disallowed curl --proto value in replay shim: {proto_value}")
 
 
+def _consume_curl_option(
+    curl_args: list[str],
+    index: int,
+) -> tuple[int, Path | None]:
+    """Validate one curl option token and return (next_index, output_path)."""
+    token = curl_args[index]
+    if token in OUTPUT_FLAGS:
+        if index + 1 >= len(curl_args):
+            raise ValueError(f"Missing output filename after {token}.")
+        return index + 2, Path(curl_args[index + 1])
+    if token.startswith("--output="):
+        return index + 1, Path(token.split("=", 1)[1])
+    if token == "--proto":
+        if index + 1 >= len(curl_args):
+            raise ValueError("Missing value after --proto.")
+        _validate_proto(curl_args[index + 1])
+        return index + 2, None
+    if token.startswith("--proto="):
+        _validate_proto(token.split("=", 1)[1])
+        return index + 1, None
+    if token in ALLOWED_VALUE_FLAGS:
+        if index + 1 >= len(curl_args):
+            raise ValueError(f"Missing value after {token}.")
+        return index + 2, None
+    if any(
+        token.startswith(f"{flag}=")
+        for flag in ALLOWED_VALUE_FLAGS
+        if flag.startswith("--")
+    ):
+        return index + 1, None
+    if token in ALLOWED_LONG_NO_VALUE_FLAGS:
+        return index + 1, None
+    if not token.startswith("--") and len(token) > 1:
+        if not set(token[1:]).issubset(ALLOWED_SHORT_FLAGS):
+            raise ValueError(f"Disallowed curl flag in grading replay shim: {token}")
+        return index + 1, None
+    raise ValueError(f"Disallowed curl option in grading replay shim: {token}")
+
+
 def _parse_curl_shim_args(curl_args: list[str]) -> tuple[str, Path | None]:
-    """Validate curl flags strictly (including uv install.sh flags) and extract URL/output."""
+    """Validate curl flags strictly and extract the single URL and output
+    path.
+    """
     url: str | None = None
     output_path: Path | None = None
     index = 0
     while index < len(curl_args):
         token = curl_args[index]
-        if token in OUTPUT_FLAGS:
-            if index + 1 >= len(curl_args):
-                raise ValueError(f"Missing output filename after {token}.")
-            output_path = Path(curl_args[index + 1])
-            index += 2
-            continue
-        if token.startswith("--output="):
-            output_path = Path(token.split("=", 1)[1])
-            index += 1
-            continue
-        if token == "--proto":
-            if index + 1 >= len(curl_args):
-                raise ValueError("Missing value after --proto.")
-            _validate_proto(curl_args[index + 1])
-            index += 2
-            continue
-        if token.startswith("--proto="):
-            _validate_proto(token.split("=", 1)[1])
-            index += 1
-            continue
-        if token in ALLOWED_VALUE_FLAGS:
-            if index + 1 >= len(curl_args):
-                raise ValueError(f"Missing value after {token}.")
-            index += 2
-            continue
-        if any(token.startswith(f"{flag}=") for flag in ALLOWED_VALUE_FLAGS if flag.startswith("--")):
-            index += 1
-            continue
-        if token in ALLOWED_LONG_NO_VALUE_FLAGS:
-            index += 1
-            continue
-        if token.startswith("-") and not token.startswith("--") and len(token) > 1:
-            chars = set(token[1:])
-            if not chars.issubset(ALLOWED_SHORT_FLAGS):
-                raise ValueError(f"Disallowed curl flag in grading replay shim: {token}")
-            index += 1
-            continue
         if token.startswith("-"):
-            raise ValueError(f"Disallowed curl option in grading replay shim: {token}")
+            index, parsed_output = _consume_curl_option(curl_args, index)
+            if parsed_output is not None:
+                output_path = parsed_output
+            continue
         if url is not None:
             raise ValueError("Grading replay shim accepts exactly one URL.")
         url = token
@@ -131,7 +138,9 @@ def _parse_curl_shim_args(curl_args: list[str]) -> tuple[str, Path | None]:
 
 
 def run_curl_shim(manifest_path: Path, curl_args: list[str]) -> int:
-    """Serve verified cached bytes for exact pinned URLs only; reject everything else."""
+    """Serve verified cached bytes for exact pinned URLs only; reject
+    everything else.
+    """
     try:
         raw_manifest = _read_regular_no_follow(manifest_path, "replay manifest")
         manifest = json.loads(raw_manifest.decode("utf-8"))
@@ -165,7 +174,9 @@ def stage_grading_bundle(
     source_dir: Path,
     dest_dir: Path,
 ) -> dict[str, str]:
-    """Copy grading-only offline assets into grading environment only after confirmed stop."""
+    """Copy grading-only offline assets into grading environment only after
+    confirmed stop.
+    """
     if not stop_confirmed:
         raise ValueError("Refusing to expose grading bundle before confirmed worker stop.")
     src_st = os.lstat(source_dir)
@@ -188,7 +199,9 @@ def stage_grading_bundle(
 
 
 def build_curl_wrapper_script(target: str = "/run/m2/verifier-replay") -> str:
-    """Return the POSIX sh `/usr/local/bin/curl` replay wrapper with Python fallback."""
+    """Return the POSIX sh `/usr/local/bin/curl` replay wrapper with Python
+    fallback.
+    """
     return (
         "#!/bin/sh\n"
         'PY="$(command -v python3 2>/dev/null || true)"\n'
@@ -210,7 +223,9 @@ def build_curl_wrapper_script(target: str = "/run/m2/verifier-replay") -> str:
 
 
 def build_replay_setup_script(target: str = "/run/m2/verifier-replay") -> str:
-    """Return the in-container setup script configuring per-distro apt, Python, and curl-shim."""
+    """Return the in-container setup script configuring per-distro apt, Python,
+    and curl-shim.
+    """
     wrapper_script = build_curl_wrapper_script(target)
     return (
         "set -eu\n"
@@ -234,13 +249,12 @@ def build_replay_setup_script(target: str = "/run/m2/verifier-replay") -> str:
     )
 
 
-def install_grading_replay_into_container(
+def _validate_replay_install_inputs(
     *,
     stop_confirmed: bool,
     container_id: str,
     bundle_dir: Path,
 ) -> None:
-    """Copy sealed offline apt/curl/uv/wheel replay bundle into a stopped container."""
     if not stop_confirmed:
         raise ValueError("Refusing to install replay bundle before confirmed worker stop.")
     if not CONTAINER_ID_RE.match(container_id):
@@ -250,25 +264,29 @@ def install_grading_replay_into_container(
         raise ValueError("Replay bundle_dir must be a regular non-symlink directory.")
     if bundle_dir.resolve() != bundle_dir:
         raise ValueError("Replay bundle_dir must not traverse symlinks.")
+
+
+def install_grading_replay_into_container(
+    *,
+    stop_confirmed: bool,
+    container_id: str,
+    bundle_dir: Path,
+) -> None:
+    """Copy sealed offline apt/curl/uv/wheel replay bundle into a stopped
+    container.
+    """
+    _validate_replay_install_inputs(
+        stop_confirmed=stop_confirmed,
+        container_id=container_id,
+        bundle_dir=bundle_dir,
+    )
     target = "/run/m2/verifier-replay"
     replay_src = Path(__file__).resolve()
-    subprocess.run(
-        [
-            "docker",
-            "exec",
-            "-u",
-            "0",
-            container_id,
-            "mkdir",
-            "-p",
-            "-m",
-            "0755",
-            target,
-            f"{target}/uv-cache",
-            f"{target}/python",
-        ],
-        check=True,
-    )
+    mkdir_cmd = [
+        "docker", "exec", "-u", "0", container_id,
+        "mkdir", "-p", "-m", "0755", target, f"{target}/uv-cache", f"{target}/python",
+    ]
+    subprocess.run(mkdir_cmd, check=True)
     subprocess.run(
         ["docker", "cp", f"{bundle_dir}/.", f"{container_id}:{target}/"],
         check=True,
@@ -277,14 +295,13 @@ def install_grading_replay_into_container(
         ["docker", "cp", str(replay_src), f"{container_id}:{target}/replay.py"],
         check=True,
     )
-    setup_cmd = build_replay_setup_script(target)
     subprocess.run(
-        ["docker", "exec", "-u", "0", container_id, "sh", "-c", setup_cmd],
+        ["docker", "exec", "-u", "0", container_id, "sh", "-c", build_replay_setup_script(target)],
         check=True,
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Magpie M2 offline verifier replay helper.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -301,15 +318,22 @@ def main(argv: list[str] | None = None) -> int:
     install_cmd.add_argument("--stop-confirmed", action="store_true")
     install_cmd.add_argument("--container-id", required=True)
     install_cmd.add_argument("--bundle", required=True, type=Path)
+    return parser
 
-    args = parser.parse_args(argv)
+
+def main(argv: list[str] | None = None) -> int:
+    """Dispatch replay CLI subcommands (curl-shim, stage-bundle,
+    install-container).
+    """
+    args = _build_cli_parser().parse_args(argv)
     if args.cmd == "curl-shim":
         forwarded = list(args.curl_args)
-        if forwarded and forwarded[0] == "--":
-            forwarded = forwarded[1:]
-        return run_curl_shim(args.manifest, forwarded)
-    if args.cmd == "stage-bundle":
-        try:
+        return run_curl_shim(
+            args.manifest,
+            forwarded[1:] if forwarded and forwarded[0] == "--" else forwarded,
+        )
+    try:
+        if args.cmd == "stage-bundle":
             env = stage_grading_bundle(
                 stop_confirmed=args.stop_confirmed,
                 source_dir=args.source,
@@ -317,20 +341,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             sys.stdout.write(f"{json.dumps(env, sort_keys=True)}\n")
             return 0
-        except Exception as exc:
-            sys.stderr.write(f"stage-bundle error: {exc}\n")
-            return 1
-    if args.cmd == "install-container":
-        try:
+        if args.cmd == "install-container":
             install_grading_replay_into_container(
                 stop_confirmed=args.stop_confirmed,
                 container_id=args.container_id,
                 bundle_dir=args.bundle,
             )
             return 0
-        except Exception as exc:
-            sys.stderr.write(f"install-container error: {exc}\n")
-            return 1
+    except Exception as exc:
+        sys.stderr.write(f"{args.cmd} error: {exc}\n")
+        return 1
     return 2
 
 

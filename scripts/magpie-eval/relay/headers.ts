@@ -1,6 +1,6 @@
 import type { IncomingMessage } from "node:http";
 
-/** Request header name carrying the per-slot secret token for TCP relay auth. */
+/** Request header carrying the per-slot secret token for TCP relay auth. */
 export const RELAY_AUTH_TOKEN_HEADER = "x-magpie-relay-token" as const;
 
 const ALLOWED_HOST_HEADER_RE =

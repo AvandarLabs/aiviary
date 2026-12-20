@@ -758,8 +758,8 @@ machine-wide lock enforcement:
 
 ## Operator CLI, private sibling cache, and offline replay (D10)
 
-`scripts/magpie-eval/main.ts`, `scripts/magpie-eval/cli/env.ts`,
-`scripts/magpie-eval/cli/stagedCache.ts`, and
+`scripts/magpie-eval/main.ts`, `scripts/magpie-eval/cli/parseEvalEnv.ts`,
+`scripts/magpie-eval/stage/stagedCache.ts`, `scripts/magpie-eval/shared/`, and
 `scripts/magpie-eval/cli/cli.ts` expose the five scriptable operator commands
 via root `pnpm magpie-eval`:
 
@@ -792,10 +792,10 @@ pnpm magpie-eval report --out "$campaign" [--verbose]
   `$campaign` (`campaign.json`, `resources.json`, `attempts.jsonl`,
   `summary.json`) nor the private `0700` sibling runtime directory
   (`.<basename>.magpie-runtime/staged/cache-manifest.json`, `0600`) ever
-  persists the host `--inputs` path. `stage` prepares and verifies the sibling
-  cache via `stageInputs`'s `beforePersistCampaign` hook (receiving pinned
-  archive SHA-256 digests, with L1 rollback on error) before `gates.L1 =
-"passed"` is persisted, copying verified assets indexed solely by logical IDs
+  persists the host `--inputs` path. `stageInputs` prepares and verifies the
+  sibling cache directly (receiving pinned archive SHA-256 digests) before
+  persisting `campaign.json` with `gates.L1 = "passed"`, copying verified assets
+  indexed solely by logical IDs
   (`tasks/<id>`, `verifier`, `runtime`, `uv-tools`), verifying copied archive
   SHA-256 digests and inspecting tar entries via `tar -tf`/`-tvf` against
   absolute paths, `..` traversal, symlink overwrites/traversals, and symlink

@@ -264,6 +264,7 @@ describe("magpieModelLock", () => {
       const setModel = vi.fn(async () => {
         return false;
       });
+      // Third-party ExtensionAPI has dozens of methods unused by this hook.
       const fakePi = {
         on: (event: string, handler: (e: unknown, c: unknown) => unknown) => {
           handlers.set(event, handler);

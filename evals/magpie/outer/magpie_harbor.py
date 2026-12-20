@@ -1,4 +1,6 @@
-"""Minimal Harbor 0.30.0 BaseAgent adapter bridging one sealed trial to the Magpie supervisor."""
+"""Minimal Harbor 0.30.0 BaseAgent adapter bridging one sealed trial to the
+Magpie supervisor.
+"""
 
 from __future__ import annotations
 
@@ -29,7 +31,9 @@ APP_PROVISION_COMMAND = (
 
 
 class MagpieStopUnconfirmedError(RuntimeError):
-    """Raised when the host supervisor cannot confirm worker shutdown before grading."""
+    """Raised when the host supervisor cannot confirm worker shutdown before
+    grading.
+    """
 
 
 class MagpieDispatchError(RuntimeError):
@@ -37,7 +41,9 @@ class MagpieDispatchError(RuntimeError):
 
 
 class MagpieInstructionMismatchError(ValueError):
-    """Raised when Harbor instruction bytes diverge from the pinned task SHA-256."""
+    """Raised when Harbor instruction bytes diverge from the pinned task
+    SHA-256.
+    """
 
 
 class MagpieAgent(BaseAgent):
@@ -154,25 +160,16 @@ class MagpieAgent(BaseAgent):
         except Exception:
             return None
 
-    async def run(
+    async def _dispatch_run_control(
         self,
-        instruction: str,
-        environment: BaseEnvironment,
-        context: AgentContext,
-    ) -> None:
-        if not self._setup_done or self._container_id is None:
-            raise MagpieDispatchError("MagpieAgent.run() called before completed setup().")
-        if self._dispatched:
-            raise MagpieDispatchError("Duplicate MagpieAgent.run() dispatch rejected.")
-        start_ns = time.monotonic_ns()
-        actual_sha = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
-        if actual_sha != self._expected_instruction_sha256:
-            raise MagpieInstructionMismatchError(
-                "Harbor instruction bytes did not match pinned stripped instruction SHA-256."
-            )
-        self._dispatched = True
+        actual_sha: str,
+        start_ns: int,
+    ) -> dict[str, Any]:
+        """Send the run op to the supervisor and enforce stop-confirmed
+        cancel.
+        """
         try:
-            reply = await self._send_control(
+            return await self._send_control(
                 {
                     "op": "run",
                     "token": self._token,
@@ -190,6 +187,25 @@ class MagpieAgent(BaseAgent):
                     "Supervisor could not confirm shutdown on cancellation (stop_unconfirmed)."
                 )
             raise
+
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        if not self._setup_done or self._container_id is None:
+            raise MagpieDispatchError("MagpieAgent.run() called before completed setup().")
+        if self._dispatched:
+            raise MagpieDispatchError("Duplicate MagpieAgent.run() dispatch rejected.")
+        start_ns = time.monotonic_ns()
+        actual_sha = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
+        if actual_sha != self._expected_instruction_sha256:
+            raise MagpieInstructionMismatchError(
+                "Harbor instruction bytes did not match pinned stripped instruction SHA-256."
+            )
+        self._dispatched = True
+        reply = await self._dispatch_run_control(actual_sha, start_ns)
         if not reply.get("accepted"):
             reason = str(reply.get("reason", "unknown"))
             if reason == "stop_unconfirmed":

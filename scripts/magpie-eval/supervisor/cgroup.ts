@@ -9,7 +9,10 @@ const PID_RE = /^[1-9][0-9]*$/;
 const COLIMA_PROFILE_RE = /^colima-([a-z0-9][a-z0-9_-]{0,63})$/;
 const WORKER_UID = "10001" as const;
 
-/** Host/container cgroup supervision backend selected for the active Docker context. */
+/**
+ * Host/container cgroup supervision backend selected for the active Docker
+ * context.
+ */
 export type CgroupBackend = "colima-host" | "in-container";
 
 /** Operation supported by the Colima host-side cgroup v2 controller. */
@@ -174,13 +177,6 @@ function _assertFullContainerId(fullContainerId: string): void {
   }
 }
 
-/** Validates a safe cgroup v2 leaf name. */
-function _assertValidCgroupLeaf(cgroupName: string): void {
-  if (!CGROUP_NAME_RE.test(cgroupName)) {
-    throw new Error(`Invalid worker cgroup name: ${cgroupName}`);
-  }
-}
-
 /**
  * Selects the cgroup v2 control backend from the active Docker context name.
  * Colima contexts supervise `/sys/fs/cgroup/docker/<id>/<leaf>` directly on
@@ -189,11 +185,11 @@ function _assertValidCgroupLeaf(cgroupName: string): void {
  * @param options Active Docker context name.
  * @returns `"colima-host"` for Colima contexts, else `"in-container"`.
  */
-export function resolveCgroupBackend(
+export function getCgroupBackendFromDockerContext(
   options: Readonly<{ dockerContext?: string }>,
 ): CgroupBackend {
-  const ctx = (options.dockerContext ?? "").trim();
-  if (ctx === "colima" || COLIMA_PROFILE_RE.test(ctx)) {
+  const dockerContext = (options.dockerContext ?? "").trim();
+  if (dockerContext === "colima" || COLIMA_PROFILE_RE.test(dockerContext)) {
     return "colima-host";
   }
   return "in-container";
@@ -203,14 +199,17 @@ export function resolveCgroupBackend(
  * Builds a validated `colima ssh -- sudo sh -s -- ...` invocation and stdin
  * script for host-side cgroup v2 supervision without SSH shell quoting hazards.
  *
- * @param options Operation, 64-hex container ID, cgroup leaf, optional PID/context.
+ * @param options Operation, 64-hex container ID, cgroup leaf, optional PID or
+ *   Docker context.
  * @returns Argv array for `colima` and POSIX script to feed on stdin.
  */
 export function buildColimaCgroupCommand(
   options: Readonly<BuildColimaCgroupCommandOptions>,
 ): ColimaCgroupCommand {
   _assertFullContainerId(options.fullContainerId);
-  _assertValidCgroupLeaf(options.cgroupName);
+  if (!CGROUP_NAME_RE.test(options.cgroupName)) {
+    throw new Error(`Invalid worker cgroup name: ${options.cgroupName}`);
+  }
   const positionalArgs = [options.fullContainerId, options.cgroupName];
   if (options.op === "attach") {
     if (
@@ -244,22 +243,19 @@ export function buildColimaCgroupCommand(
   };
 }
 
-/** Resolves the typed fault code for one Colima cgroup control operation. */
-function _resolveColimaFaultCode(op?: ColimaCgroupOp): BoundaryFaultCode {
-  if (op === "freeze" || op === "kill" || op === "unfreeze") {
-    return "stop_unconfirmed";
-  }
-  return "process_error";
-}
-
 /** Runs one validated Colima host-side cgroup v2 command via stdin piping. */
 export function execColimaCgroupCommand(
   command: Readonly<ColimaCgroupCommand>,
 ): Promise<string> {
   const resourceId = `cgroup:colima-${command.op ?? "command"}`;
-  const faultCode = _resolveColimaFaultCode(command.op);
+  const faultCode: BoundaryFaultCode =
+    command.op === "freeze" ||
+    command.op === "kill" ||
+    command.op === "unfreeze"
+      ? "stop_unconfirmed"
+      : "process_error";
   const retryHint = "Verify Colima VM cgroup v2 access and retry.";
-  return new Promise((resolvePromise, reject) => {
+  return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn("colima", [...command.argv], {
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -270,14 +266,16 @@ export function execColimaCgroupCommand(
     // Drain stderr without buffering or interpolating raw native text.
     child.stderr.resume();
     child.once("error", () => {
-      reject(createBoundaryFaultError({ faultCode, resourceId, retryHint }));
+      rejectPromise(
+        createBoundaryFaultError({ faultCode, resourceId, retryHint }),
+      );
     });
     child.once("close", (code, signal) => {
       if (code === 0) {
         resolvePromise(stdout);
         return;
       }
-      reject(
+      rejectPromise(
         createBoundaryFaultError({
           faultCode,
           resourceId,
@@ -305,7 +303,7 @@ export async function detectActiveDockerContext(): Promise<string> {
 }
 
 /** Resolves a container ID or short hostname to its full 64-char hex ID. */
-export async function resolveFullContainerId(
+export async function getFullContainerIdFromContainerRef(
   containerId: string,
 ): Promise<string> {
   if (FULL_CONTAINER_ID_RE.test(containerId)) {

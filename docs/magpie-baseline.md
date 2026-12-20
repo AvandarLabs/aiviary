@@ -89,7 +89,7 @@ resources, or running Git at runtime:
   `@sting8k/pi-vcc` `0.13.1`. Both `.oxfmtrc.json` and `.oxlintrc.json` mirror
   only the two `vendor/*.ts` ignore entries. Discovered automatically by
   `pnpm birds list --bin-dir <dir>` and verified by
-  `scripts/magpie-eval/legacyBin/legacyBin.test.ts`.
+  `scripts/magpie-eval/__tests__/legacyBinDiscovery.integration.test.ts`.
 
 ## Clean `bare-pi` reference wrapper (arm A)
 

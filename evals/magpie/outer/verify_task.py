@@ -87,7 +87,9 @@ def compute_prefixed_harbor_digest(task_dir: Path) -> str:
 
 
 def verify_staged_task(task_dir: Path, expected_digest: str | None = None) -> dict[str, str]:
-    """Verify staged task directory structure, Harbor digest, and component hashes."""
+    """Verify staged task directory structure, Harbor digest, and component
+    hashes.
+    """
     resolved = task_dir.resolve()
     if not resolved.is_dir():
         raise ValueError(f"Task directory does not exist: {task_dir}")
@@ -108,6 +110,9 @@ def verify_staged_task(task_dir: Path, expected_digest: str | None = None) -> di
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI flags, verify a staged task directory, and print its digest or
+    JSON.
+    """
     parser = argparse.ArgumentParser(description="Verify staged Harbor task digest and hashes.")
     parser.add_argument("--task-dir", required=True, type=Path)
     parser.add_argument("--expected-digest", default=None)

@@ -6,7 +6,7 @@ import type {
 import { MAGPIE_MODEL } from "../src/model/MagpieModelHelpers/MagpieModelHelpers.ts";
 import { restoreMagpieModel } from "../src/model/restoreMagpieModel/restoreMagpieModel.ts";
 
-type ModelRef = Readonly<{ provider: string; id: string }> | undefined;
+type ModelRef = { provider: string; id: string };
 
 type LockState = {
   isRestoring: boolean;
@@ -16,7 +16,7 @@ type LockState = {
 const UNAVAILABLE_MESSAGE = `Magpie could not restore ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}.`;
 
 /** Returns true when `model` matches Magpie's fixed provider and ID. */
-function _isLockedModel(model: ModelRef): boolean {
+function _isLockedModel(model: Readonly<ModelRef> | undefined): boolean {
   return (
     model !== undefined &&
     model.provider === MAGPIE_MODEL.provider &&
@@ -24,7 +24,9 @@ function _isLockedModel(model: ModelRef): boolean {
   );
 }
 
-/** Validates an in-session switch target inside the active session directory. */
+/**
+ * Validates an in-session switch target inside the active session directory.
+ */
 async function _validateSessionSwitch(
   targetSessionFile: string | undefined,
   ctx: ExtensionContext,
@@ -58,7 +60,7 @@ async function _validateSessionSwitch(
 type EnforceModelLockOptions = {
   pi: ExtensionAPI;
   state: LockState;
-  currentModel: ModelRef;
+  currentModel: Readonly<ModelRef> | undefined;
   ctx: ExtensionContext;
 };
 
@@ -92,7 +94,9 @@ async function _enforceModelLock(
   }
 }
 
-/** Returns true when generation must be blocked because the lock is unsatisfied. */
+/**
+ * Returns true when generation must be blocked because the lock is unsatisfied.
+ */
 function _isGenerationBlocked(
   state: Readonly<LockState>,
   ctx: ExtensionContext,
@@ -109,10 +113,9 @@ export default function magpieModelLock(pi: ExtensionAPI): void {
   const state: LockState = { isRestoring: false, isUnavailable: false };
 
   pi.on("session_before_switch", async (event, ctx) => {
-    if (event.reason === "new") {
-      return undefined;
-    }
-    return _validateSessionSwitch(event.targetSessionFile, ctx);
+    return event.reason === "new"
+      ? undefined
+      : _validateSessionSwitch(event.targetSessionFile, ctx);
   });
   pi.on("session_start", async (_event, ctx) => {
     await _enforceModelLock({ pi, state, currentModel: ctx.model, ctx });

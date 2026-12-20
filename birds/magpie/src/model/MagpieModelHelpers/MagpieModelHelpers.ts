@@ -49,14 +49,6 @@ function _buildFailure(message: string, fix: string): OllamaModelPayloadResult {
   return { kind: "failure", readiness: { available: false, message, fix } };
 }
 
-function _isRedirectResponse(response: Response): boolean {
-  return (
-    response.redirected ||
-    response.type === "opaqueredirect" ||
-    (response.status >= 300 && response.status < 400)
-  );
-}
-
 async function _fetchOllamaModelPayload(
   fetcher: typeof fetch,
 ): Promise<OllamaModelPayloadResult> {
@@ -73,7 +65,11 @@ async function _fetchOllamaModelPayload(
       "Start the local server with `ollama serve`, then retry.",
     );
   }
-  if (_isRedirectResponse(response)) {
+  if (
+    response.redirected ||
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
     return _buildFailure(
       "Ollama returned a redirect while listing models; redirects are denied.",
       "Point Ollama directly at http://localhost:11434 without redirects, then retry Magpie.",

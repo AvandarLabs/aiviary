@@ -1,0 +1,225 @@
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { loadFixture } from "../../fixtures/fixtures.ts";
+import { runInner, runInnerRunner } from "../inner.ts";
+import {
+  CONFIG_ID,
+  createSmevalsRunDir,
+  firstInnerSlot,
+  makeFakeSlotResult,
+  REPO_ROOT,
+  RUN_ID,
+  writeNativeRecords,
+} from "./testHelpers.ts";
+
+describe("inner resilience against partial stops, corrupt YAML, and races", () => {
+  it("retains telemetry on unconfirmed stop and corrupt YAML files", async () => {
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-inner-resilience-")),
+    );
+    const slot = firstInnerSlot();
+    const fixture = await loadFixture(slot.task, REPO_ROOT);
+    try {
+      const unconfirmedRuns = join(tempRoot, "runs-unconfirmed");
+      await mkdir(unconfirmedRuns, { mode: 0o700 });
+      let unconfirmedExit = 0;
+      let unconfirmedOut = "";
+      const unconfirmedRow = await runInner({
+        slot,
+        runs: unconfirmedRuns,
+        campaignId: RUN_ID,
+        configId: CONFIG_ID,
+        repoRoot: REPO_ROOT,
+        autoRecoverMissingGrade: false,
+        executeSlot: async () => {
+          return makeFakeSlotResult({
+            exitCode: 0,
+            stopConfirmed: false,
+            coverage: "partial",
+          });
+        },
+        runProcess: async (invocation) => {
+          const runDir = await createSmevalsRunDir(unconfirmedRuns, slot);
+          unconfirmedExit = await runInnerRunner(slot.arm, {
+            argv: [],
+            env: {
+              ...invocation.env,
+              SMEVALS_MODEL: slot.model,
+              SMEVALS_TASK: slot.task,
+              SMEVALS_TASK_FIXTURE: slot.task,
+              SMEVALS_PROMPT: fixture.prompt,
+              SMEVALS_RUN_DIR: runDir,
+            },
+            repoRoot: REPO_ROOT,
+            writeStdout: (chunk) => {
+              unconfirmedOut += chunk;
+            },
+          });
+          await writeNativeRecords({
+            runDir,
+            slot,
+            prompt: fixture.prompt,
+            runnerExitCode: unconfirmedExit,
+            outputText: unconfirmedOut,
+          });
+          return { exitCode: 1, stdout: "", stderr: "unconfirmed stop" };
+        },
+      });
+      expect(unconfirmedOut).toBe("failed\n");
+      expect(unconfirmedExit).toBe(1);
+      expect(unconfirmedRow.valid).toBe(false);
+      expect(unconfirmedRow.invalidationReasons).toContain("stop_unconfirmed");
+      expect(unconfirmedRow.invalidationReasons).toContain(
+        "accounting_incomplete",
+      );
+      expect(unconfirmedRow.execution.firstPromptTokens).toEqual({
+        status: "observed",
+        value: 120,
+      });
+
+      const corruptRuns = join(tempRoot, "runs-corrupt-yaml");
+      await mkdir(corruptRuns, { mode: 0o700 });
+      const corruptRow = await runInner({
+        slot,
+        runs: corruptRuns,
+        campaignId: RUN_ID,
+        configId: CONFIG_ID,
+        repoRoot: REPO_ROOT,
+        autoRecoverMissingGrade: false,
+        executeSlot: async () => {
+          return makeFakeSlotResult({ stopConfirmed: true });
+        },
+        runProcess: async (invocation) => {
+          const runDir = await createSmevalsRunDir(corruptRuns, slot);
+          const runnerExit = await runInnerRunner(slot.arm, {
+            argv: [],
+            env: {
+              ...invocation.env,
+              SMEVALS_RUN_DIR: runDir,
+              SMEVALS_TASK: slot.task,
+              SMEVALS_TASK_FIXTURE: slot.task,
+              SMEVALS_MODEL: slot.model,
+              SMEVALS_PROMPT: fixture.prompt,
+            },
+            repoRoot: REPO_ROOT,
+            writeStdout: () => {},
+          });
+          expect(runnerExit).toBe(0);
+          await mkdir(join(runDir, "grades", "default"), {
+            recursive: true,
+            mode: 0o700,
+          });
+          await writeFile(join(runDir, "run.yaml"), "id: [unterminated\n", {
+            mode: 0o600,
+          });
+          await writeFile(
+            join(runDir, "grades", "default", "grade.yaml"),
+            "results: [corrupt: yaml:\n",
+            { mode: 0o600 },
+          );
+          return { exitCode: 1, stdout: "", stderr: "crash" };
+        },
+      });
+      expect(corruptRow.valid).toBe(false);
+      expect(corruptRow.grade.complete).toBe(false);
+      expect(corruptRow.grade.reasonCodes).toContain("missing_grade");
+      expect(corruptRow.execution.firstPromptTokens).toEqual({
+        status: "observed",
+        value: 120,
+      });
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("dispatches executeSlot strictly once on concurrent control connections", async () => {
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-inner-race-")),
+    );
+    const slot = firstInnerSlot();
+    const fixture = await loadFixture(slot.task, REPO_ROOT);
+    try {
+      const raceRuns = join(tempRoot, "runs-race");
+      await mkdir(raceRuns, { mode: 0o700 });
+      let raceDispatches = 0;
+      await runInner({
+        slot,
+        runs: raceRuns,
+        campaignId: RUN_ID,
+        configId: CONFIG_ID,
+        repoRoot: REPO_ROOT,
+        dockerHost: "unix:///tmp/colima-inner.sock",
+        toolPath: "/custom/inner:/usr/bin",
+        uvPythonInstallDir: "/Users/example/.local/share/uv/python",
+        autoRecoverMissingGrade: false,
+        executeSlot: async () => {
+          raceDispatches += 1;
+          await new Promise((resolveDelay) => {
+            setTimeout(resolveDelay, 20);
+          });
+          return makeFakeSlotResult({ stopConfirmed: true });
+        },
+        runProcess: async (invocation) => {
+          expect(invocation.env.DOCKER_HOST).toBe(
+            "unix:///tmp/colima-inner.sock",
+          );
+          expect(invocation.env.PATH).toBe("/custom/inner:/usr/bin");
+          expect(invocation.env.UV_PYTHON_INSTALL_DIR).toBe(
+            "/Users/example/.local/share/uv/python",
+          );
+          const runDir = await createSmevalsRunDir(raceRuns, slot);
+          const runnerEnv = {
+            ...invocation.env,
+            SMEVALS_RUN_DIR: runDir,
+            SMEVALS_TASK: slot.task,
+            SMEVALS_TASK_FIXTURE: slot.task,
+            SMEVALS_MODEL: slot.model,
+            SMEVALS_PROMPT: fixture.prompt,
+          };
+          const exits = await Promise.all([
+            runInnerRunner(slot.arm, {
+              argv: [],
+              env: runnerEnv,
+              repoRoot: REPO_ROOT,
+              writeStdout: () => {},
+            }),
+            runInnerRunner(slot.arm, {
+              argv: [],
+              env: runnerEnv,
+              repoRoot: REPO_ROOT,
+              writeStdout: () => {},
+            }),
+          ]);
+          expect(exits.sort()).toEqual([0, 2]);
+          await writeNativeRecords({
+            runDir,
+            slot,
+            prompt: fixture.prompt,
+            runnerExitCode: 0,
+            outputText: "completed\n",
+          });
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(raceDispatches).toBe(1);
+
+      await expect(
+        runInner({
+          slot,
+          runs: raceRuns,
+          campaignId: RUN_ID,
+          configId: CONFIG_ID,
+          repoRoot: REPO_ROOT,
+          uvPythonInstallDir: "relative/invalid/python",
+          runProcess: async () => {
+            throw new Error("must not run process");
+          },
+        }),
+      ).rejects.toThrow(/UV_PYTHON_INSTALL_DIR/);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+});

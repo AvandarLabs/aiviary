@@ -1,0 +1,190 @@
+import { saveEvidence } from "../evidence/evidence.ts";
+import type { Attempt } from "../evidence/schemas.ts";
+import {
+  isCompleteMeasuredRow,
+  normalizePairRows,
+} from "../report/bootstrap.ts";
+import { buildReport } from "../report/report.ts";
+import type { SchedulePair } from "../schedule/schedule.ts";
+import {
+  buildPairMarkersFromState,
+  recordFaultAndHalt,
+} from "./campaignState.ts";
+import type {
+  CommitValidatedPairOptions,
+  ExecutePairsOptions,
+  ExecutionState,
+  RunAndPersistPairArmOptions,
+} from "./campaignTypes.ts";
+import {
+  hasActualHarborVerifierExecution,
+  SMOKE_INNER_PAIR_ID,
+  SMOKE_OUTER_PAIR_ID,
+  writePairMarkersAtomic,
+} from "./recovery.ts";
+import { executeOneSlot } from "./slotDispatch.ts";
+
+/** Computes next attemptGroup above any prior attempt or reservation. */
+function _nextAttemptGroupForPair(
+  state: Readonly<ExecutionState>,
+  pairId: string,
+): number {
+  const maxAttempt = state.attempts.reduce((maxGroup, row) => {
+    return row.slot.pairId === pairId
+      ? Math.max(maxGroup, row.attemptGroup)
+      : maxGroup;
+  }, 0);
+  const maxReserved = state.slotReservations.reduce((maxGroup, reservation) => {
+    return reservation.pairId === pairId
+      ? Math.max(maxGroup, reservation.attemptGroup)
+      : maxGroup;
+  }, 0);
+  const maxInvalid = (state.invalidGroupsByPair.get(pairId) ?? []).reduce(
+    (maxGroup, group) => {
+      return Math.max(maxGroup, group);
+    },
+    0,
+  );
+  return Math.max(maxAttempt, maxReserved, maxInvalid) + 1;
+}
+
+/** Verifies inner smoke pair validated and recomputed before outer smoke. */
+function _assertInnerSmokeValidated(state: Readonly<ExecutionState>): void {
+  if (!state.completedPairGroups.has(SMOKE_INNER_PAIR_ID)) {
+    throw new Error(
+      "Inner smoke pair must validate before permitting outer smoke pair.",
+    );
+  }
+  const summary = buildReport({
+    campaign: state.campaign,
+    resources: state.resources,
+    attempts: state.attempts,
+    root: state.repoRoot,
+  });
+  const hasInnerObservation = summary.tiers.inner.observations.some(
+    (observation) => {
+      return observation.pairId === SMOKE_INNER_PAIR_ID;
+    },
+  );
+  if (!hasInnerObservation) {
+    throw new Error(
+      "Recomputed inner smoke report did not validate the first inner pair.",
+    );
+  }
+}
+
+/** Commits a validated pair marker, updates summary on smoke, promotes L3. */
+async function _commitValidatedPair(
+  options: Readonly<CommitValidatedPairOptions>,
+): Promise<void> {
+  const { state, pair, attemptGroup, pairRows, execOptions } = options;
+  state.completedPairGroups.set(pair.pairId, attemptGroup);
+  state.completedRowsByPair.set(pair.pairId, [...pairRows]);
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    buildPairMarkersFromState(state),
+  );
+  await execOptions.onPairCommitted?.(pair.pairId);
+  if (pair.smoke) {
+    const summary = buildReport({
+      campaign: state.campaign,
+      resources: state.resources,
+      attempts: state.attempts,
+      root: state.repoRoot,
+    });
+    await saveEvidence({
+      out: state.canonicalOut,
+      kind: "summary",
+      value: summary,
+    });
+  }
+  const outerRows = state.completedRowsByPair.get(SMOKE_OUTER_PAIR_ID) ?? [];
+  const smokeDone =
+    state.completedPairGroups.has(SMOKE_INNER_PAIR_ID) &&
+    state.completedPairGroups.has(SMOKE_OUTER_PAIR_ID) &&
+    hasActualHarborVerifierExecution(outerRows);
+  if (smokeDone && state.campaign.gates.L3 !== "passed") {
+    state.campaign = {
+      ...state.campaign,
+      gates: { ...state.campaign.gates, L3: "passed" },
+    };
+    await saveEvidence({
+      out: state.canonicalOut,
+      kind: "campaign",
+      value: state.campaign,
+    });
+  }
+}
+
+/** Executes and persists one arm of a pair, halting immediately on fault. */
+async function _runAndPersistPairArm(
+  options: Readonly<RunAndPersistPairArmOptions>,
+): Promise<void> {
+  const { state, pair, arm, attemptGroup, pairRows, execOptions } = options;
+  if (state.halted) {
+    return;
+  }
+  const slot = state.slotsByKey.get(`${pair.pairId}::${arm}`);
+  if (slot === undefined) {
+    throw new Error(`Missing scheduled slot for ${pair.pairId} (${arm}).`);
+  }
+  const attempt = await executeOneSlot({
+    state,
+    slot,
+    attemptGroup,
+    execOptions,
+  });
+  if (attempt === undefined) {
+    return;
+  }
+  pairRows.push(attempt);
+  await execOptions.afterSlotPersisted?.(attempt);
+  if (!isCompleteMeasuredRow(attempt)) {
+    await recordFaultAndHalt(state, pair.pairId, attemptGroup);
+  }
+}
+
+/** Executes both ordered arms of one uncompleted pair and commits or halts. */
+export async function executeOnePair(options: {
+  state: ExecutionState;
+  pair: Readonly<SchedulePair>;
+  execOptions: Readonly<ExecutePairsOptions>;
+}): Promise<void> {
+  const { state, pair, execOptions } = options;
+  if (state.halted || state.completedPairGroups.has(pair.pairId)) {
+    return;
+  }
+  if (pair.pairId === SMOKE_OUTER_PAIR_ID) {
+    _assertInnerSmokeValidated(state);
+  }
+  const attemptGroup = _nextAttemptGroupForPair(state, pair.pairId);
+  const pairRows: Attempt[] = [];
+  for (const arm of pair.arms) {
+    await _runAndPersistPairArm({
+      state,
+      pair,
+      arm,
+      attemptGroup,
+      pairRows,
+      execOptions,
+    });
+  }
+  if (state.halted) {
+    return;
+  }
+  const normalized = normalizePairRows(pairRows);
+  const outerVerifierOk =
+    pair.pairId !== SMOKE_OUTER_PAIR_ID ||
+    hasActualHarborVerifierExecution(pairRows);
+  if (!normalized.ok || !outerVerifierOk) {
+    await recordFaultAndHalt(state, pair.pairId, attemptGroup);
+    return;
+  }
+  await _commitValidatedPair({
+    state,
+    pair,
+    attemptGroup,
+    pairRows,
+    execOptions,
+  });
+}

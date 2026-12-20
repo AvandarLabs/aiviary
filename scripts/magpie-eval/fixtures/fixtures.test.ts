@@ -26,7 +26,7 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..");
 const ids = [...INNER_FIXTURE_IDS];
 
-/** Expected failure pattern in hidden/public test output for each buggy defect. */
+/** Expected failure pattern in hidden/public test output per buggy defect. */
 const EXPECTED_BUGGY_FAILURES: Readonly<Record<string, RegExp>> = {
   "inclusive-date-filter": /end|endpoint|same-day|inclusive|2024-02-29/i,
   "stable-dedupe": /first|last|order|stable/i,

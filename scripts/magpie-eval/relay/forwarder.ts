@@ -30,8 +30,14 @@ const ALLOWED_UPSTREAM_HOSTS = new Set([
   "[::1]",
   "host.docker.internal",
 ]);
+const FORWARDED_HEADER_KEYS = [
+  "content-type",
+  "content-length",
+  "accept",
+  "transfer-encoding",
+] as const;
 
-/** Configuration for starting a container-side relay forwarder (Unix or authenticated HTTP TCP). */
+/** Configuration for starting a container-side relay forwarder. */
 export type LoopbackForwarderOptions = {
   socketPath?: string;
   listenSocketPath?: string;
@@ -41,7 +47,7 @@ export type LoopbackForwarderOptions = {
   listenPort?: number;
 };
 
-/** Running forwarder handle exposing bound endpoint details and idempotent `close()`. */
+/** Running forwarder handle exposing bound endpoint details and `close()`. */
 export type LoopbackForwarder = {
   readonly host: string;
   readonly port: number;
@@ -59,7 +65,7 @@ const FORWARDER_OPTIONS_SCHEMA = z.strictObject({
   listenPort: z.number().int().min(0).max(65535).default(DEFAULT_LISTEN_PORT),
 });
 
-/** Validates that a Unix socket path is absolute with no traversal or NUL bytes. */
+/** Validates that a Unix socket path is absolute without traversal or NULs. */
 function _assertCleanSocketPath(socketPath: string): void {
   if (
     socketPath === "" ||
@@ -88,14 +94,13 @@ async function _assertSocketPathNotSymlink(socketPath: string): Promise<void> {
       typeof error === "object" && error !== null && "code" in error
         ? (error as { code?: unknown }).code
         : undefined;
-    if (code === "ENOENT") {
-      return;
+    if (code !== "ENOENT") {
+      throw error;
     }
-    throw error;
   }
 }
 
-/** Validates an HTTP TCP host-relay URL targeting only local/Docker host-gateway. */
+/** Validates an HTTP TCP host-relay URL targeting only local/Docker gateway. */
 function _parseSafeUpstreamUrl(rawUrl: string): {
   hostname: string;
   port: number;
@@ -127,7 +132,7 @@ function _parseSafeUpstreamUrl(rawUrl: string): {
   return { hostname, port, hostHeader: parsed.host };
 }
 
-/** Bridges one loopback TCP socket to a Unix domain socket with clean teardown. */
+/** Bridges one loopback TCP socket to a Unix domain socket with teardown. */
 function _bridgeTcpToUnix(
   client: Socket,
   socketPath: string,
@@ -139,12 +144,8 @@ function _bridgeTcpToUnix(
   const cleanup = (): void => {
     tracked.delete(client);
     tracked.delete(upstream);
-    if (!client.destroyed) {
-      client.destroy();
-    }
-    if (!upstream.destroyed) {
-      upstream.destroy();
-    }
+    client.destroy();
+    upstream.destroy();
   };
   client.on("error", cleanup);
   upstream.on("error", cleanup);
@@ -160,26 +161,20 @@ function _buildForwardHeaders(
   hostHeader: string,
   authToken: string | undefined,
 ): Record<string, string> {
-  const headers: Record<string, string> = {
+  const copiedEntries = FORWARDED_HEADER_KEYS.flatMap((key) => {
+    const value = req.headers[key];
+    return typeof value === "string" && value !== ""
+      ? ([[key, value]] as const)
+      : [];
+  });
+  return {
     host: hostHeader,
     connection: "close",
+    ...Object.fromEntries(copiedEntries),
+    ...(authToken !== undefined
+      ? { [RELAY_AUTH_TOKEN_HEADER]: authToken }
+      : {}),
   };
-  const copyKeys = [
-    "content-type",
-    "content-length",
-    "accept",
-    "transfer-encoding",
-  ] as const;
-  copyKeys.forEach((key) => {
-    const value = req.headers[key];
-    if (typeof value === "string" && value !== "") {
-      headers[key] = value;
-    }
-  });
-  if (authToken !== undefined) {
-    headers[RELAY_AUTH_TOKEN_HEADER] = authToken;
-  }
-  return headers;
 }
 
 /** Sends a minimal JSON error response from the outer HTTP forwarder. */
@@ -204,7 +199,7 @@ function _sendForwarderError(
   res.end(payload);
 }
 
-/** Streams an upstream response to `res` and aborts cleanly on cutoff/error. */
+/** Streams an upstream response to `res` and aborts cleanly on cutoff. */
 function _pipeUpstreamResponse(
   upstreamRes: IncomingMessage,
   res: ServerResponse,
@@ -214,9 +209,7 @@ function _pipeUpstreamResponse(
     return;
   }
   const abortDownstream = (): void => {
-    if (!res.destroyed) {
-      res.destroy();
-    }
+    res.destroy();
   };
   upstreamRes.once("aborted", abortDownstream);
   upstreamRes.once("close", () => {
@@ -226,16 +219,12 @@ function _pipeUpstreamResponse(
   });
   res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
   void pipeline(upstreamRes, res).catch(() => {
-    if (!res.destroyed) {
-      res.destroy();
-    }
-    if (!upstreamRes.destroyed) {
-      upstreamRes.destroy();
-    }
+    res.destroy();
+    upstreamRes.destroy();
   });
 }
 
-/** Proxies one HTTP request to the authenticated host TCP relay without buffering. */
+/** Proxies one HTTP request to the authenticated host TCP relay unbuffered. */
 function _forwardHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -277,46 +266,7 @@ function _forwardHttpRequest(
   req.pipe(upstreamReq);
 }
 
-/** Listens on a validated loopback host and port, returning the bound port. */
-async function _listenTcpServer(
-  server: NetServer | HttpServer,
-  host: string,
-  port: number,
-): Promise<number> {
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, () => {
-      server.off("error", reject);
-      resolvePromise();
-    });
-  });
-  const address = server.address();
-  if (address === null || typeof address === "string") {
-    server.close();
-    throw new Error("Expected TCP bind address for loopback forwarder.");
-  }
-  return address.port;
-}
-
-/** Listens on a clean private Unix socket path (`0600`) inside the container VM. */
-async function _listenUnixHttpServer(
-  server: HttpServer,
-  listenSocketPath: string,
-): Promise<void> {
-  _assertCleanSocketPath(listenSocketPath);
-  await _assertSocketPathNotSymlink(listenSocketPath);
-  await unlink(listenSocketPath).catch(() => {});
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(listenSocketPath, () => {
-      server.off("error", reject);
-      resolvePromise();
-    });
-  });
-  await chmod(listenSocketPath, 0o600);
-}
-
-/** Closes the server, destroys tracked sockets, and unlinks any owned listen socket. */
+/** Closes the server, destroys tracked sockets, and removes listen socket. */
 function _createForwarderCloser(
   server: NetServer | HttpServer,
   tracked: Set<Socket>,
@@ -329,9 +279,7 @@ function _createForwarderCloser(
     }
     closed = true;
     tracked.forEach((socket) => {
-      if (!socket.destroyed) {
-        socket.destroy();
-      }
+      socket.destroy();
     });
     tracked.clear();
     return new Promise<void>((resolvePromise) => {
@@ -345,6 +293,35 @@ function _createForwarderCloser(
         resolvePromise();
       });
     });
+  };
+}
+
+/** Binds a TCP server on loopback and returns a `LoopbackForwarder` handle. */
+async function _bindTcpForwarder(
+  server: NetServer | HttpServer,
+  host: string,
+  port: number,
+  tracked: Set<Socket>,
+): Promise<LoopbackForwarder> {
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolvePromise();
+    });
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    server.close();
+    throw new Error("Expected TCP bind address for loopback forwarder.");
+  }
+  const hostLiteral = host.includes(":") ? `[${host}]` : host;
+  return {
+    host,
+    port: address.port,
+    url: new URL(`http://${hostLiteral}:${address.port}`),
+    socketPath: undefined,
+    close: _createForwarderCloser(server, tracked),
   };
 }
 
@@ -364,7 +341,17 @@ async function _startHttpForwarder(
     });
   });
   if (parsed.listenSocketPath !== undefined) {
-    await _listenUnixHttpServer(server, parsed.listenSocketPath);
+    _assertCleanSocketPath(parsed.listenSocketPath);
+    await _assertSocketPathNotSymlink(parsed.listenSocketPath);
+    await unlink(parsed.listenSocketPath).catch(() => {});
+    await new Promise<void>((resolvePromise, reject) => {
+      server.once("error", reject);
+      server.listen(parsed.listenSocketPath, () => {
+        server.off("error", reject);
+        resolvePromise();
+      });
+    });
+    await chmod(parsed.listenSocketPath, 0o600);
     return {
       host: "unix",
       port: 0,
@@ -373,29 +360,48 @@ async function _startHttpForwarder(
       close: _createForwarderCloser(server, tracked, parsed.listenSocketPath),
     };
   }
-  const boundPort = await _listenTcpServer(
+  return _bindTcpForwarder(
     server,
     parsed.listenHost,
     parsed.listenPort,
+    tracked,
   );
-  const hostLiteral = parsed.listenHost.includes(":")
-    ? `[${parsed.listenHost}]`
-    : parsed.listenHost;
-  return {
-    host: parsed.listenHost,
-    port: boundPort,
-    url: new URL(`http://${hostLiteral}:${boundPort}`),
-    socketPath: undefined,
-    close: _createForwarderCloser(server, tracked),
-  };
+}
+
+/** Parses an optional `--port` flag as a non-negative integer. */
+function _parsePortFlag(rawPort: string | undefined): number {
+  if (rawPort === undefined) {
+    return DEFAULT_LISTEN_PORT;
+  }
+  if (!/^[0-9]+$/.test(rawPort)) {
+    throw new Error(
+      `Forwarder --port must be an integer between 0 and 65535, got '${rawPort}'.`,
+    );
+  }
+  return Number(rawPort);
+}
+
+/** Reads an optional `--auth-token-env` secret strictly from `env`. */
+function _getAuthTokenFromEnv(
+  envName: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  if (envName === undefined) {
+    return undefined;
+  }
+  const value = env[envName];
+  if (value === undefined || value === "") {
+    throw new Error(`Forwarder missing required env var ${envName}.`);
+  }
+  return value;
 }
 
 /**
  * Starts a container-side loopback or in-VM Unix forwarder bridging either
- * loopback TCP to a per-slot Unix socket or to an authenticated host TCP relay
- * (injecting `X-Magpie-Relay-Token`).
+ * loopback TCP to a per-slot Unix socket or to an authenticated host relay.
  *
- * @param options Forwarder target (`socketPath` or `upstreamUrl`) and bind options.
+ * @param options Forwarder target (`socketPath` or `upstreamUrl`) and bind
+ *   options.
  * @returns Running `LoopbackForwarder` handle.
  */
 export async function startLoopbackForwarder(
@@ -424,57 +430,20 @@ export async function startLoopbackForwarder(
   const server = createNetServer((client) => {
     _bridgeTcpToUnix(client, parsed.socketPath ?? "", tracked);
   });
-  const boundPort = await _listenTcpServer(
+  return _bindTcpForwarder(
     server,
     parsed.listenHost,
     parsed.listenPort,
+    tracked,
   );
-  const hostLiteral = parsed.listenHost.includes(":")
-    ? `[${parsed.listenHost}]`
-    : parsed.listenHost;
-  return {
-    host: parsed.listenHost,
-    port: boundPort,
-    url: new URL(`http://${hostLiteral}:${boundPort}`),
-    socketPath: undefined,
-    close: _createForwarderCloser(server, tracked),
-  };
-}
-
-/** Parses an optional `--port` string as an integer in 0..65535. */
-function _parsePortFlag(rawPort: string | undefined): number {
-  if (rawPort === undefined) {
-    return DEFAULT_LISTEN_PORT;
-  }
-  if (!/^[0-9]+$/.test(rawPort)) {
-    throw new Error(
-      `Forwarder --port must be an integer between 0 and 65535, got '${rawPort}'.`,
-    );
-  }
-  return Number(rawPort);
-}
-
-/** Resolves an optional `--auth-token-env` secret strictly from `env`. */
-function _resolveAuthTokenFromEnv(
-  envName: string | undefined,
-  env: Readonly<Record<string, string | undefined>>,
-): string | undefined {
-  if (envName === undefined) {
-    return undefined;
-  }
-  const value = env[envName];
-  if (value === undefined || value === "") {
-    throw new Error(`Forwarder missing required env var ${envName}.`);
-  }
-  return value;
 }
 
 /**
  * Parses CLI flags (`--socket`, `--listen-socket`, `--upstream-url`,
- * `--auth-token-env`, `--host`, `--port`) for standalone container invocation.
+ * `--auth-token-env`, `--host`, `--port`) for standalone container use.
  *
  * @param argv CLI arguments excluding Node and script path.
- * @param env Environment record used to resolve `--auth-token-env`.
+ * @param env Environment record used to read `--auth-token-env`.
  * @returns Validated `LoopbackForwarderOptions`.
  */
 export function parseForwarderArgs(
@@ -498,7 +467,7 @@ export function parseForwarderArgs(
     socketPath: parsed.values.socket,
     listenSocketPath: parsed.values["listen-socket"],
     upstreamUrl: parsed.values["upstream-url"],
-    authToken: _resolveAuthTokenFromEnv(parsed.values["auth-token-env"], env),
+    authToken: _getAuthTokenFromEnv(parsed.values["auth-token-env"], env),
     listenHost: parsed.values.host ?? DEFAULT_LISTEN_HOST,
     listenPort: _parsePortFlag(parsed.values.port),
   });
@@ -508,29 +477,25 @@ export function parseForwarderArgs(
   return result;
 }
 
-/** Runs the forwarder until SIGTERM or SIGINT when invoked directly. */
-async function _runForwarderMain(): Promise<void> {
-  const options = parseForwarderArgs(process.argv.slice(2));
-  const forwarder = await startLoopbackForwarder(options);
-  await new Promise<void>((resolvePromise) => {
-    const onStop = (): void => {
-      process.off("SIGTERM", onStop);
-      process.off("SIGINT", onStop);
-      void forwarder.close().finally(() => {
-        resolvePromise();
-      });
-    };
-    process.on("SIGTERM", onStop);
-    process.on("SIGINT", onStop);
-  });
-}
-
 const ENTRY_PATH = process.argv[1];
 if (
   ENTRY_PATH !== undefined &&
   resolve(ENTRY_PATH) === fileURLToPath(import.meta.url)
 ) {
-  void _runForwarderMain().catch((error: unknown) => {
+  void (async () => {
+    const forwarder = await startLoopbackForwarder(
+      parseForwarderArgs(process.argv.slice(2)),
+    );
+    await new Promise<void>((resolvePromise) => {
+      const onStop = (): void => {
+        process.off("SIGTERM", onStop);
+        process.off("SIGINT", onStop);
+        void forwarder.close().finally(resolvePromise);
+      };
+      process.on("SIGTERM", onStop);
+      process.on("SIGINT", onStop);
+    });
+  })().catch((error: unknown) => {
     process.stderr.write(
       `forwarder error: ${error instanceof Error ? error.message : String(error)}\n`,
     );

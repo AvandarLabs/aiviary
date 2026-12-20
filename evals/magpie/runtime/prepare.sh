@@ -6,7 +6,8 @@ set -euo pipefail
 # Terminal-Bench 2.1 tasks, Linux Node 26.15.0 + pnpm 10.30.3 runtime,
 # exported Docker image archives, offline uv tools, and grading-only offline
 # verifier assets (apt curl repo + Packages metadata, uv 0.9.5, Python 3.13,
-# transitive wheels) and records observed SHA-256 digests in $INPUTS/stage.v1.json.
+# transitive wheels) and records observed SHA-256 digests in
+# $INPUTS/stage.v1.json.
 
 usage() {
   cat >&2 <<'EOF'
@@ -74,7 +75,8 @@ stage_runtime_workspace_sources() {
   rsync -a --delete --exclude '*.test.ts' \
     "$repo_root/packages/core/src/" "$dest_dir/packages/core/src/"
 
-  # Explicit birds/magpie-legacy runtime inventory (excluding tests, baseline.v1.json, and config).
+  # Explicit birds/magpie-legacy runtime inventory (excluding tests,
+  # baseline.v1.json, and config).
   cp "$repo_root/birds/magpie-legacy/package.json" "$dest_dir/birds/magpie-legacy/package.json"
   cp "$repo_root/birds/magpie-legacy/SYSTEM.md" "$dest_dir/birds/magpie-legacy/SYSTEM.md"
   cp "$repo_root/birds/magpie-legacy/extensions/magpieModelLock.ts" "$dest_dir/birds/magpie-legacy/extensions/magpieModelLock.ts"
@@ -208,7 +210,8 @@ chmod 0700 "$INPUTS/tasks" "$INPUTS/images" "$INPUTS/uv-tools" \
   "$INPUTS/verifier/wheels"
 chmod 0755 "$INPUTS/runtime" "$INPUTS/runtime/bin" "$INPUTS/runtime/workspace"
 
-# 3. Materialize ONLY the three allowlisted Terminal-Bench 2.1 tasks by exact digest.
+# 3. Materialize ONLY the three allowlisted Terminal-Bench 2.1 tasks by exact
+#    digest.
 TASKS=(
   "constraints-scheduling:91dd6f87e1ee508328d5aafbd99a6bd1ccc47bc22671b4aaa4060bda492deb53"
   "log-summary-date-ranges:27b074a2f10fff7606e096f3abd8dced418ad8fda0f53d88acbe477f2d9ceaf6"
@@ -258,7 +261,8 @@ docker run --rm --platform "$PLATFORM" \
 # Linux dependencies using pinned pnpm 10.30.3 inside native Linux /tmp/build-ws
 # (avoiding virtiofs chmod/symlink issues on macOS Colima).
 stage_runtime_workspace_sources "$REPO_ROOT" "$TMP_STAGE/workspace-src"
-# Temporary workspace manifests for --frozen-lockfile only (deleted before tarring).
+# Temporary workspace manifests for --frozen-lockfile only (deleted before
+# tarring).
 mkdir -p \
   "$TMP_STAGE/workspace-src/birds/crow" \
   "$TMP_STAGE/workspace-src/birds/magpie"
@@ -277,7 +281,8 @@ docker run --rm --platform "$PLATFORM" \
   "$BASE_DEBIAN_IMAGE" \
   sh -c "set -eu; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl libatomic1 >/dev/null; cp -a /opt/m2/workspace-src /tmp/build-ws; cd /tmp/build-ws; export PATH=/opt/m2/node-full/bin:\$PATH; npm install --global --prefix /tmp/pnpm-prefix \"pnpm@${PNPM_VERSION}\" >/dev/null && /tmp/pnpm-prefix/bin/pnpm install --frozen-lockfile --ignore-scripts && rm -rf /tmp/build-ws/birds/crow /tmp/build-ws/birds/magpie /tmp/build-ws/pnpm-lock.yaml /tmp/build-ws/pnpm-workspace.yaml && test ! -e /tmp/build-ws/evals && test ! -e /tmp/build-ws/scripts/magpie-eval/innerGrade && test ! -e /tmp/build-ws/scripts/magpie-eval/fixtures && test ! -e /tmp/build-ws/scripts/magpie-eval/stage && test ! -e /tmp/build-ws/scripts/magpie-eval/campaign && test ! -e /tmp/build-ws/scripts/magpie-eval/cli && test ! -e /tmp/build-ws/scripts/magpie-eval/report && test ! -e /tmp/build-ws/scripts/magpie-eval/relay/relay.ts && test -z \"\$(find /tmp/build-ws/packages /tmp/build-ws/birds /tmp/build-ws/scripts -path '*/node_modules' -prune -o -name '*.test.ts' -print)\" && chmod -R a+rX /tmp/build-ws && chmod 0755 /tmp/build-ws && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - -C /tmp/build-ws . | gzip -n > /opt/m2/runtime/workspace.tar.gz"
 
-# 6. Build/tag and export pinned Docker image archives (.tar) for inner, supervisor, and 3 tasks.
+# 6. Build/tag and export pinned Docker image archives (.tar) for inner,
+#    supervisor, and 3 tasks.
 docker tag "$BASE_DEBIAN_IMAGE" "magpie-m2-inner:staged"
 mkdir -p "$TMP_STAGE/supervisor-ctx"
 cat >"$TMP_STAGE/supervisor-ctx/Dockerfile" <<EOF
@@ -297,10 +302,10 @@ for entry in "${TASKS[@]}"; do
 done
 
 # 7. Materialize grading-only offline verifier deps:
-#    per-distro apt curl + exact transitive .debs (Depends + Recommends on clean base image)
-#    + Packages index for bookworm, noble (ubuntu:24.04), and trixie (python:3.11-slim),
-#    uv 0.9.5 installer & tarball, standalone Python 3.13 via `uv python install`,
-#    and transitive wheels.
+#    per-distro apt curl + exact transitive .debs (Depends + Recommends on
+#    clean base image) + Packages index for bookworm, noble (ubuntu:24.04),
+#    and trixie (python:3.11-slim), uv 0.9.5 installer & tarball, standalone
+#    Python 3.13 via `uv python install`, and transitive wheels.
 prepare_apt_curl_repo() {
   local base_image="$1"
   local out_dir="$2"
@@ -334,8 +339,9 @@ docker run --rm --platform "$PLATFORM" \
   "python:${PYTHON_VERIFIER_VERSION}-slim-bookworm" \
   sh -c 'set -eu; pip download --dest /out-wheels pytest==8.4.1 pytest-json-ctrf==0.3.5 pandas==2.3.3 pyarrow==22.0.0 >/dev/null'
 
-# 8. Warm offline uv tools (smevals@0.2.0 and harbor@0.30.0) in separate isolated
-#    caches without pulling models, host ambient caches, or ephemeral venvs.
+# 8. Warm offline uv tools (smevals@0.2.0 and harbor@0.30.0) in separate
+#    isolated caches without pulling models, host ambient caches, or ephemeral
+#    venvs.
 mkdir -p "$TMP_STAGE/uv-smevals" "$TMP_STAGE/uv-harbor"
 chmod 0700 "$TMP_STAGE/uv-smevals" "$TMP_STAGE/uv-harbor"
 UV_CACHE_DIR="$TMP_STAGE/uv-smevals" uvx smevals@0.2.0 --version >/dev/null
@@ -348,7 +354,8 @@ UV_CACHE_DIR="$TMP_STAGE/uv-harbor" uv cache prune --no-config -q >/dev/null
 COPYFILE_DISABLE=1 tar -cf "$INPUTS/uv-tools/harbor-0.30.0.tar" -C "$TMP_STAGE/uv-harbor" .
 rm -rf "$TMP_STAGE"
 
-# 9. Record observed SHA-256 digests, replay-manifest.json, and resolved stage.v1.json.
+# 9. Record observed SHA-256 digests, replay-manifest.json, and resolved
+#    stage.v1.json.
 python3 -B - "$INPUTS" "$PLATFORM" "$DOCKER_CONTEXT" "$UV_TRIPLE" <<'PY'
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
