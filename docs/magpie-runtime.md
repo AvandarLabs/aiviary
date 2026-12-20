@@ -84,10 +84,12 @@ helpers shared by Magpie's model and runtime checks:
   `MagpieModelHelpers.ts`, wired from `birds/magpie/src/main.ts` to the full
   bounded Ollama inspection, cold-load admission, and warm-lease proof
   described below. Per-request input integrity accounting lives under
-  `birds/magpie/src/runtime/inputIntegrity/`, and serialized child lease
+  `birds/magpie/src/runtime/inputIntegrity/`, serialized child lease
   coordination and status formatting live under
-  `birds/magpie/src/runtime/session/`; chat transport enforcement and
-  extension hook binding remain to be connected in subsequent M3 steps.
+  `birds/magpie/src/runtime/session/`, and physical provider chat send
+  enforcement lives under `birds/magpie/src/runtime/chatTransport/`; extension
+  hook binding and real-CLI end-to-end verification remain to be connected in
+  subsequent M3 steps.
 
 ## Bounded Direct Ollama Observation Adapter
 
@@ -474,6 +476,85 @@ decimal place, or `? GiB`):
   input token count after `complete()`), failed (synchronous replacement of
   stale success with `blocked` and cleared stale counts), and removed
   (`undefined` published only for the outgoing session on `dispose()`).
+
+## Guarded Provider Chat Transport
+
+`birds/magpie/src/runtime/chatTransport/chatTransport.ts` enforces Magpie's
+physical provider send rules at the child `globalThis.fetch` boundary via
+`installChatTransport({ session, accounting, dispatcher, isCurrent, checkModel })`.
+
+### Pinned Engine Dependency and Wrapper Ownership
+
+- **Why enforcement happens at `fetch`:** In pinned pi `1.8.0`
+  (`@earendil-works/pi-ai`'s `dist/api/openai-completions.js`), the provider
+  constructs its OpenAI client before running `onPayload`
+  (`before_provider_request`), captures `globalThis.fetch` at client creation,
+  and retries transient failures inside `retryProviderRequest()` without
+  re-running `onPayload`. Meanwhile `ExtensionRunner` catches hook exceptions,
+  so throwing from `before_provider_request` cannot guarantee no-send.
+- **Narrow, non-stacking installation:** `installChatTransport()` runs after pi
+  configures its HTTP dispatcher (`configureHttpDispatcher()`) and before
+  provider client creation. It never mutates the process-global Undici
+  dispatcher or patches the installed CLI. Each wrapper records the unwrapped
+  underlying fetch on `Symbol.for("avandar.magpie.chatTransport.record.v1")` so
+  overlapping installs (such as reloads or interrupted shutdowns) unwrap and
+  supersede the prior Magpie wrapper without stacking.
+- **Safe restoration and stale denial:** The returned cleanup function is
+  idempotent and restores `globalThis.fetch` only when the installed wrapper is
+  still current, never overwriting a newer owner or external override. Any
+  older client holding a stale or superseded wrapper is denied before any
+  provider send. Unrelated trusted extension fetches (and Ollama control paths
+  under `/api/tags`, `/api/show`, `/api/ps`, and `/api/generate`) are delegated
+  unchanged to the captured base fetch.
+
+### Physical Send Rules, Retries, and Redirect Denial
+
+- **Exact loopback contract before send:** Every intercepted provider request
+  (including `string`, `URL`, `Request`, `Uint8Array`, and `Blob` inputs) must
+  target exact `http://127.0.0.1:11434/v1/chat/completions` with `POST`, zero
+  URL credentials, zero query or fragment data, no alternate host, port,
+  protocol, or non-chat `/v1/*` path, a valid model lock (`checkModel()`,
+  including rejecting drifted `ctx.model.baseUrl` endpoints), and exact payload
+  model `inkling-2-mini-128k`. Caller request methods, headers, exact body
+  bytes, and `Request` stream readability (`input.clone()`) are preserved
+  without rewriting.
+- **Per-attempt checks and estimate alignment:** On each physical attempt
+  (including internal SDK retries after HTTP `503`), the transport clears stale
+  response counts (`accounting.resetAttempt()`), aligns normal hook estimates
+  from the actual serialized `{ messages, tools }` when a later explicit
+  extension transforms them (discarding the parsed payload immediately), awaits
+  `session.beforeAttempt()`, and rechecks ownership, lock, latch, and combined
+  caller/session cancellation immediately before invoking the captured base
+  fetch.
+- **Direct dispatch and manual redirect denial:** Every guarded send attaches
+  Magpie's private direct Undici dispatcher (bypassing `HTTP_PROXY` /
+  `HTTPS_PROXY` / `ALL_PROXY` and pi's `EnvHttpProxyAgent`) and
+  `redirect: "manual"`. Any `301`, `302`, `303`, `307`, `308`, `redirected`, or
+  `opaqueredirect` response is cancelled, latched (`chat-redirect-denied`,
+  without echoing `Location`), and rejected before the SDK sees it. Ordinary
+  network errors and caller cancellations remain unlatched so ordinary retry
+  and abort semantics stay intact; once latched, every retry is denied with
+  zero checks or wire traffic.
+
+### Auxiliary Compaction and Summary Streams
+
+- **Separate reservation and single-pass cleanup:** Pi's compaction and branch
+  summarization flows call the provider stream without `before_provider_request`
+  or assistant `message_end` hooks. Auxiliary provider calls are denied
+  immediately during a latch. When healthy, `installChatTransport()` covers
+  them with a separate generation reservation and a single-pass
+  `ReadableStream` pass-through (never consuming `response.body` twice or
+  calling `accounting.begin()` / reusing normal assistant counts): `2xx` EOF
+  runs post-chat `session.complete()` without overwriting `lastVerifiedInput`,
+  while non-`2xx` responses, consumer cancellations, caller aborts, and stream
+  errors release the reservation via `session.cancelAttempt()`. The next
+  prepared normal turn starts with its own fresh estimate.
+- **Real-CLI redirect proof requirement:** Controlled unit tests in
+  `birds/magpie/src/runtime/chatTransport/chatTransport.test.ts` prove redirect
+  denial across `301`/`302`/`303`/`307`/`308` and proxy bypass against
+  independent ephemeral loopback servers (after positive sink and proxy
+  controls). Full real-CLI redirect denial and child lock proof against the
+  pinned `dist/bundle/cli.js` bundle are wired and verified in Batch C.
 
 ## Deliberate Digest Replacement Policy
 

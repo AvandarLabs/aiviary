@@ -1,0 +1,1844 @@
+import { Buffer } from "node:buffer";
+import { createServer } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import {
+  Dispatcher1Wrapper,
+  EnvHttpProxyAgent,
+  getGlobalDispatcher,
+} from "undici";
+import type { Dispatcher } from "undici";
+import { afterEach, describe, expect, it } from "vitest";
+import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
+import {
+  FIXED_NOW_MS,
+  OBSERVED_CONTEXT_LENGTH,
+  OBSERVED_INSTALLED_SIZE,
+  OBSERVED_MODEL_ID,
+  OBSERVED_PINNED_DIGEST,
+  SYNTHETIC_LOADED_SIZE,
+} from "../__tests__/observations.ts";
+import {
+  createAccounting,
+  estimateInput,
+} from "../inputIntegrity/inputIntegrity.ts";
+import type { InputAccounting } from "../inputIntegrity/inputIntegrity.ts";
+import { createDirectDispatcher } from "../ollama/ollama.ts";
+import type {
+  ReadinessResult,
+  VerifiedResidentSnapshot,
+} from "../readiness/readiness.ts";
+import { createSession, createSessionOwner } from "../session/session.ts";
+import type {
+  ChildSession,
+  SessionCheckRequest,
+  SessionClock,
+  SessionTimerHandle,
+} from "../session/session.ts";
+import { CHAT_COMPLETIONS_URL, installChatTransport } from "./chatTransport.ts";
+import type { ChatModelCheckResult } from "./chatTransport.ts";
+
+const NATIVE_FETCH = globalThis.fetch;
+
+type RecordedProviderCall = {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  bodyText: string;
+  redirect: RequestInit["redirect"];
+  dispatcher: unknown;
+  signal: AbortSignal | undefined;
+  requestBodyUsedBeforeFetch: boolean | undefined;
+};
+
+type RecordedHttpHit = {
+  method: string;
+  url: string;
+  headers: Record<string, string | string[] | undefined>;
+  bodyText: string;
+};
+
+type ProviderResponder = (
+  hit: Readonly<RecordedHttpHit>,
+  response: ServerResponse,
+) => Promise<void> | void;
+
+type StartedServer = {
+  server: Server;
+  port: number;
+  url: string;
+};
+
+type Deferred<TValue> = {
+  promise: Promise<TValue>;
+  resolve: (value: TValue) => void;
+  reject: (reason?: unknown) => void;
+};
+
+type HarnessSession = {
+  session: ChildSession;
+  getChecksBeforeAttempts: () => number;
+  getCompleteCalls: () => number;
+  setCheckHandler: (
+    handler: (
+      request: Readonly<SessionCheckRequest>,
+    ) => Promise<ReadinessResult> | ReadinessResult,
+  ) => void;
+};
+
+type CapturingFetchOptions = {
+  providerPort: number;
+  defaultDispatcher?: Dispatcher;
+  overrideProviderCall?: (
+    call: Readonly<RecordedProviderCall>,
+  ) => Promise<Response> | Response | undefined;
+};
+
+type TestHarness = {
+  providerServer: StartedServer;
+  sinkServer: StartedServer;
+  proxyServer: StartedServer;
+  unrelatedServer: StartedServer;
+  providerHits: RecordedHttpHit[];
+  sinkRequests: RecordedHttpHit[];
+  proxyRequests: RecordedHttpHit[];
+  unrelatedRequests: RecordedHttpHit[];
+  setProviderResponder: (responder: ProviderResponder) => void;
+  setUnrelatedResponder: (responder: ProviderResponder) => void;
+  resetCounters: () => void;
+};
+
+type ProviderForwardOptions = {
+  input: Parameters<typeof fetch>[0];
+  rawUrl: string;
+  effectiveInit: RequestInit & { dispatcher?: unknown };
+  options: Readonly<CapturingFetchOptions>;
+  providerCalls: RecordedProviderCall[];
+};
+
+const cleanupTasks: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  globalThis.fetch = NATIVE_FETCH;
+  const tasks = cleanupTasks.splice(0).reverse();
+  await tasks.reduce<Promise<void>>(async (chain, task) => {
+    await chain;
+    await task();
+  }, Promise.resolve());
+});
+
+/** Creates an externally controllable deferred promise for async tests. */
+function _createDeferred<TValue>(): Deferred<TValue> {
+  let resolve!: (value: TValue) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<TValue>((resolveFn, rejectFn) => {
+    resolve = resolveFn;
+    reject = rejectFn;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Creates a deterministic session clock with no real timers running. */
+function _createPassiveClock(): SessionClock {
+  let nextHandleId = 0;
+  return {
+    now: () => {
+      return FIXED_NOW_MS;
+    },
+    setTimeout: () => {
+      nextHandleId += 1;
+      const handle: SessionTimerHandle & { id: number } = {
+        id: nextHandleId,
+        unref: () => {},
+      };
+      return handle;
+    },
+    clearTimeout: () => {},
+  };
+}
+
+/** Builds a healthy verified resident snapshot for child session tests. */
+function _createHealthySnapshot(
+  overrides: Readonly<Partial<VerifiedResidentSnapshot>> = {},
+): VerifiedResidentSnapshot {
+  const checkedAtMs = overrides.checkedAtMs ?? FIXED_NOW_MS;
+  const expiresAtMs = overrides.expiresAtMs ?? checkedAtMs + 600_000;
+  return {
+    name: `${OBSERVED_MODEL_ID}:latest`,
+    digest: OBSERVED_PINNED_DIGEST,
+    installedBytes: OBSERVED_INSTALLED_SIZE,
+    size: SYNTHETIC_LOADED_SIZE,
+    sizeVram: SYNTHETIC_LOADED_SIZE,
+    contextLength: OBSERVED_CONTEXT_LENGTH,
+    expiresAtMs,
+    isIndefiniteLease: false,
+    remainingMs: expiresAtMs - checkedAtMs,
+    checkedAtMs,
+    foreignCount: 0,
+    foreignIdentities: [],
+    acquired: false,
+    hasLongerLease: false,
+    warnings: [],
+    runner: "mlx",
+    ...overrides,
+  };
+}
+
+/** Builds a healthy `ReadinessResult` for isolated transport tests. */
+function _healthyReadiness(): ReadinessResult {
+  return { ok: true, value: _createHealthySnapshot() };
+}
+
+/** Builds a drift failure `ReadinessResult` for retry-drift tests. */
+function _driftFailureReadiness(): ReadinessResult {
+  return {
+    ok: false,
+    code: "absent-during-session",
+    failure: {
+      available: false,
+      message: `Magpie resident ${MAGPIE_MODEL.id} disappeared before retry.`,
+      fix: "Check `ollama ps`, then relaunch Magpie.",
+    },
+  };
+}
+
+/** Creates and starts an HTTP server on an ephemeral loopback port. */
+async function _startHttpServer(
+  onRequest: (request: IncomingMessage, response: ServerResponse) => void,
+  onConnect?: (
+    request: IncomingMessage,
+    clientSocket: Socket,
+    head: Buffer,
+  ) => void,
+): Promise<StartedServer> {
+  const server = createServer(onRequest);
+  if (onConnect !== undefined) {
+    server.on("connect", onConnect);
+  }
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolve();
+    });
+  });
+  const address = server.address() as AddressInfo;
+  cleanupTasks.push(() => {
+    return new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+  });
+  return {
+    server,
+    port: address.port,
+    url: `http://127.0.0.1:${address.port}`,
+  };
+}
+
+/** Reads an incoming HTTP request body into a UTF-8 string. */
+async function _readIncomingBody(request: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  await new Promise<void>((resolve, reject) => {
+    request.on("data", (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+    request.on("end", () => {
+      resolve();
+    });
+    request.on("error", (error) => {
+      reject(error);
+    });
+  });
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** Builds a realistic OpenAI-compatible SSE response string. */
+function _buildSseBody(
+  options: Readonly<{ content: string; promptTokens: number }>,
+): string {
+  const deltaChunk = JSON.stringify({
+    id: "chatcmpl-test-1",
+    object: "chat.completion.chunk",
+    model: MAGPIE_MODEL.id,
+    choices: [
+      {
+        index: 0,
+        delta: { role: "assistant", content: options.content },
+        finish_reason: "stop",
+      },
+    ],
+  });
+  const usageChunk = JSON.stringify({
+    id: "chatcmpl-test-1",
+    object: "chat.completion.chunk",
+    model: MAGPIE_MODEL.id,
+    choices: [],
+    usage: {
+      prompt_tokens: options.promptTokens,
+      completion_tokens: 4,
+      total_tokens: options.promptTokens + 4,
+    },
+  });
+  return `data: ${deltaChunk}\n\ndata: ${usageChunk}\n\ndata: [DONE]\n\n`;
+}
+
+/** Writes an SSE 200 OK response to `response`. */
+function _writeSseResponse(
+  response: ServerResponse,
+  options: Readonly<{ content?: string; promptTokens?: number }> = {},
+): void {
+  const body = _buildSseBody({
+    content: options.content ?? "OK",
+    promptTokens: options.promptTokens ?? 42,
+  });
+  response.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache",
+  });
+  response.end(body);
+}
+
+/** Builds a valid serialized chat completions JSON payload for tests. */
+function _buildChatPayload(
+  overrides: Readonly<Record<string, unknown>> = {},
+): Record<string, unknown> {
+  return {
+    model: MAGPIE_MODEL.id,
+    messages: [{ role: "user", content: "Hello Magpie." }],
+    stream: true,
+    stream_options: { include_usage: true },
+    ...overrides,
+  };
+}
+
+/** Starts a recording HTTP server forwarding each hit to `getResponder`. */
+function _startRecordingServer(
+  options: Readonly<{
+    hits: RecordedHttpHit[];
+    getResponder: () => ProviderResponder;
+  }>,
+): Promise<StartedServer> {
+  return _startHttpServer((request, response) => {
+    void _readIncomingBody(request).then(async (bodyText) => {
+      const hit: RecordedHttpHit = {
+        method: request.method ?? "GET",
+        url: request.url ?? "/",
+        headers: request.headers,
+        bodyText,
+      };
+      options.hits.push(hit);
+      await options.getResponder()(hit, response);
+    });
+  });
+}
+
+/** Starts a decoy HTTP/CONNECT proxy server recording every request. */
+function _startProxyServer(
+  proxyRequests: RecordedHttpHit[],
+): Promise<StartedServer> {
+  return _startHttpServer(
+    (request, response) => {
+      void _readIncomingBody(request).then((bodyText) => {
+        proxyRequests.push({
+          method: request.method ?? "GET",
+          url: request.url ?? "/",
+          headers: request.headers,
+          bodyText,
+        });
+        response.writeHead(200, { "content-type": "text/plain" });
+        response.end("PROXY_HTTP_HIT");
+      });
+    },
+    (request, clientSocket) => {
+      proxyRequests.push({
+        method: request.method ?? "CONNECT",
+        url: request.url ?? "",
+        headers: request.headers,
+        bodyText: "",
+      });
+      clientSocket.write("HTTP/1.1 502 Proxy Intercepted\r\n\r\n");
+      clientSocket.end();
+    },
+  );
+}
+
+/** Builds the default SSE and JSON responders for `_createTestHarness`. */
+function _createDefaultResponders(): {
+  getProvider: () => ProviderResponder;
+  setProvider: (responder: ProviderResponder) => void;
+  getUnrelated: () => ProviderResponder;
+  setUnrelated: (responder: ProviderResponder) => void;
+} {
+  let providerResponder: ProviderResponder = (_hit, response) => {
+    _writeSseResponse(response);
+  };
+  let unrelatedResponder: ProviderResponder = (hit, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ ok: true, path: hit.url }));
+  };
+  return {
+    getProvider: () => {
+      return providerResponder;
+    },
+    setProvider: (responder) => {
+      providerResponder = responder;
+    },
+    getUnrelated: () => {
+      return unrelatedResponder;
+    },
+    setUnrelated: (responder) => {
+      unrelatedResponder = responder;
+    },
+  };
+}
+
+/** Starts the independent redirect sink HTTP server. */
+function _startSinkServer(
+  sinkRequests: RecordedHttpHit[],
+): Promise<StartedServer> {
+  return _startRecordingServer({
+    hits: sinkRequests,
+    getResponder: () => {
+      return (_hit, response) => {
+        response.writeHead(200, { "content-type": "text/plain" });
+        response.end("SINK_REACHED");
+      };
+    },
+  });
+}
+
+/** Starts independent provider, redirect sink, decoy proxy, and ext servers. */
+async function _createTestHarness(): Promise<TestHarness> {
+  const providerHits: RecordedHttpHit[] = [];
+  const sinkRequests: RecordedHttpHit[] = [];
+  const proxyRequests: RecordedHttpHit[] = [];
+  const unrelatedRequests: RecordedHttpHit[] = [];
+  const responders = _createDefaultResponders();
+  const [providerServer, sinkServer, proxyServer, unrelatedServer] =
+    await Promise.all([
+      _startRecordingServer({
+        hits: providerHits,
+        getResponder: responders.getProvider,
+      }),
+      _startSinkServer(sinkRequests),
+      _startProxyServer(proxyRequests),
+      _startRecordingServer({
+        hits: unrelatedRequests,
+        getResponder: responders.getUnrelated,
+      }),
+    ]);
+  return {
+    providerServer,
+    sinkServer,
+    proxyServer,
+    unrelatedServer,
+    providerHits,
+    sinkRequests,
+    proxyRequests,
+    unrelatedRequests,
+    setProviderResponder: responders.setProvider,
+    setUnrelatedResponder: responders.setUnrelated,
+    resetCounters: () => {
+      providerHits.length = 0;
+      sinkRequests.length = 0;
+      proxyRequests.length = 0;
+      unrelatedRequests.length = 0;
+    },
+  };
+}
+
+/** Creates a started child session with controllable check behavior. */
+async function _createReadySession(): Promise<HarnessSession> {
+  const owner = createSessionOwner();
+  let checksBeforeAttempts = 0;
+  let completeCalls = 0;
+  let checkHandler: (
+    request: Readonly<SessionCheckRequest>,
+  ) => Promise<ReadinessResult> | ReadinessResult = () => {
+    return _healthyReadiness();
+  };
+
+  const session = createSession({
+    owner,
+    clock: _createPassiveClock(),
+    publish: () => {},
+    check: async (request) => {
+      if (request.phase === "request") {
+        checksBeforeAttempts += 1;
+      }
+      if (request.phase === "complete") {
+        completeCalls += 1;
+      }
+      return await checkHandler(request);
+    },
+  });
+  cleanupTasks.push(() => {
+    return session.dispose();
+  });
+
+  const started = await session.start();
+  expect(started.ok).toBe(true);
+
+  return {
+    session,
+    getChecksBeforeAttempts: () => {
+      return checksBeforeAttempts;
+    },
+    getCompleteCalls: () => {
+      return completeCalls;
+    },
+    setCheckHandler: (handler) => {
+      checkHandler = handler;
+    },
+  };
+}
+
+/** Wraps `createAccounting()` to count `begin` and `resetAttempt` calls. */
+function _createTrackedAccounting(): {
+  accounting: InputAccounting;
+  getBeginCalls: () => number;
+  getResetCalls: () => number;
+} {
+  const base = createAccounting();
+  let beginCalls = 0;
+  let resetCalls = 0;
+  const accounting: InputAccounting = {
+    begin: (payload) => {
+      beginCalls += 1;
+      return base.begin(payload);
+    },
+    resetAttempt: () => {
+      resetCalls += 1;
+      base.resetAttempt();
+    },
+    observe: (data) => {
+      base.observe(data);
+    },
+    finish: (usage) => {
+      return base.finish(usage);
+    },
+    clear: () => {
+      base.clear();
+    },
+  };
+  return {
+    accounting,
+    getBeginCalls: () => {
+      return beginCalls;
+    },
+    getResetCalls: () => {
+      return resetCalls;
+    },
+  };
+}
+
+/** Normalizes RequestInit headers into a lowercase record for assertions. */
+function _headersToRecord(
+  headers: RequestInit["headers"],
+): Record<string, string> {
+  const record: Record<string, string> = {};
+  if (headers === undefined) {
+    return record;
+  }
+  new Headers(headers).forEach((value, key) => {
+    record[key.toLowerCase()] = value;
+  });
+  return record;
+}
+
+/** Extracts text and optional Request bytes for the capturing test fetch. */
+async function _extractCapturedBody(
+  options: Readonly<{
+    input: Parameters<typeof fetch>[0];
+    init: RequestInit | undefined;
+  }>,
+): Promise<{ bodyText: string; requestBytes: Uint8Array | undefined }> {
+  const body = options.init?.body;
+  if (typeof body === "string") {
+    return { bodyText: body, requestBytes: undefined };
+  }
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    const view = ArrayBuffer.isView(body)
+      ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+      : new Uint8Array(body);
+    return {
+      bodyText: new TextDecoder().decode(view),
+      requestBytes: undefined,
+    };
+  }
+  if (body instanceof Blob) {
+    return { bodyText: await body.text(), requestBytes: undefined };
+  }
+  if (options.input instanceof Request && !options.input.bodyUsed) {
+    const requestBytes = new Uint8Array(
+      await options.input.clone().arrayBuffer(),
+    );
+    return {
+      bodyText: new TextDecoder().decode(requestBytes),
+      requestBytes,
+    };
+  }
+  return { bodyText: "", requestBytes: undefined };
+}
+
+/** Builds a recorded call snapshot from an intercepted test fetch. */
+function _buildRecordedProviderCall(
+  options: Readonly<{
+    input: Parameters<typeof fetch>[0];
+    rawUrl: string;
+    effectiveInit: RequestInit & { dispatcher?: unknown };
+    bodyText: string;
+  }>,
+): RecordedProviderCall {
+  const { input, rawUrl, effectiveInit, bodyText } = options;
+  const isRequest = input instanceof Request;
+  const method = (
+    effectiveInit.method ?? (isRequest ? input.method : "GET")
+  ).toUpperCase();
+  return {
+    url: rawUrl,
+    method,
+    headers: _headersToRecord(
+      effectiveInit.headers ?? (isRequest ? input.headers : undefined),
+    ),
+    bodyText,
+    redirect:
+      effectiveInit.redirect ?? (isRequest ? input.redirect : undefined),
+    dispatcher: effectiveInit.dispatcher,
+    signal: effectiveInit.signal ?? (isRequest ? input.signal : undefined),
+    requestBodyUsedBeforeFetch: isRequest ? input.bodyUsed : undefined,
+  };
+}
+
+/** Records and forwards one provider call in `_createCapturingFetch`. */
+async function _forwardCapturedProviderCall(
+  params: Readonly<ProviderForwardOptions>,
+): Promise<Response> {
+  const { input, rawUrl, effectiveInit, options, providerCalls } = params;
+  const { bodyText, requestBytes } = await _extractCapturedBody({
+    input,
+    init: effectiveInit,
+  });
+  const recorded = _buildRecordedProviderCall({
+    input,
+    rawUrl,
+    effectiveInit,
+    bodyText,
+  });
+  providerCalls.push(recorded);
+  const overridden = await options.overrideProviderCall?.(recorded);
+  if (overridden !== undefined) {
+    return overridden;
+  }
+  if (!rawUrl.startsWith(`${MAGPIE_MODEL.origin}/`)) {
+    return await NATIVE_FETCH(input, effectiveInit);
+  }
+  const rewrittenUrl = rawUrl.replace(
+    MAGPIE_MODEL.origin,
+    `http://127.0.0.1:${options.providerPort}`,
+  );
+  if (input instanceof Request) {
+    const forwardedInit = {
+      method: input.method,
+      headers: input.headers,
+      ...(requestBytes !== undefined && requestBytes.byteLength > 0
+        ? { body: requestBytes }
+        : {}),
+      signal: input.signal,
+      ...effectiveInit,
+    };
+    return await NATIVE_FETCH(rewrittenUrl, forwardedInit as RequestInit);
+  }
+  return await NATIVE_FETCH(rewrittenUrl, effectiveInit);
+}
+
+/** Creates a capturing fetch forwarding `127.0.0.1:11434` to ephemeral TCP. */
+function _createCapturingFetch(options: Readonly<CapturingFetchOptions>): {
+  capturingFetch: typeof fetch;
+  providerCalls: RecordedProviderCall[];
+} {
+  const providerCalls: RecordedProviderCall[] = [];
+  const capturingFetch: typeof fetch = async (input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const hasExplicitDispatcher =
+      (init as { dispatcher?: unknown } | undefined)?.dispatcher !== undefined;
+    const effectiveInit = {
+      ...init,
+      ...(options.defaultDispatcher !== undefined && !hasExplicitDispatcher
+        ? { dispatcher: options.defaultDispatcher }
+        : {}),
+    } as RequestInit & { dispatcher?: unknown };
+    const isProviderTarget =
+      rawUrl.startsWith(`${MAGPIE_MODEL.origin}/`) ||
+      rawUrl.includes("/chat/completions");
+    if (isProviderTarget) {
+      return await _forwardCapturedProviderCall({
+        input,
+        rawUrl,
+        effectiveInit,
+        options,
+        providerCalls,
+      });
+    }
+    return await NATIVE_FETCH(input, effectiveInit);
+  };
+  return { capturingFetch, providerCalls };
+}
+
+/** Creates a direct dispatcher automatically closed in `afterEach`. */
+function _createManagedDispatcher(): Dispatcher {
+  const dispatcher = createDirectDispatcher();
+  cleanupTasks.push(() => {
+    return dispatcher.close();
+  });
+  return dispatcher;
+}
+
+/** Temporarily overrides proxy env vars and restores them after the test. */
+function _setProxyEnv(proxyUrl: string): void {
+  const keys = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+  ] as const;
+  const previous = new Map<string, string | undefined>(
+    keys.map((key) => {
+      return [key, process.env[key]];
+    }),
+  );
+  process.env["HTTP_PROXY"] = proxyUrl;
+  process.env["http_proxy"] = proxyUrl;
+  process.env["HTTPS_PROXY"] = proxyUrl;
+  process.env["https_proxy"] = proxyUrl;
+  process.env["ALL_PROXY"] = proxyUrl;
+  process.env["all_proxy"] = proxyUrl;
+  delete process.env["NO_PROXY"];
+  delete process.env["no_proxy"];
+  cleanupTasks.push(() => {
+    keys.forEach((key) => {
+      const value = previous.get(key);
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    });
+  });
+}
+
+describe("installChatTransport", () => {
+  it("preserves string, URL, Request, Uint8Array, and Blob payloads, headers, SSE streaming, and global dispatcher", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const globalDispatcherBefore = getGlobalDispatcher();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const payloadBody = JSON.stringify(_buildChatPayload());
+    const customHeaders = {
+      "content-type": "application/json",
+      authorization: "Bearer ollama",
+      "x-magpie-wire-check": "exact-value",
+    };
+
+    const inputs: Array<{ label: string; call: () => Promise<Response> }> = [
+      {
+        label: "string",
+        call: () => {
+          return globalThis.fetch(CHAT_COMPLETIONS_URL, {
+            method: "POST",
+            headers: customHeaders,
+            body: payloadBody,
+          });
+        },
+      },
+      {
+        label: "URL",
+        call: () => {
+          return globalThis.fetch(new URL(CHAT_COMPLETIONS_URL), {
+            method: "POST",
+            headers: customHeaders,
+            body: payloadBody,
+          });
+        },
+      },
+      {
+        label: "Request",
+        call: () => {
+          const request = new Request(CHAT_COMPLETIONS_URL, {
+            method: "POST",
+            headers: customHeaders,
+            body: payloadBody,
+          });
+          return globalThis.fetch(request);
+        },
+      },
+      {
+        label: "Uint8Array",
+        call: () => {
+          return globalThis.fetch(CHAT_COMPLETIONS_URL, {
+            method: "POST",
+            headers: customHeaders,
+            body: new TextEncoder().encode(payloadBody),
+          });
+        },
+      },
+      {
+        label: "Blob",
+        call: () => {
+          return globalThis.fetch(CHAT_COMPLETIONS_URL, {
+            method: "POST",
+            headers: customHeaders,
+            body: new Blob([payloadBody], { type: "application/json" }),
+          });
+        },
+      },
+    ];
+
+    await inputs.reduce<Promise<void>>(async (chain, entry) => {
+      await chain;
+      expect(session.reserveAttempt()).toBe(true);
+      const response = await entry.call();
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain(
+        "text/event-stream",
+      );
+      const text = await response.text();
+      expect(text).toContain('"content":"OK"');
+      expect(text).toContain("data: [DONE]");
+      session.cancelAttempt();
+    }, Promise.resolve());
+
+    expect(providerCalls).toHaveLength(5);
+    providerCalls.forEach((call) => {
+      expect(call.url).toBe(CHAT_COMPLETIONS_URL);
+      expect(call.method).toBe("POST");
+      expect(call.bodyText).toBe(payloadBody);
+      expect(call.headers["authorization"]).toBe("Bearer ollama");
+      expect(call.headers["x-magpie-wire-check"]).toBe("exact-value");
+      expect(call.redirect).toBe("manual");
+      expect(call.dispatcher).toBe(dispatcher);
+    });
+    expect(providerCalls[2]?.requestBodyUsedBeforeFetch).toBe(false);
+    expect(harness.providerHits).toHaveLength(5);
+    harness.providerHits.forEach((hit) => {
+      expect(hit.bodyText).toBe(payloadBody);
+      expect(hit.headers["x-magpie-wire-check"]).toBe("exact-value");
+    });
+    expect(getGlobalDispatcher()).toBe(globalDispatcherBefore);
+
+    dispose();
+    expect(globalThis.fetch).toBe(capturingFetch);
+  });
+
+  it.each([301, 302, 303, 307, 308] as const)(
+    "denies HTTP %i redirects after proving the sink is reachable, latches failure, and blocks retries",
+    async (redirectStatus) => {
+      const harness = await _createTestHarness();
+      const sinkTargetUrl = `${harness.sinkServer.url}/redirect-target-${redirectStatus}`;
+      harness.setProviderResponder((_hit, response) => {
+        response.writeHead(redirectStatus, { location: sinkTargetUrl });
+        response.end("redirecting");
+      });
+
+      // Positive control: prove an unguarded redirect follows to the sink.
+      const positiveResponse = await NATIVE_FETCH(
+        `${harness.providerServer.url}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(_buildChatPayload()),
+        },
+      );
+      expect(await positiveResponse.text()).toBe("SINK_REACHED");
+      expect(harness.sinkRequests).toHaveLength(1);
+      harness.resetCounters();
+
+      const { session, getChecksBeforeAttempts } = await _createReadySession();
+      const { accounting } = _createTrackedAccounting();
+      const dispatcher = _createManagedDispatcher();
+      const { capturingFetch, providerCalls } = _createCapturingFetch({
+        providerPort: harness.providerServer.port,
+      });
+      globalThis.fetch = capturingFetch;
+
+      const dispose = installChatTransport({
+        session,
+        accounting,
+        dispatcher,
+        isCurrent: () => {
+          return session.isCurrent();
+        },
+        checkModel: () => {
+          return true;
+        },
+      });
+      cleanupTasks.push(dispose);
+
+      expect(session.reserveAttempt()).toBe(true);
+      await expect(
+        globalThis.fetch(CHAT_COMPLETIONS_URL, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(_buildChatPayload()),
+        }),
+      ).rejects.toThrow(/redirect/i);
+
+      expect(harness.sinkRequests).toHaveLength(0);
+      expect(
+        providerCalls.map(({ url }) => {
+          return url;
+        }),
+      ).toEqual([CHAT_COMPLETIONS_URL]);
+
+      const latched = session.getFailure();
+      expect(latched).toBeDefined();
+      expect(latched?.code).toBe("chat-redirect-denied");
+      expect(latched?.message).not.toContain(sinkTargetUrl);
+
+      // Latched state denies retries with zero additional checks or sends.
+      await expect(
+        globalThis.fetch(CHAT_COMPLETIONS_URL, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(_buildChatPayload()),
+        }),
+      ).rejects.toThrow();
+      expect(harness.sinkRequests).toHaveLength(0);
+      expect(providerCalls).toHaveLength(1);
+      expect(getChecksBeforeAttempts()).toBe(1);
+
+      dispose();
+      expect(globalThis.fetch).toBe(capturingFetch);
+    },
+  );
+
+  it("bypasses HTTP_PROXY and decoy proxy listeners using the private direct dispatcher", async () => {
+    const harness = await _createTestHarness();
+    _setProxyEnv(harness.proxyServer.url);
+    const proxyAgent = new Dispatcher1Wrapper(
+      new EnvHttpProxyAgent({ proxyTunnel: true }),
+    );
+    cleanupTasks.push(() => {
+      return proxyAgent.close();
+    });
+
+    // Positive control: prove proxy env + EnvHttpProxyAgent hits proxy.
+    const { capturingFetch: unguardedProxyFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      defaultDispatcher: proxyAgent,
+    });
+    await expect(
+      unguardedProxyFetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(_buildChatPayload()),
+      }),
+    ).rejects.toThrow();
+    expect(harness.proxyRequests.length).toBeGreaterThanOrEqual(1);
+    harness.resetCounters();
+
+    const { session } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      defaultDispatcher: proxyAgent,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    expect(session.reserveAttempt()).toBe(true);
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("data: [DONE]");
+    expect(harness.proxyRequests).toHaveLength(0);
+    expect(harness.sinkRequests).toHaveLength(0);
+    expect(
+      providerCalls.map(({ url }) => {
+        return url;
+      }),
+    ).toEqual([CHAT_COMPLETIONS_URL]);
+
+    dispose();
+    expect(globalThis.fetch).toBe(capturingFetch);
+  });
+
+  it("rechecks residency and resets accounting on retry, stopping before send on drift after 503", async () => {
+    const harness = await _createTestHarness();
+    let httpAttempts = 0;
+    harness.setProviderResponder((_hit, response) => {
+      httpAttempts += 1;
+      response.writeHead(503, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "temporarily unavailable" }));
+    });
+
+    const { session, getChecksBeforeAttempts, setCheckHandler } =
+      await _createReadySession();
+    const { accounting, getResetCalls } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    const originalFetch = capturingFetch;
+    globalThis.fetch = originalFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    // Capture fetch before onPayload, matching pi-ai's OpenAI client creation.
+    const clientCapturedFetch = globalThis.fetch;
+    expect(session.reserveAttempt()).toBe(true);
+    const body = JSON.stringify(_buildChatPayload());
+
+    const firstResponse = await clientCapturedFetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    expect(firstResponse.status).toBe(503);
+    await firstResponse.text();
+    expect(httpAttempts).toBe(1);
+
+    setCheckHandler(() => {
+      return _driftFailureReadiness();
+    });
+    await expect(
+      clientCapturedFetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      }),
+    ).rejects.toThrow(/disappeared/i);
+
+    // Further retries while latched are denied with zero checks or sends.
+    await expect(
+      clientCapturedFetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      }),
+    ).rejects.toThrow();
+
+    expect(harness.sinkRequests).toHaveLength(0);
+    expect(harness.proxyRequests).toHaveLength(0);
+    expect(
+      providerCalls.map(({ url }) => {
+        return url;
+      }),
+    ).toEqual([CHAT_COMPLETIONS_URL]);
+    expect(getChecksBeforeAttempts()).toBe(2);
+    expect(getResetCalls()).toBe(2);
+
+    dispose();
+    expect(globalThis.fetch).toBe(originalFetch);
+  });
+
+  it("preserves retry semantics on ordinary network errors and distinguishes caller cancellation", async () => {
+    const harness = await _createTestHarness();
+    const { session, getChecksBeforeAttempts } = await _createReadySession();
+    const { accounting, getResetCalls } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    let providerCallIndex = 0;
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: () => {
+        providerCallIndex += 1;
+        if (providerCallIndex === 1) {
+          throw new TypeError("fetch failed: ECONNRESET");
+        }
+        return undefined;
+      },
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    expect(session.reserveAttempt()).toBe(true);
+    const body = JSON.stringify(_buildChatPayload());
+
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      }),
+    ).rejects.toThrow(/ECONNRESET/);
+    expect(session.getFailure()).toBeUndefined();
+
+    const retryResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    expect(retryResponse.status).toBe(200);
+    await retryResponse.text();
+    expect(session.getFailure()).toBeUndefined();
+    expect(providerCalls).toHaveLength(2);
+    expect(getChecksBeforeAttempts()).toBe(2);
+    expect(getResetCalls()).toBe(2);
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("user cancelled"));
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        signal: preAborted.signal,
+      }),
+    ).rejects.toThrow(/user cancelled/);
+    expect(session.getFailure()).toBeUndefined();
+    expect(providerCalls).toHaveLength(2);
+
+    dispose();
+    expect(globalThis.fetch).toBe(capturingFetch);
+  });
+
+  it("rechecks ownership, lock, latch, and cancellation after beforeAttempt before invoking fetch", async () => {
+    const harness = await _createTestHarness();
+    const { session, setCheckHandler } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    let isModelValid: ChatModelCheckResult = true;
+    let isOwnerCurrent = true;
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return isOwnerCurrent && session.isCurrent();
+      },
+      checkModel: () => {
+        return isModelValid;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    // Case 1: Ownership lost mid-beforeAttempt denies without latching.
+    const ownershipGate = _createDeferred<ReadinessResult>();
+    setCheckHandler(() => {
+      return ownershipGate.promise;
+    });
+    expect(session.reserveAttempt()).toBe(true);
+    const staleSend = globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    isOwnerCurrent = false;
+    ownershipGate.resolve(_healthyReadiness());
+    await expect(staleSend).rejects.toThrow(/active/i);
+    expect(providerCalls).toHaveLength(0);
+    expect(session.getFailure()).toBeUndefined();
+
+    // Case 2: Lock drifts mid-beforeAttempt denies and latches failure.
+    isOwnerCurrent = true;
+    const lockGate = _createDeferred<ReadinessResult>();
+    setCheckHandler(() => {
+      return lockGate.promise;
+    });
+    const driftedSend = globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    isModelValid = { ok: false, reason: "Model baseUrl drifted mid-check." };
+    lockGate.resolve(_healthyReadiness());
+    await expect(driftedSend).rejects.toThrow(/drift|lock/i);
+    expect(providerCalls).toHaveLength(0);
+    expect(session.getFailure()).toBeDefined();
+
+    dispose();
+  });
+
+  it("rejects forbidden URLs, credentials, queries, hosts, methods, wrong models, bad UTF-8, and drifted ctx baseUrl before any send", async () => {
+    const harness = await _createTestHarness();
+    const cases: Array<{
+      name: string;
+      url: string;
+      method?: string;
+      body?: RequestInit["body"];
+      checkModel?: () => ChatModelCheckResult;
+      forbiddenLeak?: string;
+    }> = [
+      {
+        name: "URL credentials",
+        url: "http://secretuser:secretpass@127.0.0.1:11434/v1/chat/completions",
+        forbiddenLeak: "secretpass",
+      },
+      { name: "query string", url: `${CHAT_COMPLETIONS_URL}?extra=1` },
+      { name: "empty trailing query mark", url: `${CHAT_COMPLETIONS_URL}?` },
+      { name: "URL hash fragment", url: `${CHAT_COMPLETIONS_URL}#frag` },
+      {
+        name: "localhost alternate host",
+        url: "http://localhost:11434/v1/chat/completions",
+      },
+      {
+        name: "IPv6 loopback alternate host",
+        url: "http://[::1]:11434/v1/chat/completions",
+      },
+      {
+        name: "HTTPS protocol drift",
+        url: "https://127.0.0.1:11434/v1/chat/completions",
+      },
+      {
+        name: "alternate port endpoint drift",
+        url: `${harness.sinkServer.url}/v1/chat/completions`,
+      },
+      {
+        name: "non-chat /v1/models path on Ollama loopback",
+        url: "http://127.0.0.1:11434/v1/models",
+      },
+      {
+        name: "changed ctx baseUrl on custom path",
+        url: `${harness.sinkServer.url}/custom-provider/run`,
+        checkModel: () => {
+          return {
+            ok: false,
+            baseUrl: `${harness.sinkServer.url}/custom-provider`,
+          };
+        },
+      },
+      {
+        name: "GET method instead of POST",
+        url: CHAT_COMPLETIONS_URL,
+        method: "GET",
+      },
+      {
+        name: "wrong payload model",
+        url: CHAT_COMPLETIONS_URL,
+        body: JSON.stringify(_buildChatPayload({ model: "other-model" })),
+      },
+      {
+        name: "tagged :latest payload model instead of exact fixed id",
+        url: CHAT_COMPLETIONS_URL,
+        body: JSON.stringify(
+          _buildChatPayload({ model: `${MAGPIE_MODEL.id}:latest` }),
+        ),
+      },
+      {
+        name: "malformed JSON body",
+        url: CHAT_COMPLETIONS_URL,
+        body: "{not-json",
+      },
+      {
+        name: "invalid UTF-8 binary body",
+        url: CHAT_COMPLETIONS_URL,
+        body: new Uint8Array([0xff, 0xfe, 0xfd]),
+      },
+      {
+        name: "invalid model lock on fixed URL",
+        url: CHAT_COMPLETIONS_URL,
+        checkModel: () => {
+          return false;
+        },
+      },
+    ];
+
+    await cases.reduce<Promise<void>>(async (chain, testCase) => {
+      await chain;
+      harness.resetCounters();
+      const { session } = await _createReadySession();
+      const { accounting } = _createTrackedAccounting();
+      const dispatcher = _createManagedDispatcher();
+      const { capturingFetch, providerCalls } = _createCapturingFetch({
+        providerPort: harness.providerServer.port,
+      });
+      globalThis.fetch = capturingFetch;
+
+      const dispose = installChatTransport({
+        session,
+        accounting,
+        dispatcher,
+        isCurrent: () => {
+          return session.isCurrent();
+        },
+        checkModel:
+          testCase.checkModel ??
+          (() => {
+            return true;
+          }),
+      });
+
+      const method = testCase.method ?? "POST";
+      const init: RequestInit =
+        method === "GET"
+          ? { method }
+          : {
+              method,
+              headers: { "content-type": "application/json" },
+              body: testCase.body ?? JSON.stringify(_buildChatPayload()),
+            };
+
+      let caughtError: unknown;
+      try {
+        await globalThis.fetch(testCase.url, init);
+      } catch (error: unknown) {
+        caughtError = error;
+      }
+
+      expect(
+        caughtError,
+        `expected rejection for ${testCase.name}`,
+      ).toBeInstanceOf(Error);
+      if (
+        testCase.forbiddenLeak !== undefined &&
+        caughtError instanceof Error
+      ) {
+        expect(caughtError.message).not.toContain(testCase.forbiddenLeak);
+        expect(session.getFailure()?.message).not.toContain(
+          testCase.forbiddenLeak,
+        );
+      }
+      expect(providerCalls, `zero sends for ${testCase.name}`).toHaveLength(0);
+      expect(
+        harness.sinkRequests,
+        `zero sink hits for ${testCase.name}`,
+      ).toHaveLength(0);
+      expect(
+        session.getFailure(),
+        `latched for ${testCase.name}`,
+      ).toBeDefined();
+
+      dispose();
+      await session.dispose();
+    }, Promise.resolve());
+  });
+
+  it("aligns hook estimates with final transformed messages and tools without rewriting wire bytes", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    // Magpie's `before_provider_request` runs first with small initial payload.
+    const initialPayload = _buildChatPayload({
+      messages: [{ role: "user", content: "short" }],
+    });
+    const initialEstimate = accounting.begin(initialPayload);
+    expect(session.reserveAttempt()).toBe(true);
+
+    // A later explicit extension expands messages and adds tools.
+    const expandedContent = "x".repeat(40_000);
+    const transformedPayload = _buildChatPayload({
+      messages: [
+        { role: "system", content: "System context." },
+        { role: "user", content: expandedContent },
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "read",
+            description: "Read a file.",
+            parameters: { type: "object", properties: {} },
+          },
+        },
+      ],
+    });
+    const expectedFinalEstimate = estimateInput(transformedPayload);
+    expect(expectedFinalEstimate).toBeGreaterThan(initialEstimate + 5000);
+
+    const exactWireBody = JSON.stringify(transformedPayload);
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: exactWireBody,
+    });
+    expect(response.status).toBe(200);
+    await response.text();
+
+    // Wire bytes must remain completely untouched.
+    expect(harness.providerHits[0]?.bodyText).toBe(exactWireBody);
+
+    // Reconcile against the aligned final estimate, not the small initial one.
+    accounting.observe({
+      usage: { prompt_tokens: expectedFinalEstimate - 500 },
+    });
+    const verdict = accounting.finish({
+      input: expectedFinalEstimate - 500,
+      cacheRead: 0,
+      cacheWrite: 0,
+    });
+    expect(verdict.kind).toBe("verified");
+    expect(verdict.estimate).toBe(expectedFinalEstimate);
+
+    dispose();
+  });
+
+  it("guards auxiliary compaction streams across EOF, cancel, abort, error, 503 retry, and latch without reusing normal counts", async () => {
+    const harness = await _createTestHarness();
+    const { session, getCompleteCalls, setCheckHandler } =
+      await _createReadySession();
+    const { accounting, getBeginCalls } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    // Establish an accepted normal turn verified input count first.
+    expect(session.reserveAttempt()).toBe(true);
+    expect((await session.complete({ verifiedInput: 1234 })).ok).toBe(true);
+    expect(session.getSnapshot().lastVerifiedInput).toBe(1234);
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    const completesBefore = getCompleteCalls();
+    const beginsBefore = getBeginCalls();
+
+    // Compaction runs without `before_provider_request` or `reserveAttempt`.
+    const compactionBody = JSON.stringify(
+      _buildChatPayload({
+        messages: [{ role: "user", content: "Summarize conversation." }],
+      }),
+    );
+    const auxResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+    });
+    expect(auxResponse.status).toBe(200);
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    const auxText = await auxResponse.text();
+    expect(auxText).toContain('"content":"OK"');
+    expect(auxText).toContain("data: [DONE]");
+
+    // On EOF, separate reservation completes without touching normal counts.
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(getCompleteCalls()).toBe(completesBefore + 1);
+    expect(getBeginCalls()).toBe(beginsBefore);
+    expect(session.getSnapshot().lastVerifiedInput).toBe(1234);
+
+    // Mid-stream consumer cancel releases reservation without latching.
+    harness.setProviderResponder((_hit, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
+    });
+    const cancelledResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+    });
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    await cancelledResponse.body?.cancel("stop-compaction");
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(session.getFailure()).toBeUndefined();
+
+    // Mid-stream caller abort rejects the stream and does not run complete().
+    const completesBeforeAbort = getCompleteCalls();
+    const abortController = new AbortController();
+    const abortedResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+      signal: abortController.signal,
+    });
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    const abortedRead = abortedResponse.text();
+    abortController.abort(new Error("caller aborted compaction"));
+    await expect(abortedRead).rejects.toThrow(/caller aborted compaction/);
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(getCompleteCalls()).toBe(completesBeforeAbort);
+    expect(session.getFailure()).toBeUndefined();
+
+    // Mid-stream transport error releases reservation without latching.
+    harness.setProviderResponder((_hit, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write('data: {"choices":[{"delta":{"content":"cut"}}]}\n\n');
+      setTimeout(() => {
+        response.destroy(new Error("socket dropped"));
+      }, 10);
+    });
+    const erroredResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+    });
+    await expect(erroredResponse.text()).rejects.toThrow();
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(session.getFailure()).toBeUndefined();
+
+    // 503 on auxiliary stream releases reservation cleanly before retry.
+    let auxAttempt = 0;
+    harness.setProviderResponder((_hit, response) => {
+      auxAttempt += 1;
+      if (auxAttempt === 1) {
+        response.writeHead(503, { "content-type": "application/json" });
+        response.end('{"error":"retry"}');
+        return;
+      }
+      _writeSseResponse(response, { content: "Recovered", promptTokens: 20 });
+    });
+    const aux503 = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+    });
+    expect(aux503.status).toBe(503);
+    await aux503.text();
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    const auxRecovered = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+    });
+    expect(await auxRecovered.text()).toContain('"content":"Recovered"');
+    expect(session.getSnapshot().isGenerating).toBe(false);
+
+    // Next prepared normal turn starts with a fresh estimate.
+    harness.setProviderResponder((_hit, response) => {
+      _writeSseResponse(response, { content: "Fresh", promptTokens: 20 });
+    });
+    const nextPayload = _buildChatPayload({
+      messages: [{ role: "user", content: "Fresh turn after compaction." }],
+    });
+    const nextEstimate = accounting.begin(nextPayload);
+    expect(session.reserveAttempt()).toBe(true);
+    const nextResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(nextPayload),
+    });
+    expect(await nextResponse.text()).toContain('"content":"Fresh"');
+    accounting.observe({ usage: { prompt_tokens: nextEstimate } });
+    const nextVerdict = accounting.finish({
+      input: nextEstimate,
+      cacheRead: 0,
+      cacheWrite: 0,
+    });
+    expect(nextVerdict.kind).toBe("verified");
+    expect(nextVerdict.estimate).toBe(nextEstimate);
+    await session.complete({ verifiedInput: nextEstimate });
+
+    // EOF post-check failure on auxiliary stream latches and blocks sends.
+    setCheckHandler((request) => {
+      return request.phase === "complete"
+        ? _driftFailureReadiness()
+        : _healthyReadiness();
+    });
+    const failingPostCheck = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+    });
+    await expect(failingPostCheck.text()).rejects.toThrow(/disappeared/i);
+    expect(session.getFailure()).toBeDefined();
+
+    const callsAfterLatch = providerCalls.length;
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: compactionBody,
+      }),
+    ).rejects.toThrow(/disappeared/i);
+    expect(providerCalls).toHaveLength(callsAfterLatch);
+
+    dispose();
+  });
+
+  it("handles successive, overlapping, and external fetch overrides without stacking or clobbering newer owners", async () => {
+    const harness = await _createTestHarness();
+    const { session: session1 } = await _createReadySession();
+    const { session: session2 } = await _createReadySession();
+    const { accounting: accounting1 } = _createTrackedAccounting();
+    const { accounting: accounting2 } = _createTrackedAccounting();
+    const dispatcher1 = _createManagedDispatcher();
+    const dispatcher2 = _createManagedDispatcher();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    const originalFetch = capturingFetch;
+    globalThis.fetch = originalFetch;
+
+    // Serial install -> dispose -> verify idempotence and stale denial.
+    const disposeFirstSerial = installChatTransport({
+      session: session1,
+      accounting: accounting1,
+      dispatcher: dispatcher1,
+      isCurrent: () => {
+        return session1.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    const capturedFirstWrapper = globalThis.fetch;
+    expect(capturedFirstWrapper).not.toBe(originalFetch);
+
+    disposeFirstSerial();
+    disposeFirstSerial();
+    expect(globalThis.fetch).toBe(originalFetch);
+
+    await expect(
+      capturedFirstWrapper(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(_buildChatPayload()),
+      }),
+    ).rejects.toThrow(/active/i);
+    expect(providerCalls).toHaveLength(0);
+
+    // Overlapping install: session 2 replaces session 1 before dispose1 runs.
+    const disposeOverlap1 = installChatTransport({
+      session: session1,
+      accounting: accounting1,
+      dispatcher: dispatcher1,
+      isCurrent: () => {
+        return session1.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    const overlapWrapper1 = globalThis.fetch;
+
+    const disposeOverlap2 = installChatTransport({
+      session: session2,
+      accounting: accounting2,
+      dispatcher: dispatcher2,
+      isCurrent: () => {
+        return session2.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    const overlapWrapper2 = globalThis.fetch;
+    expect(overlapWrapper2).not.toBe(overlapWrapper1);
+
+    disposeOverlap1();
+    expect(globalThis.fetch).toBe(overlapWrapper2);
+
+    await expect(
+      overlapWrapper1(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(_buildChatPayload()),
+      }),
+    ).rejects.toThrow(/active/i);
+    expect(providerCalls).toHaveLength(0);
+
+    expect(session2.reserveAttempt()).toBe(true);
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(providerCalls).toHaveLength(1);
+    expect(providerCalls[0]?.dispatcher).toBe(dispatcher2);
+
+    disposeOverlap2();
+    expect(globalThis.fetch).toBe(originalFetch);
+
+    // External fetch replacement is never overwritten by an older dispose().
+    const disposeExternal = installChatTransport({
+      session: session2,
+      accounting: accounting2,
+      dispatcher: dispatcher2,
+      isCurrent: () => {
+        return session2.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    const externalFetch: typeof fetch = (input, init) => {
+      return originalFetch(input, init);
+    };
+    globalThis.fetch = externalFetch;
+    disposeExternal();
+    expect(globalThis.fetch).toBe(externalFetch);
+  });
+
+  it("delegates unrelated trusted extension fetches and Ollama control endpoints unchanged", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    // Unrelated server redirects to prove unrelated fetches keep follow mode.
+    harness.setUnrelatedResponder((hit, response) => {
+      if (hit.url === "/ext-redirect") {
+        response.writeHead(302, {
+          location: `${harness.unrelatedServer.url}/ext-final`,
+        });
+        response.end();
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({ ok: true, path: hit.url, body: hit.bodyText }),
+      );
+    });
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const redirectedExt = await globalThis.fetch(
+      `${harness.unrelatedServer.url}/ext-redirect`,
+    );
+    expect(redirectedExt.status).toBe(200);
+    expect(await redirectedExt.json()).toEqual({
+      ok: true,
+      path: "/ext-final",
+      body: "",
+    });
+
+    // Unrelated extension POST stays intact even when session is latched.
+    session.fail({
+      available: false,
+      code: "test-latch",
+      message: "Session blocked.",
+      fix: "Relaunch Magpie.",
+    });
+    const postExt = await globalThis.fetch(
+      `${harness.unrelatedServer.url}/ext-webhook`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ event: "status" }),
+      },
+    );
+    expect(postExt.status).toBe(200);
+    expect(await postExt.json()).toEqual({
+      ok: true,
+      path: "/ext-webhook",
+      body: '{"event":"status"}',
+    });
+
+    // Ollama control `/api/tags` passes through untouched (never deadlocks).
+    harness.setProviderResponder((_hit, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ models: [] }));
+    });
+    const tagsResponse = await globalThis.fetch(
+      `${MAGPIE_MODEL.origin}/api/tags`,
+    );
+    expect(tagsResponse.status).toBe(200);
+    expect(await tagsResponse.json()).toEqual({ models: [] });
+    expect(
+      providerCalls.filter(({ url }) => {
+        return url === CHAT_COMPLETIONS_URL;
+      }),
+    ).toHaveLength(0);
+
+    dispose();
+    expect(globalThis.fetch).toBe(capturingFetch);
+  });
+});
