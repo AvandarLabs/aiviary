@@ -1,0 +1,1462 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  FIXED_NOW_MS,
+  FOREIGN_DIGEST_ALPHA,
+  OBSERVED_CONTEXT_LENGTH,
+  OBSERVED_INSTALLED_SIZE,
+  OBSERVED_MODEL_ID,
+  OBSERVED_PINNED_DIGEST,
+  SYNTHETIC_LOADED_SIZE,
+  createAcquireObservation,
+  createConfigurationObservation,
+  createInstalledObservation,
+  createObservedShowPayload,
+  createObservedTagsPayload,
+  createResidentsObservation,
+  createSyntheticAcquirePayload,
+  createSyntheticForeignResidentRow,
+  createSyntheticPsPayload,
+  createSyntheticResidentRow,
+} from "../__tests__/observations.ts";
+import { createOllama } from "../ollama/ollama.ts";
+import type { OllamaFetcher } from "../ollama/ollama.ts";
+import { READINESS_THRESHOLDS } from "../readiness/readiness.ts";
+import type {
+  ReadinessResult,
+  VerifiedResidentSnapshot,
+} from "../readiness/readiness.ts";
+import {
+  SESSION_IDLE_HEARTBEAT_MS,
+  createReadinessCheck,
+  createSession,
+  createSessionOwner,
+} from "./session.ts";
+import type {
+  ChildReadinessPhase,
+  SessionCheckRequest,
+  SessionClock,
+  SessionFailure,
+  SessionTimerHandle,
+} from "./session.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY, buildStatus } from "./status.ts";
+
+const GIB = 2 ** 30;
+const RENEWED_SIZE_BYTES = Math.round(22.5 * GIB);
+const INDEFINITE_EXPIRES_AT_ISO = "0001-01-01T00:00:00Z";
+
+type Deferred<TValue> = {
+  promise: Promise<TValue>;
+  resolve: (value: TValue) => void;
+  reject: (reason?: unknown) => void;
+};
+
+type FakeHttpRequest = {
+  method: string;
+  path: string;
+  body: string | undefined;
+};
+
+type FakeOllamaServerState = {
+  expiresAtMs: number;
+  residentSizeBytes: number;
+  foreignModels: Array<{ name: string; digest: string }>;
+  failAcquire: boolean;
+  failPs: boolean;
+  deferAcquire: boolean;
+  pendingAcquire: Deferred<Response> | undefined;
+  onAcquireStarted: (() => void) | undefined;
+};
+
+/** No-op callback for silent test observers and custom clocks. */
+function _noop(): void {}
+
+/** Returns the count of `POST /api/generate` requests recorded so far. */
+function _countGenerateRequests(requests: readonly FakeHttpRequest[]): number {
+  return requests.filter((entry) => {
+    return entry.path === "/api/generate";
+  }).length;
+}
+
+/** Creates an externally controllable deferred promise for tests. */
+function _createDeferred<TValue>(): Deferred<TValue> {
+  let resolve!: (value: TValue) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<TValue>((resolveFn, rejectFn) => {
+    resolve = resolveFn;
+    reject = rejectFn;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Flushes queued microtasks deterministically under fake timers. */
+async function _flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+/** Builds a valid verified resident snapshot for isolated session tests. */
+function _createVerifiedSnapshot(
+  overrides: Readonly<Partial<VerifiedResidentSnapshot>> = {},
+): VerifiedResidentSnapshot {
+  const checkedAtMs = overrides.checkedAtMs ?? FIXED_NOW_MS;
+  const expiresAtMs = overrides.expiresAtMs ?? checkedAtMs + 600_000;
+  const isIndefiniteLease =
+    overrides.isIndefiniteLease ??
+    expiresAtMs === READINESS_THRESHOLDS.indefiniteExpiresAtMs;
+  return {
+    name: `${OBSERVED_MODEL_ID}:latest`,
+    digest: OBSERVED_PINNED_DIGEST,
+    installedBytes: OBSERVED_INSTALLED_SIZE,
+    size: SYNTHETIC_LOADED_SIZE,
+    sizeVram: SYNTHETIC_LOADED_SIZE,
+    contextLength: OBSERVED_CONTEXT_LENGTH,
+    expiresAtMs,
+    isIndefiniteLease,
+    remainingMs: isIndefiniteLease ? undefined : expiresAtMs - checkedAtMs,
+    checkedAtMs,
+    foreignCount: 0,
+    foreignIdentities: [],
+    acquired: false,
+    hasLongerLease: false,
+    warnings: [],
+    runner: "mlx",
+    ...overrides,
+  };
+}
+
+/** Builds a healthy `ReadinessResult` for isolated session tests. */
+function _healthyResult(
+  overrides: Readonly<Partial<VerifiedResidentSnapshot>> = {},
+): ReadinessResult {
+  return { ok: true, value: _createVerifiedSnapshot(overrides) };
+}
+
+/** Builds a readiness failure result for isolated session tests. */
+function _failureResult(
+  overrides: Readonly<{
+    code?:
+      | "ollama-error"
+      | "absent-during-session"
+      | "expired-lease"
+      | "unsafe-mixed-renewal";
+    message?: string;
+    fix?: string;
+  }> = {},
+): ReadinessResult {
+  return {
+    ok: false,
+    code: overrides.code ?? "expired-lease",
+    failure: {
+      available: false,
+      message: overrides.message ?? "Resident lease expired.",
+      fix: overrides.fix ?? "Check `ollama ps`, then relaunch Magpie.",
+    },
+  };
+}
+
+/** Builds a JSON HTTP `Response` for fake Ollama transport tests. */
+function _jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/** Formats `expiresAtMs`, preserving Ollama's Go zero-time indefinite date. */
+function _formatExpiresAtIso(expiresAtMs: number): string {
+  if (expiresAtMs === READINESS_THRESHOLDS.indefiniteExpiresAtMs) {
+    return INDEFINITE_EXPIRES_AT_ISO;
+  }
+  return new Date(expiresAtMs).toISOString();
+}
+
+/** Builds a `GET /api/ps` payload from mutable fake Ollama server state. */
+function _buildPsPayloadFromState(
+  state: Readonly<FakeOllamaServerState>,
+): Record<string, unknown> {
+  const targetRow = createSyntheticResidentRow({
+    size: state.residentSizeBytes,
+    size_vram: state.residentSizeBytes,
+    expires_at: _formatExpiresAtIso(state.expiresAtMs),
+  });
+  const foreignRows = state.foreignModels.map((foreign) => {
+    return createSyntheticForeignResidentRow({
+      name: foreign.name,
+      digest: foreign.digest,
+      expiresAtMs: Date.now() + 600_000,
+    });
+  });
+  return createSyntheticPsPayload([targetRow, ...foreignRows]);
+}
+
+/** Handles `POST /api/generate` against mutable fake Ollama server state. */
+function _handleFakeGenerate(state: FakeOllamaServerState): Promise<Response> {
+  if (state.failAcquire) {
+    return Promise.resolve(_jsonResponse({ error: "load failed" }, 500));
+  }
+  if (state.deferAcquire) {
+    const deferred = _createDeferred<Response>();
+    state.pendingAcquire = deferred;
+    state.onAcquireStarted?.();
+    return deferred.promise;
+  }
+  state.expiresAtMs = Date.now() + 600_000;
+  return Promise.resolve(
+    _jsonResponse(
+      createSyntheticAcquirePayload({
+        created_at: new Date(Date.now()).toISOString(),
+      }),
+    ),
+  );
+}
+
+/** Creates a fake Ollama fetcher wired to fake-clock `Date.now`. */
+function _createFakeOllamaTransport(
+  initialState: Readonly<Partial<FakeOllamaServerState>> = {},
+): {
+  fetcher: OllamaFetcher;
+  requests: FakeHttpRequest[];
+  state: FakeOllamaServerState;
+} {
+  const requests: FakeHttpRequest[] = [];
+  const state: FakeOllamaServerState = {
+    expiresAtMs: Date.now() + 600_000,
+    residentSizeBytes: SYNTHETIC_LOADED_SIZE,
+    foreignModels: [],
+    failAcquire: false,
+    failPs: false,
+    deferAcquire: false,
+    pendingAcquire: undefined,
+    onAcquireStarted: undefined,
+    ...initialState,
+  };
+  const fetcher: OllamaFetcher = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input.toString());
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? init.body : undefined;
+    requests.push({ method, path: url.pathname, body });
+    if (url.pathname === "/api/tags") {
+      return _jsonResponse(createObservedTagsPayload());
+    }
+    if (url.pathname === "/api/show") {
+      return _jsonResponse(createObservedShowPayload());
+    }
+    if (url.pathname === "/api/ps") {
+      return state.failPs
+        ? _jsonResponse({ error: "ps failed" }, 500)
+        : _jsonResponse(_buildPsPayloadFromState(state));
+    }
+    if (url.pathname === "/api/generate") {
+      return await _handleFakeGenerate(state);
+    }
+    throw new Error(`Unexpected fake Ollama path: ${url.pathname}`);
+  };
+  return { fetcher, requests, state };
+}
+
+/** Creates a spy clock tracking `.unref()` calls via global timers. */
+function _createSpyClock(): {
+  clock: SessionClock;
+  unrefCount: () => number;
+  delays: number[];
+} {
+  let unrefCalls = 0;
+  const delays: number[] = [];
+  const clock: SessionClock = {
+    now: () => {
+      return Date.now();
+    },
+    setTimeout: (callback, delayMs) => {
+      delays.push(delayMs);
+      const rawHandle = globalThis.setTimeout(callback, delayMs);
+      const wrapped: SessionTimerHandle & {
+        raw: ReturnType<typeof setTimeout>;
+      } = {
+        raw: rawHandle,
+        unref: () => {
+          unrefCalls += 1;
+          rawHandle.unref?.();
+        },
+      };
+      return wrapped;
+    },
+    clearTimeout: (handle) => {
+      const wrapped = handle as SessionTimerHandle & {
+        raw?: ReturnType<typeof setTimeout>;
+      };
+      globalThis.clearTimeout(
+        wrapped.raw ?? (handle as ReturnType<typeof setTimeout>),
+      );
+    },
+  };
+  return {
+    clock,
+    unrefCount: () => {
+      return unrefCalls;
+    },
+    delays,
+  };
+}
+
+/** Wraps a deferred promise so `signal` rejects it immediately when aborted. */
+function _awaitDeferredWithAbort(options: {
+  deferred: Readonly<Deferred<ReadinessResult>>;
+  signal: AbortSignal;
+}): Promise<ReadinessResult> {
+  return new Promise<ReadinessResult>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(options.signal.reason);
+    };
+    options.signal.addEventListener("abort", onAbort, { once: true });
+    options.deferred.promise.then(
+      (result) => {
+        options.signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      },
+      (error: unknown) => {
+        options.signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+describe("buildStatus", () => {
+  it("formats the exact ready example with unknown input and one-decimal GiB", () => {
+    expect(MAGPIE_RUNTIME_STATUS_KEY).toBe("magpie-runtime");
+    expect(
+      buildStatus({
+        health: "ready",
+        activeContextWindow: 131_072,
+        loadedBytes: 22 * GIB,
+      }),
+    ).toBe("ready · ollama/inkling-2-mini-128k · ?/131072 · 22.0 GiB");
+  });
+
+  it("formats verified input, fractional GiB, and unknown resident fields", () => {
+    expect(
+      buildStatus({
+        health: "ready",
+        lastVerifiedInput: 4096,
+        activeContextWindow: 131_072,
+        loadedBytes: OBSERVED_INSTALLED_SIZE,
+      }),
+    ).toBe("ready · ollama/inkling-2-mini-128k · 4096/131072 · 18.8 GiB");
+    expect(buildStatus({ health: "waiting" })).toBe(
+      "waiting · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+    expect(buildStatus({ health: "blocked" })).toBe(
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+  });
+
+  it("falls back to unknown placeholders for invalid or non-positive numbers", () => {
+    expect(
+      buildStatus({
+        health: "ready",
+        lastVerifiedInput: 0,
+        activeContextWindow: -1,
+        loadedBytes: Number.NaN,
+      }),
+    ).toBe("ready · ollama/inkling-2-mini-128k · ?/? · ? GiB");
+  });
+});
+
+describe("createSession", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(FIXED_NOW_MS);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("starts blocked, schedules one unreferenced 2m timer, and covers full status transitions", async () => {
+    const owner = createSessionOwner();
+    const published: Array<string | undefined> = [];
+    const phases: ChildReadinessPhase[] = [];
+    const spyClock = _createSpyClock();
+    const startDeferred = _createDeferred<ReadinessResult>();
+    const idleDeferred = _createDeferred<ReadinessResult>();
+    const requestDeferred = _createDeferred<ReadinessResult>();
+    const completeDeferred = _createDeferred<ReadinessResult>();
+
+    const session = createSession({
+      owner,
+      clock: spyClock.clock,
+      publish: (status) => {
+        published.push(status);
+      },
+      check: (request) => {
+        phases.push(request.phase);
+        if (request.phase === "start") {
+          return startDeferred.promise;
+        }
+        if (request.phase === "idle") {
+          return idleDeferred.promise;
+        }
+        if (request.phase === "request") {
+          return requestDeferred.promise;
+        }
+        return completeDeferred.promise;
+      },
+    });
+
+    // New session starts blocked and denies sends before startup verification.
+    expect(session.isReady()).toBe(false);
+    expect(session.isBlocked()).toBe(true);
+    expect(session.reserveAttempt()).toBe(false);
+    expect(published).toEqual([
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    ]);
+    const prematureAttempt = await session.beforeAttempt();
+    expect(prematureAttempt.ok).toBe(false);
+    expect(phases).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Waiting during start verification.
+    const starting = session.start();
+    expect(published.at(-1)).toBe(
+      "waiting · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+    expect(phases).toEqual(["start"]);
+
+    // Ready after start succeeds, with one unreferenced 120000 ms timer.
+    startDeferred.resolve(_healthyResult());
+    const startResult = await starting;
+    expect(startResult.ok).toBe(true);
+    expect(session.isReady()).toBe(true);
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.0 GiB",
+    );
+    expect(vi.getTimerCount()).toBe(1);
+    expect(spyClock.delays).toEqual([SESSION_IDLE_HEARTBEAT_MS]);
+    expect(spyClock.unrefCount()).toBe(1);
+
+    // Renewed after 2m idle check updates loaded resident size.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(phases).toEqual(["start", "idle"]);
+    idleDeferred.resolve(
+      _healthyResult({
+        size: RENEWED_SIZE_BYTES,
+        sizeVram: RENEWED_SIZE_BYTES,
+        acquired: true,
+      }),
+    );
+    await _flushMicrotasks();
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.5 GiB",
+    );
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Request check transitions waiting -> ready, then complete accepts input.
+    const attempting = session.beforeAttempt();
+    expect(published.at(-1)).toBe(
+      "waiting · ollama/inkling-2-mini-128k · ?/131072 · 22.5 GiB",
+    );
+    requestDeferred.resolve(
+      _healthyResult({
+        size: RENEWED_SIZE_BYTES,
+        sizeVram: RENEWED_SIZE_BYTES,
+      }),
+    );
+    await attempting;
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.5 GiB",
+    );
+
+    const completing = session.complete({ verifiedInput: 4096 });
+    // Verified input must NOT appear before acceptance finishes.
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.5 GiB",
+    );
+    completeDeferred.resolve(
+      _healthyResult({
+        size: RENEWED_SIZE_BYTES,
+        sizeVram: RENEWED_SIZE_BYTES,
+      }),
+    );
+    await completing;
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · 4096/131072 · 22.5 GiB",
+    );
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Dispose removes outgoing footer and cancels timer.
+    await session.dispose();
+    expect(published).toEqual([
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+      "waiting · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.0 GiB",
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.5 GiB",
+      "waiting · ollama/inkling-2-mini-128k · ?/131072 · 22.5 GiB",
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.5 GiB",
+      "ready · ollama/inkling-2-mini-128k · 4096/131072 · 22.5 GiB",
+      undefined,
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("serializes idle renewal before generation, blocks heartbeats during long generation, and allows retry checks", async () => {
+    const owner = createSessionOwner();
+    const published: Array<string | undefined> = [];
+    const checkLog: ChildReadinessPhase[] = [];
+    const renewal = _createDeferred<ReadinessResult>();
+    const healthy = _healthyResult({ acquired: true });
+    let inFlightChecks = 0;
+    let maxInFlightChecks = 0;
+    let sent = 0;
+    let heartbeatDuringGeneration = 0;
+    let inGeneration = false;
+
+    const session = createSession({
+      owner,
+      publish: (status) => {
+        published.push(status);
+      },
+      check: async (request) => {
+        checkLog.push(request.phase);
+        if (request.phase === "idle" && inGeneration) {
+          heartbeatDuringGeneration += 1;
+        }
+        inFlightChecks += 1;
+        maxInFlightChecks = Math.max(maxInFlightChecks, inFlightChecks);
+        try {
+          if (request.phase === "idle") {
+            return await renewal.promise;
+          }
+          return healthy;
+        } finally {
+          inFlightChecks -= 1;
+        }
+      },
+    });
+
+    await session.start();
+    expect(vi.getTimerCount()).toBe(1);
+
+    // 2m idle tick opens renewal; hold it open while starting generation.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(inFlightChecks).toBe(1);
+
+    const sending = session.beforeAttempt().then((result) => {
+      if (result.ok) {
+        sent += 1;
+      }
+      return result;
+    });
+    expect(sent).toBe(0);
+    expect(inFlightChecks).toBe(1);
+    expect(checkLog).toEqual(["start", "idle"]);
+
+    renewal.resolve(healthy);
+    const sendResult = await sending;
+    expect(sendResult.ok).toBe(true);
+    expect(sent).toBe(1);
+    expect(maxInFlightChecks).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Long generation beyond idle period: zero heartbeats and retry ok.
+    inGeneration = true;
+    await vi.advanceTimersByTimeAsync(360_000);
+    expect(heartbeatDuringGeneration).toBe(0);
+    const retryResult = await session.beforeAttempt();
+    expect(retryResult.ok).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(heartbeatDuringGeneration).toBe(0);
+
+    inGeneration = false;
+    const completeResult = await session.complete({ verifiedInput: 8192 });
+    expect(completeResult.ok).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · 8192/131072 · 22.0 GiB",
+    );
+
+    await session.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(checkLog).toEqual([
+      "start",
+      "idle",
+      "request",
+      "request",
+      "complete",
+    ]);
+  });
+
+  it("skips a queued idle heartbeat when generation is reserved before heartbeat I/O", async () => {
+    const owner = createSessionOwner();
+    const checkLog: ChildReadinessPhase[] = [];
+    const scheduledCallbacks: Array<() => void> = [];
+    const customClock: SessionClock = {
+      now: () => {
+        return Date.now();
+      },
+      setTimeout: (callback) => {
+        scheduledCallbacks.push(callback);
+        return { unref: _noop };
+      },
+      clearTimeout: _noop,
+    };
+    const firstComplete = _createDeferred<ReadinessResult>();
+    const session = createSession({
+      owner,
+      clock: customClock,
+      publish: _noop,
+      check: (request) => {
+        checkLog.push(request.phase);
+        if (request.phase === "complete") {
+          return firstComplete.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    await session.start();
+    const idleCallback = scheduledCallbacks[0];
+    expect(idleCallback).toBeDefined();
+
+    // Queue a complete check, then simulate a timer callback behind it.
+    const completing = session.complete();
+    idleCallback?.();
+
+    // Reserve generation before the queued idle callback reaches I/O.
+    expect(session.reserveAttempt()).toBe(true);
+    firstComplete.resolve(_healthyResult());
+    await completing;
+    await _flushMicrotasks();
+
+    expect(checkLog).toEqual(["start", "complete"]);
+    await session.dispose();
+  });
+
+  it("preserves a new turn reservation when beforeAttempt queues behind prior complete", async () => {
+    const owner = createSessionOwner();
+    const completeDeferred = _createDeferred<ReadinessResult>();
+    const requestDeferred = _createDeferred<ReadinessResult>();
+    let requestCount = 0;
+
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        if (request.phase === "complete") {
+          return completeDeferred.promise;
+        }
+        if (request.phase === "request") {
+          requestCount += 1;
+          return requestCount === 2
+            ? requestDeferred.promise
+            : Promise.resolve(_healthyResult());
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    await session.start();
+    await session.beforeAttempt();
+    const finishingTurn1 = session.complete();
+    const startingTurn2 = session.beforeAttempt();
+
+    completeDeferred.resolve(_healthyResult());
+    await finishingTurn1;
+    // Turn 2's generation reservation must stay active after Turn 1 completes.
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    requestDeferred.resolve(_healthyResult());
+    await startingTurn2;
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await session.dispose();
+  });
+
+  it("renews before acceptance when long generation shortens lease to 5m via Task 3 readiness", async () => {
+    const owner = createSessionOwner();
+    const published: Array<string | undefined> = [];
+    const warnings: string[] = [];
+    const acquireStarted = _createDeferred<void>();
+    const transport = _createFakeOllamaTransport({
+      expiresAtMs: Date.now() + 600_000,
+    });
+    const ollama = createOllama({ fetcher: transport.fetcher });
+    let disposedCount = 0;
+
+    const session = createSession({
+      owner,
+      publish: (status) => {
+        published.push(status);
+      },
+      check: createReadinessCheck({
+        ollama,
+        now: () => {
+          return Date.now();
+        },
+        onWarning: (warning) => {
+          warnings.push(warning);
+        },
+      }),
+      onDispose: async () => {
+        disposedCount += 1;
+        await ollama.close();
+      },
+    });
+
+    const started = await session.start();
+    expect(started.ok).toBe(true);
+    expect(_countGenerateRequests(transport.requests)).toBe(0);
+
+    // Advance 2m -> remaining is 8m (<10m) so idle tick renews.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(_countGenerateRequests(transport.requests)).toBe(1);
+
+    // Begin generation and advance 6m without any idle heartbeat.
+    const beforeSend = await session.beforeAttempt();
+    expect(beforeSend.ok).toBe(true);
+    const requestCountBeforeLongGen = transport.requests.length;
+    await vi.advanceTimersByTimeAsync(360_000);
+    expect(transport.requests).toHaveLength(requestCountBeforeLongGen);
+
+    // Chat resets expiry to 5m; defer acquire so renewal precedes acceptance.
+    transport.state.expiresAtMs = Date.now() + 300_000;
+    transport.state.deferAcquire = true;
+    transport.state.onAcquireStarted = () => {
+      acquireStarted.resolve();
+    };
+    let accepted = false;
+    const completing = session
+      .complete({ verifiedInput: 5120 })
+      .then((result) => {
+        accepted = result.ok;
+        return result;
+      });
+    await acquireStarted.promise;
+    expect(accepted).toBe(false);
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.0 GiB",
+    );
+
+    transport.state.expiresAtMs = Date.now() + 600_000;
+    transport.state.pendingAcquire?.resolve(
+      _jsonResponse(
+        createSyntheticAcquirePayload({
+          created_at: new Date(Date.now()).toISOString(),
+        }),
+      ),
+    );
+    const completed = await completing;
+    expect(completed.ok).toBe(true);
+    expect(accepted).toBe(true);
+    expect(completed.ok && completed.resident.acquired).toBe(true);
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · 5120/131072 · 22.0 GiB",
+    );
+    expect(warnings).toEqual([]);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Natural shutdown sends zero release requests and closes adapter once.
+    const requestCountBeforeDispose = transport.requests.length;
+    await session.dispose();
+    await session.dispose();
+    expect(transport.requests).toHaveLength(requestCountBeforeDispose);
+    expect(disposedCount).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("blocks and leaves verified input unchanged when post-chat renewal fails", async () => {
+    const owner = createSessionOwner();
+    const published: Array<string | undefined> = [];
+    const failures: SessionFailure[] = [];
+    const transport = _createFakeOllamaTransport({
+      expiresAtMs: Date.now() + 600_000,
+    });
+    const ollama = createOllama({ fetcher: transport.fetcher });
+
+    const session = createSession({
+      owner,
+      publish: (status) => {
+        published.push(status);
+      },
+      onFailure: (failure) => {
+        failures.push(failure);
+      },
+      check: createReadinessCheck({
+        ollama,
+        now: () => {
+          return Date.now();
+        },
+      }),
+      onDispose: () => {
+        return ollama.close();
+      },
+    });
+
+    expect((await session.start()).ok).toBe(true);
+    expect((await session.beforeAttempt()).ok).toBe(true);
+    transport.state.expiresAtMs = Date.now() + 300_000;
+    transport.state.failAcquire = true;
+
+    const failedComplete = await session.complete({ verifiedInput: 6000 });
+    expect(failedComplete.ok).toBe(false);
+    expect(failures).toHaveLength(1);
+    expect(session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    expect(published.at(-1)).toBe(
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+    expect(vi.getTimerCount()).toBe(0);
+
+    await session.dispose();
+  });
+
+  it("preserves longer and indefinite pre-existing leases, reports chat shortening, and refuses unsafe mixed renewal", async () => {
+    const owner = createSessionOwner();
+    const warnings: string[] = [];
+    const failures: SessionFailure[] = [];
+    const published: Array<string | undefined> = [];
+    const transport = _createFakeOllamaTransport({
+      expiresAtMs: READINESS_THRESHOLDS.indefiniteExpiresAtMs,
+      foreignModels: [{ name: "gemma3:4b", digest: FOREIGN_DIGEST_ALPHA }],
+    });
+    const ollama = createOllama({ fetcher: transport.fetcher });
+
+    const session = createSession({
+      owner,
+      publish: (status) => {
+        published.push(status);
+      },
+      onFailure: (failure) => {
+        failures.push(failure);
+      },
+      check: createReadinessCheck({
+        ollama,
+        now: () => {
+          return Date.now();
+        },
+        onWarning: (warning) => {
+          warnings.push(warning);
+        },
+      }),
+      onDispose: () => {
+        return ollama.close();
+      },
+    });
+
+    // Mixed inventory with indefinite lease passes start/idle without acquire.
+    expect((await session.start()).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(_countGenerateRequests(transport.requests)).toBe(0);
+
+    // Solo target whose indefinite lease shortened to 5m warns and renews.
+    transport.state.foreignModels = [];
+    expect((await session.beforeAttempt()).ok).toBe(true);
+    transport.state.expiresAtMs = Date.now() + 300_000;
+    const completed = await session.complete({ verifiedInput: 2048 });
+    expect(completed.ok).toBe(true);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("shortened");
+    expect(_countGenerateRequests(transport.requests)).toBe(1);
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · 2048/131072 · 22.0 GiB",
+    );
+
+    // Mixed inventory under 10m remaining fails closed without calling acquire.
+    expect((await session.beforeAttempt()).ok).toBe(true);
+    transport.state.foreignModels = [
+      { name: "gemma3:4b", digest: FOREIGN_DIGEST_ALPHA },
+    ];
+    transport.state.expiresAtMs = Date.now() + 300_000;
+    const failedComplete = await session.complete({ verifiedInput: 9999 });
+    expect(failedComplete.ok).toBe(false);
+    expect(_countGenerateRequests(transport.requests)).toBe(1);
+    expect(failures).toHaveLength(1);
+    expect(published.at(-1)).toBe(
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+    expect(vi.getTimerCount()).toBe(0);
+
+    await session.dispose();
+  });
+
+  it("defensively forbids the launch phase in createReadinessCheck and never cold-loads in child sessions", async () => {
+    const acquireCalls: number[] = [];
+    const check = createReadinessCheck({
+      ollama: {
+        installed: () => {
+          return Promise.resolve({
+            ok: true,
+            value: createInstalledObservation(),
+          });
+        },
+        configuration: () => {
+          return Promise.resolve({
+            ok: true,
+            value: createConfigurationObservation(),
+          });
+        },
+        residents: () => {
+          return Promise.resolve({
+            ok: true,
+            value: createResidentsObservation({ target: undefined }),
+          });
+        },
+        acquire: () => {
+          acquireCalls.push(1);
+          return Promise.resolve({
+            ok: true,
+            value: createAcquireObservation(),
+          });
+        },
+      },
+      now: () => {
+        return Date.now();
+      },
+    });
+
+    const controller = new AbortController();
+    expect(() => {
+      return check({
+        phase: "launch" as unknown as ChildReadinessPhase,
+        signal: controller.signal,
+        previous: undefined,
+      });
+    }).toThrow(/launch/i);
+
+    const startResult = await check({
+      phase: "start",
+      signal: controller.signal,
+      previous: undefined,
+    });
+    expect(startResult.ok).toBe(false);
+    expect(!startResult.ok && startResult.code).toBe("absent-during-session");
+    expect(acquireCalls).toEqual([]);
+  });
+
+  it("handles cancellation during every await without latching failure or losing timers", async () => {
+    const owner = createSessionOwner();
+    const failures: SessionFailure[] = [];
+    const published: Array<string | undefined> = [];
+    const startDeferred = _createDeferred<ReadinessResult>();
+    const idleDeferred = _createDeferred<ReadinessResult>();
+    const requestDeferred = _createDeferred<ReadinessResult>();
+    const completeDeferred = _createDeferred<ReadinessResult>();
+    let startAttempts = 0;
+
+    const session = createSession({
+      owner,
+      publish: (status) => {
+        published.push(status);
+      },
+      onFailure: (failure) => {
+        failures.push(failure);
+      },
+      check: (request) => {
+        if (request.phase === "start") {
+          startAttempts += 1;
+          return startAttempts === 1
+            ? _awaitDeferredWithAbort({
+                deferred: startDeferred,
+                signal: request.signal,
+              })
+            : Promise.resolve(_healthyResult());
+        }
+        if (request.phase === "idle") {
+          return idleDeferred.promise;
+        }
+        if (request.phase === "request") {
+          return _awaitDeferredWithAbort({
+            deferred: requestDeferred,
+            signal: request.signal,
+          });
+        }
+        return _awaitDeferredWithAbort({
+          deferred: completeDeferred,
+          signal: request.signal,
+        });
+      },
+    });
+
+    // 1. Caller abort during start.
+    const startAbort = new AbortController();
+    const firstStart = session.start(startAbort.signal);
+    const startCancelError = new Error("caller aborted start");
+    startAbort.abort(startCancelError);
+    await expect(firstStart).rejects.toBe(startCancelError);
+    expect(session.isReady()).toBe(false);
+    expect(failures).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Succeed start on retry.
+    expect((await session.start()).ok).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // 2. Caller abort while beforeAttempt waits behind open idle renewal.
+    await vi.advanceTimersByTimeAsync(120_000);
+    const queuedAbort = new AbortController();
+    const queuedAttempt = session.beforeAttempt(queuedAbort.signal);
+    const queuedCancelError = new Error("caller aborted queued attempt");
+    queuedAbort.abort(queuedCancelError);
+    await expect(queuedAttempt).rejects.toBe(queuedCancelError);
+    expect(failures).toEqual([]);
+
+    // Renewal resolves cleanly and rearms exactly one idle timer.
+    idleDeferred.resolve(_healthyResult());
+    await _flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(1);
+
+    // 3. Caller abort during request check itself.
+    const requestAbort = new AbortController();
+    const activeAttempt = session.beforeAttempt(requestAbort.signal);
+    const requestCancelError = new Error("caller aborted request");
+    requestAbort.abort(requestCancelError);
+    await expect(activeAttempt).rejects.toBe(requestCancelError);
+    await _flushMicrotasks();
+    expect(failures).toEqual([]);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Idempotent cancelAttempt keeps exactly one timer.
+    session.cancelAttempt();
+    session.cancelAttempt();
+    expect(vi.getTimerCount()).toBe(1);
+
+    // 4. Caller abort during complete check leaves verified input unchanged.
+    expect(session.reserveAttempt()).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    const completeAbort = new AbortController();
+    const activeComplete = session.complete({
+      verifiedInput: 7777,
+      signal: completeAbort.signal,
+    });
+    const completeCancelError = new Error("caller aborted complete");
+    completeAbort.abort(completeCancelError);
+    await expect(activeComplete).rejects.toBe(completeCancelError);
+    await _flushMicrotasks();
+    expect(failures).toEqual([]);
+    expect(published.at(-1)).not.toContain("7777");
+    session.cancelAttempt();
+    expect(vi.getTimerCount()).toBe(1);
+
+    await session.dispose();
+  });
+
+  it("handles idle failure, retains unexpected rejections, and latches before releasing the queue", async () => {
+    const owner = createSessionOwner();
+    const failures: SessionFailure[] = [];
+    const published: Array<string | undefined> = [];
+    const checkLog: ChildReadinessPhase[] = [];
+
+    const session = createSession({
+      owner,
+      publish: (status) => {
+        published.push(status);
+      },
+      onFailure: (failure) => {
+        failures.push(failure);
+      },
+      check: (request) => {
+        checkLog.push(request.phase);
+        if (request.phase === "idle") {
+          return Promise.resolve(_failureResult({ code: "expired-lease" }));
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    await session.start();
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.0 GiB",
+    );
+
+    // Idle failure synchronously replaces ready with blocked and aborts.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(failures).toHaveLength(1);
+    expect(session.signal.aborted).toBe(true);
+    expect(session.isReady()).toBe(false);
+    expect(published.at(-1)).toBe(
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+    expect(vi.getTimerCount()).toBe(0);
+    expect((await session.beforeAttempt()).ok).toBe(false);
+    expect(checkLog).toEqual(["start", "idle"]);
+    await session.dispose();
+
+    // Unexpected rejection retains original error and latches before next op.
+    const owner2 = createSessionOwner();
+    const failures2: SessionFailure[] = [];
+    const checkLog2: ChildReadinessPhase[] = [];
+    const requestError = new Error("unexpected socket crash");
+    const deferredRequest = _createDeferred<ReadinessResult>();
+    const session2 = createSession({
+      owner: owner2,
+      publish: _noop,
+      onFailure: (failure) => {
+        failures2.push(failure);
+      },
+      check: (request) => {
+        checkLog2.push(request.phase);
+        if (request.phase === "request") {
+          return deferredRequest.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    await session2.start();
+    const firstAttempt = session2.beforeAttempt();
+    const queuedComplete = session2.complete();
+    deferredRequest.reject(requestError);
+
+    await expect(firstAttempt).rejects.toBe(requestError);
+    const queuedResult = await queuedComplete;
+    expect(queuedResult.ok).toBe(false);
+    expect(failures2).toHaveLength(1);
+    expect(failures2[0]?.cause).toBe(requestError);
+    expect(checkLog2).toEqual(["start", "request"]);
+    expect(vi.getTimerCount()).toBe(0);
+    await session2.dispose();
+  });
+
+  it("handles repeated startup serially and enforces single first failure on reentrant failures", async () => {
+    const owner = createSessionOwner();
+    const firstStartDeferred = _createDeferred<ReadinessResult>();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let calls = 0;
+
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: async () => {
+        calls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (calls === 1) {
+            return await firstStartDeferred.promise;
+          }
+          return _healthyResult();
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    const startOne = session.start();
+    const startTwo = session.start();
+    expect(inFlight).toBe(1);
+    firstStartDeferred.resolve(_healthyResult());
+    expect((await startOne).ok).toBe(true);
+    expect((await startTwo).ok).toBe(true);
+    expect(maxInFlight).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Sequential repeated start retains a single timer.
+    expect((await session.start()).ok).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    await session.dispose();
+
+    // Failing concurrent start blocks the second with zero extra I/O.
+    const failStartOwner = createSessionOwner();
+    const failStartDeferred = _createDeferred<ReadinessResult>();
+    const failStartFailures: SessionFailure[] = [];
+    let failStartCalls = 0;
+    const failStartSession = createSession({
+      owner: failStartOwner,
+      publish: _noop,
+      onFailure: (failure) => {
+        failStartFailures.push(failure);
+      },
+      check: () => {
+        failStartCalls += 1;
+        return failStartDeferred.promise;
+      },
+    });
+    const failingOne = failStartSession.start();
+    const failingTwo = failStartSession.start();
+    failStartDeferred.resolve(
+      _failureResult({ code: "absent-during-session" }),
+    );
+    expect((await failingOne).ok).toBe(false);
+    expect((await failingTwo).ok).toBe(false);
+    expect(failStartCalls).toBe(1);
+    expect(failStartFailures).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+    await failStartSession.dispose();
+
+    // Reentrant failure from publish/onFailure preserves only first failure.
+    const owner2 = createSessionOwner();
+    const reported: SessionFailure[] = [];
+    const statuses: Array<string | undefined> = [];
+    const firstFailure: SessionFailure = {
+      available: false,
+      code: "first-fault",
+      message: "First fault occurred.",
+      fix: "Relaunch Magpie.",
+    };
+    const secondFailure: SessionFailure = {
+      available: false,
+      code: "second-fault",
+      message: "Second fault occurred.",
+      fix: "Ignore.",
+    };
+    const thirdFailure: SessionFailure = {
+      available: false,
+      code: "third-fault",
+      message: "Third fault occurred.",
+      fix: "Ignore.",
+    };
+
+    const holder: { session: ReturnType<typeof createSession> | undefined } = {
+      session: undefined,
+    };
+    let reenteredPublish = false;
+    holder.session = createSession({
+      owner: owner2,
+      publish: (status) => {
+        statuses.push(status);
+        if (
+          status?.startsWith("blocked") &&
+          !reenteredPublish &&
+          holder.session !== undefined
+        ) {
+          reenteredPublish = true;
+          holder.session.fail(secondFailure);
+        }
+      },
+      onFailure: (failure) => {
+        reported.push(failure);
+        holder.session?.fail(thirdFailure);
+      },
+      check: () => {
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    await holder.session.start();
+    holder.session.fail(firstFailure);
+    expect(reported).toHaveLength(1);
+    expect(reported[0]?.code).toBe("first-fault");
+    expect(owner2.getFailure()?.code).toBe("first-fault");
+    expect(statuses.at(-1)).toBe(
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+    expect(vi.getTimerCount()).toBe(0);
+    await holder.session.dispose();
+  });
+
+  it("isolates two sessions in one process across clean replacement, interrupted shutdown, stale rejections, and latched failures", async () => {
+    const owner = createSessionOwner();
+    const published1: Array<string | undefined> = [];
+    const published2: Array<string | undefined> = [];
+    const failures: SessionFailure[] = [];
+    const staleIdleDeferred = _createDeferred<ReadinessResult>();
+    const abortSawCurrent: boolean[] = [];
+    let firstDisposed = 0;
+
+    const first = createSession({
+      owner,
+      publish: (status) => {
+        published1.push(status);
+      },
+      onFailure: (failure) => {
+        failures.push(failure);
+      },
+      onDispose: () => {
+        firstDisposed += 1;
+      },
+      check: (request) => {
+        if (request.phase === "idle") {
+          return staleIdleDeferred.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    first.signal.addEventListener("abort", () => {
+      abortSawCurrent.push(owner.isCurrent(first.identity));
+    });
+
+    await first.start();
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    // Replace without dispose (interrupted shutdown): clear owner before abort.
+    let secondPublishClosed = false;
+    const second = createSession({
+      owner,
+      publish: (status) => {
+        if (secondPublishClosed) {
+          throw new Error("Stale callback read an invalid pi context!");
+        }
+        published2.push(status);
+      },
+      onFailure: (failure) => {
+        failures.push(failure);
+      },
+      check: () => {
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    expect(first.identity).not.toBe(second.identity);
+    expect(owner.isCurrent(first.identity)).toBe(false);
+    expect(owner.isCurrent(second.identity)).toBe(true);
+    expect(abortSawCurrent).toEqual([false]);
+    expect(firstDisposed).toBe(1);
+
+    // Late rejection from first session must not latch or touch UI.
+    const publish1CountAfterReplacement = published1.length;
+    staleIdleDeferred.reject(new Error("stale socket failure"));
+    await _flushMicrotasks();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(failures).toEqual([]);
+    expect(published1).toHaveLength(publish1CountAfterReplacement);
+
+    // Late dispose/fail on replaced first session must not clear second footer.
+    first.fail({
+      available: false,
+      code: "stale-fail",
+      message: "Stale fail.",
+      fix: "Ignore.",
+    });
+    await first.dispose();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(published1).toHaveLength(publish1CountAfterReplacement);
+
+    // Second session runs cleanly and then latches a real failure.
+    expect((await second.start()).ok).toBe(true);
+    expect(published2.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · ?/131072 · 22.0 GiB",
+    );
+    const latchedFailure: SessionFailure = {
+      available: false,
+      code: "runtime-latch",
+      message: "Model residency lost.",
+      fix: "Check `ollama ps`, then relaunch Magpie.",
+    };
+    second.fail(latchedFailure);
+    expect(failures).toHaveLength(1);
+    expect(published2.at(-1)).toBe(
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+
+    // Clean dispose removes only outgoing footer, then simulate dead context.
+    await second.dispose();
+    expect(published2.at(-1)).toBeUndefined();
+    secondPublishClosed = true;
+
+    // Third session inherits latched failure across reload with zero HTTP.
+    const published3: Array<string | undefined> = [];
+    const thirdChecks: SessionCheckRequest[] = [];
+    const third = createSession({
+      owner,
+      publish: (status) => {
+        published3.push(status);
+      },
+      onFailure: (failure) => {
+        failures.push(failure);
+      },
+      check: (request) => {
+        thirdChecks.push(request);
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    expect(third.isReady()).toBe(false);
+    expect(third.getFailure()?.code).toBe("runtime-latch");
+    expect(published3).toEqual([
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    ]);
+    const thirdStart = await third.start();
+    expect(thirdStart.ok).toBe(false);
+    expect(!thirdStart.ok && thirdStart.failure.code).toBe("runtime-latch");
+    expect(thirdChecks).toEqual([]);
+    expect(failures).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await third.dispose();
+    expect(published3.at(-1)).toBeUndefined();
+  });
+
+  it("clears ownership before aborting pending work and suppresses stale resolutions across all phases", async () => {
+    const owner = createSessionOwner();
+    const published: Array<string | undefined> = [];
+    const abortSawCurrent: boolean[] = [];
+    const pendingStart = _createDeferred<ReadinessResult>();
+
+    const session1 = createSession({
+      owner,
+      publish: (status) => {
+        published.push(status);
+      },
+      check: (request) => {
+        request.signal.addEventListener(
+          "abort",
+          () => {
+            abortSawCurrent.push(owner.isCurrent(session1.identity));
+          },
+          { once: true },
+        );
+        return pendingStart.promise;
+      },
+    });
+
+    const starting = session1.start();
+    await session1.dispose();
+    await expect(starting).rejects.toThrow();
+    expect(abortSawCurrent).toEqual([false]);
+    expect(published.at(-1)).toBeUndefined();
+
+    // Resolving the stale pending promise later must not publish or arm timers.
+    const publishCountAfterDispose = published.length;
+    pendingStart.resolve(_healthyResult());
+    await _flushMicrotasks();
+    expect(published).toHaveLength(publishCountAfterDispose);
+    expect(owner.getFailure()).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Dispose during open beforeAttempt and open complete clears cleanly too.
+    const pendingRequest = _createDeferred<ReadinessResult>();
+    const pendingComplete = _createDeferred<ReadinessResult>();
+    const session2 = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        if (request.phase === "request") {
+          return pendingRequest.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    await session2.start();
+    const openAttempt = session2.beforeAttempt();
+    await session2.dispose();
+    await expect(openAttempt).rejects.toThrow();
+    pendingRequest.resolve(_healthyResult());
+    await _flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(0);
+
+    const session3 = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        if (request.phase === "complete") {
+          return pendingComplete.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    await session3.start();
+    await session3.beforeAttempt();
+    const openComplete = session3.complete({ verifiedInput: 1234 });
+    await session3.dispose();
+    await expect(openComplete).rejects.toThrow();
+    pendingComplete.resolve(_healthyResult());
+    await _flushMicrotasks();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

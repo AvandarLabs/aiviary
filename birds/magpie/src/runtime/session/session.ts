@@ -1,0 +1,1135 @@
+import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
+import { ensureReady } from "../readiness/readiness.ts";
+import type {
+  ReadinessOllamaAdapter,
+  ReadinessPhase,
+  ReadinessResult,
+  VerifiedResidentSnapshot,
+} from "../readiness/readiness.ts";
+import { buildStatus } from "./status.ts";
+import type { SessionStatusHealth } from "./status.ts";
+
+/** Fixed idle heartbeat interval (2 minutes) for child Magpie sessions. */
+export const SESSION_IDLE_HEARTBEAT_MS = 120_000 as const;
+
+/** Readiness phases permitted inside a child Magpie session (never launch). */
+export type ChildReadinessPhase = Exclude<ReadinessPhase, "launch">;
+
+/** Sanitized runtime failure latched across child session replacements. */
+export type SessionFailure = {
+  available: false;
+  message: string;
+  fix: string;
+  code?: string;
+  cause?: unknown;
+};
+
+/** Handle returned by `SessionClock.setTimeout` supporting unreferencing. */
+export type SessionTimerHandle = {
+  unref?: () => void;
+};
+
+/** Clock abstraction for wall-clock reads and unreferenced idle timeouts. */
+export type SessionClock = {
+  now: () => number;
+  setTimeout: (callback: () => void, delayMs: number) => SessionTimerHandle;
+  clearTimeout: (handle: SessionTimerHandle) => void;
+};
+
+/** Request arguments supplied to a child session's readiness checker. */
+export type SessionCheckRequest = {
+  phase: ChildReadinessPhase;
+  signal: AbortSignal;
+  previous: Readonly<VerifiedResidentSnapshot> | undefined;
+};
+
+/** Async readiness checker bound to a child session. */
+export type SessionCheck = (
+  request: Readonly<SessionCheckRequest>,
+) => Promise<ReadinessResult>;
+
+/** Discriminated outcome of a serialized child session verification step. */
+export type SessionCheckOutcome =
+  | { ok: true; resident: VerifiedResidentSnapshot }
+  | { ok: false; failure: SessionFailure };
+
+/** Options for mandatory post-chat verification and input acceptance. */
+export type CompleteAttemptOptions = {
+  /** Accepted verified input token count from input integrity checking. */
+  verifiedInput?: number;
+  /** Optional caller cancellation signal for the post-chat check. */
+  signal?: AbortSignal;
+};
+
+/** Point-in-time read-only view of a child session's runtime state. */
+export type SessionStateSnapshot = {
+  health: SessionStatusHealth;
+  resident: VerifiedResidentSnapshot | undefined;
+  lastVerifiedInput: number | undefined;
+  isGenerating: boolean;
+  isReady: boolean;
+  isDisposed: boolean;
+  failure: SessionFailure | undefined;
+};
+
+/** Process-scoped owner holding current session identity and first latch. */
+export type SessionOwner = {
+  /** Returns true when `identity` is the currently active session. */
+  isCurrent: (identity: object) => boolean;
+  /** Returns the currently active session identity, if any. */
+  getCurrent: () => object | undefined;
+  /** Returns the first latched child failure, if any. */
+  getFailure: () => SessionFailure | undefined;
+  /** Latches the first failure once without overwriting an earlier fault. */
+  latchFailure: (failure: Readonly<SessionFailure>) => {
+    latchedNow: boolean;
+    failure: SessionFailure;
+  };
+  /** Claims ownership for a new session, silently cleaning up any prior. */
+  claim: (options: { identity: object; onSuperseded: () => void }) => void;
+  /** Releases ownership only when `identity` is still current. */
+  release: (identity: object) => boolean;
+};
+
+/** Dependencies and callbacks for creating a child Magpie session. */
+export type CreateSessionOptions = {
+  /** Process-scoped owner holding current session identity and first latch. */
+  owner: SessionOwner;
+  /** Child-only readiness checker (never invokes `launch`). */
+  check: SessionCheck;
+  /** Optional wall-clock and timer provider (defaults to global timers). */
+  clock?: Readonly<SessionClock>;
+  /** Footer status publisher (`undefined` removes the outgoing footer). */
+  publish: (status: string | undefined) => void;
+  /** Optional callback invoked once when the first failure latches. */
+  onFailure?: (failure: Readonly<SessionFailure>) => void;
+  /** Optional cleanup hook invoked once on disposal or replacement. */
+  onDispose?: () => Promise<void> | void;
+};
+
+/** Dependencies for binding Task 3 `ensureReady` to a child session. */
+export type CreateReadinessCheckOptions = {
+  ollama: Readonly<ReadinessOllamaAdapter>;
+  now: () => number;
+  onWarning?: (message: string) => void;
+};
+
+/** Serialized lease coordinator and lifetime owner for one child session. */
+export type ChildSession = {
+  /** Fresh object identity distinguishing this session in its process. */
+  readonly identity: object;
+  /** Session abort signal cancelled on failure, disposal, or replacement. */
+  readonly signal: AbortSignal;
+  /** Returns true when this session still owns the process slot. */
+  isCurrent: () => boolean;
+  /** Returns true when current, verified ready, and not latched. */
+  isReady: () => boolean;
+  /** Returns true when generation must be blocked. */
+  isBlocked: () => boolean;
+  /** Returns the latched failure from the owner, if any. */
+  getFailure: () => SessionFailure | undefined;
+  /** Returns a point-in-time snapshot of the session's runtime state. */
+  getSnapshot: () => SessionStateSnapshot;
+  /** Formats the session's current status line. */
+  getStatus: () => string;
+  /** Runs child-only `start` verification after model selection. */
+  start: (signal?: AbortSignal) => Promise<SessionCheckOutcome>;
+  /** Synchronously reserves generation and cancels any idle timer. */
+  reserveAttempt: () => boolean;
+  /** Reserves generation, awaits prior work, and runs `request` check. */
+  beforeAttempt: (signal?: AbortSignal) => Promise<SessionCheckOutcome>;
+  /** Runs mandatory post-chat check/renewal and accepts verified input. */
+  complete: (
+    options?: Readonly<CompleteAttemptOptions>,
+  ) => Promise<SessionCheckOutcome>;
+  /** Releases an aborted or failed generation reservation. */
+  cancelAttempt: () => void;
+  /** Synchronously latches a failure if this session is still current. */
+  fail: (failure: Readonly<SessionFailure>) => SessionFailure | undefined;
+  /** Tears down ownership, timers, pending checks, and outgoing footer. */
+  dispose: () => Promise<void>;
+};
+
+type SessionRuntime = {
+  identity: object;
+  owner: SessionOwner;
+  check: SessionCheck;
+  clock: Readonly<SessionClock>;
+  publish: (status: string | undefined) => void;
+  onFailure: ((failure: Readonly<SessionFailure>) => void) | undefined;
+  onDispose: (() => Promise<void> | void) | undefined;
+  controller: AbortController;
+  tail: Promise<void>;
+  idleTimer: SessionTimerHandle | undefined;
+  lastResident: VerifiedResidentSnapshot | undefined;
+  lastVerifiedInput: number | undefined;
+  generationToken: object | undefined;
+  completingGenerationToken: object | undefined;
+  isReadyState: boolean;
+  isDisposed: boolean;
+  activeWaiters: number;
+  pendingOperations: number;
+  disposePromise: Promise<void> | undefined;
+};
+
+type SerializedOperationOptions = {
+  runtime: SessionRuntime;
+  phase: ChildReadinessPhase;
+  callerSignal: AbortSignal | undefined;
+  onEarlyAbort: () => void;
+  onSuccess: (resident: VerifiedResidentSnapshot) => void;
+  onFinally: () => void;
+};
+
+type ExecutePhaseCheckOptions = {
+  runtime: SessionRuntime;
+  phase: ChildReadinessPhase;
+  callerSignal: AbortSignal | undefined;
+  combinedSignal: AbortSignal;
+  stopRacing: () => void;
+  onSuccess: (resident: VerifiedResidentSnapshot) => void;
+};
+
+type RaceWithSignalOptions = {
+  runtime: SessionRuntime;
+  queuedPromise: Promise<SessionCheckOutcome>;
+  callerSignal: AbortSignal | undefined;
+  combinedSignal: AbortSignal;
+  onEarlyAbort: () => void;
+};
+
+type AbortResolutionOptions = {
+  runtime: Readonly<SessionRuntime>;
+  callerSignal: AbortSignal | undefined;
+  combinedSignal: AbortSignal;
+  onEarlyAbort: () => void;
+  resolve: (outcome: SessionCheckOutcome) => void;
+  reject: (reason?: unknown) => void;
+};
+
+const NOT_READY_FAILURE: Readonly<SessionFailure> = Object.freeze({
+  available: false,
+  code: "session-not-ready",
+  message: `Magpie session for ${MAGPIE_MODEL.id} is blocked until startup verification succeeds.`,
+  fix: "Wait for startup verification or relaunch Magpie.",
+});
+
+/** No-op callback used as a safe default or tail settler. */
+function _noop(): void {}
+
+/** Copies a failure object so callers and owners never share mutable state. */
+function _cloneFailure(failure: Readonly<SessionFailure>): SessionFailure {
+  const cloned: SessionFailure = {
+    available: false,
+    message: failure.message,
+    fix: failure.fix,
+  };
+  if (failure.code !== undefined) {
+    cloned.code = failure.code;
+  }
+  if (failure.cause !== undefined) {
+    cloned.cause = failure.cause;
+  }
+  return cloned;
+}
+
+/** Copies a verified resident snapshot so callers receive mutable data. */
+function _cloneResident(
+  resident: Readonly<VerifiedResidentSnapshot>,
+): VerifiedResidentSnapshot {
+  return {
+    ...resident,
+    foreignIdentities: resident.foreignIdentities.map((entry) => {
+      return { name: entry.name, digest: entry.digest };
+    }),
+    warnings: [...resident.warnings],
+  };
+}
+
+/** Normalizes an abort reason into an `Error` instance for propagation. */
+function _toAbortError(reason: unknown): Error {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const abortError = new Error("Magpie session operation aborted.", {
+    cause: reason,
+  });
+  abortError.name = "AbortError";
+  return abortError;
+}
+
+/** Creates an abort error describing a latched failure or session teardown. */
+function _createSessionAbortError(message: string): Error {
+  const error = new Error(message);
+  error.name = "AbortError";
+  return error;
+}
+
+/** Converts a failed Task 3 readiness result into a `SessionFailure`. */
+function _readinessFailureToSessionFailure(
+  result: Readonly<Extract<ReadinessResult, { ok: false }>>,
+): SessionFailure {
+  return _cloneFailure({
+    available: false,
+    code: result.code,
+    message: result.failure.message,
+    fix: result.failure.fix,
+    cause: result.cause,
+  });
+}
+
+/** Builds a sanitized failure for an unexpected check exception. */
+function _createUnexpectedCheckFailure(options: {
+  phase: ChildReadinessPhase;
+  cause: unknown;
+}): SessionFailure {
+  return {
+    available: false,
+    code: "session-check-error",
+    message: `Magpie runtime verification failed unexpectedly during the ${options.phase} check for ${MAGPIE_MODEL.id}.`,
+    fix: "Check `ollama ps`, verify local Ollama health, then relaunch Magpie.",
+    cause: options.cause,
+  };
+}
+
+/** Combines the session abort signal with an optional caller abort signal. */
+function _combineSignals(options: {
+  sessionSignal: AbortSignal;
+  callerSignal: AbortSignal | undefined;
+}): AbortSignal {
+  if (options.callerSignal === undefined) {
+    return options.sessionSignal;
+  }
+  return AbortSignal.any([options.sessionSignal, options.callerSignal]);
+}
+
+/** Returns true when `runtime` still owns the slot and is not disposed. */
+function _isCurrentAlive(runtime: Readonly<SessionRuntime>): boolean {
+  return !runtime.isDisposed && runtime.owner.isCurrent(runtime.identity);
+}
+
+/** Returns true when `runtime` is current, verified ready, and unlatched. */
+function _isSessionReady(runtime: Readonly<SessionRuntime>): boolean {
+  return (
+    _isCurrentAlive(runtime) &&
+    runtime.owner.getFailure() === undefined &&
+    runtime.isReadyState
+  );
+}
+
+/** Returns true when an idle heartbeat is permitted to run I/O. */
+function _canRunIdleHeartbeat(runtime: Readonly<SessionRuntime>): boolean {
+  return (
+    _isSessionReady(runtime) &&
+    !runtime.controller.signal.aborted &&
+    runtime.generationToken === undefined
+  );
+}
+
+/** Computes the current footer health label from session state. */
+function _resolveHealth(
+  runtime: Readonly<SessionRuntime>,
+): SessionStatusHealth {
+  if (runtime.owner.getFailure() !== undefined) {
+    return "blocked";
+  }
+  if (runtime.activeWaiters > 0) {
+    return "waiting";
+  }
+  return runtime.isReadyState ? "ready" : "blocked";
+}
+
+/** Formats the current footer status line from `runtime`. */
+function _formatCurrentStatus(runtime: Readonly<SessionRuntime>): string {
+  return buildStatus({
+    health: _resolveHealth(runtime),
+    lastVerifiedInput: runtime.lastVerifiedInput,
+    activeContextWindow: runtime.lastResident?.contextLength,
+    loadedBytes: runtime.lastResident?.size,
+  });
+}
+
+/** Publishes the formatted status only while `runtime` is current and alive. */
+function _publishCurrentStatus(runtime: Readonly<SessionRuntime>): void {
+  if (!_isCurrentAlive(runtime)) {
+    return;
+  }
+  runtime.publish(_formatCurrentStatus(runtime));
+}
+
+/** Cancels any armed idle heartbeat timer on `runtime`. */
+function _clearIdleTimer(runtime: SessionRuntime): void {
+  if (runtime.idleTimer === undefined) {
+    return;
+  }
+  const timer = runtime.idleTimer;
+  runtime.idleTimer = undefined;
+  runtime.clock.clearTimeout(timer);
+}
+
+/** Synchronizes the single unreferenced idle timer with session invariants. */
+function _syncIdleTimer(runtime: SessionRuntime): void {
+  if (!_canRunIdleHeartbeat(runtime) || runtime.pendingOperations > 0) {
+    _clearIdleTimer(runtime);
+    return;
+  }
+  if (runtime.idleTimer !== undefined) {
+    return;
+  }
+  const handle = runtime.clock.setTimeout(() => {
+    _onIdleTimerFired(runtime);
+  }, SESSION_IDLE_HEARTBEAT_MS);
+  handle.unref?.();
+  runtime.idleTimer = handle;
+}
+
+/** Synchronously latches a failure if `runtime` is still current and alive. */
+function _latchFailure(
+  runtime: SessionRuntime,
+  failure: Readonly<SessionFailure>,
+): SessionFailure | undefined {
+  if (!_isCurrentAlive(runtime)) {
+    return runtime.owner.getFailure();
+  }
+  const { latchedNow, failure: firstFailure } =
+    runtime.owner.latchFailure(failure);
+  if (!latchedNow) {
+    return firstFailure;
+  }
+  runtime.isReadyState = false;
+  runtime.generationToken = undefined;
+  runtime.completingGenerationToken = undefined;
+  runtime.lastResident = undefined;
+  runtime.lastVerifiedInput = undefined;
+  _clearIdleTimer(runtime);
+  _publishCurrentStatus(runtime);
+  if (!runtime.controller.signal.aborted) {
+    runtime.controller.abort(_createSessionAbortError(firstFailure.message));
+  }
+  runtime.onFailure?.(_cloneFailure(firstFailure));
+  return firstFailure;
+}
+
+/** Invokes `runtime.onDispose` at most once and memoizes its promise. */
+function _runDisposeHookOnce(runtime: SessionRuntime): Promise<void> {
+  if (runtime.disposePromise === undefined) {
+    try {
+      runtime.disposePromise = Promise.resolve(runtime.onDispose?.());
+    } catch (error: unknown) {
+      runtime.disposePromise = Promise.reject(error);
+    }
+  }
+  return runtime.disposePromise;
+}
+
+/** Clears local runtime state and aborts pending work during teardown. */
+function _teardownLocalState(runtime: SessionRuntime, reason: string): void {
+  runtime.isDisposed = true;
+  runtime.isReadyState = false;
+  runtime.generationToken = undefined;
+  runtime.completingGenerationToken = undefined;
+  runtime.lastResident = undefined;
+  runtime.lastVerifiedInput = undefined;
+  runtime.activeWaiters = 0;
+  _clearIdleTimer(runtime);
+  if (!runtime.controller.signal.aborted) {
+    runtime.controller.abort(_createSessionAbortError(reason));
+  }
+}
+
+/** Runs the queued idle heartbeat check after rechecking reservation state. */
+async function _runIdleHeartbeatCheck(runtime: SessionRuntime): Promise<void> {
+  if (!_canRunIdleHeartbeat(runtime)) {
+    return;
+  }
+  try {
+    const result = await runtime.check({
+      phase: "idle",
+      signal: runtime.controller.signal,
+      previous: runtime.lastResident,
+    });
+    if (!_isCurrentAlive(runtime) || runtime.owner.getFailure() !== undefined) {
+      return;
+    }
+    if (!result.ok) {
+      _latchFailure(runtime, _readinessFailureToSessionFailure(result));
+      return;
+    }
+    runtime.lastResident = result.value;
+    _publishCurrentStatus(runtime);
+  } catch (error: unknown) {
+    if (
+      _isCurrentAlive(runtime) &&
+      !runtime.controller.signal.aborted &&
+      runtime.owner.getFailure() === undefined
+    ) {
+      _latchFailure(
+        runtime,
+        _createUnexpectedCheckFailure({ phase: "idle", cause: error }),
+      );
+    }
+  }
+}
+
+/** Handles the single 2m idle timer firing by queueing a serialized check. */
+function _onIdleTimerFired(runtime: SessionRuntime): void {
+  runtime.idleTimer = undefined;
+  if (!_canRunIdleHeartbeat(runtime)) {
+    return;
+  }
+  const runIdle = async (): Promise<void> => {
+    try {
+      await _runIdleHeartbeatCheck(runtime);
+    } finally {
+      runtime.pendingOperations -= 1;
+      _syncIdleTimer(runtime);
+    }
+  };
+  const wasIdle = runtime.pendingOperations === 0;
+  runtime.pendingOperations += 1;
+  const idleTask = wasIdle ? runIdle() : runtime.tail.then(runIdle);
+  runtime.tail = idleTask.then(_noop, _noop);
+}
+
+/** Checks ownership, caller abort, and latch before or after an await. */
+function _checkOperationGate(options: {
+  runtime: Readonly<SessionRuntime>;
+  callerSignal: AbortSignal | undefined;
+}): { kind: "ok" } | { kind: "latched"; failure: SessionFailure } {
+  if (options.callerSignal?.aborted) {
+    throw _toAbortError(options.callerSignal.reason);
+  }
+  if (!_isCurrentAlive(options.runtime)) {
+    throw _toAbortError(options.runtime.controller.signal.reason);
+  }
+  const existingFailure = options.runtime.owner.getFailure();
+  if (existingFailure !== undefined) {
+    return { kind: "latched", failure: existingFailure };
+  }
+  if (options.runtime.controller.signal.aborted) {
+    throw _toAbortError(options.runtime.controller.signal.reason);
+  }
+  return { kind: "ok" };
+}
+
+/** Handles a thrown exception from `runtime.check`, latching if current. */
+function _handleCheckRejection(options: {
+  runtime: SessionRuntime;
+  phase: ChildReadinessPhase;
+  callerSignal: AbortSignal | undefined;
+  error: unknown;
+}): SessionCheckOutcome {
+  if (options.callerSignal?.aborted) {
+    throw _toAbortError(options.callerSignal.reason);
+  }
+  if (!_isCurrentAlive(options.runtime)) {
+    throw options.error;
+  }
+  const existingFailure = options.runtime.owner.getFailure();
+  if (existingFailure !== undefined) {
+    return { ok: false, failure: existingFailure };
+  }
+  if (options.runtime.controller.signal.aborted) {
+    throw _toAbortError(options.runtime.controller.signal.reason);
+  }
+  _latchFailure(
+    options.runtime,
+    _createUnexpectedCheckFailure({
+      phase: options.phase,
+      cause: options.error,
+    }),
+  );
+  throw options.error;
+}
+
+/** Runs one caller-driven phase check inside the serialized queue. */
+async function _executePhaseCheck(
+  options: Readonly<ExecutePhaseCheckOptions>,
+): Promise<SessionCheckOutcome> {
+  const preGate = _checkOperationGate(options);
+  if (preGate.kind === "latched") {
+    return { ok: false, failure: preGate.failure };
+  }
+  if (options.phase !== "start" && !options.runtime.isReadyState) {
+    return { ok: false, failure: _cloneFailure(NOT_READY_FAILURE) };
+  }
+  try {
+    const result = await options.runtime.check({
+      phase: options.phase,
+      signal: options.combinedSignal,
+      previous: options.runtime.lastResident,
+    });
+    const postGate = _checkOperationGate(options);
+    if (postGate.kind === "latched") {
+      return { ok: false, failure: postGate.failure };
+    }
+    if (!result.ok) {
+      options.stopRacing();
+      const failure = _readinessFailureToSessionFailure(result);
+      return {
+        ok: false,
+        failure: _latchFailure(options.runtime, failure) ?? failure,
+      };
+    }
+    options.onSuccess(result.value);
+    return { ok: true, resident: _cloneResident(result.value) };
+  } catch (error: unknown) {
+    options.stopRacing();
+    return _handleCheckRejection({
+      runtime: options.runtime,
+      phase: options.phase,
+      callerSignal: options.callerSignal,
+      error,
+    });
+  }
+}
+
+/** Resolves or rejects a raced caller promise when its abort signal fires. */
+function _settleFromAbort(options: Readonly<AbortResolutionOptions>): void {
+  options.onEarlyAbort();
+  if (options.callerSignal?.aborted) {
+    options.reject(_toAbortError(options.callerSignal.reason));
+    return;
+  }
+  if (!_isCurrentAlive(options.runtime)) {
+    options.reject(_toAbortError(options.runtime.controller.signal.reason));
+    return;
+  }
+  const latched = options.runtime.owner.getFailure();
+  if (latched !== undefined) {
+    options.resolve({ ok: false, failure: latched });
+    return;
+  }
+  options.reject(_toAbortError(options.combinedSignal.reason));
+}
+
+/** Races a queued check against cancellation so callers never hang on abort. */
+function _raceQueuedWithSignal(options: Readonly<RaceWithSignalOptions>): {
+  promise: Promise<SessionCheckOutcome>;
+  stopRacing: () => void;
+} {
+  let settled = false;
+  let detachAbort: () => void = _noop;
+  const finish = (apply: () => void): void => {
+    if (!settled) {
+      settled = true;
+      detachAbort();
+      apply();
+    }
+  };
+  const promise = new Promise<SessionCheckOutcome>((resolve, reject) => {
+    const onAbort = (): void => {
+      finish(() => {
+        _settleFromAbort({ ...options, resolve, reject });
+      });
+    };
+    detachAbort = () => {
+      options.combinedSignal.removeEventListener("abort", onAbort);
+    };
+    options.combinedSignal.addEventListener("abort", onAbort, { once: true });
+    options.queuedPromise.then(
+      (outcome) => {
+        finish(() => {
+          resolve(outcome);
+        });
+      },
+      (error: unknown) => {
+        finish(() => {
+          reject(error);
+        });
+      },
+    );
+  });
+  return { promise, stopRacing: detachAbort };
+}
+
+/** Appends a task to the serialized promise tail, starting now if idle. */
+function _scheduleOnTail<TResult>(
+  runtime: SessionRuntime,
+  task: () => Promise<TResult>,
+): Promise<TResult> {
+  const wasIdle = runtime.pendingOperations === 0;
+  runtime.pendingOperations += 1;
+  const queuedPromise = wasIdle ? task() : runtime.tail.then(task);
+  runtime.tail = queuedPromise.then(_noop, _noop);
+  return queuedPromise;
+}
+
+/** Enqueues a caller-driven verification operation on the serialized tail. */
+function _enqueueSerializedOperation(
+  options: Readonly<SerializedOperationOptions>,
+): Promise<SessionCheckOutcome> {
+  const { runtime, callerSignal } = options;
+  const combinedSignal = _combineSignals({
+    sessionSignal: runtime.controller.signal,
+    callerSignal,
+  });
+  let stopRacing: () => void = _noop;
+  const queuedPromise = _scheduleOnTail(runtime, async () => {
+    try {
+      return await _executePhaseCheck({
+        runtime,
+        phase: options.phase,
+        callerSignal,
+        combinedSignal,
+        stopRacing: () => {
+          stopRacing();
+        },
+        onSuccess: options.onSuccess,
+      });
+    } finally {
+      options.onFinally();
+      runtime.pendingOperations -= 1;
+      _syncIdleTimer(runtime);
+    }
+  });
+  const raced = _raceQueuedWithSignal({
+    runtime,
+    queuedPromise,
+    callerSignal,
+    combinedSignal,
+    onEarlyAbort: options.onEarlyAbort,
+  });
+  stopRacing = raced.stopRacing;
+  return raced.promise;
+}
+
+/** Tracks an active waiter on `runtime` and deduplicates status updates. */
+function _acquireWaiter(runtime: SessionRuntime): {
+  release: () => void;
+  publishOnce: (options?: Readonly<{ skipIfLatched?: boolean }>) => void;
+} {
+  let released = false;
+  let published = false;
+  runtime.activeWaiters += 1;
+  _publishCurrentStatus(runtime);
+  return {
+    release: () => {
+      if (!released) {
+        released = true;
+        runtime.activeWaiters = Math.max(0, runtime.activeWaiters - 1);
+      }
+    },
+    publishOnce: (options) => {
+      if (published) {
+        return;
+      }
+      if (
+        options?.skipIfLatched === true &&
+        runtime.owner.getFailure() !== undefined
+      ) {
+        return;
+      }
+      published = true;
+      _publishCurrentStatus(runtime);
+    },
+  };
+}
+
+/** Runs child-only `start` verification and arms the idle timer on success. */
+function _runStart(
+  runtime: SessionRuntime,
+  signal: AbortSignal | undefined,
+): Promise<SessionCheckOutcome> {
+  const preGate = _checkOperationGate({ runtime, callerSignal: signal });
+  if (preGate.kind === "latched") {
+    return Promise.resolve({ ok: false, failure: preGate.failure });
+  }
+  _clearIdleTimer(runtime);
+  const waiter = _acquireWaiter(runtime);
+  return _enqueueSerializedOperation({
+    runtime,
+    phase: "start",
+    callerSignal: signal,
+    onEarlyAbort: () => {
+      waiter.release();
+      waiter.publishOnce({ skipIfLatched: true });
+    },
+    onSuccess: (resident) => {
+      runtime.lastResident = resident;
+      runtime.isReadyState = true;
+      waiter.release();
+      waiter.publishOnce();
+    },
+    onFinally: () => {
+      waiter.release();
+      waiter.publishOnce({ skipIfLatched: true });
+    },
+  });
+}
+
+/** Allocates a fresh generation token when idle or superseding a complete. */
+function _needsFreshGenerationToken(
+  runtime: Readonly<SessionRuntime>,
+): boolean {
+  return (
+    runtime.generationToken === undefined ||
+    (runtime.completingGenerationToken !== undefined &&
+      runtime.generationToken === runtime.completingGenerationToken)
+  );
+}
+
+/** Reserves generation synchronously, awaits prior work, and checks request. */
+function _runBeforeAttempt(
+  runtime: SessionRuntime,
+  signal: AbortSignal | undefined,
+): Promise<SessionCheckOutcome> {
+  const preGate = _checkOperationGate({ runtime, callerSignal: signal });
+  if (preGate.kind === "latched") {
+    return Promise.resolve({ ok: false, failure: preGate.failure });
+  }
+  if (!runtime.isReadyState) {
+    return Promise.resolve({
+      ok: false,
+      failure: _cloneFailure(NOT_READY_FAILURE),
+    });
+  }
+  const ownedToken = _needsFreshGenerationToken(runtime) ? {} : undefined;
+  if (ownedToken !== undefined) {
+    runtime.generationToken = ownedToken;
+  }
+  _clearIdleTimer(runtime);
+  const waiter = _acquireWaiter(runtime);
+  return _enqueueSerializedOperation({
+    runtime,
+    phase: "request",
+    callerSignal: signal,
+    onEarlyAbort: () => {
+      waiter.release();
+      if (ownedToken !== undefined && runtime.generationToken === ownedToken) {
+        runtime.generationToken = undefined;
+      }
+      waiter.publishOnce({ skipIfLatched: true });
+    },
+    onSuccess: (resident) => {
+      runtime.lastResident = resident;
+      waiter.release();
+      waiter.publishOnce();
+    },
+    onFinally: () => {
+      waiter.release();
+      waiter.publishOnce({ skipIfLatched: true });
+    },
+  });
+}
+
+/** Commits verified resident, accepted input count, and reservation release. */
+function _applyCompletedAttempt(options: {
+  runtime: SessionRuntime;
+  resident: VerifiedResidentSnapshot;
+  verifiedInput: number | undefined;
+  completingToken: object | undefined;
+}): void {
+  const { runtime, resident, verifiedInput, completingToken } = options;
+  runtime.lastResident = resident;
+  if (
+    verifiedInput !== undefined &&
+    Number.isSafeInteger(verifiedInput) &&
+    verifiedInput > 0
+  ) {
+    runtime.lastVerifiedInput = verifiedInput;
+  }
+  if (runtime.generationToken === completingToken) {
+    runtime.generationToken = undefined;
+  }
+  _publishCurrentStatus(runtime);
+}
+
+/** Runs mandatory post-chat check/renewal and accepts verified input. */
+function _runComplete(
+  runtime: SessionRuntime,
+  options: Readonly<CompleteAttemptOptions> | undefined,
+): Promise<SessionCheckOutcome> {
+  const callerSignal = options?.signal;
+  const preGate = _checkOperationGate({ runtime, callerSignal });
+  if (preGate.kind === "latched") {
+    return Promise.resolve({ ok: false, failure: preGate.failure });
+  }
+  if (!runtime.isReadyState) {
+    return Promise.resolve({
+      ok: false,
+      failure: _cloneFailure(NOT_READY_FAILURE),
+    });
+  }
+  const completingToken = runtime.generationToken;
+  runtime.completingGenerationToken = completingToken;
+  const verifiedInput = options?.verifiedInput;
+  _clearIdleTimer(runtime);
+  return _enqueueSerializedOperation({
+    runtime,
+    phase: "complete",
+    callerSignal,
+    onEarlyAbort: _noop,
+    onSuccess: (resident) => {
+      _applyCompletedAttempt({
+        runtime,
+        resident,
+        verifiedInput,
+        completingToken,
+      });
+    },
+    onFinally: () => {
+      if (runtime.completingGenerationToken === completingToken) {
+        runtime.completingGenerationToken = undefined;
+      }
+    },
+  });
+}
+
+/** Synchronously reserves generation and cancels any armed idle timer. */
+function _reserveAttempt(runtime: SessionRuntime): boolean {
+  if (!_isSessionReady(runtime)) {
+    return false;
+  }
+  if (_needsFreshGenerationToken(runtime)) {
+    runtime.generationToken = {};
+  }
+  _clearIdleTimer(runtime);
+  return true;
+}
+
+/** Releases an active generation reservation and syncs status and timer. */
+function _cancelAttempt(runtime: SessionRuntime): void {
+  if (!_isCurrentAlive(runtime)) {
+    return;
+  }
+  const hadReservation = runtime.generationToken !== undefined;
+  runtime.generationToken = undefined;
+  runtime.completingGenerationToken = undefined;
+  if (hadReservation && runtime.owner.getFailure() === undefined) {
+    _publishCurrentStatus(runtime);
+  }
+  _syncIdleTimer(runtime);
+}
+
+/** Disposes `runtime`, releasing ownership before aborting and clearing UI. */
+function _disposeRuntime(runtime: SessionRuntime): Promise<void> {
+  const wasCurrent = runtime.owner.release(runtime.identity);
+  _teardownLocalState(runtime, "Magpie session disposed.");
+  if (wasCurrent) {
+    runtime.publish(undefined);
+  }
+  return _runDisposeHookOnce(runtime);
+}
+
+/** Creates the default global-timer clock supporting fake timers and unref. */
+export function createDefaultSessionClock(): SessionClock {
+  return {
+    now: () => {
+      return Date.now();
+    },
+    setTimeout: (callback, delayMs) => {
+      const handle = globalThis.setTimeout(callback, delayMs);
+      handle.unref?.();
+      return handle;
+    },
+    clearTimeout: (handle) => {
+      globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>);
+    },
+  };
+}
+
+/**
+ * Creates a process-scoped owner tracking only the current child session
+ * identity and the first latched runtime failure across replacements.
+ */
+export function createSessionOwner(): SessionOwner {
+  let currentIdentity: object | undefined;
+  let currentCancel: (() => void) | undefined;
+  let firstFailure: SessionFailure | undefined;
+
+  return {
+    isCurrent: (identity) => {
+      return currentIdentity === identity;
+    },
+    getCurrent: () => {
+      return currentIdentity;
+    },
+    getFailure: () => {
+      return firstFailure === undefined
+        ? undefined
+        : _cloneFailure(firstFailure);
+    },
+    latchFailure: (failure) => {
+      if (firstFailure !== undefined) {
+        return { latchedNow: false, failure: _cloneFailure(firstFailure) };
+      }
+      firstFailure = _cloneFailure(failure);
+      return { latchedNow: true, failure: _cloneFailure(firstFailure) };
+    },
+    claim: (options) => {
+      const priorCancel = currentCancel;
+      currentIdentity = options.identity;
+      currentCancel = options.onSuperseded;
+      if (priorCancel !== undefined) {
+        priorCancel();
+      }
+    },
+    release: (identity) => {
+      if (currentIdentity !== identity) {
+        return false;
+      }
+      currentIdentity = undefined;
+      currentCancel = undefined;
+      return true;
+    },
+  };
+}
+
+/**
+ * Creates a child-only readiness checker backed by Task 3's `ensureReady`.
+ *
+ * Rejects `"launch"` defensively at runtime as well as in the type system,
+ * omits available memory reads, and leaves adapter closure to the owner.
+ */
+export function createReadinessCheck(
+  options: Readonly<CreateReadinessCheckOptions>,
+): SessionCheck {
+  return (request) => {
+    if ((request.phase as string) === "launch") {
+      throw new Error("Child session checks cannot run the launch phase.");
+    }
+    return ensureReady({
+      phase: request.phase,
+      signal: request.signal,
+      previous: request.previous,
+      dependencies: {
+        ollama: options.ollama,
+        now: options.now,
+        onWarning: options.onWarning,
+      },
+    });
+  };
+}
+
+/** Builds a mutable point-in-time state snapshot for `session.getSnapshot`. */
+function _buildStateSnapshot(
+  runtime: Readonly<SessionRuntime>,
+): SessionStateSnapshot {
+  const failure = runtime.owner.getFailure();
+  return {
+    health: _resolveHealth(runtime),
+    resident:
+      runtime.lastResident === undefined
+        ? undefined
+        : _cloneResident(runtime.lastResident),
+    lastVerifiedInput: runtime.lastVerifiedInput,
+    isGenerating: runtime.generationToken !== undefined,
+    isReady: _isSessionReady(runtime),
+    isDisposed: runtime.isDisposed,
+    failure,
+  };
+}
+
+/** Builds the read-only query methods of a `ChildSession`. */
+function _createSessionQueries(
+  runtime: Readonly<SessionRuntime>,
+): Pick<
+  ChildSession,
+  | "identity"
+  | "signal"
+  | "isCurrent"
+  | "isReady"
+  | "isBlocked"
+  | "getFailure"
+  | "getSnapshot"
+  | "getStatus"
+> {
+  return {
+    identity: runtime.identity,
+    signal: runtime.controller.signal,
+    isCurrent: () => {
+      return _isCurrentAlive(runtime);
+    },
+    isReady: () => {
+      return _isSessionReady(runtime);
+    },
+    isBlocked: () => {
+      return !_isSessionReady(runtime);
+    },
+    getFailure: () => {
+      return runtime.owner.getFailure();
+    },
+    getSnapshot: () => {
+      return _buildStateSnapshot(runtime);
+    },
+    getStatus: () => {
+      return _formatCurrentStatus(runtime);
+    },
+  };
+}
+
+/** Builds the public `ChildSession` facade bound to `runtime`. */
+function _createSessionFacade(runtime: SessionRuntime): ChildSession {
+  return {
+    ..._createSessionQueries(runtime),
+    start: (signal) => {
+      return _runStart(runtime, signal);
+    },
+    reserveAttempt: () => {
+      return _reserveAttempt(runtime);
+    },
+    beforeAttempt: (signal) => {
+      return _runBeforeAttempt(runtime, signal);
+    },
+    complete: (options) => {
+      return _runComplete(runtime, options);
+    },
+    cancelAttempt: () => {
+      _cancelAttempt(runtime);
+    },
+    fail: (failure) => {
+      return _latchFailure(runtime, failure);
+    },
+    dispose: () => {
+      return _disposeRuntime(runtime);
+    },
+  };
+}
+
+/**
+ * Creates a serialized child session coordinator owning one `AbortController`,
+ * promise tail, unreferenced 2m idle timer, generation reservation, last
+ * verified resident, and last verified input count.
+ */
+export function createSession(
+  options: Readonly<CreateSessionOptions>,
+): ChildSession {
+  const runtime: SessionRuntime = {
+    identity: {},
+    owner: options.owner,
+    check: options.check,
+    clock: options.clock ?? createDefaultSessionClock(),
+    publish: options.publish,
+    onFailure: options.onFailure,
+    onDispose: options.onDispose,
+    controller: new AbortController(),
+    tail: Promise.resolve(),
+    idleTimer: undefined,
+    lastResident: undefined,
+    lastVerifiedInput: undefined,
+    generationToken: undefined,
+    completingGenerationToken: undefined,
+    isReadyState: false,
+    isDisposed: false,
+    activeWaiters: 0,
+    pendingOperations: 0,
+    disposePromise: undefined,
+  };
+
+  runtime.owner.claim({
+    identity: runtime.identity,
+    onSuperseded: () => {
+      _teardownLocalState(runtime, "Magpie session replaced.");
+      void _runDisposeHookOnce(runtime).catch(_noop);
+    },
+  });
+
+  const existingFailure = runtime.owner.getFailure();
+  if (existingFailure !== undefined) {
+    runtime.controller.abort(_createSessionAbortError(existingFailure.message));
+  }
+  _publishCurrentStatus(runtime);
+
+  return _createSessionFacade(runtime);
+}

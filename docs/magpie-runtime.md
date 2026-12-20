@@ -83,10 +83,11 @@ helpers shared by Magpie's model and runtime checks:
 - Parent startup readiness runs through `checkMagpieModel()` in
   `MagpieModelHelpers.ts`, wired from `birds/magpie/src/main.ts` to the full
   bounded Ollama inspection, cold-load admission, and warm-lease proof
-  described below. Per-request input integrity accounting is implemented
-  independently under `birds/magpie/src/runtime/inputIntegrity/`; child
-  session enforcement, lease renewal, and hook wiring remain to be connected
-  in subsequent M3 steps.
+  described below. Per-request input integrity accounting lives under
+  `birds/magpie/src/runtime/inputIntegrity/`, and serialized child lease
+  coordination and status formatting live under
+  `birds/magpie/src/runtime/session/`; chat transport enforcement and
+  extension hook binding remain to be connected in subsequent M3 steps.
 
 ## Bounded Direct Ollama Observation Adapter
 
@@ -375,6 +376,104 @@ double counts or unsafe integer sums.
 - **Pending live calibration:** Real-server usage calibration on Ollama 0.40.21
   across prose, long code, repeated prefixes, cached turns, and tool results
   remains to be recorded in Task 10.
+
+## Child Session Lease Coordination and Status
+
+`birds/magpie/src/runtime/session/session.ts` and
+`birds/magpie/src/runtime/session/status.ts` serialize all child-side lease
+checks and own each session's lifetime without durable state files, intervals,
+or unload requests.
+
+### Process Owner and Per-Session Isolation
+
+- **Process-scoped owner (`createSessionOwner()`):** Holds only the active
+  session's fresh object identity and the first latched `SessionFailure` across
+  session replacements in the same child process. Once a failure latches, it is
+  never cleared or overwritten by later failures, reloads, or replacement
+  sessions.
+- **Per-session runtime (`createSession()`):** Owns a fresh object identity,
+  one `AbortController`, a single serialized promise tail, at most one
+  unreferenced `setTimeout` handle (`SESSION_IDLE_HEARTBEAT_MS = 120000` ms),
+  the last verified `VerifiedResidentSnapshot`, the last accepted verified
+  input token count, and a generation reservation token.
+- **Child-only readiness bridge (`createReadinessCheck()`):** Reuses Task 3's
+  `ensureReady()` strictly for child phases (`"start"`, `"idle"`, `"request"`,
+  and `"complete"`), forbidding `"launch"` at both the type and runtime
+  boundaries, omitting `availableMemory`, and leaving Ollama adapter closure to
+  the session owner (`onDispose`).
+
+### Idle and Generating Transitions
+
+- **Start blocked:** Every new session starts blocked (`isReady() === false`)
+  and denies `reserveAttempt()`, `beforeAttempt()`, and `complete()` with zero
+  HTTP calls until `start()` completes `"start"` verification. Calling
+  `start()` repeatedly serializes through the single promise tail and never
+  arms a second timer.
+- **Idle heartbeat:** After a successful `start()`, idle check, `complete()`,
+  or `cancelAttempt()`, the coordinator arms a single unreferenced `setTimeout`
+  for `120000` ms only when the session is current, ready, unlatched, outside
+  generation, and has no pending queued work.
+- **Idle to generating transition:** `reserveAttempt()` and `beforeAttempt()`
+  reserve generation synchronously and cancel the idle timer immediately before
+  awaiting prior work on the serialized tail. Any idle heartbeat already queued
+  behind earlier work rechecks the generation reservation before issuing I/O
+  and exits without arming a timer; any idle renewal already in flight finishes
+  first before `beforeAttempt()`'s `"request"` check runs.
+- **Active generation, retries, and completion:** The generation reservation
+  remains held across HTTP headers, streaming, retries (which may recheck via
+  `beforeAttempt()` within the active reservation), and the mandatory
+  post-chat `complete()` check/renewal. No idle heartbeat runs during
+  generation, even when a turn exceeds two minutes. When `complete()` runs
+  after chat shortens a lease (for example to five minutes), renewal and fresh
+  residency proof precede acceptance; `lastVerifiedInput` updates only after
+  `complete()` succeeds, which releases the reservation (unless a newer turn
+  already reserved behind it) and rearms the single `120000` ms idle timer. On
+  caller aborts or transport errors, `cancelAttempt()` releases the reservation
+  and rearms the idle timer when the session remains healthy.
+
+### Serialization, Failure Latching, and Teardown
+
+- **Queue serialization and rejection retention:** All checks chain through one
+  promise tail so no two HTTP checks overlap. Ownership, abort state, and the
+  owner latch are checked before and after every `await`, including immediately
+  before publishing status or updating state. Unexpected non-abort check
+  rejections retain the original `Error` for their caller while converting
+  current-session failures into the first latched failure before releasing the
+  queue. Reentrant calls to `fail()` from `publish` or `onFailure` keep only
+  the first failure and invoke `onFailure` once.
+- **Clean replacement and interrupted shutdown:** `dispose()` releases owner
+  identity before aborting `AbortController`, cancels the idle timer, clears
+  local counts and reservations, removes only the outgoing session's footer
+  (`publish(undefined)`), and runs `onDispose` idempotently once. When a
+  replacement session claims ownership while a prior session's shutdown was
+  interrupted, the owner switches identity first and silently cancels the old
+  session's timer, counts, abort controller, and `onDispose` without invoking
+  the old session's stale `publish` callback. Late resolutions or rejections
+  from a disposed or replaced session never latch failures, read stale UI
+  contexts, or block the replacement.
+- **Natural expiration after shutdown or process death:** Neither `dispose()`
+  nor any failure path ever sends a release, stop, delete, or zero-duration
+  `keep_alive` request to Ollama, and no durable lease file is written. Any
+  finite `10m` lease acquired or renewed by Magpie simply expires naturally in
+  Ollama after normal exit or unexpected process death.
+
+### Footer Status Formatting
+
+`buildStatus()` in `birds/magpie/src/runtime/session/status.ts` formats the
+`magpie-runtime` (`MAGPIE_RUNTIME_STATUS_KEY`) footer entry from health
+(`"blocked" | "waiting" | "ready"`), the prescribed model
+(`ollama/inkling-2-mini-128k`), last verified input (or `?`), verified active
+context window (or `?`), and loaded resident size (`size / 2 ** 30` with one
+decimal place, or `? GiB`):
+
+- Example ready entry before the first accepted turn:
+  `ready · ollama/inkling-2-mini-128k · ?/131072 · 22.0 GiB`.
+- Transitions cover new (`blocked` with `?/? · ? GiB`), waiting (`waiting`
+  during `start()` and `beforeAttempt()`), ready (`ready` with verified window
+  and GiB), renewed (refreshed `ready` with updated resident size and accepted
+  input token count after `complete()`), failed (synchronous replacement of
+  stale success with `blocked` and cleared stale counts), and removed
+  (`undefined` published only for the outgoing session on `dispose()`).
 
 ## Deliberate Digest Replacement Policy
 
