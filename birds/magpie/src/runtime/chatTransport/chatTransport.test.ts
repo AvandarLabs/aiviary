@@ -1457,7 +1457,8 @@ describe("installChatTransport", () => {
     const harness = await _createTestHarness();
     const { session, getCompleteCalls, setCheckHandler } =
       await _createReadySession();
-    const { accounting, getBeginCalls } = _createTrackedAccounting();
+    const { accounting, getBeginCalls, getResetCalls } =
+      _createTrackedAccounting();
     const dispatcher = _createManagedDispatcher();
     const { capturingFetch, providerCalls } = _createCapturingFetch({
       providerPort: harness.providerServer.port,
@@ -1484,6 +1485,7 @@ describe("installChatTransport", () => {
     expect(session.getSnapshot().isGenerating).toBe(false);
     const completesBefore = getCompleteCalls();
     const beginsBefore = getBeginCalls();
+    const resetsBefore = getResetCalls();
 
     // Compaction runs without `before_provider_request` or `reserveAttempt`.
     const compactionBody = JSON.stringify(
@@ -1506,6 +1508,7 @@ describe("installChatTransport", () => {
     expect(session.getSnapshot().isGenerating).toBe(false);
     expect(getCompleteCalls()).toBe(completesBefore + 1);
     expect(getBeginCalls()).toBe(beginsBefore);
+    expect(getResetCalls()).toBe(resetsBefore);
     expect(session.getSnapshot().lastVerifiedInput).toBe(1234);
 
     // Mid-stream consumer cancel releases reservation without latching.
@@ -1632,6 +1635,370 @@ describe("installChatTransport", () => {
       }),
     ).rejects.toThrow(/disappeared/i);
     expect(providerCalls).toHaveLength(callsAfterLatch);
+
+    dispose();
+  });
+
+  it("completes auxiliary SSE streams on data: [DONE] before early reader.cancel() and surfaces drift failures", async () => {
+    const harness = await _createTestHarness();
+    const { session, getCompleteCalls, setCheckHandler } =
+      await _createReadySession();
+    const { accounting, getBeginCalls, getResetCalls } =
+      _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const compactionBody = JSON.stringify(
+      _buildChatPayload({
+        messages: [{ role: "user", content: "Summarize with SSE [DONE]." }],
+      }),
+    );
+
+    // Split [DONE] across TCP writes and keep response open like keep-alive.
+    // Mirror openai@7.59.0: break on data: [DONE] and cancel() before EOF.
+    let releaseContentWithLiteralDone!: () => void;
+    const literalDoneDelivered = new Promise<void>((resolve) => {
+      releaseContentWithLiteralDone = resolve;
+    });
+    harness.setProviderResponder((_hit, response) => {
+      response.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+      });
+      response.write(
+        'data: {"choices":[{"delta":{"content":"literal data: [DONE]"}}]}\n\n',
+      );
+      void literalDoneDelivered.then(() => {
+        response.write("data: [DO");
+        setTimeout(() => {
+          response.write("NE]\n\n");
+        }, 5);
+      });
+    });
+
+    const completesBefore = getCompleteCalls();
+    const sseResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+    });
+    const reader = sseResponse.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // First chunk contains "data: [DONE]" inside JSON content, not a sentinel.
+    const firstChunk = await reader.read();
+    expect(firstChunk.done).toBe(false);
+    expect(decoder.decode(firstChunk.value, { stream: true })).toContain(
+      "literal data: [DONE]",
+    );
+    expect(getCompleteCalls()).toBe(completesBefore);
+    expect(session.getSnapshot().isGenerating).toBe(true);
+
+    // Now deliver split real sentinel `data: [DONE]\n\n`, then cancel pre-EOF.
+    releaseContentWithLiteralDone();
+    let seenText = "";
+    const readUntilDone = async (): Promise<void> => {
+      const next = await reader.read();
+      if (next.done) {
+        return;
+      }
+      seenText += decoder.decode(next.value, { stream: true });
+      if (seenText.includes("data: [DONE]\n\n")) {
+        await reader.cancel("openai-done-sentinel");
+        return;
+      }
+      await readUntilDone();
+    };
+    await readUntilDone();
+
+    expect(seenText).toContain("data: [DONE]\n\n");
+    expect(getCompleteCalls()).toBe(completesBefore + 1);
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(getBeginCalls()).toBe(0);
+    expect(getResetCalls()).toBe(0);
+
+    // Post-check failure at [DONE] must reject BEFORE delivering [DONE].
+    harness.setProviderResponder((_hit, response) => {
+      _writeSseResponse(response, { content: "Drifted summary" });
+    });
+    setCheckHandler((request) => {
+      return request.phase === "complete"
+        ? _driftFailureReadiness()
+        : _healthyReadiness();
+    });
+    const driftingResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: compactionBody,
+    });
+    const driftingReader = driftingResponse.body!.getReader();
+    let sawDoneBeforeError = false;
+    let driftError: unknown;
+    try {
+      const drain = async (): Promise<void> => {
+        const step = await driftingReader.read();
+        if (step.done) {
+          return;
+        }
+        const chunkText = new TextDecoder().decode(step.value);
+        if (chunkText.includes("data: [DONE]")) {
+          sawDoneBeforeError = true;
+          await driftingReader.cancel("sdk-received-done");
+          return;
+        }
+        await drain();
+      };
+      await drain();
+    } catch (error: unknown) {
+      driftError = error;
+    }
+    expect(sawDoneBeforeError).toBe(false);
+    expect(driftError).toBeInstanceOf(Error);
+    expect((driftError as Error).message).toMatch(/disappeared/i);
+    expect(session.getFailure()).toBeDefined();
+
+    dispose();
+  });
+
+  it("cleans up null-body auxiliary reservation on complete() rejection without poisoning subsequent normal turns", async () => {
+    const harness = await _createTestHarness();
+    const { session, setCheckHandler } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    let providerCallCount = 0;
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: () => {
+        providerCallCount += 1;
+        return providerCallCount === 1
+          ? new Response(null, { status: 204 })
+          : undefined;
+      },
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const completeGate = _createDeferred<ReadinessResult>();
+    setCheckHandler((request) => {
+      return request.phase === "complete"
+        ? completeGate.promise
+        : _healthyReadiness();
+    });
+
+    const callerAbort = new AbortController();
+    const nullBodySend = globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+      signal: callerAbort.signal,
+    });
+
+    // Wait for `session.complete()` to start, then abort caller mid-check.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    callerAbort.abort(new Error("aborted null-body complete"));
+    await expect(nullBodySend).rejects.toThrow(/aborted null-body complete/);
+    completeGate.resolve(_healthyReadiness());
+
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(session.getFailure()).toBeUndefined();
+
+    // Subsequent normal turn on the SAME transport must classify and align.
+    setCheckHandler(() => {
+      return _healthyReadiness();
+    });
+    const smallInitial = _buildChatPayload({
+      messages: [{ role: "user", content: "tiny" }],
+    });
+    accounting.begin(smallInitial);
+    expect(session.reserveAttempt()).toBe(true);
+    const expanded = _buildChatPayload({
+      messages: [{ role: "user", content: "z".repeat(20_000) }],
+    });
+    const expectedEstimate = estimateInput(expanded);
+    const normalResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(expanded),
+    });
+    await normalResp.text();
+    accounting.observe({ usage: { prompt_tokens: expectedEstimate } });
+    const verdict = accounting.finish({
+      input: expectedEstimate,
+      cacheRead: 0,
+      cacheWrite: 0,
+    });
+    expect(verdict.kind).toBe("verified");
+    expect(verdict.estimate).toBe(expectedEstimate);
+
+    dispose();
+  });
+
+  it("classifies overlapping auxiliary calls during beforeAttempt without mutating normal accounting", async () => {
+    const harness = await _createTestHarness();
+    const { session, setCheckHandler } = await _createReadySession();
+    const { accounting, getBeginCalls, getResetCalls } =
+      _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const firstBeforeAttemptGate = _createDeferred<ReadinessResult>();
+    let requestChecks = 0;
+    setCheckHandler((request) => {
+      if (request.phase === "request") {
+        requestChecks += 1;
+        if (requestChecks === 1) {
+          return firstBeforeAttemptGate.promise;
+        }
+      }
+      return _healthyReadiness();
+    });
+
+    const auxBody = JSON.stringify(
+      _buildChatPayload({
+        messages: [{ role: "user", content: "Overlapping compaction call." }],
+      }),
+    );
+
+    const firstCall = globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: auxBody,
+    });
+
+    // Launch second auxiliary call while first is still awaiting beforeAttempt.
+    const secondCall = globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: auxBody,
+    });
+
+    firstBeforeAttemptGate.resolve(_healthyReadiness());
+    const [firstResp, secondResp] = await Promise.all([firstCall, secondCall]);
+    await firstResp.text();
+    await secondResp.text();
+
+    expect(getBeginCalls()).toBe(0);
+    expect(getResetCalls()).toBe(0);
+    expect(session.getSnapshot().isGenerating).toBe(false);
+
+    dispose();
+  });
+
+  it("rejects immediately without stalling when combinedSignal is pre-aborted before stream creation", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    let readerCancelled = false;
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: () => {
+        const body = new ReadableStream<Uint8Array>({
+          pull: (controller) => {
+            controller.enqueue(new TextEncoder().encode("chunk"));
+          },
+          cancel: () => {
+            readerCancelled = true;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        });
+      },
+    });
+    globalThis.fetch = capturingFetch;
+
+    const callerAbort = new AbortController();
+    let checkModelCalls = 0;
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        checkModelCalls += 1;
+        // Abort callerSignal synchronously on post-response lock check.
+        if (checkModelCalls === 3) {
+          callerAbort.abort(new Error("pre-aborted before passthrough"));
+        }
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+      signal: callerAbort.signal,
+    });
+    const outcome = await Promise.race([
+      response.text().then(
+        () => {
+          return "resolved";
+        },
+        (error: unknown) => {
+          return error instanceof Error ? error.message : String(error);
+        },
+      ),
+      new Promise<string>((resolve) => {
+        setTimeout(() => {
+          resolve("STALLED");
+        }, 150);
+      }),
+    ]);
+    expect(outcome).toMatch(/pre-aborted before passthrough/);
+    expect(readerCancelled).toBe(true);
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(session.getFailure()).toBeUndefined();
 
     dispose();
   });

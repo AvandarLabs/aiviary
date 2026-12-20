@@ -541,14 +541,21 @@ physical provider send rules at the child `globalThis.fetch` boundary via
 - **Separate reservation and single-pass cleanup:** Pi's compaction and branch
   summarization flows call the provider stream without `before_provider_request`
   or assistant `message_end` hooks. Auxiliary provider calls are denied
-  immediately during a latch. When healthy, `installChatTransport()` covers
-  them with a separate generation reservation and a single-pass
+  immediately during a latch and never mutate normal assistant accounting
+  (`accounting.begin()` or `accounting.resetAttempt()`). When healthy,
+  `installChatTransport()` tracks pending and active auxiliary tokens before
+  awaiting `session.beforeAttempt()` and wraps responses in a single-pass
   `ReadableStream` pass-through (never consuming `response.body` twice or
-  calling `accounting.begin()` / reusing normal assistant counts): `2xx` EOF
-  runs post-chat `session.complete()` without overwriting `lastVerifiedInput`,
-  while non-`2xx` responses, consumer cancellations, caller aborts, and stream
-  errors release the reservation via `session.cancelAttempt()`. The next
-  prepared normal turn starts with its own fresh estimate.
+  reusing normal assistant counts): for `2xx` SSE streams it detects the
+  `data: [DONE]` sentinel incrementally and runs post-chat `session.complete()`
+  before delivering `[DONE]` (so pinned `openai@7.59.0`, which breaks on
+  `[DONE]` and calls `reader.cancel()` before EOF while suppressing post-`[DONE]`
+  cleanup errors, both renews the lease and aborts acceptance on drift), while
+  non-SSE `2xx` and null-body responses complete at EOF with full error/abort
+  cleanup and non-`2xx` responses, pre-sentinel cancellations, caller aborts,
+  and stream errors release the reservation via `session.cancelAttempt()`.
+  `lastVerifiedInput` stays untouched, and the next prepared normal turn starts
+  with its own fresh estimate.
 - **Real-CLI redirect proof requirement:** Controlled unit tests in
   `birds/magpie/src/runtime/chatTransport/chatTransport.test.ts` prove redirect
   denial across `301`/`302`/`303`/`307`/`308` and proxy bypass against

@@ -25,6 +25,8 @@ const LOOPBACK_OLLAMA_HOSTS = new Set([
   "0.0.0.0",
 ]);
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+const MAX_SSE_DONE_LINE_LENGTH = 16;
+const SSE_LINE_SPLIT_PATTERN = /\r\n|\n|\r/;
 const CHAT_PAYLOAD_SCHEMA = z.looseObject({
   model: z.string(),
   messages: z.array(z.unknown()),
@@ -104,7 +106,17 @@ type TransportState = {
   options: Readonly<InstallChatTransportOptions>;
   baseFetch: typeof fetch;
   isDisposed: boolean;
-  activeAuxiliaryToken: object | undefined;
+  activeAuxiliaryTokens: Set<object>;
+  latestReservedAuxiliaryToken: object | undefined;
+};
+
+type SseDoneTracker = {
+  decoder: TextDecoder;
+  lineBuffer: string;
+  isLineOverflow: boolean;
+  pendingCr: boolean;
+  eventState: "empty" | "done" | "other";
+  sawDone: boolean;
 };
 
 type ParsedChatPayload = {
@@ -654,11 +666,11 @@ function _isNormalPreparedTurn(state: Readonly<TransportState>): boolean {
   }
   return (
     state.options.session.getSnapshot().isGenerating &&
-    state.activeAuxiliaryToken === undefined
+    state.activeAuxiliaryTokens.size === 0
   );
 }
 
-/** Aligns hook estimate for normal turns and clears stale attempt counts. */
+/** Aligns hook estimate and clears stale attempt counts for normal turns. */
 function _prepareAccounting(
   options: Readonly<{
     state: Readonly<TransportState>;
@@ -666,20 +678,26 @@ function _prepareAccounting(
     isNormalTurn: boolean;
   }>,
 ): void {
-  const { state, payload, isNormalTurn } = options;
-  if (isNormalTurn) {
-    state.options.accounting.begin({
-      messages: payload.messages,
-      tools: payload.tools,
-    });
-    state.options.accounting.resetAttempt();
+  if (!options.isNormalTurn) {
     return;
   }
-  const hasForeignReservation =
-    state.options.session.getSnapshot().isGenerating &&
-    state.activeAuxiliaryToken === undefined;
-  if (!hasForeignReservation) {
-    state.options.accounting.resetAttempt();
+  options.state.options.accounting.begin({
+    messages: options.payload.messages,
+    tools: options.payload.tools,
+  });
+  options.state.options.accounting.resetAttempt();
+}
+
+/** Removes an auxiliary token from active and latest-reserved tracking. */
+function _clearAuxiliaryToken(
+  options: Readonly<{ state: TransportState; token: object | undefined }>,
+): void {
+  if (options.token === undefined) {
+    return;
+  }
+  options.state.activeAuxiliaryTokens.delete(options.token);
+  if (options.state.latestReservedAuxiliaryToken === options.token) {
+    options.state.latestReservedAuxiliaryToken = undefined;
   }
 }
 
@@ -687,13 +705,16 @@ function _prepareAccounting(
 function _releaseAuxiliaryReservation(
   options: Readonly<{ state: TransportState; token: object | undefined }>,
 ): void {
-  if (
-    options.token === undefined ||
-    options.state.activeAuxiliaryToken !== options.token
-  ) {
+  if (options.token === undefined) {
     return;
   }
-  options.state.activeAuxiliaryToken = undefined;
+  const wasLatestReserved =
+    options.state.latestReservedAuxiliaryToken === options.token;
+  options.state.activeAuxiliaryTokens.delete(options.token);
+  if (!wasLatestReserved) {
+    return;
+  }
+  options.state.latestReservedAuxiliaryToken = undefined;
   if (
     _isTransportActive(options.state) &&
     options.state.options.session.getFailure() === undefined
@@ -732,9 +753,7 @@ async function _completeAuxiliaryStream(
     const outcome = await state.options.session.complete({
       signal: callerSignal,
     });
-    if (state.activeAuxiliaryToken === token) {
-      state.activeAuxiliaryToken = undefined;
-    }
+    _clearAuxiliaryToken({ state, token });
     if (!outcome.ok) {
       controller.error(new Error(outcome.failure.message));
       return;
@@ -755,16 +774,129 @@ async function _finalizeNullBodyAuxiliaryResponse(
     _releaseAuxiliaryReservation({ state, token });
     return response;
   }
-  const outcome = await state.options.session.complete({
-    signal: callerSignal,
+  try {
+    const outcome = await state.options.session.complete({
+      signal: callerSignal,
+    });
+    _clearAuxiliaryToken({ state, token });
+    if (!outcome.ok) {
+      throw new Error(outcome.failure.message);
+    }
+    return response;
+  } catch (error: unknown) {
+    _releaseAuxiliaryReservation({ state, token });
+    throw error;
+  }
+}
+
+/** Creates an O(1)-memory incremental SSE `data: [DONE]` event detector. */
+function _createSseDoneTracker(): SseDoneTracker {
+  return {
+    decoder: new TextDecoder("utf-8"),
+    lineBuffer: "",
+    isLineOverflow: false,
+    pendingCr: false,
+    eventState: "empty",
+    sawDone: false,
+  };
+}
+
+/** Updates `tracker` for one completed SSE line without retaining payloads. */
+function _applySseLine(
+  options: Readonly<{
+    tracker: SseDoneTracker;
+    line: string;
+    isOverflow: boolean;
+  }>,
+): void {
+  const { tracker, line, isOverflow } = options;
+  if (isOverflow) {
+    if (line.startsWith("data:")) {
+      tracker.eventState = "other";
+    }
+    return;
+  }
+  if (line === "") {
+    if (tracker.eventState === "done") {
+      tracker.sawDone = true;
+    }
+    tracker.eventState = "empty";
+    return;
+  }
+  if (!line.startsWith("data:")) {
+    return;
+  }
+  const rawValue = line.slice(5);
+  const value = rawValue.startsWith(" ") ? rawValue.slice(1) : rawValue;
+  tracker.eventState =
+    tracker.eventState === "empty" && value === "[DONE]" ? "done" : "other";
+}
+
+/** Appends an incomplete line fragment to `tracker` within bounded memory. */
+function _appendSseTail(tracker: SseDoneTracker, fragment: string): void {
+  if (tracker.isLineOverflow) {
+    return;
+  }
+  const combined = `${tracker.lineBuffer}${fragment}`;
+  if (combined.length > MAX_SSE_DONE_LINE_LENGTH) {
+    tracker.lineBuffer = combined.slice(0, MAX_SSE_DONE_LINE_LENGTH);
+    tracker.isLineOverflow = true;
+    return;
+  }
+  tracker.lineBuffer = combined;
+}
+
+/** Feeds one `Uint8Array` chunk into `tracker` and returns true on `[DONE]`. */
+function _feedSseChunk(tracker: SseDoneTracker, chunk: Uint8Array): boolean {
+  let text = tracker.decoder.decode(chunk, { stream: true });
+  if (tracker.pendingCr) {
+    tracker.pendingCr = false;
+    if (text.startsWith("\n")) {
+      text = text.slice(1);
+    }
+  }
+  if (text.length === 0) {
+    return tracker.sawDone;
+  }
+  tracker.pendingCr = text.endsWith("\r");
+  const parts = text.split(SSE_LINE_SPLIT_PATTERN);
+  const tail = parts[parts.length - 1] ?? "";
+  if (parts.length === 1) {
+    _appendSseTail(tracker, tail);
+    return tracker.sawDone;
+  }
+  const firstSegment = parts[0] ?? "";
+  const firstOverflow =
+    tracker.isLineOverflow ||
+    tracker.lineBuffer.length + firstSegment.length > MAX_SSE_DONE_LINE_LENGTH;
+  const firstLine = tracker.isLineOverflow
+    ? tracker.lineBuffer
+    : `${tracker.lineBuffer}${firstSegment}`;
+  _applySseLine({ tracker, line: firstLine, isOverflow: firstOverflow });
+  parts.slice(1, -1).forEach((segment) => {
+    _applySseLine({
+      tracker,
+      line: segment,
+      isOverflow: segment.length > MAX_SSE_DONE_LINE_LENGTH,
+    });
   });
-  if (state.activeAuxiliaryToken === token) {
-    state.activeAuxiliaryToken = undefined;
+  tracker.isLineOverflow = tail.length > MAX_SSE_DONE_LINE_LENGTH;
+  tracker.lineBuffer = tracker.isLineOverflow
+    ? tail.slice(0, MAX_SSE_DONE_LINE_LENGTH)
+    : tail;
+  return tracker.sawDone;
+}
+
+/** Returns true when `response` carries an OK SSE `text/event-stream` body. */
+function _isOkSseResponse(response: Response): boolean {
+  if (!response.ok) {
+    return false;
   }
-  if (!outcome.ok) {
-    throw new Error(outcome.failure.message);
-  }
-  return response;
+  const contentType = response.headers.get("content-type");
+  return (
+    contentType !== null &&
+    contentType.toLowerCase().includes("text/event-stream")
+  );
 }
 
 type AuxiliaryStreamRuntime = {
@@ -774,6 +906,8 @@ type AuxiliaryStreamRuntime = {
   token: object;
   callerSignal: AbortSignal | undefined;
   combinedSignal: AbortSignal;
+  sseTracker: SseDoneTracker | undefined;
+  hasCompleted: boolean;
   isSettled: boolean;
   controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   detachAbort: () => void;
@@ -785,7 +919,13 @@ function _abortAuxiliaryStream(runtime: AuxiliaryStreamRuntime): void {
     return;
   }
   runtime.isSettled = true;
-  _releaseAuxiliaryReservation({ state: runtime.state, token: runtime.token });
+  runtime.detachAbort();
+  if (!runtime.hasCompleted) {
+    _releaseAuxiliaryReservation({
+      state: runtime.state,
+      token: runtime.token,
+    });
+  }
   const reason = runtime.callerSignal?.aborted
     ? runtime.callerSignal.reason
     : runtime.combinedSignal.reason;
@@ -797,7 +937,64 @@ function _abortAuxiliaryStream(runtime: AuxiliaryStreamRuntime): void {
   void runtime.reader.cancel(runtime.combinedSignal.reason).catch(() => {});
 }
 
-/** Pulls one chunk for an auxiliary pass-through stream and handles EOF. */
+/** Runs `session.complete()` before enqueuing an SSE `[DONE]` chunk. */
+async function _completeBeforeSseDone(
+  options: Readonly<{
+    runtime: AuxiliaryStreamRuntime;
+    controller: ReadableStreamDefaultController<Uint8Array>;
+    chunkValue: Uint8Array;
+  }>,
+): Promise<void> {
+  const { runtime, controller, chunkValue } = options;
+  runtime.detachAbort();
+  try {
+    const outcome = await runtime.state.options.session.complete({
+      signal: runtime.callerSignal,
+    });
+    _clearAuxiliaryToken({ state: runtime.state, token: runtime.token });
+    if (!outcome.ok) {
+      runtime.isSettled = true;
+      void runtime.reader.cancel(outcome.failure.message).catch(() => {});
+      controller.error(new Error(outcome.failure.message));
+      return;
+    }
+    runtime.hasCompleted = true;
+    controller.enqueue(chunkValue);
+  } catch (error: unknown) {
+    runtime.isSettled = true;
+    _releaseAuxiliaryReservation({
+      state: runtime.state,
+      token: runtime.token,
+    });
+    void runtime.reader.cancel(error).catch(() => {});
+    controller.error(error);
+  }
+}
+
+/** Handles EOF on an auxiliary pass-through stream cleanly. */
+async function _handleAuxiliaryEof(
+  options: Readonly<{
+    runtime: AuxiliaryStreamRuntime;
+    controller: ReadableStreamDefaultController<Uint8Array>;
+  }>,
+): Promise<void> {
+  const { runtime, controller } = options;
+  runtime.isSettled = true;
+  runtime.detachAbort();
+  if (runtime.hasCompleted) {
+    controller.close();
+    return;
+  }
+  await _completeAuxiliaryStream({
+    state: runtime.state,
+    response: runtime.response,
+    token: runtime.token,
+    callerSignal: runtime.callerSignal,
+    controller,
+  });
+}
+
+/** Pulls one auxiliary pass-through chunk and handles `[DONE]` or EOF. */
 async function _pullAuxiliaryChunk(
   options: Readonly<{
     runtime: AuxiliaryStreamRuntime;
@@ -805,26 +1002,35 @@ async function _pullAuxiliaryChunk(
   }>,
 ): Promise<void> {
   const { runtime, controller } = options;
+  if (runtime.isSettled) {
+    return;
+  }
+  if (runtime.combinedSignal.aborted) {
+    _abortAuxiliaryStream(runtime);
+    return;
+  }
   try {
     const chunk = await runtime.reader.read();
-    if (runtime.isSettled || runtime.combinedSignal.aborted) {
-      runtime.isSettled = true;
-      runtime.detachAbort();
-      _releaseAuxiliaryReservation({
-        state: runtime.state,
-        token: runtime.token,
-      });
+    if (runtime.isSettled) {
+      return;
+    }
+    if (runtime.combinedSignal.aborted) {
+      _abortAuxiliaryStream(runtime);
       return;
     }
     if (chunk.done) {
-      runtime.isSettled = true;
-      runtime.detachAbort();
-      await _completeAuxiliaryStream({
-        state: runtime.state,
-        response: runtime.response,
-        token: runtime.token,
-        callerSignal: runtime.callerSignal,
+      await _handleAuxiliaryEof({ runtime, controller });
+      return;
+    }
+    const sawSseDone =
+      !runtime.hasCompleted &&
+      runtime.sseTracker !== undefined &&
+      _feedSseChunk(runtime.sseTracker, chunk.value);
+    if (sawSseDone) {
+      await _completeBeforeSseDone({
+        runtime,
         controller,
+        chunkValue: chunk.value,
       });
       return;
     }
@@ -832,10 +1038,12 @@ async function _pullAuxiliaryChunk(
   } catch (error: unknown) {
     runtime.isSettled = true;
     runtime.detachAbort();
-    _releaseAuxiliaryReservation({
-      state: runtime.state,
-      token: runtime.token,
-    });
+    if (!runtime.hasCompleted) {
+      _releaseAuxiliaryReservation({
+        state: runtime.state,
+        token: runtime.token,
+      });
+    }
     controller.error(error);
   }
 }
@@ -847,7 +1055,12 @@ async function _cancelAuxiliaryStream(
   const { runtime, reason } = options;
   runtime.isSettled = true;
   runtime.detachAbort();
-  _releaseAuxiliaryReservation({ state: runtime.state, token: runtime.token });
+  if (!runtime.hasCompleted) {
+    _releaseAuxiliaryReservation({
+      state: runtime.state,
+      token: runtime.token,
+    });
+  }
   try {
     await runtime.reader.cancel(reason);
   } catch {
@@ -866,6 +1079,10 @@ function _createAuxiliaryPassthroughStream(
     token: options.token,
     callerSignal: options.callerSignal,
     combinedSignal: options.combinedSignal,
+    sseTracker: _isOkSseResponse(options.response)
+      ? _createSseDoneTracker()
+      : undefined,
+    hasCompleted: false,
     isSettled: false,
     controller: undefined,
     detachAbort: () => {},
@@ -876,10 +1093,15 @@ function _createAuxiliaryPassthroughStream(
   runtime.detachAbort = (): void => {
     runtime.combinedSignal.removeEventListener("abort", onAbort);
   };
-  runtime.combinedSignal.addEventListener("abort", onAbort, { once: true });
+  if (!runtime.combinedSignal.aborted) {
+    runtime.combinedSignal.addEventListener("abort", onAbort, { once: true });
+  }
   return new ReadableStream<Uint8Array>({
     start: (controller) => {
       runtime.controller = controller;
+      if (runtime.combinedSignal.aborted) {
+        _abortAuxiliaryStream(runtime);
+      }
     },
     pull: (controller) => {
       return _pullAuxiliaryChunk({ runtime, controller });
@@ -959,9 +1181,7 @@ async function _rejectIfResponseBlocked(
   }
   if (_isRedirectResponse(response)) {
     await _cancelResponseBody(response);
-    if (auxToken !== undefined && state.activeAuxiliaryToken === auxToken) {
-      state.activeAuxiliaryToken = undefined;
-    }
+    _clearAuxiliaryToken({ state, token: auxToken });
     _latchAndThrow({
       state,
       code: "chat-redirect-denied",
@@ -971,9 +1191,7 @@ async function _rejectIfResponseBlocked(
   }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
     await _cancelResponseBody(response);
-    if (auxToken !== undefined && state.activeAuxiliaryToken === auxToken) {
-      state.activeAuxiliaryToken = undefined;
-    }
+    _clearAuxiliaryToken({ state, token: auxToken });
     _latchAndThrow({
       state,
       code: "chat-model-lock-drift",
@@ -1015,9 +1233,7 @@ function _recheckImmediatelyBeforeSend(
     throw error;
   }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
-    if (auxToken !== undefined && state.activeAuxiliaryToken === auxToken) {
-      state.activeAuxiliaryToken = undefined;
-    }
+    _clearAuxiliaryToken({ state, token: auxToken });
     _latchAndThrow({
       state,
       code: "chat-model-lock-drift",
@@ -1027,20 +1243,46 @@ function _recheckImmediatelyBeforeSend(
   }
 }
 
+/** Runs `beforeAttempt()` while registering any auxiliary token pre-await. */
+async function _acquireAttemptReservation(
+  options: Readonly<{
+    state: TransportState;
+    callerSignal: AbortSignal | undefined;
+    isNormalTurn: boolean;
+  }>,
+): Promise<object | undefined> {
+  const { state, callerSignal, isNormalTurn } = options;
+  const auxToken = isNormalTurn ? undefined : {};
+  if (auxToken !== undefined) {
+    state.activeAuxiliaryTokens.add(auxToken);
+  }
+  let attemptOutcome: SessionCheckOutcome;
+  try {
+    attemptOutcome = await state.options.session.beforeAttempt(callerSignal);
+  } catch (error: unknown) {
+    _clearAuxiliaryToken({ state, token: auxToken });
+    throw error;
+  }
+  if (!attemptOutcome.ok) {
+    _clearAuxiliaryToken({ state, token: auxToken });
+    throw new Error(attemptOutcome.failure.message);
+  }
+  if (auxToken !== undefined) {
+    state.latestReservedAuxiliaryToken = auxToken;
+  }
+  return auxToken;
+}
+
 /** Runs pre-attempt check, rechecks gates, sends, and inspects response. */
 async function _executeProviderAttempt(
   options: Readonly<SendAttemptOptions>,
 ): Promise<Response> {
   const { state, input, init, callerSignal, isNormalTurn } = options;
-  const attemptOutcome =
-    await state.options.session.beforeAttempt(callerSignal);
-  if (!attemptOutcome.ok) {
-    throw new Error(attemptOutcome.failure.message);
-  }
-  const auxToken = isNormalTurn ? undefined : {};
-  if (auxToken !== undefined) {
-    state.activeAuxiliaryToken = auxToken;
-  }
+  const auxToken = await _acquireAttemptReservation({
+    state,
+    callerSignal,
+    isNormalTurn,
+  });
   _recheckImmediatelyBeforeSend({ state, callerSignal, auxToken });
   const combinedSignal =
     callerSignal === undefined
@@ -1127,7 +1369,8 @@ export function installChatTransport(
     options,
     baseFetch,
     isDisposed: false,
-    activeAuxiliaryToken: undefined,
+    activeAuxiliaryTokens: new Set(),
+    latestReservedAuxiliaryToken: undefined,
   };
 
   const wrappedFetch: TaggedFetch = (input, init) => {
@@ -1138,7 +1381,8 @@ export function installChatTransport(
       baseFetch,
       markSuperseded: () => {
         state.isDisposed = true;
-        state.activeAuxiliaryToken = undefined;
+        state.activeAuxiliaryTokens.clear();
+        state.latestReservedAuxiliaryToken = undefined;
       },
     } satisfies TransportRecord,
     enumerable: false,
@@ -1149,7 +1393,8 @@ export function installChatTransport(
 
   return () => {
     state.isDisposed = true;
-    state.activeAuxiliaryToken = undefined;
+    state.activeAuxiliaryTokens.clear();
+    state.latestReservedAuxiliaryToken = undefined;
     if (globalThis.fetch === wrappedFetch) {
       globalThis.fetch = baseFetch;
     }
