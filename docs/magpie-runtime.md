@@ -85,6 +85,68 @@ helpers shared by Magpie's model and runtime checks:
   until the full Ollama inspection, lease admission, and child session runtime
   modules are wired in subsequent M3 steps.
 
+## Bounded Direct Ollama Observation Adapter
+
+`birds/magpie/src/runtime/ollama/ollama.ts` and
+`birds/magpie/src/runtime/ollama/metadata.ts` own bounded loopback HTTP
+semantics and untrusted JSON shape validation for Ollama, keeping admission and
+lease policy separate for subsequent readiness modules.
+
+### Fixed Loopback Operations and Transport Rules
+
+A single internal request helper restricts control traffic to four literal
+operations against `http://127.0.0.1:11434`:
+
+| Operation            | Body                                                                | Deadline | Validated observation                                                                                                                                                  |
+| -------------------- | ------------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/tags`      | none                                                                | 3000 ms  | Single local target (`name`, pinned `digest`, positive safe `installedBytes`); allows blank tag family and quantization                                                |
+| `POST /api/show`     | `{"model":"inkling-2-mini-128k"}`                                   | 3000 ms  | Prescribed `inkling2_loop` / `nvfp4` / `mlx` build, `completion` + `tools` + `thinking`, `thinking.default === "high"`, single `num_ctx 131072` line                   |
+| `GET /api/ps`        | none                                                                | 3000 ms  | Optional single local target (`name`, `digest`, `size`, `sizeVram`, `contextLength`, `expiresAtMs`, optional MLX `runner`), `foreignCount`, sorted `foreignIdentities` |
+| `POST /api/generate` | `{"model":"inkling-2-mini-128k","stream":false,"keep_alive":"10m"}` | 60000 ms | Prescribed identity, `done === true`, `done_reason === "load"`, and no generated content, tool calls, or server errors                                                 |
+
+- **Direct dispatch without global mutation:** `createDirectDispatcher()` wraps
+  Undici's `new Agent()` in `Dispatcher1Wrapper` so the same direct dispatcher
+  works with both Node 24's bundled Undici v7 `fetch` and Undici v8's `fetch`
+  without proxy discovery or `setGlobalDispatcher()`. When `createOllama()`
+  constructs a private dispatcher, `ollama.close()` closes it; injected
+  dispatchers remain owned and disposed by their caller.
+- **Redirects, status codes, deadlines, and aborts:** Every request passes
+  `redirect: "error"` and rejects `response.redirected`, `opaqueredirect`, 3xx,
+  and non-2xx statuses before reading JSON, cancelling unread body streams.
+  Each operation combines the caller's optional `AbortSignal` with a per-call
+  deadline through `AbortSignal.any()` and holds the deadline through body
+  reading and JSON parsing. Owner aborts propagate as `Error` rejections
+  separately from `{ available: false, message, fix }` readiness failures;
+  internal causes are preserved separately on the result without echoing raw
+  server bodies or arbitrary server strings in diagnostics.
+- **No lease-time comparisons in decoding:** `decodeResidentsPayload()` parses
+  timezone-qualified ISO-8601 `expires_at` strings to finite `expiresAtMs` and
+  decodes positive safe integer byte/context counts without comparing against a
+  wall clock or enforcing residency policy.
+
+### Observed Ollama 0.40.21 Metadata vs Synthetic Fixtures Pending Live Proof
+
+- **Observed on Ollama 0.40.21:** `GET /api/tags` reported `20188097699`
+  installed bytes for the pinned SHA-256 digest with empty `details.family` and
+  `details.quantization_level`. `POST /api/show` reported
+  `model_info["general.architecture"] = "inkling2_loop"`,
+  `model_info["inkling2_loop.context_length"] = 1048576` (an architecture
+  ceiling that never substitutes for `parameters` `num_ctx 131072` or `/api/ps`
+  `context_length`), `details.family = "inkling2_loop"`,
+  `details.quantization_level = "nvfp4"`, `details.runner = "mlx"`,
+  `capabilities = ["completion", "vision", "tools", "thinking"]` (extras such
+  as `"vision"` are allowed), `thinking.default = "high"`, and a single
+  `num_ctx 131072` parameter line.
+- **Synthetic fixtures pending Task 10 live verification:** Because design-time
+  inspection found an empty `/api/ps` resident list, test fixtures in
+  `birds/magpie/src/runtime/__tests__/observations.ts` synthesize `/api/ps`
+  resident rows (equal positive `size` and `size_vram`, active
+  `context_length: 131072`, future ISO-8601 `expires_at`, sorted
+  `foreignIdentities` independent of list order) and `POST /api/generate`
+  completed load responses (`done: true`, `done_reason: "load"`). Live warm
+  `/api/ps` and `/api/generate` payloads on the prescribed host remain to be
+  verified and reconciled in Task 10.
+
 ## Deliberate Digest Replacement Policy
 
 Magpie ships its prescribed SHA-256 digest directly inside
