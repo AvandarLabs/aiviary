@@ -645,18 +645,33 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   `before_agent_start`, `agent_start`, and `turn_start` retire any unused
   pending nonces into `auxiliaryHeaderTokens` so filtered or abandoned
   standalone operations (such as branch or bug-report summaries) never
-  contaminate or demote a subsequent primary turn. Outside a prepared turn, an
+  contaminate or demote a subsequent primary turn. Pending nonces remain
+  bounded to `128` entries: if capacity evicts an unresolved pending nonce,
+  Magpie drops it without reclassifying it as auxiliary and records
+  unresolved ownership loss (`hasPendingHeaderOverflow`) until an
+  authoritative lifecycle boundary (`clearPendingHeader()` or `clear()`)
+  resets it. Outside a prepared turn, an
   unbound fetch retires a pending nonce into `auxiliaryHeaderTokens` only when
   it carries that exact nonce; an unrelated headerless fetch never marks or
   retires live pending nonces. At `beginPreparedTurn()`, Magpie binds a
-  primary nonce only when exactly one pending nonce exists: if multiple
-  unsettled pending nonces overlap at preparation, Magpie never uses payload
-  digests to promote a candidate and instead moves them into
-  `ambiguousHeaderTokens`, failing closed as `reject-ambiguous` (without
-  mutating primary accounting or confirming a primary response, and retiring
-  them into `auxiliaryHeaderTokens` once the turn clears) so neither arrival
-  order, downstream payload edits, nor identical payloads can credit a summary
-  to the primary turn. `correlateAttempt`
+  primary nonce only when no pending-header overflow occurred and exactly one
+  pending nonce exists: if multiple unsettled pending nonces or a
+  pending-header overflow preceded preparation, Magpie never uses payload
+  digests to promote a candidate and instead moves remaining pending nonces
+  into `ambiguousHeaderTokens`, recording `ambiguityMessage` and failing
+  closed as `reject-ambiguous` (without mutating primary accounting or
+  confirming a primary response, and retiring them into
+  `auxiliaryHeaderTokens` once the turn clears) so neither arrival order,
+  downstream payload edits, capacity overflow, nor identical payloads can
+  credit a summary to the primary turn. In `bindSession()`, known
+  pre-preparation ambiguity on a non-aborted run latches
+  `chat-correlation-ambiguous` immediately at `before_provider_request`, and
+  in `chatTransport.ts`, any physical `reject-ambiguous` correlation latches
+  `chat-correlation-ambiguous` on the session before throwing so pinned pi's
+  OpenAI-completions retry path (`stopReason: "error"`) cannot retry, leave
+  the child ready, or accept subsequent prompts (while genuine caller
+  cancellations and ordinary network errors remain recoverable under their
+  existing rules). `correlateAttempt`
   correlates the primary turn and its internal SDK retries (after HTTP `503`,
   including payloads transformed by later `before_provider_request` extensions)
   to that unambiguously bound nonce, re-running `accounting.begin()` only when

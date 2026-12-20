@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Output } from "@avandar/aiviary-core";
 import {
   AgentSessionRuntime,
+  ModelRuntime,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -2771,7 +2772,8 @@ describe("bindSession", () => {
       }),
     ).rejects.toThrow(/ambiguous|overlap/i);
     expect(requests).toHaveLength(0);
-    expect(owner.getFailure()).toBeUndefined();
+    expect(owner.getFailure()?.code).toBe("chat-correlation-ambiguous");
+    expect(ctxHandle.abort).toHaveBeenCalled();
   });
 
   it("aborts delayed post-chat renewal via ctx.signal without latching and allows a healthy follow-up prompt", async () => {
@@ -3545,7 +3547,7 @@ describe("bindSession", () => {
     await expect(_postChatPayload(second)).rejects.toThrow(/ambiguous/i);
   }
 
-  function _expectUnverifiedBlockedResult(
+  function _expectAmbiguousBlockedResult(
     options: Readonly<{
       blocked: unknown;
       owner: Readonly<SessionOwner>;
@@ -3560,7 +3562,7 @@ describe("bindSession", () => {
         errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
       },
     });
-    expect(options.owner.getFailure()?.code).toBe("input-unverified");
+    expect(options.owner.getFailure()?.code).toBe("chat-correlation-ambiguous");
     expect(options.reportError).toHaveBeenCalledTimes(1);
     const entry = options.reportError.mock.calls[0]?.[0] as
       | { message?: string }
@@ -3601,12 +3603,12 @@ describe("bindSession", () => {
         ctx: ctxHandle.ctx,
         promptTokens: 100,
       });
-      const message = _expectUnverifiedBlockedResult({
+      const message = _expectAmbiguousBlockedResult({
         blocked,
         owner,
         reportError,
       });
-      expect(message).toContain("input unverified");
+      expect(message).toMatch(/ambiguous/i);
       expect(message).not.toContain("3211");
     },
   );
@@ -3639,9 +3641,398 @@ describe("bindSession", () => {
         ctx: ctxHandle.ctx,
         promptTokens: 100,
       });
-      _expectUnverifiedBlockedResult({ blocked, owner, reportError });
+      _expectAmbiguousBlockedResult({ blocked, owner, reportError });
     },
   );
+
+  function _createSseChatResponse(promptTokens: number): Response {
+    const chunks = [
+      `data: ${JSON.stringify({
+        id: "cmpl-sse",
+        object: "chat.completion.chunk",
+        model: MAGPIE_MODEL.id,
+        choices: [
+          { index: 0, delta: { content: "OK" }, finish_reason: "stop" },
+        ],
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        id: "cmpl-sse",
+        object: "chat.completion.chunk",
+        model: MAGPIE_MODEL.id,
+        choices: [],
+        usage: {
+          prompt_tokens: promptTokens,
+          completion_tokens: 5,
+          total_tokens: promptTokens + 5,
+        },
+      })}\n\n`,
+      "data: [DONE]\n\n",
+    ];
+    return new Response(chunks.join(""), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  async function _createRealProviderModel(): Promise<{
+    modelRuntime: ModelRuntime;
+    model: NonNullable<ReturnType<ModelRuntime["getModel"]>>;
+  }> {
+    const modelRuntime = await ModelRuntime.create({
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    modelRuntime.registerProvider(MAGPIE_MODEL.provider, {
+      baseUrl: MAGPIE_MODEL.baseUrl,
+      apiKey: MAGPIE_MODEL.apiKey,
+      api: MAGPIE_MODEL.api,
+      models: [
+        {
+          id: MAGPIE_MODEL.id,
+          name: MAGPIE_MODEL.id,
+          reasoning: true,
+          input: [MAGPIE_MODEL.input],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: MAGPIE_MODEL.contextWindow,
+          maxTokens: MAGPIE_MODEL.maxTokens,
+          compat: { maxTokensField: MAGPIE_MODEL.maxTokensField },
+        },
+      ],
+    });
+    const model = modelRuntime.getModel(MAGPIE_MODEL.provider, MAGPIE_MODEL.id);
+    if (model === undefined) {
+      throw new Error("Expected prescribed Magpie model in ModelRuntime.");
+    }
+    return { modelRuntime, model };
+  }
+
+  type RealProviderHarness = StartedBindHarness & {
+    modelRuntime: ModelRuntime;
+    model: NonNullable<ReturnType<ModelRuntime["getModel"]>>;
+    baseFetchCalls: number[];
+  };
+
+  function _installRealProviderBaseFetch(
+    baseFetch: typeof fetch | undefined,
+  ): number[] {
+    const baseFetchCalls: number[] = [];
+    globalThis.fetch = (async (
+      input: Parameters<typeof fetch>[0],
+      init?: RequestInit,
+    ) => {
+      baseFetchCalls.push(baseFetchCalls.length + 1);
+      if (baseFetch !== undefined) {
+        return await baseFetch(input, init);
+      }
+      return _createSseChatResponse(100);
+    }) as typeof fetch;
+    return baseFetchCalls;
+  }
+
+  async function _createRealProviderHarness(
+    options: Readonly<{ mode?: "rpc" | "json"; baseFetch?: typeof fetch }> = {},
+  ): Promise<RealProviderHarness> {
+    const baseFetchCalls = _installRealProviderBaseFetch(options.baseFetch);
+    const owner = createSessionOwner();
+    const check = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const reportError = vi.fn();
+    const onOneShotFailure = vi.fn();
+    const ext = _createFakeExtension();
+    const ctxHandle = _createFakeContext({ mode: options.mode ?? "rpc" });
+    const handle = _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return _createFakeDispatcher().dispatcher;
+        },
+        reportError,
+        onOneShotFailure,
+      }),
+    );
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+    const providerModel = await _createRealProviderModel();
+    return {
+      owner,
+      ext,
+      ctxHandle,
+      handle,
+      requests: [],
+      check,
+      reportError,
+      onOneShotFailure,
+      ...providerModel,
+      baseFetchCalls,
+    };
+  }
+
+  type RealProviderAttemptOptions = {
+    harness: Readonly<RealProviderHarness>;
+    prompt: string;
+    headers?: Readonly<Record<string, string>>;
+    maxRetries?: number;
+    signal?: AbortSignal;
+  };
+
+  function _createRealProviderCallbacks(
+    harness: Readonly<RealProviderHarness>,
+  ) {
+    const { ext, ctxHandle } = harness;
+    return {
+      onPayload: async (payload: unknown) => {
+        await ext.emit(
+          "before_provider_request",
+          { type: "before_provider_request", payload },
+          ctxHandle.ctx,
+        );
+        return undefined;
+      },
+      onResponse: async (response: {
+        status: number;
+        headers: Record<string, string>;
+      }) => {
+        await ext.emit(
+          "after_provider_response",
+          { type: "after_provider_response", ...response },
+          ctxHandle.ctx,
+        );
+      },
+      onProviderStreamEvent: async (
+        data: unknown,
+        currentModel: { provider: string; api: string; id: string },
+      ) => {
+        await ext.emit(
+          "provider_stream_event",
+          {
+            type: "provider_stream_event",
+            provider: currentModel.provider,
+            api: currentModel.api,
+            model: currentModel.id,
+            data,
+          },
+          ctxHandle.ctx,
+        );
+      },
+    };
+  }
+
+  async function _runRealProviderAttempt(
+    options: Readonly<RealProviderAttemptOptions>,
+  ) {
+    const { harness } = options;
+    return await harness.modelRuntime.completeSimple(
+      harness.model,
+      {
+        messages: [
+          { role: "user", content: options.prompt, timestamp: FIXED_NOW_MS },
+        ],
+      },
+      {
+        apiKey: MAGPIE_MODEL.apiKey,
+        headers: options.headers ? { ...options.headers } : undefined,
+        maxRetries: options.maxRetries ?? 1,
+        signal: options.signal,
+        ..._createRealProviderCallbacks(harness),
+      },
+    );
+  }
+
+  function _wrapGuardedFetchCounter(): () => number {
+    let guardedAttempts = 0;
+    const installedFetch = globalThis.fetch;
+    globalThis.fetch = ((input, init) => {
+      guardedAttempts += 1;
+      return installedFetch(input, init);
+    }) as typeof fetch;
+    return () => {
+      return guardedAttempts;
+    };
+  }
+
+  async function _expectLatchedProviderOutcome(
+    options: Readonly<{
+      harness: Readonly<RealProviderHarness>;
+      providerMessage: unknown;
+    }>,
+  ): Promise<void> {
+    const { harness, providerMessage } = options;
+    const { ctx } = harness.ctxHandle;
+    const replacement = await harness.ext.emit(
+      "message_end",
+      { type: "message_end", message: providerMessage },
+      ctx,
+    );
+    expect(replacement).toMatchObject({
+      message: {
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    await harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      ctx,
+    );
+    expect(harness.owner.getFailure()?.code).toBe("chat-correlation-ambiguous");
+    expect(harness.handle.session.isReady()).toBe(false);
+    expect(harness.reportError).toHaveBeenCalledTimes(1);
+    expect(harness.ctxHandle.abort).toHaveBeenCalled();
+    expect(
+      await harness.ext.emit("input", { type: "input", text: "next" }, ctx),
+    ).toEqual({ action: "handled" });
+    expect(
+      await harness.ext.emit(
+        "tool_call",
+        { type: "tool_call", toolName: "write" },
+        ctx,
+      ),
+    ).toMatchObject({ block: true });
+  }
+
+  it.each(["with-signal", "without-signal"] as const)(
+    "latches ambiguous primary through real pi-ai openai-completions error path and blocks retries and next input (%s)",
+    async (signalMode) => {
+      const harness = await _createRealProviderHarness({ mode: "rpc" });
+      const runAbort = new AbortController();
+      if (signalMode === "with-signal") {
+        harness.ctxHandle.setSignal(runAbort.signal);
+        harness.ctxHandle.abort.mockImplementation(() => {
+          runAbort.abort();
+        });
+      }
+      const primaryHeaders: Record<string, string> = {};
+      await harness.ext.emit(
+        "before_provider_headers",
+        { type: "before_provider_headers", headers: primaryHeaders },
+        harness.ctxHandle.ctx,
+      );
+      await harness.ext.emit(
+        "before_provider_headers",
+        { type: "before_provider_headers", headers: {} },
+        harness.ctxHandle.ctx,
+      );
+      const getGuardedAttempts = _wrapGuardedFetchCounter();
+      const providerMessage = await _runRealProviderAttempt({
+        harness,
+        prompt: "ambiguous real provider turn",
+        headers: primaryHeaders,
+        maxRetries: 1,
+        signal: signalMode === "with-signal" ? runAbort.signal : undefined,
+      });
+
+      expect(harness.baseFetchCalls).toHaveLength(0);
+      expect(harness.check).toHaveBeenCalledTimes(1);
+      if (signalMode === "with-signal") {
+        expect(getGuardedAttempts()).toBeLessThanOrEqual(1);
+      } else {
+        expect(providerMessage.stopReason).toBe("error");
+        expect(providerMessage.errorMessage).toContain("Connection error.");
+      }
+      await _expectLatchedProviderOutcome({ harness, providerMessage });
+    },
+  );
+
+  it("latches ambiguous fetch at transport boundary without retries when headerless overlap reaches real pi-ai", async () => {
+    const harness = await _createRealProviderHarness({ mode: "json" });
+    const runAbort = new AbortController();
+    harness.ctxHandle.setSignal(runAbort.signal);
+    harness.ctxHandle.abort.mockImplementation(() => {
+      runAbort.abort();
+    });
+    const getGuardedAttempts = _wrapGuardedFetchCounter();
+
+    const providerMessage = await _runRealProviderAttempt({
+      harness,
+      prompt: "headerless prepared turn",
+      maxRetries: 1,
+      signal: runAbort.signal,
+    });
+
+    expect(getGuardedAttempts()).toBe(1);
+    expect(harness.baseFetchCalls).toHaveLength(0);
+    expect(harness.onOneShotFailure).toHaveBeenCalled();
+    await _expectLatchedProviderOutcome({ harness, providerMessage });
+  });
+
+  it("keeps ordinary network errors recoverable through real pi-ai retries", async () => {
+    let networkCalls = 0;
+    const harness = await _createRealProviderHarness({
+      mode: "rpc",
+      baseFetch: async () => {
+        networkCalls += 1;
+        if (networkCalls === 1) {
+          throw new TypeError("fetch failed");
+        }
+        return _createSseChatResponse(100);
+      },
+    });
+    const headers: Record<string, string> = {};
+    await harness.ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers },
+      harness.ctxHandle.ctx,
+    );
+    const recovered = await _runRealProviderAttempt({
+      harness,
+      prompt: "transient network retry",
+      headers,
+      maxRetries: 1,
+    });
+    expect(recovered.stopReason).toBe("stop");
+    expect(
+      await harness.ext.emit(
+        "message_end",
+        { type: "message_end", message: recovered },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(harness.owner.getFailure()).toBeUndefined();
+    expect(harness.handle.session.getSnapshot().lastVerifiedInput).toBe(100);
+  });
+
+  it("keeps genuine caller cancellation recoverable through real pi-ai", async () => {
+    const harness = await _createRealProviderHarness({ mode: "rpc" });
+    const headers: Record<string, string> = {};
+    await harness.ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers },
+      harness.ctxHandle.ctx,
+    );
+    const callerAbort = new AbortController();
+    callerAbort.abort(new Error("user cancelled"));
+    const aborted = await _runRealProviderAttempt({
+      harness,
+      prompt: "cancelled turn",
+      headers,
+      maxRetries: 1,
+      signal: callerAbort.signal,
+    });
+    expect(aborted.stopReason).toBe("aborted");
+    expect(
+      await harness.ext.emit(
+        "message_end",
+        { type: "message_end", message: aborted },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(harness.owner.getFailure()).toBeUndefined();
+    expect(
+      await harness.ext.emit(
+        "input",
+        { type: "input", text: "follow up" },
+        harness.ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "continue" });
+  });
 
   async function _finishLivePrimaryAfterPrePrepAux(
     options: Readonly<{

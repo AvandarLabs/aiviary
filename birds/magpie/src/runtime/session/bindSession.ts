@@ -102,6 +102,7 @@ const REPLACEMENT_FAILED_FIX =
   "Relaunch Magpie to restore verified local model enforcement.";
 const WIRE_MODEL_MISMATCH_MESSAGE = `Magpie blocked a provider response whose reported wire model did not match ${MAGPIE_MODEL.id}. Any already streamed text is unreliable.`;
 const WIRE_MODEL_MISMATCH_FIX = `Verify local Ollama tags and active resident with \`ollama list\` and \`ollama ps\`, discard any streamed output, and relaunch Magpie.`;
+const CORRELATION_AMBIGUOUS_FIX = `Check local Ollama status with \`ollama ps\` and \`ollama show ${MAGPIE_MODEL.id}\`, discard any streamed output, and relaunch Magpie.`;
 const OUTPUT_TRUNCATION_MESSAGE =
   "Magpie stopped with an incomplete response because the model reached its output token limit.";
 const OUTPUT_TRUNCATION_FIX =
@@ -1113,18 +1114,39 @@ function _onBeforeProviderHeaders(
   runtime.correlator.recordHeaderToken(token);
 }
 
-/** Begins prepared-turn correlation from a validated hook payload. */
+/** Begins prepared-turn correlation and latches known pre-prep ambiguity. */
 function _beginPreparedTurnCorrelation(
-  options: Readonly<{ runtime: BoundRuntime; payload: unknown }>,
+  options: Readonly<{
+    runtime: BoundRuntime;
+    payload: unknown;
+    ctx: ExtensionContext;
+  }>,
 ): void {
-  const record = options.payload as {
+  const { runtime, payload, ctx } = options;
+  const record = payload as {
     messages: readonly unknown[];
     tools?: readonly unknown[];
   };
-  options.runtime.correlator.beginPreparedTurn({
+  runtime.correlator.beginPreparedTurn({
     messages: record.messages,
     tools: record.tools,
   });
+  const ambiguityMessage = runtime.correlator.getPreparedAmbiguity();
+  if (
+    ambiguityMessage === undefined ||
+    runtime.activeRunSignal?.aborted === true
+  ) {
+    return;
+  }
+  _clearPreparedTurnState(runtime);
+  runtime.accounting.clear();
+  runtime.session.fail({
+    available: false,
+    code: "chat-correlation-ambiguous",
+    message: ambiguityMessage,
+    fix: CORRELATION_AMBIGUOUS_FIX,
+  });
+  _abortContextSafely(ctx);
 }
 
 /** Initializes per-request accounting, latching and aborting on bad data. */
@@ -1188,7 +1210,7 @@ function _prepareProviderRequest(
     return;
   }
   runtime.activeRunSignal = _readRunSignal(ctx);
-  _beginPreparedTurnCorrelation({ runtime, payload: event.payload });
+  _beginPreparedTurnCorrelation({ runtime, payload: event.payload, ctx });
 }
 
 /** Begins accounting and reserves the session attempt before provider send. */

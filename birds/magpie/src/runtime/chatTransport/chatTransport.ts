@@ -33,6 +33,10 @@ const LOOPBACK_OLLAMA_HOSTS = new Set([
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 const MAX_SSE_DONE_LINE_LENGTH = 16;
 const MAX_TRACKED_AUXILIARY_TOKENS = 128;
+const MULTIPLE_PENDING_HEADERS_MESSAGE =
+  "Magpie blocked an ambiguous provider request because multiple pending turn headers preceded preparation.";
+const PENDING_HEADER_OVERFLOW_MESSAGE =
+  "Magpie blocked an ambiguous provider request because pending turn header tracking overflowed before preparation.";
 const SSE_LINE_SPLIT_PATTERN = /\r\n|\n|\r/;
 const CHAT_PAYLOAD_SCHEMA = z.looseObject({
   model: z.string(),
@@ -117,6 +121,8 @@ export type TurnCorrelator = {
   hasConfirmedPrimaryResponse: () => boolean;
   /** Returns true while a primary turn has been prepared and not cleared. */
   isPrepared: () => boolean;
+  /** Returns an ambiguity message if prepared turn ownership is ambiguous. */
+  getPreparedAmbiguity: () => string | undefined;
   /** Retires unused pending nonces to auxiliary scope (e.g. after summary). */
   clearPendingHeader: () => void;
   /** Clears prepared turn state and retires any unused pending nonces. */
@@ -1020,6 +1026,7 @@ export function hashChatPayload(
 type PreparedTurnRecord = {
   headerToken: string | undefined;
   ambiguousHeaderTokens: ReadonlySet<string>;
+  ambiguityMessage: string | undefined;
   estimatedPayloadHash: string;
   admittedPayloadHash: string | undefined;
   inFlightPrimaryCount: number;
@@ -1097,7 +1104,10 @@ function _findTaggedPrimaryConflict(
     turn.headerToken === undefined ||
     input.correlationToken !== turn.headerToken
   ) {
-    return "Magpie blocked a provider request with an unexpected turn correlation token.";
+    return (
+      turn.ambiguityMessage ??
+      "Magpie blocked a provider request with an unexpected turn correlation token."
+    );
   }
   if (turn.inFlightPrimaryCount > 0 || turn.hasCompletedPrimaryResponse) {
     return "Magpie blocked an ambiguous duplicate primary provider request.";
@@ -1133,8 +1143,7 @@ function _correlateTaggedAttempt(
   ) {
     return {
       kind: "reject-ambiguous",
-      message:
-        "Magpie blocked an ambiguous provider request because multiple pending turn headers preceded preparation.",
+      message: turn.ambiguityMessage ?? MULTIPLE_PENDING_HEADERS_MESSAGE,
     };
   }
   const conflict = _findTaggedPrimaryConflict({ turn, input });
@@ -1156,6 +1165,7 @@ function _correlateHeaderlessAttempt(
     return {
       kind: "reject-ambiguous",
       message:
+        turn.ambiguityMessage ??
         "Magpie blocked an ambiguous overlapping provider request without turn correlation.",
     };
   }
@@ -1167,12 +1177,14 @@ function _createPreparedTurnRecord(
   options: Readonly<{
     headerToken: string | undefined;
     ambiguousHeaderTokens: ReadonlySet<string>;
+    ambiguityMessage: string | undefined;
     payloadHash: string;
   }>,
 ): PreparedTurnRecord {
   return {
     headerToken: options.headerToken,
     ambiguousHeaderTokens: options.ambiguousHeaderTokens,
+    ambiguityMessage: options.ambiguityMessage,
     estimatedPayloadHash: options.payloadHash,
     admittedPayloadHash: undefined,
     inFlightPrimaryCount: 0,
@@ -1183,6 +1195,7 @@ function _createPreparedTurnRecord(
 
 type TurnCorrelatorState = {
   pendingHeaderTokens: string[];
+  hasPendingHeaderOverflow: boolean;
   auxiliaryHeaderTokens: Set<string>;
   preparedTurn: PreparedTurnRecord | undefined;
 };
@@ -1193,18 +1206,36 @@ function _retirePendingHeadersInState(state: TurnCorrelatorState): void {
     tokens: state.pendingHeaderTokens.splice(0),
     auxiliaryHeaderTokens: state.auxiliaryHeaderTokens,
   });
+  state.hasPendingHeaderOverflow = false;
 }
 
 /** Claims a single pending nonce or fails closed on ambiguous overlap. */
 function _claimPendingPrimaryTokens(state: TurnCorrelatorState): {
   headerToken: string | undefined;
   ambiguousHeaderTokens: Set<string>;
+  ambiguityMessage: string | undefined;
 } {
   const pending = state.pendingHeaderTokens.splice(0);
-  if (pending.length === 1) {
-    return { headerToken: pending[0], ambiguousHeaderTokens: new Set() };
+  if (state.hasPendingHeaderOverflow) {
+    return {
+      headerToken: undefined,
+      ambiguousHeaderTokens: new Set(pending),
+      ambiguityMessage: PENDING_HEADER_OVERFLOW_MESSAGE,
+    };
   }
-  return { headerToken: undefined, ambiguousHeaderTokens: new Set(pending) };
+  if (pending.length === 1) {
+    return {
+      headerToken: pending[0],
+      ambiguousHeaderTokens: new Set(),
+      ambiguityMessage: undefined,
+    };
+  }
+  return {
+    headerToken: undefined,
+    ambiguousHeaderTokens: new Set(pending),
+    ambiguityMessage:
+      pending.length > 1 ? MULTIPLE_PENDING_HEADERS_MESSAGE : undefined,
+  };
 }
 
 /** Retires a pending nonce only when its own tagged unbound fetch runs. */
@@ -1239,13 +1270,8 @@ function _recordIssuedHeaderToken(
   }
   state.pendingHeaderTokens.push(token);
   if (state.pendingHeaderTokens.length > MAX_TRACKED_AUXILIARY_TOKENS) {
-    const overflow = state.pendingHeaderTokens.shift();
-    if (overflow !== undefined) {
-      _rememberAuxiliaryToken({
-        tokens: state.auxiliaryHeaderTokens,
-        token: overflow,
-      });
-    }
+    state.pendingHeaderTokens.shift();
+    state.hasPendingHeaderOverflow = true;
   }
 }
 
@@ -1293,6 +1319,7 @@ function _beginPreparedTurnInState(
   options.state.preparedTurn = _createPreparedTurnRecord({
     headerToken: claimed.headerToken,
     ambiguousHeaderTokens: claimed.ambiguousHeaderTokens,
+    ambiguityMessage: claimed.ambiguityMessage,
     payloadHash: hashChatPayload(options.payload),
   });
 }
@@ -1316,6 +1343,7 @@ function _clearCorrelatorState(state: TurnCorrelatorState): void {
 export function createTurnCorrelator(): TurnCorrelator {
   const state: TurnCorrelatorState = {
     pendingHeaderTokens: [],
+    hasPendingHeaderOverflow: false,
     auxiliaryHeaderTokens: new Set<string>(),
     preparedTurn: undefined,
   };
@@ -1338,6 +1366,9 @@ export function createTurnCorrelator(): TurnCorrelator {
     },
     isPrepared: () => {
       return state.preparedTurn !== undefined;
+    },
+    getPreparedAmbiguity: () => {
+      return state.preparedTurn?.ambiguityMessage;
     },
     clearPendingHeader: () => {
       _retirePendingHeadersInState(state);
@@ -2133,7 +2164,12 @@ async function _executeCorrelatedAttempt(
 ): Promise<Response> {
   const { state, snapshot, payload, correlation } = options;
   if (correlation.kind === "reject-ambiguous") {
-    throw new Error(correlation.message);
+    _latchAndThrow({
+      state,
+      code: "chat-correlation-ambiguous",
+      message: correlation.message,
+      fix: `Check local Ollama status with \`ollama ps\` and \`ollama show ${MAGPIE_MODEL.id}\`, discard any streamed output, and relaunch Magpie.`,
+    });
   }
   if (correlation.kind === "auxiliary") {
     return await _executeProviderAttempt({

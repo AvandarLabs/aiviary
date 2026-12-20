@@ -3347,10 +3347,11 @@ describe("installChatTransport", () => {
     await expect(
       globalThis.fetch(CHAT_COMPLETIONS_URL, _buildJsonPostInit(dup, hdr)),
     ).rejects.toThrow(/ambiguous|duplicate/i);
+    expect(session.getFailure()?.code).toBe("chat-correlation-ambiguous");
     expect(getBeginCalls()).toBe(1);
     firstGate.resolve(_healthyReadiness());
-    await (await primaryPending).text();
-    expect(providerCalls).toHaveLength(1);
+    await expect(primaryPending).rejects.toThrow(/ambiguous|duplicate/i);
+    expect(providerCalls).toHaveLength(0);
     dispose();
   });
 
@@ -3599,6 +3600,40 @@ describe("installChatTransport", () => {
     },
   );
 
+  function _expectRetiredAndNextTurn(
+    options: Readonly<{
+      correlator: ReturnType<typeof createTurnCorrelator>;
+      retiredToken: string;
+      retiredHash: string;
+    }>,
+  ): void {
+    const nextMessages = [{ role: "user", content: "next primary request" }];
+    const nextHash = hashChatPayload({ messages: nextMessages });
+    options.correlator.recordHeaderToken("next-primary-tok");
+    options.correlator.beginPreparedTurn({ messages: nextMessages });
+    expect(
+      options.correlator.correlate({
+        correlationToken: options.retiredToken,
+        payloadHash: options.retiredHash,
+      }),
+    ).toEqual({ kind: "auxiliary" });
+    expect(
+      options.correlator.correlate({
+        correlationToken: "unknown-tok",
+        payloadHash: options.retiredHash,
+      }),
+    ).toMatchObject({ kind: "reject-ambiguous" });
+    const nextPrimary = options.correlator.correlate({
+      correlationToken: "next-primary-tok",
+      payloadHash: nextHash,
+    });
+    expect(nextPrimary.kind).toBe("primary");
+    if (nextPrimary.kind === "primary") {
+      nextPrimary.onAttemptSettled(true);
+    }
+    expect(options.correlator.hasConfirmedPrimaryResponse()).toBe(true);
+  }
+
   it.each(["summary-first", "primary-first"] as const)(
     "rejects both ambiguous pending headers for distinct unchanged payloads (%s) and retires on clear",
     (order) => {
@@ -3631,14 +3666,257 @@ describe("installChatTransport", () => {
       });
 
       correlator.clear();
-      expect(
-        correlator.correlate({
-          correlationToken: "summary-tok",
-          payloadHash: summaryHash,
-        }),
-      ).toEqual({ kind: "auxiliary" });
+      _expectRetiredAndNextTurn({
+        correlator,
+        retiredToken: "summary-tok",
+        retiredHash: summaryHash,
+      });
     },
   );
+
+  function _seedPendingCapacityBoundary(
+    options: Readonly<{
+      correlator: ReturnType<typeof createTurnCorrelator>;
+      peakPendingHeaders: number;
+      includeSummary: boolean;
+    }>,
+  ): { auxCount: number } {
+    const auxCount = options.includeSummary
+      ? options.peakPendingHeaders - 2
+      : options.peakPendingHeaders - 1;
+    options.correlator.recordHeaderToken("primary-tok");
+    Array.from({ length: auxCount }, (_entry, index) => {
+      return `aux-tok-${index + 1}`;
+    }).forEach((token) => {
+      options.correlator.recordHeaderToken(token);
+    });
+    if (options.includeSummary) {
+      options.correlator.recordHeaderToken("summary-tok");
+    }
+    Array.from({ length: auxCount }, (_entry, index) => {
+      return `aux-tok-${index + 1}`;
+    }).forEach((token) => {
+      const result = options.correlator.correlate({
+        correlationToken: token,
+        payloadHash: hashChatPayload({
+          messages: [{ role: "user", content: `aux payload ${token}` }],
+        }),
+      });
+      expect(result).toEqual({ kind: "auxiliary" });
+    });
+    return { auxCount };
+  }
+
+  it.each([128, 129] as const)(
+    "refuses to confirm a summary before primary settles at peak %i pending headers",
+    (peakPendingHeaders) => {
+      const correlator = createTurnCorrelator();
+      const primaryMessages = [{ role: "user", content: "primary payload" }];
+      const primaryHash = hashChatPayload({ messages: primaryMessages });
+      const summaryHash = hashChatPayload({
+        messages: [{ role: "user", content: "summary payload" }],
+      });
+
+      _seedPendingCapacityBoundary({
+        correlator,
+        peakPendingHeaders,
+        includeSummary: true,
+      });
+      correlator.beginPreparedTurn({ messages: primaryMessages });
+
+      const summaryResult = correlator.correlate({
+        correlationToken: "summary-tok",
+        payloadHash: summaryHash,
+      });
+      expect(summaryResult).toMatchObject({ kind: "reject-ambiguous" });
+      expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+
+      const primaryResult = correlator.correlate({
+        correlationToken: "primary-tok",
+        payloadHash: primaryHash,
+      });
+      expect(primaryResult).toMatchObject({ kind: "reject-ambiguous" });
+      expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+    },
+  );
+
+  it("still binds the sole remaining primary at exact 128 pending headers without overflow", () => {
+    const correlator = createTurnCorrelator();
+    const primaryMessages = [{ role: "user", content: "sole primary" }];
+    const primaryHash = hashChatPayload({ messages: primaryMessages });
+
+    _seedPendingCapacityBoundary({
+      correlator,
+      peakPendingHeaders: 128,
+      includeSummary: false,
+    });
+    correlator.beginPreparedTurn({ messages: primaryMessages });
+
+    const primaryResult = correlator.correlate({
+      correlationToken: "primary-tok",
+      payloadHash: primaryHash,
+    });
+    expect(primaryResult.kind).toBe("primary");
+    if (primaryResult.kind === "primary") {
+      primaryResult.onAttemptSettled(true);
+    }
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(true);
+  });
+
+  function _expectPrimaryBindsAfterReset(
+    options: Readonly<{
+      correlator: ReturnType<typeof createTurnCorrelator>;
+      token: string;
+      messages: ReadonlyArray<Readonly<{ role: string; content: string }>>;
+    }>,
+  ): void {
+    options.correlator.recordHeaderToken(options.token);
+    options.correlator.beginPreparedTurn({ messages: options.messages });
+    const result = options.correlator.correlate({
+      correlationToken: options.token,
+      payloadHash: hashChatPayload({ messages: options.messages }),
+    });
+    expect(result.kind).toBe("primary");
+    if (result.kind === "primary") {
+      result.onAttemptSettled(true);
+    }
+    expect(options.correlator.hasConfirmedPrimaryResponse()).toBe(true);
+  }
+
+  it.each(["clear", "clearPendingHeader"] as const)(
+    "keeps overflow ambiguity active until %s resets it",
+    (resetMethod) => {
+      const correlator = createTurnCorrelator();
+      const primaryMessages = [{ role: "user", content: "post-overflow turn" }];
+      const primaryHash = hashChatPayload({ messages: primaryMessages });
+
+      _seedPendingCapacityBoundary({
+        correlator,
+        peakPendingHeaders: 129,
+        includeSummary: true,
+      });
+      const settledSummary = correlator.correlate({
+        correlationToken: "summary-tok",
+        payloadHash: hashChatPayload({
+          messages: [{ role: "user", content: "settled summary" }],
+        }),
+      });
+      expect(settledSummary).toEqual({ kind: "auxiliary" });
+
+      correlator.recordHeaderToken("candidate-after-drain");
+      correlator.beginPreparedTurn({ messages: primaryMessages });
+      expect(
+        correlator.correlate({
+          correlationToken: "candidate-after-drain",
+          payloadHash: primaryHash,
+        }),
+      ).toMatchObject({ kind: "reject-ambiguous" });
+      expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+
+      correlator.clear();
+      if (resetMethod === "clearPendingHeader") {
+        _seedPendingCapacityBoundary({
+          correlator,
+          peakPendingHeaders: 129,
+          includeSummary: true,
+        });
+        correlator.clearPendingHeader();
+      }
+      _expectPrimaryBindsAfterReset({
+        correlator,
+        token: "fresh-after-reset",
+        messages: primaryMessages,
+      });
+    },
+  );
+
+  it("latches chat-correlation-ambiguous when 129-header overflow blocks a summary fetch", async () => {
+    const harness = await _createTestHarness();
+    const { session, getChecksBeforeAttempts } = await _createReadySession();
+    const correlator = createTurnCorrelator();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const dispose = installChatTransport({
+      session,
+      accounting: createAccounting(),
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+      correlateAttempt: correlator.correlate,
+    });
+    cleanupTasks.push(dispose);
+
+    const payload = _buildChatPayload({
+      messages: [{ role: "user", content: "overflow primary" }],
+    });
+    _seedPendingCapacityBoundary({
+      correlator,
+      peakPendingHeaders: 129,
+      includeSummary: true,
+    });
+    correlator.beginPreparedTurn({
+      messages: payload["messages"] as readonly unknown[],
+    });
+    const summaryInit = _buildJsonPostInit(payload, {
+      [MAGPIE_TURN_CORRELATION_HEADER]: "summary-tok",
+    });
+
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, summaryInit),
+    ).rejects.toThrow(/ambiguous/i);
+    expect(session.getFailure()?.code).toBe("chat-correlation-ambiguous");
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+    expect(getChecksBeforeAttempts()).toBe(0);
+    expect(providerCalls).toHaveLength(0);
+    dispose();
+  });
+
+  it("latches chat-correlation-ambiguous immediately on ambiguous primary reject and blocks retries", async () => {
+    const harness = await _createTestHarness();
+    const { session, getChecksBeforeAttempts } = await _createReadySession();
+    const correlator = createTurnCorrelator();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const dispose = installChatTransport({
+      session,
+      accounting: createAccounting(),
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+      correlateAttempt: correlator.correlate,
+    });
+    cleanupTasks.push(dispose);
+
+    const payload = _buildChatPayload({
+      messages: [{ role: "user", content: "ambiguous primary" }],
+    });
+    correlator.recordHeaderToken("primary-tok");
+    correlator.recordHeaderToken("summary-tok");
+    correlator.beginPreparedTurn({
+      messages: payload["messages"] as readonly unknown[],
+    });
+    const init = _buildJsonPostInit(payload, {
+      [MAGPIE_TURN_CORRELATION_HEADER]: "primary-tok",
+    });
+
+    await expect(globalThis.fetch(CHAT_COMPLETIONS_URL, init)).rejects.toThrow(
+      /ambiguous/i,
+    );
+    expect(session.getFailure()?.code).toBe("chat-correlation-ambiguous");
+    expect(session.signal.aborted).toBe(true);
+    await expect(globalThis.fetch(CHAT_COMPLETIONS_URL, init)).rejects.toThrow(
+      /ambiguous/i,
+    );
+    expect(getChecksBeforeAttempts()).toBe(0);
+    expect(providerCalls).toHaveLength(0);
+    dispose();
+  });
 
   it("still leaves a header-filtered primary unconfirmed after a retired standalone summary", () => {
     const correlator = createTurnCorrelator();
