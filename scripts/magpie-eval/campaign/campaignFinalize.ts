@@ -19,6 +19,10 @@ import {
 } from "../supervisor/supervisor.ts";
 import type { MachineLockHandle } from "../supervisor/supervisor.ts";
 import {
+  isExecutionInterrupted,
+  saveOrdinaryEvidence,
+} from "./campaignState.ts";
+import {
   registerSignalCleanup,
   teardownExecutionState,
 } from "./campaignTeardown.ts";
@@ -123,11 +127,10 @@ function _isVerifiedFullRunSummary(
   );
 }
 
-/** Verifies completion (11 valid pairs: 8 inner, 3 outer) and promotes L4. */
-async function _finalizeCampaignPhase(
+/** Awaits active signal cleanup and returns or rethrows its settled result. */
+async function _resolveSignalSettlement(
   state: ExecutionState,
-  phase: "smoke" | "run",
-): Promise<Summary> {
+): Promise<Summary | undefined> {
   if (state.signalCleanupPromise !== undefined) {
     await state.signalCleanupPromise;
   }
@@ -137,18 +140,37 @@ async function _finalizeCampaignPhase(
   if (state.signalSettlementError !== undefined) {
     throw state.signalSettlementError;
   }
+  return undefined;
+}
+
+/** Verifies completion (11 valid pairs: 8 inner, 3 outer) and promotes L4. */
+async function _finalizeCampaignPhase(
+  state: ExecutionState,
+  phase: "smoke" | "run",
+): Promise<Summary> {
+  const settledBefore = await _resolveSignalSettlement(state);
+  if (settledBefore !== undefined) {
+    return settledBefore;
+  }
   const summary = buildReport({
     campaign: state.campaign,
     resources: state.resources,
     attempts: state.attempts,
     root: state.repoRoot,
   });
-  await state.saveEvidence({
+  const savedSummary = await saveOrdinaryEvidence(state, {
     out: state.canonicalOut,
     kind: "summary",
     value: summary,
   });
+  if (!savedSummary || isExecutionInterrupted(state)) {
+    const settledAfter = await _resolveSignalSettlement(state);
+    if (settledAfter !== undefined) {
+      return settledAfter;
+    }
+  }
   if (
+    !isExecutionInterrupted(state) &&
     _isVerifiedFullRunSummary(state, phase, summary) &&
     state.campaign.gates.L4 !== "passed"
   ) {
@@ -156,13 +178,14 @@ async function _finalizeCampaignPhase(
       ...state.campaign,
       gates: { ...state.campaign.gates, L4: "passed" },
     };
-    await state.saveEvidence({
+    await saveOrdinaryEvidence(state, {
       out: state.canonicalOut,
       kind: "campaign",
       value: state.campaign,
     });
   }
-  return summary;
+  const settledAtEnd = await _resolveSignalSettlement(state);
+  return settledAtEnd ?? summary;
 }
 
 /** Computes next global ordinal strictly above all rows and reservations. */
@@ -230,6 +253,7 @@ function _createExecutionStateFromSnapshot(
     cleanupScratch: execOptions.cleanupOwnedScratch ?? cleanupOwnedScratch,
     writePairMarkers: execOptions.writePairMarkers ?? writePairMarkersAtomic,
     saveEvidence: execOptions.saveEvidence ?? saveEvidence,
+    inFlightEvidenceWrites: new Set(),
     pairMarkersWriteQueue: Promise.resolve(),
     dockerHost: execOptions.dockerHost,
     uvPythonInstallDir: execOptions.uvPythonInstallDir,

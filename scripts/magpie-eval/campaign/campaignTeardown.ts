@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { buildReport } from "../report/report.ts";
 import {
   cleanupScratchConfirmingOwnership,
+  drainInFlightEvidenceWrites,
   persistPairMarkers,
   settleInFlightAsFault,
 } from "./campaignState.ts";
@@ -87,6 +88,7 @@ async function _publishSignalSettledSummary(
       state,
       teardownConfirmed ? "interrupted" : "stop_unconfirmed",
       teardownConfirmed ? undefined : ["interrupted"],
+      { allowDuringSignal: true },
     );
     if (faultSummary !== undefined) {
       state.signalSettledSummary = faultSummary;
@@ -119,6 +121,7 @@ export async function runActiveTeardownsAndRelease(
     state.teardownFailed = true;
     await _retainUncertainOwnershipFaults(state);
   }
+  await drainInFlightEvidenceWrites(state);
   if (state.signalHandlingStarted) {
     await _publishSignalSettledSummary(state, teardownConfirmed);
   }

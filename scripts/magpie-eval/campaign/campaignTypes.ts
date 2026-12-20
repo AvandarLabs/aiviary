@@ -147,6 +147,7 @@ export type ExecutionState = {
   cleanupScratch: typeof cleanupOwnedScratch;
   writePairMarkers: typeof writePairMarkersAtomic;
   saveEvidence: typeof saveEvidence;
+  inFlightEvidenceWrites: Set<Promise<void>>;
   pairMarkersWriteQueue: Promise<void>;
   dockerHost?: string;
   uvPythonInstallDir?: string;

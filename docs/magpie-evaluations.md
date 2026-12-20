@@ -377,13 +377,22 @@ host:
   context). All campaign `pair-markers.json` writes are serialized through one
   async write queue on `ExecutionState` that builds each snapshot from live
   mutated state at write time (preventing delayed earlier writes from
-  regressing a faulted reservation or dropping `invalidGroups`), and on signal
-  interruption `campaignTeardown.ts` publishes and records the settled
-  interruption `Summary` on `ExecutionState` strictly before releasing the
-  machine lock so phase finalization returns that settled summary directly
-  after awaiting `signalCleanupPromise` without ever writing `summary.json`
-  after lock release (protecting any immediately restarted lock owner's
-  summary). Detached local child-spawning
+  regressing a faulted reservation or dropping `invalidGroups`). All ordinary
+  evidence writes (`attempts.jsonl`, smoke/partial/final `summary.json`, and
+  L3/L4 `campaign.json` updates) route through `saveOrdinaryEvidence` on
+  `ExecutionState`, which refuses new ordinary writes once interruption starts
+  and tracks admitted writes in `inFlightEvidenceWrites` until settlement. On
+  signal interruption `campaignTeardown.ts` drains active teardowns (including
+  in-flight scratch allocation, reservation, and cache-clone barriers) and
+  awaits `drainInFlightEvidenceWrites` before publishing and recording the
+  settled interruption `Summary` strictly inside the machine-lock lifetime, so
+  phase finalization returns that settled summary directly after awaiting
+  `signalCleanupPromise` without ever writing evidence after lock release
+  (protecting any immediately restarted lock owner's summary). Slot preparation
+  in `slotDispatch.ts` also races model residency lookup against the campaign
+  `AbortSignal`, stops further residency client calls after cancellation, and
+  rechecks interruption before creating scratch directories, reserving a slot,
+  or dispatching a runner. Detached local child-spawning
   helpers across `inner`, `calibration`, `launchProbe`, and `innerGrade` tests
   reap their POSIX process group (`-pid`) via
   `scripts/magpie-eval/shared/processGroup.ts` using referenced poll timers, a

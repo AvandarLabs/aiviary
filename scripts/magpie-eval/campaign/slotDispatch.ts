@@ -6,8 +6,13 @@ import { runNativeSmevalsReport } from "../inner/inner.ts";
 import type { Slot } from "../schedule/schedule.ts";
 import { cloneVerifiedUvCacheToScratch } from "../stage/stagedCache.ts";
 import { ensureModelResidency } from "../supervisor/supervisor.ts";
+import type {
+  ModelResidencyResult,
+  OllamaResidencyClient,
+} from "../supervisor/supervisor.ts";
 import {
   cleanupScratchConfirmingOwnership,
+  isExecutionInterrupted,
   memoizeTeardown,
   persistPairMarkers,
   reserveSlotDurably,
@@ -302,23 +307,135 @@ function _buildSharedSlotContext(
   };
 }
 
+/** Keeps an in-flight setup step accounted for until lock teardown drains. */
+async function _runWhileLockHeld<T>(
+  state: ExecutionState,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const pending = operation();
+  const waitForSettle: ActiveSlotTeardown = () => {
+    return pending.then(
+      () => {},
+      () => {},
+    );
+  };
+  state.activeTeardowns.add(waitForSettle);
+  try {
+    return await pending;
+  } finally {
+    if (!state.signalHandlingStarted) {
+      state.activeTeardowns.delete(waitForSettle);
+    }
+  }
+}
+
+/** Wraps `ollamaClient` so later residency steps stop after cancellation. */
+function _createAbortCheckedOllamaClient(
+  state: Readonly<ExecutionState>,
+): OllamaResidencyClient {
+  const runUnlessInterrupted = <T>(fn: () => Promise<T>): Promise<T> => {
+    if (isExecutionInterrupted(state)) {
+      return Promise.reject(
+        new Error("Interrupted during model residency lookup."),
+      );
+    }
+    return fn();
+  };
+  return {
+    listTags: () => {
+      return runUnlessInterrupted(() => {
+        return state.ollamaClient.listTags();
+      });
+    },
+    listRunning: () => {
+      return runUnlessInterrupted(() => {
+        return state.ollamaClient.listRunning();
+      });
+    },
+    warmModel: () => {
+      return runUnlessInterrupted(() => {
+        return state.ollamaClient.warmModel();
+      });
+    },
+  };
+}
+
+/** Runs model residency lookup, stopping wait immediately if interrupted. */
+async function _awaitResidencyOrAbort(
+  state: Readonly<ExecutionState>,
+): Promise<ModelResidencyResult | undefined> {
+  if (isExecutionInterrupted(state)) {
+    return undefined;
+  }
+  const signal = state.abortController.signal;
+  const residencyPromise = ensureModelResidency({
+    client: _createAbortCheckedOllamaClient(state),
+    previouslyWarm: state.previouslyWarm,
+    expectedModelDigest: state.campaign.digests.model,
+    expectedActiveContext: state.campaign.configuredContext,
+  });
+  residencyPromise.catch(() => {});
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<undefined>((resolveAbort) => {
+    onAbort = () => {
+      resolveAbort(undefined);
+    };
+    if (signal.aborted) {
+      resolveAbort(undefined);
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const result = await Promise.race([residencyPromise, abortPromise]);
+    return isExecutionInterrupted(state) ? undefined : result;
+  } catch (error: unknown) {
+    if (isExecutionInterrupted(state)) {
+      return undefined;
+    }
+    throw error;
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+/** Prepares inner scratch subdirs and smevals uv cache under the lock. */
+async function _prepareInnerScratchDirs(
+  state: ExecutionState,
+  scratchDir: string,
+): Promise<{ runsDir: string; containerWorkRoot: string; uvCacheDir: string }> {
+  const runsDir = join(scratchDir, "runs");
+  const containerWorkRoot = join(scratchDir, "container");
+  const [, , uvCacheDir] = await _runWhileLockHeld(state, () => {
+    return Promise.all([
+      mkdir(runsDir, { mode: 0o700 }),
+      mkdir(containerWorkRoot, { mode: 0o700 }),
+      cloneVerifiedUvCacheToScratch({
+        stagedCacheDir: state.stagedCacheDir,
+        cacheName: "smevals-cache",
+        scratchDir,
+      }),
+    ]);
+  });
+  return { runsDir, containerWorkRoot, uvCacheDir };
+}
+
 /** Dispatches one inner slot using a scratch copy of smevals cache. */
 async function _dispatchInnerTierSlot(
   options: Readonly<DispatchTierSlotOptions>,
   shared: Readonly<SharedSlotExecContext>,
-): Promise<Attempt> {
+): Promise<Attempt | undefined> {
   const { state, slot, scratchDir, execOptions } = options;
-  const runsDir = join(scratchDir, "runs");
-  const containerWorkRoot = join(scratchDir, "container");
-  const [, , uvCacheDir] = await Promise.all([
-    mkdir(runsDir, { mode: 0o700 }),
-    mkdir(containerWorkRoot, { mode: 0o700 }),
-    cloneVerifiedUvCacheToScratch({
-      stagedCacheDir: state.stagedCacheDir,
-      cacheName: "smevals-cache",
-      scratchDir,
-    }),
-  ]);
+  if (isExecutionInterrupted(state)) {
+    return undefined;
+  }
+  const { runsDir, containerWorkRoot, uvCacheDir } =
+    await _prepareInnerScratchDirs(state, scratchDir);
+  if (isExecutionInterrupted(state)) {
+    return undefined;
+  }
   const innerContext: InnerSlotExecContext = {
     ...shared,
     runsDir,
@@ -332,8 +449,8 @@ async function _dispatchInnerTierSlot(
   } else {
     attempt = await defaultRunInnerSlot(state, innerContext, execOptions);
   }
-  if (state.signalHandlingStarted) {
-    return attempt;
+  if (isExecutionInterrupted(state)) {
+    return undefined;
   }
   setInFlightPhase(state, "reporting");
   return _runInnerNativeReport({
@@ -349,21 +466,29 @@ async function _dispatchInnerTierSlot(
 /** Dispatches one inner or outer slot inside an allocated scratch dir. */
 async function _dispatchTierSlot(
   options: Readonly<DispatchTierSlotOptions>,
-): Promise<Attempt> {
+): Promise<Attempt | undefined> {
   const { state, slot, scratchDir, execOptions } = options;
+  if (isExecutionInterrupted(state)) {
+    return undefined;
+  }
   const shared = _buildSharedSlotContext(options);
   if (slot.tier === "inner") {
     return _dispatchInnerTierSlot(options, shared);
   }
   const jobsDir = join(scratchDir, "jobs");
-  const [, uvCacheDir] = await Promise.all([
-    mkdir(jobsDir, { mode: 0o700 }),
-    cloneVerifiedUvCacheToScratch({
-      stagedCacheDir: state.stagedCacheDir,
-      cacheName: "harbor-cache",
-      scratchDir,
-    }),
-  ]);
+  const [, uvCacheDir] = await _runWhileLockHeld(state, () => {
+    return Promise.all([
+      mkdir(jobsDir, { mode: 0o700 }),
+      cloneVerifiedUvCacheToScratch({
+        stagedCacheDir: state.stagedCacheDir,
+        cacheName: "harbor-cache",
+        scratchDir,
+      }),
+    ]);
+  });
+  if (isExecutionInterrupted(state)) {
+    return undefined;
+  }
   const outerContext: OuterSlotExecContext = {
     ...shared,
     jobsDir,
@@ -399,7 +524,7 @@ async function _dispatchAndSettleReservedSlot(options: {
       actualOrder: reservation.actualOrder,
       execOptions,
     });
-    if (state.signalHandlingStarted) {
+    if (attempt === undefined || isExecutionInterrupted(state)) {
       return undefined;
     }
     const finalAttempt =
@@ -409,7 +534,7 @@ async function _dispatchAndSettleReservedSlot(options: {
     await settleSlotWithAttempt(state, reservation, finalAttempt);
     return finalAttempt;
   } catch (error: unknown) {
-    if (!state.signalHandlingStarted) {
+    if (!isExecutionInterrupted(state)) {
       const faultCode: ReasonCode = state.teardownFailed
         ? "stop_unconfirmed"
         : "process_error";
@@ -419,44 +544,74 @@ async function _dispatchAndSettleReservedSlot(options: {
   }
 }
 
+type PreparedSlot = {
+  scratchDir: string;
+  scratchOwnerId: string;
+  reservation: SlotReservation;
+  previouslyReloaded: boolean;
+};
+
+/** Allocates a scratch dir and records its active ownership under lock. */
+function _createTrackedSlotScratch(
+  state: ExecutionState,
+  slot: Readonly<Slot>,
+  attemptGroup: number,
+): Promise<{ scratchDir: string; scratchOwnerId: string }> {
+  return _runWhileLockHeld(state, async () => {
+    const scratchDir = await createOwnedScratch({
+      parentDir: join(state.runtimeDir, "scratch"),
+      runId: state.campaign.runId,
+      out: state.canonicalOut,
+    });
+    const scratchOwnerId = trackActiveScratchOwnership({
+      state,
+      scratchDir,
+      slot,
+      attemptGroup,
+      actualOrder: state.nextActualOrder,
+    });
+    return { scratchDir, scratchOwnerId };
+  });
+}
+
 /** Checks lock/residency, creates scratch, and durably reserves a slot. */
 async function _prepareAndReserveSlot(
   state: ExecutionState,
   slot: Readonly<Slot>,
   attemptGroup: number,
-): Promise<{
-  scratchDir: string;
-  scratchOwnerId: string;
-  reservation: SlotReservation;
-  previouslyReloaded: boolean;
-}> {
-  await assertMachineLockClearOrOwned(state.lockPath, state.lock);
-  const preResidency = await ensureModelResidency({
-    client: state.ollamaClient,
-    previouslyWarm: state.previouslyWarm,
-    expectedModelDigest: state.campaign.digests.model,
-    expectedActiveContext: state.campaign.configuredContext,
-  });
+): Promise<PreparedSlot | undefined> {
+  if (isExecutionInterrupted(state)) {
+    return undefined;
+  }
+  try {
+    await assertMachineLockClearOrOwned(state.lockPath, state.lock);
+  } catch (error: unknown) {
+    if (isExecutionInterrupted(state)) {
+      return undefined;
+    }
+    throw error;
+  }
+  const preResidency = await _awaitResidencyOrAbort(state);
+  if (preResidency === undefined || isExecutionInterrupted(state)) {
+    return undefined;
+  }
   state.previouslyWarm = true;
-  const scratchDir = await createOwnedScratch({
-    parentDir: join(state.runtimeDir, "scratch"),
-    runId: state.campaign.runId,
-    out: state.canonicalOut,
+  const created = await _createTrackedSlotScratch(state, slot, attemptGroup);
+  if (isExecutionInterrupted(state)) {
+    return undefined;
+  }
+  const reservation = await _runWhileLockHeld(state, () => {
+    return reserveSlotDurably(state, slot, attemptGroup, {
+      warmState: preResidency.warmState,
+      reloaded: preResidency.reloaded,
+    });
   });
-  const scratchOwnerId = trackActiveScratchOwnership({
-    state,
-    scratchDir,
-    slot,
-    attemptGroup,
-    actualOrder: state.nextActualOrder,
-  });
-  const reservation = await reserveSlotDurably(state, slot, attemptGroup, {
-    warmState: preResidency.warmState,
-    reloaded: preResidency.reloaded,
-  });
+  if (reservation === undefined || isExecutionInterrupted(state)) {
+    return undefined;
+  }
   return {
-    scratchDir,
-    scratchOwnerId,
+    scratchDir: created.scratchDir,
+    scratchOwnerId: created.scratchOwnerId,
     reservation,
     previouslyReloaded: preResidency.reloaded,
   };
@@ -468,6 +623,9 @@ export async function executeOneSlot(
 ): Promise<Attempt | undefined> {
   const { state, slot, attemptGroup, execOptions } = options;
   const prepared = await _prepareAndReserveSlot(state, slot, attemptGroup);
+  if (prepared === undefined || isExecutionInterrupted(state)) {
+    return undefined;
+  }
   let primaryError: unknown;
   let hasPrimaryError = false;
   let settledAttempt: Attempt | undefined;
@@ -485,7 +643,7 @@ export async function executeOneSlot(
     primaryError = error;
     hasPrimaryError = true;
   }
-  if (!state.teardownFailed && !state.signalHandlingStarted) {
+  if (!state.teardownFailed && !isExecutionInterrupted(state)) {
     await cleanupScratchConfirmingOwnership({
       state,
       scratchDir: prepared.scratchDir,

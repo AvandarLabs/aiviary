@@ -5,7 +5,12 @@ import {
 } from "../report/bootstrap.ts";
 import { buildReport } from "../report/report.ts";
 import type { SchedulePair } from "../schedule/schedule.ts";
-import { persistPairMarkers, recordFaultAndHalt } from "./campaignState.ts";
+import {
+  isExecutionInterrupted,
+  persistPairMarkers,
+  recordFaultAndHalt,
+  saveOrdinaryEvidence,
+} from "./campaignState.ts";
 import type {
   CommitValidatedPairOptions,
   ExecutePairsOptions,
@@ -68,6 +73,30 @@ function _assertInnerSmokeValidated(state: Readonly<ExecutionState>): void {
   }
 }
 
+/** Promotes L3 gate once both smoke pairs have verified execution. */
+async function _promoteSmokeGateIfReady(state: ExecutionState): Promise<void> {
+  if (isExecutionInterrupted(state)) {
+    return;
+  }
+  const outerRows = state.completedRowsByPair.get(SMOKE_OUTER_PAIR_ID) ?? [];
+  const smokeDone =
+    state.completedPairGroups.has(SMOKE_INNER_PAIR_ID) &&
+    state.completedPairGroups.has(SMOKE_OUTER_PAIR_ID) &&
+    hasActualHarborVerifierExecution(outerRows);
+  if (!smokeDone || state.campaign.gates.L3 === "passed") {
+    return;
+  }
+  state.campaign = {
+    ...state.campaign,
+    gates: { ...state.campaign.gates, L3: "passed" },
+  };
+  await saveOrdinaryEvidence(state, {
+    out: state.canonicalOut,
+    kind: "campaign",
+    value: state.campaign,
+  });
+}
+
 /** Commits a validated pair marker, updates summary on smoke, promotes L3. */
 async function _commitValidatedPair(
   options: Readonly<CommitValidatedPairOptions>,
@@ -77,7 +106,7 @@ async function _commitValidatedPair(
   state.completedRowsByPair.set(pair.pairId, [...pairRows]);
   await persistPairMarkers(state);
   await execOptions.onPairCommitted?.(pair.pairId);
-  if (state.signalHandlingStarted) {
+  if (isExecutionInterrupted(state)) {
     return;
   }
   if (pair.smoke) {
@@ -87,28 +116,16 @@ async function _commitValidatedPair(
       attempts: state.attempts,
       root: state.repoRoot,
     });
-    await state.saveEvidence({
+    const savedSummary = await saveOrdinaryEvidence(state, {
       out: state.canonicalOut,
       kind: "summary",
       value: summary,
     });
+    if (!savedSummary) {
+      return;
+    }
   }
-  const outerRows = state.completedRowsByPair.get(SMOKE_OUTER_PAIR_ID) ?? [];
-  const smokeDone =
-    state.completedPairGroups.has(SMOKE_INNER_PAIR_ID) &&
-    state.completedPairGroups.has(SMOKE_OUTER_PAIR_ID) &&
-    hasActualHarborVerifierExecution(outerRows);
-  if (smokeDone && state.campaign.gates.L3 !== "passed") {
-    state.campaign = {
-      ...state.campaign,
-      gates: { ...state.campaign.gates, L3: "passed" },
-    };
-    await state.saveEvidence({
-      out: state.canonicalOut,
-      kind: "campaign",
-      value: state.campaign,
-    });
-  }
+  await _promoteSmokeGateIfReady(state);
 }
 
 /** Executes and persists one arm of a pair, halting immediately on fault. */
