@@ -85,11 +85,12 @@ helpers shared by Magpie's model and runtime checks:
   bounded Ollama inspection, cold-load admission, and warm-lease proof
   described below. Per-request input integrity accounting lives under
   `birds/magpie/src/runtime/inputIntegrity/`, serialized child lease
-  coordination and status formatting live under
-  `birds/magpie/src/runtime/session/`, and physical provider chat send
-  enforcement lives under `birds/magpie/src/runtime/chatTransport/`; extension
-  hook binding and real-CLI end-to-end verification remain to be connected in
-  subsequent M3 steps.
+  coordination, status formatting, and extension hook binding live under
+  `birds/magpie/src/runtime/session/` (`bindSession.ts`, bound by
+  `birds/magpie/extensions/magpieModelLock.ts`), and physical provider chat
+  send enforcement lives under `birds/magpie/src/runtime/chatTransport/`.
+  Assistant usage-verdict reconciliation inside the bound `message_end`
+  handler and live host calibration remain for Tasks 9 and 10.
 
 ## Bounded Direct Ollama Observation Adapter
 
@@ -563,8 +564,83 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   `birds/magpie/src/runtime/chatTransport/chatTransport.test.ts` prove redirect
   denial across `301`/`302`/`303`/`307`/`308` and proxy bypass against
   independent ephemeral loopback servers (after positive sink and proxy
-  controls). Full real-CLI redirect denial and child lock proof against the
-  pinned `dist/bundle/cli.js` bundle are wired and verified in Batch C.
+  controls), and real-CLI tests in
+  `birds/magpie/src/runtime/__tests__/cliLock.test.ts` verify `307`/`308`
+  chat redirect denial with zero sink hits against the pinned
+  `dist/bundle/cli.js` bundle.
+
+## Child Extension Binding, Process Lifetime, and Modes
+
+`birds/magpie/extensions/magpieModelLock.ts` remains Magpie's first bird
+extension (loaded immediately after core branding) and delegates child runtime
+wiring to `bindSession()` in `birds/magpie/src/runtime/session/bindSession.ts`
+together with `isLockedModel()` and `restoreMagpieModel()` in
+`birds/magpie/src/model/restoreMagpieModel/restoreMagpieModel.ts`.
+
+### Contract Verification and Reentrant Restoration
+
+- **Full prescribed model check (`isLockedModel`):** Requires exact `provider`
+  (`ollama`), `id` (`inkling-2-mini-128k`), `api` (`openai-completions`),
+  `baseUrl` (`http://127.0.0.1:11434/v1`), `contextWindow` (`131072`),
+  `maxTokens` (`32768`), text-only `input` (`["text"]`), and pinned compat
+  (`{ maxTokensField: "max_tokens" }` with no extra defined overrides).
+- **Verified restoration (`restoreMagpieModel`):** Selects only a valid scoped
+  candidate matching `isLockedModel()`, translates setter rejections into
+  `"unavailable"`, and re-reads `ctx.model` after `pi.setModel()` returns so a
+  lying setter or nested drift cannot pass as restored.
+- **Reentrancy and mid-generation drift:** `bindSession()` holds a reentrancy
+  guard through awaited restoration so a recursively emitted `model_select`
+  returns immediately without re-entering or waiting on the same restore; the
+  outer call verifies `ctx.model` on return. Any failed restore latches. Model
+  drift observed while generation is active (`isPreparedTurn` or
+  `session.getSnapshot().isGenerating`) latches and aborts immediately.
+
+### Process Lifetime, Replacement, and Mode Differences
+
+- **Single process-wide owner:** `extensions/magpieModelLock.ts` obtains one
+  child-process `SessionOwner` from `getProcessSessionOwner()`, stored under
+  `Symbol.for("avandar.magpie.runtime.v1")` on `globalThis` with no durable
+  files or cross-process state. Because pi's `jiti` loader reloads extensions
+  with `moduleCache: false`, the global symbol ensures `/reload`, `/new`,
+  `/resume`, and `/fork` replacements cannot clear a latched runtime failure.
+  Unit tests inject private `createSessionOwner()` instances.
+- **Gate-first startup and per-turn hooks:** Every new session starts blocked.
+  On `session_start`, Magpie binds the active context, publishes `"blocked"`,
+  restores the locked model, and independently verifies the local resident via
+  `session.start()` before opening `input`. `before_provider_request` begins
+  per-request accounting and reserves the turn (`session.reserveAttempt()`),
+  `installChatTransport()` enforces physical send rules and retries, assistant
+  `message_end` runs `session.complete()` on completed responses (or
+  `session.cancelAttempt()` on ordinary `error`/`aborted`) and clears counts in
+  `finally` (replacing failed post-checks with empty same-role error content
+  and a stable non-retryable message), `agent_settled` cleans up dangling
+  reservations if a run aborts before `message_end`, and `tool_call` acts as a
+  last-resort `{ block: true, reason }` gate. Task 9 extends this same
+  `message_end` handler with the input-integrity usage verdict without doubling
+  lifecycle checks.
+- **Session switches and replacement teardown:** `session_before_switch`
+  preserves `assertBirdSession()` confinement (including `PI_PACKAGE_DIR`
+  `configDir` collision checks and the `reason === "new"` exception); a
+  cancelled foreign switch never disposes the active session or clears its
+  footer. On `session_shutdown` (`quit`, `reload`, `resume`, `new`, or `fork`),
+  only that instance cancels its own checks and timer, unsubscribes its
+  handlers, restores `globalThis.fetch` if still current, clears
+  `magpie-runtime` with `undefined`, and closes its private direct dispatcher
+  without resetting any latched process failure. If a prior shutdown was
+  interrupted, creating the replacement claims ownership first and silently
+  cleans up the superseded session without invoking stale UI contexts.
+- **Mode behavior and exit status:** Footer state is published via
+  `ctx.ui.setStatus("magpie-runtime", text)` (forwarded as `setStatus`
+  `extension_ui_request` events in RPC mode). On the first runtime fault,
+  Magpie synchronously latches, replaces stale success with `"blocked"`,
+  cancels pending requests, aborts the active run, emits one sanitized
+  `Output.error({ command: "magpie", message, fix })` on stderr (keeping stdout
+  valid JSON/text/RPC and never echoing prompt text or redirect targets), and
+  preserves UI notifications for lock failures. In `ctx.mode === "json"` and
+  `ctx.mode === "print"`, the entry callback sets `process.exitCode = 1`
+  (because pinned print mode checks the assistant stop reason only for text and
+  never for blocked prompts or JSON mode). Magpie never calls `process.exit()`
+  and never shuts down a blocked `rpc` or `tui` session.
 
 ## Deliberate Digest Replacement Policy
 

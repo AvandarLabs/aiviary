@@ -205,12 +205,23 @@ HTTP redirects denied and `--help`, `--version`, `--pi-help`, and rejected
 flags remaining completely network-free. Magpie keeps
 the base model prescribed through M9; M10 re-evaluates the adapter after the
 harness is built out. `--model`, `--provider`, and `--models` are refused,
-and Magpie's `magpieModelLock.ts` extension guards `session_before_switch` with
-`assertBirdSession()` (using `ctx.sessionManager.getSessionDir()` and
-`PI_PACKAGE_DIR`) before opening the target session, reasserts the lock on
-`session_start` and `model_select` via `restoreMagpieModel()`, and blocks
-generation (`input`, `before_agent_start`, and `agent_start`) if restoration is
-unavailable. Its explicit extension order is core branding,
+and Magpie's `magpieModelLock.ts` extension binds `bindSession()` (using one
+process-wide owner on `Symbol.for("avandar.magpie.runtime.v1")`), guards
+`session_before_switch` with `assertBirdSession()` (using
+`ctx.sessionManager.getSessionDir()` and `PI_PACKAGE_DIR`) before opening the
+target session without treating cancelled foreign switches as disposal,
+verifies the full prescribed model contract via `isLockedModel()` and
+`restoreMagpieModel()` before independently checking local residency on
+`session_start`, reasserts the lock on `model_select` (aborting mid-generation
+drift and never clearing a latched failure), wraps direct chat attempts with
+`installChatTransport()`, coordinates per-turn reservations and post-chat
+verification across `before_provider_request`, `message_end`, and `tool_call`,
+publishes `magpie-runtime` footer status via `ctx.ui.setStatus()`, emits
+sanitized `Output.error` diagnostics on stderr, sets `process.exitCode = 1` for
+failed `json`/`print` one-shot runs without calling `process.exit()` or
+shutting down blocked `rpc`/`tui` sessions, and blocks generation (`input`,
+`before_agent_start`, `agent_start`, `tool_call`, and chat sends) whenever the
+child is unready or latched. Its explicit extension order is core branding,
 `extensions/magpieModelLock.ts`, `vendor/read-dir-redirect.ts`,
 `vendor/repetition-loop-abort.ts` (from `alisorcorp/pi-small-model-addons`
 commit `e251d0bb5b650b30b395b61cd8de901533b3944a`), and the resolved

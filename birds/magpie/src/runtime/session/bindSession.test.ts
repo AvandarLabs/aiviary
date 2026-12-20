@@ -1,0 +1,1235 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Dispatcher } from "undici";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
+import type { LockedModelCandidate } from "../../model/restoreMagpieModel/restoreMagpieModel.ts";
+import {
+  FIXED_NOW_MS,
+  OBSERVED_CONTEXT_LENGTH,
+  OBSERVED_INSTALLED_SIZE,
+  OBSERVED_MODEL_ID,
+  OBSERVED_PINNED_DIGEST,
+  SYNTHETIC_LOADED_SIZE,
+} from "../__tests__/observations.ts";
+import { CHAT_COMPLETIONS_URL } from "../chatTransport/chatTransport.ts";
+import type {
+  ReadinessResult,
+  VerifiedResidentSnapshot,
+} from "../readiness/readiness.ts";
+import {
+  BLOCKED_ASSISTANT_ERROR_MESSAGE,
+  MAGPIE_RUNTIME_OWNER_SYMBOL,
+  bindSession,
+  getProcessSessionOwner,
+} from "./bindSession.ts";
+import type { BoundExtensionHandle } from "./bindSession.ts";
+import { SESSION_IDLE_HEARTBEAT_MS, createSessionOwner } from "./session.ts";
+import type { SessionCheckRequest, SessionOwner } from "./session.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY } from "./status.ts";
+
+type FakeEventHandler = (event: unknown, ctx: unknown) => unknown;
+
+type Deferred<TValue> = {
+  promise: Promise<TValue>;
+  resolve: (value: TValue) => void;
+  reject: (reason?: unknown) => void;
+};
+
+type FakeExtensionHarness = {
+  pi: ExtensionAPI;
+  handlers: Map<string, FakeEventHandler>;
+  setModel: ReturnType<typeof vi.fn<(model: unknown) => Promise<boolean>>>;
+  emit: (event: string, payload: unknown, ctx: unknown) => Promise<unknown>;
+};
+
+type FakeContextOptions = {
+  mode?: "tui" | "rpc" | "json" | "print";
+  initialModel?: LockedModelCandidate | undefined;
+  scopedModels?: ReadonlyArray<Readonly<{ model: LockedModelCandidate }>>;
+  sessionDir?: string;
+};
+
+type FakeContextHandle = {
+  ctx: Record<string, unknown>;
+  getModel: () => LockedModelCandidate | undefined;
+  setActiveModel: (nextModel: LockedModelCandidate | undefined) => void;
+  abort: ReturnType<typeof vi.fn<() => void>>;
+  shutdown: ReturnType<typeof vi.fn<() => void>>;
+  notify: ReturnType<typeof vi.fn<(message: string, type?: string) => void>>;
+  setStatus: ReturnType<
+    typeof vi.fn<(key: string, text: string | undefined) => void>
+  >;
+};
+
+const activeHandles: BoundExtensionHandle[] = [];
+const originalFetch = globalThis.fetch;
+
+function _createDeferred<TValue>(): Deferred<TValue> {
+  let resolve!: (value: TValue) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<TValue>((resolveFn, rejectFn) => {
+    resolve = resolveFn;
+    reject = rejectFn;
+  });
+  return { promise, resolve, reject };
+}
+
+function _createLockedModel(
+  overrides: Readonly<Partial<LockedModelCandidate>> = {},
+): LockedModelCandidate {
+  return {
+    provider: MAGPIE_MODEL.provider,
+    id: MAGPIE_MODEL.id,
+    api: MAGPIE_MODEL.api,
+    baseUrl: MAGPIE_MODEL.baseUrl,
+    contextWindow: MAGPIE_MODEL.contextWindow,
+    maxTokens: MAGPIE_MODEL.maxTokens,
+    input: [MAGPIE_MODEL.input],
+    compat: { maxTokensField: MAGPIE_MODEL.maxTokensField },
+    ...overrides,
+  };
+}
+
+function _createForeignModel(): LockedModelCandidate {
+  return {
+    provider: "openai",
+    id: "gpt-4o",
+    api: "openai-completions",
+    baseUrl: "https://api.openai.com/v1",
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+    input: ["text"],
+    compat: { maxTokensField: "max_tokens" },
+  };
+}
+
+function _createResidentSnapshot(
+  overrides: Readonly<Partial<VerifiedResidentSnapshot>> = {},
+): VerifiedResidentSnapshot {
+  const checkedAtMs = overrides.checkedAtMs ?? FIXED_NOW_MS;
+  const expiresAtMs = overrides.expiresAtMs ?? checkedAtMs + 600_000;
+  return {
+    name: `${OBSERVED_MODEL_ID}:latest`,
+    digest: OBSERVED_PINNED_DIGEST,
+    installedBytes: OBSERVED_INSTALLED_SIZE,
+    size: SYNTHETIC_LOADED_SIZE,
+    sizeVram: SYNTHETIC_LOADED_SIZE,
+    contextLength: OBSERVED_CONTEXT_LENGTH,
+    expiresAtMs,
+    isIndefiniteLease: false,
+    remainingMs: expiresAtMs - checkedAtMs,
+    checkedAtMs,
+    foreignCount: 0,
+    foreignIdentities: [],
+    acquired: false,
+    hasLongerLease: false,
+    warnings: [],
+    runner: "mlx",
+    ...overrides,
+  };
+}
+
+function _healthyReadiness(
+  overrides: Readonly<Partial<VerifiedResidentSnapshot>> = {},
+): ReadinessResult {
+  return { ok: true, value: _createResidentSnapshot(overrides) };
+}
+
+function _failedReadiness(
+  overrides: Readonly<{ message?: string; fix?: string }> = {},
+): ReadinessResult {
+  return {
+    ok: false,
+    code: "absent-during-session",
+    failure: {
+      available: false,
+      message:
+        overrides.message ??
+        `Prescribed model ${MAGPIE_MODEL.id} is no longer resident in Ollama.`,
+      fix:
+        overrides.fix ??
+        "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+    },
+  };
+}
+
+function _createFakeDispatcher(): {
+  dispatcher: Dispatcher;
+  close: ReturnType<typeof vi.fn<() => Promise<void>>>;
+} {
+  const close = vi.fn(async () => {});
+  return {
+    dispatcher: { close } as unknown as Dispatcher,
+    close,
+  };
+}
+
+function _createFakeExtension(
+  setModelImpl: (model: unknown) => Promise<boolean> = async () => {
+    return true;
+  },
+): FakeExtensionHarness {
+  const handlers = new Map<string, FakeEventHandler>();
+  const setModel = vi.fn(setModelImpl);
+  const pi = {
+    on: (event: string, handler: FakeEventHandler) => {
+      handlers.set(event, handler);
+      return () => {
+        if (handlers.get(event) === handler) {
+          handlers.delete(event);
+        }
+      };
+    },
+    setModel,
+  } as unknown as ExtensionAPI;
+
+  return {
+    pi,
+    handlers,
+    setModel,
+    emit: async (event, payload, ctx) => {
+      const handler = handlers.get(event);
+      return handler === undefined ? undefined : await handler(payload, ctx);
+    },
+  };
+}
+
+function _createFakeContext(
+  options: Readonly<FakeContextOptions> = {},
+): FakeContextHandle {
+  let activeModel =
+    "initialModel" in options ? options.initialModel : _createLockedModel();
+  const abort = vi.fn();
+  const shutdown = vi.fn();
+  const notify = vi.fn();
+  const setStatus = vi.fn();
+  const scopedModels = options.scopedModels ?? [
+    { model: _createLockedModel() },
+  ];
+  const sessionDir = options.sessionDir ?? "/tmp/magpie-test-sessions";
+  const ctx: Record<string, unknown> = {
+    mode: options.mode ?? "rpc",
+    get model() {
+      return activeModel;
+    },
+    scopedModels,
+    sessionManager: {
+      getSessionDir: () => {
+        return sessionDir;
+      },
+    },
+    ui: { notify, setStatus },
+    abort,
+    shutdown,
+  };
+  return {
+    ctx,
+    getModel: () => {
+      return activeModel;
+    },
+    setActiveModel: (nextModel) => {
+      activeModel = nextModel;
+    },
+    abort,
+    shutdown,
+    notify,
+    setStatus,
+  };
+}
+
+function _createAssistantMessage(
+  overrides: Readonly<Record<string, unknown>> = {},
+): Record<string, unknown> {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text: "OK" }],
+    api: MAGPIE_MODEL.api,
+    provider: MAGPIE_MODEL.provider,
+    model: MAGPIE_MODEL.id,
+    usage: {
+      input: 100,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 105,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: FIXED_NOW_MS,
+    ...overrides,
+  };
+}
+
+function _installFakeChatFetch(): {
+  requests: Array<{ url: string; method: string; body: string | undefined }>;
+} {
+  const requests: Array<{
+    url: string;
+    method: string;
+    body: string | undefined;
+  }> = [];
+  globalThis.fetch = (async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ) => {
+    const parsedUrl = new URL(
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url,
+    );
+    requests.push({
+      url: parsedUrl.pathname,
+      method: init?.method ?? "GET",
+      body: typeof init?.body === "string" ? init.body : undefined,
+    });
+    return new Response(
+      JSON.stringify({
+        id: "cmpl-1",
+        choices: [],
+        usage: { prompt_tokens: 10 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+  return { requests };
+}
+
+function _trackHandle(handle: BoundExtensionHandle): BoundExtensionHandle {
+  activeHandles.push(handle);
+  return handle;
+}
+
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const handle of activeHandles.splice(0)) {
+    await handle.dispose();
+  }
+  globalThis.fetch = originalFetch;
+  Reflect.deleteProperty(globalThis, MAGPIE_RUNTIME_OWNER_SYMBOL);
+});
+
+describe("getProcessSessionOwner", () => {
+  it("shares one process-wide SessionOwner via Symbol.for(avandar.magpie.runtime.v1)", () => {
+    const firstOwner = getProcessSessionOwner();
+    const secondOwner = getProcessSessionOwner();
+    expect(firstOwner).toBe(secondOwner);
+    expect(
+      (globalThis as Record<PropertyKey, unknown>)[MAGPIE_RUNTIME_OWNER_SYMBOL],
+    ).toBe(firstOwner);
+  });
+});
+
+describe("bindSession", () => {
+  it("gates input, agent, tools, and chat until session_start restores and verifies the resident", async () => {
+    const { requests } = _installFakeChatFetch();
+    const owner = createSessionOwner();
+    const startDeferred = _createDeferred<ReadinessResult>();
+    const check = vi.fn(async (request: Readonly<SessionCheckRequest>) => {
+      if (request.phase === "start") {
+        return await startDeferred.promise;
+      }
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const ext = _createFakeExtension();
+    const ctxHandle = _createFakeContext({ mode: "rpc" });
+
+    _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+      }),
+    );
+
+    // Before session_start: everything is gated.
+    expect(
+      await ext.emit(
+        "input",
+        { type: "input", text: "early", source: "rpc" },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "handled" });
+    expect(
+      await ext.emit(
+        "tool_call",
+        { type: "tool_call", toolCallId: "t1", toolName: "read", input: {} },
+        ctxHandle.ctx,
+      ),
+    ).toMatchObject({ block: true });
+    expect(ctxHandle.abort).toHaveBeenCalledTimes(1);
+    await ext.emit(
+      "before_agent_start",
+      { type: "before_agent_start" },
+      ctxHandle.ctx,
+    );
+    expect(ctxHandle.abort).toHaveBeenCalledTimes(2);
+    await ext.emit("agent_start", { type: "agent_start" }, ctxHandle.ctx);
+    expect(ctxHandle.abort).toHaveBeenCalledTimes(3);
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        body: JSON.stringify({
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "early" }],
+        }),
+      }),
+    ).rejects.toThrow();
+    expect(requests).toHaveLength(0);
+
+    // During session_start: blocked, then waiting; input remains blocked.
+    const startPromise = ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+    expect(ctxHandle.setStatus).toHaveBeenCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      expect.stringContaining("blocked"),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctxHandle.setStatus).toHaveBeenCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      expect.stringContaining("waiting"),
+    );
+    expect(
+      await ext.emit(
+        "input",
+        { type: "input", text: "still starting", source: "rpc" },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "handled" });
+
+    // Once verified: input opens and ready status appears.
+    startDeferred.resolve(_healthyReadiness());
+    await startPromise;
+    expect(check).toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "start" }),
+    );
+    expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      `ready · ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} · ?/131072 · 22.0 GiB`,
+    );
+    expect(
+      await ext.emit(
+        "input",
+        { type: "input", text: "hello", source: "rpc" },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "continue" });
+    expect(reportError).not.toHaveBeenCalled();
+  });
+
+  it("holds a reentrancy guard through recursive model_select and calls setModel once", async () => {
+    const owner = createSessionOwner();
+    const check = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const ctxHandle = _createFakeContext({
+      mode: "rpc",
+      initialModel: _createLockedModel({ baseUrl: "http://127.0.0.1:9999/v1" }),
+      scopedModels: [{ model: _createLockedModel() }],
+    });
+    const ext = _createFakeExtension(async (model) => {
+      const candidate = model as LockedModelCandidate;
+      ctxHandle.setActiveModel(candidate);
+      await ext.emit(
+        "model_select",
+        {
+          type: "model_select",
+          model: candidate,
+          previousModel: _createForeignModel(),
+          source: "set",
+        },
+        ctxHandle.ctx,
+      );
+      return true;
+    });
+
+    _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError: vi.fn(),
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "resume" },
+      ctxHandle.ctx,
+    );
+
+    expect(ext.setModel).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(owner.getFailure()).toBeUndefined();
+    expect(
+      await ext.emit(
+        "input",
+        { type: "input", text: "ok", source: "rpc" },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "continue" });
+  });
+
+  it("latches when nested model_select drifts ctx.model away before setModel returns", async () => {
+    const owner = createSessionOwner();
+    const check = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const driftedModel = _createLockedModel({
+      baseUrl: "http://127.0.0.1:9999/v1",
+    });
+    const ctxHandle = _createFakeContext({
+      mode: "rpc",
+      initialModel: _createForeignModel(),
+      scopedModels: [{ model: _createLockedModel() }],
+    });
+    const ext = _createFakeExtension(async () => {
+      ctxHandle.setActiveModel(driftedModel);
+      await ext.emit(
+        "model_select",
+        {
+          type: "model_select",
+          model: driftedModel,
+          previousModel: _createForeignModel(),
+          source: "set",
+        },
+        ctxHandle.ctx,
+      );
+      return true;
+    });
+
+    _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+
+    expect(ext.setModel).toHaveBeenCalledTimes(1);
+    expect(check).not.toHaveBeenCalled();
+    expect(owner.getFailure()).toBeDefined();
+    expect(ctxHandle.notify).toHaveBeenCalled();
+    expect(reportError).toHaveBeenCalledTimes(1);
+    expect(
+      await ext.emit(
+        "input",
+        { type: "input", text: "blocked", source: "rpc" },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "handled" });
+  });
+
+  it.each([
+    {
+      label: "missing candidate",
+      scopedModels: [] as ReadonlyArray<
+        Readonly<{ model: LockedModelCandidate }>
+      >,
+      setModel: async () => {
+        return true;
+      },
+      expectedSetModelCalls: 0,
+    },
+    {
+      label: "same-ID wrong-endpoint candidate only",
+      scopedModels: [
+        { model: _createLockedModel({ baseUrl: "http://127.0.0.1:9999/v1" }) },
+      ],
+      setModel: async () => {
+        return true;
+      },
+      expectedSetModelCalls: 0,
+    },
+    {
+      label: "setter refusal",
+      scopedModels: [{ model: _createLockedModel() }],
+      setModel: async () => {
+        return false;
+      },
+      expectedSetModelCalls: 1,
+    },
+    {
+      label: "setter rejection",
+      scopedModels: [{ model: _createLockedModel() }],
+      setModel: async () => {
+        throw new Error("auth failure");
+      },
+      expectedSetModelCalls: 1,
+    },
+    {
+      label: "setter lying about success",
+      scopedModels: [{ model: _createLockedModel() }],
+      setModel: async () => {
+        return true;
+      },
+      expectedSetModelCalls: 1,
+    },
+  ])(
+    "latches failure on $label and never clears latch on later model_select",
+    async ({ scopedModels, setModel, expectedSetModelCalls }) => {
+      const owner = createSessionOwner();
+      const check = vi.fn(async () => {
+        return _healthyReadiness();
+      });
+      const fakeDispatcher = _createFakeDispatcher();
+      const reportError = vi.fn();
+      const ctxHandle = _createFakeContext({
+        mode: "rpc",
+        initialModel: _createForeignModel(),
+        scopedModels,
+      });
+      const ext = _createFakeExtension(setModel);
+
+      _trackHandle(
+        bindSession({
+          pi: ext.pi,
+          owner,
+          check,
+          createDispatcher: () => {
+            return fakeDispatcher.dispatcher;
+          },
+          reportError,
+        }),
+      );
+
+      await ext.emit(
+        "session_start",
+        { type: "session_start", reason: "startup" },
+        ctxHandle.ctx,
+      );
+
+      expect(ext.setModel).toHaveBeenCalledTimes(expectedSetModelCalls);
+      expect(check).not.toHaveBeenCalled();
+      expect(owner.getFailure()).toBeDefined();
+      expect(ctxHandle.notify).toHaveBeenCalled();
+      expect(reportError).toHaveBeenCalledTimes(1);
+
+      // Even if a later model_select switches to the valid model, latch stays.
+      const validModel = _createLockedModel();
+      ctxHandle.setActiveModel(validModel);
+      await ext.emit(
+        "model_select",
+        {
+          type: "model_select",
+          model: validModel,
+          previousModel: _createForeignModel(),
+          source: "set",
+        },
+        ctxHandle.ctx,
+      );
+
+      expect(owner.getFailure()).toBeDefined();
+      expect(
+        await ext.emit(
+          "input",
+          { type: "input", text: "still blocked", source: "rpc" },
+          ctxHandle.ctx,
+        ),
+      ).toEqual({ action: "handled" });
+      expect(
+        await ext.emit(
+          "tool_call",
+          { type: "tool_call", toolCallId: "t1", toolName: "bash", input: {} },
+          ctxHandle.ctx,
+        ),
+      ).toMatchObject({ block: true });
+    },
+  );
+
+  it("aborts and latches immediately when the model drifts during generation", async () => {
+    const owner = createSessionOwner();
+    const check = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const ctxHandle = _createFakeContext({ mode: "rpc" });
+    const ext = _createFakeExtension();
+
+    _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "hi" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+
+    const drifted = _createLockedModel({ baseUrl: "http://127.0.0.1:9999/v1" });
+    ctxHandle.setActiveModel(drifted);
+    await ext.emit(
+      "model_select",
+      {
+        type: "model_select",
+        model: drifted,
+        previousModel: _createLockedModel(),
+        source: "set",
+      },
+      ctxHandle.ctx,
+    );
+
+    expect(owner.getFailure()).toBeDefined();
+    expect(ctxHandle.abort).toHaveBeenCalled();
+    expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      expect.stringContaining("blocked"),
+    );
+    expect(reportError).toHaveBeenCalledTimes(1);
+    expect(
+      await ext.emit(
+        "tool_call",
+        { type: "tool_call", toolCallId: "t2", toolName: "write", input: {} },
+        ctxHandle.ctx,
+      ),
+    ).toMatchObject({ block: true });
+  });
+
+  it("reserves on before_provider_request, completes on assistant message_end, and replaces failed post-checks", async () => {
+    const owner = createSessionOwner();
+    let failComplete = false;
+    const phases: string[] = [];
+    const check = vi.fn(async (request: Readonly<SessionCheckRequest>) => {
+      phases.push(request.phase);
+      if (request.phase === "complete" && failComplete) {
+        return _failedReadiness({
+          message: "Resident evicted after response.",
+        });
+      }
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const onOneShotFailure = vi.fn();
+    const ctxHandle = _createFakeContext({ mode: "json" });
+    const ext = _createFakeExtension();
+
+    _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+        onOneShotFailure,
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+
+    // Non-assistant message_end is ignored without calling complete().
+    expect(
+      await ext.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: { role: "user", content: "hi", timestamp: 1 },
+        },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(phases).toEqual(["start"]);
+
+    // Turn 1: healthy request -> assistant message_end succeeds.
+    expect(
+      await ext.emit(
+        "before_provider_request",
+        {
+          type: "before_provider_request",
+          payload: {
+            model: MAGPIE_MODEL.id,
+            messages: [{ role: "user", content: "turn 1" }],
+          },
+        },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(
+      await ext.emit(
+        "message_end",
+        { type: "message_end", message: _createAssistantMessage() },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(phases).toEqual(["start", "complete"]);
+
+    // Turn 2: ordinary error message releases reservation without latching.
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "turn 2" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    expect(
+      await ext.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: _createAssistantMessage({
+            stopReason: "error",
+            content: [],
+            errorMessage: "temporary socket reset",
+          }),
+        },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(phases).toEqual(["start", "complete"]);
+
+    // Turn 3: post-check failure replaces assistant with empty error.
+    failComplete = true;
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "turn 3" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    const toolCallMessage = _createAssistantMessage({
+      stopReason: "toolUse",
+      content: [{ type: "toolCall", id: "c1", name: "write", arguments: {} }],
+    });
+    const replaced = await ext.emit(
+      "message_end",
+      { type: "message_end", message: toolCallMessage },
+      ctxHandle.ctx,
+    );
+
+    expect(replaced).toEqual({
+      message: {
+        ...toolCallMessage,
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(ctxHandle.abort).toHaveBeenCalled();
+    expect(reportError).toHaveBeenCalledWith({
+      command: "magpie",
+      message: "Resident evicted after response.",
+      fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+    });
+    expect(onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(ctxHandle.shutdown).not.toHaveBeenCalled();
+  });
+
+  it("invokes onOneShotFailure for json/print modes only and never shuts down rpc/tui sessions", async () => {
+    for (const mode of ["json", "print", "rpc", "tui"] as const) {
+      const owner = createSessionOwner();
+      const check = vi.fn(async () => {
+        return _failedReadiness();
+      });
+      const fakeDispatcher = _createFakeDispatcher();
+      const onOneShotFailure = vi.fn();
+      const reportError = vi.fn();
+      const ctxHandle = _createFakeContext({ mode });
+      const ext = _createFakeExtension();
+
+      const handle = _trackHandle(
+        bindSession({
+          pi: ext.pi,
+          owner,
+          check,
+          createDispatcher: () => {
+            return fakeDispatcher.dispatcher;
+          },
+          reportError,
+          onOneShotFailure,
+        }),
+      );
+
+      await ext.emit(
+        "session_start",
+        { type: "session_start", reason: "startup" },
+        ctxHandle.ctx,
+      );
+
+      expect(reportError).toHaveBeenCalledTimes(1);
+      expect(ctxHandle.shutdown).not.toHaveBeenCalled();
+      if (mode === "json" || mode === "print") {
+        expect(onOneShotFailure).toHaveBeenCalledTimes(1);
+      } else {
+        expect(onOneShotFailure).not.toHaveBeenCalled();
+      }
+      await handle.dispose();
+    }
+  });
+
+  it("keeps a healthy session running on a cancelled foreign switch and cleans up on shutdown or interrupted replacement", async () => {
+    vi.useFakeTimers();
+    const { requests } = _installFakeChatFetch();
+    const owner: SessionOwner = createSessionOwner();
+    const firstCheckDeferred = _createDeferred<ReadinessResult>();
+    let firstIdleSignal: AbortSignal | undefined;
+    const firstCheck = vi.fn(async (request: Readonly<SessionCheckRequest>) => {
+      if (request.phase === "idle") {
+        firstIdleSignal = request.signal;
+        return await firstCheckDeferred.promise;
+      }
+      return _healthyReadiness();
+    });
+    const firstDispatcher = _createFakeDispatcher();
+    const firstExt = _createFakeExtension();
+    const firstCtx = _createFakeContext({ mode: "rpc" });
+
+    _trackHandle(
+      bindSession({
+        pi: firstExt.pi,
+        owner,
+        check: firstCheck,
+        createDispatcher: () => {
+          return firstDispatcher.dispatcher;
+        },
+        assertSession: async () => {
+          throw new Error("outside session directory");
+        },
+        reportError: vi.fn(),
+      }),
+    );
+
+    await firstExt.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      firstCtx.ctx,
+    );
+
+    // Cancelled foreign switch must NOT dispose or clear status.
+    expect(
+      await firstExt.emit(
+        "session_before_switch",
+        {
+          type: "session_before_switch",
+          reason: "resume",
+          targetSessionFile: "/tmp/foreign/other.jsonl",
+        },
+        firstCtx.ctx,
+      ),
+    ).toEqual({ cancel: true });
+    expect(firstDispatcher.close).not.toHaveBeenCalled();
+    expect(firstCtx.setStatus).not.toHaveBeenLastCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      undefined,
+    );
+
+    // Advance 2m so the single idle heartbeat fires and stays in-flight.
+    vi.advanceTimersByTime(SESSION_IDLE_HEARTBEAT_MS);
+    expect(firstIdleSignal).toBeDefined();
+    expect(firstIdleSignal?.aborted).toBe(false);
+
+    // Interrupted shutdown: replacement claims owner without prior shutdown.
+    const secondCheck = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const secondDispatcher = _createFakeDispatcher();
+    const secondExt = _createFakeExtension();
+    const secondCtx = _createFakeContext({ mode: "rpc" });
+
+    const secondHandle = _trackHandle(
+      bindSession({
+        pi: secondExt.pi,
+        owner,
+        check: secondCheck,
+        createDispatcher: () => {
+          return secondDispatcher.dispatcher;
+        },
+        reportError: vi.fn(),
+      }),
+    );
+
+    expect(firstIdleSignal?.aborted).toBe(true);
+    expect(firstDispatcher.close).toHaveBeenCalledTimes(1);
+    expect(firstExt.handlers.size).toBe(0);
+
+    // Late resolution from the replaced session cannot update status/latch.
+    const statusCallsBeforeLate = firstCtx.setStatus.mock.calls.length;
+    firstCheckDeferred.resolve(_failedReadiness());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstCtx.setStatus.mock.calls.length).toBe(statusCallsBeforeLate);
+    expect(owner.getFailure()).toBeUndefined();
+
+    // Replacement session starts with one timer and cleans up on shutdown.
+    await secondExt.emit(
+      "session_start",
+      { type: "session_start", reason: "reload" },
+      secondCtx.ctx,
+    );
+    expect(vi.getTimerCount()).toBe(1);
+
+    await secondExt.emit(
+      "session_shutdown",
+      { type: "session_shutdown", reason: "quit" },
+      secondCtx.ctx,
+    );
+    expect(secondDispatcher.close).toHaveBeenCalledTimes(1);
+    expect(secondCtx.setStatus).toHaveBeenLastCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      undefined,
+    );
+    expect(secondExt.handlers.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Restored globalThis.fetch works after shutdown.
+    await globalThis.fetch(CHAT_COMPLETIONS_URL, { method: "GET" });
+    expect(requests).toHaveLength(1);
+    await secondHandle.dispose();
+  });
+
+  it("blocks provider chat traffic across a fresh replacement instance after a latched failure", async () => {
+    const { requests } = _installFakeChatFetch();
+    const owner = createSessionOwner();
+    const firstDispatcher = _createFakeDispatcher();
+    const firstExt = _createFakeExtension();
+    const firstCtx = _createFakeContext({ mode: "rpc" });
+
+    _trackHandle(
+      bindSession({
+        pi: firstExt.pi,
+        owner,
+        check: vi.fn(async () => {
+          return _failedReadiness();
+        }),
+        createDispatcher: () => {
+          return firstDispatcher.dispatcher;
+        },
+        reportError: vi.fn(),
+      }),
+    );
+
+    await firstExt.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      firstCtx.ctx,
+    );
+    await firstExt.emit(
+      "session_shutdown",
+      { type: "session_shutdown", reason: "reload" },
+      firstCtx.ctx,
+    );
+
+    const secondDispatcher = _createFakeDispatcher();
+    const secondCheck = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const secondExt = _createFakeExtension();
+    const secondCtx = _createFakeContext({ mode: "rpc" });
+
+    const secondHandle = _trackHandle(
+      bindSession({
+        pi: secondExt.pi,
+        owner,
+        check: secondCheck,
+        createDispatcher: () => {
+          return secondDispatcher.dispatcher;
+        },
+        reportError: vi.fn(),
+      }),
+    );
+
+    await secondExt.emit(
+      "session_start",
+      { type: "session_start", reason: "reload" },
+      secondCtx.ctx,
+    );
+
+    expect(secondCheck).not.toHaveBeenCalled();
+    expect(secondCtx.setStatus).toHaveBeenCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      expect.stringContaining("blocked"),
+    );
+    expect(
+      await secondExt.emit(
+        "input",
+        { type: "input", text: "after reload", source: "rpc" },
+        secondCtx.ctx,
+      ),
+    ).toEqual({ action: "handled" });
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        body: JSON.stringify({
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "after reload" }],
+        }),
+      }),
+    ).rejects.toThrow();
+    expect(
+      requests.filter(({ url }) => {
+        return url === "/v1/chat/completions";
+      }),
+    ).toHaveLength(0);
+
+    await secondHandle.dispose();
+  });
+
+  it("latches invalid provider payloads and releases dangling reservations on agent_settled", async () => {
+    const owner = createSessionOwner();
+    const check = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const ctxHandle = _createFakeContext({ mode: "rpc" });
+    const ext = _createFakeExtension();
+
+    const handle = _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+
+    // Reserve a valid turn then settle without message_end: releases cleanly.
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "aborted early" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    expect(handle.session.getSnapshot().isGenerating).toBe(true);
+    await ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: true },
+      ctxHandle.ctx,
+    );
+    expect(handle.session.getSnapshot().isGenerating).toBe(false);
+    expect(owner.getFailure()).toBeUndefined();
+
+    // Invalid payload latches, aborts, and reports sanitized error.
+    await ext.emit(
+      "before_provider_request",
+      { type: "before_provider_request", payload: { bad: true } },
+      ctxHandle.ctx,
+    );
+    expect(owner.getFailure()).toBeDefined();
+    expect(ctxHandle.abort).toHaveBeenCalled();
+    expect(reportError).toHaveBeenCalledTimes(1);
+    await handle.dispose();
+  });
+
+  it.each(["quit", "reload", "resume", "new", "fork"] as const)(
+    "cleans up only its own resources on session_shutdown(%s) without clearing process failure",
+    async (reason) => {
+      vi.useFakeTimers();
+      const owner = createSessionOwner();
+      const firstDispatcher = _createFakeDispatcher();
+      const firstExt = _createFakeExtension();
+      const firstCtx = _createFakeContext({ mode: "rpc" });
+
+      _trackHandle(
+        bindSession({
+          pi: firstExt.pi,
+          owner,
+          check: vi.fn(async () => {
+            return _failedReadiness();
+          }),
+          createDispatcher: () => {
+            return firstDispatcher.dispatcher;
+          },
+          reportError: vi.fn(),
+        }),
+      );
+
+      await firstExt.emit(
+        "session_start",
+        { type: "session_start", reason: "startup" },
+        firstCtx.ctx,
+      );
+      expect(owner.getFailure()).toBeDefined();
+
+      await firstExt.emit(
+        "session_shutdown",
+        { type: "session_shutdown", reason },
+        firstCtx.ctx,
+      );
+      expect(firstDispatcher.close).toHaveBeenCalledTimes(1);
+      expect(firstCtx.setStatus).toHaveBeenLastCalledWith(
+        MAGPIE_RUNTIME_STATUS_KEY,
+        undefined,
+      );
+      expect(firstExt.handlers.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(owner.getFailure()).toBeDefined();
+    },
+  );
+});

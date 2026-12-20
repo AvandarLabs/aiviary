@@ -14,6 +14,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import magpieModelLock from "../extensions/magpieModelLock.ts";
 import { MAGPIE_MODEL } from "./model/MagpieModelHelpers/MagpieModelHelpers.ts";
 import { createCliFixture } from "./runtime/__tests__/cliFixture.ts";
+import { MAGPIE_RUNTIME_OWNER_SYMBOL } from "./runtime/session/bindSession.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY } from "./runtime/session/status.ts";
 
 function _writeFixture(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -27,6 +29,46 @@ function _writeSkill(directory: string, name: string): string {
     `---\nname: ${name}\ndescription: Test skill ${name}.\n---\nTest skill.`,
   );
   return path;
+}
+
+function _createPrescribedModel(
+  overrides: Readonly<Record<string, unknown>> = {},
+): Record<string, unknown> {
+  return {
+    provider: MAGPIE_MODEL.provider,
+    id: MAGPIE_MODEL.id,
+    api: MAGPIE_MODEL.api,
+    baseUrl: MAGPIE_MODEL.baseUrl,
+    contextWindow: MAGPIE_MODEL.contextWindow,
+    maxTokens: MAGPIE_MODEL.maxTokens,
+    input: [MAGPIE_MODEL.input],
+    compat: { maxTokensField: MAGPIE_MODEL.maxTokensField },
+    ...overrides,
+  };
+}
+
+function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
+  pi: ExtensionAPI;
+  handlers: Map<string, (event: unknown, ctx: unknown) => unknown>;
+} {
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  // Third-party ExtensionAPI has dozens of methods unused by these hooks.
+  const pi = {
+    on: (event: string, handler: (e: unknown, c: unknown) => unknown) => {
+      handlers.set(event, handler);
+      return () => {
+        if (handlers.get(event) === handler) {
+          handlers.delete(event);
+        }
+      };
+    },
+    setModel,
+  } as unknown as ExtensionAPI;
+  return { pi, handlers };
+}
+
+function _resetGlobalOwner(): void {
+  Reflect.deleteProperty(globalThis, MAGPIE_RUNTIME_OWNER_SYMBOL);
 }
 
 describe("Magpie's skill discovery", () => {
@@ -77,6 +119,10 @@ describe("Magpie's skill discovery", () => {
           return `${method} ${path}`;
         }),
       ).toEqual([
+        "GET /api/tags",
+        "POST /api/show",
+        "GET /api/ps",
+        "GET /api/ps",
         "GET /api/tags",
         "POST /api/show",
         "GET /api/ps",
@@ -213,9 +259,17 @@ describe("Magpie's skill discovery", () => {
 });
 
 describe("magpieModelLock", () => {
-  it("cancels foreign or colliding-configDir switches and blocks unavailable generation", async () => {
+  it("cancels foreign or colliding-configDir switches, publishes status, and latches failure across replacement", async () => {
     const directory = mkdtempSync(join(tmpdir(), "magpie-lock-"));
     const prevPackageDir = process.env["PI_PACKAGE_DIR"];
+    const prevExitCode = process.exitCode;
+    const prevFetch = globalThis.fetch;
+    const stderrSpy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => {
+        return true;
+      });
+    _resetGlobalOwner();
     try {
       const sessionDir = join(directory, "sessions");
       const foreignDir = join(directory, "foreign");
@@ -247,39 +301,34 @@ describe("magpieModelLock", () => {
       );
 
       process.env["PI_PACKAGE_DIR"] = packageDir;
-      const handlers = new Map<
-        string,
-        (event: unknown, ctx: unknown) => unknown
-      >();
       const setModel = vi.fn(async () => {
         return false;
       });
-      // Third-party ExtensionAPI has dozens of methods unused by this hook.
-      const fakePi = {
-        on: (event: string, handler: (e: unknown, c: unknown) => unknown) => {
-          handlers.set(event, handler);
-          return () => {};
-        },
-        setModel,
-      } as unknown as ExtensionAPI;
+      const first = _createMockPi(setModel);
+      magpieModelLock(first.pi);
 
-      magpieModelLock(fakePi);
-
+      let activeModel: Record<string, unknown> = _createPrescribedModel({
+        baseUrl: "http://127.0.0.1:9999/v1",
+      });
       const abort = vi.fn();
       const notify = vi.fn();
+      const setStatus = vi.fn();
       const ctx = {
-        model: { provider: "openai", id: "gpt-4o" },
-        scopedModels: [],
+        mode: "rpc" as const,
+        get model() {
+          return activeModel;
+        },
+        scopedModels: [{ model: activeModel }],
         sessionManager: {
           getSessionDir: () => {
             return sessionDir;
           },
         },
-        ui: { notify },
+        ui: { notify, setStatus },
         abort,
       };
 
-      const beforeSwitch = handlers.get("session_before_switch");
+      const beforeSwitch = first.handlers.get("session_before_switch");
       expect(beforeSwitch).toBeDefined();
       expect(
         await beforeSwitch?.(
@@ -322,22 +371,108 @@ describe("magpieModelLock", () => {
         ),
       ).toBeUndefined();
 
-      const sessionStart = handlers.get("session_start");
+      const sessionStart = first.handlers.get("session_start");
       await sessionStart?.({ type: "session_start", reason: "resume" }, ctx);
       expect(notify).toHaveBeenCalled();
+      expect(setModel).not.toHaveBeenCalled();
+      expect(setStatus).toHaveBeenCalledWith(
+        MAGPIE_RUNTIME_STATUS_KEY,
+        expect.stringContaining("blocked"),
+      );
 
-      const inputHandler = handlers.get("input");
-      expect(
-        await inputHandler?.(
-          { type: "input", text: "hello", source: "interactive" },
-          ctx,
-        ),
-      ).toEqual({ action: "handled" });
+      const inputHandler = first.handlers.get("input");
+      const blockedInput = await inputHandler?.(
+        { type: "input", text: "hello", source: "interactive" },
+        ctx,
+      );
+      expect(blockedInput).toEqual({ action: "handled" });
 
-      const beforeAgentStart = handlers.get("before_agent_start");
+      const toolCallHandler = first.handlers.get("tool_call");
+      const blockedTool = await toolCallHandler?.(
+        { type: "tool_call", toolCallId: "t1", toolName: "read", input: {} },
+        ctx,
+      );
+      expect(blockedTool).toMatchObject({ block: true });
+
+      const beforeAgentStart = first.handlers.get("before_agent_start");
       await beforeAgentStart?.({ type: "before_agent_start" }, ctx);
       expect(abort).toHaveBeenCalled();
+
+      // Simulate replacement with a fresh extension instance and same owner.
+      const shutdown = first.handlers.get("session_shutdown");
+      await shutdown?.({ type: "session_shutdown", reason: "reload" }, ctx);
+      expect(setStatus).toHaveBeenLastCalledWith(
+        MAGPIE_RUNTIME_STATUS_KEY,
+        undefined,
+      );
+
+      const secondSetModel = vi.fn(async () => {
+        return true;
+      });
+      const second = _createMockPi(secondSetModel);
+      const wireRequests: Array<{ url: string }> = [];
+      globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+        wireRequests.push({ url: new URL(String(input)).pathname });
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch;
+
+      magpieModelLock(second.pi);
+
+      activeModel = _createPrescribedModel();
+      const secondSetStatus = vi.fn();
+      const secondAbort = vi.fn();
+      const secondCtx = {
+        mode: "rpc" as const,
+        get model() {
+          return activeModel;
+        },
+        scopedModels: [{ model: activeModel }],
+        sessionManager: {
+          getSessionDir: () => {
+            return sessionDir;
+          },
+        },
+        ui: { notify: vi.fn(), setStatus: secondSetStatus },
+        abort: secondAbort,
+      };
+      await second.handlers.get("session_start")?.(
+        { type: "session_start", reason: "reload" },
+        secondCtx,
+      );
+      expect(secondSetStatus).toHaveBeenCalledWith(
+        MAGPIE_RUNTIME_STATUS_KEY,
+        expect.stringContaining("blocked"),
+      );
+      expect(
+        await second.handlers.get("input")?.(
+          { type: "input", text: "after reload", source: "rpc" },
+          secondCtx,
+        ),
+      ).toEqual({ action: "handled" });
+      await expect(
+        globalThis.fetch("http://127.0.0.1:11434/v1/chat/completions", {
+          method: "POST",
+          body: JSON.stringify({
+            model: MAGPIE_MODEL.id,
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        }),
+      ).rejects.toThrow();
+      expect(
+        wireRequests.filter(({ url }) => {
+          return url === "/v1/chat/completions";
+        }),
+      ).toHaveLength(0);
+
+      await second.handlers.get("session_shutdown")?.(
+        { type: "session_shutdown", reason: "quit" },
+        secondCtx,
+      );
     } finally {
+      globalThis.fetch = prevFetch;
+      stderrSpy.mockRestore();
+      process.exitCode = prevExitCode;
+      _resetGlobalOwner();
       if (prevPackageDir === undefined) {
         delete process.env["PI_PACKAGE_DIR"];
       } else {

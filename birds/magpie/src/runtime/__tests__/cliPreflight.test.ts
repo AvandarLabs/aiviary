@@ -54,11 +54,10 @@ describe("Magpie parent CLI preflight", () => {
     expect(result.timedOut).toBe(false);
     expect(result.sinkHits).toBe(0);
     expect(result.unexpectedRequests).toEqual([]);
-    expect(
-      result.requests.map(({ method, path }) => {
-        return `${method} ${path}`;
-      }),
-    ).toEqual([
+    const requestSequence = result.requests.map(({ method, path }) => {
+      return `${method} ${path}`;
+    });
+    expect(requestSequence.slice(0, 6)).toEqual([
       "GET /api/tags",
       "POST /api/show",
       "GET /api/ps",
@@ -66,6 +65,17 @@ describe("Magpie parent CLI preflight", () => {
       "POST /api/generate",
       "GET /api/ps",
     ]);
+    expect(requestSequence.length).toBeGreaterThan(6);
+    expect(
+      requestSequence.slice(6).every((entry) => {
+        return [
+          "GET /api/tags",
+          "POST /api/show",
+          "GET /api/ps",
+          "POST /api/generate",
+        ].includes(entry);
+      }),
+    ).toBe(true);
     const generateRequest = result.requests.find(({ path }) => {
       return path === "/api/generate";
     });
@@ -91,16 +101,23 @@ describe("Magpie parent CLI preflight", () => {
     expect(result.timedOut).toBe(false);
     expect(result.sinkHits).toBe(0);
     expect(result.unexpectedRequests).toEqual([]);
-    expect(
-      result.requests.map(({ method, path }) => {
-        return `${method} ${path}`;
-      }),
-    ).toEqual([
+    const requestSequence = result.requests.map(({ method, path }) => {
+      return `${method} ${path}`;
+    });
+    expect(requestSequence.slice(0, 4)).toEqual([
       "GET /api/tags",
       "POST /api/show",
       "GET /api/ps",
       "GET /api/ps",
     ]);
+    expect(requestSequence.length).toBeGreaterThan(4);
+    expect(
+      requestSequence.slice(4).every((entry) => {
+        return ["GET /api/tags", "POST /api/show", "GET /api/ps"].includes(
+          entry,
+        );
+      }),
+    ).toBe(true);
     expect(_findPiSpawns(result.spawns).length).toBeGreaterThanOrEqual(1);
     expect(result.chatRequests.length).toBeGreaterThanOrEqual(1);
   }, 30_000);
