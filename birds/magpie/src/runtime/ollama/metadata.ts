@@ -12,7 +12,9 @@ const EXPECTED_ARCHITECTURE = "inkling2_loop" as const;
 const EXPECTED_QUANTIZATION = "nvfp4" as const;
 const EXPECTED_RUNNER = "mlx" as const;
 const REQUIRED_CAPABILITIES = ["completion", "tools", "thinking"] as const;
-const NUM_CTX_LINE_PATTERN = /^\s*num_ctx\s+131072\s*$/;
+const NUM_CTX_LINE_PATTERN = new RegExp(
+  `^\\s*num_ctx\\s+${MAGPIE_MODEL.contextWindow}\\s*$`,
+);
 const REMOTE_STRING_KEYS = [
   "remote_host",
   "remote_model",
@@ -26,9 +28,8 @@ const ISO_OFFSET_DATETIME_SCHEMA = z.iso.datetime({ offset: true });
 const MODELS_ENVELOPE_SCHEMA = z.looseObject({
   models: z.array(z.unknown()),
 });
-const TAG_TARGET_SCHEMA = z.looseObject({
+const TAG_SIZE_SCHEMA = z.looseObject({
   size: POSITIVE_SAFE_INT_SCHEMA,
-  details: RECORD_SCHEMA.optional(),
 });
 const RESIDENT_TARGET_SCHEMA = z.looseObject({
   size: POSITIVE_SAFE_INT_SCHEMA,
@@ -136,8 +137,8 @@ type ModelListSelection =
 function _buildMetadataFailure(
   options: Readonly<MetadataFailureOptions>,
 ): OllamaFailureResult {
-  const failure: OllamaFailure = {
-    available: false,
+  const failure = {
+    available: false as const,
     message: `Ollama returned invalid ${options.field} from ${options.operation} at ${MAGPIE_MODEL.origin}: ${options.detail}`,
     fix: `Check \`ollama --version\` and \`ollama show ${MAGPIE_MODEL.id}\`, then retry Magpie.`,
   };
@@ -233,15 +234,20 @@ function _parseEnvelopeRecord(options: {
   return { ok: true, value: parsed.data };
 }
 
+/** Parses a Zod-validated ISO-8601 timestamp into finite epoch milliseconds. */
+function _parseValidatedTimestampMs(timestamp: string): number | undefined {
+  const timestampMs = Date.parse(timestamp);
+  return Number.isFinite(timestampMs) && Number.isSafeInteger(timestampMs)
+    ? timestampMs
+    : undefined;
+}
+
 /** Parses an ISO-8601 timestamp with timezone offset to finite epoch ms. */
 function _parseIsoTimestampMs(rawTimestamp: string): number | undefined {
   if (!ISO_OFFSET_DATETIME_SCHEMA.safeParse(rawTimestamp).success) {
     return undefined;
   }
-  const timestampMs = Date.parse(rawTimestamp);
-  return Number.isFinite(timestampMs) && Number.isSafeInteger(timestampMs)
-    ? timestampMs
-    : undefined;
+  return _parseValidatedTimestampMs(rawTimestamp);
 }
 
 /** Validates an optional string target-name field (`name` or `model`). */
@@ -264,7 +270,7 @@ function _validateOptionalTargetField(options: {
   return undefined;
 }
 
-/** Validates optional identity fields (`name`, `model`, `digest`) on a payload. */
+/** Validates optional identity fields (`name`, `model`, `digest`). */
 function _validateOptionalIdentity(options: {
   record: Readonly<Record<string, unknown>>;
   operation: string;
@@ -368,7 +374,7 @@ function _sortForeignIdentities(
   });
 }
 
-/** Validates a `{ models: [...] }` envelope and runs strict target selection. */
+/** Validates a `{ models: [...] }` envelope and selects the target row. */
 function _selectModelsEnvelope(options: {
   payload: unknown;
   operation: string;
@@ -429,11 +435,11 @@ function _validateNoGeneratedContent(options: {
       detail: "preload response must not include reasoning output.",
     });
   }
-  const rawToolCalls = record["tool_calls"] ?? record["toolCalls"];
-  if (
-    rawToolCalls !== undefined &&
-    (!Array.isArray(rawToolCalls) || rawToolCalls.length > 0)
-  ) {
+  const hasInvalidToolCalls = ["tool_calls", "toolCalls"].some((key) => {
+    const value = record[key];
+    return value !== undefined && (!Array.isArray(value) || value.length > 0);
+  });
+  if (hasInvalidToolCalls) {
     return _buildMetadataFailure({
       operation,
       field: "tool_calls",
@@ -499,21 +505,33 @@ export function decodeInstalledPayload(
   if (selected.value.status === "absent") {
     return _buildMissingTagFailure();
   }
-  const parsedTarget = TAG_TARGET_SCHEMA.safeParse(selected.value.target.row);
-  if (!parsedTarget.success) {
+  const parsedSize = TAG_SIZE_SCHEMA.safeParse(selected.value.target.row);
+  if (!parsedSize.success) {
     return _buildMetadataFailure({
       operation,
       field: "size",
       detail: "expected positive safe integer installed bytes.",
-      cause: parsedTarget.error,
+      cause: parsedSize.error,
     });
+  }
+  const rawDetails = parsedSize.data["details"];
+  if (rawDetails !== undefined) {
+    const parsedDetails = RECORD_SCHEMA.safeParse(rawDetails);
+    if (!parsedDetails.success) {
+      return _buildMetadataFailure({
+        operation,
+        field: "details",
+        detail: "expected an object.",
+        cause: parsedDetails.error,
+      });
+    }
   }
   return {
     ok: true,
     value: {
       name: selected.value.target.name,
       digest: selected.value.target.digest,
-      installedBytes: parsedTarget.data.size,
+      installedBytes: parsedSize.data.size,
     },
   };
 }
@@ -544,7 +562,7 @@ function _validateShowModelInfo(
   return undefined;
 }
 
-/** Validates capabilities, architecture info, and `num_ctx` on parsed show data. */
+/** Validates capabilities, architecture, and `num_ctx` on show metadata. */
 function _validateShowSemantics(
   parsedData: Readonly<z.infer<typeof SHOW_PAYLOAD_SCHEMA>>,
 ): OllamaResult<ConfigurationObservation> {
@@ -677,7 +695,7 @@ function _decodeResidentTarget(options: {
   if (!runnerResult.ok) {
     return runnerResult;
   }
-  const expiresAtMs = _parseIsoTimestampMs(parsedRow.data.expires_at);
+  const expiresAtMs = _parseValidatedTimestampMs(parsedRow.data.expires_at);
   if (expiresAtMs === undefined) {
     return _buildMetadataFailure({
       operation,
@@ -697,7 +715,7 @@ function _decodeResidentTarget(options: {
   };
 }
 
-/** Validates a `GET /api/ps` payload without performing lease-time comparisons. */
+/** Validates `GET /api/ps` without performing lease-time comparisons. */
 export function decodeResidentsPayload(
   payload: unknown,
 ): OllamaResult<ResidentsObservation> {
@@ -762,7 +780,7 @@ function _validateAcquireDetails(options: {
   };
 }
 
-/** Validates a `POST /api/generate` finite preload/renewal completion response. */
+/** Validates a `POST /api/generate` preload/renewal completion payload. */
 export function decodeAcquirePayload(
   payload: unknown,
 ): OllamaResult<AcquireObservation> {

@@ -22,6 +22,7 @@ import {
   createSyntheticResidentRow,
 } from "../__tests__/observations.ts";
 import {
+  MAX_RESPONSE_BYTES,
   OLLAMA_DEADLINES,
   createDirectDispatcher,
   createOllama,
@@ -110,22 +111,22 @@ function _createScriptedFetch(
   return { fetcher, requests };
 }
 
-function _createJsonResponse(payload: unknown, status = 200): Response {
+function _createJsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
-    status,
+    status: 200,
     headers: { "content-type": "application/json" },
   });
 }
 
-function _createHangingBodyResponse(options: {
-  onCancel: () => void;
-}): Response {
+function _createHangingBodyResponse(
+  onCancel: () => Promise<void> | void,
+): Response {
   const stream = new ReadableStream<Uint8Array>({
     start() {
       // Never enqueues or closes until cancelled or aborted.
     },
     cancel() {
-      options.onCancel();
+      return onCancel();
     },
   });
   return new Response(stream, {
@@ -282,6 +283,49 @@ describe("createOllama", () => {
 
     await ollama.close();
     await ollama.close();
+  });
+
+  it("awaits the same in-flight owned dispatcher.close() across concurrent close() calls", async () => {
+    const scripted = _createScriptedFetch([
+      () => {
+        return _createJsonResponse(createObservedTagsPayload());
+      },
+    ]);
+    const ollama = createOllama({ fetcher: scripted.fetcher });
+    await ollama.installed();
+
+    const attached = scripted.requests[0]?.dispatcher as Dispatcher | undefined;
+    expect(attached).toBeDefined();
+    const originalClose = attached!.close.bind(attached);
+    let closeCalls = 0;
+    let resolveClose: (() => void) | undefined;
+    attached!.close = () => {
+      closeCalls += 1;
+      return new Promise<void>((resolve) => {
+        resolveClose = resolve;
+      });
+    };
+
+    let firstSettled = false;
+    let secondSettled = false;
+    const firstClose = ollama.close().then(() => {
+      firstSettled = true;
+    });
+    const secondClose = ollama.close().then(() => {
+      secondSettled = true;
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(closeCalls).toBe(1);
+    expect(firstSettled).toBe(false);
+    expect(secondSettled).toBe(false);
+
+    resolveClose?.();
+    await Promise.all([firstClose, secondClose]);
+    expect(firstSettled).toBe(true);
+    expect(secondSettled).toBe(true);
+    await originalClose();
   });
 
   it("accepts globalThis.fetch directly without casts and closes owned dispatcher cleanly", async () => {
@@ -465,6 +509,26 @@ describe("installed (GET /api/tags) validation", () => {
       expect(result.failure.available).toBe(false);
       expect(result.failure.message).not.toContain("SECRET_TAG_ERROR");
       expect(result.failure.fix).not.toContain("SECRET_TAG_ERROR");
+    }
+  });
+
+  it("reports details rather than size when /api/tags details is malformed", async () => {
+    const scripted = _createScriptedFetch([
+      () => {
+        return _createJsonResponse(
+          createObservedTagsPayload([createObservedTagRow({ details: "bad" })]),
+        );
+      },
+    ]);
+    const ollama = createOllama({ fetcher: scripted.fetcher });
+
+    const result = await ollama.installed();
+    await ollama.close();
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.failure.message).toContain("details");
+      expect(result.failure.message).not.toContain("invalid size");
     }
   });
 });
@@ -1105,6 +1169,27 @@ describe("acquire (POST /api/generate) validation", () => {
       createSyntheticAcquirePayload({ toolCalls: [{ name: "bash" }] }),
     ],
     [
+      "empty tool_calls masking non-empty toolCalls",
+      createSyntheticAcquirePayload({
+        tool_calls: [],
+        toolCalls: [{ name: "bash" }],
+      }),
+    ],
+    [
+      "empty tool_calls masking non-array toolCalls",
+      createSyntheticAcquirePayload({
+        tool_calls: [],
+        toolCalls: "bad",
+      }),
+    ],
+    [
+      "empty toolCalls masking non-empty tool_calls",
+      createSyntheticAcquirePayload({
+        toolCalls: [],
+        tool_calls: [{ name: "bash" }],
+      }),
+    ],
+    [
       "unexpected chat message",
       createSyntheticAcquirePayload({
         message: { role: "assistant", content: "hi" },
@@ -1304,10 +1389,8 @@ describe("HTTP semantics, timeouts, body cancellation, and abort propagation", (
     let cancelled = false;
     const scripted = _createScriptedFetch([
       () => {
-        return _createHangingBodyResponse({
-          onCancel: () => {
-            cancelled = true;
-          },
+        return _createHangingBodyResponse(() => {
+          cancelled = true;
         });
       },
     ]);
@@ -1380,12 +1463,15 @@ describe("HTTP semantics, timeouts, body cancellation, and abort propagation", (
     preAborted.abort(preReason);
 
     let bodyCancelled = false;
+    let cancelFinished = false;
     const scripted = _createScriptedFetch([
       () => {
-        return _createHangingBodyResponse({
-          onCancel: () => {
-            bodyCancelled = true;
-          },
+        return _createHangingBodyResponse(async () => {
+          bodyCancelled = true;
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 15);
+          });
+          cancelFinished = true;
         });
       },
     ]);
@@ -1403,6 +1489,7 @@ describe("HTTP semantics, timeouts, body cancellation, and abort propagation", (
 
     await expect(pending).rejects.toBe(midReason);
     expect(bodyCancelled).toBe(true);
+    expect(cancelFinished).toBe(true);
 
     const stringAbort = new AbortController();
     stringAbort.abort("cancelled-by-owner");
@@ -1411,6 +1498,251 @@ describe("HTTP semantics, timeouts, body cancellation, and abort propagation", (
       cause: "cancelled-by-owner",
     });
     await ollama.close();
+  });
+
+  it("propagates owner AbortSignal instead of swallowing it on non-2xx and redirect responses", async () => {
+    const abortOnErrorController = new AbortController();
+    const errorAbortReason = new Error("abort during 500 response");
+    let errorBodyCancelled = false;
+
+    const abortDuringCancelController = new AbortController();
+    const redirectAbortReason = new Error("abort during 302 body cancel");
+
+    const scripted = _createScriptedFetch([
+      () => {
+        abortOnErrorController.abort(errorAbortReason);
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("SECRET_500"));
+          },
+          cancel() {
+            errorBodyCancelled = true;
+          },
+        });
+        return new Response(body, { status: 500 });
+      },
+      () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("SECRET_302"));
+          },
+          async cancel() {
+            abortDuringCancelController.abort(redirectAbortReason);
+          },
+        });
+        return new Response(body, {
+          status: 302,
+          headers: { location: "http://127.0.0.1:9999/other" },
+        });
+      },
+    ]);
+    const ollama = createOllama({ fetcher: scripted.fetcher });
+
+    await expect(ollama.installed(abortOnErrorController.signal)).rejects.toBe(
+      errorAbortReason,
+    );
+    expect(errorBodyCancelled).toBe(true);
+
+    await expect(
+      ollama.residents(abortDuringCancelController.signal),
+    ).rejects.toBe(redirectAbortReason);
+    await ollama.close();
+  });
+
+  it("cancels and rejects oversized streaming bodies and content-length headers without leaking raw text", async () => {
+    expect(MAX_RESPONSE_BYTES).toBeGreaterThanOrEqual(8 * 1024 * 1024);
+    let pulledChunks = 0;
+    let streamCancelled = false;
+    let streamCancelFinished = false;
+    let headerBodyCancelled = false;
+
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulledChunks += 1;
+        controller.enqueue(
+          new TextEncoder().encode("SECRET_OVERSIZED_CHUNK!!"),
+        );
+      },
+      async cancel() {
+        streamCancelled = true;
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 10);
+        });
+        streamCancelFinished = true;
+      },
+    });
+    const oversizedHeaderBody = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        headerBodyCancelled = true;
+      },
+    });
+
+    const scripted = _createScriptedFetch([
+      () => {
+        return new Response(oversizedStream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      () => {
+        return new Response(oversizedHeaderBody, {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "content-length": "256",
+          },
+        });
+      },
+    ]);
+    const ollama = createOllama({
+      fetcher: scripted.fetcher,
+      maxResponseBytes: 64,
+    });
+
+    const streamedResult = await ollama.installed();
+    const headerResult = await ollama.residents();
+    await ollama.close();
+
+    expect(streamCancelled).toBe(true);
+    expect(streamCancelFinished).toBe(true);
+    expect(oversizedStream.locked).toBe(false);
+    expect(pulledChunks).toBeLessThanOrEqual(5);
+    expect(streamedResult.ok).toBe(false);
+    if (!streamedResult.ok) {
+      expect(streamedResult.failure.available).toBe(false);
+      expect(streamedResult.failure.message).toContain("64 bytes");
+      expect(streamedResult.failure.message).toContain("GET /api/tags");
+      expect(streamedResult.failure.message).not.toContain(
+        "SECRET_OVERSIZED_CHUNK",
+      );
+      expect(streamedResult.cause).toBeInstanceOf(Error);
+    }
+
+    expect(headerBodyCancelled).toBe(true);
+    expect(headerResult.ok).toBe(false);
+    if (!headerResult.ok) {
+      expect(headerResult.failure.message).toContain("64 bytes");
+      expect(headerResult.failure.message).toContain("GET /api/ps");
+    }
+  });
+
+  it("reads many small chunks iteratively and cleans up streams on mid-stream read errors", async () => {
+    const encoded = new TextEncoder().encode(
+      JSON.stringify(createObservedTagsPayload()),
+    );
+    let offset = 0;
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (offset >= encoded.length) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(encoded.subarray(offset, offset + 1));
+        offset += 1;
+      },
+    });
+
+    const streamFailure = new Error("mid-stream socket reset");
+    let emitted = false;
+    const failingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!emitted) {
+          emitted = true;
+          controller.enqueue(new TextEncoder().encode('{"models":'));
+          return;
+        }
+        controller.error(streamFailure);
+      },
+    });
+
+    const scripted = _createScriptedFetch([
+      () => {
+        return new Response(chunkedStream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      () => {
+        return new Response(failingStream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    ]);
+    const ollama = createOllama({ fetcher: scripted.fetcher });
+
+    const okResult = await ollama.installed();
+    const errorResult = await ollama.residents();
+    await ollama.close();
+
+    expect(okResult.ok).toBe(true);
+    expect(chunkedStream.locked).toBe(false);
+    expect(failingStream.locked).toBe(false);
+    expect(errorResult.ok).toBe(false);
+    if (!errorResult.ok) {
+      expect(errorResult.cause).toBe(streamFailure);
+    }
+  });
+
+  it("guards fallback response.text() reads against abort signals and maxResponseBytes", async () => {
+    const abortController = new AbortController();
+    const abortReason = new Error("fallback abort");
+    const hangingTextResponse = {
+      ok: true,
+      status: 200,
+      redirected: false,
+      type: "basic",
+      headers: new Headers(),
+      bodyUsed: false,
+      body: {},
+      text: () => {
+        return new Promise<string>(() => {
+          // Never settles until guarded abort triggers.
+        });
+      },
+    } as unknown as Response;
+
+    const largeTextResponse = {
+      ok: true,
+      status: 200,
+      redirected: false,
+      type: "basic",
+      headers: new Headers(),
+      bodyUsed: false,
+      body: {},
+      text: async () => {
+        return "SECRET_FALLBACK_".repeat(10);
+      },
+    } as unknown as Response;
+
+    const scripted = _createScriptedFetch([
+      () => {
+        return hangingTextResponse;
+      },
+      () => {
+        return largeTextResponse;
+      },
+    ]);
+    const ollama = createOllama({
+      fetcher: scripted.fetcher,
+      maxResponseBytes: 32,
+    });
+
+    const pending = ollama.installed(abortController.signal);
+    setTimeout(() => {
+      abortController.abort(abortReason);
+    }, 10);
+    await expect(pending).rejects.toBe(abortReason);
+
+    const largeResult = await ollama.residents();
+    await ollama.close();
+
+    expect(largeResult.ok).toBe(false);
+    if (!largeResult.ok) {
+      expect(largeResult.failure.message).toContain("32 bytes");
+      expect(largeResult.failure.message).not.toContain("SECRET_FALLBACK_");
+    }
   });
 
   it("works with real Node 24 fetch over loopback and denies real HTTP redirects", async () => {

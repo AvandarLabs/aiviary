@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { Agent, Dispatcher1Wrapper } from "undici";
 import type { Dispatcher } from "undici";
 import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
@@ -36,6 +37,12 @@ export const OLLAMA_DEADLINES = Object.freeze({
   psMs: 3000,
   generateMs: 60000,
 } as const);
+
+/** Default maximum allowed response body size in bytes (16 MiB). */
+export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+const RESPONSE_TOO_LARGE_ERROR_NAME = "ResponseTooLargeError" as const;
+const UNSIGNED_INT_PATTERN = /^\d+$/;
 
 /** Deadline configuration in milliseconds for each Ollama control request. */
 export type OllamaDeadlines = {
@@ -78,6 +85,8 @@ export type CreateOllamaOptions = {
   deadlines?: Readonly<Partial<OllamaDeadlines>>;
   /** Optional deadline factory (primarily for deterministic timeout tests). */
   createDeadlineSignal?: CreateDeadlineSignal;
+  /** Optional response body byte limit override (defaults to 16 MiB). */
+  maxResponseBytes?: number;
 };
 
 /** Bounded direct loopback adapter for Magpie's four Ollama endpoints. */
@@ -90,11 +99,11 @@ export type OllamaClient = {
   configuration: (
     signal?: AbortSignal,
   ) => Promise<OllamaResult<ConfigurationObservation>>;
-  /** Inspects `GET /api/ps` and returns the optional target and foreign list. */
+  /** Inspects `GET /api/ps` and returns the target and foreign inventory. */
   residents: (
     signal?: AbortSignal,
   ) => Promise<OllamaResult<ResidentsObservation>>;
-  /** Sends the finite `POST /api/generate` load request and validates completion. */
+  /** Sends the finite `POST /api/generate` load and validates completion. */
   acquire: (signal?: AbortSignal) => Promise<OllamaResult<AcquireObservation>>;
   /** Closes the private direct dispatcher when owned by this adapter. */
   close: () => Promise<void>;
@@ -121,11 +130,40 @@ type OllamaRequestContext = {
   dispatcher: Dispatcher;
   deadlines: Readonly<OllamaDeadlines>;
   createDeadlineSignal: CreateDeadlineSignal;
+  maxResponseBytes: number;
 };
 
 type RequestOperationOptions<TValue> = {
   operationKey: OllamaOperationKey;
   signal: AbortSignal | undefined;
+  context: Readonly<OllamaRequestContext>;
+  decode: (payload: unknown) => OllamaResult<TValue>;
+};
+
+type TransportFailureOptions = {
+  label: string;
+  timeoutMs: number;
+  timedOut: boolean;
+  cause: unknown;
+};
+
+type DecodeBodyOptions<TValue> = {
+  response: Response;
+  label: string;
+  timeoutMs: number;
+  maxResponseBytes: number;
+  signal: AbortSignal | undefined;
+  deadlineSignal: AbortSignal;
+  combinedSignal: AbortSignal;
+  decode: (payload: unknown) => OllamaResult<TValue>;
+};
+
+type HttpExchangeOptions<TValue> = {
+  spec: Readonly<OllamaOperationSpec>;
+  timeoutMs: number;
+  signal: AbortSignal | undefined;
+  deadlineSignal: AbortSignal;
+  combinedSignal: AbortSignal;
   context: Readonly<OllamaRequestContext>;
   decode: (payload: unknown) => OllamaResult<TValue>;
 };
@@ -186,6 +224,20 @@ function _toAbortError(reason: unknown): Error {
   return abortError;
 }
 
+/** Creates a typed sentinel error for responses exceeding the byte limit. */
+function _createResponseTooLargeError(maxBytes: number): Error {
+  const error = new Error(
+    `Ollama response exceeded maximum size of ${maxBytes} bytes.`,
+  );
+  error.name = RESPONSE_TOO_LARGE_ERROR_NAME;
+  return error;
+}
+
+/** Returns true when `error` indicates a response exceeded the byte limit. */
+function _isResponseTooLargeError(error: unknown): boolean {
+  return error instanceof Error && error.name === RESPONSE_TOO_LARGE_ERROR_NAME;
+}
+
 /** Returns true when a fetch rejection indicates a denied HTTP redirect. */
 function _isRedirectError(error: unknown): boolean {
   if (!(error instanceof Error)) {
@@ -200,7 +252,7 @@ function _isRedirectError(error: unknown): boolean {
   );
 }
 
-/** Creates an unreferenced timer-backed deadline signal cleaned up on settle. */
+/** Creates an unreferenced timer deadline cleaned up once settled. */
 function _createDefaultDeadlineSignal(timeoutMs: number): DeadlineSignalHandle {
   const controller = new AbortController();
   const timer = setTimeout(() => {
@@ -219,7 +271,7 @@ function _createDefaultDeadlineSignal(timeoutMs: number): DeadlineSignalHandle {
   };
 }
 
-/** Cancels an unread response body stream, ignoring secondary cleanup errors. */
+/** Cancels an unread response stream, ignoring secondary cleanup errors. */
 async function _cancelBody(response: Response): Promise<void> {
   try {
     if (response.body !== null && !response.bodyUsed) {
@@ -230,28 +282,65 @@ async function _cancelBody(response: Response): Promise<void> {
   }
 }
 
-/** Recursively reads all UTF-8 chunks from a stream reader until EOF. */
-async function _readStreamChunks(options: {
-  reader: ReadableStreamDefaultReader<Uint8Array>;
-  decoder: TextDecoder;
-  chunks: string[];
-}): Promise<string> {
-  const { reader, decoder, chunks } = options;
-  const chunkResult = await reader.read();
-  if (chunkResult.done) {
-    chunks.push(decoder.decode());
-    return chunks.join("");
+/** Returns true when `content-length` already exceeds `maxBytes`. */
+function _hasOversizedContentLength(options: {
+  response: Response;
+  maxBytes: number;
+}): boolean {
+  const rawHeader = options.response.headers?.get("content-length");
+  if (rawHeader === null || rawHeader === undefined) {
+    return false;
   }
-  chunks.push(decoder.decode(chunkResult.value, { stream: true }));
-  return await _readStreamChunks(options);
+  const trimmed = rawHeader.trim();
+  if (!UNSIGNED_INT_PATTERN.test(trimmed)) {
+    return false;
+  }
+  const declaredBytes = Number(trimmed);
+  return (
+    !Number.isSafeInteger(declaredBytes) || declaredBytes > options.maxBytes
+  );
 }
 
-/** Reads response text while enforcing an abort/deadline signal through EOF. */
+/** Reads text via `response.text()` while guarding abort and byte limits. */
+async function _readFallbackBodyText(options: {
+  response: Response;
+  signal: AbortSignal;
+  maxBytes: number;
+}): Promise<string> {
+  const { response, signal, maxBytes } = options;
+  const text = await new Promise<string>((resolve, reject) => {
+    const onAbort = (): void => {
+      void _cancelBody(response);
+      reject(_toAbortError(signal.reason));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    response
+      .text()
+      .then((value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      })
+      .catch((error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      });
+  });
+  if (signal.aborted) {
+    throw _toAbortError(signal.reason);
+  }
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw _createResponseTooLargeError(maxBytes);
+  }
+  return text;
+}
+
+/** Reads a bounded UTF-8 body via `pipeTo` with native cancellation. */
 async function _readBodyText(options: {
   response: Response;
   signal: AbortSignal;
+  maxBytes: number;
 }): Promise<string> {
-  const { response, signal } = options;
+  const { response, signal, maxBytes } = options;
   if (signal.aborted) {
     await _cancelBody(response);
     throw _toAbortError(signal.reason);
@@ -259,26 +348,26 @@ async function _readBodyText(options: {
   if (response.body === null) {
     return "";
   }
-  if (typeof response.body.getReader !== "function") {
-    return await response.text();
+  if (typeof response.body.pipeTo !== "function") {
+    return await _readFallbackBodyText(options);
   }
-  const reader = response.body.getReader();
-  return await new Promise<string>((resolve, reject) => {
-    const onAbort = (): void => {
-      void reader.cancel(signal.reason).catch(() => {});
-      reject(_toAbortError(signal.reason));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    _readStreamChunks({ reader, decoder: new TextDecoder(), chunks: [] })
-      .then((text) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(text);
-      })
-      .catch((error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      });
+  const decoder = new TextDecoder();
+  const chunks: string[] = [];
+  let totalBytes = 0;
+  const sink = new WritableStream<Uint8Array>({
+    write(chunk) {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        throw _createResponseTooLargeError(maxBytes);
+      }
+      chunks.push(decoder.decode(chunk, { stream: true }));
+    },
+    close() {
+      chunks.push(decoder.decode());
+    },
   });
+  await response.body.pipeTo(sink, { signal });
+  return chunks.join("");
 }
 
 /** Builds a redirect-denied failure without echoing server redirect targets. */
@@ -286,8 +375,8 @@ function _buildRedirectFailure(options: {
   label: string;
   cause?: unknown;
 }): OllamaFailureResult {
-  const failure: OllamaFailure = {
-    available: false,
+  const failure = {
+    available: false as const,
     message: `Ollama returned a redirect during ${options.label} at ${MAGPIE_MODEL.origin}; redirects are denied.`,
     fix: `Connect directly to ${MAGPIE_MODEL.origin} without redirects, check \`ollama --version\` and \`ollama show ${MAGPIE_MODEL.id}\`, then retry Magpie.`,
   };
@@ -311,14 +400,23 @@ function _buildStatusFailure(options: {
   };
 }
 
-type TransportFailureOptions = {
+/** Builds an oversized-body failure without echoing any response bytes. */
+function _buildResponseTooLargeFailure(options: {
   label: string;
-  timeoutMs: number;
-  timedOut: boolean;
-  cause: unknown;
-};
+  maxBytes: number;
+  cause?: unknown;
+}): OllamaFailureResult {
+  const failure = {
+    available: false as const,
+    message: `Ollama response exceeded ${options.maxBytes} bytes during ${options.label} at ${MAGPIE_MODEL.origin}.`,
+    fix: `Check \`ollama --version\` and \`ollama show ${MAGPIE_MODEL.id}\`, then retry Magpie.`,
+  };
+  return options.cause === undefined
+    ? { ok: false, failure }
+    : { ok: false, failure, cause: options.cause };
+}
 
-/** Builds a timeout or connection failure while preserving the internal cause. */
+/** Builds a timeout or connection failure while preserving internal cause. */
 function _buildTransportFailure(
   options: Readonly<TransportFailureOptions>,
 ): OllamaFailureResult {
@@ -370,12 +468,13 @@ function _parseJsonPayload(options: {
   }
 }
 
-/** Rejects redirects and non-2xx HTTP status codes before reading any JSON. */
-async function _inspectResponseStatus(options: {
+/** Rejects redirects, non-2xx status, and oversized content-length headers. */
+async function _inspectResponseHeaders(options: {
   response: Response;
   label: string;
+  maxBytes: number;
 }): Promise<OllamaFailureResult | undefined> {
-  const { response, label } = options;
+  const { response, label, maxBytes } = options;
   if (
     response.redirected ||
     response.type === "opaqueredirect" ||
@@ -387,6 +486,10 @@ async function _inspectResponseStatus(options: {
   if (!response.ok) {
     await _cancelBody(response);
     return _buildStatusFailure({ label, status: response.status });
+  }
+  if (_hasOversizedContentLength({ response, maxBytes })) {
+    await _cancelBody(response);
+    return _buildResponseTooLargeFailure({ label, maxBytes });
   }
   return undefined;
 }
@@ -411,16 +514,6 @@ function _buildFetchInit(options: {
   };
 }
 
-type DecodeBodyOptions<TValue> = {
-  response: Response;
-  label: string;
-  timeoutMs: number;
-  signal: AbortSignal | undefined;
-  deadlineSignal: AbortSignal;
-  combinedSignal: AbortSignal;
-  decode: (payload: unknown) => OllamaResult<TValue>;
-};
-
 /** Reads, checks, parses, and validates an accepted HTTP 2xx JSON body. */
 async function _decodeResponseBody<TValue>(
   options: Readonly<DecodeBodyOptions<TValue>>,
@@ -428,6 +521,7 @@ async function _decodeResponseBody<TValue>(
   const rawText = await _readBodyText({
     response: options.response,
     signal: options.combinedSignal,
+    maxBytes: options.maxResponseBytes,
   });
   if (options.signal?.aborted) {
     throw _toAbortError(options.signal.reason);
@@ -444,21 +538,11 @@ async function _decodeResponseBody<TValue>(
   return parsed.ok ? options.decode(parsed.value) : parsed;
 }
 
-type HttpExchangeOptions<TValue> = {
-  spec: Readonly<OllamaOperationSpec>;
-  timeoutMs: number;
-  signal: AbortSignal | undefined;
-  deadlineSignal: AbortSignal;
-  combinedSignal: AbortSignal;
-  context: Readonly<OllamaRequestContext>;
-  decode: (payload: unknown) => OllamaResult<TValue>;
-};
-
 /** Performs the bounded fetch, status validation, and JSON decoding. */
 async function _executeHttpExchange<TValue>(
   options: Readonly<HttpExchangeOptions<TValue>>,
 ): Promise<OllamaResult<TValue>> {
-  const { spec, context, combinedSignal } = options;
+  const { spec, context, combinedSignal, signal } = options;
   const response = await context.fetcher(
     `${MAGPIE_MODEL.origin}${spec.path}`,
     _buildFetchInit({
@@ -467,18 +551,27 @@ async function _executeHttpExchange<TValue>(
       signal: combinedSignal,
     }),
   );
-  const statusFailure = await _inspectResponseStatus({
+  if (signal?.aborted) {
+    await _cancelBody(response);
+    throw _toAbortError(signal.reason);
+  }
+  const headerFailure = await _inspectResponseHeaders({
     response,
     label: spec.label,
+    maxBytes: context.maxResponseBytes,
   });
-  if (statusFailure !== undefined) {
-    return statusFailure;
+  if (signal?.aborted) {
+    throw _toAbortError(signal.reason);
+  }
+  if (headerFailure !== undefined) {
+    return headerFailure;
   }
   return await _decodeResponseBody({
     response,
     label: spec.label,
     timeoutMs: options.timeoutMs,
-    signal: options.signal,
+    maxResponseBytes: context.maxResponseBytes,
+    signal,
     deadlineSignal: options.deadlineSignal,
     combinedSignal,
     decode: options.decode,
@@ -513,6 +606,13 @@ async function _requestOperation<TValue>(
     if (signal?.aborted) {
       throw _toAbortError(signal.reason);
     }
+    if (_isResponseTooLargeError(error)) {
+      return _buildResponseTooLargeFailure({
+        label: spec.label,
+        maxBytes: context.maxResponseBytes,
+        cause: error,
+      });
+    }
     return _buildTransportFailure({
       label: spec.label,
       timeoutMs,
@@ -534,6 +634,14 @@ function _resolveDeadlines(
     psMs: overrides?.psMs ?? OLLAMA_DEADLINES.psMs,
     generateMs: overrides?.generateMs ?? OLLAMA_DEADLINES.generateMs,
   };
+}
+
+/** Resolves a positive safe byte limit, defaulting to `MAX_RESPONSE_BYTES`. */
+function _resolveMaxResponseBytes(value: number | undefined): number {
+  if (value === undefined) {
+    return MAX_RESPONSE_BYTES;
+  }
+  return Number.isSafeInteger(value) && value > 0 ? value : MAX_RESPONSE_BYTES;
 }
 
 /** Adapts `globalThis.fetch` or an injected fetcher to `OllamaFetcher`. */
@@ -575,14 +683,15 @@ export function createOllama(
 ): OllamaClient {
   const ownsDispatcher = options.dispatcher === undefined;
   const dispatcher = options.dispatcher ?? createDirectDispatcher();
-  const context: OllamaRequestContext = {
+  const context = {
     fetcher: _resolveFetcher(options.fetcher),
     dispatcher,
     deadlines: _resolveDeadlines(options.deadlines),
     createDeadlineSignal:
       options.createDeadlineSignal ?? _createDefaultDeadlineSignal,
+    maxResponseBytes: _resolveMaxResponseBytes(options.maxResponseBytes),
   };
-  let isClosed = false;
+  let closePromise: Promise<void> | undefined;
 
   return {
     installed: _bindOperation({
@@ -605,12 +714,12 @@ export function createOllama(
       context,
       decode: decodeAcquirePayload,
     }),
-    close: async () => {
-      if (!ownsDispatcher || isClosed) {
-        return;
+    close: () => {
+      if (!ownsDispatcher) {
+        return Promise.resolve();
       }
-      isClosed = true;
-      await dispatcher.close();
+      closePromise ??= dispatcher.close();
+      return closePromise;
     },
   };
 }

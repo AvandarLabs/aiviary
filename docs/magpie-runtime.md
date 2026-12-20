@@ -108,17 +108,23 @@ operations against `http://127.0.0.1:11434`:
   Undici's `new Agent()` in `Dispatcher1Wrapper` so the same direct dispatcher
   works with both Node 24's bundled Undici v7 `fetch` and Undici v8's `fetch`
   without proxy discovery or `setGlobalDispatcher()`. When `createOllama()`
-  constructs a private dispatcher, `ollama.close()` closes it; injected
+  constructs a private dispatcher, `ollama.close()` memoizes and shares the
+  in-flight `dispatcher.close()` promise across concurrent callers; injected
   dispatchers remain owned and disposed by their caller.
-- **Redirects, status codes, deadlines, and aborts:** Every request passes
-  `redirect: "error"` and rejects `response.redirected`, `opaqueredirect`, 3xx,
-  and non-2xx statuses before reading JSON, cancelling unread body streams.
+- **Redirects, status codes, body caps, deadlines, and aborts:** Every request
+  passes `redirect: "error"` and rejects `response.redirected`,
+  `opaqueredirect`, 3xx, and non-2xx statuses before reading JSON, cancelling
+  unread body streams. Accepted responses are capped at 16 MiB
+  (`MAX_RESPONSE_BYTES`), fast-failing on oversized `content-length` headers
+  and enforcing the streamed byte total via `ReadableStream.prototype.pipeTo()`
+  so oversized or aborted bodies cancel immediately and release stream locks.
   Each operation combines the caller's optional `AbortSignal` with a per-call
   deadline through `AbortSignal.any()` and holds the deadline through body
-  reading and JSON parsing. Owner aborts propagate as `Error` rejections
-  separately from `{ available: false, message, fix }` readiness failures;
-  internal causes are preserved separately on the result without echoing raw
-  server bodies or arbitrary server strings in diagnostics.
+  reading and JSON parsing. Owner aborts take precedence across fetch, status
+  inspection, body teardown, and JSON decoding and propagate as `Error`
+  rejections separately from `{ available: false, message, fix }` readiness
+  failures; internal causes are preserved separately on the result without
+  echoing raw server bodies or arbitrary server strings in diagnostics.
 - **No lease-time comparisons in decoding:** `decodeResidentsPayload()` parses
   timezone-qualified ISO-8601 `expires_at` strings to finite `expiresAtMs` and
   decodes positive safe integer byte/context counts without comparing against a
