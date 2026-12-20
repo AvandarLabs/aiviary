@@ -1019,7 +1019,7 @@ export function hashChatPayload(
 
 type PreparedTurnRecord = {
   headerToken: string | undefined;
-  candidateHeaderTokens: Set<string>;
+  ambiguousHeaderTokens: ReadonlySet<string>;
   estimatedPayloadHash: string;
   admittedPayloadHash: string | undefined;
   inFlightPrimaryCount: number;
@@ -1111,53 +1111,11 @@ function _findTaggedPrimaryConflict(
   return undefined;
 }
 
-/** Resolves a physical attempt whose nonce is a candidate primary token. */
-function _correlateCandidateAttempt(
-  options: Readonly<{
-    turn: PreparedTurnRecord;
-    auxiliaryHeaderTokens: Set<string>;
-    correlationToken: string;
-    payloadHash: string;
-  }>,
-): AttemptCorrelationResult {
-  const { turn, auxiliaryHeaderTokens, correlationToken, payloadHash } =
-    options;
-  const matchesPrepared =
-    payloadHash === turn.estimatedPayloadHash &&
-    !turn.hasAdmittedPrimary &&
-    !turn.hasCompletedPrimaryResponse;
-  if (matchesPrepared) {
-    turn.headerToken = correlationToken;
-    turn.candidateHeaderTokens.delete(correlationToken);
-    _retireTokensToAuxiliary({
-      tokens: turn.candidateHeaderTokens,
-      auxiliaryHeaderTokens,
-    });
-    turn.candidateHeaderTokens.clear();
-    return _claimCorrelatedPrimary({
-      turn,
-      payloadHash,
-      shouldRecomputeEstimate: false,
-    });
-  }
-  turn.candidateHeaderTokens.delete(correlationToken);
-  _rememberAuxiliaryToken({
-    tokens: auxiliaryHeaderTokens,
-    token: correlationToken,
-  });
-  if (turn.candidateHeaderTokens.size === 1) {
-    const remaining = turn.candidateHeaderTokens.values().next().value;
-    turn.headerToken = remaining;
-    turn.candidateHeaderTokens.clear();
-  }
-  return { kind: "auxiliary" };
-}
-
 /** Correlates a physical attempt carrying an explicit header nonce. */
 function _correlateTaggedAttempt(
   options: Readonly<{
     turn: PreparedTurnRecord;
-    auxiliaryHeaderTokens: Set<string>;
+    auxiliaryHeaderTokens: ReadonlySet<string>;
     input: Readonly<CorrelateAttemptInput>;
   }>,
 ): AttemptCorrelationResult {
@@ -1171,14 +1129,13 @@ function _correlateTaggedAttempt(
   }
   if (
     correlationToken !== undefined &&
-    turn.candidateHeaderTokens.has(correlationToken)
+    turn.ambiguousHeaderTokens.has(correlationToken)
   ) {
-    return _correlateCandidateAttempt({
-      turn,
-      auxiliaryHeaderTokens,
-      correlationToken,
-      payloadHash: input.payloadHash,
-    });
+    return {
+      kind: "reject-ambiguous",
+      message:
+        "Magpie blocked an ambiguous provider request because multiple pending turn headers preceded preparation.",
+    };
   }
   const conflict = _findTaggedPrimaryConflict({ turn, input });
   if (conflict !== undefined) {
@@ -1195,7 +1152,7 @@ function _correlateTaggedAttempt(
 function _correlateHeaderlessAttempt(
   turn: Readonly<PreparedTurnRecord>,
 ): AttemptCorrelationResult {
-  if (turn.headerToken === undefined && turn.candidateHeaderTokens.size === 0) {
+  if (turn.headerToken === undefined) {
     return {
       kind: "reject-ambiguous",
       message:
@@ -1209,13 +1166,13 @@ function _correlateHeaderlessAttempt(
 function _createPreparedTurnRecord(
   options: Readonly<{
     headerToken: string | undefined;
-    candidateHeaderTokens: Set<string>;
+    ambiguousHeaderTokens: ReadonlySet<string>;
     payloadHash: string;
   }>,
 ): PreparedTurnRecord {
   return {
     headerToken: options.headerToken,
-    candidateHeaderTokens: options.candidateHeaderTokens,
+    ambiguousHeaderTokens: options.ambiguousHeaderTokens,
     estimatedPayloadHash: options.payloadHash,
     admittedPayloadHash: undefined,
     inFlightPrimaryCount: 0,
@@ -1226,7 +1183,6 @@ function _createPreparedTurnRecord(
 
 type TurnCorrelatorState = {
   pendingHeaderTokens: string[];
-  stalePendingHeaderTokens: Set<string>;
   auxiliaryHeaderTokens: Set<string>;
   preparedTurn: PreparedTurnRecord | undefined;
 };
@@ -1237,23 +1193,21 @@ function _retirePendingHeadersInState(state: TurnCorrelatorState): void {
     tokens: state.pendingHeaderTokens.splice(0),
     auxiliaryHeaderTokens: state.auxiliaryHeaderTokens,
   });
-  state.stalePendingHeaderTokens.clear();
 }
 
-/** Claims pending nonces for `beginPreparedTurn` without demoting primaries. */
+/** Claims a single pending nonce or fails closed on ambiguous overlap. */
 function _claimPendingPrimaryTokens(state: TurnCorrelatorState): {
   headerToken: string | undefined;
-  candidateHeaderTokens: Set<string>;
+  ambiguousHeaderTokens: Set<string>;
 } {
-  state.stalePendingHeaderTokens.clear();
   const pending = state.pendingHeaderTokens.splice(0);
   if (pending.length === 1) {
-    return { headerToken: pending[0], candidateHeaderTokens: new Set() };
+    return { headerToken: pending[0], ambiguousHeaderTokens: new Set() };
   }
-  return { headerToken: undefined, candidateHeaderTokens: new Set(pending) };
+  return { headerToken: undefined, ambiguousHeaderTokens: new Set(pending) };
 }
 
-/** Consumes or marks pending nonces when an unbound auxiliary fetch runs. */
+/** Retires a pending nonce only when its own tagged unbound fetch runs. */
 function _consumeUnboundPendingToken(
   options: Readonly<{
     state: TurnCorrelatorState;
@@ -1262,40 +1216,16 @@ function _consumeUnboundPendingToken(
 ): void {
   const { state, correlationToken } = options;
   if (correlationToken === undefined) {
-    state.pendingHeaderTokens.forEach((pending) => {
-      state.stalePendingHeaderTokens.add(pending);
-    });
     return;
   }
   const index = state.pendingHeaderTokens.indexOf(correlationToken);
   if (index !== -1) {
     state.pendingHeaderTokens.splice(index, 1);
-    state.stalePendingHeaderTokens.delete(correlationToken);
     _rememberAuxiliaryToken({
       tokens: state.auxiliaryHeaderTokens,
       token: correlationToken,
     });
   }
-}
-
-/** Retires stale pending tokens that preceded an unbound headerless fetch. */
-function _flushStalePendingTokens(state: TurnCorrelatorState): void {
-  if (state.stalePendingHeaderTokens.size === 0) {
-    return;
-  }
-  const kept: string[] = [];
-  state.pendingHeaderTokens.forEach((pending) => {
-    if (state.stalePendingHeaderTokens.has(pending)) {
-      _rememberAuxiliaryToken({
-        tokens: state.auxiliaryHeaderTokens,
-        token: pending,
-      });
-    } else {
-      kept.push(pending);
-    }
-  });
-  state.pendingHeaderTokens = kept;
-  state.stalePendingHeaderTokens.clear();
 }
 
 /** Records a newly issued header nonce into auxiliary or pending storage. */
@@ -1307,12 +1237,10 @@ function _recordIssuedHeaderToken(
     _rememberAuxiliaryToken({ tokens: state.auxiliaryHeaderTokens, token });
     return;
   }
-  _flushStalePendingTokens(state);
   state.pendingHeaderTokens.push(token);
   if (state.pendingHeaderTokens.length > MAX_TRACKED_AUXILIARY_TOKENS) {
     const overflow = state.pendingHeaderTokens.shift();
     if (overflow !== undefined) {
-      state.stalePendingHeaderTokens.delete(overflow);
       _rememberAuxiliaryToken({
         tokens: state.auxiliaryHeaderTokens,
         token: overflow,
@@ -1355,10 +1283,16 @@ function _beginPreparedTurnInState(
     }>;
   }>,
 ): void {
+  if (options.state.preparedTurn !== undefined) {
+    _retireTokensToAuxiliary({
+      tokens: options.state.preparedTurn.ambiguousHeaderTokens,
+      auxiliaryHeaderTokens: options.state.auxiliaryHeaderTokens,
+    });
+  }
   const claimed = _claimPendingPrimaryTokens(options.state);
   options.state.preparedTurn = _createPreparedTurnRecord({
     headerToken: claimed.headerToken,
-    candidateHeaderTokens: claimed.candidateHeaderTokens,
+    ambiguousHeaderTokens: claimed.ambiguousHeaderTokens,
     payloadHash: hashChatPayload(options.payload),
   });
 }
@@ -1367,7 +1301,7 @@ function _beginPreparedTurnInState(
 function _clearCorrelatorState(state: TurnCorrelatorState): void {
   if (state.preparedTurn !== undefined) {
     _retireTokensToAuxiliary({
-      tokens: state.preparedTurn.candidateHeaderTokens,
+      tokens: state.preparedTurn.ambiguousHeaderTokens,
       auxiliaryHeaderTokens: state.auxiliaryHeaderTokens,
     });
   }
@@ -1382,7 +1316,6 @@ function _clearCorrelatorState(state: TurnCorrelatorState): void {
 export function createTurnCorrelator(): TurnCorrelator {
   const state: TurnCorrelatorState = {
     pendingHeaderTokens: [],
-    stalePendingHeaderTokens: new Set<string>(),
     auxiliaryHeaderTokens: new Set<string>(),
     preparedTurn: undefined,
   };

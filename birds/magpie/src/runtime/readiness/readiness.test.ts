@@ -2942,7 +2942,7 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
     expect(!tooShort.ok && tooShort.code).toBe("final-proof-failed");
   });
 
-  it("exposes authoritative needsRenewal false for 9m post-acquire and unchanged-expiry elapsed time", async () => {
+  it("exposes authoritative needsRenewal false after a 9m post-acquire proof", async () => {
     const shortTarget = createResidentTargetObservation({
       expiresAtMs: FIXED_NOW_MS + 300_000,
     });
@@ -2973,7 +2973,9 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
     });
     expect(acquired.ok && acquired.value.acquired).toBe(true);
     expect(acquired.ok && acquired.value.needsRenewal).toBe(false);
+  });
 
+  it("exposes authoritative needsRenewal false for unchanged-expiry elapsed time", async () => {
     const unchangedRes = createResidentsObservation({
       target: createResidentTargetObservation({
         expiresAtMs: FIXED_NOW_MS + 600_000,

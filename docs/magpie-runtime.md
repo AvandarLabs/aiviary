@@ -645,29 +645,36 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   `before_agent_start`, `agent_start`, and `turn_start` retire any unused
   pending nonces into `auxiliaryHeaderTokens` so filtered or abandoned
   standalone operations (such as branch or bug-report summaries) never
-  contaminate or demote a subsequent primary turn. Unbound headerless auxiliary
-  fetches mark earlier pending nonces stale so a subsequent primary header
-  retires them cleanly; if multiple pending nonces still overlap before
-  `beginPreparedTurn()`, they remain candidate nonces resolved by
-  prepared-payload hash rather than demoting both or misattributing a
-  concurrent summary as primary. `correlateAttempt`
+  contaminate or demote a subsequent primary turn. Outside a prepared turn, an
+  unbound fetch retires a pending nonce into `auxiliaryHeaderTokens` only when
+  it carries that exact nonce; an unrelated headerless fetch never marks or
+  retires live pending nonces. At `beginPreparedTurn()`, Magpie binds a
+  primary nonce only when exactly one pending nonce exists: if multiple
+  unsettled pending nonces overlap at preparation, Magpie never uses payload
+  digests to promote a candidate and instead moves them into
+  `ambiguousHeaderTokens`, failing closed as `reject-ambiguous` (without
+  mutating primary accounting or confirming a primary response, and retiring
+  them into `auxiliaryHeaderTokens` once the turn clears) so neither arrival
+  order, downstream payload edits, nor identical payloads can credit a summary
+  to the primary turn. `correlateAttempt`
   correlates the primary turn and its internal SDK retries (after HTTP `503`,
   including payloads transformed by later `before_provider_request` extensions)
-  to that bound nonce, re-running `accounting.begin()` only when the physical
-  `{ messages, tools }` digest differs from the currently estimated payload,
-  and confirming `hasConfirmedPrimaryResponse()` only when that correlated
-  physical primary attempt completes with HTTP `2xx`. Fresh Magpie nonces
-  issued for separate physical operations (such as overlapping compaction or
-  branch summaries running through the shared header hook, plus their retries)
-  classify as `auxiliary` rather than `reject-ambiguous`. Headerless requests
-  during a prepared turn never receive primary attribution (classifying as
-  `auxiliary` when a primary nonce was issued, or `reject-ambiguous` when no
-  nonce was issued), so independent headerless calls with identical
-  `{ messages, tools }` never mutate primary counts or confirm primary
-  responses, and header-filtered turns whose correlation nonce was stripped
-  fail closed at assistant `message_end` as `"input unverified"`. Unissued or
-  forged nonces and duplicate or payload-mutated primary nonces fail as
-  `reject-ambiguous` before mutating counts. Each physical attempt awaits
+  to that unambiguously bound nonce, re-running `accounting.begin()` only when
+  the physical `{ messages, tools }` digest differs from the currently
+  estimated payload, and confirming `hasConfirmedPrimaryResponse()` only when
+  that correlated physical primary attempt completes with HTTP `2xx`. Fresh
+  Magpie nonces issued for separate physical operations (such as overlapping
+  compaction or branch summaries running through the shared header hook, plus
+  their retries) classify as `auxiliary` rather than `reject-ambiguous`.
+  Headerless requests during a prepared turn never receive primary attribution
+  (classifying as `auxiliary` when a single primary nonce was bound, or
+  `reject-ambiguous` when no unambiguous primary nonce was bound), so
+  independent headerless calls with identical `{ messages, tools }` never
+  mutate primary counts or confirm primary responses, and header-filtered
+  turns whose correlation nonce was stripped fail closed at assistant
+  `message_end` as `"input unverified"`. Unissued or forged nonces and
+  duplicate or payload-mutated primary nonces fail as `reject-ambiguous`
+  before mutating counts. Each physical attempt awaits
   `session.beforeAttempt()` and rechecks ownership, lock, latch, and combined
   caller/session cancellation immediately before forwarding the immutable
   snapshot through the captured base fetch.

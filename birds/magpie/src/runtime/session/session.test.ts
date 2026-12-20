@@ -2578,7 +2578,7 @@ describe("createSession", () => {
     };
   }
 
-  async function _parkPrimaryAndRunDriftedAux(
+  function _createDriftedSession(
     options: Readonly<{
       finalSteps: readonly DriftStep[];
       failAcquire?: boolean;
@@ -2610,6 +2610,16 @@ describe("createSession", () => {
         },
       }),
     });
+    return { owner, session, ops };
+  }
+
+  async function _parkPrimaryAndRunDriftedAux(
+    options: Readonly<{
+      finalSteps: readonly DriftStep[];
+      failAcquire?: boolean;
+    }>,
+  ) {
+    const { owner, session, ops } = _createDriftedSession(options);
     const auxToken = {};
     await session.start();
     await session.beforeAttempt();
