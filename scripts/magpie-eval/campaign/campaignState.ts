@@ -7,6 +7,7 @@ import type {
 } from "../evidence/schemas.ts";
 import { isCompleteMeasuredRow } from "../report/bootstrap.ts";
 import { buildReport } from "../report/report.ts";
+import type { Summary } from "../report/report.ts";
 import type { Slot } from "../schedule/schedule.ts";
 import { createBoundaryFaultError } from "../supervisor/cgroup.ts";
 import type { ActiveSlotTeardown, ExecutionState } from "./campaignTypes.ts";
@@ -54,6 +55,9 @@ export function buildPairMarkersFromState(
 /** Serializes `pair-markers.json` writes, building snapshots from live state. */
 export function persistPairMarkers(state: ExecutionState): Promise<void> {
   const runWrite = (): Promise<void> => {
+    if (state.lockReleased) {
+      return Promise.resolve();
+    }
     return state.writePairMarkers(
       state.runtimeDir,
       buildPairMarkersFromState(state),
@@ -101,7 +105,7 @@ export async function recordFaultAndHalt(
   state: ExecutionState,
   pairId: string,
   attemptGroup: number,
-): Promise<void> {
+): Promise<Summary> {
   state.halted = true;
   const existing = state.invalidGroupsByPair.get(pairId) ?? [];
   if (!existing.includes(attemptGroup)) {
@@ -124,6 +128,7 @@ export async function recordFaultAndHalt(
     kind: "summary",
     value: partial,
   });
+  return partial;
 }
 
 /** Builds one durable `SlotReservation` payload before dispatch. */
@@ -241,10 +246,10 @@ export async function settleInFlightAsFault(
   state: ExecutionState,
   faultCode: ReasonCode,
   additionalFaultCodes?: readonly ReasonCode[],
-): Promise<void> {
+): Promise<Summary | undefined> {
   const active = state.inFlightReservation;
   if (active === undefined || active.settled) {
-    return;
+    return undefined;
   }
   active.settled = true;
   const faultRow = buildFaultAttemptFromReservation({
@@ -270,7 +275,7 @@ export async function settleInFlightAsFault(
     "faulted",
     faultCode,
   );
-  await recordFaultAndHalt(
+  return recordFaultAndHalt(
     state,
     active.reservation.pairId,
     active.reservation.attemptGroup,

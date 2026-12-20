@@ -16,6 +16,7 @@ import { SUMMARY_SCHEMA } from "../../evidence/schemas.ts";
 import { runInner, runNativeSmevalsReport } from "../../inner/inner.ts";
 import { GRADER_CONTAINERS_FILE_ENV } from "../../inner/innerTypes.ts";
 import { spawnNativeProcess } from "../../inner/smevalsCli.ts";
+import type { Summary } from "../../report/report.ts";
 import { executePairs } from "../campaign.ts";
 import { provisionInnerContainer } from "../innerContainer.ts";
 import {
@@ -904,127 +905,8 @@ describe("durable ownership records across scratch, Compose, and outer teardowns
         let delayedWrites = 0;
         let activeWrites = 0;
         let maxConcurrentWrites = 0;
-        let runPromise: Promise<unknown> | undefined;
-        await new Promise<void>((resolveDone) => {
-          runPromise = executePairs({
-            out,
-            phase: "smoke",
-            repoRoot: REPO_ROOT,
-            lockPath,
-            verifyRepoBaseline: verifyCachedBaseline,
-            ollamaClient: makeFakeOllama([]),
-            onSignalExit: () => {
-              resolveDone();
-            },
-            writePairMarkers: async (runtimeDir, markers) => {
-              activeWrites += 1;
-              maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites);
-              try {
-                const hasNativeCleanupFault =
-                  markers.ownershipRecords?.some((record) => {
-                    return (
-                      record.kind === "native_process" &&
-                      record.status === "cleanup_failed"
-                    );
-                  }) === true;
-                if (hasNativeCleanupFault) {
-                  cleanupFailedWrites += 1;
-                  if (cleanupFailedWrites === delayedCleanupWriteOrdinal) {
-                    delayedWrites += 1;
-                    await new Promise((resolveWait) => {
-                      setTimeout(resolveWait, 250);
-                    });
-                  }
-                }
-                await writePairMarkersAtomic(runtimeDir, markers);
-              } finally {
-                activeWrites -= 1;
-              }
-            },
-            runInnerSlot: async (context) => {
-              return buildSyntheticAttempt({
-                campaignId: context.campaignId,
-                slot: context.slot,
-                configId: context.configId,
-                attemptGroup: context.attemptGroup,
-                actualOrder: context.actualOrder,
-                mode: "pass",
-              });
-            },
-            runInnerReport: (context) => {
-              return runNativeSmevalsReport({
-                evalDir: context.evalDir,
-                runsDir: context.runsDir,
-                uvCacheDir: context.uvCacheDir,
-                uvPythonInstallDir: context.uvPythonInstallDir,
-                dockerHost: context.dockerHost,
-                toolPath: context.toolPath,
-                signal: context.signal,
-                onTeardownRegistered: (teardown) => {
-                  context.registerTeardown(teardown);
-                },
-                runProcess: async (inv) => {
-                  const childPromise = spawnNativeProcess({
-                    ...inv,
-                    command: process.execPath,
-                    argv: ["-e", "setInterval(() => {}, 1000);"],
-                  });
-                  queueMicrotask(() => {
-                    process.emit("SIGINT", "SIGINT");
-                  });
-                  await childPromise;
-                  throw new Error(
-                    "injected post-exit native report cleanup failure",
-                  );
-                },
-              });
-            },
-          });
-          runPromise.catch(() => {});
-        });
-        await runPromise?.catch(() => {});
-
-        expect(delayedWrites).toBe(1);
-        expect(maxConcurrentWrites).toBe(1);
-        const markersRaw = JSON.parse(
-          await readFile(
-            join(makeSiblingRuntimeDirFromOut(out), "pair-markers.json"),
-            "utf8",
-          ),
-        ) as {
-          invalidGroups?: Record<string, number[]>;
-          slotReservations?: Array<{
-            pairId: string;
-            attemptGroup: number;
-            status: string;
-            faultCode?: string;
-          }>;
-        };
-        const reservation = markersRaw.slotReservations?.[0];
-        expect(reservation?.status).toBe("faulted");
-        expect(reservation?.faultCode).toBe("stop_unconfirmed");
-        expect(markersRaw.invalidGroups?.[reservation?.pairId ?? ""]).toContain(
-          reservation?.attemptGroup,
-        );
-      }
-    } finally {
-      await rm(sandbox, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  it("awaits active signal settlement before phase finalization saves summary.json under adverse rename timing (R5-2)", async () => {
-    const sandbox = await realpath(
-      await mkdtemp(join(tmpdir(), "magpie-camp-own-r5-2-")),
-    );
-    const out = join(sandbox, "campaign-r5-2");
-    const lockPath = join(sandbox, "r5-2.lock");
-    try {
-      await seedCalibratedCampaign({ out });
-      const writtenSummaryReasons: string[][] = [];
-      let delayedAttemptPersist = false;
-      let runPromise: Promise<unknown> | undefined;
-      await new Promise<void>((resolveDone) => {
-        runPromise = executePairs({
+        let signalExitCalled = false;
+        const summary = await executePairs({
           out,
           phase: "smoke",
           repoRoot: REPO_ROOT,
@@ -1032,25 +914,32 @@ describe("durable ownership records across scratch, Compose, and outer teardowns
           verifyRepoBaseline: verifyCachedBaseline,
           ollamaClient: makeFakeOllama([]),
           onSignalExit: () => {
-            resolveDone();
+            signalExitCalled = true;
           },
-          saveEvidence: async (record) => {
-            if (record.kind === "attempt") {
-              delayedAttemptPersist = true;
-              await new Promise((resolveWait) => {
-                setTimeout(resolveWait, 150);
-              });
-            }
-            if (record.kind === "summary") {
-              const summary = SUMMARY_SCHEMA.parse(record.value);
-              writtenSummaryReasons.push([...summary.reasonCodes]);
-              if (!summary.reasonCodes.includes("interrupted")) {
-                await new Promise((resolveWait) => {
-                  setTimeout(resolveWait, 300);
-                });
+          writePairMarkers: async (runtimeDir, markers) => {
+            activeWrites += 1;
+            maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites);
+            try {
+              const hasNativeCleanupFault =
+                markers.ownershipRecords?.some((record) => {
+                  return (
+                    record.kind === "native_process" &&
+                    record.status === "cleanup_failed"
+                  );
+                }) === true;
+              if (hasNativeCleanupFault) {
+                cleanupFailedWrites += 1;
+                if (cleanupFailedWrites === delayedCleanupWriteOrdinal) {
+                  delayedWrites += 1;
+                  await new Promise((resolveWait) => {
+                    setTimeout(resolveWait, 250);
+                  });
+                }
               }
+              await writePairMarkersAtomic(runtimeDir, markers);
+            } finally {
+              activeWrites -= 1;
             }
-            return saveEvidence(record);
           },
           runInnerSlot: async (context) => {
             return buildSyntheticAttempt({
@@ -1091,12 +980,124 @@ describe("durable ownership records across scratch, Compose, and outer teardowns
             });
           },
         });
-        runPromise.catch(() => {});
-      });
-      await runPromise?.catch(() => {});
 
+        expect(signalExitCalled).toBe(true);
+        expect(summary.completedPairs).toBe(0);
+        expect(summary.reasonCodes).toContain("interrupted");
+        expect(summary.reasonCodes).toContain("stop_unconfirmed");
+        expect(delayedWrites).toBe(1);
+        expect(maxConcurrentWrites).toBe(1);
+        const markersRaw = JSON.parse(
+          await readFile(
+            join(makeSiblingRuntimeDirFromOut(out), "pair-markers.json"),
+            "utf8",
+          ),
+        ) as {
+          invalidGroups?: Record<string, number[]>;
+          slotReservations?: Array<{
+            pairId: string;
+            attemptGroup: number;
+            status: string;
+            faultCode?: string;
+          }>;
+        };
+        const reservation = markersRaw.slotReservations?.[0];
+        expect(reservation?.status).toBe("faulted");
+        expect(reservation?.faultCode).toBe("stop_unconfirmed");
+        expect(markersRaw.invalidGroups?.[reservation?.pairId ?? ""]).toContain(
+          reservation?.attemptGroup,
+        );
+      }
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("awaits active signal settlement before phase finalization saves summary.json under adverse rename timing (R5-2)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-r5-2-")),
+    );
+    const out = join(sandbox, "campaign-r5-2");
+    const lockPath = join(sandbox, "r5-2.lock");
+    try {
+      await seedCalibratedCampaign({ out });
+      const writtenSummaryReasons: string[][] = [];
+      let delayedAttemptPersist = false;
+      let signalExitCalled = false;
+      const summary = await executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: verifyCachedBaseline,
+        ollamaClient: makeFakeOllama([]),
+        onSignalExit: () => {
+          signalExitCalled = true;
+        },
+        saveEvidence: async (record) => {
+          if (record.kind === "attempt") {
+            delayedAttemptPersist = true;
+            await new Promise((resolveWait) => {
+              setTimeout(resolveWait, 150);
+            });
+          }
+          if (record.kind === "summary") {
+            const parsedSummary = SUMMARY_SCHEMA.parse(record.value);
+            writtenSummaryReasons.push([...parsedSummary.reasonCodes]);
+            if (!parsedSummary.reasonCodes.includes("interrupted")) {
+              await new Promise((resolveWait) => {
+                setTimeout(resolveWait, 300);
+              });
+            }
+          }
+          return saveEvidence(record);
+        },
+        runInnerSlot: async (context) => {
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: (context) => {
+          return runNativeSmevalsReport({
+            evalDir: context.evalDir,
+            runsDir: context.runsDir,
+            uvCacheDir: context.uvCacheDir,
+            uvPythonInstallDir: context.uvPythonInstallDir,
+            dockerHost: context.dockerHost,
+            toolPath: context.toolPath,
+            signal: context.signal,
+            onTeardownRegistered: (teardown) => {
+              context.registerTeardown(teardown);
+            },
+            runProcess: async (inv) => {
+              const childPromise = spawnNativeProcess({
+                ...inv,
+                command: process.execPath,
+                argv: ["-e", "setInterval(() => {}, 1000);"],
+              });
+              queueMicrotask(() => {
+                process.emit("SIGINT", "SIGINT");
+              });
+              await childPromise;
+              throw new Error(
+                "injected post-exit native report cleanup failure",
+              );
+            },
+          });
+        },
+      });
+
+      expect(signalExitCalled).toBe(true);
+      expect(summary.completedPairs).toBe(0);
+      expect(summary.reasonCodes).toContain("interrupted");
+      expect(summary.reasonCodes).toContain("stop_unconfirmed");
       expect(delayedAttemptPersist).toBe(true);
-      expect(writtenSummaryReasons.length).toBeGreaterThanOrEqual(1);
+      expect(writtenSummaryReasons).toHaveLength(1);
       writtenSummaryReasons.forEach((reasons) => {
         expect(reasons).toContain("interrupted");
         expect(reasons).toContain("stop_unconfirmed");
@@ -1106,6 +1107,162 @@ describe("durable ownership records across scratch, Compose, and outer teardowns
       ) as { reasonCodes?: string[] };
       expect(summaryRaw.reasonCodes).toContain("interrupted");
       expect(summaryRaw.reasonCodes).toContain("stop_unconfirmed");
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("publishes settled interruption summary inside the machine-lock lifetime so a restarted owner's summary survives (R6-1)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-r6-1-")),
+    );
+    const out = join(sandbox, "campaign-r6-1");
+    const lockPath = join(sandbox, "r6-1.lock");
+    try {
+      await seedCalibratedCampaign({ out });
+      let teardownConfirmed = false;
+      let signalExitFired = false;
+      let resumedSummaryPromise: Promise<Summary> | undefined;
+      let releaseFirstSlot!: () => void;
+      const firstSlotReleaseGate = new Promise<void>((resolveRelease) => {
+        releaseFirstSlot = resolveRelease;
+      });
+      const postExitSaveKinds: string[] = [];
+      const postExitMarkerWrites: number[] = [];
+      const firstSummarySaves: Array<{
+        afterSignalExit: boolean;
+        completedPairs: number;
+      }> = [];
+
+      const runResumedSmoke = async (): Promise<Summary> => {
+        await expect(lstat(lockPath)).rejects.toThrow();
+        const resumed = await executePairs({
+          out,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: verifyCachedBaseline,
+          ollamaClient: makeFakeOllama([]),
+          runInnerSlot: async (context) => {
+            return buildSyntheticAttempt({
+              campaignId: context.campaignId,
+              slot: context.slot,
+              configId: context.configId,
+              attemptGroup: context.attemptGroup,
+              actualOrder: context.actualOrder,
+              mode: "pass",
+            });
+          },
+          runInnerReport: async () => {
+            return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+          },
+          runOuterSlot: async (context) => {
+            return buildSyntheticAttempt({
+              campaignId: context.campaignId,
+              slot: context.slot,
+              configId: context.configId,
+              attemptGroup: context.attemptGroup,
+              actualOrder: context.actualOrder,
+              mode: "pass",
+            });
+          },
+        });
+        expect(resumed.completedPairs).toBe(2);
+        return resumed;
+      };
+
+      const firstSummary = await executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: verifyCachedBaseline,
+        ollamaClient: makeFakeOllama([]),
+        onSignalExit: () => {
+          signalExitFired = true;
+          resumedSummaryPromise = runResumedSmoke().finally(() => {
+            releaseFirstSlot();
+          });
+        },
+        writePairMarkers: async (runtimeDir, markers) => {
+          if (signalExitFired) {
+            postExitMarkerWrites.push(1);
+          }
+          await writePairMarkersAtomic(runtimeDir, markers);
+        },
+        saveEvidence: async (record) => {
+          const afterSignalExit = signalExitFired;
+          if (afterSignalExit) {
+            postExitSaveKinds.push(record.kind);
+          }
+          if (record.kind === "summary") {
+            const parsedSummary = SUMMARY_SCHEMA.parse(record.value);
+            firstSummarySaves.push({
+              afterSignalExit,
+              completedPairs: parsedSummary.completedPairs,
+            });
+          }
+          return saveEvidence(record);
+        },
+        runInnerSlot: async (context) => {
+          context.registerTeardown(async () => {
+            teardownConfirmed = true;
+          });
+          queueMicrotask(() => {
+            process.emit("SIGINT", "SIGINT");
+          });
+          await firstSlotReleaseGate;
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        runOuterSlot: async (context) => {
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+      });
+
+      expect(resumedSummaryPromise).toBeDefined();
+      const resumedSummary = await resumedSummaryPromise!;
+      expect(teardownConfirmed).toBe(true);
+      expect(signalExitFired).toBe(true);
+      expect(firstSummary.completedPairs).toBe(0);
+      expect(firstSummary.reasonCodes).toContain("interrupted");
+      expect(resumedSummary.completedPairs).toBe(2);
+      expect(postExitSaveKinds).toEqual([]);
+      expect(postExitMarkerWrites).toEqual([]);
+      expect(firstSummarySaves).toEqual([
+        { afterSignalExit: false, completedPairs: 0 },
+      ]);
+      const persistedSummary = SUMMARY_SCHEMA.parse(
+        JSON.parse(await readFile(join(out, "summary.json"), "utf8")),
+      );
+      expect(persistedSummary.completedPairs).toBe(2);
+      expect(persistedSummary.tiers?.inner.validPairs).toBe(1);
+      expect(persistedSummary.tiers?.outer.validPairs).toBe(1);
+      const markersRaw = JSON.parse(
+        await readFile(
+          join(makeSiblingRuntimeDirFromOut(out), "pair-markers.json"),
+          "utf8",
+        ),
+      ) as { completedPairs?: Record<string, unknown> };
+      expect(Object.keys(markersRaw.completedPairs ?? {})).toHaveLength(2);
+      expect((await readEvidence(out)).campaign.gates.L3).toBe("passed");
+      await expect(lstat(lockPath)).rejects.toThrow();
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

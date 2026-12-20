@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { buildReport } from "../report/report.ts";
 import {
   cleanupScratchConfirmingOwnership,
   persistPairMarkers,
@@ -69,6 +70,45 @@ async function _cleanupRemainingActiveScratchDirs(
   );
 }
 
+/** Publishes and caches the settled interruption summary inside the lock. */
+async function _publishSignalSettledSummary(
+  state: ExecutionState,
+  teardownConfirmed: boolean,
+): Promise<void> {
+  if (
+    state.signalSettledSummary !== undefined ||
+    state.signalSettlementError !== undefined ||
+    state.lockReleased
+  ) {
+    return;
+  }
+  try {
+    const faultSummary = await settleInFlightAsFault(
+      state,
+      teardownConfirmed ? "interrupted" : "stop_unconfirmed",
+      teardownConfirmed ? undefined : ["interrupted"],
+    );
+    if (faultSummary !== undefined) {
+      state.signalSettledSummary = faultSummary;
+      return;
+    }
+    const summary = buildReport({
+      campaign: state.campaign,
+      resources: state.resources,
+      attempts: state.attempts,
+      root: state.repoRoot,
+    });
+    await state.saveEvidence({
+      out: state.canonicalOut,
+      kind: "summary",
+      value: summary,
+    });
+    state.signalSettledSummary = summary;
+  } catch (error: unknown) {
+    state.signalSettlementError = error;
+  }
+}
+
 /** Stops active children, settles aborts, cleans scratch, releases lock. */
 export async function runActiveTeardownsAndRelease(
   state: ExecutionState,
@@ -80,11 +120,7 @@ export async function runActiveTeardownsAndRelease(
     await _retainUncertainOwnershipFaults(state);
   }
   if (state.signalHandlingStarted) {
-    await settleInFlightAsFault(
-      state,
-      teardownConfirmed ? "interrupted" : "stop_unconfirmed",
-      teardownConfirmed ? undefined : ["interrupted"],
-    ).catch(() => {});
+    await _publishSignalSettledSummary(state, teardownConfirmed);
   }
   if (!teardownConfirmed) {
     await state.pairMarkersWriteQueue;
@@ -151,8 +187,10 @@ export async function teardownExecutionState(
 ): Promise<void> {
   if (state.signalCleanupPromise !== undefined) {
     await state.signalCleanupPromise;
+    await state.pairMarkersWriteQueue;
+    return;
   }
-  if (state.teardownFailed) {
+  if (state.teardownFailed || state.lockReleased) {
     await state.pairMarkersWriteQueue;
     return;
   }

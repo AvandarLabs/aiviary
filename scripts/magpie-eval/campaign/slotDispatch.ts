@@ -332,6 +332,9 @@ async function _dispatchInnerTierSlot(
   } else {
     attempt = await defaultRunInnerSlot(state, innerContext, execOptions);
   }
+  if (state.signalHandlingStarted) {
+    return attempt;
+  }
   setInFlightPhase(state, "reporting");
   return _runInnerNativeReport({
     state,

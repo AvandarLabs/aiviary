@@ -77,6 +77,9 @@ async function _commitValidatedPair(
   state.completedRowsByPair.set(pair.pairId, [...pairRows]);
   await persistPairMarkers(state);
   await execOptions.onPairCommitted?.(pair.pairId);
+  if (state.signalHandlingStarted) {
+    return;
+  }
   if (pair.smoke) {
     const summary = buildReport({
       campaign: state.campaign,
@@ -131,6 +134,9 @@ async function _runAndPersistPairArm(
   }
   pairRows.push(attempt);
   await execOptions.afterSlotPersisted?.(attempt);
+  if (state.signalHandlingStarted) {
+    return;
+  }
   if (!isCompleteMeasuredRow(attempt)) {
     await recordFaultAndHalt(state, pair.pairId, attemptGroup);
   }

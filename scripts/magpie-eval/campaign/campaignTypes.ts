@@ -11,6 +11,7 @@ import type {
 } from "../evidence/schemas.ts";
 import type { RunInnerOptions, SmevalsReportCounts } from "../inner/inner.ts";
 import type { RunOuterOptions } from "../outer/outer.ts";
+import type { Summary } from "../report/report.ts";
 import type { SchedulePair, Slot } from "../schedule/schedule.ts";
 import type {
   MachineLockHandle,
@@ -158,6 +159,8 @@ export type ExecutionState = {
   teardownFailed: boolean;
   lockReleased: boolean;
   signalCleanupPromise?: Promise<void>;
+  signalSettledSummary?: Summary;
+  signalSettlementError?: unknown;
   previouslyWarm: boolean;
   nextActualOrder: number;
   halted: boolean;

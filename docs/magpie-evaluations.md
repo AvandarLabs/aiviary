@@ -377,10 +377,13 @@ host:
   context). All campaign `pair-markers.json` writes are serialized through one
   async write queue on `ExecutionState` that builds each snapshot from live
   mutated state at write time (preventing delayed earlier writes from
-  regressing a faulted reservation or dropping `invalidGroups`), and phase
-  finalization awaits any active `signalCleanupPromise` before computing or
-  saving `summary.json` so signal settlement can never be overwritten by a
-  stale pre-interruption summary. Detached local child-spawning
+  regressing a faulted reservation or dropping `invalidGroups`), and on signal
+  interruption `campaignTeardown.ts` publishes and records the settled
+  interruption `Summary` on `ExecutionState` strictly before releasing the
+  machine lock so phase finalization returns that settled summary directly
+  after awaiting `signalCleanupPromise` without ever writing `summary.json`
+  after lock release (protecting any immediately restarted lock owner's
+  summary). Detached local child-spawning
   helpers across `inner`, `calibration`, `launchProbe`, and `innerGrade` tests
   reap their POSIX process group (`-pid`) via
   `scripts/magpie-eval/shared/processGroup.ts` using referenced poll timers, a

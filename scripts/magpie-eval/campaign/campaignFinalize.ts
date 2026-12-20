@@ -102,6 +102,27 @@ function _indexCompletedPairRows(
   return rowsByPair;
 }
 
+/** Returns true when `summary` verifies all 11 pairs for L4 promotion. */
+function _isVerifiedFullRunSummary(
+  state: Readonly<ExecutionState>,
+  phase: "smoke" | "run",
+  summary: Readonly<Summary>,
+): boolean {
+  return (
+    phase === "run" &&
+    !state.halted &&
+    summary.complete &&
+    summary.completedPairs === 11 &&
+    summary.tiers.inner.validPairs === 8 &&
+    summary.tiers.outer.validPairs === 3 &&
+    summary.tiers.inner.armA.attempts === 8 &&
+    summary.tiers.inner.armB.attempts === 8 &&
+    summary.tiers.outer.armA.attempts === 3 &&
+    summary.tiers.outer.armB.attempts === 3 &&
+    summary.missingSlots.length === 0
+  );
+}
+
 /** Verifies completion (11 valid pairs: 8 inner, 3 outer) and promotes L4. */
 async function _finalizeCampaignPhase(
   state: ExecutionState,
@@ -109,6 +130,12 @@ async function _finalizeCampaignPhase(
 ): Promise<Summary> {
   if (state.signalCleanupPromise !== undefined) {
     await state.signalCleanupPromise;
+  }
+  if (state.signalSettledSummary !== undefined) {
+    return state.signalSettledSummary;
+  }
+  if (state.signalSettlementError !== undefined) {
+    throw state.signalSettlementError;
   }
   const summary = buildReport({
     campaign: state.campaign,
@@ -121,19 +148,10 @@ async function _finalizeCampaignPhase(
     kind: "summary",
     value: summary,
   });
-  const runComplete =
-    phase === "run" &&
-    !state.halted &&
-    summary.complete &&
-    summary.completedPairs === 11 &&
-    summary.tiers.inner.validPairs === 8 &&
-    summary.tiers.outer.validPairs === 3 &&
-    summary.tiers.inner.armA.attempts === 8 &&
-    summary.tiers.inner.armB.attempts === 8 &&
-    summary.tiers.outer.armA.attempts === 3 &&
-    summary.tiers.outer.armB.attempts === 3 &&
-    summary.missingSlots.length === 0;
-  if (runComplete && state.campaign.gates.L4 !== "passed") {
+  if (
+    _isVerifiedFullRunSummary(state, phase, summary) &&
+    state.campaign.gates.L4 !== "passed"
+  ) {
     state.campaign = {
       ...state.campaign,
       gates: { ...state.campaign.gates, L4: "passed" },
