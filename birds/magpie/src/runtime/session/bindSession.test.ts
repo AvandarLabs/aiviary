@@ -4227,4 +4227,269 @@ describe("bindSession", () => {
       expect(handle.session.getSnapshot().lastVerifiedInput).toBe(100);
     },
   );
+
+  function _wrapGuardedFetchWithEntryAbort(
+    controller: AbortController,
+  ): () => number {
+    let guardedAttempts = 0;
+    const installedFetch = globalThis.fetch;
+    globalThis.fetch = ((input, init) => {
+      guardedAttempts += 1;
+      if (guardedAttempts === 1) {
+        controller.abort(new Error("run canceled at fetch entry"));
+      }
+      return installedFetch(input, init);
+    }) as typeof fetch;
+    return () => {
+      return guardedAttempts;
+    };
+  }
+
+  async function _emitMessageEndAndResolveFinal(
+    options: Readonly<{
+      harness: Readonly<RealProviderHarness>;
+      providerMessage: Readonly<{ stopReason?: string }>;
+    }>,
+  ): Promise<{ stopReason?: string }> {
+    const replacement = (await options.harness.ext.emit(
+      "message_end",
+      { type: "message_end", message: options.providerMessage },
+      options.harness.ctxHandle.ctx,
+    )) as { message?: { stopReason?: string } } | undefined;
+    await options.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: true },
+      options.harness.ctxHandle.ctx,
+    );
+    return replacement?.message ?? options.providerMessage;
+  }
+
+  function _bindReplacementSession(
+    harness: Readonly<RealProviderHarness>,
+  ): BoundExtensionHandle {
+    const nextExt = _createFakeExtension();
+    return _trackHandle(
+      bindSession({
+        pi: nextExt.pi,
+        owner: harness.owner,
+        check: vi.fn(async () => {
+          return _healthyReadiness();
+        }),
+        createDispatcher: () => {
+          return _createFakeDispatcher().dispatcher;
+        },
+        reportError: harness.reportError,
+      }),
+    );
+  }
+
+  async function _emitDuplicatePendingHeaders(
+    harness: Readonly<RealProviderHarness>,
+  ): Promise<Record<string, string>> {
+    const primaryHeaders: Record<string, string> = {};
+    await harness.ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers: primaryHeaders },
+      harness.ctxHandle.ctx,
+    );
+    await harness.ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers: {} },
+      harness.ctxHandle.ctx,
+    );
+    return primaryHeaders;
+  }
+
+  async function _runCapturedReloadAmbiguity(
+    mode: "detached-after-reload" | "rebound-after-reload",
+  ) {
+    const harness = await _createRealProviderHarness({ mode: "rpc" });
+    const primaryHeaders = await _emitDuplicatePendingHeaders(harness);
+    const getGuardedAttempts = _wrapGuardedFetchCounter();
+    let replacementHandle: BoundExtensionHandle | undefined;
+    const callbacks = _createRealProviderCallbacks(harness);
+    const providerMessage = await harness.modelRuntime.completeSimple(
+      harness.model,
+      {
+        messages: [
+          {
+            role: "user",
+            content: "captured guard after reload",
+            timestamp: FIXED_NOW_MS,
+          },
+        ],
+      },
+      {
+        apiKey: MAGPIE_MODEL.apiKey,
+        headers: { ...primaryHeaders },
+        maxRetries: 3,
+        ...callbacks,
+        onPayload: async (payload: unknown) => {
+          await callbacks.onPayload(payload);
+          await harness.ext.emit(
+            "session_shutdown",
+            { type: "session_shutdown", reason: "reload" },
+            harness.ctxHandle.ctx,
+          );
+          if (mode === "rebound-after-reload") {
+            replacementHandle = _bindReplacementSession(harness);
+          }
+          return undefined;
+        },
+      },
+    );
+    return { harness, providerMessage, getGuardedAttempts, replacementHandle };
+  }
+
+  it.each(["detached-after-reload", "rebound-after-reload"] as const)(
+    "returns terminal 403 without retries when a captured OpenAI client enters its pre-reload guard (%s)",
+    async (mode) => {
+      const {
+        harness,
+        providerMessage,
+        getGuardedAttempts,
+        replacementHandle,
+      } = await _runCapturedReloadAmbiguity(mode);
+
+      expect(getGuardedAttempts()).toBe(1);
+      expect(harness.baseFetchCalls).toHaveLength(0);
+      expect(providerMessage.stopReason).toBe("error");
+      expect(providerMessage.errorMessage).not.toContain("Connection error.");
+      expect(harness.owner.getFailure()?.code).toBe(
+        "chat-correlation-ambiguous",
+      );
+      expect(harness.reportError).toHaveBeenCalledTimes(1);
+
+      if (mode === "detached-after-reload") {
+        await _expectTerminalBlockResponse(
+          _postSimpleChat("detached gate after reload"),
+          /ambiguous/i,
+        );
+      } else {
+        expect(replacementHandle?.session.isCurrent()).toBe(true);
+      }
+      expect(harness.baseFetchCalls).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    { signalMode: "linked" as const, headerMode: "tagged" as const },
+    { signalMode: "linked" as const, headerMode: "headerless" as const },
+    { signalMode: "omitted" as const, headerMode: "tagged" as const },
+    { signalMode: "omitted" as const, headerMode: "headerless" as const },
+  ])(
+    "aborts a canceled run cleanly without downstream sends, retries, or latch ($signalMode, $headerMode)",
+    async ({ signalMode, headerMode }) => {
+      const harness = await _createRealProviderHarness({ mode: "rpc" });
+      const runAbort = new AbortController();
+      harness.ctxHandle.setSignal(runAbort.signal);
+      let headers: Record<string, string> | undefined;
+      if (headerMode === "tagged") {
+        headers = {};
+        await harness.ext.emit(
+          "before_provider_headers",
+          { type: "before_provider_headers", headers },
+          harness.ctxHandle.ctx,
+        );
+      }
+      const getGuardedAttempts = _wrapGuardedFetchWithEntryAbort(runAbort);
+      const providerMessage = await _runRealProviderAttempt({
+        harness,
+        prompt: "canceled at fetch entry",
+        headers,
+        maxRetries: 3,
+        signal: signalMode === "linked" ? runAbort.signal : undefined,
+      });
+      const finalAssistant = await _emitMessageEndAndResolveFinal({
+        harness,
+        providerMessage,
+      });
+
+      expect(getGuardedAttempts()).toBe(1);
+      expect(harness.baseFetchCalls).toHaveLength(0);
+      expect(harness.check).toHaveBeenCalledTimes(1);
+      expect(finalAssistant.stopReason).toBe("aborted");
+      expect(harness.owner.getFailure()).toBeUndefined();
+      expect(
+        await harness.ext.emit(
+          "input",
+          { type: "input", text: "follow up" },
+          harness.ctxHandle.ctx,
+        ),
+      ).toEqual({ action: "continue" });
+    },
+  );
+
+  it.each(["tagged", "headerless"] as const)(
+    "aborts an omitted-signal run canceled during validation without retries or latch (%s)",
+    async (headerMode) => {
+      const harness = await _createRealProviderHarness({ mode: "rpc" });
+      const runAbort = new AbortController();
+      harness.ctxHandle.setSignal(runAbort.signal);
+      let headers: Record<string, string> | undefined;
+      if (headerMode === "tagged") {
+        headers = {};
+        await harness.ext.emit(
+          "before_provider_headers",
+          { type: "before_provider_headers", headers },
+          harness.ctxHandle.ctx,
+        );
+      }
+      const getGuardedAttempts = _wrapGuardedFetchWithMicrotaskAbort({
+        controller: runAbort,
+        offset: 2,
+      });
+      const providerMessage = await _runRealProviderAttempt({
+        harness,
+        prompt: "canceled mid-validation with omitted signal",
+        headers,
+        maxRetries: 3,
+      });
+      const finalAssistant = await _emitMessageEndAndResolveFinal({
+        harness,
+        providerMessage,
+      });
+
+      expect(getGuardedAttempts()).toBe(1);
+      expect(harness.baseFetchCalls).toHaveLength(0);
+      expect(finalAssistant.stopReason).toBe("aborted");
+      expect(harness.owner.getFailure()).toBeUndefined();
+      expect(
+        await harness.ext.emit(
+          "input",
+          { type: "input", text: "follow up" },
+          harness.ctxHandle.ctx,
+        ),
+      ).toEqual({ action: "continue" });
+    },
+  );
+
+  it("preserves independent lifetime of tagged and headerless auxiliary calls when a prepared run is canceled", async () => {
+    const { owner, ext, ctxHandle, requests } =
+      await _createStartedBindHarness();
+    const runAbort = new AbortController();
+    ctxHandle.setSignal(runAbort.signal);
+    const primaryPayload = {
+      model: MAGPIE_MODEL.id,
+      messages: [{ role: "user", content: "prepared primary" }],
+    };
+    await _prepareTaggedPrimary({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: primaryPayload,
+    });
+    runAbort.abort(new Error("primary canceled"));
+
+    await _sendTaggedSummary({
+      ext,
+      ctx: ctxHandle.ctx,
+      content: "independent tagged summary",
+    });
+    const headerlessAux = await _postSimpleChat("independent headerless aux");
+    expect(headerlessAux.status).toBe(200);
+    await headerlessAux.text();
+
+    expect(requests).toHaveLength(2);
+    expect(owner.getFailure()).toBeUndefined();
+  });
 });

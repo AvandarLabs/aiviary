@@ -1439,6 +1439,37 @@ async function _verifyAndCompleteAssistantMessage(
   });
 }
 
+/** Returns true when the current or prepared run signal is aborted. */
+function _isActiveRunAborted(
+  options: Readonly<{
+    runtime: Readonly<BoundRuntime>;
+    ctx: ExtensionContext;
+  }>,
+): boolean {
+  return (
+    options.runtime.activeRunSignal?.aborted === true ||
+    _readRunSignal(options.ctx)?.aborted === true
+  );
+}
+
+/** Returns the prepared run signal only for requests scoped to that turn. */
+function _getPreparedRunSignal(
+  options: Readonly<{
+    runtime: Readonly<BoundRuntime>;
+    correlationToken: string | undefined;
+  }>,
+): AbortSignal | undefined {
+  if (
+    !options.runtime.correlator.matchesPreparedTurn(options.correlationToken)
+  ) {
+    return undefined;
+  }
+  return (
+    options.runtime.activeRunSignal ??
+    _readRunSignal(options.runtime.currentCtx)
+  );
+}
+
 /** Verifies or cancels a completed assistant turn before tools run. */
 async function _handleAssistantMessageEnd(
   options: Readonly<{
@@ -1456,6 +1487,9 @@ async function _handleAssistantMessageEnd(
     return _buildBlockedMessageReplacement(message);
   }
   if (message.stopReason === "error") {
+    if (_isActiveRunAborted({ runtime, ctx })) {
+      return _abortUnverifiedAssistantTurn({ runtime, message });
+    }
     runtime.lastOrdinaryOutcome = "transport-error";
     runtime.hasTerminalLengthStop = false;
     runtime.session.cancelAttempt();
@@ -1940,6 +1974,9 @@ export function retainProcessAdmissionGate(
       },
       cause: options.cause,
     }),
+    getFailure: () => {
+      return options.owner.getFailure();
+    },
   });
 }
 
@@ -1957,6 +1994,9 @@ function _installBoundTransport(
     },
     correlateAttempt: (input) => {
       return runtime.correlator.correlate(input);
+    },
+    getPreparedRunSignal: (correlationToken) => {
+      return _getPreparedRunSignal({ runtime, correlationToken });
     },
     onGateBlocked: _createDetachedGateBlocker({
       owner,

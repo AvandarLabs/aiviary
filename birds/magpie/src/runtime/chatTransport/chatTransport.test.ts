@@ -41,6 +41,7 @@ import {
   createTurnCorrelator,
   hashChatPayload,
   installChatTransport,
+  installDetachedAdmissionGate,
 } from "./chatTransport.ts";
 import type {
   ChatModelCheckResult,
@@ -4148,5 +4149,422 @@ describe("installChatTransport", () => {
       }),
     ).toEqual({ kind: "auxiliary" });
     expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+  });
+
+  function _createDeferredCancelResponse(
+    options: Readonly<{
+      mode: "redirect" | "model-lock-drift";
+      sinkUrl: string;
+      onCancel: () => Promise<void>;
+      onDrift: () => void;
+    }>,
+  ): Response {
+    const body = new ReadableStream<Uint8Array>({
+      cancel: () => {
+        return options.onCancel();
+      },
+    });
+    if (options.mode === "redirect") {
+      return new Response(body, {
+        status: 307,
+        headers: { location: `${options.sinkUrl}/redir` },
+      });
+    }
+    options.onDrift();
+    return new Response(body, { status: 200 });
+  }
+
+  function _installControllableModelTransport(
+    options: Readonly<{
+      session: ChildSession;
+      isModelValid: () => boolean;
+    }>,
+  ): ChatTransportCleanup {
+    const dispose = installChatTransport({
+      session: options.session,
+      accounting: createAccounting(),
+      dispatcher: _createManagedDispatcher(),
+      checkModel: options.isModelValid,
+    });
+    cleanupTasks.push(dispose);
+    return dispose;
+  }
+
+  function _createDeferredCancelOverride(
+    options: Readonly<{
+      mode: "redirect" | "model-lock-drift";
+      sinkUrl: string;
+      session: ChildSession;
+      cancelStarted: Deferred<void>;
+      cancelRelease: Deferred<void>;
+      onDrift: () => void;
+    }>,
+  ) {
+    let downstreamCalls = 0;
+    let latchDuringCancel: string | undefined;
+    return {
+      overrideProviderCall: () => {
+        downstreamCalls += 1;
+        if (downstreamCalls > 1) {
+          return new Response("{}", { status: 200 });
+        }
+        return _createDeferredCancelResponse({
+          mode: options.mode,
+          sinkUrl: options.sinkUrl,
+          onCancel: () => {
+            latchDuringCancel = options.session.getFailure()?.code;
+            options.cancelStarted.resolve();
+            return options.cancelRelease.promise;
+          },
+          onDrift: options.onDrift,
+        });
+      },
+      getDownstreamCalls: () => {
+        return downstreamCalls;
+      },
+      getLatchDuringCancel: () => {
+        return latchDuringCancel;
+      },
+    };
+  }
+
+  async function _setupDeferredBodyCancel(
+    mode: "redirect" | "model-lock-drift",
+  ) {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const cancelStarted = _createDeferred<void>();
+    const cancelRelease = _createDeferred<void>();
+    let isModelValid = true;
+    const override = _createDeferredCancelOverride({
+      mode,
+      sinkUrl: harness.sinkServer.url,
+      session,
+      cancelStarted,
+      cancelRelease,
+      onDrift: () => {
+        isModelValid = false;
+      },
+    });
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: override.overrideProviderCall,
+    });
+    globalThis.fetch = capturingFetch;
+    const dispose = _installControllableModelTransport({
+      session,
+      isModelValid: () => {
+        return isModelValid;
+      },
+    });
+    return {
+      session,
+      cancelStarted,
+      cancelRelease,
+      dispose,
+      getDownstreamCalls: override.getDownstreamCalls,
+      getLatchDuringCancel: override.getLatchDuringCancel,
+    };
+  }
+
+  it.each([
+    { mode: "redirect" as const, expectedCode: "chat-redirect-denied" },
+    {
+      mode: "model-lock-drift" as const,
+      expectedCode: "chat-model-lock-drift",
+    },
+  ])(
+    "latches $mode failure before deferred response body cleanup settles and blocks concurrent sends",
+    async ({ mode, expectedCode }) => {
+      const setup = await _setupDeferredBodyCancel(mode);
+      try {
+        const firstFetch = _postDefaultChat();
+        await setup.cancelStarted.promise;
+
+        expect(setup.getLatchDuringCancel()).toBe(expectedCode);
+        expect(setup.session.getFailure()?.code).toBe(expectedCode);
+
+        const secondFetch = _postDefaultChat();
+        await _expectTerminalBlockResponse(secondFetch);
+        expect(setup.getDownstreamCalls()).toBe(1);
+
+        const firstSettled = await Promise.race([
+          firstFetch,
+          new Promise<"STALLED">((resolve) => {
+            setTimeout(() => {
+              resolve("STALLED");
+            }, 150);
+          }),
+        ]);
+        expect(firstSettled).not.toBe("STALLED");
+        if (firstSettled !== "STALLED") {
+          await _expectTerminalBlockResponse(Promise.resolve(firstSettled));
+        }
+      } finally {
+        setup.cancelRelease.resolve();
+        setup.dispose();
+      }
+    },
+  );
+
+  function _installSimpleTransport(
+    session: ChildSession,
+  ): ChatTransportCleanup {
+    const dispose = installChatTransport({
+      session,
+      accounting: createAccounting(),
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+    return dispose;
+  }
+
+  it("returns non-retryable 403 from a captured superseded guard when latched without touching the replacement owner", async () => {
+    const harness = await _createTestHarness();
+    const { session: oldSession } = await _createReadySession();
+    const { session: newSession } = await _createReadySession();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const disposeOld = _installSimpleTransport(oldSession);
+    const capturedOldGuard = globalThis.fetch;
+
+    oldSession.fail({
+      available: false,
+      code: "chat-correlation-ambiguous",
+      message: "Latched ambiguity before reload.",
+      fix: "Relaunch Magpie.",
+    });
+    disposeOld({ keepGate: true });
+    const disposeNew = _installSimpleTransport(newSession);
+
+    await _expectTerminalBlockResponse(
+      _postDefaultChat(capturedOldGuard),
+      "Latched ambiguity before reload.",
+    );
+    expect(providerCalls).toHaveLength(0);
+    expect(newSession.getFailure()).toBeUndefined();
+    expect(newSession.isCurrent()).toBe(true);
+    disposeNew();
+  });
+
+  it("returns non-retryable 403 from a superseded detached gate when latched without calling onBlocked", async () => {
+    const harness = await _createTestHarness();
+    const { session: newSession } = await _createReadySession();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    let onBlockedCalls = 0;
+    const disposeGate = installDetachedAdmissionGate({
+      onBlocked: () => {
+        onBlockedCalls += 1;
+        return new Error("should not run after supersede");
+      },
+      getFailure: () => {
+        return {
+          available: false,
+          code: "chat-correlation-ambiguous",
+          message: "Latched before detached gate superseded.",
+          fix: "Relaunch Magpie.",
+        };
+      },
+    });
+    cleanupTasks.push(disposeGate);
+    const capturedGate = globalThis.fetch;
+    const disposeNew = _installSimpleTransport(newSession);
+
+    await _expectTerminalBlockResponse(
+      _postDefaultChat(capturedGate),
+      "Latched before detached gate superseded.",
+    );
+    expect(onBlockedCalls).toBe(0);
+    expect(providerCalls).toHaveLength(0);
+    expect(newSession.getFailure()).toBeUndefined();
+    disposeNew();
+  });
+
+  it("still rejects an unlatched captured superseded guard as inactive", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const dispose = installChatTransport({
+      session,
+      accounting: createAccounting(),
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+    const capturedGuard = globalThis.fetch;
+    dispose();
+
+    await expect(_postDefaultChat(capturedGuard)).rejects.toThrow(/active/i);
+    expect(providerCalls).toHaveLength(0);
+  });
+
+  async function _expectRunAbortedResponse(
+    responsePromise: Promise<Response>,
+  ): Promise<void> {
+    const response = await responsePromise;
+    expect(response.ok).toBe(false);
+    expect(response.status).toBe(499);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("x-magpie-run-aborted")).toBe("true");
+    const body = (await response.json()) as {
+      error?: { type?: string; code?: string };
+    };
+    expect(body.error?.type).toBe("magpie_run_aborted");
+    expect(body.error?.code).toBe("run-aborted");
+  }
+
+  async function _setupPreparedRunSignalTransport(runAbort: AbortController) {
+    const harness = await _createTestHarness();
+    const ready = await _createReadySession();
+    const correlator = createTurnCorrelator();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const dispose = installChatTransport({
+      session: ready.session,
+      accounting: createAccounting(),
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+      correlateAttempt: correlator.correlate,
+      getPreparedRunSignal: (token) => {
+        return correlator.matchesPreparedTurn(token)
+          ? runAbort.signal
+          : undefined;
+      },
+    });
+    cleanupTasks.push(dispose);
+    return { ...ready, correlator, providerCalls, dispose };
+  }
+
+  it.each(["tagged-primary", "headerless"] as const)(
+    "returns non-retryable 499 without sends or latch when omitted-signal prepared run aborts (%s)",
+    async (mode) => {
+      const runAbort = new AbortController();
+      const setup = await _setupPreparedRunSignalTransport(runAbort);
+      const payload = _buildChatPayload({
+        messages: [{ role: "user", content: `omitted ${mode}` }],
+      });
+      const headers: Record<string, string> = {};
+      if (mode === "tagged-primary") {
+        setup.correlator.recordHeaderToken("primary-tok");
+        headers[MAGPIE_TURN_CORRELATION_HEADER] = "primary-tok";
+      }
+      setup.correlator.beginPreparedTurn({
+        messages: payload["messages"] as readonly unknown[],
+      });
+      runAbort.abort(new Error("prepared run aborted"));
+
+      await _expectRunAbortedResponse(
+        globalThis.fetch(
+          CHAT_COMPLETIONS_URL,
+          _buildJsonPostInit(payload, headers),
+        ),
+      );
+      expect(setup.getChecksBeforeAttempts()).toBe(0);
+      expect(setup.providerCalls).toHaveLength(0);
+      expect(setup.session.getFailure()).toBeUndefined();
+      setup.dispose();
+    },
+  );
+
+  it("preserves independent lifetime of tagged and headerless auxiliary calls when prepared run aborts", async () => {
+    const runAbort = new AbortController();
+    const setup = await _setupPreparedRunSignalTransport(runAbort);
+    const primaryPayload = _buildChatPayload({
+      messages: [{ role: "user", content: "prepared primary" }],
+    });
+    const auxPayload = _buildChatPayload({
+      messages: [{ role: "user", content: "independent aux" }],
+    });
+    setup.correlator.recordHeaderToken("primary-tok");
+    setup.correlator.beginPreparedTurn({
+      messages: primaryPayload["messages"] as readonly unknown[],
+    });
+    setup.correlator.recordHeaderToken("summary-tok");
+    runAbort.abort(new Error("primary aborted"));
+
+    const taggedAux = await globalThis.fetch(
+      CHAT_COMPLETIONS_URL,
+      _buildJsonPostInit(auxPayload, {
+        [MAGPIE_TURN_CORRELATION_HEADER]: "summary-tok",
+      }),
+    );
+    expect(taggedAux.status).toBe(200);
+    await taggedAux.text();
+
+    const headerlessAux = await globalThis.fetch(
+      CHAT_COMPLETIONS_URL,
+      _buildJsonPostInit(auxPayload),
+    );
+    expect(headerlessAux.status).toBe(200);
+    await headerlessAux.text();
+
+    expect(setup.providerCalls).toHaveLength(2);
+    expect(setup.session.getFailure()).toBeUndefined();
+    expect(setup.correlator.hasConfirmedPrimaryResponse()).toBe(false);
+    setup.dispose();
+  });
+
+  it("returns non-retryable 499 when omitted-signal prepared run aborts during beforeAttempt", async () => {
+    const runAbort = new AbortController();
+    const setup = await _setupPreparedRunSignalTransport(runAbort);
+    const readinessGate = _createDeferred<ReadinessResult>();
+    setup.setCheckHandler(() => {
+      return readinessGate.promise;
+    });
+    const payload = _buildChatPayload({
+      messages: [{ role: "user", content: "abort during beforeAttempt" }],
+    });
+    setup.correlator.recordHeaderToken("primary-tok");
+    setup.correlator.beginPreparedTurn({
+      messages: payload["messages"] as readonly unknown[],
+    });
+    expect(setup.session.reserveAttempt()).toBe(true);
+
+    const pending = globalThis.fetch(
+      CHAT_COMPLETIONS_URL,
+      _buildJsonPostInit(payload, {
+        [MAGPIE_TURN_CORRELATION_HEADER]: "primary-tok",
+      }),
+    );
+    await Promise.resolve();
+    runAbort.abort(new Error("canceled while awaiting readiness"));
+
+    await _expectRunAbortedResponse(pending);
+    expect(setup.providerCalls).toHaveLength(0);
+    expect(setup.session.getFailure()).toBeUndefined();
+    readinessGate.resolve(_healthyReadiness());
+    setup.dispose();
+  });
+
+  it("ignores asynchronous rejection from deferred response body cancel after latching", async () => {
+    const setup = await _setupDeferredBodyCancel("redirect");
+    try {
+      const firstFetch = _postDefaultChat();
+      await setup.cancelStarted.promise;
+      await _expectTerminalBlockResponse(firstFetch, /redirect/i);
+      setup.cancelRelease.reject(new Error("stream cancel rejected"));
+      await Promise.resolve();
+      expect(setup.session.getFailure()?.code).toBe("chat-redirect-denied");
+      expect(setup.getDownstreamCalls()).toBe(1);
+    } finally {
+      setup.dispose();
+    }
   });
 });

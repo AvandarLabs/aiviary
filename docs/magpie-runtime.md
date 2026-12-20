@@ -666,22 +666,36 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   credit a summary to the primary turn. In `bindSession()`, known
   pre-preparation ambiguity on a non-aborted run latches
   `chat-correlation-ambiguous` immediately at `before_provider_request`. In
-  `chatTransport.ts`, immediately after the outer snapshot validation `await`
-  and before `correlateAttempt` can inspect or mutate state, Magpie rechecks
-  transport ownership, any existing latch, and caller/session cancellation so
-  a cancellation winning before classification aborts cleanly without latching
-  `chat-correlation-ambiguous` (while an abort arriving after ambiguity has
-  already latched retains the integrity failure). Whenever a permanent runtime
-  latch or transport policy denial blocks a provider send (already latched,
+  `chatTransport.ts`, `bindSession()` supplies `getPreparedRunSignal` scoped
+  via `TurnCorrelator.matchesPreparedTurn(correlationToken)` so admission,
+  post-validation/pre-correlation, `beforeAttempt()`, pre-send, and in-flight
+  forwarding observe cancellation of the prepared run even when the provider
+  omits its own `AbortSignal`, while leaving independent tagged and headerless
+  auxiliary calls untouched. When a prepared run aborts without a linked
+  caller signal, `chatTransport.ts` returns a synthetic non-retryable HTTP
+  `499` JSON `Response` (`x-should-retry: false`, `x-magpie-run-aborted: true`)
+  without latching so neither `openai@7.59.0` nor `retryProviderRequest()`
+  retries, and `bindSession()` normalizes the unlatched aborted turn in
+  `message_end` to `stopReason: "aborted"`. Immediately after the outer
+  snapshot validation `await` and before `correlateAttempt` can inspect or
+  mutate state, Magpie rechecks any existing latch, transport ownership, and
+  caller/prepared-run/session cancellation so a cancellation winning before
+  classification aborts cleanly without latching `chat-correlation-ambiguous`
+  (while an abort arriving after ambiguity has already latched retains the
+  integrity failure). Whenever a permanent runtime latch or transport policy
+  denial blocks a provider send (including when a previously captured
+  pre-reload guard or superseded detached gate sees a latched process failure
+  via `session.getFailure()` without mutating any new owner, as well as
   `reject-ambiguous`, redirect denial, endpoint or model-lock drift, invalid
-  payload/method, failed `beforeAttempt()`, or the detached admission gate),
-  the guarded fetch returns a synthetic non-retryable HTTP `403` JSON
+  payload/method, failed `beforeAttempt()`, or an active detached admission
+  gate), the guarded fetch returns a synthetic non-retryable HTTP `403` JSON
   `Response` (`x-should-retry: false`, `x-magpie-runtime-blocked`,
   `error.type: "magpie_runtime_blocked"`) rather than rejecting as a
   connection error, so neither `openai@7.59.0` nor pinned pi's
   `retryProviderRequest()` retries or backs off even when the provider omits a
-  caller `AbortSignal` (while genuine caller cancellations and ordinary
-  transient network errors still throw to preserve abort and retry recovery).
+  caller `AbortSignal` or enters a captured guard across `reload` (while
+  genuine linked caller cancellations and ordinary transient network errors
+  still throw to preserve abort and retry recovery).
   `correlateAttempt`
   correlates the primary turn and its internal SDK retries (after HTTP `503`,
   including payloads transformed by later `before_provider_request` extensions)
@@ -708,12 +722,16 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   Magpie's private direct Undici dispatcher (bypassing `HTTP_PROXY` /
   `HTTPS_PROXY` / `ALL_PROXY` and pi's `EnvHttpProxyAgent`) and
   `redirect: "manual"`. Any `301`, `302`, `303`, `307`, `308`, `redirected`, or
-  `opaqueredirect` response is cancelled, latched (`chat-redirect-denied`,
-  without echoing `Location`), and replaced with the synthetic non-retryable
-  HTTP `403` JSON block before the SDK sees it. Ordinary network errors and
-  caller cancellations remain unlatched and throw so ordinary retry and abort
-  semantics stay intact; once latched, every retry is blocked terminally with
-  zero checks, zero wire traffic, and zero retry backoff.
+  `opaqueredirect` response (as well as any response-time model-lock drift)
+  synchronously latches the permanent failure (`chat-redirect-denied` without
+  echoing `Location`, or `chat-model-lock-drift`) BEFORE initiating
+  non-blocking guarded cancellation of the unread response body and returns
+  the synthetic non-retryable HTTP `403` JSON block immediately so a pending
+  body cancellation can never admit another provider send or delay the
+  terminal response. Ordinary network errors and caller cancellations remain
+  unlatched and throw so ordinary retry and abort semantics stay intact; once
+  latched, every retry is blocked terminally with zero checks, zero wire
+  traffic, and zero retry backoff.
 
 ### Auxiliary Compaction and Summary Streams
 

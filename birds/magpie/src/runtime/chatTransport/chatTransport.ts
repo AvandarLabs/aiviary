@@ -34,6 +34,9 @@ const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 const TERMINAL_BLOCK_STATUS = 403;
 const TERMINAL_BLOCK_TYPE = "magpie_runtime_blocked";
 const TERMINAL_BLOCK_HEADER = "x-magpie-runtime-blocked";
+const RUN_ABORTED_STATUS = 499;
+const RUN_ABORTED_TYPE = "magpie_run_aborted";
+const RUN_ABORTED_HEADER = "x-magpie-run-aborted";
 const MAX_SSE_DONE_LINE_LENGTH = 16;
 const MAX_TRACKED_AUXILIARY_TOKENS = 128;
 const MULTIPLE_PENDING_HEADERS_MESSAGE =
@@ -124,6 +127,8 @@ export type TurnCorrelator = {
   hasConfirmedPrimaryResponse: () => boolean;
   /** Returns true while a primary turn has been prepared and not cleared. */
   isPrepared: () => boolean;
+  /** Returns true when `correlationToken` matches the active prepared turn. */
+  matchesPreparedTurn: (correlationToken: string | undefined) => boolean;
   /** Returns an ambiguity message if prepared turn ownership is ambiguous. */
   getPreparedAmbiguity: () => string | undefined;
   /** Retires unused pending nonces to auxiliary scope (e.g. after summary). */
@@ -146,6 +151,12 @@ export type InstallChatTransportOptions = {
   correlateAttempt?: (
     input: Readonly<CorrelateAttemptInput>,
   ) => AttemptCorrelationResult;
+  /**
+   * Optional accessor returning the active prepared run's `AbortSignal` when
+   * `correlationToken` belongs to that prepared turn (`undefined` for
+   * independent auxiliary calls or when no primary turn is prepared).
+   */
+  getPreparedRunSignal?: (correlationToken?: string) => AbortSignal | undefined;
   /** Optional callback invoked when a retained detached gate blocks a send. */
   onGateBlocked?: () => Error;
 };
@@ -268,12 +279,14 @@ type ValidateAdmissionOptions = {
   state: Readonly<TransportState>;
   admission: Readonly<CapturedAdmissionHeader>;
   precheckedModel: NormalizedModelCheck | undefined;
+  preparedRunSignal: AbortSignal | undefined;
 };
 
 type SendAttemptOptions = {
   state: TransportState;
   snapshot: Readonly<RequestSnapshot>;
   isNormalTurn: boolean;
+  preparedRunSignal: AbortSignal | undefined;
 };
 
 type AuxiliaryStreamOptions = {
@@ -289,6 +302,7 @@ type ForwardErrorOptions = {
   state: TransportState;
   error: unknown;
   callerSignal: AbortSignal | undefined;
+  preparedRunSignal: AbortSignal | undefined;
   reservation: AuxiliaryReservationHandle | undefined;
 };
 
@@ -297,7 +311,52 @@ type PostResponseOptions = {
   response: Response;
   isStreamed: boolean;
   callerSignal: AbortSignal | undefined;
+  preparedRunSignal: AbortSignal | undefined;
   combinedSignal: AbortSignal;
+  reservation: AuxiliaryReservationHandle | undefined;
+};
+
+type AcquireAttemptOptions = {
+  state: TransportState;
+  callerSignal: AbortSignal | undefined;
+  preparedRunSignal: AbortSignal | undefined;
+  isNormalTurn: boolean;
+};
+
+type ForwardSnapshotOptions = {
+  state: TransportState;
+  snapshot: Readonly<RequestSnapshot>;
+  callerSignal: AbortSignal | undefined;
+  preparedRunSignal: AbortSignal | undefined;
+  reservation: AuxiliaryReservationHandle | undefined;
+};
+
+type ExecuteCorrelatedOptions = {
+  state: TransportState;
+  snapshot: Readonly<RequestSnapshot>;
+  payload: Readonly<ParsedChatPayload>;
+  correlation: AttemptCorrelationResult;
+  preparedRunSignal: AbortSignal | undefined;
+};
+
+type ValidateAndExecuteOptions = {
+  state: TransportState;
+  admission: Readonly<CapturedAdmissionHeader>;
+  precheckedModel: NormalizedModelCheck | undefined;
+  preparedRunSignal: AbortSignal | undefined;
+};
+
+type ResolveBeforeAttemptErrorOptions = {
+  state: Readonly<TransportState>;
+  callerSignal: AbortSignal | undefined;
+  preparedRunSignal: AbortSignal | undefined;
+  error: unknown;
+};
+
+type RecheckPreSendOptions = {
+  state: TransportState;
+  callerSignal: AbortSignal | undefined;
+  preparedRunSignal: AbortSignal | undefined;
   reservation: AuxiliaryReservationHandle | undefined;
 };
 
@@ -388,14 +447,14 @@ function _isRedirectResponse(response: Response): boolean {
   );
 }
 
-/** Cancels an unread response body stream, ignoring secondary errors. */
-async function _cancelResponseBody(response: Response): Promise<void> {
+/** Starts cancelling an unread response body without blocking callers. */
+function _cancelResponseBody(response: Response): void {
   try {
     if (response.body !== null && !response.bodyUsed) {
-      await response.body.cancel();
+      void response.body.cancel().catch(() => {});
     }
   } catch {
-    // Ignore cleanup errors on already-closed or aborted streams.
+    // Ignore cleanup errors on already-closed, locked, or aborted streams.
   }
 }
 
@@ -567,24 +626,96 @@ function _latchAndBlock(options: Readonly<LatchFailureOptions>): Response {
   });
 }
 
-/** Throws on inactive transport or abort; returns HTTP 403 if latched. */
+/** Builds a non-retryable HTTP 499 JSON response for a canceled run. */
+function _createRunAbortedResponse(reason: unknown): Response {
+  const detail =
+    reason instanceof Error && reason.message !== ""
+      ? reason.message
+      : "Magpie canceled the provider chat request because the active run was aborted.";
+  return new Response(
+    JSON.stringify({
+      error: {
+        message: detail,
+        type: RUN_ABORTED_TYPE,
+        code: "run-aborted",
+      },
+    }),
+    {
+      status: RUN_ABORTED_STATUS,
+      statusText: "Client Closed Request",
+      headers: {
+        "content-type": "application/json",
+        "x-should-retry": "false",
+        [RUN_ABORTED_HEADER]: "true",
+      },
+    },
+  );
+}
+
+/** Throws caller abort when linked, else returns non-retryable HTTP 499. */
+function _abortForCanceledPreparedRun(
+  options: Readonly<{
+    callerSignal: AbortSignal | undefined;
+    preparedRunSignal: AbortSignal;
+  }>,
+): Response {
+  if (options.callerSignal?.aborted) {
+    throw _toAbortError(options.callerSignal.reason);
+  }
+  return _createRunAbortedResponse(options.preparedRunSignal.reason);
+}
+
+/** Combines defined `AbortSignal` instances without wrapping a single one. */
+function _combineOptionalSignals(
+  signals: ReadonlyArray<AbortSignal | undefined>,
+): AbortSignal | undefined {
+  const defined = signals.filter((signal): signal is AbortSignal => {
+    return signal !== undefined;
+  });
+  if (defined.length === 0) {
+    return undefined;
+  }
+  return defined.length === 1 ? defined[0] : AbortSignal.any(defined);
+}
+
+/** Reads the prepared run's `AbortSignal` scoped to `correlationToken`. */
+function _readPreparedRunSignal(
+  options: Readonly<{
+    state: Readonly<TransportState>;
+    correlationToken: string | undefined;
+  }>,
+): AbortSignal | undefined {
+  const { state, correlationToken } = options;
+  if (state.options.getPreparedRunSignal === undefined) {
+    return undefined;
+  }
+  if (
+    state.options.correlateAttempt === undefined &&
+    !state.options.session.getSnapshot().isGenerating
+  ) {
+    return undefined;
+  }
+  return state.options.getPreparedRunSignal(correlationToken);
+}
+
+/** Returns HTTP 403 if latched; otherwise throws on inactive guard or abort. */
 function _checkActiveOrBlocked(
   options: Readonly<{
     state: Readonly<TransportState>;
     callerSignal: AbortSignal | undefined;
   }>,
 ): Response | undefined {
-  if (!_isTransportActive(options.state)) {
-    throw new Error(
-      "Magpie chat transport is no longer active for the current session.",
-    );
-  }
   const latched = options.state.options.session.getFailure();
   if (latched !== undefined) {
     return _createTerminalBlockResponse({
       code: latched.code ?? "runtime-blocked",
       message: latched.message,
     });
+  }
+  if (!_isTransportActive(options.state)) {
+    throw new Error(
+      "Magpie chat transport is no longer active for the current session.",
+    );
   }
   if (options.callerSignal?.aborted) {
     throw _toAbortError(options.callerSignal.reason);
@@ -885,11 +1016,12 @@ async function _readBodySourceBytes(
   return undefined;
 }
 
-/** Builds an `AbortSignal` combining caller, session, and transport signals. */
+/** Builds an `AbortSignal` combining caller, run, session, and disposal. */
 function _createAcquisitionSignal(
   options: Readonly<{
     state: Readonly<TransportState>;
     callerSignal: AbortSignal | undefined;
+    preparedRunSignal: AbortSignal | undefined;
   }>,
 ): AbortSignal {
   const signals: AbortSignal[] = [
@@ -898,6 +1030,9 @@ function _createAcquisitionSignal(
   ];
   if (options.callerSignal !== undefined) {
     signals.push(options.callerSignal);
+  }
+  if (options.preparedRunSignal !== undefined) {
+    signals.push(options.preparedRunSignal);
   }
   return AbortSignal.any(signals);
 }
@@ -978,17 +1113,19 @@ function _assertRequestHeaderContract(
   return undefined;
 }
 
-/** Reads admission body bytes while honoring caller, session, and disposal. */
+/** Reads admission body bytes while honoring caller, run, and disposal. */
 async function _acquireAdmissionBodyBytes(
   options: Readonly<{
     state: Readonly<TransportState>;
     admission: Readonly<CapturedAdmissionHeader>;
+    preparedRunSignal: AbortSignal | undefined;
   }>,
 ): Promise<AcquiredBodyBytes> {
-  const { state, admission } = options;
+  const { state, admission, preparedRunSignal } = options;
   const acquisitionSignal = _createAcquisitionSignal({
     state,
     callerSignal: admission.callerSignal,
+    preparedRunSignal,
   });
   try {
     const bytes = await _readBodySourceBytes({
@@ -1003,6 +1140,15 @@ async function _acquireAdmissionBodyBytes(
     });
     if (blocked !== undefined) {
       return { kind: "blocked", response: blocked };
+    }
+    if (preparedRunSignal?.aborted) {
+      return {
+        kind: "blocked",
+        response: _abortForCanceledPreparedRun({
+          callerSignal: admission.callerSignal,
+          preparedRunSignal,
+        }),
+      };
     }
     if (error instanceof Error && error.name === "AbortError") {
       throw error;
@@ -1080,8 +1226,12 @@ function _decodeAndParseAdmissionBody(
 async function _materializeAndValidateSnapshot(
   options: Readonly<ValidateAdmissionOptions>,
 ): Promise<ValidatedProviderRequest> {
-  const { state, admission } = options;
-  const acquired = await _acquireAdmissionBodyBytes({ state, admission });
+  const { state, admission, preparedRunSignal } = options;
+  const acquired = await _acquireAdmissionBodyBytes({
+    state,
+    admission,
+    preparedRunSignal,
+  });
   if (acquired.kind === "blocked") {
     return { ok: false, response: acquired.response };
   }
@@ -1091,6 +1241,15 @@ async function _materializeAndValidateSnapshot(
   });
   if (blocked !== undefined) {
     return { ok: false, response: blocked };
+  }
+  if (preparedRunSignal?.aborted) {
+    return {
+      ok: false,
+      response: _abortForCanceledPreparedRun({
+        callerSignal: admission.callerSignal,
+        preparedRunSignal,
+      }),
+    };
   }
   return _decodeAndParseAdmissionBody({
     state,
@@ -1428,6 +1587,23 @@ function _beginPreparedTurnInState(
   });
 }
 
+/** Returns true when a request belongs to or overlaps the prepared turn. */
+function _matchesPreparedTurnInState(
+  options: Readonly<{
+    state: Readonly<TurnCorrelatorState>;
+    correlationToken: string | undefined;
+  }>,
+): boolean {
+  const { preparedTurn, auxiliaryHeaderTokens } = options.state;
+  if (preparedTurn === undefined) {
+    return false;
+  }
+  if (options.correlationToken !== undefined) {
+    return !auxiliaryHeaderTokens.has(options.correlationToken);
+  }
+  return preparedTurn.headerToken === undefined;
+}
+
 /** Clears the active prepared turn and retires unused nonces to auxiliary. */
 function _clearCorrelatorState(state: TurnCorrelatorState): void {
   if (state.preparedTurn !== undefined) {
@@ -1470,6 +1646,9 @@ export function createTurnCorrelator(): TurnCorrelator {
     },
     isPrepared: () => {
       return state.preparedTurn !== undefined;
+    },
+    matchesPreparedTurn: (correlationToken) => {
+      return _matchesPreparedTurnInState({ state, correlationToken });
     },
     getPreparedAmbiguity: () => {
       return state.preparedTurn?.ambiguityMessage;
@@ -1612,6 +1791,14 @@ async function _finalizeNullBodyAuxiliaryResponse(
   options: Readonly<AuxiliaryStreamOptions>,
 ): Promise<Response> {
   const { state, response, reservation, callerSignal } = options;
+  const latched = state.options.session.getFailure();
+  if (latched !== undefined) {
+    _dropAuxiliaryReservation(reservation);
+    return _createTerminalBlockResponse({
+      code: latched.code ?? "runtime-blocked",
+      message: latched.message,
+    });
+  }
   if (!_isTransportActive(state)) {
     _dropAuxiliaryReservation(reservation);
     throw new Error(
@@ -2080,7 +2267,8 @@ function _wrapAuxiliaryResponse(
 
 /** Classifies a fetch rejection without latching ordinary transport errors. */
 function _handleForwardError(options: Readonly<ForwardErrorOptions>): Response {
-  const { state, error, callerSignal, reservation } = options;
+  const { state, error, callerSignal, preparedRunSignal, reservation } =
+    options;
   const latched = state.options.session.getFailure();
   if (latched !== undefined) {
     _dropAuxiliaryReservation(reservation);
@@ -2092,6 +2280,10 @@ function _handleForwardError(options: Readonly<ForwardErrorOptions>): Response {
   if (callerSignal?.aborted) {
     _cancelAuxiliaryReservation({ state, reservation });
     throw _toAbortError(callerSignal.reason);
+  }
+  if (preparedRunSignal?.aborted) {
+    _cancelAuxiliaryReservation({ state, reservation });
+    return _createRunAbortedResponse(preparedRunSignal.reason);
   }
   if (!_isTransportActive(state) || state.options.session.signal.aborted) {
     _cancelAuxiliaryReservation({ state, reservation });
@@ -2111,69 +2303,77 @@ function _handleForwardError(options: Readonly<ForwardErrorOptions>): Response {
 }
 
 /** Cancels response on abort, inactive transport, or existing latch. */
-async function _rejectIfResponseInactiveOrLatched(
+function _rejectIfResponseInactiveOrLatched(
   options: Readonly<PostResponseOptions>,
-): Promise<Response | undefined> {
-  const { state, response, callerSignal, reservation } = options;
+): Response | undefined {
+  const { state, response, callerSignal, preparedRunSignal, reservation } =
+    options;
   const latched = state.options.session.getFailure();
   if (latched !== undefined) {
-    await _cancelResponseBody(response);
     _dropAuxiliaryReservation(reservation);
+    _cancelResponseBody(response);
     return _createTerminalBlockResponse({
       code: latched.code ?? "runtime-blocked",
       message: latched.message,
     });
   }
   if (callerSignal?.aborted) {
-    await _cancelResponseBody(response);
     _cancelAuxiliaryReservation({ state, reservation });
+    _cancelResponseBody(response);
     throw _toAbortError(callerSignal.reason);
   }
-  if (!_isTransportActive(state) || state.options.session.signal.aborted) {
-    await _cancelResponseBody(response);
+  if (preparedRunSignal?.aborted) {
     _cancelAuxiliaryReservation({ state, reservation });
+    _cancelResponseBody(response);
+    return _createRunAbortedResponse(preparedRunSignal.reason);
+  }
+  if (!_isTransportActive(state) || state.options.session.signal.aborted) {
+    _cancelAuxiliaryReservation({ state, reservation });
+    _cancelResponseBody(response);
     return _checkActiveOrBlocked({ state, callerSignal });
   }
   return undefined;
 }
 
 /** Rejects aborted, stale, redirected, or lock-drifted provider responses. */
-async function _rejectIfResponseBlocked(
+function _rejectIfResponseBlocked(
   options: Readonly<PostResponseOptions>,
-): Promise<Response | undefined> {
-  const preCheckBlock = await _rejectIfResponseInactiveOrLatched(options);
+): Response | undefined {
+  const preCheckBlock = _rejectIfResponseInactiveOrLatched(options);
   if (preCheckBlock !== undefined) {
     return preCheckBlock;
   }
   const { state, response, reservation } = options;
   if (_isRedirectResponse(response)) {
-    await _cancelResponseBody(response);
     _dropAuxiliaryReservation(reservation);
-    return _latchAndBlock({
+    const blocked = _latchAndBlock({
       state,
       code: "chat-redirect-denied",
       message: `Magpie blocked an HTTP ${response.status} redirect on ${CHAT_COMPLETIONS_URL}; redirects are denied.`,
       fix: `Connect directly to ${MAGPIE_MODEL.origin} without redirects, check \`ollama --version\` and \`ollama show ${MAGPIE_MODEL.id}\`, then relaunch Magpie.`,
     });
+    _cancelResponseBody(response);
+    return blocked;
   }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
-    await _cancelResponseBody(response);
     _dropAuxiliaryReservation(reservation);
-    return _latchAndBlock({
+    const blocked = _latchAndBlock({
       state,
       code: "chat-model-lock-drift",
       message: `Magpie blocked provider chat response because the locked model ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} drifted.`,
       fix: "Check `ollama ps`, verify local model settings, then relaunch Magpie.",
     });
+    _cancelResponseBody(response);
+    return blocked;
   }
   return undefined;
 }
 
 /** Inspects a fetched response before handing it to the SDK. */
-async function _finalizeProviderResponse(
+function _finalizeProviderResponse(
   options: Readonly<PostResponseOptions>,
-): Promise<Response> {
-  const blocked = await _rejectIfResponseBlocked(options);
+): Response | Promise<Response> {
+  const blocked = _rejectIfResponseBlocked(options);
   if (blocked !== undefined) {
     return blocked;
   }
@@ -2191,13 +2391,9 @@ async function _finalizeProviderResponse(
 
 /** Rechecks ownership, latch, cancellation, and lock immediately pre-send. */
 function _recheckImmediatelyBeforeSend(
-  options: Readonly<{
-    state: TransportState;
-    callerSignal: AbortSignal | undefined;
-    reservation: AuxiliaryReservationHandle | undefined;
-  }>,
+  options: Readonly<RecheckPreSendOptions>,
 ): Response | undefined {
-  const { state, callerSignal, reservation } = options;
+  const { state, callerSignal, preparedRunSignal, reservation } = options;
   let blocked: Response | undefined;
   try {
     blocked = _checkActiveOrBlocked({ state, callerSignal });
@@ -2208,6 +2404,10 @@ function _recheckImmediatelyBeforeSend(
   if (blocked !== undefined) {
     _dropAuxiliaryReservation(reservation);
     return blocked;
+  }
+  if (preparedRunSignal?.aborted) {
+    _cancelAuxiliaryReservation({ state, reservation });
+    return _abortForCanceledPreparedRun({ callerSignal, preparedRunSignal });
   }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
     _dropAuxiliaryReservation(reservation);
@@ -2221,13 +2421,9 @@ function _recheckImmediatelyBeforeSend(
   return undefined;
 }
 
-/** Converts a latched `beforeAttempt` rejection into a terminal 403 block. */
+/** Converts a latched or run-aborted `beforeAttempt` rejection cleanly. */
 function _resolveBeforeAttemptError(
-  options: Readonly<{
-    state: Readonly<TransportState>;
-    callerSignal: AbortSignal | undefined;
-    error: unknown;
-  }>,
+  options: Readonly<ResolveBeforeAttemptErrorOptions>,
 ): AttemptReservationResult {
   const latched = options.state.options.session.getFailure();
   if (latched !== undefined && options.callerSignal?.aborted !== true) {
@@ -2239,39 +2435,50 @@ function _resolveBeforeAttemptError(
       }),
     };
   }
+  if (
+    options.preparedRunSignal?.aborted === true &&
+    options.callerSignal?.aborted !== true
+  ) {
+    return {
+      ok: false,
+      response: _createRunAbortedResponse(options.preparedRunSignal.reason),
+    };
+  }
   throw options.error;
 }
 
 /** Runs `beforeAttempt()` with an explicit token for auxiliary streams. */
 async function _acquireAttemptReservation(
-  options: Readonly<{
-    state: TransportState;
-    callerSignal: AbortSignal | undefined;
-    isNormalTurn: boolean;
-  }>,
+  options: Readonly<AcquireAttemptOptions>,
 ): Promise<AttemptReservationResult> {
-  const { state, callerSignal, isNormalTurn } = options;
+  const { state, callerSignal, preparedRunSignal, isNormalTurn } = options;
   const reservation: AuxiliaryReservationHandle | undefined = isNormalTurn
     ? undefined
     : { token: {}, isReserved: false, isSettled: false };
-  let attemptOutcome: SessionCheckOutcome;
+  const signal = _combineOptionalSignals([callerSignal, preparedRunSignal]);
+  let outcome: SessionCheckOutcome;
   try {
-    attemptOutcome = await state.options.session.beforeAttempt(
+    outcome = await state.options.session.beforeAttempt(
       reservation === undefined
-        ? callerSignal
-        : { signal: callerSignal, reservationToken: reservation.token },
+        ? signal
+        : { signal, reservationToken: reservation.token },
     );
   } catch (error: unknown) {
     _dropAuxiliaryReservation(reservation);
-    return _resolveBeforeAttemptError({ state, callerSignal, error });
+    return _resolveBeforeAttemptError({
+      state,
+      callerSignal,
+      preparedRunSignal,
+      error,
+    });
   }
-  if (!attemptOutcome.ok) {
+  if (!outcome.ok) {
     _dropAuxiliaryReservation(reservation);
     return {
       ok: false,
       response: _createTerminalBlockResponse({
-        code: attemptOutcome.failure.code ?? "runtime-blocked",
-        message: attemptOutcome.failure.message,
+        code: outcome.failure.code ?? "runtime-blocked",
+        message: outcome.failure.message,
       }),
     };
   }
@@ -2283,18 +2490,16 @@ async function _acquireAttemptReservation(
 
 /** Forwards the immutable snapshot through `baseFetch` and checks response. */
 async function _forwardProviderSnapshot(
-  options: Readonly<{
-    state: TransportState;
-    snapshot: Readonly<RequestSnapshot>;
-    callerSignal: AbortSignal | undefined;
-    reservation: AuxiliaryReservationHandle | undefined;
-  }>,
+  options: Readonly<ForwardSnapshotOptions>,
 ): Promise<Response> {
-  const { state, snapshot, callerSignal, reservation } = options;
+  const { state, snapshot, callerSignal, preparedRunSignal, reservation } =
+    options;
   const combinedSignal =
-    callerSignal === undefined
-      ? state.options.session.signal
-      : AbortSignal.any([callerSignal, state.options.session.signal]);
+    _combineOptionalSignals([
+      state.options.session.signal,
+      callerSignal,
+      preparedRunSignal,
+    ]) ?? state.options.session.signal;
   let response: Response;
   try {
     response = await state.baseFetch(
@@ -2306,13 +2511,20 @@ async function _forwardProviderSnapshot(
       }),
     );
   } catch (error: unknown) {
-    return _handleForwardError({ state, error, callerSignal, reservation });
+    return _handleForwardError({
+      state,
+      error,
+      callerSignal,
+      preparedRunSignal,
+      reservation,
+    });
   }
   return _finalizeProviderResponse({
     state,
     response,
     isStreamed: snapshot.isStreamed,
     callerSignal,
+    preparedRunSignal,
     combinedSignal,
     reservation,
   });
@@ -2322,11 +2534,12 @@ async function _forwardProviderSnapshot(
 async function _executeProviderAttempt(
   options: Readonly<SendAttemptOptions>,
 ): Promise<Response> {
-  const { state, snapshot, isNormalTurn } = options;
+  const { state, snapshot, isNormalTurn, preparedRunSignal } = options;
   const { callerSignal } = snapshot;
   const acquired = await _acquireAttemptReservation({
     state,
     callerSignal,
+    preparedRunSignal,
     isNormalTurn,
   });
   if (!acquired.ok) {
@@ -2335,6 +2548,7 @@ async function _executeProviderAttempt(
   const preSendBlock = _recheckImmediatelyBeforeSend({
     state,
     callerSignal,
+    preparedRunSignal,
     reservation: acquired.reservation,
   });
   if (preSendBlock !== undefined) {
@@ -2344,21 +2558,60 @@ async function _executeProviderAttempt(
     state,
     snapshot,
     callerSignal,
+    preparedRunSignal,
     reservation: acquired.reservation,
   });
 }
 
-/** Executes an admitted physical attempt using its correlation result. */
-async function _executeCorrelatedAttempt(
+/** Runs a correlated primary turn while settling its slot on exit. */
+async function _executePrimaryAttempt(
   options: Readonly<{
     state: TransportState;
     snapshot: Readonly<RequestSnapshot>;
     payload: Readonly<ParsedChatPayload>;
-    correlation: AttemptCorrelationResult;
+    correlation: Extract<AttemptCorrelationResult, { kind: "primary" }>;
+    preparedRunSignal: AbortSignal | undefined;
   }>,
 ): Promise<Response> {
-  const { state, snapshot, payload, correlation } = options;
+  const { state, snapshot, payload, correlation, preparedRunSignal } = options;
+  let succeeded2xx = false;
+  try {
+    if (preparedRunSignal?.aborted) {
+      return _abortForCanceledPreparedRun({
+        callerSignal: snapshot.callerSignal,
+        preparedRunSignal,
+      });
+    }
+    _prepareAccounting({
+      state,
+      payload,
+      shouldRecomputeEstimate: correlation.shouldRecomputeEstimate,
+    });
+    const response = await _executeProviderAttempt({
+      state,
+      snapshot,
+      isNormalTurn: true,
+      preparedRunSignal,
+    });
+    succeeded2xx = response.ok;
+    return response;
+  } finally {
+    correlation.onAttemptSettled(succeeded2xx);
+  }
+}
+
+/** Executes an admitted physical attempt using its correlation result. */
+async function _executeCorrelatedAttempt(
+  options: Readonly<ExecuteCorrelatedOptions>,
+): Promise<Response> {
+  const { state, snapshot, payload, correlation, preparedRunSignal } = options;
   if (correlation.kind === "reject-ambiguous") {
+    if (preparedRunSignal?.aborted) {
+      return _abortForCanceledPreparedRun({
+        callerSignal: snapshot.callerSignal,
+        preparedRunSignal,
+      });
+    }
     return _latchAndBlock({
       state,
       code: "chat-correlation-ambiguous",
@@ -2371,40 +2624,28 @@ async function _executeCorrelatedAttempt(
       state,
       snapshot,
       isNormalTurn: false,
+      preparedRunSignal: undefined,
     });
   }
-  let succeeded2xx = false;
-  try {
-    _prepareAccounting({
-      state,
-      payload,
-      shouldRecomputeEstimate: correlation.shouldRecomputeEstimate,
-    });
-    const response = await _executeProviderAttempt({
-      state,
-      snapshot,
-      isNormalTurn: true,
-    });
-    succeeded2xx = response.ok;
-    return response;
-  } finally {
-    correlation.onAttemptSettled(succeeded2xx);
-  }
+  return _executePrimaryAttempt({
+    state,
+    snapshot,
+    payload,
+    correlation,
+    preparedRunSignal,
+  });
 }
 
 /** Validates snapshot, rechecks active/abort gates, then correlates send. */
 async function _validateAndExecuteProviderRequest(
-  options: Readonly<{
-    state: TransportState;
-    admission: Readonly<CapturedAdmissionHeader>;
-    precheckedModel: NormalizedModelCheck | undefined;
-  }>,
+  options: Readonly<ValidateAndExecuteOptions>,
 ): Promise<Response> {
-  const { state, admission, precheckedModel } = options;
+  const { state, admission, precheckedModel, preparedRunSignal } = options;
   const validated = await _validateProviderRequest({
     state,
     admission,
     precheckedModel,
+    preparedRunSignal,
   });
   if (!validated.ok) {
     return validated.response;
@@ -2416,13 +2657,25 @@ async function _validateAndExecuteProviderRequest(
   if (postValidationBlock !== undefined) {
     return postValidationBlock;
   }
+  const activeRunSignal =
+    preparedRunSignal ??
+    _readPreparedRunSignal({
+      state,
+      correlationToken: admission.correlationToken,
+    });
+  if (activeRunSignal?.aborted) {
+    return _abortForCanceledPreparedRun({
+      callerSignal: admission.callerSignal,
+      preparedRunSignal: activeRunSignal,
+    });
+  }
   const { snapshot, payload } = validated;
-  const correlation = _correlatePhysicalAttempt({ state, snapshot, payload });
   return _executeCorrelatedAttempt({
     state,
     snapshot,
     payload,
-    correlation,
+    correlation: _correlatePhysicalAttempt({ state, snapshot, payload }),
+    preparedRunSignal: activeRunSignal,
   });
 }
 
@@ -2453,10 +2706,18 @@ async function _handleGuardedFetch(
     parsedUrl,
     callerSignal,
   });
+  const preparedRunSignal = _readPreparedRunSignal({
+    state,
+    correlationToken: admission.correlationToken,
+  });
+  if (preparedRunSignal?.aborted) {
+    return _abortForCanceledPreparedRun({ callerSignal, preparedRunSignal });
+  }
   return _validateAndExecuteProviderRequest({
     state,
     admission,
     precheckedModel: classified.modelCheck,
+    preparedRunSignal,
   });
 }
 
@@ -2464,6 +2725,7 @@ type DetachedGateState = {
   baseFetch: typeof fetch;
   isSuperseded: boolean;
   onBlocked: () => Error;
+  getFailure: (() => SessionFailure | undefined) | undefined;
 };
 
 /** Marks `state` disposed and aborts pending body reads. */
@@ -2493,13 +2755,21 @@ async function _handleDetachedGateFetch(
     return await gateState.baseFetch(input, init);
   }
   if (gateState.isSuperseded) {
+    const latched = gateState.getFailure?.();
+    if (latched !== undefined) {
+      return _createTerminalBlockResponse({
+        code: latched.code ?? "runtime-blocked",
+        message: latched.message,
+      });
+    }
     throw new Error(
       "Magpie chat transport is no longer active for the current session.",
     );
   }
   const blockedError = gateState.onBlocked();
+  const latched = gateState.getFailure?.();
   return _createTerminalBlockResponse({
-    code: "runtime-blocked",
+    code: latched?.code ?? "runtime-blocked",
     message: blockedError.message,
   });
 }
@@ -2509,12 +2779,14 @@ function _installDetachedGateOnFetch(
   options: Readonly<{
     baseFetch: typeof fetch;
     onBlocked: () => Error;
+    getFailure?: () => SessionFailure | undefined;
   }>,
 ): () => void {
   const gateState: DetachedGateState = {
     baseFetch: options.baseFetch,
     isSuperseded: false,
     onBlocked: options.onBlocked,
+    getFailure: options.getFailure,
   };
   const gateFetch: TaggedFetch = (input, init) => {
     return _handleDetachedGateFetch({ gateState, input, init });
@@ -2543,7 +2815,10 @@ function _installDetachedGateOnFetch(
  * without an active session, unwrapping any prior Magpie wrapper cleanly.
  */
 export function installDetachedAdmissionGate(
-  options: Readonly<{ onBlocked: () => Error }>,
+  options: Readonly<{
+    onBlocked: () => Error;
+    getFailure?: () => SessionFailure | undefined;
+  }>,
 ): () => void {
   const currentFetch = globalThis.fetch as TaggedFetch;
   const priorRecord = currentFetch[TRANSPORT_RECORD_SYMBOL];
@@ -2552,6 +2827,7 @@ export function installDetachedAdmissionGate(
   return _installDetachedGateOnFetch({
     baseFetch,
     onBlocked: options.onBlocked,
+    getFailure: options.getFailure,
   });
 }
 
@@ -2576,6 +2852,9 @@ function _createTransportCleanup(
       _installDetachedGateOnFetch({
         baseFetch: options.baseFetch,
         onBlocked: options.onGateBlocked,
+        getFailure: () => {
+          return options.state.options.session.getFailure();
+        },
       });
       return;
     }
