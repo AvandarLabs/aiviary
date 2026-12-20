@@ -1,4 +1,9 @@
-import type { ClientRequest, IncomingMessage, Server } from "node:http";
+import type {
+  ClientRequest,
+  IncomingMessage,
+  Server,
+  ServerResponse,
+} from "node:http";
 import type { Socket } from "node:net";
 import type { Arm } from "../barePi/barePi.ts";
 
@@ -77,13 +82,21 @@ export type Relay = {
   isDeliveryCut: () => boolean;
 };
 
+/** Single pending post-`[DONE]` waiter awaiting active upstream EOF. */
+export type PendingPostDoneWaiter = {
+  response: ServerResponse;
+  onCut: () => void;
+};
+
 /** Internal mutable tracking record for one in-flight upstream chat request. */
 export type ActiveChatState = {
   requestOrdinal: number;
   upstreamReq: ClientRequest;
   upstreamRes: IncomingMessage | undefined;
+  responseSocket: Socket | null;
   donePromise: Promise<void>;
   doneSentinelDelivered: boolean;
+  onSettledWake: (() => void) | undefined;
   onCut: () => void;
   onDrainTimeout: () => void;
 };
@@ -98,8 +111,7 @@ export type RelayState = {
   clientSockets: Set<Socket>;
   activeChat: ActiveChatState | undefined;
   chatClaimed: boolean;
-  awaitingPostDoneDrain: boolean;
-  onDeliveryCutListeners: Set<() => void>;
+  pendingPostDoneWaiter: PendingPostDoneWaiter | undefined;
   completedChatCount: number;
   nextRequestOrdinal: number;
   deliveryCut: boolean;

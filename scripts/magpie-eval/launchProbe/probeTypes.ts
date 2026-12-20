@@ -62,6 +62,7 @@ export type ProbeLaunchOptions = {
   signal?: NodeJS.Signals;
   signalAfterMs?: number;
   signalWhenChildReady?: boolean;
+  signalReadyChildSuffix?: string;
   protectedRoots?: readonly string[];
   birdHome?: string;
   home?: string;
@@ -78,6 +79,7 @@ export type ProbeLaunchOptions = {
 export type Probe = {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
+  signalDelivered: boolean;
   stdout: string;
   stderr: string;
   reads: FsEvent[];
@@ -152,14 +154,19 @@ export type RunChildOptions = {
   signal?: NodeJS.Signals;
   signalAfterMs?: number;
   signalWhenChildReady?: boolean;
+  signalReadyChildSuffix?: string;
   logPath?: string;
+  readyPath?: string;
+  ptySignalAckPath?: string;
   timeoutMs: number;
+  teardownTimeoutMs?: number;
 };
 
 /** Internal result returned by `runObservedChild`. */
 export type RunChildResult = {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
+  signalDelivered: boolean;
   stdout: string;
   stderr: string;
   rpcResponses: Array<Record<string, unknown>>;

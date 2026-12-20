@@ -19,6 +19,10 @@ export const SNAPSHOT_BYTES_FILE = "submission.bin" as const;
 /** Sentinel emitted by the grading container entrypoint once running. */
 export const GRADER_READY_SENTINEL = "__MAGPIE_GRADER_READY__" as const;
 
+/** Env var holding the outer-owned file tracking launched grading containers. */
+export const GRADER_CONTAINERS_FILE_ENV =
+  "MAGPIE_INNER_GRADER_CONTAINERS_FILE" as const;
+
 /** Pattern validating Docker container IDs before control calls. */
 export const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
@@ -127,6 +131,8 @@ export type GradeContainerInvocation = {
   imageDigest?: string;
   nodePathInContainer: string;
   nodeBinDirHost?: string;
+  containersFile?: string;
+  signal?: AbortSignal;
 };
 
 /** Raw execution result returned by an offline grading container runner. */
@@ -135,6 +141,8 @@ export type GradeContainerResult = {
   timedOut: boolean;
   exitCode: number | null;
   tapOutput: string;
+  cleanupFailed?: boolean;
+  outputTruncated?: boolean;
 };
 
 /** Injectable offline grading container runner (Docker by default). */
@@ -161,6 +169,8 @@ export type GradeFixtureOptions = {
   imageDigest?: string;
   nodePathInContainer?: string;
   nodeBinDirHost?: string;
+  containersFile?: string;
+  signal?: AbortSignal;
   agentTimedOut?: boolean;
   nativeRunId?: string | null;
   nativeGradeOrTrialId?: string | null;
@@ -194,6 +204,8 @@ export type RunInnerCheckerOptions = {
   timeoutMs?: number;
   imageDigest?: string;
   nodeBinDirHost?: string;
+  containersFile?: string;
+  signal?: AbortSignal;
   repoRoot?: string;
 };
 
@@ -247,4 +259,5 @@ export const CHECKER_ENV_SCHEMA = z.strictObject({
   fixture: z.enum(INNER_FIXTURE_IDS).optional(),
   imageDigest: z.string().regex(IMAGE_DIGEST_RE).optional(),
   nodeBinDirHost: z.string().min(1).optional(),
+  containersFile: z.string().min(1).optional(),
 });

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { INNER_EVAL_NAME } from "../fixtures/fixtures.ts";
+import { ensureRecordedGradingContainersRemoved } from "../innerGrade/dockerGrader.ts";
 import { SNAPSHOT_DIR_NAME } from "../innerGrade/innerGrade.ts";
 import {
   assertCanonicalDirectory,
@@ -21,6 +22,7 @@ import {
   CONTROL_TOKEN_ENV,
   DEFAULT_CLI_TIMEOUT_MS,
   DEFAULT_GRADER_NAME,
+  GRADER_CONTAINERS_FILE_ENV,
   GRADER_IMAGE_ENV,
   SMEVALS_PIN,
   STAGED_NODE_ENV,
@@ -181,6 +183,7 @@ export function buildSmevalsToolEnv(
     [CONTROL_TOKEN_ENV, options.controlToken],
     [CONTROL_RUNS_ENV, options.runsDir],
     [GRADER_IMAGE_ENV, options.graderImageDigest],
+    [GRADER_CONTAINERS_FILE_ENV, options.graderContainersFile],
     [STAGED_NODE_ENV, options.stagedNode],
   ];
   optionalPairs.forEach(([key, value]) => {
@@ -218,6 +221,75 @@ function _bindNativeChildTimers(
   };
 }
 
+/** Confirms process-group exit and nested grading container removal. */
+async function _confirmNativeCleanup(
+  child: ReturnType<typeof spawn>,
+  invocation: Readonly<NativeProcessInvocation>,
+  forceImmediateKill: boolean,
+): Promise<void> {
+  const groupExited = await ensureProcessGroupExited(child, {
+    forceImmediateKill,
+    graceMs: invocation.cleanupGraceMs ?? ABORT_KILL_GRACE_MS,
+    killConfirmMs: invocation.cleanupKillConfirmMs,
+  });
+  const containersFile = invocation.env[GRADER_CONTAINERS_FILE_ENV];
+  const containersRemoved =
+    containersFile === undefined
+      ? true
+      : await ensureRecordedGradingContainersRemoved(
+          containersFile,
+          invocation.env,
+        );
+  if (!groupExited) {
+    throw new Error(
+      `Native process group ${child.pid ?? "unknown"} remained alive after SIGKILL cleanup.`,
+    );
+  }
+  if (!containersRemoved) {
+    throw new Error(
+      "Nested grading container removal could not be confirmed after native process exit.",
+    );
+  }
+}
+
+/** Wraps an error or rejects with a cleanup-confirmation failure. */
+function _toNativeCleanupError(
+  cleanupError: unknown,
+  primaryError?: Error,
+): Error {
+  const detail =
+    cleanupError instanceof Error
+      ? cleanupError.message
+      : "cleanup confirmation failed";
+  if (primaryError !== undefined) {
+    return new Error(`${primaryError.message}; ${detail}`, {
+      cause: primaryError,
+    });
+  }
+  return cleanupError instanceof Error
+    ? cleanupError
+    : new Error("Native process cleanup confirmation failed.");
+}
+
+/** Captures UTF-8 stdout and stderr chunks from a spawned native child. */
+function _captureNativeOutput(child: ReturnType<typeof spawn>): {
+  getOutput: () => { stdout: string; stderr: string };
+} {
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  return {
+    getOutput: () => {
+      return { stdout, stderr };
+    },
+  };
+}
+
 /** Default native process runner spawning `uvx` directly without a shell. */
 export function spawnNativeProcess(
   invocation: Readonly<NativeProcessInvocation>,
@@ -226,36 +298,35 @@ export function spawnNativeProcess(
     return Promise.resolve({ exitCode: null, stdout: "", stderr: "" });
   }
   return new Promise((resolvePromise, reject) => {
-    let stdout = "";
-    let stderr = "";
     const child = spawn(invocation.command, invocation.argv, {
       cwd: invocation.cwd,
       env: invocation.env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
+    const capture = _captureNativeOutput(child);
     const cleanup = _bindNativeChildTimers(child, invocation.signal);
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
     child.once("error", (error) => {
       cleanup();
-      void ensureProcessGroupExited(child, { forceImmediateKill: true }).then(
+      void _confirmNativeCleanup(child, invocation, true).then(
         () => {
           reject(error);
+        },
+        (cleanupError: unknown) => {
+          reject(_toNativeCleanupError(cleanupError, error));
         },
       );
     });
     child.once("close", (code) => {
       cleanup();
-      void ensureProcessGroupExited(child, {
-        graceMs: ABORT_KILL_GRACE_MS,
-      }).then(() => {
-        resolvePromise({ exitCode: code, stdout, stderr });
-      });
+      void _confirmNativeCleanup(child, invocation, false).then(
+        () => {
+          resolvePromise({ exitCode: code, ...capture.getOutput() });
+        },
+        (cleanupError: unknown) => {
+          reject(_toNativeCleanupError(cleanupError));
+        },
+      );
     });
   });
 }

@@ -3,11 +3,13 @@ import { getErrorCode } from "./fsNoFollow.ts";
 
 const DEFAULT_GROUP_POLL_MS = 25 as const;
 const DEFAULT_GROUP_GRACE_MS = 250 as const;
+const DEFAULT_KILL_CONFIRM_MS = 1_000 as const;
 const DEFAULT_GROUP_TIMEOUT_MS = 2_000 as const;
 
 /** Options controlling POSIX process-group exit confirmation. */
 export type EnsureProcessGroupExitedOptions = {
   graceMs?: number;
+  killConfirmMs?: number;
   timeoutMs?: number;
   forceImmediateKill?: boolean;
 };
@@ -66,19 +68,45 @@ async function _pollProcessGroupGone(
     return false;
   }
   await new Promise<void>((resolveWait) => {
-    const timer = setTimeout(resolveWait, DEFAULT_GROUP_POLL_MS);
-    timer.unref();
+    setTimeout(resolveWait, DEFAULT_GROUP_POLL_MS);
   });
   return _pollProcessGroupGone(pgid, deadlineMs);
+}
+
+/** Splits escalation budgets so `SIGTERM` never starves post-`KILL` polling. */
+function _computeEscalationBudgets(
+  options: Readonly<EnsureProcessGroupExitedOptions>,
+): { graceMs: number; killConfirmMs: number } {
+  if (options.timeoutMs === undefined) {
+    return {
+      graceMs: Math.max(0, options.graceMs ?? DEFAULT_GROUP_GRACE_MS),
+      killConfirmMs: Math.max(
+        0,
+        options.killConfirmMs ?? DEFAULT_KILL_CONFIRM_MS,
+      ),
+    };
+  }
+  const totalMs = Math.max(0, options.timeoutMs);
+  const requestedKillMs =
+    options.killConfirmMs ??
+    Math.min(DEFAULT_KILL_CONFIRM_MS, Math.ceil(totalMs / 2));
+  const killConfirmMs = Math.min(totalMs, Math.max(0, requestedKillMs));
+  const maxGraceMs = Math.max(0, totalMs - killConfirmMs);
+  const graceMs = Math.min(
+    Math.max(0, options.graceMs ?? DEFAULT_GROUP_GRACE_MS),
+    maxGraceMs,
+  );
+  return { graceMs, killConfirmMs };
 }
 
 /**
  * Ensures all descendants in a detached child's POSIX process group have
  * exited before returning, escalating from `SIGTERM` to `SIGKILL` (or sending
- * immediate `SIGKILL` when `forceImmediateKill` is set).
+ * immediate `SIGKILL` when `forceImmediateKill` is set) while reserving a
+ * dedicated post-`SIGKILL` confirmation window.
  *
  * @param child Detached `ChildProcess` handle whose group should be reaped.
- * @param options Optional grace period, total wait cap, and immediate kill.
+ * @param options Optional grace period, post-KILL window, total cap, or immediate kill.
  * @returns `true` once the process group reports `ESRCH` (or on Windows).
  */
 export async function ensureProcessGroupExited(
@@ -92,18 +120,25 @@ export async function ensureProcessGroupExited(
   if (!isProcessGroupAlive(pgid)) {
     return true;
   }
-  const timeoutMs = options.timeoutMs ?? DEFAULT_GROUP_TIMEOUT_MS;
-  const finalDeadline = Date.now() + timeoutMs;
   if (options.forceImmediateKill === true) {
+    const immediateTimeoutMs = Math.max(
+      0,
+      options.timeoutMs ?? options.killConfirmMs ?? DEFAULT_GROUP_TIMEOUT_MS,
+    );
     signalProcessGroup(child, "SIGKILL");
-    return _pollProcessGroupGone(pgid, finalDeadline);
+    return _pollProcessGroupGone(pgid, Date.now() + immediateTimeoutMs);
   }
-  const graceMs = options.graceMs ?? DEFAULT_GROUP_GRACE_MS;
-  const graceDeadline = Math.min(finalDeadline, Date.now() + graceMs);
+  const { graceMs, killConfirmMs } = _computeEscalationBudgets(options);
   signalProcessGroup(child, "SIGTERM");
-  if (await _pollProcessGroupGone(pgid, graceDeadline)) {
+  if (
+    graceMs > 0 &&
+    (await _pollProcessGroupGone(pgid, Date.now() + graceMs))
+  ) {
+    return true;
+  }
+  if (!isProcessGroupAlive(pgid)) {
     return true;
   }
   signalProcessGroup(child, "SIGKILL");
-  return _pollProcessGroupGone(pgid, finalDeadline);
+  return _pollProcessGroupGone(pgid, Date.now() + killConfirmMs);
 }

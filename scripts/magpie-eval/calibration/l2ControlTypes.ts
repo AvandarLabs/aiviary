@@ -47,6 +47,8 @@ export type SpawnArmControlChildOptions = {
   path?: string;
   timeoutMs: number;
   maxStdoutBytes: number;
+  cleanupGraceMs?: number;
+  cleanupKillConfirmMs?: number;
 };
 
 /** Collected exit status and bounded stdout from an L2 control child. */

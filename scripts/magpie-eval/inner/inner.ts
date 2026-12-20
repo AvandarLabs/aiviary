@@ -242,6 +242,7 @@ async function _invokeSmevalsAndCollect(
         controlToken: context.control.token,
         runsDir: context.canonicalRuns,
         graderImageDigest: context.options.graderImageDigest,
+        graderContainersFile: join(context.emptyHome, "grader-containers.txt"),
         stagedNode: context.options.stagedNode,
       }),
       signal: context.options.signal,

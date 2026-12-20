@@ -53,12 +53,14 @@ type BuildProbeReportOptions = {
 /** Builds the URL-encoded `--import` URL for `observe.mjs`. */
 function _buildObserveHref(options: {
   logPath: string;
+  readyPath: string;
   fakePort: number | undefined;
   watchPrefixes: readonly string[];
 }): string {
   const observeUrl = new URL(OBSERVE_HREF);
   const payload = {
     logPath: options.logPath,
+    readyPath: options.readyPath,
     role: "wrapper",
     fakePort: options.fakePort,
     observeHref: OBSERVE_HREF,
@@ -148,18 +150,29 @@ async function _buildSessionPaths(
   return { sessionsRoot, sessionDir };
 }
 
+type BuildChildInvocationOptions = {
+  options: Readonly<ProbeLaunchOptions>;
+  observeHref: string;
+  logPath: string;
+  readyPath: string;
+  ptySignalAckPath: string | undefined;
+};
+
 /** Builds child command, args, and options for `runObservedChild`. */
-function _buildChildInvocation(
-  options: Readonly<ProbeLaunchOptions>,
-  observeHref: string,
-  logPath: string,
-) {
+function _buildChildInvocation(params: Readonly<BuildChildInvocationOptions>) {
+  const { options, observeHref, logPath, readyPath, ptySignalAckPath } = params;
   const nodeArgs = ["--import", observeHref, options.entry, ...options.args];
   return {
     command: options.pty === true ? "python3" : process.execPath,
     args:
       options.pty === true
-        ? ["-c", PTY_DRIVER, process.execPath, ...nodeArgs]
+        ? [
+            "-c",
+            PTY_DRIVER,
+            ptySignalAckPath ?? "",
+            process.execPath,
+            ...nodeArgs,
+          ]
         : nodeArgs,
     cwd: options.cwd,
     env: options.env ?? process.env,
@@ -169,22 +182,33 @@ function _buildChildInvocation(
     signal: options.signal,
     signalAfterMs: options.signalAfterMs,
     signalWhenChildReady: options.signalWhenChildReady,
+    signalReadyChildSuffix: options.signalReadyChildSuffix,
     logPath,
+    readyPath,
+    ptySignalAckPath,
     timeoutMs: options.timeoutMs ?? 25000,
   };
 }
 
-/** Resolves session paths and spawns the observed child process. */
-async function _executeProbeRun(
-  options: Readonly<ProbeLaunchOptions>,
-  logPath: string,
-  fakePort: number | undefined,
-): Promise<{
+type ProbeRunPaths = {
+  logPath: string;
+  readyPath: string;
+  ptySignalAckPath: string | undefined;
+};
+
+type ExecuteProbeRunResult = {
   sessionDir: string | undefined;
   before: Record<string, TreeInventory>;
   after: Record<string, TreeInventory>;
   runResult: RunChildResult;
-}> {
+};
+
+/** Resolves session paths and spawns the observed child process. */
+async function _executeProbeRun(
+  options: Readonly<ProbeLaunchOptions>,
+  paths: Readonly<ProbeRunPaths>,
+  fakePort: number | undefined,
+): Promise<ExecuteProbeRunResult> {
   const protectedRoots = options.protectedRoots ?? [];
   const { sessionsRoot, sessionDir } = await _buildSessionPaths(options);
   const before = await snapshotAllProtectedRoots(
@@ -199,9 +223,14 @@ async function _executeProbeRun(
     options.cwd,
     homedir(),
   ]);
-  const observeHref = _buildObserveHref({ logPath, fakePort, watchPrefixes });
+  const observeHref = _buildObserveHref({
+    logPath: paths.logPath,
+    readyPath: paths.readyPath,
+    fakePort,
+    watchPrefixes,
+  });
   const runResult = await runObservedChild(
-    _buildChildInvocation(options, observeHref, logPath),
+    _buildChildInvocation({ options, observeHref, ...paths }),
   );
   const after = await snapshotAllProtectedRoots(
     protectedRoots,
@@ -224,7 +253,13 @@ export async function probeLaunch(
 ): Promise<Probe> {
   const probeTemp = await mkdtemp(join(tmpdir(), "probe-run-"));
   const logPath = join(probeTemp, "events.jsonl");
-  await writeFile(logPath, "", "utf8");
+  const readyPath = join(probeTemp, "child-ready.jsonl");
+  const ptySignalAckPath =
+    options.pty === true ? join(probeTemp, "pty-signal.txt") : undefined;
+  await Promise.all([
+    writeFile(logPath, "", "utf8"),
+    writeFile(readyPath, "", "utf8"),
+  ]);
   const fakeOllama =
     options.fakeOllama !== false
       ? await startFakeOllama({
@@ -235,7 +270,7 @@ export async function probeLaunch(
   try {
     const execution = await _executeProbeRun(
       options,
-      logPath,
+      { logPath, readyPath, ptySignalAckPath },
       fakeOllama?.port,
     );
     return await _buildProbeReport({

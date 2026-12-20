@@ -13,6 +13,7 @@ const config = rawConfig
 if (config !== undefined && typeof config.logPath === "string") {
   const rawOpenSync = fs.openSync.bind(fs);
   const rawWriteSync = fs.writeSync.bind(fs);
+  const rawCloseSync = fs.closeSync.bind(fs);
   const rawRealpathSync = fs.realpathSync.bind(fs);
   const selfExecPath = rawRealpathSync(process.execPath);
   const logPathResolved = resolve(config.logPath);
@@ -61,5 +62,27 @@ if (config !== undefined && typeof config.logPath === "string") {
   installNetworkHooks({ emit, fakePort });
 
   syncBuiltinESMExports();
-  emit({ kind: "ready", argv: process.argv.slice() });
+  const readyRecord = { kind: "ready", argv: process.argv.slice() };
+  emit(readyRecord);
+  if (config.role === "child" && typeof config.readyPath === "string") {
+    try {
+      const readyFd = rawOpenSync(
+        resolve(config.readyPath),
+        fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT,
+        0o600,
+      );
+      try {
+        const line = `${JSON.stringify({
+          ...readyRecord,
+          pid: process.pid,
+          role: config.role,
+        })}\n`;
+        rawWriteSync(readyFd, line);
+      } finally {
+        rawCloseSync(readyFd);
+      }
+    } catch {
+      // Never disturb the observed child if the ready sink is unavailable.
+    }
+  }
 }

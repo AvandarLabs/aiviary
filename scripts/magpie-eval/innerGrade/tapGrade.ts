@@ -188,7 +188,7 @@ export function classifyContainerResult(
   options: Readonly<ClassifyContainerResultOptions>,
 ): Grade {
   const { result, nativeRunId, nativeGradeOrTrialId } = options;
-  if (!result.launcherStarted) {
+  if (result.cleanupFailed === true || !result.launcherStarted) {
     return buildIncompleteGrade({
       nativeRunId,
       nativeGradeOrTrialId,

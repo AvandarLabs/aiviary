@@ -77,6 +77,7 @@ export async function recoverMissingInnerGrade(
         path: options.toolPath,
         dockerHost,
         graderImageDigest: options.graderImageDigest,
+        graderContainersFile: join(emptyHome, "grader-containers.txt"),
         stagedNode: options.stagedNode,
       }),
       signal: options.signal,

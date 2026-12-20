@@ -186,56 +186,112 @@ function _createChildGuard(
   };
 }
 
-/** Attaches bounded timeout, stdout cap, and close handlers to `child`. */
-function _collectControlChildResult(
+type CollectControlChildOptions = {
+  prompt: string;
+  timeoutMs: number;
+  maxStdoutBytes: number;
+  cleanupGraceMs?: number;
+  cleanupKillConfirmMs?: number;
+};
+
+/** Confirms control child group exit and settles or rejects accordingly. */
+async function _confirmControlGroupExited(
+  child: ChildProcess,
+  options: Readonly<{
+    forceImmediateKill: boolean;
+    graceMs?: number;
+    killConfirmMs?: number;
+    cause?: Error;
+  }>,
+): Promise<void> {
+  const groupExited = await ensureProcessGroupExited(child, {
+    forceImmediateKill: options.forceImmediateKill,
+    graceMs: options.graceMs,
+    killConfirmMs: options.killConfirmMs,
+  });
+  if (!groupExited) {
+    throw new Error(
+      `L2 control process group ${child.pid ?? "unknown"} remained alive after SIGKILL cleanup.`,
+      options.cause === undefined ? undefined : { cause: options.cause },
+    );
+  }
+}
+
+/** Attaches bounded stdout capture and writes prompt to control stdin. */
+function _attachControlIo(
   child: ChildProcess,
   options: Readonly<{
     prompt: string;
-    timeoutMs: number;
     maxStdoutBytes: number;
+    onOverflow: () => void;
   }>,
+): { getStdout: () => { exceeded: boolean; lines: string[] } } {
+  const chunks: Buffer[] = [];
+  let stdoutBytes = 0;
+  let exceeded = false;
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (exceeded) {
+      return;
+    }
+    stdoutBytes += chunk.byteLength;
+    if (stdoutBytes > options.maxStdoutBytes) {
+      exceeded = true;
+      options.onOverflow();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  child.stderr?.resume();
+  child.stdin?.on("error", () => {});
+  child.stdin?.end(Buffer.from(options.prompt, "utf8"));
+  return {
+    getStdout: () => {
+      return {
+        exceeded,
+        lines: Buffer.concat(chunks).toString("utf8").split("\n"),
+      };
+    },
+  };
+}
+
+/** Attaches bounded timeout, stdout cap, and close handlers to `child`. */
+function _collectControlChildResult(
+  child: ChildProcess,
+  options: Readonly<CollectControlChildOptions>,
 ): Promise<SpawnedArmControlResult> {
   return new Promise((resolvePromise, reject) => {
-    const chunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stdoutExceeded = false;
     const guard = _createChildGuard(child, options.timeoutMs);
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (stdoutExceeded) {
-        return;
-      }
-      stdoutBytes += chunk.byteLength;
-      if (stdoutBytes > options.maxStdoutBytes) {
-        stdoutExceeded = true;
-        guard.stopChild();
-        return;
-      }
-      chunks.push(chunk);
+    const io = _attachControlIo(child, {
+      prompt: options.prompt,
+      maxStdoutBytes: options.maxStdoutBytes,
+      onOverflow: guard.stopChild,
     });
-    child.stderr?.resume();
     child.once("error", (error) => {
       guard.clearTimers();
-      void ensureProcessGroupExited(child, { forceImmediateKill: true }).then(
-        () => {
-          reject(error);
-        },
-      );
+      void _confirmControlGroupExited(child, {
+        forceImmediateKill: true,
+        killConfirmMs: options.cleanupKillConfirmMs,
+        cause: error,
+      }).then(() => {
+        reject(error);
+      }, reject);
     });
-    child.stdin?.on("error", () => {});
-    child.stdin?.end(Buffer.from(options.prompt, "utf8"));
     child.once("close", (code, signal) => {
       guard.clearTimers();
-      void ensureProcessGroupExited(child, {
-        graceMs: KILL_GRACE_MS,
+      void _confirmControlGroupExited(child, {
+        forceImmediateKill: false,
+        graceMs: options.cleanupGraceMs ?? KILL_GRACE_MS,
+        killConfirmMs: options.cleanupKillConfirmMs,
       }).then(() => {
+        const output = io.getStdout();
         resolvePromise({
           exitCode: code,
           signal,
           timedOut: guard.didTimeout(),
-          stdoutExceeded,
-          stdoutLines: Buffer.concat(chunks).toString("utf8").split("\n"),
+          stdoutExceeded: output.exceeded,
+          stdoutLines: output.lines,
         });
-      });
+      }, reject);
     });
   });
 }
@@ -255,6 +311,8 @@ export function spawnArmControlChild(
     prompt: options.prompt,
     timeoutMs: options.timeoutMs,
     maxStdoutBytes: options.maxStdoutBytes,
+    cleanupGraceMs: options.cleanupGraceMs,
+    cleanupKillConfirmMs: options.cleanupKillConfirmMs,
   });
 }
 

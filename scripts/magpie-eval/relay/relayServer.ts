@@ -191,23 +191,36 @@ async function _listenRelayServer(
 }
 
 /** Cuts downstream delivery immediately and revokes the task endpoint. */
-function _cutRelayDelivery(state: RelayState): void {
-  if (state.deliveryCut) {
-    return;
-  }
+function _cutRelayDelivery(
+  state: RelayState,
+  options: Readonly<{ forceDestroyWaiter?: boolean }> = {},
+): void {
+  const alreadyCut = state.deliveryCut;
   state.deliveryCut = true;
-  state.activeChat?.onCut();
-  const cutListeners = [...state.onDeliveryCutListeners];
-  state.onDeliveryCutListeners.clear();
-  cutListeners.forEach((notifyCut) => {
-    notifyCut();
-  });
-  state.clientSockets.forEach((socket) => {
-    if (!socket.destroyed) {
+  const activeSocket = state.activeChat?.responseSocket ?? null;
+  if (!alreadyCut) {
+    state.activeChat?.onCut();
+  }
+  const waiter = state.pendingPostDoneWaiter;
+  state.pendingPostDoneWaiter = undefined;
+  const waiterSocket = waiter?.response.socket ?? null;
+  const preservedSocket =
+    options.forceDestroyWaiter !== true &&
+    waiterSocket !== null &&
+    waiterSocket !== activeSocket
+      ? waiterSocket
+      : null;
+  if (waiter !== undefined) {
+    waiter.onCut();
+  }
+  [...state.clientSockets].forEach((socket) => {
+    if (socket !== preservedSocket && !socket.destroyed) {
       socket.destroy();
     }
   });
-  state.clientSockets.clear();
+  if (options.forceDestroyWaiter === true) {
+    state.clientSockets.clear();
+  }
   void _revokeListeningEndpoint(state);
 }
 
@@ -254,8 +267,7 @@ function _createInitialRelayState(
     clientSockets: new Set<Socket>(),
     activeChat: undefined,
     chatClaimed: false,
-    awaitingPostDoneDrain: false,
-    onDeliveryCutListeners: new Set<() => void>(),
+    pendingPostDoneWaiter: undefined,
     completedChatCount: 0,
     nextRequestOrdinal: 0,
     deliveryCut: false,
@@ -280,7 +292,7 @@ function _createRelayHandle(state: RelayState, url: URL | undefined): Relay {
     },
     close: async () => {
       state.closed = true;
-      _cutRelayDelivery(state);
+      _cutRelayDelivery(state, { forceDestroyWaiter: true });
       state.activeChat?.upstreamReq.destroy();
       state.activeChat?.upstreamRes?.destroy();
       await _revokeListeningEndpoint(state);

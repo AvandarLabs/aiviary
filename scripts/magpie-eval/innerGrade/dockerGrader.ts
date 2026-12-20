@@ -1,19 +1,17 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { chmod, open, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { stagePublicFixture } from "../fixtures/fixtures.ts";
-import { readRegularNoFollow } from "../shared/fsNoFollow.ts";
-import {
-  ensureProcessGroupExited,
-  signalProcessGroup,
-} from "../shared/processGroup.ts";
+import { getErrorCode, readRegularNoFollow } from "../shared/fsNoFollow.ts";
 import {
   createDockerMountTempDir,
   WORKER_UID_GID,
 } from "../supervisor/docker.ts";
 import {
+  CONTAINER_ID_RE,
   GRADER_READY_SENTINEL,
   IMAGE_DIGEST_RE,
   MAX_GRADING_STREAM_BYTES,
@@ -26,6 +24,9 @@ import type {
 } from "./innerGradeTypes.ts";
 
 const execFileAsync = promisify(execFile);
+const DOCKER_RM_TIMEOUT_MS = 10_000 as const;
+const DOCKER_INSPECT_TIMEOUT_MS = 5_000 as const;
+const DOCKER_NO_SUCH_CONTAINER_RE = /no such (?:object|container)/i;
 
 const GRADING_ISOLATION_FLAGS = [
   "--network",
@@ -162,18 +163,162 @@ function _attachGradingStreams(
   });
 }
 
-/** Reaps the grading process group before resolving a container result. */
-function _settleGradingChild(
-  child: ReturnType<typeof spawn>,
-  timer: NodeJS.Timeout,
-  forceImmediateKill: boolean,
-  result: Readonly<GradeContainerResult>,
-  resolvePromise: (value: GradeContainerResult) => void,
-): void {
-  clearTimeout(timer);
-  void ensureProcessGroupExited(child, { forceImmediateKill }).then(() => {
-    resolvePromise({ ...result });
-  });
+/** Extracts combined stderr/message text from a failed `execFile` error. */
+function _readExecErrorOutput(error: unknown): string {
+  if (typeof error !== "object" || error === null) {
+    return "";
+  }
+  const record = error as { stderr?: unknown; message?: unknown };
+  const stderr = typeof record.stderr === "string" ? record.stderr : "";
+  const message = typeof record.message === "string" ? record.message : "";
+  return `${stderr}\n${message}`;
+}
+
+/** Confirms via `docker inspect` that `containerName` no longer exists. */
+async function _isDockerContainerAbsent(
+  containerName: string,
+  env?: Readonly<Record<string, string | undefined>>,
+): Promise<boolean> {
+  if (!CONTAINER_ID_RE.test(containerName)) {
+    return false;
+  }
+  try {
+    await execFileAsync(
+      "docker",
+      ["inspect", "--format", "{{.State.Running}}", containerName],
+      { env: env ?? process.env, timeout: DOCKER_INSPECT_TIMEOUT_MS },
+    );
+    return false;
+  } catch (error: unknown) {
+    return DOCKER_NO_SUCH_CONTAINER_RE.test(_readExecErrorOutput(error));
+  }
+}
+
+/**
+ * Forces removal of `containerName` via `docker rm -f` and confirms absence
+ * via `docker inspect`.
+ *
+ * @param containerName Validated Docker container name.
+ * @param env Optional environment override carrying `PATH` / `DOCKER_HOST`.
+ * @returns `true` only when removal succeeds and absence is confirmed.
+ */
+export async function removeAndConfirmDockerContainer(
+  containerName: string,
+  env?: Readonly<Record<string, string | undefined>>,
+): Promise<boolean> {
+  if (!CONTAINER_ID_RE.test(containerName)) {
+    return false;
+  }
+  let rmAccepted = false;
+  try {
+    await execFileAsync("docker", ["rm", "-f", containerName], {
+      env: env ?? process.env,
+      timeout: DOCKER_RM_TIMEOUT_MS,
+    });
+    rmAccepted = true;
+  } catch (error: unknown) {
+    rmAccepted = DOCKER_NO_SUCH_CONTAINER_RE.test(_readExecErrorOutput(error));
+  }
+  const absent = await _isDockerContainerAbsent(containerName, env);
+  return rmAccepted && absent;
+}
+
+/** Validates an outer-owned container-tracking file path without symlinks. */
+function _assertSafeContainersFilePath(filePath: string): void {
+  if (
+    filePath === "" ||
+    filePath.includes("\0") ||
+    !isAbsolute(filePath) ||
+    filePath.split(/[/\\]/).includes("..")
+  ) {
+    throw new Error(
+      "Grader containers file path must be an absolute path without traversal.",
+    );
+  }
+}
+
+/** Appends `containerName` to `containersFile` before spawning `docker`. */
+async function _recordGradingContainerName(
+  containersFile: string,
+  containerName: string,
+): Promise<void> {
+  _assertSafeContainersFilePath(containersFile);
+  if (!CONTAINER_ID_RE.test(containerName)) {
+    throw new Error(`Invalid grading container name: ${containerName}`);
+  }
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_APPEND |
+    fsConstants.O_CREAT |
+    fsConstants.O_NOFOLLOW;
+  const handle = await open(containersFile, flags, 0o600);
+  try {
+    await handle.write(`${containerName}\n`, undefined, "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Parses unique non-empty lines from a recorded container-names buffer. */
+function _parseRecordedContainerNames(rawBytes: Buffer): string[] {
+  return [
+    ...new Set(
+      rawBytes
+        .toString("utf8")
+        .split("\n")
+        .map((line) => {
+          return line.trim();
+        })
+        .filter((line) => {
+          return line !== "";
+        }),
+    ),
+  ];
+}
+
+/**
+ * Confirms every grading container recorded in `containersFile` has been
+ * removed, issuing `docker rm -f` and `docker inspect` for any still present.
+ *
+ * @param containersFile Private outer-owned file containing container names.
+ * @param env Optional environment override carrying `PATH` / `DOCKER_HOST`.
+ * @returns `true` when the file is absent/empty or all containers are gone.
+ */
+export async function ensureRecordedGradingContainersRemoved(
+  containersFile: string,
+  env?: Readonly<Record<string, string | undefined>>,
+): Promise<boolean> {
+  _assertSafeContainersFilePath(containersFile);
+  let rawBytes: Buffer;
+  try {
+    rawBytes = await readRegularNoFollow(
+      containersFile,
+      "grader containers file",
+    );
+  } catch (error: unknown) {
+    return getErrorCode(error) === "ENOENT";
+  }
+  const names = _parseRecordedContainerNames(rawBytes);
+  if (names.length === 0) {
+    return true;
+  }
+  if (
+    names.some((name) => {
+      return !CONTAINER_ID_RE.test(name);
+    })
+  ) {
+    return false;
+  }
+  const results = await Promise.all(
+    names.map(async (name) => {
+      if (await _isDockerContainerAbsent(name, env)) {
+        return true;
+      }
+      return removeAndConfirmDockerContainer(name, env);
+    }),
+  );
+  return results.every(Boolean);
 }
 
 /** Creates initial empty stream and timeout state for a grading child. */
@@ -186,42 +331,120 @@ function _createGradingStreamState(): GradingStreamState {
   };
 }
 
-/** Spawns the fresh offline Docker grading container under one timer. */
+type SpawnGradingDockerOptions = {
+  argv: readonly string[];
+  containerName: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+};
+
+/** Awaits confirmed container removal before resolving a grading result. */
+function _finalizeGradingChild(options: {
+  timer: NodeJS.Timeout;
+  detachAbort: () => void;
+  removalPromise: Promise<boolean> | undefined;
+  result: Readonly<GradeContainerResult>;
+  cancelled: boolean;
+  resolvePromise: (value: GradeContainerResult) => void;
+}): void {
+  clearTimeout(options.timer);
+  options.detachAbort();
+  const pendingRemoval = options.removalPromise ?? Promise.resolve(true);
+  void pendingRemoval.then((removed) => {
+    const cleanupFailed =
+      options.result.cleanupFailed === true || !removed || options.cancelled;
+    options.resolvePromise({ ...options.result, cleanupFailed });
+  });
+}
+
+/** Wires timeout and abort triggers for a non-detached `docker run` child. */
+function _bindGradingTermination(
+  child: ReturnType<typeof spawn>,
+  state: GradingStreamState,
+  options: Readonly<SpawnGradingDockerOptions>,
+): {
+  timer: NodeJS.Timeout;
+  detachAbort: () => void;
+  triggerCleanup: () => void;
+  isCancelled: () => boolean;
+  getRemovalPromise: () => Promise<boolean> | undefined;
+} {
+  let cancelled = options.signal?.aborted === true;
+  let removalPromise: Promise<boolean> | undefined;
+  const triggerCleanup = (): void => {
+    removalPromise ??= removeAndConfirmDockerContainer(options.containerName);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+  };
+  const onAbort = (): void => {
+    cancelled = true;
+    triggerCleanup();
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    state.timedOut = true;
+    triggerCleanup();
+  }, options.timeoutMs);
+  if (cancelled) {
+    triggerCleanup();
+  }
+  return {
+    timer,
+    detachAbort: () => {
+      options.signal?.removeEventListener("abort", onAbort);
+    },
+    triggerCleanup,
+    isCancelled: () => {
+      return cancelled;
+    },
+    getRemovalPromise: () => {
+      return removalPromise;
+    },
+  };
+}
+
+/** Spawns the fresh offline Docker grading container inside the caller group. */
 function _spawnGradingDocker(
-  argv: readonly string[],
-  containerName: string,
-  timeoutMs: number,
+  options: Readonly<SpawnGradingDockerOptions>,
 ): Promise<GradeContainerResult> {
   return new Promise((resolvePromise) => {
     const state = _createGradingStreamState();
-    const child = spawn("docker", [...argv], {
+    const child = spawn("docker", [...options.argv], {
       stdio: ["ignore", "pipe", "pipe"],
-      detached: process.platform !== "win32",
+      detached: false,
     });
     _attachGradingStreams(child, state);
-    const timer = setTimeout(() => {
-      state.timedOut = true;
-      void execFileAsync("docker", ["rm", "-f", containerName]).catch(() => {});
-      signalProcessGroup(child, "SIGKILL");
-    }, timeoutMs);
-    timer.unref();
-    const failedResult: GradeContainerResult = {
-      launcherStarted: false,
-      timedOut: false,
-      exitCode: null,
-      tapOutput: "",
+    const termination = _bindGradingTermination(child, state, options);
+    const settle = (result: Readonly<GradeContainerResult>): void => {
+      _finalizeGradingChild({
+        timer: termination.timer,
+        detachAbort: termination.detachAbort,
+        removalPromise: termination.getRemovalPromise(),
+        cancelled: termination.isCancelled(),
+        resolvePromise,
+        result,
+      });
     };
     child.once("error", () => {
-      _settleGradingChild(child, timer, true, failedResult, resolvePromise);
+      termination.triggerCleanup();
+      settle({
+        launcherStarted: false,
+        timedOut: false,
+        exitCode: null,
+        tapOutput: "",
+        cleanupFailed: true,
+        outputTruncated: state.stdout.truncated || state.stderr.truncated,
+      });
     });
     child.once("close", (code) => {
-      const result: GradeContainerResult = {
+      settle({
         launcherStarted: state.launcherStarted,
         timedOut: state.timedOut,
         exitCode: code,
         tapOutput: state.stdout.text,
-      };
-      _settleGradingChild(child, timer, state.timedOut, result, resolvePromise);
+        outputTruncated: state.stdout.truncated || state.stderr.truncated,
+      });
     });
   });
 }
@@ -279,7 +502,18 @@ export async function runInOfflineDockerGrader(
       nodeBinDirHost: invocation.nodeBinDirHost,
       containerName,
     });
-    return await _spawnGradingDocker(argv, containerName, invocation.timeoutMs);
+    if (invocation.containersFile !== undefined) {
+      await _recordGradingContainerName(
+        invocation.containersFile,
+        containerName,
+      );
+    }
+    return await _spawnGradingDocker({
+      argv,
+      containerName,
+      timeoutMs: invocation.timeoutMs,
+      signal: invocation.signal,
+    });
   } finally {
     await rm(stageRoot, { recursive: true, force: true });
   }

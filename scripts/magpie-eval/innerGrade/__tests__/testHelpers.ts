@@ -19,8 +19,13 @@ import {
   ensureProcessGroupExited,
   signalProcessGroup,
 } from "../../shared/processGroup.ts";
-import { inspectLocalDirectoryTree } from "../innerGrade.ts";
+import {
+  appendBoundedStreamChunk,
+  inspectLocalDirectoryTree,
+  MAX_GRADING_STREAM_BYTES,
+} from "../innerGrade.ts";
 import type {
+  BoundedStreamBuffer,
   GradeContainerInvocation,
   GradeContainerResult,
   GradeContainerRunner,
@@ -59,59 +64,105 @@ const TAP_TEST_ARGS = [
   "test/hidden.test.mjs",
 ] as const;
 
+type SettleTapSandboxOptions = {
+  child: ReturnType<typeof spawn>;
+  timer: NodeJS.Timeout;
+  forceImmediateKill: boolean;
+  cleanupTimeoutMs?: number;
+  result: Readonly<GradeContainerResult>;
+  resolvePromise: (value: GradeContainerResult) => void;
+};
+
 /** Reaps the sandbox child process group before resolving a TAP result. */
 function _settleTapSandboxResult(
-  child: ReturnType<typeof spawn>,
-  timer: NodeJS.Timeout,
-  forceImmediateKill: boolean,
-  result: Readonly<GradeContainerResult>,
-  resolvePromise: (value: GradeContainerResult) => void,
+  options: Readonly<SettleTapSandboxOptions>,
 ): void {
-  clearTimeout(timer);
-  void ensureProcessGroupExited(child, { forceImmediateKill }).then(() => {
-    resolvePromise({ ...result });
+  clearTimeout(options.timer);
+  void ensureProcessGroupExited(options.child, {
+    forceImmediateKill: options.forceImmediateKill,
+    timeoutMs: options.cleanupTimeoutMs,
+  }).then((groupExited) => {
+    options.resolvePromise({
+      ...options.result,
+      cleanupFailed: options.result.cleanupFailed === true || !groupExited,
+    });
   });
+}
+
+type ExecuteTapInSandboxOptions = {
+  workRoot: string;
+  timeoutMs: number;
+  maxOutputBytes: number;
+  cleanupTimeoutMs?: number;
+};
+
+/** Creates empty bounded stdout/stderr buffers for TAP sandbox runs. */
+function _createBoundedBuffers(): {
+  stdout: BoundedStreamBuffer;
+  stderr: BoundedStreamBuffer;
+} {
+  return {
+    stdout: { text: "", bytes: 0, truncated: false },
+    stderr: { text: "", bytes: 0, truncated: false },
+  };
+}
+
+/** Attaches bounded stdout/stderr collectors to a spawned TAP child. */
+function _attachBoundedTapStreams(
+  child: ReturnType<typeof spawn>,
+  maxOutputBytes: number,
+): { stdout: BoundedStreamBuffer; stderr: BoundedStreamBuffer } {
+  const buffers = _createBoundedBuffers();
+  child.stdout?.on("data", (chunk: Buffer) => {
+    appendBoundedStreamChunk(buffers.stdout, chunk, maxOutputBytes);
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    appendBoundedStreamChunk(buffers.stderr, chunk, maxOutputBytes);
+  });
+  return buffers;
 }
 
 /** Runs `node --test --test-reporter=tap` in its own POSIX process group. */
 function _executeTapInSandbox(
-  workRoot: string,
-  timeoutMs: number,
+  options: Readonly<ExecuteTapInSandboxOptions>,
 ): Promise<GradeContainerResult> {
   return new Promise((resolvePromise) => {
     const child = spawn(process.execPath, [...TAP_TEST_ARGS], {
-      cwd: workRoot,
+      cwd: options.workRoot,
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
     let timedOut = false;
-    let tapOutput = "";
-    child.stdout.on("data", (chunk: Buffer) => {
-      tapOutput += chunk.toString("utf8");
-    });
-    child.stderr.resume();
+    const buffers = _attachBoundedTapStreams(child, options.maxOutputBytes);
     const timer = setTimeout(() => {
       timedOut = true;
       signalProcessGroup(child, "SIGKILL");
-    }, timeoutMs);
+    }, options.timeoutMs);
     timer.unref();
+    const settle = (
+      launcherStarted: boolean,
+      exitCode: number | null,
+    ): void => {
+      _settleTapSandboxResult({
+        child,
+        timer,
+        forceImmediateKill: !launcherStarted || timedOut,
+        cleanupTimeoutMs: options.cleanupTimeoutMs,
+        result: {
+          launcherStarted,
+          timedOut: launcherStarted && timedOut,
+          exitCode,
+          tapOutput: buffers.stdout.text,
+          outputTruncated: buffers.stdout.truncated || buffers.stderr.truncated,
+        },
+        resolvePromise,
+      });
+    };
     child.once("error", () => {
-      const result = {
-        launcherStarted: false,
-        timedOut: false,
-        exitCode: null,
-        tapOutput,
-      };
-      _settleTapSandboxResult(child, timer, true, result, resolvePromise);
+      settle(false, null);
     });
     child.once("close", (code) => {
-      const result = {
-        launcherStarted: true,
-        timedOut,
-        exitCode: code,
-        tapOutput,
-      };
-      _settleTapSandboxResult(child, timer, timedOut, result, resolvePromise);
+      settle(true, code);
     });
   });
 }
@@ -119,6 +170,8 @@ function _executeTapInSandbox(
 /** Creates a fake grading container runner backed by local `node --test`. */
 export function createTestContainerRunner(options?: {
   onInvoke?: (invocation: Readonly<GradeContainerInvocation>) => void;
+  maxOutputBytes?: number;
+  cleanupTimeoutMs?: number;
 }): GradeContainerRunner {
   return async (invocation): Promise<GradeContainerResult> => {
     options?.onInvoke?.(invocation);
@@ -143,7 +196,12 @@ export function createTestContainerRunner(options?: {
       await writeFile(join(workRoot, "test", "hidden.test.mjs"), hiddenBytes, {
         mode: 0o644,
       });
-      return await _executeTapInSandbox(workRoot, invocation.timeoutMs);
+      return await _executeTapInSandbox({
+        workRoot,
+        timeoutMs: invocation.timeoutMs,
+        maxOutputBytes: options?.maxOutputBytes ?? MAX_GRADING_STREAM_BYTES,
+        cleanupTimeoutMs: options?.cleanupTimeoutMs,
+      });
     } finally {
       await rm(stageRoot, { recursive: true, force: true });
     }

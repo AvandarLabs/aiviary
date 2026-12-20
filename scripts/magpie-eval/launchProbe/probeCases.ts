@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readdir, rm } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { createHostileFixture, writeFileEnsure } from "./hostileFixture.ts";
 import {
@@ -7,13 +8,60 @@ import {
   runSessionMatrixCases,
 } from "./probeSessionCases.ts";
 import type { ProbeLauncher } from "./probeSessionCases.ts";
-import type { HostileFixture, ProbeLaunchOptions } from "./probeTypes.ts";
+import type {
+  HostileFixture,
+  Probe,
+  ProbeLaunchOptions,
+} from "./probeTypes.ts";
+
+const PI_CLI_SUFFIX = join("dist", "bundle", "cli.js");
 
 type ExplicitInputFiles = {
   skillPath: string;
   templatePath: string;
   themePath: string;
 };
+
+/**
+ * Asserts wrapper-targeted signal delivery, expected per-driver termination
+ * evidence (RPC vs PTY), and clean isolation probe invariants.
+ *
+ * @param probe Probe report returned by `probeLaunch`.
+ * @param options Driver kind (`"rpc"` or `"pty"`) and expected POSIX signal.
+ */
+export function assertSignalledProbe(
+  probe: Readonly<Probe>,
+  options: Readonly<{ driver: "rpc" | "pty"; signal: NodeJS.Signals }>,
+): void {
+  assert.ok(probe.childArgv.length > 0, "expected signalled run to spawn");
+  assert.equal(
+    probe.signalDelivered,
+    true,
+    `expected wrapper-targeted ${options.signal} delivery before exit`,
+  );
+  const expectedCode = 128 + (osConstants.signals[options.signal] ?? 1);
+  if (options.driver === "pty") {
+    assert.equal(
+      probe.exitCode,
+      expectedCode,
+      `expected PTY exit ${expectedCode}, got ${String(probe.exitCode)}`,
+    );
+    assert.equal(
+      probe.signal,
+      null,
+      `expected PTY null signal, got ${String(probe.signal)}`,
+    );
+  } else {
+    const matchedRpc =
+      probe.exitCode === expectedCode || probe.signal === options.signal;
+    assert.equal(
+      matchedRpc,
+      true,
+      `expected RPC exit ${expectedCode} or signal ${options.signal}, got code=${String(probe.exitCode)} signal=${String(probe.signal)}`,
+    );
+  }
+  assertCleanProbe(probe, false);
+}
 
 /** Asserts no leftover `launch*` directory remains under `birdHome`. */
 async function _assertNoLaunchLeftover(birdHome: string): Promise<void> {
@@ -56,10 +104,9 @@ async function _runFailureAndSignalCases(
     signal: "SIGTERM",
     signalWhenChildReady: true,
     signalAfterMs: 150,
+    signalReadyChildSuffix: PI_CLI_SUFFIX,
   });
-  assert.ok(signalled.childArgv.length > 0, "expected signalled run to spawn");
-  assert.notEqual(signalled.exitCode, 0);
-  assertCleanProbe(signalled, false);
+  assertSignalledProbe(signalled, { driver: "rpc", signal: "SIGTERM" });
   await _assertNoLaunchLeftover(birdHome);
 }
 
@@ -76,10 +123,10 @@ async function _runLifecycleMatrixCases(
     signal: "SIGTERM",
     signalWhenChildReady: true,
     signalAfterMs: 300,
+    signalReadyChildSuffix: PI_CLI_SUFFIX,
     timeoutMs: 15000,
   });
-  assert.ok(tui.childArgv.length > 0, "expected PTY launch to spawn pi");
-  assertCleanProbe(tui, false);
+  assertSignalledProbe(tui, { driver: "pty", signal: "SIGTERM" });
   await _assertNoLaunchLeftover(birdHome);
   await _runFailureAndSignalCases(launch, base, birdHome);
 }

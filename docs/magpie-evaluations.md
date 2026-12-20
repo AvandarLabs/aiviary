@@ -136,14 +136,18 @@ constrain all model access to a single supervisor-owned local Ollama route:
   (`502`). Runs Task 9's `assertWire()` on the initial scored request and binds
   later turns (including compaction) to `inkling-2-mini-128k`, forwarding the
   exact original request bytes and streaming response bytes with backpressure.
-  When an upstream SSE response has already delivered its terminal
-  `data: [DONE]` sentinel downstream and the OpenAI SDK closes its response
-  socket before upstream HTTP EOF arrives, the relay does not misclassify that
-  completed turn as `interrupted`/`drained`, and a single sequential follow-up
-  request arriving during that post-`[DONE]` EOF window waits (bounded, waking
-  immediately on `cutDelivery()` with `503`) for the finishing upstream stream
-  to close before claiming the serial slot, while true concurrent requests
-  (before `[DONE]` or a second concurrent waiter) still receive `409`.
+  When an upstream SSE response has flushed its terminal `data: [DONE]`
+  sentinel downstream (matching OpenAI 7.59.0's exact un-trimmed `data:`
+  payload and LF/CR/split-CRLF line endings, confirmed by write callback or
+  `drain`, and never exempting explicit downstream write errors) and the OpenAI
+  SDK closes its response socket before upstream HTTP EOF arrives, the relay
+  does not misclassify that completed turn as `interrupted`/`drained`. A single
+  sequential follow-up request arriving during that post-`[DONE]` EOF window
+  waits via one removable wake callback (bounded, flushing `503` on
+  `cutDelivery()` while active stream sockets are cut immediately) for the
+  finishing upstream stream to close before claiming the serial slot, while
+  true concurrent requests (before `[DONE]` or a second concurrent waiter)
+  still receive `409`.
 - **Per-slot Unix socket and loopback bridge (`startLoopbackForwarder`):**
   Binds container loopback (`127.0.0.1:11434`) to a fresh, non-shared per-slot
   `0600` Unix socket reaching the supervisor relay. `cutDelivery()` immediately
@@ -337,15 +341,22 @@ host:
   `reward: 0`, `verifierStatus: "timeout"`, `score: 0`) from broken grader
   images, launcher failures, or zero/partial test collection (incomplete:
   `complete: false`, `outcome: "incomplete"`, `reward: null`, unscored).
-  Local child-spawning timeout helpers across `innerGrade`, `inner`,
-  `calibration`, and `launchProbe` spawn in detached POSIX process groups
-  (`scripts/magpie-eval/shared/processGroup.ts`) and reap the full process
-  group (`-pid`) on timeout or teardown so `--test-isolation=process` worker
-  subprocesses and descendant runners never leak to `ppid=1`. The preload probe
-  harness (`scripts/magpie-eval/launchProbe/`) also supports deterministic
-  child-ready signal gating (`signalWhenChildReady`) against the observer log
-  so signal-forwarding matrix tests wait for the spawned `pi` child to enter
-  the observer before sending `SIGTERM`.
+  The Docker grading client runs inside the caller's process group
+  (`detached: false`), records its container name to an outer-owned
+  `MAGPIE_INNER_GRADER_CONTAINERS_FILE` before launch, and awaits confirmed
+  `docker rm -f` plus `docker inspect` absence on timeout, `SIGTERM`/`SIGINT`,
+  or outer `smevals` cancellation (degrading to `incomplete`/`grader_failed` or
+  rejecting if removal cannot be confirmed). Detached local child-spawning
+  helpers across `inner`, `calibration`, `launchProbe`, and `innerGrade` tests
+  reap their POSIX process group (`-pid`) via
+  `scripts/magpie-eval/shared/processGroup.ts` using referenced poll timers, a
+  reserved post-`SIGKILL` confirmation window, and failure propagation whenever
+  a group survives cleanup. The preload probe harness
+  (`scripts/magpie-eval/launchProbe/`) gates `signalWhenChildReady`
+  incrementally on a dedicated child-ready log matched to the intended child
+  script, records wrapper-targeted `signalDelivered` proof for both RPC and PTY
+  drivers, verifies per-driver termination evidence, and settles launch
+  timeouts only after child close and process-group exit confirmation finish.
 - **Native smevals grader (`default.yaml`, `check.mjs`):** Declares
   `name: default`, one required check `./check.mjs`, and
   `scoring.pass_threshold: 1.0`. The no-argument executable wrapper imports

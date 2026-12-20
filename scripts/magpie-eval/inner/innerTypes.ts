@@ -40,6 +40,10 @@ export const CONTROL_RUNS_ENV = "MAGPIE_INNER_RUNS_DIR" as const;
 /** Environment variable holding the digest-pinned inner grader image. */
 export const GRADER_IMAGE_ENV = "MAGPIE_INNER_GRADER_IMAGE" as const;
 
+/** Environment variable holding the outer-owned grader containers file. */
+export const GRADER_CONTAINERS_FILE_ENV =
+  "MAGPIE_INNER_GRADER_CONTAINERS_FILE" as const;
+
 /** Environment variable holding the staged Node binary directory. */
 export const STAGED_NODE_ENV = "MAGPIE_STAGED_NODE" as const;
 
@@ -56,6 +60,8 @@ export type NativeProcessInvocation = {
   cwd: string;
   env: Record<string, string>;
   signal?: AbortSignal;
+  cleanupGraceMs?: number;
+  cleanupKillConfirmMs?: number;
 };
 
 /** Result of executing one native `uvx smevals` command. */
@@ -98,6 +104,7 @@ export type BuildSmevalsToolEnvOptions = {
   controlToken?: string;
   runsDir?: string;
   graderImageDigest?: string;
+  graderContainersFile?: string;
   stagedNode?: string;
 };
 
