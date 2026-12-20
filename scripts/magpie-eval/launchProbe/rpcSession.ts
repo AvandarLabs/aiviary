@@ -1,7 +1,14 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { RPC_RESPONSE_SCHEMA } from "./probeSchemas.ts";
+import { readFile } from "node:fs/promises";
+import {
+  ensureProcessGroupExited,
+  signalProcessGroup,
+} from "../shared/processGroup.ts";
+import { READY_EVENT_SCHEMA, RPC_RESPONSE_SCHEMA } from "./probeSchemas.ts";
 import type { RunChildOptions, RunChildResult } from "./probeTypes.ts";
+
+const CHILD_READY_POLL_MS = 25;
 
 /** Inline Python PTY driver used to exercise interactive TUI launches. */
 export const PTY_DRIVER = `
@@ -153,10 +160,73 @@ function _configurePlainStdin(
   }
   if (
     options.closeStdinImmediately !== false &&
-    options.signalAfterMs === undefined
+    options.signalAfterMs === undefined &&
+    options.signalWhenChildReady !== true
   ) {
     child.stdin.end();
   }
+}
+
+/** Returns true when `logText` contains a `child` observer `ready` record. */
+function _hasChildReadyEvent(logText: string): boolean {
+  return logText.split("\n").some((rawLine) => {
+    const line = rawLine.trim();
+    if (line === "") {
+      return false;
+    }
+    try {
+      const checked = READY_EVENT_SCHEMA.safeParse(JSON.parse(line));
+      return checked.success && checked.data.role === "child";
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Triggers `child.kill(signal)` once the child observer logs `ready`. */
+function _scheduleChildReadySignal(
+  child: ChildProcess,
+  logPath: string,
+  signal: NodeJS.Signals,
+  delayAfterReadyMs: number,
+): () => void {
+  let stopped = false;
+  let polling = false;
+  let delayTimer: ReturnType<typeof setTimeout> | undefined;
+  const sendSignal = (): void => {
+    if (!stopped) {
+      child.kill(signal);
+    }
+  };
+  const pollTimer = setInterval(() => {
+    if (stopped || polling) {
+      return;
+    }
+    polling = true;
+    void readFile(logPath, "utf8")
+      .then((text) => {
+        if (stopped || !_hasChildReadyEvent(text)) {
+          return;
+        }
+        clearInterval(pollTimer);
+        if (delayAfterReadyMs > 0) {
+          delayTimer = setTimeout(sendSignal, delayAfterReadyMs);
+          delayTimer.unref();
+          return;
+        }
+        sendSignal();
+      })
+      .catch(() => {})
+      .finally(() => {
+        polling = false;
+      });
+  }, CHILD_READY_POLL_MS);
+  pollTimer.unref();
+  return () => {
+    stopped = true;
+    clearInterval(pollTimer);
+    clearTimeout(delayTimer);
+  };
 }
 
 /** Attaches signal and timeout timers to an observed child process. */
@@ -166,20 +236,31 @@ function _attachChildTimers(
   onCleanup: () => void,
   onTimeout: (error: Error) => void,
 ): () => void {
-  const signalTimer =
-    options.signalAfterMs !== undefined
-      ? setTimeout(() => {
-          child.kill(options.signal ?? "SIGTERM");
-        }, options.signalAfterMs)
-      : undefined;
+  const signal = options.signal ?? "SIGTERM";
+  let cancelSignalTrigger: () => void = () => {};
+  if (options.signalWhenChildReady === true && options.logPath !== undefined) {
+    cancelSignalTrigger = _scheduleChildReadySignal(
+      child,
+      options.logPath,
+      signal,
+      options.signalAfterMs ?? 0,
+    );
+  } else if (options.signalAfterMs !== undefined) {
+    const signalTimer = setTimeout(() => {
+      child.kill(signal);
+    }, options.signalAfterMs);
+    cancelSignalTrigger = () => {
+      clearTimeout(signalTimer);
+    };
+  }
   const cleanup = (): void => {
-    clearTimeout(signalTimer);
+    cancelSignalTrigger();
     clearTimeout(timeoutTimer);
     onCleanup();
   };
   const timeoutTimer = setTimeout(() => {
     cleanup();
-    child.kill("SIGKILL");
+    signalProcessGroup(child, "SIGKILL");
     onTimeout(new Error(`probeLaunch timed out after ${options.timeoutMs}ms`));
   }, options.timeoutMs);
   return cleanup;
@@ -221,6 +302,7 @@ export function runObservedChild(
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],
       shell: false,
+      detached: process.platform !== "win32",
     });
     const output = { stdout: "", stderr: "" };
     const rpcResponses: Array<Record<string, unknown>> = [];
@@ -235,16 +317,16 @@ export function runObservedChild(
     );
     child.on("error", (error) => {
       cleanup();
-      reject(error);
+      void ensureProcessGroupExited(child, { forceImmediateKill: true }).then(
+        () => {
+          reject(error);
+        },
+      );
     });
     child.on("close", (exitCode, signal) => {
       cleanup();
-      resolvePromise({
-        exitCode,
-        signal,
-        stdout: output.stdout,
-        stderr: output.stderr,
-        rpcResponses,
+      void ensureProcessGroupExited(child).then(() => {
+        resolvePromise({ exitCode, signal, ...output, rpcResponses });
       });
     });
   });

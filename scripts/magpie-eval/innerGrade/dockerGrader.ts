@@ -6,6 +6,10 @@ import { promisify } from "node:util";
 import { stagePublicFixture } from "../fixtures/fixtures.ts";
 import { readRegularNoFollow } from "../shared/fsNoFollow.ts";
 import {
+  ensureProcessGroupExited,
+  signalProcessGroup,
+} from "../shared/processGroup.ts";
+import {
   createDockerMountTempDir,
   WORKER_UID_GID,
 } from "../supervisor/docker.ts";
@@ -158,6 +162,30 @@ function _attachGradingStreams(
   });
 }
 
+/** Reaps the grading process group before resolving a container result. */
+function _settleGradingChild(
+  child: ReturnType<typeof spawn>,
+  timer: NodeJS.Timeout,
+  forceImmediateKill: boolean,
+  result: Readonly<GradeContainerResult>,
+  resolvePromise: (value: GradeContainerResult) => void,
+): void {
+  clearTimeout(timer);
+  void ensureProcessGroupExited(child, { forceImmediateKill }).then(() => {
+    resolvePromise({ ...result });
+  });
+}
+
+/** Creates initial empty stream and timeout state for a grading child. */
+function _createGradingStreamState(): GradingStreamState {
+  return {
+    timedOut: false,
+    launcherStarted: false,
+    stdout: { text: "", bytes: 0, truncated: false },
+    stderr: { text: "", bytes: 0, truncated: false },
+  };
+}
+
 /** Spawns the fresh offline Docker grading container under one timer. */
 function _spawnGradingDocker(
   argv: readonly string[],
@@ -165,39 +193,35 @@ function _spawnGradingDocker(
   timeoutMs: number,
 ): Promise<GradeContainerResult> {
   return new Promise((resolvePromise) => {
-    const state: GradingStreamState = {
-      timedOut: false,
-      launcherStarted: false,
-      stdout: { text: "", bytes: 0, truncated: false },
-      stderr: { text: "", bytes: 0, truncated: false },
-    };
+    const state = _createGradingStreamState();
     const child = spawn("docker", [...argv], {
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
     _attachGradingStreams(child, state);
     const timer = setTimeout(() => {
       state.timedOut = true;
       void execFileAsync("docker", ["rm", "-f", containerName]).catch(() => {});
-      child.kill("SIGKILL");
+      signalProcessGroup(child, "SIGKILL");
     }, timeoutMs);
     timer.unref();
+    const failedResult: GradeContainerResult = {
+      launcherStarted: false,
+      timedOut: false,
+      exitCode: null,
+      tapOutput: "",
+    };
     child.once("error", () => {
-      clearTimeout(timer);
-      resolvePromise({
-        launcherStarted: false,
-        timedOut: false,
-        exitCode: null,
-        tapOutput: "",
-      });
+      _settleGradingChild(child, timer, true, failedResult, resolvePromise);
     });
     child.once("close", (code) => {
-      clearTimeout(timer);
-      resolvePromise({
+      const result: GradeContainerResult = {
         launcherStarted: state.launcherStarted,
         timedOut: state.timedOut,
         exitCode: code,
         tapOutput: state.stdout.text,
-      });
+      };
+      _settleGradingChild(child, timer, state.timedOut, result, resolvePromise);
     });
   });
 }

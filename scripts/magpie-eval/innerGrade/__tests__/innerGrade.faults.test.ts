@@ -3,6 +3,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   realpath,
   rm,
   writeFile,
@@ -11,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { GRADE_SCHEMA } from "../../evidence/schemas.ts";
+import { getErrorCode } from "../../shared/fsNoFollow.ts";
 import {
   DEFAULT_GRADING_CEILING_MS,
   formatCheckerResult,
@@ -25,17 +27,54 @@ import {
   stageMutableTree,
 } from "./testHelpers.ts";
 
-async function _prepareHangingSnapshot(tempRoot: string): Promise<string> {
+/** Returns true iff `pid` still exists according to POSIX signal 0. */
+function _isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return getErrorCode(error) !== "ESRCH";
+  }
+}
+
+/** Reads unique valid worker PIDs logged by a hanging test submission. */
+async function _readRecordedWorkerPids(pidFile: string): Promise<number[]> {
+  const raw = await readFile(pidFile, "utf8").catch(() => {
+    return "";
+  });
+  const unique = new Set<number>();
+  for (const line of raw.split("\n")) {
+    const parsed = Number.parseInt(line.trim(), 10);
+    if (Number.isInteger(parsed) && parsed > 1) {
+      unique.add(parsed);
+    }
+  }
+  return [...unique];
+}
+
+async function _prepareHangingSnapshot(
+  tempRoot: string,
+  pidLogFile?: string,
+): Promise<string> {
   const id = "csv-quoted-fields" as const;
   const hangContainer = join(tempRoot, "ctr-hang");
   const hangRun = join(tempRoot, "run-hang");
   await mkdir(hangRun, { mode: 0o700 });
   await stageMutableTree(id, hangContainer);
-  await writeFile(
-    join(hangContainer, "src", "csv.js"),
-    "export function parseRecord() { while (true) {} }\n",
-    { mode: 0o644 },
-  );
+  const submissionSource =
+    pidLogFile === undefined
+      ? "export function parseRecord() { while (true) {} }\n"
+      : [
+          'import { appendFileSync } from "node:fs";',
+          "export function parseRecord() {",
+          `  appendFileSync(${JSON.stringify(pidLogFile)}, \`\${process.pid}\\n\`);`,
+          "  while (true) {}",
+          "}",
+          "",
+        ].join("\n");
+  await writeFile(join(hangContainer, "src", "csv.js"), submissionSource, {
+    mode: 0o644,
+  });
   await chmod(join(hangContainer, "src", "csv.js"), 0o644);
   const map = new Map([["ctr-hang", hangContainer]]);
   await snapshotFixture({
@@ -49,13 +88,15 @@ async function _prepareHangingSnapshot(tempRoot: string): Promise<string> {
 }
 
 describe("innerGrade fault classification", () => {
-  it("treats hanging submission timeout as a measured task loss", async () => {
+  it("treats hanging submission timeout as a measured task loss without leaking child workers", async () => {
     expect(DEFAULT_GRADING_CEILING_MS).toBe(60_000);
     const tempRoot = await realpath(
       await mkdtemp(join(tmpdir(), "inner-grade-hang-")),
     );
+    const pidLogFile = join(tempRoot, "worker-pids.txt");
+    let recordedPids: number[] = [];
     try {
-      const hangRun = await _prepareHangingSnapshot(tempRoot);
+      const hangRun = await _prepareHangingSnapshot(tempRoot, pidLogFile);
       const submissionStat = await lstat(
         join(hangRun, ".magpie-snapshot", "submission.bin"),
       );
@@ -69,6 +110,12 @@ describe("innerGrade fault classification", () => {
         timeoutMs: 1_000,
         repoRoot: REPO_ROOT,
       });
+      recordedPids = await _readRecordedWorkerPids(pidLogFile);
+      const leakedPids = recordedPids.filter((pid) => {
+        return _isPidAlive(pid);
+      });
+      expect(recordedPids.length).toBeGreaterThanOrEqual(1);
+      expect(leakedPids).toEqual([]);
       expect(GRADE_SCHEMA.safeParse(hangGrade).success).toBe(true);
       expect(hangGrade.complete).toBe(true);
       expect(hangGrade.timedPass).toBe(false);
@@ -80,6 +127,13 @@ describe("innerGrade fault classification", () => {
       expect(hangChecker.exitCode).toBe(1);
       expect(hangChecker.payload.score).toBe(0);
     } finally {
+      for (const pid of recordedPids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited cleanly.
+        }
+      }
       await rm(tempRoot, { recursive: true, force: true });
     }
   });

@@ -83,6 +83,7 @@ export type ActiveChatState = {
   upstreamReq: ClientRequest;
   upstreamRes: IncomingMessage | undefined;
   donePromise: Promise<void>;
+  doneSentinelDelivered: boolean;
   onCut: () => void;
   onDrainTimeout: () => void;
 };
@@ -97,6 +98,8 @@ export type RelayState = {
   clientSockets: Set<Socket>;
   activeChat: ActiveChatState | undefined;
   chatClaimed: boolean;
+  awaitingPostDoneDrain: boolean;
+  onDeliveryCutListeners: Set<() => void>;
   completedChatCount: number;
   nextRequestOrdinal: number;
   deliveryCut: boolean;

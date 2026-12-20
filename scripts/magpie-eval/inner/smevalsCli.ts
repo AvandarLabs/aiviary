@@ -7,6 +7,10 @@ import {
   pathExistsNoFollow,
 } from "../shared/fsNoFollow.ts";
 import {
+  ensureProcessGroupExited,
+  signalProcessGroup,
+} from "../shared/processGroup.ts";
+import {
   buildDefaultHostToolPath,
   getDockerHostFromEnv,
   getUvPythonInstallDirFromEnv,
@@ -194,15 +198,15 @@ function _bindNativeChildTimers(
 ): () => void {
   let abortKillTimer: NodeJS.Timeout | undefined;
   const onAbort = (): void => {
-    child.kill("SIGTERM");
+    signalProcessGroup(child, "SIGTERM");
     abortKillTimer = setTimeout(() => {
-      child.kill("SIGKILL");
+      signalProcessGroup(child, "SIGKILL");
     }, ABORT_KILL_GRACE_MS);
     abortKillTimer.unref();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   const timer = setTimeout(() => {
-    child.kill("SIGKILL");
+    signalProcessGroup(child, "SIGKILL");
   }, DEFAULT_CLI_TIMEOUT_MS);
   timer.unref();
   return () => {
@@ -228,6 +232,7 @@ export function spawnNativeProcess(
       cwd: invocation.cwd,
       env: invocation.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
     const cleanup = _bindNativeChildTimers(child, invocation.signal);
     child.stdout.on("data", (chunk: Buffer) => {
@@ -238,11 +243,19 @@ export function spawnNativeProcess(
     });
     child.once("error", (error) => {
       cleanup();
-      reject(error);
+      void ensureProcessGroupExited(child, { forceImmediateKill: true }).then(
+        () => {
+          reject(error);
+        },
+      );
     });
     child.once("close", (code) => {
       cleanup();
-      resolvePromise({ exitCode: code, stdout, stderr });
+      void ensureProcessGroupExited(child, {
+        graceMs: ABORT_KILL_GRACE_MS,
+      }).then(() => {
+        resolvePromise({ exitCode: code, stdout, stderr });
+      });
     });
   });
 }

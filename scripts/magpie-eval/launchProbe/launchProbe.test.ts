@@ -241,4 +241,56 @@ describe("launchProbe", () => {
     };
     expect(captured).toEqual({ key: "OPTOUT_KEY_123", offline: "1" });
   }, 120000);
+
+  it("gates signal delivery on child observer readiness even with slow wrapper startup", async () => {
+    const root = await _makeTempDir("signal-gate-probe-");
+    const childEntry = join(root, "child.mjs");
+    const wrapperEntry = join(root, "wrapper.mjs");
+    const cleanupMarker = join(root, "cleanup-pending.txt");
+    await writeFile(
+      childEntry,
+      [
+        'process.on("SIGTERM", () => { process.exit(143); });',
+        "setInterval(() => {}, 1000);",
+      ].join("\n"),
+    );
+    await writeFile(
+      wrapperEntry,
+      [
+        'import { spawn } from "node:child_process";',
+        'import { unlinkSync, writeFileSync } from "node:fs";',
+        `const marker = ${JSON.stringify(cleanupMarker)};`,
+        'writeFileSync(marker, "active");',
+        "let child;",
+        'process.on("SIGTERM", () => {',
+        '  if (child && child.exitCode === null) { child.kill("SIGTERM"); }',
+        "  else { unlinkSync(marker); process.exit(143); }",
+        "});",
+        "await new Promise((resolveWait) => setTimeout(resolveWait, 450));",
+        `child = spawn(process.execPath, [${JSON.stringify(childEntry)}], { stdio: "inherit" });`,
+        'child.on("close", (code, signal) => {',
+        "  try { unlinkSync(marker); } catch {}",
+        '  process.exit(code ?? (signal === "SIGTERM" ? 143 : 1));',
+        "});",
+      ].join("\n"),
+    );
+    const probe = await probeLaunch({
+      entry: wrapperEntry,
+      args: [],
+      cwd: root,
+      env: { PATH: process.env["PATH"], HOME: root },
+      fakeOllama: false,
+      signal: "SIGTERM",
+      signalWhenChildReady: true,
+      signalAfterMs: 50,
+      timeoutMs: 10000,
+    });
+    expect(
+      probe.spawns.some((event) => {
+        return event.role === "wrapper" && event.args[0] === childEntry;
+      }),
+    ).toBe(true);
+    expect(probe.exitCode).toBe(143);
+    await expect(readFile(cleanupMarker, "utf8")).rejects.toThrow();
+  }, 20000);
 });

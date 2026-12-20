@@ -54,7 +54,8 @@ async function _runFailureAndSignalCases(
     ...base,
     args: ["--mode", "rpc", "--no-session"],
     signal: "SIGTERM",
-    signalAfterMs: 1500,
+    signalWhenChildReady: true,
+    signalAfterMs: 150,
   });
   assert.ok(signalled.childArgv.length > 0, "expected signalled run to spawn");
   assert.notEqual(signalled.exitCode, 0);
@@ -73,7 +74,8 @@ async function _runLifecycleMatrixCases(
     args: ["--no-session"],
     pty: true,
     signal: "SIGTERM",
-    signalAfterMs: 3000,
+    signalWhenChildReady: true,
+    signalAfterMs: 300,
     timeoutMs: 15000,
   });
   assert.ok(tui.childArgv.length > 0, "expected PTY launch to spawn pi");

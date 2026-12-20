@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { buildSterileArmEnv, EVAL_PATH } from "../barePi/barePi.ts";
+import {
+  ensureProcessGroupExited,
+  signalProcessGroup,
+} from "../shared/processGroup.ts";
 import { KILL_GRACE_MS } from "./l2ControlTypes.ts";
 import type {
   ArmControlProcessSpecOptions,
@@ -137,11 +141,11 @@ function _buildArmControlProcessSpec(
   return { argv: [...importArgs, entry, ...armArgs], env };
 }
 
-/** Terminates a child via `SIGTERM`, escalating to `SIGKILL` after grace. */
+/** Terminates a child via `SIGTERM`, escalating to group `SIGKILL` after grace. */
 function _terminateControlChild(child: ChildProcess): NodeJS.Timeout {
-  child.kill("SIGTERM");
+  signalProcessGroup(child, "SIGTERM");
   const escalation = setTimeout(() => {
-    child.kill("SIGKILL");
+    signalProcessGroup(child, "SIGKILL");
   }, KILL_GRACE_MS);
   escalation.unref();
   return escalation;
@@ -211,18 +215,26 @@ function _collectControlChildResult(
     child.stderr?.resume();
     child.once("error", (error) => {
       guard.clearTimers();
-      reject(error);
+      void ensureProcessGroupExited(child, { forceImmediateKill: true }).then(
+        () => {
+          reject(error);
+        },
+      );
     });
     child.stdin?.on("error", () => {});
     child.stdin?.end(Buffer.from(options.prompt, "utf8"));
     child.once("close", (code, signal) => {
       guard.clearTimers();
-      resolvePromise({
-        exitCode: code,
-        signal,
-        timedOut: guard.didTimeout(),
-        stdoutExceeded,
-        stdoutLines: Buffer.concat(chunks).toString("utf8").split("\n"),
+      void ensureProcessGroupExited(child, {
+        graceMs: KILL_GRACE_MS,
+      }).then(() => {
+        resolvePromise({
+          exitCode: code,
+          signal,
+          timedOut: guard.didTimeout(),
+          stdoutExceeded,
+          stdoutLines: Buffer.concat(chunks).toString("utf8").split("\n"),
+        });
       });
     });
   });
@@ -237,6 +249,7 @@ export function spawnArmControlChild(
     cwd: options.cwd,
     env: { ...env },
     stdio: ["pipe", "pipe", "pipe"],
+    detached: process.platform !== "win32",
   });
   return _collectControlChildResult(child, {
     prompt: options.prompt,

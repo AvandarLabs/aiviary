@@ -61,6 +61,7 @@ export type ProbeLaunchOptions = {
   pty?: boolean;
   signal?: NodeJS.Signals;
   signalAfterMs?: number;
+  signalWhenChildReady?: boolean;
   protectedRoots?: readonly string[];
   birdHome?: string;
   home?: string;
@@ -150,6 +151,8 @@ export type RunChildOptions = {
   closeStdinImmediately?: boolean;
   signal?: NodeJS.Signals;
   signalAfterMs?: number;
+  signalWhenChildReady?: boolean;
+  logPath?: string;
   timeoutMs: number;
 };
 

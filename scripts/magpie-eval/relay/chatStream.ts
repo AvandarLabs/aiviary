@@ -11,6 +11,9 @@ import { parseStrictUniqueJson } from "./strictJson.ts";
 import { readBoundedRequestBody, sendJsonError } from "./upstream.ts";
 
 const MAX_CHAT_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_SSE_LINE_SCAN_CHARS = 64;
+const POST_DONE_WAIT_CAP_MS = 5_000;
+const DEFAULT_DRAIN_WAIT_MS = 600_000;
 
 type AttachUpstreamHandlersOptions = {
   state: RelayState;
@@ -24,8 +27,95 @@ type AttachUpstreamHandlersOptions = {
 };
 
 type AttachUpstreamStreamOptions = AttachUpstreamHandlersOptions & {
-  requestOrdinal: number;
+  chat: ActiveChatState;
 };
+
+type DoneSentinelTracker = {
+  feed: (chunk: Uint8Array) => boolean;
+};
+
+/** Processes one completed SSE line for bounded `[DONE]` detection. */
+function _consumeSseSentinelLine(
+  scan: {
+    sawDone: boolean;
+    currentLine: string;
+    currentLineTooLong: boolean;
+    eventDataMatchesDone: boolean;
+    eventHasOtherData: boolean;
+  },
+  rawLine: string,
+): void {
+  const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+  if (!scan.currentLineTooLong && line === "") {
+    if (scan.eventDataMatchesDone && !scan.eventHasOtherData) {
+      scan.sawDone = true;
+    }
+    scan.eventDataMatchesDone = false;
+    scan.eventHasOtherData = false;
+    return;
+  }
+  const effectiveLine = scan.currentLineTooLong ? scan.currentLine : line;
+  if (effectiveLine.startsWith("data:")) {
+    const rest = effectiveLine.slice(5);
+    const payload = rest.startsWith(" ") ? rest.slice(1) : rest;
+    if (
+      !scan.currentLineTooLong &&
+      !scan.eventDataMatchesDone &&
+      !scan.eventHasOtherData &&
+      payload.trim() === "[DONE]"
+    ) {
+      scan.eventDataMatchesDone = true;
+    } else {
+      scan.eventHasOtherData = true;
+    }
+  }
+}
+
+/** Creates an O(1)-memory SSE tracker detecting terminal `data: [DONE]`. */
+function _createDoneSentinelTracker(): DoneSentinelTracker {
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const scan = {
+    sawDone: false,
+    currentLine: "",
+    currentLineTooLong: false,
+    eventDataMatchesDone: false,
+    eventHasOtherData: false,
+  };
+  const appendSegment = (segment: string): void => {
+    if (scan.currentLineTooLong || segment.length === 0) {
+      return;
+    }
+    const combined = scan.currentLine + segment;
+    if (combined.length > MAX_SSE_LINE_SCAN_CHARS) {
+      scan.currentLine = combined.slice(0, 8);
+      scan.currentLineTooLong = true;
+      return;
+    }
+    scan.currentLine = combined;
+  };
+  return {
+    feed: (chunk) => {
+      if (scan.sawDone) {
+        return true;
+      }
+      const text = decoder.decode(chunk, { stream: true });
+      let cursor = 0;
+      while (cursor < text.length && !scan.sawDone) {
+        const newlineIndex = text.indexOf("\n", cursor);
+        if (newlineIndex === -1) {
+          appendSegment(text.slice(cursor));
+          break;
+        }
+        appendSegment(text.slice(cursor, newlineIndex));
+        _consumeSseSentinelLine(scan, scan.currentLine);
+        scan.currentLine = "";
+        scan.currentLineTooLong = false;
+        cursor = newlineIndex + 1;
+      }
+      return scan.sawDone;
+    },
+  };
+}
 
 type CreateActiveChatOptions = {
   requestOrdinal: number;
@@ -97,22 +187,27 @@ function _attachUpstreamEndHandlers(
 function _attachUpstreamStream(
   options: Readonly<AttachUpstreamStreamOptions>,
 ): void {
-  const {
-    state,
-    requestOrdinal,
-    upstreamRes,
-    response,
-    isDownstreamOpen,
-    onDrain,
-  } = options;
+  const { state, chat, upstreamRes, response, isDownstreamOpen, onDrain } =
+    options;
+  const doneTracker = _createDoneSentinelTracker();
   upstreamRes.on("data", (chunk: Buffer) => {
     const delivered =
       isDownstreamOpen() && !state.deliveryCut && !response.destroyed;
     state.options.observe(chunk);
-    state.options.onRequestBytes?.({ requestOrdinal, chunk, delivered });
-    if (delivered && !response.write(chunk)) {
-      upstreamRes.pause();
-      response.once("drain", onDrain);
+    state.options.onRequestBytes?.({
+      requestOrdinal: chat.requestOrdinal,
+      chunk,
+      delivered,
+    });
+    if (delivered) {
+      const wroteImmediately = response.write(chunk);
+      if (!response.destroyed && doneTracker.feed(chunk)) {
+        chat.doneSentinelDelivered = true;
+      }
+      if (!wroteImmediately) {
+        upstreamRes.pause();
+        response.once("drain", onDrain);
+      }
     }
   });
   _attachUpstreamEndHandlers(options);
@@ -135,17 +230,19 @@ function _rejectUpstreamRedirect(
   });
 }
 
+type DownstreamLifecycle = {
+  onDrain: () => void;
+  isDownstreamOpen: () => boolean;
+  wasInterrupted: () => boolean;
+};
+
 /** Binds downstream close/error/cut listeners and backpressure helpers. */
 function _bindDownstreamLifecycle(
   state: RelayState,
   upstreamRes: IncomingMessage,
   response: ServerResponse,
   chat: ActiveChatState,
-): {
-  onDrain: () => void;
-  isDownstreamOpen: () => boolean;
-  wasInterrupted: () => boolean;
-} {
+): DownstreamLifecycle {
   let downstreamOpen = !state.deliveryCut && !response.destroyed;
   let interrupted = state.deliveryCut || response.destroyed;
   const onDrain = (): void => {
@@ -153,26 +250,29 @@ function _bindDownstreamLifecycle(
       upstreamRes.resume();
     }
   };
-  const detachDownstream = (): void => {
-    if (!response.writableEnded) {
-      interrupted = true;
-    }
+  const detach = (markInterrupted: boolean): void => {
+    interrupted = interrupted || markInterrupted;
     downstreamOpen = false;
     response.off("drain", onDrain);
-    if (!upstreamRes.destroyed) {
-      upstreamRes.resume();
-    }
+    onDrain();
   };
-  chat.onCut = detachDownstream;
-  response.once("close", detachDownstream);
-  response.once("error", detachDownstream);
+  const onClientClose = (): void => {
+    detach(!response.writableEnded && !chat.doneSentinelDelivered);
+  };
+  chat.onCut = () => {
+    const cutBeforeClientFinished =
+      downstreamOpen || !chat.doneSentinelDelivered;
+    detach(!response.writableEnded && cutBeforeClientFinished);
+  };
+  response.once("close", onClientClose);
+  response.once("error", onClientClose);
   return {
     onDrain,
     isDownstreamOpen: () => {
       return downstreamOpen;
     },
     wasInterrupted: () => {
-      return interrupted || state.deliveryCut;
+      return interrupted;
     },
   };
 }
@@ -201,7 +301,7 @@ function _pipeChatResponse(
   }
   _attachUpstreamStream({
     state,
-    requestOrdinal: chat.requestOrdinal,
+    chat,
     statusCode: status,
     upstreamRes,
     response,
@@ -266,6 +366,7 @@ function _createActiveChatState(
     upstreamReq: options.upstreamReq,
     upstreamRes: undefined,
     donePromise: options.donePromise,
+    doneSentinelDelivered: false,
     onCut: () => {},
     onDrainTimeout: () => {
       options.finish({
@@ -356,17 +457,100 @@ function _acceptChatRequest(state: RelayState, rawBody: Buffer): number {
   return requestOrdinal;
 }
 
+/** Awaits a finishing post-`[DONE]` upstream EOF, aborting on cut or close. */
+async function _awaitFinishingChat(
+  state: RelayState,
+  activeDonePromise: Promise<void>,
+  response: ServerResponse,
+): Promise<void> {
+  const waitMs = Math.min(
+    state.options.drainTimeoutMs ?? DEFAULT_DRAIN_WAIT_MS,
+    POST_DONE_WAIT_CAP_MS,
+  );
+  let timer: NodeJS.Timeout | undefined;
+  let onCut: (() => void) | undefined;
+  let onClose: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolveWait) => {
+      const finishWait = (): void => {
+        resolveWait();
+      };
+      onCut = finishWait;
+      onClose = finishWait;
+      state.onDeliveryCutListeners.add(finishWait);
+      response.once("close", finishWait);
+      timer = setTimeout(finishWait, waitMs);
+      timer.unref();
+      void activeDonePromise.finally(finishWait);
+    });
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (onCut !== undefined) {
+      state.onDeliveryCutListeners.delete(onCut);
+    }
+    if (onClose !== undefined) {
+      response.off("close", onClose);
+    }
+  }
+}
+
+/** Claims the serial chat slot, waiting only for a post-`[DONE]` EOF drain. */
+async function _claimSerialChatSlot(
+  state: RelayState,
+  response: ServerResponse,
+): Promise<boolean> {
+  if (
+    !state.awaitingPostDoneDrain &&
+    !state.chatClaimed &&
+    state.activeChat === undefined
+  ) {
+    state.chatClaimed = true;
+    return true;
+  }
+  const active = state.activeChat;
+  if (
+    state.awaitingPostDoneDrain ||
+    active === undefined ||
+    !active.doneSentinelDelivered ||
+    state.deliveryCut ||
+    state.closed
+  ) {
+    sendJsonError(response, 409, "parallel_generation_denied");
+    return false;
+  }
+  state.awaitingPostDoneDrain = true;
+  try {
+    await _awaitFinishingChat(state, active.donePromise, response);
+    if (state.deliveryCut || state.closed) {
+      sendJsonError(response, 503, "relay_cut");
+      return false;
+    }
+    if (response.destroyed) {
+      return false;
+    }
+    if (state.chatClaimed || state.activeChat !== undefined) {
+      sendJsonError(response, 409, "parallel_generation_denied");
+      return false;
+    }
+    state.chatClaimed = true;
+    return true;
+  } finally {
+    state.awaitingPostDoneDrain = false;
+  }
+}
+
 /** Validates and dispatches `POST /v1/chat/completions` serially. */
 export async function handleChatRequest(
   state: RelayState,
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
-  if (state.chatClaimed || state.activeChat !== undefined) {
-    sendJsonError(response, 409, "parallel_generation_denied");
+  const claimed = await _claimSerialChatSlot(state, response);
+  if (!claimed) {
     return;
   }
-  state.chatClaimed = true;
   let forwarded = false;
   try {
     let rawBody: Buffer;

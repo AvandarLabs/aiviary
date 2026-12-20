@@ -152,6 +152,7 @@ async function _buildSessionPaths(
 function _buildChildInvocation(
   options: Readonly<ProbeLaunchOptions>,
   observeHref: string,
+  logPath: string,
 ) {
   const nodeArgs = ["--import", observeHref, options.entry, ...options.args];
   return {
@@ -167,6 +168,8 @@ function _buildChildInvocation(
     closeStdinImmediately: options.closeStdinImmediately,
     signal: options.signal,
     signalAfterMs: options.signalAfterMs,
+    signalWhenChildReady: options.signalWhenChildReady,
+    logPath,
     timeoutMs: options.timeoutMs ?? 25000,
   };
 }
@@ -198,7 +201,7 @@ async function _executeProbeRun(
   ]);
   const observeHref = _buildObserveHref({ logPath, fakePort, watchPrefixes });
   const runResult = await runObservedChild(
-    _buildChildInvocation(options, observeHref),
+    _buildChildInvocation(options, observeHref, logPath),
   );
   const after = await snapshotAllProtectedRoots(
     protectedRoots,

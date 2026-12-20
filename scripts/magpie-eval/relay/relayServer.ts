@@ -197,6 +197,11 @@ function _cutRelayDelivery(state: RelayState): void {
   }
   state.deliveryCut = true;
   state.activeChat?.onCut();
+  const cutListeners = [...state.onDeliveryCutListeners];
+  state.onDeliveryCutListeners.clear();
+  cutListeners.forEach((notifyCut) => {
+    notifyCut();
+  });
   state.clientSockets.forEach((socket) => {
     if (!socket.destroyed) {
       socket.destroy();
@@ -249,6 +254,8 @@ function _createInitialRelayState(
     clientSockets: new Set<Socket>(),
     activeChat: undefined,
     chatClaimed: false,
+    awaitingPostDoneDrain: false,
+    onDeliveryCutListeners: new Set<() => void>(),
     completedChatCount: 0,
     nextRequestOrdinal: 0,
     deliveryCut: false,

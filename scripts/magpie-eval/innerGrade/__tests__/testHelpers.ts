@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   chmod,
   mkdtemp,
@@ -15,6 +15,10 @@ import {
   loadFixture,
   stagePublicFixture,
 } from "../../fixtures/fixtures.ts";
+import {
+  ensureProcessGroupExited,
+  signalProcessGroup,
+} from "../../shared/processGroup.ts";
 import { inspectLocalDirectoryTree } from "../innerGrade.ts";
 import type {
   GradeContainerInvocation,
@@ -48,59 +52,68 @@ export const GRADER_YAML_PATH = join(
   "default.yaml",
 );
 
-/** Converts a thrown `execFileSync` error into a `GradeContainerResult`. */
-function _errorToTapResult(error: unknown): GradeContainerResult {
-  const execError = error as {
-    status?: number | null;
-    stdout?: string | Buffer;
-    code?: string;
-    killed?: boolean;
-  };
-  const isTimeout = execError.code === "ETIMEDOUT" || execError.killed === true;
-  const tapOutput =
-    typeof execError.stdout === "string"
-      ? execError.stdout
-      : Buffer.isBuffer(execError.stdout)
-        ? execError.stdout.toString("utf8")
-        : "";
-  return {
-    launcherStarted: true,
-    timedOut: isTimeout,
-    exitCode: execError.status ?? null,
-    tapOutput,
-  };
+const TAP_TEST_ARGS = [
+  "--test",
+  "--test-reporter=tap",
+  "test/public.test.js",
+  "test/hidden.test.mjs",
+] as const;
+
+/** Reaps the sandbox child process group before resolving a TAP result. */
+function _settleTapSandboxResult(
+  child: ReturnType<typeof spawn>,
+  timer: NodeJS.Timeout,
+  forceImmediateKill: boolean,
+  result: Readonly<GradeContainerResult>,
+  resolvePromise: (value: GradeContainerResult) => void,
+): void {
+  clearTimeout(timer);
+  void ensureProcessGroupExited(child, { forceImmediateKill }).then(() => {
+    resolvePromise({ ...result });
+  });
 }
 
-/** Runs `node --test --test-reporter=tap` inside a staged temporary sandbox. */
+/** Runs `node --test --test-reporter=tap` in its own POSIX process group. */
 function _executeTapInSandbox(
   workRoot: string,
   timeoutMs: number,
-): GradeContainerResult {
-  try {
-    const stdout = execFileSync(
-      process.execPath,
-      [
-        "--test",
-        "--test-reporter=tap",
-        "test/public.test.js",
-        "test/hidden.test.mjs",
-      ],
-      {
-        cwd: workRoot,
-        encoding: "utf8",
-        timeout: timeoutMs,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-    return {
-      launcherStarted: true,
-      timedOut: false,
-      exitCode: 0,
-      tapOutput: stdout,
-    };
-  } catch (error: unknown) {
-    return _errorToTapResult(error);
-  }
+): Promise<GradeContainerResult> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(process.execPath, [...TAP_TEST_ARGS], {
+      cwd: workRoot,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+    let timedOut = false;
+    let tapOutput = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      tapOutput += chunk.toString("utf8");
+    });
+    child.stderr.resume();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      signalProcessGroup(child, "SIGKILL");
+    }, timeoutMs);
+    timer.unref();
+    child.once("error", () => {
+      const result = {
+        launcherStarted: false,
+        timedOut: false,
+        exitCode: null,
+        tapOutput,
+      };
+      _settleTapSandboxResult(child, timer, true, result, resolvePromise);
+    });
+    child.once("close", (code) => {
+      const result = {
+        launcherStarted: true,
+        timedOut,
+        exitCode: code,
+        tapOutput,
+      };
+      _settleTapSandboxResult(child, timer, timedOut, result, resolvePromise);
+    });
+  });
 }
 
 /** Creates a fake grading container runner backed by local `node --test`. */
@@ -130,7 +143,7 @@ export function createTestContainerRunner(options?: {
       await writeFile(join(workRoot, "test", "hidden.test.mjs"), hiddenBytes, {
         mode: 0o644,
       });
-      return _executeTapInSandbox(workRoot, invocation.timeoutMs);
+      return await _executeTapInSandbox(workRoot, invocation.timeoutMs);
     } finally {
       await rm(stageRoot, { recursive: true, force: true });
     }
