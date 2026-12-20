@@ -10,7 +10,7 @@
 | ID  | Milestone                                     | Source Issues | Depends On | Parallelizable With | Status   |
 | --- | --------------------------------------------- | ------------- | ---------- | ------------------- | -------- |
 | M1  | Offline MVP                                   | -             | None       | -                   | Complete |
-| M2  | Freeze the baseline and establish evaluations | -             | M1         | -                   | Pending  |
+| M2  | Freeze the baseline and establish evaluations | -             | M1         | -                   | Complete |
 | M3  | Single-model runtime                          | -             | M2         | M4                  | Pending  |
 | M4  | Guards and budgets                            | -             | M2         | M3                  | Pending  |
 | M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Pending  |
@@ -71,7 +71,7 @@ M9 -> M10
   - Bare pi and `magpie-legacy` run the same fixed tasks, with the same prescribed local model and documented budgets.
   - Results include pass rate under a time limit and, on jointly solved tasks, wall-clock time, tool calls, and output tokens.
   - Evaluation results can be reproduced from versioned task and configuration inputs.
-- **Readiness & verification:** M1 is available, the local model is stable, and the selected `smevals` workflow and Terminal-Bench subset can run on the target machine.
+- **Readiness & verification:** M1 is available, the local model is stable, and the selected `smevals` workflow and Terminal-Bench subset can run on the target machine. See [M2 evaluation and integration evidence](../magpie-evaluations.md#integration-verification-at-4281b77).
 - **Deferred to milestone spec:** Exact task selection, harness commands, result format, and repeat policy.
 
 ## M3: Single-Model Runtime

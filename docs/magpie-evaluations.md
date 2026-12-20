@@ -1166,3 +1166,9 @@ and are superseded by Campaign v4 above:
   round) produce descriptive statistics and clustered bootstrap intervals only,
   omitting intervals with fewer than two contributing source tasks and making no
   general performance advantage or Terminal-Bench leaderboard claim.
+
+### Integration verification at 4281b77
+
+The integration checkout fast-forwarded from `97ee01155df8a991b2d5e9b86f780cfff98c12a3` to reviewed milestone tip `4281b77e167606ae932702c860ee83c72b92af0d`. The previously scored code revision `050c51f61c1f4691581c0c4d7687f2be58fe4de6` differs from that tip only in this document and the [M2 walkthrough](code-walkthroughs/2026-12-19_m2-magpie-baseline-and-evaluations.md). Campaign v4 results above are historical live scores at that code revision, not new integration scores.
+
+Fresh integration verification passed Node 24.19.0 `pnpm check` (138 workspace and 353 script tests), 11 offline Harbor tests, real Magpie and legacy help and evaluation CLI argument checks, a separate bounded live Magpie file edit, and Node 26.15.0 signal regression tests (8 tests). A sterile offline replay of campaign v4 produced 11 valid pairs and the same summary file SHA-256 `6a2bfb3f640f6ce4db7661972b2d6d00885466d5644a1f44c9950bebe5219014`. Six pre-existing orphan test processes of unproven provenance remained untouched, with no new matching orphans observed.
