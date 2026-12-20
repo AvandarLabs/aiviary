@@ -1297,6 +1297,114 @@ describe("Relay post-[DONE] EOF serialization and interruption semantics", () =>
     expect(closeThenTimeoutEvents[0]?.error).toBe(true);
   });
 
+  it("reconciles response destruction after EOF waiter installation without recursive stack overflow (I1)", async () => {
+    class HeldWriteResponse extends EventEmitter {
+      destroyed = false;
+      writableEnded = false;
+      headersSent = false;
+      socket: Socket | null = null;
+      callbacks: Array<(error?: Error | null) => void> = [];
+      writeHead(): this {
+        this.headersSent = true;
+        return this;
+      }
+      write(
+        _chunk: Buffer | string,
+        callback?: (error?: Error | null) => void,
+      ): boolean {
+        if (callback !== undefined) {
+          this.callbacks.push(callback);
+        }
+        return true;
+      }
+      end(): this {
+        this.writableEnded = true;
+        return this;
+      }
+      destroy(): this {
+        this.destroyed = true;
+        return this;
+      }
+    }
+
+    const triggers: ReadonlyArray<"close" | "error" | "finish"> = [
+      "close",
+      "error",
+      "finish",
+    ];
+    for (const trigger of triggers) {
+      const staged = await _startPostDoneHoldUpstream([
+        'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\ndata: [DONE]\n\n',
+      ]);
+      const endEvents: RelayRequestEndEvent[] = [];
+      const state: RelayState = {
+        pinned: await getLocalUpstreamFromUrl(staged.upstream.url),
+        options: {
+          upstream: staged.upstream.url,
+          arm: "bare-pi",
+          begin: () => {},
+          observe: () => {},
+          onRequestEnd: (event) => {
+            endEvents.push(event);
+          },
+        },
+        server: {} as Server,
+        socketPath: undefined,
+        authToken: undefined,
+        clientSockets: new Set<Socket>(),
+        activeChat: undefined,
+        chatClaimed: false,
+        pendingPostDoneWaiter: undefined,
+        completedChatCount: 0,
+        nextRequestOrdinal: 0,
+        deliveryCut: false,
+        closed: false,
+        revokePromise: undefined,
+      };
+      try {
+        const res = new HeldWriteResponse();
+        const req = Readable.from([
+          Buffer.from(JSON.stringify(fixture.validBareRequest), "utf8"),
+        ]) as unknown as IncomingMessage;
+        await handleChatRequest(state, req, res as unknown as ServerResponse);
+        await staged.firstFlushed;
+        await new Promise((resolveWait) => {
+          setTimeout(resolveWait, 25);
+        });
+        expect(res.callbacks.length).toBeGreaterThanOrEqual(1);
+        expect(state.activeChat?.doneSentinelDelivered).toBe(false);
+        const donePromise = state.activeChat!.donePromise;
+        // Upstream reaches EOF FIRST so the EOF settlement waiter is actively installed.
+        staged.releaseFirstEof();
+        await new Promise((resolveWait) => {
+          setTimeout(resolveWait, 25);
+        });
+        expect(endEvents).toHaveLength(0);
+        // Destroy response AFTER the EOF waiter is installed and notify settlement.
+        res.destroyed = true;
+        if (trigger === "error") {
+          res.emit("error", new Error("EPIPE"));
+        } else {
+          res.emit(trigger);
+        }
+        await donePromise;
+        // Late callback or close after settlement must remain a no-op.
+        res.callbacks.forEach((cb) => {
+          cb(new Error("EPIPE"));
+        });
+        res.emit("close");
+        expect(endEvents).toHaveLength(1);
+        expect(endEvents[0]?.statusCode).toBe(200);
+        expect(endEvents[0]?.interrupted).toBe(true);
+        expect(endEvents[0]?.drained).toBe(true);
+        expect(endEvents[0]?.error).toBe(true);
+      } finally {
+        staged.releaseFirstEof();
+        await staged.upstream.close();
+      }
+    }
+  });
+
   it("recognizes line-initial UTF-8 BOM per line and handles large LF-only chunks (R3, N2)", async () => {
     // 1. Single BOM on a later SSE line matches OpenAI 7.59.0 LineDecoder.
     const bomLaterLine = await _startPostDoneHoldUpstream([

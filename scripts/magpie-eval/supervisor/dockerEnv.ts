@@ -371,11 +371,10 @@ export function resolveCanonicalDockerMountTempRoot(
 ): string {
   const lexical = getDockerMountTempRootFromEnv(options);
   const canonical = _canonicalizeExistingOrAncestorSync(lexical);
-  return _validateHostDirPath(
-    canonical,
-    "docker mount temp root",
-    "environment",
-  );
+  if (!_isSafeAbsoluteHostPath(canonical)) {
+    throw new Error("Invalid docker mount temp root from environment.");
+  }
+  return canonical;
 }
 
 /**

@@ -680,4 +680,203 @@ describe("durable ownership records across scratch, Compose, and outer teardowns
       await rm(sandbox, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("releases lock and native ownership on synchronous E2BIG spawn error when Compose cleanup succeeds (I2)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-e2big-i2-")),
+    );
+    const out = join(sandbox, "campaign-e2big");
+    const lockPath = join(sandbox, "e2big.lock");
+    const oversizedValue = "x".repeat(3 * 1024 * 1024);
+    try {
+      await seedCalibratedCampaign({ out });
+      await expect(
+        executePairs({
+          out,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: verifyCachedBaseline,
+          ollamaClient: makeFakeOllama([]),
+          provisionInnerContainer: (opts) => {
+            return provisionInnerContainer({
+              ...opts,
+              execCommand: async (inv) => {
+                if (
+                  inv.argv.includes("ps") &&
+                  inv.argv.includes("supervisor")
+                ) {
+                  return { stdout: "sup-cid-i2\n", stderr: "" };
+                }
+                if (inv.argv.includes("ps") && inv.argv.includes("task")) {
+                  return { stdout: "task-cid-i2\n", stderr: "" };
+                }
+                if (inv.argv.includes("inspect")) {
+                  return { stdout: "true\n", stderr: "" };
+                }
+                return { stdout: "", stderr: "" };
+              },
+            });
+          },
+          invokeRunInner: (innerOpts) => {
+            return runInner({
+              ...innerOpts,
+              runProcess: (inv) => {
+                return spawnNativeProcess({
+                  ...inv,
+                  command: process.execPath,
+                  argv: ["-e", "process.exit(0);"],
+                  env: {
+                    ...inv.env,
+                    OVERSIZED_E2BIG_TEST: oversizedValue,
+                  },
+                });
+              },
+            });
+          },
+        }),
+      ).rejects.toMatchObject({ code: "E2BIG" });
+
+      await expect(lstat(lockPath)).rejects.toThrow();
+      expect(await _readOwnershipRecords(out)).toEqual([]);
+      const evidence = await readEvidence(out);
+      expect(evidence.attempts).toHaveLength(1);
+      expect(evidence.attempts[0]?.invalidationReasons).toContain(
+        "process_error",
+      );
+      expect(evidence.attempts[0]?.invalidationReasons).not.toContain(
+        "stop_unconfirmed",
+      );
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: verifyCachedBaseline,
+        }),
+      ).resolves.toBeDefined();
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("records both interrupted and stop_unconfirmed when cancellation hits failing report cleanup (I3)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-report-sig-i3-")),
+    );
+    const out = join(sandbox, "campaign-report-sig");
+    const lockPath = join(sandbox, "report-sig.lock");
+    try {
+      await seedCalibratedCampaign({ out });
+      let runPromise: Promise<unknown> | undefined;
+      await new Promise<void>((resolveDone) => {
+        runPromise = executePairs({
+          out,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: verifyCachedBaseline,
+          ollamaClient: makeFakeOllama([]),
+          onSignalExit: () => {
+            resolveDone();
+          },
+          runInnerSlot: async (context) => {
+            return buildSyntheticAttempt({
+              campaignId: context.campaignId,
+              slot: context.slot,
+              configId: context.configId,
+              attemptGroup: context.attemptGroup,
+              actualOrder: context.actualOrder,
+              mode: "pass",
+            });
+          },
+          runInnerReport: (context) => {
+            return runNativeSmevalsReport({
+              evalDir: context.evalDir,
+              runsDir: context.runsDir,
+              uvCacheDir: context.uvCacheDir,
+              uvPythonInstallDir: context.uvPythonInstallDir,
+              dockerHost: context.dockerHost,
+              toolPath: context.toolPath,
+              signal: context.signal,
+              onTeardownRegistered: (teardown) => {
+                context.registerTeardown(teardown);
+              },
+              runProcess: async (inv) => {
+                const childPromise = spawnNativeProcess({
+                  ...inv,
+                  command: process.execPath,
+                  argv: ["-e", "setInterval(() => {}, 1000);"],
+                });
+                queueMicrotask(() => {
+                  process.emit("SIGINT", "SIGINT");
+                });
+                await childPromise;
+                throw new Error(
+                  "injected post-exit native report cleanup failure",
+                );
+              },
+            });
+          },
+        });
+        runPromise.catch(() => {});
+      });
+      await runPromise?.catch(() => {});
+
+      expect((await lstat(lockPath)).isFile()).toBe(true);
+      expect(await _readOwnershipRecords(out)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "native_process",
+            status: "cleanup_failed",
+            faultCode: "stop_unconfirmed",
+            teardownUncertain: true,
+          }),
+          expect.objectContaining({ kind: "scratch_dir" }),
+        ]),
+      );
+      const markersRaw = JSON.parse(
+        await readFile(
+          join(makeSiblingRuntimeDirFromOut(out), "pair-markers.json"),
+          "utf8",
+        ),
+      ) as { slotReservations?: Array<{ status: string; faultCode?: string }> };
+      expect(markersRaw.slotReservations?.[0]?.status).toBe("faulted");
+      expect(markersRaw.slotReservations?.[0]?.faultCode).toBe(
+        "stop_unconfirmed",
+      );
+      const evidence = await readEvidence(out);
+      expect(evidence.attempts).toHaveLength(1);
+      expect(evidence.attempts[0]?.valid).toBe(false);
+      expect(evidence.attempts[0]?.invalidationReasons).toContain(
+        "interrupted",
+      );
+      expect(evidence.attempts[0]?.invalidationReasons).toContain(
+        "stop_unconfirmed",
+      );
+      expect(evidence.attempts[0]?.grade.reasonCodes).toContain("interrupted");
+      expect(evidence.attempts[0]?.grade.reasonCodes).toContain(
+        "stop_unconfirmed",
+      );
+      expect(evidence.attempts[0]?.elapsedMs).toEqual({
+        status: "unknown",
+        reason: "process_killed",
+      });
+      const summaryRaw = JSON.parse(
+        await readFile(join(out, "summary.json"), "utf8"),
+      ) as { reasonCodes?: string[] };
+      expect(summaryRaw.reasonCodes).toContain("interrupted");
+      expect(summaryRaw.reasonCodes).toContain("stop_unconfirmed");
+
+      await rm(lockPath, { force: true });
+      await expect(
+        recoverCampaign(out, {
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: verifyCachedBaseline,
+        }),
+      ).rejects.toThrow(/stop_unconfirmed|native_process|teardown/i);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

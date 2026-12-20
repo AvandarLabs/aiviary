@@ -350,9 +350,11 @@ host:
   `complete: false`, `outcome: "incomplete"`, `reward: null`, unscored).
   The Docker grading client runs inside the caller's process group
   (`detached: false`), stages under one parent-resolved canonical mount root
-  shared explicitly via `MAGPIE_INNER_GRADER_STAGING_ROOT` (so parent and
-  sterile checker agree on both macOS and Linux even with overridden `TMPDIR`
-  while preserving strict direct-child containment), records its host staging
+  shared explicitly via `MAGPIE_INNER_GRADER_STAGING_ROOT` (preserving exact
+  canonical pathnames without trimming trailing spaces, enforcing `0700`
+  whenever the dedicated macOS cache root is selected even via the explicit
+  override, preserving existing permissions on general-purpose Linux temp
+  parents, and enforcing strict direct-child containment), records its host staging
   directory to an outer-owned `MAGPIE_INNER_GRADER_STAGING_DIRS_FILE` upon
   creation and its container name to `MAGPIE_INNER_GRADER_CONTAINERS_FILE`
   before launch, and awaits confirmed `docker rm -f` plus `docker inspect`
@@ -360,13 +362,17 @@ host:
   (degrading to `incomplete`/`grader_failed` or rejecting if container removal
   or post-container host staging directory removal cannot be confirmed).
   Registered native `smevals` teardown callbacks separate confirmed cleanup
-  from primary launch errors (so absent-executable `ENOENT` errors reject to
-  the caller while releasing ownership and the machine lock, whereas failed
+  from primary launch errors (so no-child launch errors such as absent-executable
+  `ENOENT` or synchronous `E2BIG` reject to the caller while verifying recorded
+  resources and releasing ownership and the machine lock, whereas failed
   cleanup rejects teardown and retains durable ownership and the lock even when
   Compose cleanup succeeds). Campaign inner reporting likewise persists durable
   `native_process` ownership in `pair-markers.json` before spawning the report
   child and settles both the ownership record and attempt fault codes from the
-  confirmed cleanup outcome. Detached local child-spawning
+  confirmed cleanup outcome (including during signal cancellation, where failed
+  teardown records `stop_unconfirmed` alongside `interrupted` on the attempt
+  and `stop_unconfirmed` on the faulted reservation while retaining interruption
+  context). Detached local child-spawning
   helpers across `inner`, `calibration`, `launchProbe`, and `innerGrade` tests
   reap their POSIX process group (`-pid`) via
   `scripts/magpie-eval/shared/processGroup.ts` using referenced poll timers, a

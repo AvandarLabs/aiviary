@@ -28,18 +28,29 @@ export function extractSafeAttemptFaults(
   return ["accounting_incomplete"];
 }
 
+/** Collects deduplicated primary and additional fault reason codes. */
+function _collectFaultCodes(
+  options: Readonly<BuildFaultAttemptOptions>,
+): ReasonCode[] {
+  return [
+    ...new Set<ReasonCode>([
+      options.faultCode,
+      ...(options.additionalFaultCodes ?? []),
+    ]),
+  ];
+}
+
 /** Builds a sanitized typed-fault `Execution` block for an unsettled slot. */
 function _buildUnsettledFaultExecution(
-  faultCode: ReasonCode,
+  isInterrupted: boolean,
   lastObservedPhase: ObservedExecutionPhase,
 ): Attempt["execution"] {
-  const reason =
-    faultCode === "interrupted"
-      ? ("process_killed" as const)
-      : ("unobserved" as const);
+  const reason = isInterrupted
+    ? ("process_killed" as const)
+    : ("unobserved" as const);
   const unk = { status: "unknown" as const, reason };
   const isObservedPreLaunch =
-    faultCode !== "interrupted" &&
+    !isInterrupted &&
     (lastObservedPhase === "pre_launch" ||
       lastObservedPhase === "provisioning");
   return {
@@ -72,7 +83,9 @@ function _buildUnsettledFaultExecution(
 }
 
 /** Builds a sanitized typed-fault `Grade` block for an unsettled slot. */
-function _buildUnsettledFaultGrade(faultCode: ReasonCode): Attempt["grade"] {
+function _buildUnsettledFaultGrade(
+  faultCodes: readonly ReasonCode[],
+): Attempt["grade"] {
   const unk = { status: "unknown" as const, reason: "unobserved" as const };
   return {
     nativeRunId: null,
@@ -86,7 +99,7 @@ function _buildUnsettledFaultGrade(faultCode: ReasonCode): Attempt["grade"] {
     timedPass: false,
     successAfterTimeout: false,
     complete: false,
-    reasonCodes: [faultCode],
+    reasonCodes: [...faultCodes],
   };
 }
 
@@ -122,7 +135,7 @@ function _getFaultTaskFields(options: Readonly<BuildFaultAttemptOptions>): {
 
 /** Computes fault residency without contradicting an observed reload. */
 function _getFaultResidency(options: {
-  faultCode: ReasonCode;
+  isInterrupted: boolean;
   isObservedPreLaunch: boolean;
   observedResidency?: Readonly<ObservedResidencyInfo>;
   reservation: Readonly<SlotReservation>;
@@ -130,10 +143,9 @@ function _getFaultResidency(options: {
   warmState: Attempt["warmState"];
   reloaded: Attempt["reloaded"];
 } {
-  const reason =
-    options.faultCode === "interrupted"
-      ? ("process_killed" as const)
-      : ("unobserved" as const);
+  const reason = options.isInterrupted
+    ? ("process_killed" as const)
+    : ("unobserved" as const);
   const observedReloaded =
     options.observedResidency?.reloaded ?? options.reservation.observedReloaded;
   const observedWarmState =
@@ -156,19 +168,21 @@ function _getFaultResidency(options: {
 }
 
 /** Computes phase and pre-launch status for an unsettled fault attempt. */
-function _getFaultTimingContext(options: Readonly<BuildFaultAttemptOptions>): {
+function _getFaultTimingContext(
+  options: Readonly<BuildFaultAttemptOptions>,
+  isInterrupted: boolean,
+): {
   elapsedReason: "process_killed" | "unobserved";
   lastObservedPhase: ObservedExecutionPhase;
   isObservedPreLaunch: boolean;
 } {
-  const elapsedReason =
-    options.faultCode === "interrupted" ? "process_killed" : "unobserved";
+  const elapsedReason = isInterrupted ? "process_killed" : "unobserved";
   const lastObservedPhase =
     options.lastObservedPhase ??
     options.reservation.lastObservedPhase ??
     "unknown";
   const isObservedPreLaunch =
-    options.faultCode !== "interrupted" &&
+    !isInterrupted &&
     (lastObservedPhase === "pre_launch" ||
       lastObservedPhase === "provisioning");
   return { elapsedReason, lastObservedPhase, isObservedPreLaunch };
@@ -177,6 +191,7 @@ function _getFaultTimingContext(options: Readonly<BuildFaultAttemptOptions>): {
 /** Computes timing and residency fields for an unsettled fault attempt. */
 function _getFaultAttemptEnvelope(
   options: Readonly<BuildFaultAttemptOptions>,
+  isInterrupted: boolean,
 ): {
   warmState: Attempt["warmState"];
   reloaded: Attempt["reloaded"];
@@ -185,9 +200,9 @@ function _getFaultAttemptEnvelope(
   elapsedMs: Attempt["elapsedMs"];
   lastObservedPhase: ObservedExecutionPhase;
 } {
-  const timing = _getFaultTimingContext(options);
+  const timing = _getFaultTimingContext(options, isInterrupted);
   const residency = _getFaultResidency({
-    faultCode: options.faultCode,
+    isInterrupted,
     isObservedPreLaunch: timing.isObservedPreLaunch,
     observedResidency: options.observedResidency,
     reservation: options.reservation,
@@ -217,9 +232,11 @@ function _getFaultAttemptEnvelope(
 export function buildFaultAttemptFromReservation(
   options: Readonly<BuildFaultAttemptOptions>,
 ): Attempt {
-  const { campaignId, slot, reservation, faultCode } = options;
+  const { campaignId, slot, reservation } = options;
+  const faultCodes = _collectFaultCodes(options);
+  const isInterrupted = faultCodes.includes("interrupted");
   const unk = { status: "unknown" as const, reason: "unobserved" as const };
-  const envelope = _getFaultAttemptEnvelope(options);
+  const envelope = _getFaultAttemptEnvelope(options, isInterrupted);
   const fields = _getFaultTaskFields(options);
   return ATTEMPT_SCHEMA.parse({
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
@@ -227,7 +244,7 @@ export function buildFaultAttemptFromReservation(
     slot,
     attemptGroup: reservation.attemptGroup,
     valid: false,
-    invalidationReasons: [faultCode],
+    invalidationReasons: faultCodes,
     fixtureOrInstructionHash: fields.fixtureOrInstructionHash,
     verifierHash: fields.verifierHash,
     configId: reservation.configId,
@@ -246,9 +263,9 @@ export function buildFaultAttemptFromReservation(
       taskBytes: fields.taskBytes,
     },
     execution: _buildUnsettledFaultExecution(
-      faultCode,
+      isInterrupted,
       envelope.lastObservedPhase,
     ),
-    grade: _buildUnsettledFaultGrade(faultCode),
+    grade: _buildUnsettledFaultGrade(faultCodes),
   });
 }

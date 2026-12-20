@@ -450,7 +450,7 @@ type AwaitDownstreamEndOptions = {
   chat: ActiveChatState;
   flags: DownstreamFlags;
   detach: (markInterrupted: boolean) => void;
-  onDownstreamError: () => void;
+  recordDownstreamError: () => void;
   onReady: () => void;
 };
 
@@ -458,12 +458,18 @@ type AwaitDownstreamEndOptions = {
 function _reconcileDestroyedAtEof(
   options: Readonly<AwaitDownstreamEndOptions>,
 ): void {
-  const { state, response, chat, flags, detach, onDownstreamError } = options;
-  if (state.deliveryCut || !response.destroyed || chat.doneSentinelDelivered) {
+  const { state, response, chat, flags, detach, recordDownstreamError } =
+    options;
+  if (
+    state.deliveryCut ||
+    flags.downstreamErrored ||
+    !response.destroyed ||
+    chat.doneSentinelDelivered
+  ) {
     return;
   }
   if (flags.pendingWrites > 0) {
-    onDownstreamError();
+    recordDownstreamError();
     return;
   }
   if (!response.writableEnded) {
@@ -476,11 +482,8 @@ function _onDownstreamFlushTimeout(
   options: Readonly<AwaitDownstreamEndOptions>,
   finishWait: () => void,
 ): void {
-  const { state, response, chat, flags, detach } = options;
-  if (!state.deliveryCut) {
-    flags.downstreamErrored = true;
-    chat.doneSentinelDelivered = false;
-  }
+  const { response, detach, recordDownstreamError } = options;
+  recordDownstreamError();
   detach(true);
   if (!response.destroyed) {
     response.destroy();
@@ -613,6 +616,58 @@ function _createInitialDownstreamFlags(
   };
 }
 
+/** Records a downstream error once (without re-notifying settlement). */
+function _recordDownstreamErrorOnce(
+  state: Readonly<RelayState>,
+  chat: ActiveChatState,
+  flags: DownstreamFlags,
+  detach: (markInterrupted: boolean) => void,
+): void {
+  if (state.deliveryCut || flags.downstreamErrored) {
+    return;
+  }
+  flags.downstreamErrored = true;
+  chat.doneSentinelDelivered = false;
+  detach(true);
+}
+
+/** Detaches downstream delivery and resumes upstream so drain can finish. */
+function _detachDownstream(
+  upstreamRes: IncomingMessage,
+  response: ServerResponse,
+  flags: DownstreamFlags,
+  onDrain: () => void,
+  markInterrupted: boolean,
+): void {
+  flags.interrupted = flags.interrupted || markInterrupted;
+  flags.downstreamOpen = false;
+  flags.terminalPendingDrain = false;
+  response.off("drain", onDrain);
+  _resumeIfOpen(upstreamRes);
+}
+
+/** Creates idempotent error recording and notification callbacks. */
+function _createDownstreamErrorHandlers(
+  state: Readonly<RelayState>,
+  chat: ActiveChatState,
+  flags: DownstreamFlags,
+  detach: (markInterrupted: boolean) => void,
+): {
+  recordDownstreamError: () => void;
+  onDownstreamError: () => void;
+} {
+  const recordDownstreamError = (): void => {
+    _recordDownstreamErrorOnce(state, chat, flags, detach);
+  };
+  const onDownstreamError = (): void => {
+    if (!state.deliveryCut) {
+      recordDownstreamError();
+      flags.onDownstreamSettled?.();
+    }
+  };
+  return { recordDownstreamError, onDownstreamError };
+}
+
 /** Binds downstream close/error/cut listeners and backpressure helpers. */
 function _bindDownstreamLifecycle(
   state: RelayState,
@@ -631,22 +686,19 @@ function _bindDownstreamLifecycle(
     _resumeIfOpen(upstreamRes);
   };
   const detach = (markInterrupted: boolean): void => {
-    flags.interrupted = flags.interrupted || markInterrupted;
-    flags.downstreamOpen = false;
-    flags.terminalPendingDrain = false;
-    response.off("drain", onDrain);
-    _resumeIfOpen(upstreamRes);
+    _detachDownstream(upstreamRes, response, flags, onDrain, markInterrupted);
   };
-  const onDownstreamError = (): void => {
-    if (!state.deliveryCut) {
-      flags.downstreamErrored = true;
-      chat.doneSentinelDelivered = false;
-      detach(true);
-      flags.onDownstreamSettled?.();
-    }
+  const { recordDownstreamError, onDownstreamError } =
+    _createDownstreamErrorHandlers(state, chat, flags, detach);
+  const common = {
+    state,
+    response,
+    chat,
+    flags,
+    detach,
+    recordDownstreamError,
   };
-  const common = { state, response, chat, flags, detach, onDownstreamError };
-  _registerDownstreamEventHandlers(common);
+  _registerDownstreamEventHandlers({ ...common, onDownstreamError });
   return _createDownstreamLifecycle({
     flags,
     onDrain,
@@ -664,6 +716,7 @@ type RegisterDownstreamHandlersOptions = {
   chat: ActiveChatState;
   flags: DownstreamFlags;
   detach: (markInterrupted: boolean) => void;
+  recordDownstreamError: () => void;
   onDownstreamError: () => void;
 };
 
@@ -671,7 +724,15 @@ type RegisterDownstreamHandlersOptions = {
 function _registerDownstreamEventHandlers(
   options: Readonly<RegisterDownstreamHandlersOptions>,
 ): void {
-  const { state, response, chat, flags, detach, onDownstreamError } = options;
+  const {
+    state,
+    response,
+    chat,
+    flags,
+    detach,
+    recordDownstreamError,
+    onDownstreamError,
+  } = options;
   response.once("close", () => {
     const closedWithPendingWrite =
       flags.pendingWrites > 0 && !chat.doneSentinelDelivered;
@@ -683,9 +744,7 @@ function _registerDownstreamEventHandlers(
       !state.deliveryCut &&
       (closedWithPendingWrite || closedUnfinishedAfterEnd)
     ) {
-      flags.downstreamErrored = true;
-      chat.doneSentinelDelivered = false;
-      detach(true);
+      recordDownstreamError();
     } else {
       detach(
         flags.downstreamErrored ||

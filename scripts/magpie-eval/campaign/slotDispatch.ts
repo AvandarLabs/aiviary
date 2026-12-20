@@ -208,22 +208,52 @@ function _resolveInnerReportAttempt(
     : { ...attempt };
 }
 
+/** Builds durable ownership metadata for an inner native report child. */
+function _createInnerReportOwnerMeta(
+  state: Readonly<ExecutionState>,
+  slot: Readonly<Slot>,
+  runsDir: string,
+): InnerReportOwnershipMeta {
+  const reservation = state.inFlightReservation?.reservation;
+  const attemptGroup = reservation?.attemptGroup ?? 1;
+  const actualOrder = reservation?.actualOrder ?? 1;
+  return {
+    ownerId: `inner-report-g${attemptGroup}-o${actualOrder}`,
+    slot,
+    attemptGroup,
+    actualOrder,
+    scratchName: basename(dirname(runsDir)),
+  };
+}
+
+/** Removes an unspawned report ownership record if signal handling started. */
+async function _clearUnspawnedInnerReportOwnership(
+  state: ExecutionState,
+  ownerId: string,
+): Promise<void> {
+  if (state.ownershipRecords.delete(ownerId)) {
+    await writePairMarkersAtomic(
+      state.runtimeDir,
+      buildPairMarkersFromState(state),
+    ).catch(() => {});
+  }
+}
+
 /** Runs native inner smevals report with durable pre-spawn ownership. */
 async function _runInnerNativeReport(
   options: Readonly<RunInnerNativeReportOptions>,
 ): Promise<Attempt> {
   const { state, uvCacheDir } = options;
-  const reservation = state.inFlightReservation?.reservation;
-  const attemptGroup = reservation?.attemptGroup ?? 1;
-  const actualOrder = reservation?.actualOrder ?? 1;
-  const ownerMeta: InnerReportOwnershipMeta = {
-    ownerId: `inner-report-g${attemptGroup}-o${actualOrder}`,
-    slot: options.slot,
-    attemptGroup,
-    actualOrder,
-    scratchName: basename(dirname(options.runsDir)),
-  };
+  const ownerMeta = _createInnerReportOwnerMeta(
+    state,
+    options.slot,
+    options.runsDir,
+  );
   await _persistActiveInnerReportOwnership(state, ownerMeta);
+  if (state.signalHandlingStarted) {
+    await _clearUnspawnedInnerReportOwnership(state, ownerMeta.ownerId);
+    return _markInnerReportFault(options.attempt, ["interrupted"]);
+  }
   const { registered, registerTeardown } = _createInnerReportRegistrar(state);
   const reportFn = options.execOptions.runInnerReport ?? _defaultRunInnerReport;
   let reportFailed = false;

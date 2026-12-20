@@ -117,6 +117,7 @@ export type BuildFaultAttemptOptions = {
   reservation: Readonly<SlotReservation>;
   resources: readonly Resource[];
   faultCode: ReasonCode;
+  additionalFaultCodes?: readonly ReasonCode[];
   taskMetadata?: Readonly<KnownTaskMetadata>;
   lastObservedPhase?: ObservedExecutionPhase;
   observedResidency?: Readonly<ObservedResidencyInfo>;

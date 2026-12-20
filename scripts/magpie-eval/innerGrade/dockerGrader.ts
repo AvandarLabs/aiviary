@@ -12,6 +12,7 @@ import {
   resolveCanonicalDockerMountTempRoot,
   WORKER_UID_GID,
 } from "../supervisor/docker.ts";
+import type { ResolveDockerMountTempRootOptions } from "../supervisor/docker.ts";
 import {
   CONTAINER_ID_RE,
   GRADER_READY_SENTINEL,
@@ -762,16 +763,71 @@ function _spawnGradingDocker(
   });
 }
 
-/** Creates the per-attempt staging dir under the trusted canonical mount root. */
-async function _createGradingStageRoot(
+/** Checks whether `stagingMountRoot` selects the dedicated macOS cache root. */
+async function _isDedicatedDarwinStagingRoot(
+  stagingMountRoot: string,
+  platform: NodeJS.Platform,
+  rootOptions?: Readonly<ResolveDockerMountTempRootOptions>,
+): Promise<boolean> {
+  if (platform !== "darwin") {
+    return false;
+  }
+  const lexicalDarwinRoot = getDockerMountTempRootFromEnv({
+    ...rootOptions,
+    platform,
+  });
+  const lexicalIsSymlink = await lstat(lexicalDarwinRoot)
+    .then((stats) => {
+      return stats.isSymbolicLink();
+    })
+    .catch((error: unknown) => {
+      return getErrorCode(error) === "ENOENT" ? false : Promise.reject(error);
+    });
+  if (lexicalIsSymlink) {
+    return false;
+  }
+  return (
+    stagingMountRoot ===
+    resolveCanonicalDockerMountTempRoot({ ...rootOptions, platform })
+  );
+}
+
+/**
+ * Creates a fresh per-attempt grading staging directory under the trusted
+ * canonical mount root, enforcing private `0o700` permissions whenever the
+ * dedicated macOS cache root is selected (even via explicit env override)
+ * while preserving existing permissions on general-purpose Linux temp parents.
+ *
+ * @param fixtureId Inner fixture ID used for the leaf prefix.
+ * @param stagingMountRoot Optional explicit canonical mount root.
+ * @param rootOptions Optional platform/home/tmpdir overrides for testing.
+ * @returns Canonical path to the newly created staging directory.
+ */
+export async function createGradingStageRoot(
   fixtureId: string,
   stagingMountRoot?: string,
+  rootOptions?: Readonly<ResolveDockerMountTempRootOptions>,
 ): Promise<string> {
   const prefix = `magpie-grade-${fixtureId}-`;
+  const platform = rootOptions?.platform ?? process.platform;
   if (stagingMountRoot === undefined) {
-    return createDockerMountTempDir(prefix);
+    if (rootOptions === undefined) {
+      return createDockerMountTempDir(prefix);
+    }
+    return createDockerMountTempDir(prefix, {
+      baseDir: getDockerMountTempRootFromEnv(rootOptions),
+      ensurePrivateBase: platform === "darwin",
+    });
   }
   assertSafeDockerBindPath(stagingMountRoot, "stagingMountRoot");
+  if (
+    await _isDedicatedDarwinStagingRoot(stagingMountRoot, platform, rootOptions)
+  ) {
+    return createDockerMountTempDir(prefix, {
+      baseDir: stagingMountRoot,
+      ensurePrivateBase: true,
+    });
+  }
   const exists = await lstat(stagingMountRoot)
     .then(() => {
       return true;
@@ -785,15 +841,6 @@ async function _createGradingStageRoot(
       ensurePrivateBase: false,
     });
   }
-  if (
-    process.platform === "darwin" &&
-    stagingMountRoot === resolveCanonicalDockerMountTempRoot()
-  ) {
-    return createDockerMountTempDir(prefix, {
-      baseDir: stagingMountRoot,
-      ensurePrivateBase: true,
-    });
-  }
   throw new Error(
     `Configured grading staging mount root does not exist: ${stagingMountRoot}`,
   );
@@ -803,7 +850,7 @@ async function _createGradingStageRoot(
 async function _stageFreshGradingWorkDir(
   invocation: Readonly<GradeContainerInvocation>,
 ): Promise<{ stageRoot: string; workDir: string }> {
-  const stageRoot = await _createGradingStageRoot(
+  const stageRoot = await createGradingStageRoot(
     invocation.fixture.id,
     invocation.stagingMountRoot,
   );

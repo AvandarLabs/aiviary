@@ -231,17 +231,10 @@ function _bindNativeChildTimers(
   };
 }
 
-/** Confirms group exit, grading container removal, and staging dir cleanup. */
-async function _confirmNativeCleanup(
-  child: ReturnType<typeof spawn>,
+/** Verifies recorded grading containers and staging directories are removed. */
+async function _verifyRecordedGradingResources(
   invocation: Readonly<NativeProcessInvocation>,
-  forceImmediateKill: boolean,
-): Promise<void> {
-  const groupExited = await ensureProcessGroupExited(child, {
-    forceImmediateKill,
-    graceMs: invocation.cleanupGraceMs ?? ABORT_KILL_GRACE_MS,
-    killConfirmMs: invocation.cleanupKillConfirmMs,
-  });
+): Promise<{ containersRemoved: boolean; stagingDirsRemoved: boolean }> {
   const containersFile = invocation.env[GRADER_CONTAINERS_FILE_ENV];
   const containersRemoved =
     containersFile === undefined
@@ -258,21 +251,46 @@ async function _confirmNativeCleanup(
       : await ensureRecordedGradingStagingDirsRemoved(stagingDirsFile, {
           stagingMountRoot,
         });
+  return { containersRemoved, stagingDirsRemoved };
+}
+
+/** Throws if recorded grading container or staging dir removal failed. */
+function _assertRecordedGradingResourcesRemoved(
+  resources: Readonly<{
+    containersRemoved: boolean;
+    stagingDirsRemoved: boolean;
+  }>,
+): void {
+  if (!resources.containersRemoved) {
+    throw new Error(
+      "Nested grading container removal could not be confirmed after native process exit.",
+    );
+  }
+  if (!resources.stagingDirsRemoved) {
+    throw new Error(
+      "Host grading staging directory removal could not be confirmed after grading container exit.",
+    );
+  }
+}
+
+/** Confirms group exit, grading container removal, and staging dir cleanup. */
+async function _confirmNativeCleanup(
+  child: ReturnType<typeof spawn>,
+  invocation: Readonly<NativeProcessInvocation>,
+  forceImmediateKill: boolean,
+): Promise<void> {
+  const groupExited = await ensureProcessGroupExited(child, {
+    forceImmediateKill,
+    graceMs: invocation.cleanupGraceMs ?? ABORT_KILL_GRACE_MS,
+    killConfirmMs: invocation.cleanupKillConfirmMs,
+  });
+  const resources = await _verifyRecordedGradingResources(invocation);
   if (!groupExited) {
     throw new Error(
       `Native process group ${child.pid ?? "unknown"} remained alive after SIGKILL cleanup.`,
     );
   }
-  if (!containersRemoved) {
-    throw new Error(
-      "Nested grading container removal could not be confirmed after native process exit.",
-    );
-  }
-  if (!stagingDirsRemoved) {
-    throw new Error(
-      "Host grading staging directory removal could not be confirmed after grading container exit.",
-    );
-  }
+  _assertRecordedGradingResourcesRemoved(resources);
 }
 
 /** Wraps an error or rejects with a cleanup-confirmation failure. */
@@ -419,6 +437,28 @@ function _attachNativeChildSettlement(
   });
 }
 
+/** Confirms recorded resources after a synchronous no-child `spawn` error. */
+function _finalizeNoChildSpawnError(
+  invocation: Readonly<NativeProcessInvocation>,
+  spawnError: unknown,
+  reject: (reason: unknown) => void,
+): void {
+  const primaryError = spawnError instanceof Error ? spawnError : undefined;
+  void _verifyRecordedGradingResources(invocation)
+    .then((resources) => {
+      _assertRecordedGradingResourcesRemoved(resources);
+    })
+    .then(
+      () => {
+        _markConfirmedCleanupPrimaryError(spawnError);
+        reject(spawnError);
+      },
+      (cleanupError: unknown) => {
+        reject(_toNativeCleanupError(cleanupError, primaryError));
+      },
+    );
+}
+
 /** Default native process runner spawning `uvx` directly without a shell. */
 export function spawnNativeProcess(
   invocation: Readonly<NativeProcessInvocation>,
@@ -427,12 +467,18 @@ export function spawnNativeProcess(
     return Promise.resolve({ exitCode: null, stdout: "", stderr: "" });
   }
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(invocation.command, invocation.argv, {
-      cwd: invocation.cwd,
-      env: invocation.env,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(invocation.command, invocation.argv, {
+        cwd: invocation.cwd,
+        env: invocation.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
+    } catch (spawnError: unknown) {
+      _finalizeNoChildSpawnError(invocation, spawnError, reject);
+      return;
+    }
     _attachNativeChildSettlement({
       child,
       invocation,

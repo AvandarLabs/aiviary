@@ -238,6 +238,7 @@ export async function settleSlotWithAttempt(
 export async function settleInFlightAsFault(
   state: ExecutionState,
   faultCode: ReasonCode,
+  additionalFaultCodes?: readonly ReasonCode[],
 ): Promise<void> {
   const active = state.inFlightReservation;
   if (active === undefined || active.settled) {
@@ -250,6 +251,7 @@ export async function settleInFlightAsFault(
     reservation: active.reservation,
     resources: state.resources,
     faultCode,
+    additionalFaultCodes,
     taskMetadata: active.taskMetadata,
     lastObservedPhase: active.lastObservedPhase,
     observedResidency: active.observedResidency,

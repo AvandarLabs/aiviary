@@ -80,12 +80,19 @@ export async function runActiveTeardownsAndRelease(
   state: ExecutionState,
 ): Promise<void> {
   const allConfirmed = await _drainAllActiveTeardowns(state);
-  if (state.signalHandlingStarted) {
-    await settleInFlightAsFault(state, "interrupted").catch(() => {});
-  }
-  if (!allConfirmed) {
+  const teardownConfirmed = allConfirmed && !state.teardownFailed;
+  if (!teardownConfirmed) {
     state.teardownFailed = true;
     await _retainUncertainOwnershipFaults(state);
+  }
+  if (state.signalHandlingStarted) {
+    await settleInFlightAsFault(
+      state,
+      teardownConfirmed ? "interrupted" : "stop_unconfirmed",
+      teardownConfirmed ? undefined : ["interrupted"],
+    ).catch(() => {});
+  }
+  if (!teardownConfirmed) {
     return;
   }
   state.ownershipRecords.forEach((record, id) => {
