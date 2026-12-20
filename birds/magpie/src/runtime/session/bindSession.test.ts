@@ -32,7 +32,10 @@ import {
   bindSession,
   getProcessSessionOwner,
 } from "./bindSession.ts";
-import type { BoundExtensionHandle } from "./bindSession.ts";
+import type {
+  BoundExtensionHandle,
+  ReportRuntimeError,
+} from "./bindSession.ts";
 import { SESSION_IDLE_HEARTBEAT_MS, createSessionOwner } from "./session.ts";
 import type { SessionCheckRequest, SessionOwner } from "./session.ts";
 import { MAGPIE_RUNTIME_STATUS_KEY } from "./status.ts";
@@ -364,14 +367,15 @@ type StartedBindHarness = {
       (request: Readonly<SessionCheckRequest>) => Promise<ReadinessResult>
     >
   >;
-  reportError: ReturnType<typeof vi.fn>;
-  onOneShotFailure: ReturnType<typeof vi.fn>;
+  reportError: ReturnType<typeof vi.fn<ReportRuntimeError>>;
+  onOneShotFailure: ReturnType<typeof vi.fn<() => void>>;
 };
 
-async function _createStartedBindHarness(
+type StartedSessionCore = Omit<StartedBindHarness, "requests">;
+
+async function _startBoundSession(
   options: Readonly<StartedHarnessOptions> = {},
-): Promise<StartedBindHarness> {
-  const { requests } = _installFakeChatFetch();
+): Promise<StartedSessionCore> {
   const owner = createSessionOwner();
   const check = vi.fn(
     options.check ??
@@ -379,8 +383,8 @@ async function _createStartedBindHarness(
         return _healthyReadiness();
       }),
   );
-  const reportError = vi.fn();
-  const onOneShotFailure = vi.fn();
+  const reportError = vi.fn<ReportRuntimeError>();
+  const onOneShotFailure = vi.fn<() => void>();
   const ext = _createFakeExtension();
   const ctxHandle = _createFakeContext({ mode: options.mode ?? "rpc" });
   const handle = _trackHandle(
@@ -405,11 +409,49 @@ async function _createStartedBindHarness(
     ext,
     ctxHandle,
     handle,
-    requests,
     check,
     reportError,
     onOneShotFailure,
   };
+}
+
+async function _createStartedBindHarness(
+  options: Readonly<StartedHarnessOptions> = {},
+): Promise<StartedBindHarness> {
+  const { requests } = _installFakeChatFetch();
+  const core = await _startBoundSession(options);
+  return { ...core, requests };
+}
+
+async function _expectTerminalBlockResponse(
+  responsePromise: Promise<Response>,
+  pattern?: RegExp | string,
+): Promise<string> {
+  const response = await responsePromise;
+  expect(response.ok).toBe(false);
+  expect(response.status).toBe(403);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  const body = (await response.json()) as {
+    error?: { message?: string; type?: string };
+  };
+  expect(body.error?.type).toBe("magpie_runtime_blocked");
+  const message = body.error?.message ?? "";
+  if (pattern instanceof RegExp) {
+    expect(message).toMatch(pattern);
+  } else if (typeof pattern === "string") {
+    expect(message).toContain(pattern);
+  }
+  return message;
+}
+
+function _postSimpleChat(content: string): Promise<Response> {
+  return globalThis.fetch(CHAT_COMPLETIONS_URL, {
+    method: "POST",
+    body: JSON.stringify({
+      model: MAGPIE_MODEL.id,
+      messages: [{ role: "user", content }],
+    }),
+  });
 }
 
 function _buildExact10kPayload(prefix = ""): {
@@ -581,34 +623,14 @@ describe("getProcessSessionOwner", () => {
 });
 
 describe("bindSession", () => {
-  it("gates input, agent, tools, and chat until session_start restores and verifies the resident", async () => {
-    const { requests } = _installFakeChatFetch();
-    const owner = createSessionOwner();
-    const startDeferred = _createDeferred<ReadinessResult>();
-    const check = vi.fn(async (request: Readonly<SessionCheckRequest>) => {
-      if (request.phase === "start") {
-        return await startDeferred.promise;
-      }
-      return _healthyReadiness();
-    });
-    const fakeDispatcher = _createFakeDispatcher();
-    const reportError = vi.fn();
-    const ext = _createFakeExtension();
-    const ctxHandle = _createFakeContext({ mode: "rpc" });
-
-    _trackHandle(
-      bindSession({
-        pi: ext.pi,
-        owner,
-        check,
-        createDispatcher: () => {
-          return fakeDispatcher.dispatcher;
-        },
-        reportError,
-      }),
-    );
-
-    // Before session_start: everything is gated.
+  async function _assertPreStartGating(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctxHandle: Readonly<FakeContextHandle>;
+      requests: readonly unknown[];
+    }>,
+  ): Promise<void> {
+    const { ext, ctxHandle, requests } = options;
     expect(
       await ext.emit(
         "input",
@@ -632,18 +654,20 @@ describe("bindSession", () => {
     expect(ctxHandle.abort).toHaveBeenCalledTimes(2);
     await ext.emit("agent_start", { type: "agent_start" }, ctxHandle.ctx);
     expect(ctxHandle.abort).toHaveBeenCalledTimes(3);
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        body: JSON.stringify({
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "early" }],
-        }),
-      }),
-    ).rejects.toThrow();
+    await _expectTerminalBlockResponse(_postSimpleChat("early"));
     expect(requests).toHaveLength(0);
+  }
 
-    // During session_start: blocked, then waiting; input remains blocked.
+  async function _assertStartTransitionsAndReady(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctxHandle: Readonly<FakeContextHandle>;
+      check: ReturnType<typeof vi.fn>;
+      reportError: ReturnType<typeof vi.fn>;
+      startDeferred: Readonly<Deferred<ReadinessResult>>;
+    }>,
+  ): Promise<void> {
+    const { ext, ctxHandle, startDeferred } = options;
     const startPromise = ext.emit(
       "session_start",
       { type: "session_start", reason: "startup" },
@@ -666,17 +690,49 @@ describe("bindSession", () => {
         ctxHandle.ctx,
       ),
     ).toEqual({ action: "handled" });
-
-    // Once verified: input opens and ready status appears.
     startDeferred.resolve(_healthyReadiness());
     await startPromise;
-    expect(check).toHaveBeenCalledWith(
+    expect(options.check).toHaveBeenCalledWith(
       expect.objectContaining({ phase: "start" }),
     );
     expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
       MAGPIE_RUNTIME_STATUS_KEY,
       `ready · ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} · ?/131072 · 22.0 GiB`,
     );
+    expect(options.reportError).not.toHaveBeenCalled();
+  }
+
+  it("gates input, agent, tools, and chat until session_start restores and verifies the resident", async () => {
+    const { requests } = _installFakeChatFetch();
+    const startDeferred = _createDeferred<ReadinessResult>();
+    const check = vi.fn(async (request: Readonly<SessionCheckRequest>) => {
+      return request.phase === "start"
+        ? await startDeferred.promise
+        : _healthyReadiness();
+    });
+    const reportError = vi.fn();
+    const ext = _createFakeExtension();
+    const ctxHandle = _createFakeContext({ mode: "rpc" });
+    _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner: createSessionOwner(),
+        check,
+        createDispatcher: () => {
+          return _createFakeDispatcher().dispatcher;
+        },
+        reportError,
+      }),
+    );
+
+    await _assertPreStartGating({ ext, ctxHandle, requests });
+    await _assertStartTransitionsAndReady({
+      ext,
+      ctxHandle,
+      check,
+      reportError,
+      startDeferred,
+    });
     expect(
       await ext.emit(
         "input",
@@ -684,7 +740,6 @@ describe("bindSession", () => {
         ctxHandle.ctx,
       ),
     ).toEqual({ action: "continue" });
-    expect(reportError).not.toHaveBeenCalled();
   });
 
   it("holds a reentrancy guard through recursive model_select and calls setModel once", async () => {
@@ -1260,62 +1315,69 @@ describe("bindSession", () => {
     await secondHandle.dispose();
   });
 
-  it("blocks provider chat traffic across a fresh replacement instance after a latched failure", async () => {
-    const { requests } = _installFakeChatFetch();
-    const owner = createSessionOwner();
-    const firstDispatcher = _createFakeDispatcher();
-    const firstExt = _createFakeExtension();
-    const firstCtx = _createFakeContext({ mode: "rpc" });
-
-    _trackHandle(
+  async function _bindAndStartForOwner(
+    options: Readonly<{
+      owner: SessionOwner;
+      reason: "startup" | "reload";
+      check: (
+        request: Readonly<SessionCheckRequest>,
+      ) => Promise<ReadinessResult>;
+    }>,
+  ) {
+    const ext = _createFakeExtension();
+    const ctxHandle = _createFakeContext({ mode: "rpc" });
+    const handle = _trackHandle(
       bindSession({
-        pi: firstExt.pi,
-        owner,
-        check: vi.fn(async () => {
-          return _failedReadiness();
-        }),
+        pi: ext.pi,
+        owner: options.owner,
+        check: options.check,
         createDispatcher: () => {
-          return firstDispatcher.dispatcher;
+          return _createFakeDispatcher().dispatcher;
         },
         reportError: vi.fn(),
       }),
     );
-
-    await firstExt.emit(
+    await ext.emit(
       "session_start",
-      { type: "session_start", reason: "startup" },
-      firstCtx.ctx,
+      { type: "session_start", reason: options.reason },
+      ctxHandle.ctx,
     );
-    await firstExt.emit(
+    return { ext, ctxHandle, handle };
+  }
+
+  async function _runLatchedReloadCycle(owner: SessionOwner) {
+    const first = await _bindAndStartForOwner({
+      owner,
+      reason: "startup",
+      check: vi.fn(async () => {
+        return _failedReadiness();
+      }),
+    });
+    await first.ext.emit(
       "session_shutdown",
       { type: "session_shutdown", reason: "reload" },
-      firstCtx.ctx,
+      first.ctxHandle.ctx,
     );
-
-    const secondDispatcher = _createFakeDispatcher();
     const secondCheck = vi.fn(async () => {
       return _healthyReadiness();
     });
-    const secondExt = _createFakeExtension();
-    const secondCtx = _createFakeContext({ mode: "rpc" });
+    const second = await _bindAndStartForOwner({
+      owner,
+      reason: "reload",
+      check: secondCheck,
+    });
+    return {
+      secondCheck,
+      secondExt: second.ext,
+      secondCtx: second.ctxHandle,
+      secondHandle: second.handle,
+    };
+  }
 
-    const secondHandle = _trackHandle(
-      bindSession({
-        pi: secondExt.pi,
-        owner,
-        check: secondCheck,
-        createDispatcher: () => {
-          return secondDispatcher.dispatcher;
-        },
-        reportError: vi.fn(),
-      }),
-    );
-
-    await secondExt.emit(
-      "session_start",
-      { type: "session_start", reason: "reload" },
-      secondCtx.ctx,
-    );
+  it("blocks provider chat traffic across a fresh replacement instance after a latched failure", async () => {
+    const { requests } = _installFakeChatFetch();
+    const { secondCheck, secondExt, secondCtx, secondHandle } =
+      await _runLatchedReloadCycle(createSessionOwner());
 
     expect(secondCheck).not.toHaveBeenCalled();
     expect(secondCtx.setStatus).toHaveBeenCalledWith(
@@ -1329,15 +1391,7 @@ describe("bindSession", () => {
         secondCtx.ctx,
       ),
     ).toEqual({ action: "handled" });
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        body: JSON.stringify({
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "after reload" }],
-        }),
-      }),
-    ).rejects.toThrow();
+    await _expectTerminalBlockResponse(_postSimpleChat("after reload"));
     expect(
       requests.filter(({ url }) => {
         return url === "/v1/chat/completions";
@@ -1646,15 +1700,9 @@ describe("bindSession", () => {
     expect(owner.getCurrent()).toBeUndefined();
   });
 
-  it("rolls back ownership, handlers, and dispatcher while keeping the admission gate closed if bindSession setup throws", async () => {
-    const { requests } = _installFakeChatFetch();
-    const unwrappedFetch = globalThis.fetch;
-    const owner = createSessionOwner();
-    const fakeDispatcher = _createFakeDispatcher();
-    const reportError = vi.fn();
-    const unsubscribed: string[] = [];
+  function _createFailingRegistrationPi(unsubscribed: string[]): ExtensionAPI {
     let count = 0;
-    const failingPi = {
+    return {
       on: (event: string) => {
         count += 1;
         if (count === 3) {
@@ -1668,6 +1716,16 @@ describe("bindSession", () => {
         return true;
       }),
     } as unknown as ExtensionAPI;
+  }
+
+  it("rolls back ownership, handlers, and dispatcher while keeping the admission gate closed if bindSession setup throws", async () => {
+    const { requests } = _installFakeChatFetch();
+    const unwrappedFetch = globalThis.fetch;
+    const owner = createSessionOwner();
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const unsubscribed: string[] = [];
+    const failingPi = _createFailingRegistrationPi(unsubscribed);
 
     expect(() => {
       bindSession({
@@ -1688,15 +1746,10 @@ describe("bindSession", () => {
     expect(unsubscribed).toHaveLength(2);
     expect(fakeDispatcher.close).toHaveBeenCalledTimes(1);
     expect(globalThis.fetch).not.toBe(unwrappedFetch);
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        body: JSON.stringify({
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "after failed bind" }],
-        }),
-      }),
-    ).rejects.toThrow(/relaunch Magpie|replacement|bind/i);
+    await _expectTerminalBlockResponse(
+      _postSimpleChat("after failed bind"),
+      /relaunch Magpie|replacement|bind/i,
+    );
     expect(requests).toHaveLength(0);
     expect(owner.getFailure()).toBeDefined();
     expect(reportError).toHaveBeenCalledTimes(1);
@@ -2492,7 +2545,6 @@ describe("bindSession", () => {
         reportError,
         onOneShotFailure,
       });
-
       await ext.emit(
         "session_start",
         { type: "session_start", reason: "startup" },
@@ -2505,15 +2557,10 @@ describe("bindSession", () => {
       );
 
       expect(globalThis.fetch).not.toBe(unwrappedFetch);
-      await expect(
-        globalThis.fetch(CHAT_COMPLETIONS_URL, {
-          method: "POST",
-          body: JSON.stringify({
-            model: MAGPIE_MODEL.id,
-            messages: [{ role: "user", content: "missing replacement" }],
-          }),
-        }),
-      ).rejects.toThrow(/relaunch Magpie|replacement/i);
+      await _expectTerminalBlockResponse(
+        _postSimpleChat("missing replacement"),
+        /relaunch Magpie|replacement/i,
+      );
       expect(requests).toHaveLength(0);
       expect(owner.getFailure()?.code).toBe("session-replacement-failed");
       expect(reportError).toHaveBeenCalledTimes(1);
@@ -2550,43 +2597,18 @@ describe("bindSession", () => {
       ctxHandle.ctx,
     );
 
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        body: JSON.stringify({
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "post latch failed reload" }],
-        }),
-      }),
-    ).rejects.toThrow("Original resident failure.");
+    await _expectTerminalBlockResponse(
+      _postSimpleChat("post latch failed reload"),
+      "Original resident failure.",
+    );
     expect(requests).toHaveLength(0);
     expect(owner.getFailure()?.message).toBe("Original resident failure.");
     expect(reportError).toHaveBeenCalled();
   });
 
   it("keeps the admission gate closed if replacement throws before transport installation", async () => {
-    const { requests } = _installFakeChatFetch();
-    const owner = createSessionOwner();
-    const reportError = vi.fn();
-    const ext = _createFakeExtension();
-    const ctxHandle = _createFakeContext({ mode: "rpc" });
-
-    bindSession({
-      pi: ext.pi,
-      owner,
-      check: vi.fn(async () => {
-        return _healthyReadiness();
-      }),
-      createDispatcher: () => {
-        return _createFakeDispatcher().dispatcher;
-      },
-      reportError,
-    });
-    await ext.emit(
-      "session_start",
-      { type: "session_start", reason: "startup" },
-      ctxHandle.ctx,
-    );
+    const { owner, ext, ctxHandle, requests, reportError } =
+      await _createStartedBindHarness({ mode: "rpc" });
     await ext.emit(
       "session_shutdown",
       { type: "session_shutdown", reason: "reload" },
@@ -2604,15 +2626,10 @@ describe("bindSession", () => {
       });
     }).toThrow("dispatcher init failed");
 
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        body: JSON.stringify({
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "after dispatcher fail" }],
-        }),
-      }),
-    ).rejects.toThrow(/relaunch Magpie|replacement|bind/i);
+    await _expectTerminalBlockResponse(
+      _postSimpleChat("after dispatcher fail"),
+      /relaunch Magpie|replacement|bind/i,
+    );
     expect(requests).toHaveLength(0);
     expect(owner.getFailure()).toBeDefined();
     expect(reportError).toHaveBeenCalledTimes(1);
@@ -2761,7 +2778,7 @@ describe("bindSession", () => {
       },
       ctxHandle.ctx,
     );
-    await expect(
+    await _expectTerminalBlockResponse(
       globalThis.fetch(CHAT_COMPLETIONS_URL, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -2770,7 +2787,8 @@ describe("bindSession", () => {
           messages: [{ role: "user", content: "ambiguous aux" }],
         }),
       }),
-    ).rejects.toThrow(/ambiguous|overlap/i);
+      /ambiguous|overlap/i,
+    );
     expect(requests).toHaveLength(0);
     expect(owner.getFailure()?.code).toBe("chat-correlation-ambiguous");
     expect(ctxHandle.abort).toHaveBeenCalled();
@@ -3340,15 +3358,10 @@ describe("bindSession", () => {
       expect(() => {
         magpieModelLock(failingPi);
       }).toThrow("entry registration failed");
-      await expect(
-        globalThis.fetch(CHAT_COMPLETIONS_URL, {
-          method: "POST",
-          body: JSON.stringify({
-            model: MAGPIE_MODEL.id,
-            messages: [{ role: "user", content: "denied after entry failure" }],
-          }),
-        }),
-      ).rejects.toThrow(/replacement|relaunch Magpie/i);
+      await _expectTerminalBlockResponse(
+        _postSimpleChat("denied after entry failure"),
+        /replacement|relaunch Magpie/i,
+      );
       expect(requests).toHaveLength(0);
       expect(errorSpy).toHaveBeenCalledTimes(1);
     } finally {
@@ -3543,8 +3556,20 @@ describe("bindSession", () => {
       options.order === "primary-first"
         ? { payload: options.summaryPayload, headers: options.summaryHeaders }
         : { payload: options.primaryPayload, headers: options.primaryHeaders };
-    await expect(_postChatPayload(first)).rejects.toThrow(/ambiguous/i);
-    await expect(_postChatPayload(second)).rejects.toThrow(/ambiguous/i);
+    const sendPayload = (
+      entry: Readonly<{
+        payload: Readonly<Record<string, unknown>>;
+        headers: Readonly<Record<string, string>>;
+      }>,
+    ): Promise<Response> => {
+      return globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...entry.headers },
+        body: JSON.stringify(entry.payload),
+      });
+    };
+    await _expectTerminalBlockResponse(sendPayload(first), /ambiguous/i);
+    await _expectTerminalBlockResponse(sendPayload(second), /ambiguous/i);
   }
 
   function _expectAmbiguousBlockedResult(
@@ -3706,7 +3731,7 @@ describe("bindSession", () => {
     return { modelRuntime, model };
   }
 
-  type RealProviderHarness = StartedBindHarness & {
+  type RealProviderHarness = StartedSessionCore & {
     modelRuntime: ModelRuntime;
     model: NonNullable<ReturnType<ModelRuntime["getModel"]>>;
     baseFetchCalls: number[];
@@ -3733,41 +3758,10 @@ describe("bindSession", () => {
     options: Readonly<{ mode?: "rpc" | "json"; baseFetch?: typeof fetch }> = {},
   ): Promise<RealProviderHarness> {
     const baseFetchCalls = _installRealProviderBaseFetch(options.baseFetch);
-    const owner = createSessionOwner();
-    const check = vi.fn(async () => {
-      return _healthyReadiness();
-    });
-    const reportError = vi.fn();
-    const onOneShotFailure = vi.fn();
-    const ext = _createFakeExtension();
-    const ctxHandle = _createFakeContext({ mode: options.mode ?? "rpc" });
-    const handle = _trackHandle(
-      bindSession({
-        pi: ext.pi,
-        owner,
-        check,
-        createDispatcher: () => {
-          return _createFakeDispatcher().dispatcher;
-        },
-        reportError,
-        onOneShotFailure,
-      }),
-    );
-    await ext.emit(
-      "session_start",
-      { type: "session_start", reason: "startup" },
-      ctxHandle.ctx,
-    );
+    const core = await _startBoundSession({ mode: options.mode });
     const providerModel = await _createRealProviderModel();
     return {
-      owner,
-      ext,
-      ctxHandle,
-      handle,
-      requests: [],
-      check,
-      reportError,
-      onOneShotFailure,
+      ...core,
       ...providerModel,
       baseFetchCalls,
     };
@@ -3898,12 +3892,21 @@ describe("bindSession", () => {
     ).toMatchObject({ block: true });
   }
 
-  it.each(["with-signal", "without-signal"] as const)(
-    "latches ambiguous primary through real pi-ai openai-completions error path and blocks retries and next input (%s)",
-    async (signalMode) => {
+  type SignalRetryCase =
+    | "with-linked-signal"
+    | "without-provider-signal"
+    | "context-signal-omitted-by-provider";
+
+  it.each([
+    "with-linked-signal",
+    "without-provider-signal",
+    "context-signal-omitted-by-provider",
+  ] as const)(
+    "latches ambiguous primary through real pi-ai without retries or backoff (%s)",
+    async (signalMode: SignalRetryCase) => {
       const harness = await _createRealProviderHarness({ mode: "rpc" });
       const runAbort = new AbortController();
-      if (signalMode === "with-signal") {
+      if (signalMode !== "without-provider-signal") {
         harness.ctxHandle.setSignal(runAbort.signal);
         harness.ctxHandle.abort.mockImplementation(() => {
           runAbort.abort();
@@ -3925,41 +3928,141 @@ describe("bindSession", () => {
         harness,
         prompt: "ambiguous real provider turn",
         headers: primaryHeaders,
-        maxRetries: 1,
-        signal: signalMode === "with-signal" ? runAbort.signal : undefined,
+        maxRetries: 3,
+        signal:
+          signalMode === "with-linked-signal" ? runAbort.signal : undefined,
       });
 
       expect(harness.baseFetchCalls).toHaveLength(0);
       expect(harness.check).toHaveBeenCalledTimes(1);
-      if (signalMode === "with-signal") {
-        expect(getGuardedAttempts()).toBeLessThanOrEqual(1);
-      } else {
+      expect(getGuardedAttempts()).toBe(
+        signalMode === "with-linked-signal" ? 0 : 1,
+      );
+      if (signalMode !== "with-linked-signal") {
         expect(providerMessage.stopReason).toBe("error");
-        expect(providerMessage.errorMessage).toContain("Connection error.");
+        expect(providerMessage.errorMessage).not.toContain("Connection error.");
       }
       await _expectLatchedProviderOutcome({ harness, providerMessage });
     },
   );
 
-  it("latches ambiguous fetch at transport boundary without retries when headerless overlap reaches real pi-ai", async () => {
-    const harness = await _createRealProviderHarness({ mode: "json" });
+  it.each(["with-signal", "without-signal"] as const)(
+    "latches ambiguous fetch at transport boundary without retries when headerless overlap reaches real pi-ai (%s)",
+    async (signalMode) => {
+      const harness = await _createRealProviderHarness({ mode: "json" });
+      const runAbort = new AbortController();
+      if (signalMode === "with-signal") {
+        harness.ctxHandle.setSignal(runAbort.signal);
+        harness.ctxHandle.abort.mockImplementation(() => {
+          runAbort.abort();
+        });
+      }
+      const getGuardedAttempts = _wrapGuardedFetchCounter();
+
+      const providerMessage = await _runRealProviderAttempt({
+        harness,
+        prompt: "headerless prepared turn",
+        maxRetries: 3,
+        signal: signalMode === "with-signal" ? runAbort.signal : undefined,
+      });
+
+      expect(getGuardedAttempts()).toBe(1);
+      expect(harness.baseFetchCalls).toHaveLength(0);
+      expect(harness.onOneShotFailure).toHaveBeenCalled();
+      await _expectLatchedProviderOutcome({ harness, providerMessage });
+    },
+  );
+
+  function _queueMicrotaskAbort(
+    options: Readonly<{ controller: AbortController; offset: number }>,
+  ): void {
+    const step = (remaining: number): void => {
+      if (remaining <= 0) {
+        options.controller.abort(new Error("caller cancelled before classify"));
+        return;
+      }
+      void Promise.resolve().then(() => {
+        step(remaining - 1);
+      });
+    };
+    step(options.offset);
+  }
+
+  function _wrapGuardedFetchWithMicrotaskAbort(
+    options: Readonly<{ controller: AbortController; offset: number }>,
+  ): () => number {
+    let guardedAttempts = 0;
+    const installedFetch = globalThis.fetch;
+    globalThis.fetch = ((input, init) => {
+      guardedAttempts += 1;
+      if (guardedAttempts === 1) {
+        _queueMicrotaskAbort(options);
+      }
+      return installedFetch(input, init);
+    }) as typeof fetch;
+    return () => {
+      return guardedAttempts;
+    };
+  }
+
+  it.each([1, 2, 3] as const)(
+    "preserves ordinary caller cancellation winning before correlation at microtask offset %i",
+    async (offset) => {
+      const harness = await _createRealProviderHarness({ mode: "rpc" });
+      const runAbort = new AbortController();
+      harness.ctxHandle.setSignal(runAbort.signal);
+      harness.ctxHandle.abort.mockImplementation(() => {
+        runAbort.abort();
+      });
+      const getGuardedAttempts = _wrapGuardedFetchWithMicrotaskAbort({
+        controller: runAbort,
+        offset,
+      });
+      const providerMessage = await _runRealProviderAttempt({
+        harness,
+        prompt: "headerless turn cancelled before classification",
+        maxRetries: 1,
+        signal: runAbort.signal,
+      });
+
+      expect(getGuardedAttempts()).toBe(1);
+      expect(harness.baseFetchCalls).toHaveLength(0);
+      expect(providerMessage.stopReason).toBe("aborted");
+      expect(
+        await harness.ext.emit(
+          "message_end",
+          { type: "message_end", message: providerMessage },
+          harness.ctxHandle.ctx,
+        ),
+      ).toBeUndefined();
+      expect(harness.owner.getFailure()).toBeUndefined();
+      expect(
+        await harness.ext.emit(
+          "input",
+          { type: "input", text: "follow up" },
+          harness.ctxHandle.ctx,
+        ),
+      ).toEqual({ action: "continue" });
+    },
+  );
+
+  it("retains correlation latch when caller abort arrives after ambiguity already latched", async () => {
+    const harness = await _createRealProviderHarness({ mode: "rpc" });
     const runAbort = new AbortController();
     harness.ctxHandle.setSignal(runAbort.signal);
-    harness.ctxHandle.abort.mockImplementation(() => {
-      runAbort.abort();
+    const getGuardedAttempts = _wrapGuardedFetchWithMicrotaskAbort({
+      controller: runAbort,
+      offset: 6,
     });
-    const getGuardedAttempts = _wrapGuardedFetchCounter();
-
     const providerMessage = await _runRealProviderAttempt({
       harness,
-      prompt: "headerless prepared turn",
-      maxRetries: 1,
+      prompt: "headerless turn cancelled after latch",
+      maxRetries: 3,
       signal: runAbort.signal,
     });
 
     expect(getGuardedAttempts()).toBe(1);
     expect(harness.baseFetchCalls).toHaveLength(0);
-    expect(harness.onOneShotFailure).toHaveBeenCalled();
     await _expectLatchedProviderOutcome({ harness, providerMessage });
   });
 

@@ -259,6 +259,259 @@ describe("Magpie's skill discovery", () => {
 });
 
 describe("magpieModelLock", () => {
+  type LockSwitchFixture = {
+    sessionDir: string;
+    targetCwd: string;
+    packageDir: string;
+    configDir: string;
+    foreignSession: string;
+    collidingSession: string;
+  };
+
+  function _seedLockSwitchFiles(directory: string): LockSwitchFixture {
+    const sessionDir = join(directory, "sessions");
+    const foreignDir = join(directory, "foreign");
+    const targetCwd = join(directory, "target-cwd");
+    const packageDir = join(directory, "package");
+    mkdirSync(sessionDir, { recursive: true });
+    mkdirSync(foreignDir, { recursive: true });
+    mkdirSync(targetCwd, { recursive: true });
+    mkdirSync(packageDir, { recursive: true });
+    const configDir = ".pi-isolated-0123456789abcdef0123456789abcdef";
+    writeFileSync(
+      join(packageDir, "package.json"),
+      JSON.stringify({
+        name: "@earendil-works/pi-coding-agent",
+        version: "1.8.0",
+        bin: { pi: "dist/bundle/cli.js" },
+        piConfig: { configDir },
+      }),
+    );
+    const foreignSession = join(foreignDir, "other.jsonl");
+    writeFileSync(
+      foreignSession,
+      `${JSON.stringify({ type: "session", id: "other", cwd: targetCwd })}\n`,
+    );
+    const collidingSession = join(sessionDir, "collide.jsonl");
+    writeFileSync(
+      collidingSession,
+      `${JSON.stringify({ type: "session", id: "collide", cwd: targetCwd })}\n`,
+    );
+    return {
+      sessionDir,
+      targetCwd,
+      packageDir,
+      configDir,
+      foreignSession,
+      collidingSession,
+    };
+  }
+
+  async function _assertSwitchConfinement(
+    options: Readonly<{
+      beforeSwitch: ((event: unknown, ctx: unknown) => unknown) | undefined;
+      ctx: Record<string, unknown>;
+      fixture: Readonly<LockSwitchFixture>;
+    }>,
+  ): Promise<void> {
+    const { beforeSwitch, ctx, fixture } = options;
+    const resumeEvent = (targetSessionFile: string) => {
+      return {
+        type: "session_before_switch",
+        reason: "resume",
+        targetSessionFile,
+      };
+    };
+    expect(beforeSwitch).toBeDefined();
+    expect(
+      await beforeSwitch?.(resumeEvent(fixture.foreignSession), ctx),
+    ).toEqual({ cancel: true });
+    expect(
+      await beforeSwitch?.(resumeEvent(fixture.collidingSession), ctx),
+    ).toBeUndefined();
+    mkdirSync(join(fixture.targetCwd, fixture.configDir));
+    expect(
+      await beforeSwitch?.(resumeEvent(fixture.collidingSession), ctx),
+    ).toEqual({ cancel: true });
+    expect(
+      await beforeSwitch?.(
+        { type: "session_before_switch", reason: "new" },
+        ctx,
+      ),
+    ).toBeUndefined();
+  }
+
+  async function _assertFirstInstanceLatch(
+    options: Readonly<{
+      first: ReturnType<typeof _createMockPi>;
+      ctx: Record<string, unknown>;
+      setModel: ReturnType<typeof vi.fn>;
+      notify: ReturnType<typeof vi.fn>;
+      setStatus: ReturnType<typeof vi.fn>;
+      abort: ReturnType<typeof vi.fn>;
+    }>,
+  ): Promise<void> {
+    const { first, ctx } = options;
+    await first.handlers.get("session_start")?.(
+      { type: "session_start", reason: "resume" },
+      ctx,
+    );
+    expect(options.notify).toHaveBeenCalled();
+    expect(options.setModel).not.toHaveBeenCalled();
+    expect(options.setStatus).toHaveBeenCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      expect.stringContaining("blocked"),
+    );
+    const input = await first.handlers.get("input")?.(
+      { type: "input", text: "hello", source: "interactive" },
+      ctx,
+    );
+    expect(input).toEqual({ action: "handled" });
+    const tool = await first.handlers.get("tool_call")?.(
+      { type: "tool_call", toolCallId: "t1", toolName: "read", input: {} },
+      ctx,
+    );
+    expect(tool).toMatchObject({ block: true });
+    await first.handlers.get("before_agent_start")?.(
+      { type: "before_agent_start" },
+      ctx,
+    );
+    expect(options.abort).toHaveBeenCalled();
+    await first.handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "reload" },
+      ctx,
+    );
+    expect(options.setStatus).toHaveBeenLastCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      undefined,
+    );
+  }
+
+  function _createReplacementLockContext(sessionDir: string) {
+    const activeModel = _createPrescribedModel();
+    const setStatus = vi.fn();
+    return {
+      setStatus,
+      ctx: {
+        mode: "rpc" as const,
+        model: activeModel,
+        scopedModels: [{ model: activeModel }],
+        sessionManager: {
+          getSessionDir: () => {
+            return sessionDir;
+          },
+        },
+        ui: { notify: vi.fn(), setStatus },
+        abort: vi.fn(),
+      },
+    };
+  }
+
+  function _installWireRequestRecorder(): Array<{ url: string }> {
+    const wireRequests: Array<{ url: string }> = [];
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+      wireRequests.push({ url: new URL(String(input)).pathname });
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    return wireRequests;
+  }
+
+  async function _assertLatchedChatBlocked(
+    wireRequests: ReadonlyArray<Readonly<{ url: string }>>,
+  ): Promise<void> {
+    const blocked = await globalThis.fetch(
+      "http://127.0.0.1:11434/v1/chat/completions",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      },
+    );
+    expect(blocked.status).toBe(403);
+    expect(blocked.headers.get("x-should-retry")).toBe("false");
+    expect(
+      wireRequests.filter(({ url }) => {
+        return url === "/v1/chat/completions";
+      }),
+    ).toHaveLength(0);
+  }
+
+  async function _assertReplacementRemainsLatched(
+    sessionDir: string,
+  ): Promise<void> {
+    const second = _createMockPi(
+      vi.fn(async () => {
+        return true;
+      }),
+    );
+    const wireRequests = _installWireRequestRecorder();
+    magpieModelLock(second.pi);
+    const replacement = _createReplacementLockContext(sessionDir);
+    await second.handlers.get("session_start")?.(
+      { type: "session_start", reason: "reload" },
+      replacement.ctx,
+    );
+    expect(replacement.setStatus).toHaveBeenCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      expect.stringContaining("blocked"),
+    );
+    expect(
+      await second.handlers.get("input")?.(
+        { type: "input", text: "after reload", source: "rpc" },
+        replacement.ctx,
+      ),
+    ).toEqual({ action: "handled" });
+    await _assertLatchedChatBlocked(wireRequests);
+    await second.handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      replacement.ctx,
+    );
+  }
+
+  async function _runLockSwitchAndLatchFlow(directory: string): Promise<void> {
+    const fixture = _seedLockSwitchFiles(directory);
+    process.env["PI_PACKAGE_DIR"] = fixture.packageDir;
+    const setModel = vi.fn(async () => {
+      return false;
+    });
+    const first = _createMockPi(setModel);
+    magpieModelLock(first.pi);
+    const activeModel = _createPrescribedModel({
+      baseUrl: "http://127.0.0.1:9999/v1",
+    });
+    const abort = vi.fn();
+    const notify = vi.fn();
+    const setStatus = vi.fn();
+    const ctx = {
+      mode: "rpc" as const,
+      model: activeModel,
+      scopedModels: [{ model: activeModel }],
+      sessionManager: {
+        getSessionDir: () => {
+          return fixture.sessionDir;
+        },
+      },
+      ui: { notify, setStatus },
+      abort,
+    };
+    await _assertSwitchConfinement({
+      beforeSwitch: first.handlers.get("session_before_switch"),
+      ctx,
+      fixture,
+    });
+    await _assertFirstInstanceLatch({
+      first,
+      ctx,
+      setModel,
+      notify,
+      setStatus,
+      abort,
+    });
+    await _assertReplacementRemainsLatched(fixture.sessionDir);
+  }
+
   it("cancels foreign or colliding-configDir switches, publishes status, and latches failure across replacement", async () => {
     const directory = mkdtempSync(join(tmpdir(), "magpie-lock-"));
     const prevPackageDir = process.env["PI_PACKAGE_DIR"];
@@ -271,203 +524,7 @@ describe("magpieModelLock", () => {
       });
     _resetGlobalOwner();
     try {
-      const sessionDir = join(directory, "sessions");
-      const foreignDir = join(directory, "foreign");
-      const targetCwd = join(directory, "target-cwd");
-      const packageDir = join(directory, "package");
-      mkdirSync(sessionDir, { recursive: true });
-      mkdirSync(foreignDir, { recursive: true });
-      mkdirSync(targetCwd, { recursive: true });
-      mkdirSync(packageDir, { recursive: true });
-      const configDir = ".pi-isolated-0123456789abcdef0123456789abcdef";
-      writeFileSync(
-        join(packageDir, "package.json"),
-        JSON.stringify({
-          name: "@earendil-works/pi-coding-agent",
-          version: "1.8.0",
-          bin: { pi: "dist/bundle/cli.js" },
-          piConfig: { configDir },
-        }),
-      );
-      const foreignSession = join(foreignDir, "other.jsonl");
-      writeFileSync(
-        foreignSession,
-        `${JSON.stringify({ type: "session", id: "other", cwd: targetCwd })}\n`,
-      );
-      const collidingSession = join(sessionDir, "collide.jsonl");
-      writeFileSync(
-        collidingSession,
-        `${JSON.stringify({ type: "session", id: "collide", cwd: targetCwd })}\n`,
-      );
-
-      process.env["PI_PACKAGE_DIR"] = packageDir;
-      const setModel = vi.fn(async () => {
-        return false;
-      });
-      const first = _createMockPi(setModel);
-      magpieModelLock(first.pi);
-
-      let activeModel: Record<string, unknown> = _createPrescribedModel({
-        baseUrl: "http://127.0.0.1:9999/v1",
-      });
-      const abort = vi.fn();
-      const notify = vi.fn();
-      const setStatus = vi.fn();
-      const ctx = {
-        mode: "rpc" as const,
-        get model() {
-          return activeModel;
-        },
-        scopedModels: [{ model: activeModel }],
-        sessionManager: {
-          getSessionDir: () => {
-            return sessionDir;
-          },
-        },
-        ui: { notify, setStatus },
-        abort,
-      };
-
-      const beforeSwitch = first.handlers.get("session_before_switch");
-      expect(beforeSwitch).toBeDefined();
-      expect(
-        await beforeSwitch?.(
-          {
-            type: "session_before_switch",
-            reason: "resume",
-            targetSessionFile: foreignSession,
-          },
-          ctx,
-        ),
-      ).toEqual({ cancel: true });
-
-      expect(
-        await beforeSwitch?.(
-          {
-            type: "session_before_switch",
-            reason: "resume",
-            targetSessionFile: collidingSession,
-          },
-          ctx,
-        ),
-      ).toBeUndefined();
-
-      mkdirSync(join(targetCwd, configDir));
-      expect(
-        await beforeSwitch?.(
-          {
-            type: "session_before_switch",
-            reason: "resume",
-            targetSessionFile: collidingSession,
-          },
-          ctx,
-        ),
-      ).toEqual({ cancel: true });
-
-      expect(
-        await beforeSwitch?.(
-          { type: "session_before_switch", reason: "new" },
-          ctx,
-        ),
-      ).toBeUndefined();
-
-      const sessionStart = first.handlers.get("session_start");
-      await sessionStart?.({ type: "session_start", reason: "resume" }, ctx);
-      expect(notify).toHaveBeenCalled();
-      expect(setModel).not.toHaveBeenCalled();
-      expect(setStatus).toHaveBeenCalledWith(
-        MAGPIE_RUNTIME_STATUS_KEY,
-        expect.stringContaining("blocked"),
-      );
-
-      const inputHandler = first.handlers.get("input");
-      const blockedInput = await inputHandler?.(
-        { type: "input", text: "hello", source: "interactive" },
-        ctx,
-      );
-      expect(blockedInput).toEqual({ action: "handled" });
-
-      const toolCallHandler = first.handlers.get("tool_call");
-      const blockedTool = await toolCallHandler?.(
-        { type: "tool_call", toolCallId: "t1", toolName: "read", input: {} },
-        ctx,
-      );
-      expect(blockedTool).toMatchObject({ block: true });
-
-      const beforeAgentStart = first.handlers.get("before_agent_start");
-      await beforeAgentStart?.({ type: "before_agent_start" }, ctx);
-      expect(abort).toHaveBeenCalled();
-
-      // Simulate replacement with a fresh extension instance and same owner.
-      const shutdown = first.handlers.get("session_shutdown");
-      await shutdown?.({ type: "session_shutdown", reason: "reload" }, ctx);
-      expect(setStatus).toHaveBeenLastCalledWith(
-        MAGPIE_RUNTIME_STATUS_KEY,
-        undefined,
-      );
-
-      const secondSetModel = vi.fn(async () => {
-        return true;
-      });
-      const second = _createMockPi(secondSetModel);
-      const wireRequests: Array<{ url: string }> = [];
-      globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
-        wireRequests.push({ url: new URL(String(input)).pathname });
-        return new Response("{}", { status: 200 });
-      }) as typeof fetch;
-
-      magpieModelLock(second.pi);
-
-      activeModel = _createPrescribedModel();
-      const secondSetStatus = vi.fn();
-      const secondAbort = vi.fn();
-      const secondCtx = {
-        mode: "rpc" as const,
-        get model() {
-          return activeModel;
-        },
-        scopedModels: [{ model: activeModel }],
-        sessionManager: {
-          getSessionDir: () => {
-            return sessionDir;
-          },
-        },
-        ui: { notify: vi.fn(), setStatus: secondSetStatus },
-        abort: secondAbort,
-      };
-      await second.handlers.get("session_start")?.(
-        { type: "session_start", reason: "reload" },
-        secondCtx,
-      );
-      expect(secondSetStatus).toHaveBeenCalledWith(
-        MAGPIE_RUNTIME_STATUS_KEY,
-        expect.stringContaining("blocked"),
-      );
-      expect(
-        await second.handlers.get("input")?.(
-          { type: "input", text: "after reload", source: "rpc" },
-          secondCtx,
-        ),
-      ).toEqual({ action: "handled" });
-      await expect(
-        globalThis.fetch("http://127.0.0.1:11434/v1/chat/completions", {
-          method: "POST",
-          body: JSON.stringify({
-            model: MAGPIE_MODEL.id,
-            messages: [{ role: "user", content: "hi" }],
-          }),
-        }),
-      ).rejects.toThrow();
-      expect(
-        wireRequests.filter(({ url }) => {
-          return url === "/v1/chat/completions";
-        }),
-      ).toHaveLength(0);
-
-      await second.handlers.get("session_shutdown")?.(
-        { type: "session_shutdown", reason: "quit" },
-        secondCtx,
-      );
+      await _runLockSwitchAndLatchFlow(directory);
     } finally {
       globalThis.fetch = prevFetch;
       stderrSpy.mockRestore();

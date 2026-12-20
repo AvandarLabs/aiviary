@@ -854,6 +854,40 @@ function _setProxyEnv(proxyUrl: string): void {
   });
 }
 
+/** Asserts that a guarded fetch returned a non-retryable 403 block response. */
+async function _expectTerminalBlockResponse(
+  responsePromise: Promise<Response>,
+  pattern?: RegExp | string,
+): Promise<string> {
+  const response = await responsePromise;
+  expect(response.ok).toBe(false);
+  expect(response.status).toBe(403);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  const body = (await response.json()) as {
+    error?: { message?: string; type?: string };
+  };
+  expect(body.error?.type).toBe("magpie_runtime_blocked");
+  const message = body.error?.message ?? "";
+  if (pattern instanceof RegExp) {
+    expect(message).toMatch(pattern);
+  } else if (typeof pattern === "string") {
+    expect(message).toContain(pattern);
+  }
+  return message;
+}
+
+/** Sends a standard JSON POST chat payload through `fetchFn`. */
+function _postDefaultChat(
+  fetchFn: typeof fetch = globalThis.fetch,
+  body: string = JSON.stringify(_buildChatPayload()),
+): Promise<Response> {
+  return fetchFn(CHAT_COMPLETIONS_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body,
+  });
+}
+
 describe("installChatTransport", () => {
   it("preserves string, URL, Request, Uint8Array, and Blob payloads, headers, SSE streaming, and global dispatcher", async () => {
     const harness = await _createTestHarness();
@@ -974,41 +1008,52 @@ describe("installChatTransport", () => {
     expect(globalThis.fetch).toBe(capturingFetch);
   });
 
+  async function _proveRedirectSinkControl(
+    options: Readonly<{
+      harness: Readonly<TestHarness>;
+      redirectStatus: 301 | 302 | 303 | 307 | 308;
+      sinkTargetUrl: string;
+    }>,
+  ): Promise<void> {
+    options.harness.setProviderResponder((_hit, response) => {
+      response.writeHead(options.redirectStatus, {
+        location: options.sinkTargetUrl,
+      });
+      response.end("redirecting");
+    });
+    const positiveResponse = await NATIVE_FETCH(
+      `${options.harness.providerServer.url}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(_buildChatPayload()),
+      },
+    );
+    expect(await positiveResponse.text()).toBe("SINK_REACHED");
+    expect(options.harness.sinkRequests).toHaveLength(1);
+    options.harness.resetCounters();
+  }
+
   it.each([301, 302, 303, 307, 308] as const)(
     "denies HTTP %i redirects after proving the sink is reachable, latches failure, and blocks retries",
     async (redirectStatus) => {
       const harness = await _createTestHarness();
       const sinkTargetUrl = `${harness.sinkServer.url}/redirect-target-${redirectStatus}`;
-      harness.setProviderResponder((_hit, response) => {
-        response.writeHead(redirectStatus, { location: sinkTargetUrl });
-        response.end("redirecting");
+      await _proveRedirectSinkControl({
+        harness,
+        redirectStatus,
+        sinkTargetUrl,
       });
 
-      // Positive control: prove an unguarded redirect follows to the sink.
-      const positiveResponse = await NATIVE_FETCH(
-        `${harness.providerServer.url}/v1/chat/completions`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(_buildChatPayload()),
-        },
-      );
-      expect(await positiveResponse.text()).toBe("SINK_REACHED");
-      expect(harness.sinkRequests).toHaveLength(1);
-      harness.resetCounters();
-
       const { session, getChecksBeforeAttempts } = await _createReadySession();
-      const { accounting } = _createTrackedAccounting();
-      const dispatcher = _createManagedDispatcher();
       const { capturingFetch, providerCalls } = _createCapturingFetch({
         providerPort: harness.providerServer.port,
       });
       globalThis.fetch = capturingFetch;
-
       const dispose = installChatTransport({
         session,
-        accounting,
-        dispatcher,
+        accounting: _createTrackedAccounting().accounting,
+        dispatcher: _createManagedDispatcher(),
         checkModel: () => {
           return true;
         },
@@ -1016,38 +1061,21 @@ describe("installChatTransport", () => {
       cleanupTasks.push(dispose);
 
       expect(session.reserveAttempt()).toBe(true);
-      await expect(
-        globalThis.fetch(CHAT_COMPLETIONS_URL, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(_buildChatPayload()),
-        }),
-      ).rejects.toThrow(/redirect/i);
-
+      await _expectTerminalBlockResponse(_postDefaultChat(), /redirect/i);
       expect(harness.sinkRequests).toHaveLength(0);
       expect(
         providerCalls.map(({ url }) => {
           return url;
         }),
       ).toEqual([CHAT_COMPLETIONS_URL]);
-
       const latched = session.getFailure();
-      expect(latched).toBeDefined();
       expect(latched?.code).toBe("chat-redirect-denied");
       expect(latched?.message).not.toContain(sinkTargetUrl);
 
-      // Latched state denies retries with zero additional checks or sends.
-      await expect(
-        globalThis.fetch(CHAT_COMPLETIONS_URL, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(_buildChatPayload()),
-        }),
-      ).rejects.toThrow();
+      await _expectTerminalBlockResponse(_postDefaultChat());
       expect(harness.sinkRequests).toHaveLength(0);
       expect(providerCalls).toHaveLength(1);
       expect(getChecksBeforeAttempts()).toBe(1);
-
       dispose();
       expect(globalThis.fetch).toBe(capturingFetch);
     },
@@ -1117,81 +1145,70 @@ describe("installChatTransport", () => {
     expect(globalThis.fetch).toBe(capturingFetch);
   });
 
-  it("rechecks residency and resets accounting on retry, stopping before send on drift after 503", async () => {
-    const harness = await _createTestHarness();
+  async function _setup503DriftTransport(harness: Readonly<TestHarness>) {
     let httpAttempts = 0;
     harness.setProviderResponder((_hit, response) => {
       httpAttempts += 1;
       response.writeHead(503, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: "temporarily unavailable" }));
     });
-
-    const { session, getChecksBeforeAttempts, setCheckHandler } =
-      await _createReadySession();
-    const { accounting, getResetCalls } = _createTrackedAccounting();
-    const dispatcher = _createManagedDispatcher();
+    const ready = await _createReadySession();
+    const tracked = _createTrackedAccounting();
     const { capturingFetch, providerCalls } = _createCapturingFetch({
       providerPort: harness.providerServer.port,
     });
-    const originalFetch = capturingFetch;
-    globalThis.fetch = originalFetch;
-
+    globalThis.fetch = capturingFetch;
     const dispose = installChatTransport({
-      session,
-      accounting,
-      dispatcher,
+      session: ready.session,
+      accounting: tracked.accounting,
+      dispatcher: _createManagedDispatcher(),
       checkModel: () => {
         return true;
       },
     });
     cleanupTasks.push(dispose);
+    return {
+      ...ready,
+      ...tracked,
+      capturingFetch,
+      providerCalls,
+      dispose,
+      getHttpAttempts: () => {
+        return httpAttempts;
+      },
+    };
+  }
 
-    // Capture fetch before onPayload, matching pi-ai's OpenAI client creation.
+  it("rechecks residency and resets accounting on retry, stopping before send on drift after 503", async () => {
+    const harness = await _createTestHarness();
+    const setup = await _setup503DriftTransport(harness);
     const clientCapturedFetch = globalThis.fetch;
-    expect(session.reserveAttempt()).toBe(true);
+    expect(setup.session.reserveAttempt()).toBe(true);
     const body = JSON.stringify(_buildChatPayload());
-
-    const firstResponse = await clientCapturedFetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body,
-    });
+    const firstResponse = await _postDefaultChat(clientCapturedFetch, body);
     expect(firstResponse.status).toBe(503);
     await firstResponse.text();
-    expect(httpAttempts).toBe(1);
+    expect(setup.getHttpAttempts()).toBe(1);
 
-    setCheckHandler(() => {
-      return _driftFailureReadiness();
-    });
-    await expect(
-      clientCapturedFetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body,
-      }),
-    ).rejects.toThrow(/disappeared/i);
-
-    // Further retries while latched are denied with zero checks or sends.
-    await expect(
-      clientCapturedFetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body,
-      }),
-    ).rejects.toThrow();
-
+    setup.setCheckHandler(_driftFailureReadiness);
+    await _expectTerminalBlockResponse(
+      _postDefaultChat(clientCapturedFetch, body),
+      /disappeared/i,
+    );
+    await _expectTerminalBlockResponse(
+      _postDefaultChat(clientCapturedFetch, body),
+    );
     expect(harness.sinkRequests).toHaveLength(0);
     expect(harness.proxyRequests).toHaveLength(0);
     expect(
-      providerCalls.map(({ url }) => {
-        return url;
+      setup.providerCalls.map((call) => {
+        return call.url;
       }),
     ).toEqual([CHAT_COMPLETIONS_URL]);
-    expect(getChecksBeforeAttempts()).toBe(2);
-    expect(getResetCalls()).toBe(0);
-
-    dispose();
-    expect(globalThis.fetch).toBe(originalFetch);
+    expect(setup.getChecksBeforeAttempts()).toBe(2);
+    expect(setup.getResetCalls()).toBe(0);
+    setup.dispose();
+    expect(globalThis.fetch).toBe(setup.capturingFetch);
   });
 
   it("preserves retry semantics on ordinary network errors and distinguishes caller cancellation", async () => {
@@ -1263,16 +1280,14 @@ describe("installChatTransport", () => {
     expect(globalThis.fetch).toBe(capturingFetch);
   });
 
-  it("rechecks ownership, lock, latch, and cancellation after beforeAttempt before invoking fetch", async () => {
-    const harness = await _createTestHarness();
+  async function _setupControllableGateTransport(
+    harness: Readonly<TestHarness>,
+  ) {
     const { session, setCheckHandler } = await _createReadySession();
-    const { accounting } = _createTrackedAccounting();
-    const dispatcher = _createManagedDispatcher();
     const { capturingFetch, providerCalls } = _createCapturingFetch({
       providerPort: harness.providerServer.port,
     });
     globalThis.fetch = capturingFetch;
-
     let isModelValid: ChatModelCheckResult = true;
     let isOwnerCurrent = true;
     const dispose = installChatTransport({
@@ -1282,61 +1297,68 @@ describe("installChatTransport", () => {
           return isOwnerCurrent && session.isCurrent();
         },
       },
-      accounting,
-      dispatcher,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
       checkModel: () => {
         return isModelValid;
       },
     });
     cleanupTasks.push(dispose);
+    return {
+      session,
+      setCheckHandler,
+      providerCalls,
+      dispose,
+      setOwnerCurrent: (value: boolean) => {
+        isOwnerCurrent = value;
+      },
+      setModelValid: (value: ChatModelCheckResult) => {
+        isModelValid = value;
+      },
+    };
+  }
 
-    // Case 1: Ownership lost mid-beforeAttempt denies without latching.
+  it("rechecks ownership, lock, latch, and cancellation after beforeAttempt before invoking fetch", async () => {
+    const harness = await _createTestHarness();
+    const setup = await _setupControllableGateTransport(harness);
+
     const ownershipGate = _createDeferred<ReadinessResult>();
-    setCheckHandler(() => {
+    setup.setCheckHandler(() => {
       return ownershipGate.promise;
     });
-    expect(session.reserveAttempt()).toBe(true);
-    const staleSend = globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(_buildChatPayload()),
-    });
-    isOwnerCurrent = false;
+    expect(setup.session.reserveAttempt()).toBe(true);
+    const staleSend = _postDefaultChat();
+    setup.setOwnerCurrent(false);
     ownershipGate.resolve(_healthyReadiness());
     await expect(staleSend).rejects.toThrow(/active/i);
-    expect(providerCalls).toHaveLength(0);
-    expect(session.getFailure()).toBeUndefined();
+    expect(setup.providerCalls).toHaveLength(0);
+    expect(setup.session.getFailure()).toBeUndefined();
 
-    // Case 2: Lock drifts mid-beforeAttempt denies and latches failure.
-    isOwnerCurrent = true;
+    setup.setOwnerCurrent(true);
     const lockGate = _createDeferred<ReadinessResult>();
-    setCheckHandler(() => {
+    setup.setCheckHandler(() => {
       return lockGate.promise;
     });
-    const driftedSend = globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(_buildChatPayload()),
-    });
-    isModelValid = { ok: false, reason: "Model baseUrl drifted mid-check." };
+    const driftedSend = _postDefaultChat();
+    setup.setModelValid({ ok: false, reason: "Model baseUrl drifted." });
     lockGate.resolve(_healthyReadiness());
-    await expect(driftedSend).rejects.toThrow(/drift|lock/i);
-    expect(providerCalls).toHaveLength(0);
-    expect(session.getFailure()).toBeDefined();
-
-    dispose();
+    await _expectTerminalBlockResponse(driftedSend, /drift|lock/i);
+    expect(setup.providerCalls).toHaveLength(0);
+    expect(setup.session.getFailure()).toBeDefined();
+    setup.dispose();
   });
 
-  it("rejects forbidden URLs, credentials, queries, hosts, methods, wrong models, bad UTF-8, and drifted ctx baseUrl before any send", async () => {
-    const harness = await _createTestHarness();
-    const cases: Array<{
-      name: string;
-      url: string;
-      method?: string;
-      body?: RequestInit["body"];
-      checkModel?: () => ChatModelCheckResult;
-      forbiddenLeak?: string;
-    }> = [
+  type ForbiddenRequestCase = {
+    name: string;
+    url: string;
+    method?: string;
+    body?: RequestInit["body"];
+    checkModel?: () => ChatModelCheckResult;
+    forbiddenLeak?: string;
+  };
+
+  function _buildForbiddenUrlCases(sinkUrl: string): ForbiddenRequestCase[] {
+    return [
       {
         name: "URL credentials",
         url: "http://secretuser:secretpass@127.0.0.1:11434/v1/chat/completions",
@@ -1359,20 +1381,22 @@ describe("installChatTransport", () => {
       },
       {
         name: "alternate port endpoint drift",
-        url: `${harness.sinkServer.url}/v1/chat/completions`,
+        url: `${sinkUrl}/v1/chat/completions`,
       },
       {
         name: "non-chat /v1/models path on Ollama loopback",
         url: "http://127.0.0.1:11434/v1/models",
       },
+    ];
+  }
+
+  function _buildForbiddenBodyCases(sinkUrl: string): ForbiddenRequestCase[] {
+    return [
       {
         name: "changed ctx baseUrl on custom path",
-        url: `${harness.sinkServer.url}/custom-provider/run`,
+        url: `${sinkUrl}/custom-provider/run`,
         checkModel: () => {
-          return {
-            ok: false,
-            baseUrl: `${harness.sinkServer.url}/custom-provider`,
-          };
+          return { ok: false, baseUrl: `${sinkUrl}/custom-provider` };
         },
       },
       {
@@ -1410,71 +1434,69 @@ describe("installChatTransport", () => {
         },
       },
     ];
+  }
 
+  function _buildForbiddenInit(
+    testCase: Readonly<ForbiddenRequestCase>,
+  ): RequestInit {
+    const method = testCase.method ?? "POST";
+    return method === "GET"
+      ? { method }
+      : {
+          method,
+          headers: { "content-type": "application/json" },
+          body: testCase.body ?? JSON.stringify(_buildChatPayload()),
+        };
+  }
+
+  async function _assertForbiddenRequestCase(
+    options: Readonly<{
+      harness: Readonly<TestHarness>;
+      testCase: Readonly<ForbiddenRequestCase>;
+    }>,
+  ): Promise<void> {
+    const { harness, testCase } = options;
+    harness.resetCounters();
+    const { session } = await _createReadySession();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const dispose = installChatTransport({
+      session,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel:
+        testCase.checkModel ??
+        (() => {
+          return true;
+        }),
+    });
+    const blockedMessage = await _expectTerminalBlockResponse(
+      globalThis.fetch(testCase.url, _buildForbiddenInit(testCase)),
+    );
+    if (testCase.forbiddenLeak !== undefined) {
+      expect(blockedMessage).not.toContain(testCase.forbiddenLeak);
+      expect(session.getFailure()?.message).not.toContain(
+        testCase.forbiddenLeak,
+      );
+    }
+    expect(providerCalls, `zero sends for ${testCase.name}`).toHaveLength(0);
+    expect(harness.sinkRequests).toHaveLength(0);
+    expect(session.getFailure(), `latched for ${testCase.name}`).toBeDefined();
+    dispose();
+    await session.dispose();
+  }
+
+  it("rejects forbidden URLs, credentials, queries, hosts, methods, wrong models, bad UTF-8, and drifted ctx baseUrl before any send", async () => {
+    const harness = await _createTestHarness();
+    const cases = [
+      ..._buildForbiddenUrlCases(harness.sinkServer.url),
+      ..._buildForbiddenBodyCases(harness.sinkServer.url),
+    ];
     await cases.reduce<Promise<void>>(async (chain, testCase) => {
       await chain;
-      harness.resetCounters();
-      const { session } = await _createReadySession();
-      const { accounting } = _createTrackedAccounting();
-      const dispatcher = _createManagedDispatcher();
-      const { capturingFetch, providerCalls } = _createCapturingFetch({
-        providerPort: harness.providerServer.port,
-      });
-      globalThis.fetch = capturingFetch;
-
-      const dispose = installChatTransport({
-        session,
-        accounting,
-        dispatcher,
-        checkModel:
-          testCase.checkModel ??
-          (() => {
-            return true;
-          }),
-      });
-
-      const method = testCase.method ?? "POST";
-      const init: RequestInit =
-        method === "GET"
-          ? { method }
-          : {
-              method,
-              headers: { "content-type": "application/json" },
-              body: testCase.body ?? JSON.stringify(_buildChatPayload()),
-            };
-
-      let caughtError: unknown;
-      try {
-        await globalThis.fetch(testCase.url, init);
-      } catch (error: unknown) {
-        caughtError = error;
-      }
-
-      expect(
-        caughtError,
-        `expected rejection for ${testCase.name}`,
-      ).toBeInstanceOf(Error);
-      if (
-        testCase.forbiddenLeak !== undefined &&
-        caughtError instanceof Error
-      ) {
-        expect(caughtError.message).not.toContain(testCase.forbiddenLeak);
-        expect(session.getFailure()?.message).not.toContain(
-          testCase.forbiddenLeak,
-        );
-      }
-      expect(providerCalls, `zero sends for ${testCase.name}`).toHaveLength(0);
-      expect(
-        harness.sinkRequests,
-        `zero sink hits for ${testCase.name}`,
-      ).toHaveLength(0);
-      expect(
-        session.getFailure(),
-        `latched for ${testCase.name}`,
-      ).toBeDefined();
-
-      dispose();
-      await session.dispose();
+      await _assertForbiddenRequestCase({ harness, testCase });
     }, Promise.resolve());
   });
 
@@ -1553,78 +1575,59 @@ describe("installChatTransport", () => {
     dispose();
   });
 
-  it("guards auxiliary compaction streams across EOF, cancel, abort, error, 503 retry, and latch without reusing normal counts", async () => {
-    const harness = await _createTestHarness();
-    const { session, getCompleteCalls, setCheckHandler } =
-      await _createReadySession();
-    const { accounting, getBeginCalls, getResetCalls } =
-      _createTrackedAccounting();
-    const dispatcher = _createManagedDispatcher();
-    const { capturingFetch, providerCalls } = _createCapturingFetch({
-      providerPort: harness.providerServer.port,
-    });
-    globalThis.fetch = capturingFetch;
-
-    const dispose = installChatTransport({
-      session,
-      accounting,
-      dispatcher,
-      checkModel: () => {
-        return true;
-      },
-    });
-    cleanupTasks.push(dispose);
-
-    // Establish an accepted normal turn verified input count first.
-    expect(session.reserveAttempt()).toBe(true);
-    expect((await session.complete({ verifiedInput: 1234 })).ok).toBe(true);
-    expect(session.getSnapshot().lastVerifiedInput).toBe(1234);
-    expect(session.getSnapshot().isGenerating).toBe(false);
-    const completesBefore = getCompleteCalls();
-    const beginsBefore = getBeginCalls();
-    const resetsBefore = getResetCalls();
-
-    // Compaction runs without `before_provider_request` or `reserveAttempt`.
-    const compactionBody = JSON.stringify(
-      _buildChatPayload({
-        messages: [{ role: "user", content: "Summarize conversation." }],
-      }),
+  async function _assertAuxiliaryEofAndCancel(
+    options: Readonly<{
+      harness: Readonly<TestHarness>;
+      session: Readonly<ChildSession>;
+      getCompleteCalls: () => number;
+      getBeginCalls: () => number;
+      getResetCalls: () => number;
+      compactionBody: string;
+    }>,
+  ): Promise<void> {
+    const { harness, session, compactionBody } = options;
+    const completesBefore = options.getCompleteCalls();
+    const beginsBefore = options.getBeginCalls();
+    const resetsBefore = options.getResetCalls();
+    const auxResponse = await _postDefaultChat(
+      globalThis.fetch,
+      compactionBody,
     );
-    const auxResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: compactionBody,
-    });
     expect(auxResponse.status).toBe(200);
     expect(session.getSnapshot().isGenerating).toBe(true);
     const auxText = await auxResponse.text();
     expect(auxText).toContain('"content":"OK"');
     expect(auxText).toContain("data: [DONE]");
-
-    // On EOF, separate reservation completes without touching normal counts.
     expect(session.getSnapshot().isGenerating).toBe(false);
-    expect(getCompleteCalls()).toBe(completesBefore + 1);
-    expect(getBeginCalls()).toBe(beginsBefore);
-    expect(getResetCalls()).toBe(resetsBefore);
+    expect(options.getCompleteCalls()).toBe(completesBefore + 1);
+    expect(options.getBeginCalls()).toBe(beginsBefore);
+    expect(options.getResetCalls()).toBe(resetsBefore);
     expect(session.getSnapshot().lastVerifiedInput).toBe(1234);
 
-    // Mid-stream consumer cancel releases reservation without latching.
     harness.setProviderResponder((_hit, response) => {
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
     });
-    const cancelledResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: compactionBody,
-    });
+    const cancelledResponse = await _postDefaultChat(
+      globalThis.fetch,
+      compactionBody,
+    );
     expect(session.getSnapshot().isGenerating).toBe(true);
     await cancelledResponse.body?.cancel("stop-compaction");
     expect(session.getSnapshot().isGenerating).toBe(false);
     expect(session.getFailure()).toBeUndefined();
+  }
 
-    // Mid-stream caller abort rejects the stream and does not run complete().
-    const completesBeforeAbort = getCompleteCalls();
+  async function _assertAuxiliaryAbortAndError(
+    options: Readonly<{
+      harness: Readonly<TestHarness>;
+      session: Readonly<ChildSession>;
+      getCompleteCalls: () => number;
+      compactionBody: string;
+    }>,
+  ): Promise<void> {
+    const { harness, session, compactionBody } = options;
+    const completesBeforeAbort = options.getCompleteCalls();
     const abortController = new AbortController();
     const abortedResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
       method: "POST",
@@ -1637,10 +1640,9 @@ describe("installChatTransport", () => {
     abortController.abort(new Error("caller aborted compaction"));
     await expect(abortedRead).rejects.toThrow(/caller aborted compaction/);
     expect(session.getSnapshot().isGenerating).toBe(false);
-    expect(getCompleteCalls()).toBe(completesBeforeAbort);
+    expect(options.getCompleteCalls()).toBe(completesBeforeAbort);
     expect(session.getFailure()).toBeUndefined();
 
-    // Mid-stream transport error releases reservation without latching.
     harness.setProviderResponder((_hit, response) => {
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.write('data: {"choices":[{"delta":{"content":"cut"}}]}\n\n');
@@ -1648,16 +1650,23 @@ describe("installChatTransport", () => {
         response.destroy(new Error("socket dropped"));
       }, 10);
     });
-    const erroredResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: compactionBody,
-    });
+    const erroredResponse = await _postDefaultChat(
+      globalThis.fetch,
+      compactionBody,
+    );
     await expect(erroredResponse.text()).rejects.toThrow();
     expect(session.getSnapshot().isGenerating).toBe(false);
     expect(session.getFailure()).toBeUndefined();
+  }
 
-    // 503 on auxiliary stream releases reservation cleanly before retry.
+  async function _assertAuxiliary503Recovery(
+    options: Readonly<{
+      harness: Readonly<TestHarness>;
+      session: Readonly<ChildSession>;
+      compactionBody: string;
+    }>,
+  ): Promise<void> {
+    const { harness, session, compactionBody } = options;
     let auxAttempt = 0;
     harness.setProviderResponder((_hit, response) => {
       auxAttempt += 1;
@@ -1668,24 +1677,26 @@ describe("installChatTransport", () => {
       }
       _writeSseResponse({ response, content: "Recovered", promptTokens: 20 });
     });
-    const aux503 = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: compactionBody,
-    });
+    const aux503 = await _postDefaultChat(globalThis.fetch, compactionBody);
     expect(aux503.status).toBe(503);
     expect(session.getSnapshot().isGenerating).toBe(false);
     await aux503.text();
-    expect(session.getSnapshot().isGenerating).toBe(false);
-    const auxRecovered = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: compactionBody,
-    });
+    const auxRecovered = await _postDefaultChat(
+      globalThis.fetch,
+      compactionBody,
+    );
     expect(await auxRecovered.text()).toContain('"content":"Recovered"');
     expect(session.getSnapshot().isGenerating).toBe(false);
+  }
 
-    // Next prepared normal turn starts with a fresh estimate.
+  async function _assertFreshNormalTurnAfterCompaction(
+    options: Readonly<{
+      harness: Readonly<TestHarness>;
+      session: Readonly<ChildSession>;
+      accounting: Readonly<InputAccounting>;
+    }>,
+  ): Promise<void> {
+    const { harness, session, accounting } = options;
     harness.setProviderResponder((_hit, response) => {
       _writeSseResponse({ response, content: "Fresh", promptTokens: 20 });
     });
@@ -1694,12 +1705,11 @@ describe("installChatTransport", () => {
     });
     const nextEstimate = accounting.begin(nextPayload);
     expect(session.reserveAttempt()).toBe(true);
-    const nextResponse = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(nextPayload),
-    });
-    expect(await nextResponse.text()).toContain('"content":"Fresh"');
+    const nextResp = await _postDefaultChat(
+      globalThis.fetch,
+      JSON.stringify(nextPayload),
+    );
+    expect(await nextResp.text()).toContain('"content":"Fresh"');
     accounting.observe({ usage: { prompt_tokens: nextEstimate } });
     const nextVerdict = accounting.finish({
       input: nextEstimate,
@@ -1709,31 +1719,68 @@ describe("installChatTransport", () => {
     expect(nextVerdict.kind).toBe("verified");
     expect(nextVerdict.estimate).toBe(nextEstimate);
     await session.complete({ verifiedInput: nextEstimate });
+  }
 
-    // EOF post-check failure on auxiliary stream latches and blocks sends.
-    setCheckHandler((request) => {
+  async function _assertAuxiliaryPostCheckLatch(
+    options: Readonly<{
+      session: Readonly<ChildSession>;
+      setCheckHandler: HarnessSession["setCheckHandler"];
+      providerCalls: readonly RecordedProviderCall[];
+      compactionBody: string;
+    }>,
+  ): Promise<void> {
+    options.setCheckHandler((request) => {
       return request.phase === "complete"
         ? _driftFailureReadiness()
         : _healthyReadiness();
     });
-    const failingPostCheck = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: compactionBody,
-    });
+    const failingPostCheck = await _postDefaultChat(
+      globalThis.fetch,
+      options.compactionBody,
+    );
     await expect(failingPostCheck.text()).rejects.toThrow(/disappeared/i);
-    expect(session.getFailure()).toBeDefined();
+    expect(options.session.getFailure()).toBeDefined();
+    const callsAfterLatch = options.providerCalls.length;
+    await _expectTerminalBlockResponse(
+      _postDefaultChat(globalThis.fetch, options.compactionBody),
+      /disappeared/i,
+    );
+    expect(options.providerCalls).toHaveLength(callsAfterLatch);
+  }
 
-    const callsAfterLatch = providerCalls.length;
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: compactionBody,
+  it("guards auxiliary compaction streams across EOF, cancel, abort, error, 503 retry, and latch without reusing normal counts", async () => {
+    const harness = await _createTestHarness();
+    const ready = await _createReadySession();
+    const tracked = _createTrackedAccounting();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const dispose = installChatTransport({
+      session: ready.session,
+      accounting: tracked.accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    expect(ready.session.reserveAttempt()).toBe(true);
+    expect((await ready.session.complete({ verifiedInput: 1234 })).ok).toBe(
+      true,
+    );
+    const compactionBody = JSON.stringify(
+      _buildChatPayload({
+        messages: [{ role: "user", content: "Summarize conversation." }],
       }),
-    ).rejects.toThrow(/disappeared/i);
-    expect(providerCalls).toHaveLength(callsAfterLatch);
-
+    );
+    const ctx = { harness, ...ready, ...tracked, compactionBody };
+    await _assertAuxiliaryEofAndCancel(ctx);
+    await _assertAuxiliaryAbortAndError(ctx);
+    await _assertAuxiliary503Recovery(ctx);
+    await _assertFreshNormalTurnAfterCompaction(ctx);
+    await _assertAuxiliaryPostCheckLatch({ ...ctx, providerCalls });
     dispose();
   });
 
@@ -2407,6 +2454,92 @@ describe("installChatTransport", () => {
     dispose();
   });
 
+  async function _assertInvalidUtf8BodyLatches(
+    options: Readonly<{
+      accounting: Readonly<InputAccounting>;
+      dispatcher: Dispatcher;
+      send: () => Promise<Response>;
+    }>,
+  ): Promise<void> {
+    const { session } = await _createReadySession();
+    const dispose = installChatTransport({
+      session,
+      accounting: options.accounting,
+      dispatcher: options.dispatcher,
+      checkModel: () => {
+        return true;
+      },
+    });
+    await _expectTerminalBlockResponse(options.send(), /body|payload/i);
+    expect(session.getFailure()?.code).toBe("chat-invalid-payload");
+    dispose();
+  }
+
+  async function _assertDisposedStreamSkipsComplete(
+    options: Readonly<{
+      harness: Readonly<TestHarness>;
+      getCompleteCalls: () => number;
+      dispose: ChatTransportCleanup;
+    }>,
+  ): Promise<void> {
+    const doneGate = _createDeferred<void>();
+    options.harness.setProviderResponder((_hit, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write('data: {"choices":[{"delta":{"content":"open"}}]}\n\n');
+      void doneGate.promise
+        .then(() => {
+          response.end("data: [DONE]\n\n");
+        })
+        .catch(() => {});
+    });
+    const openAux = await _postDefaultChat();
+    const openReader = openAux.body!.getReader();
+    await openReader.read();
+    options.dispose();
+    const completesBeforeDrain = options.getCompleteCalls();
+    doneGate.resolve();
+    await expect(openReader.read()).rejects.toThrow(/active/i);
+    expect(options.getCompleteCalls()).toBe(completesBeforeDrain);
+  }
+
+  async function _assertInvalidUtf8BlobAndRequest(
+    options: Readonly<{
+      accounting: Readonly<InputAccounting>;
+      dispatcher: Dispatcher;
+    }>,
+  ): Promise<void> {
+    const invalidJsonBytes = new Uint8Array([
+      ...new TextEncoder().encode(
+        `{"model":"${MAGPIE_MODEL.id}","messages":[{"role":"user","content":"`,
+      ),
+      0xff,
+      0xfe,
+      ...new TextEncoder().encode('"}]}'),
+    ]);
+    await _assertInvalidUtf8BodyLatches({
+      ...options,
+      send: () => {
+        return globalThis.fetch(CHAT_COMPLETIONS_URL, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: new Blob([invalidJsonBytes], { type: "application/json" }),
+        });
+      },
+    });
+    await _assertInvalidUtf8BodyLatches({
+      ...options,
+      send: () => {
+        return globalThis.fetch(
+          new Request(CHAT_COMPLETIONS_URL, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: invalidJsonBytes,
+          }),
+        );
+      },
+    });
+  }
+
   it("preserves Request.signal with undefined init.signal, enforces fatal UTF-8 on Blob/Request, and skips stale complete()", async () => {
     const harness = await _createTestHarness();
     const { session, getCompleteCalls } = await _createReadySession();
@@ -2416,7 +2549,6 @@ describe("installChatTransport", () => {
       providerPort: harness.providerServer.port,
     });
     globalThis.fetch = capturingFetch;
-
     const dispose = installChatTransport({
       session,
       accounting,
@@ -2427,7 +2559,6 @@ describe("installChatTransport", () => {
     });
     cleanupTasks.push(dispose);
 
-    // Passing `{ signal: undefined }` must still inherit `Request.signal`.
     const requestAbort = new AbortController();
     requestAbort.abort(new Error("request signal preserved"));
     const abortedRequest = new Request(CHAT_COMPLETIONS_URL, {
@@ -2442,128 +2573,47 @@ describe("installChatTransport", () => {
     expect(providerCalls).toHaveLength(0);
     expect(session.getFailure()).toBeUndefined();
 
-    // Disposing transport while an auxiliary stream is open skips complete().
-    let releaseDone!: () => void;
-    const doneGate = new Promise<void>((resolve) => {
-      releaseDone = resolve;
+    await _assertDisposedStreamSkipsComplete({
+      harness,
+      getCompleteCalls,
+      dispose,
     });
-    harness.setProviderResponder((_hit, response) => {
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      response.write('data: {"choices":[{"delta":{"content":"open"}}]}\n\n');
-      void doneGate
-        .then(() => {
-          response.end("data: [DONE]\n\n");
-        })
-        .catch(() => {});
-    });
-    const openAux = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(_buildChatPayload()),
-    });
-    const openReader = openAux.body!.getReader();
-    await openReader.read();
-    dispose();
-    const completesBeforeDrain = getCompleteCalls();
-    releaseDone();
-    await expect(openReader.read()).rejects.toThrow(/active/i);
-    expect(getCompleteCalls()).toBe(completesBeforeDrain);
-
-    // Invalid UTF-8 bytes in Blob and Request must fail closed and latch.
-    const invalidJsonBytes = new Uint8Array([
-      ...new TextEncoder().encode(
-        `{"model":"${MAGPIE_MODEL.id}","messages":[{"role":"user","content":"`,
-      ),
-      0xff,
-      0xfe,
-      ...new TextEncoder().encode('"}]}'),
-    ]);
-    const { session: blobSession } = await _createReadySession();
-    const disposeBlob = installChatTransport({
-      session: blobSession,
-      accounting,
-      dispatcher,
-      checkModel: () => {
-        return true;
-      },
-    });
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: new Blob([invalidJsonBytes], { type: "application/json" }),
-      }),
-    ).rejects.toThrow(/body|payload/i);
-    expect(blobSession.getFailure()?.code).toBe("chat-invalid-payload");
-    disposeBlob();
-
-    const { session: reqSession } = await _createReadySession();
-    const disposeReq = installChatTransport({
-      session: reqSession,
-      accounting,
-      dispatcher,
-      checkModel: () => {
-        return true;
-      },
-    });
-    await expect(
-      globalThis.fetch(
-        new Request(CHAT_COMPLETIONS_URL, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: invalidJsonBytes,
-        }),
-      ),
-    ).rejects.toThrow(/body|payload/i);
-    expect(reqSession.getFailure()?.code).toBe("chat-invalid-payload");
-    disposeReq();
+    await _assertInvalidUtf8BlobAndRequest({ accounting, dispatcher });
   });
 
   it("does not call session.cancelAttempt() before latching on a thrown redirect error", async () => {
     const harness = await _createTestHarness();
     const { session } = await _createReadySession();
-    const { accounting } = _createTrackedAccounting();
-    const dispatcher = _createManagedDispatcher();
-    const { capturingFetch } = _createCapturingFetch({
+    globalThis.fetch = _createCapturingFetch({
       providerPort: harness.providerServer.port,
       overrideProviderCall: () => {
         throw new TypeError("unexpected redirect encountered");
       },
-    });
-    globalThis.fetch = capturingFetch;
+    }).capturingFetch;
 
     const events: string[] = [];
-    const trackedSession = {
-      ...session,
-      cancelAttempt: () => {
-        events.push("cancelAttempt");
-        session.cancelAttempt();
-      },
-      fail: (failure: Parameters<ChildSession["fail"]>[0]) => {
-        events.push("fail");
-        return session.fail(failure);
-      },
-    };
-
     const dispose = installChatTransport({
-      session: trackedSession,
-      accounting,
-      dispatcher,
+      session: {
+        ...session,
+        cancelAttempt: () => {
+          events.push("cancelAttempt");
+          session.cancelAttempt();
+        },
+        fail: (failure: Parameters<ChildSession["fail"]>[0]) => {
+          events.push("fail");
+          return session.fail(failure);
+        },
+      },
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
       checkModel: () => {
         return true;
       },
     });
     cleanupTasks.push(dispose);
 
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(_buildChatPayload()),
-      }),
-    ).rejects.toThrow(/redirect/i);
+    await _expectTerminalBlockResponse(_postDefaultChat(), /redirect/i);
     expect(events).toEqual(["fail"]);
-
     dispose();
   });
 
@@ -3099,9 +3149,10 @@ describe("installChatTransport", () => {
     expect(providerCalls[0]?.bodyText).toBe(payloadJson);
     expect(session.getFailure()).toBeUndefined();
 
-    await expect(
+    await _expectTerminalBlockResponse(
       globalThis.fetch(CHAT_COMPLETIONS_URL, { method: "POST", body: null }),
-    ).rejects.toThrow(/missing or unsupported body/i);
+      /missing or unsupported body/i,
+    );
     expect(session.getFailure()?.code).toBe("chat-invalid-payload");
     dispose();
   });
@@ -3123,9 +3174,10 @@ describe("installChatTransport", () => {
     cleanupTasks.push(dispose);
 
     const emptyRequest = new Request(CHAT_COMPLETIONS_URL, { method: "POST" });
-    await expect(
+    await _expectTerminalBlockResponse(
       globalThis.fetch(emptyRequest, { body: null }),
-    ).rejects.toThrow(/missing or unsupported body/i);
+      /missing or unsupported body/i,
+    );
     expect(session.getFailure()?.code).toBe("chat-invalid-payload");
     dispose();
   });
@@ -3205,6 +3257,30 @@ describe("installChatTransport", () => {
     disposeAbort();
   });
 
+  async function _assertReplacementTransportRestoresOnQuit(
+    options: Readonly<{
+      session2: Readonly<ChildSession>;
+      capturingFetch: typeof fetch;
+      providerCalls: readonly RecordedProviderCall[];
+    }>,
+  ): Promise<void> {
+    const dispose2 = installChatTransport({
+      session: options.session2,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    expect(options.session2.reserveAttempt()).toBe(true);
+    const healthyResp = await _postDefaultChat();
+    expect(healthyResp.status).toBe(200);
+    await healthyResp.text();
+    expect(options.providerCalls).toHaveLength(1);
+    dispose2();
+    expect(globalThis.fetch).toBe(options.capturingFetch);
+  }
+
   it("retains a detached fail-closed admission gate across replacement until final quit", async () => {
     const harness = await _createTestHarness();
     const { session: session1 } = await _createReadySession();
@@ -3229,48 +3305,26 @@ describe("installChatTransport", () => {
     });
     const wrapper1 = globalThis.fetch;
 
-    // Replacement teardown keeps a detached gate instead of raw fetch.
     dispose1({ keepGate: true });
     expect(globalThis.fetch).not.toBe(capturingFetch);
     expect(globalThis.fetch).not.toBe(wrapper1);
-
-    await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        body: JSON.stringify(_buildChatPayload()),
-      }),
-    ).rejects.toThrow("Magpie detached admission gate blocked send.");
+    await _expectTerminalBlockResponse(
+      _postDefaultChat(),
+      "Magpie detached admission gate blocked send.",
+    );
     expect(gateBlockReasons).toEqual(["blocked"]);
     expect(providerCalls).toHaveLength(0);
 
-    // Non-provider requests still pass through the detached gate unchanged.
     const unrelated = await globalThis.fetch(
       `${harness.unrelatedServer.url}/ping`,
     );
     expect(unrelated.status).toBe(200);
     await unrelated.text();
-
-    // A replacement install unwraps baseFetch cleanly and restores on quit.
-    const dispose2 = installChatTransport({
-      session: session2,
-      accounting: _createTrackedAccounting().accounting,
-      dispatcher: _createManagedDispatcher(),
-      checkModel: () => {
-        return true;
-      },
+    await _assertReplacementTransportRestoresOnQuit({
+      session2,
+      capturingFetch,
+      providerCalls,
     });
-    expect(session2.reserveAttempt()).toBe(true);
-    const healthyResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(_buildChatPayload()),
-    });
-    expect(healthyResp.status).toBe(200);
-    await healthyResp.text();
-    expect(providerCalls).toHaveLength(1);
-
-    dispose2();
-    expect(globalThis.fetch).toBe(capturingFetch);
   });
 
   function _installGatedCorrelatedTransport(
@@ -3344,13 +3398,14 @@ describe("installChatTransport", () => {
     const dup = _buildChatPayload({
       messages: [{ role: "user", content: "tiny overlapping call" }],
     });
-    await expect(
+    await _expectTerminalBlockResponse(
       globalThis.fetch(CHAT_COMPLETIONS_URL, _buildJsonPostInit(dup, hdr)),
-    ).rejects.toThrow(/ambiguous|duplicate/i);
+      /ambiguous|duplicate/i,
+    );
     expect(session.getFailure()?.code).toBe("chat-correlation-ambiguous");
     expect(getBeginCalls()).toBe(1);
     firstGate.resolve(_healthyReadiness());
-    await expect(primaryPending).rejects.toThrow(/ambiguous|duplicate/i);
+    await _expectTerminalBlockResponse(primaryPending, /ambiguous|duplicate/i);
     expect(providerCalls).toHaveLength(0);
     dispose();
   });
@@ -3864,9 +3919,10 @@ describe("installChatTransport", () => {
       [MAGPIE_TURN_CORRELATION_HEADER]: "summary-tok",
     });
 
-    await expect(
+    await _expectTerminalBlockResponse(
       globalThis.fetch(CHAT_COMPLETIONS_URL, summaryInit),
-    ).rejects.toThrow(/ambiguous/i);
+      /ambiguous/i,
+    );
     expect(session.getFailure()?.code).toBe("chat-correlation-ambiguous");
     expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
     expect(getChecksBeforeAttempts()).toBe(0);
@@ -3905,17 +3961,174 @@ describe("installChatTransport", () => {
       [MAGPIE_TURN_CORRELATION_HEADER]: "primary-tok",
     });
 
-    await expect(globalThis.fetch(CHAT_COMPLETIONS_URL, init)).rejects.toThrow(
+    await _expectTerminalBlockResponse(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, init),
       /ambiguous/i,
     );
     expect(session.getFailure()?.code).toBe("chat-correlation-ambiguous");
     expect(session.signal.aborted).toBe(true);
-    await expect(globalThis.fetch(CHAT_COMPLETIONS_URL, init)).rejects.toThrow(
+    await _expectTerminalBlockResponse(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, init),
       /ambiguous/i,
     );
     expect(getChecksBeforeAttempts()).toBe(0);
     expect(providerCalls).toHaveLength(0);
     dispose();
+  });
+
+  function _queueMicrotaskCallback(
+    options: Readonly<{ offset: number; callback: () => void }>,
+  ): void {
+    const step = (remaining: number): void => {
+      if (remaining <= 0) {
+        options.callback();
+        return;
+      }
+      void Promise.resolve().then(() => {
+        step(remaining - 1);
+      });
+    };
+    step(options.offset);
+  }
+
+  function _wrapSessionOwnership(
+    options: Readonly<{
+      session: ChildSession;
+      isOwnerCurrent: (() => boolean) | undefined;
+    }>,
+  ): ChildSession {
+    if (options.isOwnerCurrent === undefined) {
+      return options.session;
+    }
+    const checkCurrent = options.isOwnerCurrent;
+    return {
+      ...options.session,
+      isCurrent: () => {
+        return checkCurrent() && options.session.isCurrent();
+      },
+    };
+  }
+
+  async function _setupSpiedHeaderlessCorrelator(
+    options: Readonly<{
+      messageContent: string;
+      isOwnerCurrent?: () => boolean;
+    }>,
+  ) {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const correlator = createTurnCorrelator();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    let correlateCalls = 0;
+    const dispose = installChatTransport({
+      session: _wrapSessionOwnership({
+        session,
+        isOwnerCurrent: options.isOwnerCurrent,
+      }),
+      accounting: createAccounting(),
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+      correlateAttempt: (input) => {
+        correlateCalls += 1;
+        return correlator.correlate(input);
+      },
+    });
+    cleanupTasks.push(dispose);
+    const messages = [{ role: "user", content: options.messageContent }];
+    correlator.beginPreparedTurn({ messages });
+    return {
+      session,
+      payload: _buildChatPayload({ messages }),
+      providerCalls,
+      dispose,
+      getCorrelateCalls: () => {
+        return correlateCalls;
+      },
+    };
+  }
+
+  it.each([1, 2, 3] as const)(
+    "rechecks caller cancellation after outer validation await before correlating at microtask offset %i",
+    async (offset) => {
+      const setup = await _setupSpiedHeaderlessCorrelator({
+        messageContent: "headerless cancel race",
+      });
+      const callerAbort = new AbortController();
+      const fetchPromise = globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        ..._buildJsonPostInit(setup.payload),
+        signal: callerAbort.signal,
+      });
+      _queueMicrotaskCallback({
+        offset,
+        callback: () => {
+          callerAbort.abort(new Error("aborted before correlation"));
+        },
+      });
+      await expect(fetchPromise).rejects.toThrow(/aborted before correlation/);
+      expect(setup.getCorrelateCalls()).toBe(0);
+      expect(setup.session.getFailure()).toBeUndefined();
+      expect(setup.providerCalls).toHaveLength(0);
+      setup.dispose();
+    },
+  );
+
+  it("rechecks transport ownership after outer validation await before correlating", async () => {
+    let isOwnerCurrent = true;
+    const setup = await _setupSpiedHeaderlessCorrelator({
+      messageContent: "ownership lost before correlate",
+      isOwnerCurrent: () => {
+        return isOwnerCurrent;
+      },
+    });
+    const fetchPromise = globalThis.fetch(
+      CHAT_COMPLETIONS_URL,
+      _buildJsonPostInit(setup.payload),
+    );
+    _queueMicrotaskCallback({
+      offset: 2,
+      callback: () => {
+        isOwnerCurrent = false;
+      },
+    });
+    await expect(fetchPromise).rejects.toThrow(/active/i);
+    expect(setup.getCorrelateCalls()).toBe(0);
+    expect(setup.session.getFailure()).toBeUndefined();
+    expect(setup.providerCalls).toHaveLength(0);
+    setup.dispose();
+  });
+
+  it("rechecks existing latch after outer validation await before correlating", async () => {
+    const setup = await _setupSpiedHeaderlessCorrelator({
+      messageContent: "latched before correlate",
+    });
+    const fetchPromise = globalThis.fetch(
+      CHAT_COMPLETIONS_URL,
+      _buildJsonPostInit(setup.payload),
+    );
+    _queueMicrotaskCallback({
+      offset: 2,
+      callback: () => {
+        setup.session.fail({
+          available: false,
+          code: "prior-runtime-fault",
+          message: "Prior runtime failure latched during validation.",
+          fix: "Relaunch Magpie.",
+        });
+      },
+    });
+    await _expectTerminalBlockResponse(
+      fetchPromise,
+      "Prior runtime failure latched during validation.",
+    );
+    expect(setup.getCorrelateCalls()).toBe(0);
+    expect(setup.session.getFailure()?.code).toBe("prior-runtime-fault");
+    expect(setup.providerCalls).toHaveLength(0);
+    setup.dispose();
   });
 
   it("still leaves a header-filtered primary unconfirmed after a retired standalone summary", () => {

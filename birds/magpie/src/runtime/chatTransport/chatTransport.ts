@@ -31,6 +31,9 @@ const LOOPBACK_OLLAMA_HOSTS = new Set([
   "0.0.0.0",
 ]);
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+const TERMINAL_BLOCK_STATUS = 403;
+const TERMINAL_BLOCK_TYPE = "magpie_runtime_blocked";
+const TERMINAL_BLOCK_HEADER = "x-magpie-runtime-blocked";
 const MAX_SSE_DONE_LINE_LENGTH = 16;
 const MAX_TRACKED_AUXILIARY_TOKENS = 128;
 const MULTIPLE_PENDING_HEADERS_MESSAGE =
@@ -241,6 +244,18 @@ type ParsedChatPayload = {
 type PayloadValidationResult =
   | { ok: true; payload: ParsedChatPayload }
   | { ok: false; code: string; message: string };
+
+type ValidatedProviderRequest =
+  | { ok: true; snapshot: RequestSnapshot; payload: ParsedChatPayload }
+  | { ok: false; response: Response };
+
+type AcquiredBodyBytes =
+  | { kind: "bytes"; bytes: Uint8Array | undefined }
+  | { kind: "blocked"; response: Response };
+
+type AttemptReservationResult =
+  | { ok: true; reservation: AuxiliaryReservationHandle | undefined }
+  | { ok: false; response: Response };
 
 type LatchFailureOptions = {
   state: Readonly<TransportState>;
@@ -514,24 +529,51 @@ function _classifyProviderRequest(
   return { isProvider: false, modelCheck: undefined };
 }
 
-/** Latches a sanitized transport failure on the session and throws an Error. */
-function _latchAndThrow(options: Readonly<LatchFailureOptions>): never {
+/** Builds a non-retryable HTTP 403 JSON response for terminal blocks. */
+function _createTerminalBlockResponse(
+  options: Readonly<{ code: string; message: string }>,
+): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message: options.message,
+        type: TERMINAL_BLOCK_TYPE,
+        code: options.code,
+      },
+    }),
+    {
+      status: TERMINAL_BLOCK_STATUS,
+      statusText: "Forbidden",
+      headers: {
+        "content-type": "application/json",
+        "x-should-retry": "false",
+        [TERMINAL_BLOCK_HEADER]: options.code,
+      },
+    },
+  );
+}
+
+/** Latches a sanitized transport failure and returns a terminal HTTP 403. */
+function _latchAndBlock(options: Readonly<LatchFailureOptions>): Response {
   const failure = options.state.options.session.fail({
     available: false,
     code: options.code,
     message: options.message,
     fix: options.fix,
   });
-  throw new Error(failure?.message ?? options.message);
+  return _createTerminalBlockResponse({
+    code: failure?.code ?? options.code,
+    message: failure?.message ?? options.message,
+  });
 }
 
-/** Enforces active ownership, unlatched state, and pre-send cancellation. */
-function _assertActiveAndUnlatched(
+/** Throws on inactive transport or abort; returns HTTP 403 if latched. */
+function _checkActiveOrBlocked(
   options: Readonly<{
     state: Readonly<TransportState>;
     callerSignal: AbortSignal | undefined;
   }>,
-): void {
+): Response | undefined {
   if (!_isTransportActive(options.state)) {
     throw new Error(
       "Magpie chat transport is no longer active for the current session.",
@@ -539,7 +581,10 @@ function _assertActiveAndUnlatched(
   }
   const latched = options.state.options.session.getFailure();
   if (latched !== undefined) {
-    throw new Error(latched.message);
+    return _createTerminalBlockResponse({
+      code: latched.code ?? "runtime-blocked",
+      message: latched.message,
+    });
   }
   if (options.callerSignal?.aborted) {
     throw _toAbortError(options.callerSignal.reason);
@@ -547,6 +592,7 @@ function _assertActiveAndUnlatched(
   if (options.state.options.session.signal.aborted) {
     throw _toAbortError(options.state.options.session.signal.reason);
   }
+  return undefined;
 }
 
 /** Validates that the provider target matches `CHAT_COMPLETIONS_URL` only. */
@@ -896,14 +942,14 @@ function _parseChatPayload(bodyText: string): PayloadValidationResult {
 /** Validates URL, model lock, and HTTP POST contract before reading body. */
 function _assertRequestHeaderContract(
   options: Readonly<ValidateAdmissionOptions>,
-): void {
+): Response | undefined {
   const { admission } = options;
   const urlViolation = _describeUrlViolation({
     rawUrl: admission.url,
     parsedUrl: admission.parsedUrl,
   });
   if (urlViolation !== undefined) {
-    _latchAndThrow({
+    return _latchAndBlock({
       state: options.state,
       code: "chat-endpoint-drift",
       message: urlViolation,
@@ -914,7 +960,7 @@ function _assertRequestHeaderContract(
     options.precheckedModel ??
     _evaluateModelLock(options.state.options.checkModel);
   if (!modelCheck.ok) {
-    _latchAndThrow({
+    return _latchAndBlock({
       state: options.state,
       code: "chat-model-lock-drift",
       message: `Magpie blocked provider chat send because the locked model ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} drifted.`,
@@ -922,13 +968,14 @@ function _assertRequestHeaderContract(
     });
   }
   if (admission.method !== "POST") {
-    _latchAndThrow({
+    return _latchAndBlock({
       state: options.state,
       code: "chat-invalid-method",
       message: `Magpie blocked non-POST method ${admission.method} on ${CHAT_COMPLETIONS_URL}.`,
       fix: "Relaunch Magpie without modifying provider transport settings.",
     });
   }
+  return undefined;
 }
 
 /** Reads admission body bytes while honoring caller, session, and disposal. */
@@ -937,72 +984,129 @@ async function _acquireAdmissionBodyBytes(
     state: Readonly<TransportState>;
     admission: Readonly<CapturedAdmissionHeader>;
   }>,
-): Promise<Uint8Array | undefined> {
+): Promise<AcquiredBodyBytes> {
   const { state, admission } = options;
   const acquisitionSignal = _createAcquisitionSignal({
     state,
     callerSignal: admission.callerSignal,
   });
   try {
-    return await _readBodySourceBytes({
+    const bytes = await _readBodySourceBytes({
       bodySource: admission.bodySource,
       signal: acquisitionSignal,
     });
+    return { kind: "bytes", bytes };
   } catch (error: unknown) {
-    _assertActiveAndUnlatched({ state, callerSignal: admission.callerSignal });
+    const blocked = _checkActiveOrBlocked({
+      state,
+      callerSignal: admission.callerSignal,
+    });
+    if (blocked !== undefined) {
+      return { kind: "blocked", response: blocked };
+    }
     if (error instanceof Error && error.name === "AbortError") {
       throw error;
     }
-    return undefined;
+    return { kind: "bytes", bytes: undefined };
   }
+}
+
+/** Builds a validated immutable `RequestSnapshot` from admission fields. */
+function _buildRequestSnapshot(
+  options: Readonly<{
+    admission: Readonly<CapturedAdmissionHeader>;
+    bodyBytes: Uint8Array;
+    isStreamed: boolean;
+  }>,
+): RequestSnapshot {
+  return {
+    url: options.admission.url,
+    method: options.admission.method,
+    headers: options.admission.headers,
+    correlationToken: options.admission.correlationToken,
+    bodyBytes: options.bodyBytes,
+    isStreamed: options.isStreamed,
+    requestOptions: options.admission.requestOptions,
+    callerSignal: options.admission.callerSignal,
+  };
+}
+
+/** Decodes and validates serialized chat JSON bytes from admission. */
+function _decodeAndParseAdmissionBody(
+  options: Readonly<{
+    state: Readonly<TransportState>;
+    admission: Readonly<CapturedAdmissionHeader>;
+    bodyBytes: Uint8Array | undefined;
+  }>,
+): ValidatedProviderRequest {
+  const { state, admission, bodyBytes } = options;
+  const bodyText =
+    bodyBytes === undefined ? undefined : _decodeUtf8Bytes(bodyBytes);
+  if (bodyBytes === undefined || bodyText === undefined) {
+    return {
+      ok: false,
+      response: _latchAndBlock({
+        state,
+        code: "chat-invalid-payload",
+        message: `Magpie blocked a provider chat request with a missing or unsupported body on ${CHAT_COMPLETIONS_URL}.`,
+        fix: "Relaunch Magpie and retry with a valid chat request.",
+      }),
+    };
+  }
+  const parsed = _parseChatPayload(bodyText);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      response: _latchAndBlock({
+        state,
+        code: parsed.code,
+        message: parsed.message,
+        fix: `Verify Magpie targets ${MAGPIE_MODEL.id} at ${CHAT_COMPLETIONS_URL}, then relaunch Magpie.`,
+      }),
+    };
+  }
+  return {
+    ok: true,
+    payload: parsed.payload,
+    snapshot: _buildRequestSnapshot({
+      admission,
+      bodyBytes,
+      isStreamed: parsed.payload.isStreamed,
+    }),
+  };
 }
 
 /** Materializes body bytes, observes cancellation, and validates JSON. */
 async function _materializeAndValidateSnapshot(
   options: Readonly<ValidateAdmissionOptions>,
-): Promise<{ snapshot: RequestSnapshot; payload: ParsedChatPayload }> {
+): Promise<ValidatedProviderRequest> {
   const { state, admission } = options;
-  const bodyBytes = await _acquireAdmissionBodyBytes({ state, admission });
-  _assertActiveAndUnlatched({ state, callerSignal: admission.callerSignal });
-  const bodyText =
-    bodyBytes === undefined ? undefined : _decodeUtf8Bytes(bodyBytes);
-  if (bodyBytes === undefined || bodyText === undefined) {
-    _latchAndThrow({
-      state,
-      code: "chat-invalid-payload",
-      message: `Magpie blocked a provider chat request with a missing or unsupported body on ${CHAT_COMPLETIONS_URL}.`,
-      fix: "Relaunch Magpie and retry with a valid chat request.",
-    });
+  const acquired = await _acquireAdmissionBodyBytes({ state, admission });
+  if (acquired.kind === "blocked") {
+    return { ok: false, response: acquired.response };
   }
-  const parsed = _parseChatPayload(bodyText);
-  if (!parsed.ok) {
-    _latchAndThrow({
-      state,
-      code: parsed.code,
-      message: parsed.message,
-      fix: `Verify Magpie targets ${MAGPIE_MODEL.id} at ${CHAT_COMPLETIONS_URL}, then relaunch Magpie.`,
-    });
+  const blocked = _checkActiveOrBlocked({
+    state,
+    callerSignal: admission.callerSignal,
+  });
+  if (blocked !== undefined) {
+    return { ok: false, response: blocked };
   }
-  return {
-    payload: parsed.payload,
-    snapshot: {
-      url: admission.url,
-      method: admission.method,
-      headers: admission.headers,
-      correlationToken: admission.correlationToken,
-      bodyBytes,
-      isStreamed: parsed.payload.isStreamed,
-      requestOptions: admission.requestOptions,
-      callerSignal: admission.callerSignal,
-    },
-  };
+  return _decodeAndParseAdmissionBody({
+    state,
+    admission,
+    bodyBytes: acquired.bytes,
+  });
 }
 
 /** Validates admission header and captures the private request snapshot. */
 async function _validateProviderRequest(
   options: Readonly<ValidateAdmissionOptions>,
-): Promise<{ snapshot: RequestSnapshot; payload: ParsedChatPayload }> {
-  _assertRequestHeaderContract(options);
+): Promise<ValidatedProviderRequest> {
+  const headerBlock = _assertRequestHeaderContract(options);
+  if (headerBlock !== undefined) {
+    return { ok: false, response: headerBlock };
+  }
   return await _materializeAndValidateSnapshot(options);
 }
 
@@ -1520,7 +1624,10 @@ async function _finalizeNullBodyAuxiliaryResponse(
     callerSignal,
   });
   if (!outcome.ok) {
-    throw new Error(outcome.failure.message);
+    return _createTerminalBlockResponse({
+      code: outcome.failure.code ?? "runtime-blocked",
+      message: outcome.failure.message,
+    });
   }
   return response;
 }
@@ -1925,33 +2032,36 @@ function _createAuxiliaryPassthroughStream(
   options: Readonly<AuxiliaryPassthroughOptions>,
 ): ReadableStream<Uint8Array> {
   const runtime = _createAuxiliaryRuntime(options);
-  return new ReadableStream<Uint8Array>({
-    start: (controller) => {
-      runtime.controller = controller;
-      if (runtime.combinedSignal.aborted) {
-        _abortAuxiliaryStream(runtime);
-      }
+  return new ReadableStream<Uint8Array>(
+    {
+      start: (controller) => {
+        runtime.controller = controller;
+        if (runtime.combinedSignal.aborted) {
+          _abortAuxiliaryStream(runtime);
+        }
+      },
+      pull: (controller) => {
+        return _pullAuxiliaryChunk({ runtime, controller });
+      },
+      cancel: (reason) => {
+        return _cancelAuxiliaryStream({ runtime, reason });
+      },
     },
-    pull: (controller) => {
-      return _pullAuxiliaryChunk({ runtime, controller });
-    },
-    cancel: (reason) => {
-      return _cancelAuxiliaryStream({ runtime, reason });
-    },
-  });
+    { highWaterMark: 0 },
+  );
 }
 
 /** Releases non-2xx auxiliary responses immediately or wraps 2xx streams. */
-async function _wrapAuxiliaryResponse(
+function _wrapAuxiliaryResponse(
   options: Readonly<AuxiliaryStreamOptions>,
-): Promise<Response> {
+): Response | Promise<Response> {
   const { state, response, reservation, isStreamed } = options;
   if (!response.ok) {
     _cancelAuxiliaryReservation({ state, reservation });
     return response;
   }
   if (NULL_BODY_STATUSES.has(response.status) || response.body === null) {
-    return await _finalizeNullBodyAuxiliaryResponse(options);
+    return _finalizeNullBodyAuxiliaryResponse(options);
   }
   const passthrough = _createAuxiliaryPassthroughStream({
     state,
@@ -1969,16 +2079,19 @@ async function _wrapAuxiliaryResponse(
 }
 
 /** Classifies a fetch rejection without latching ordinary transport errors. */
-function _handleForwardError(options: Readonly<ForwardErrorOptions>): never {
+function _handleForwardError(options: Readonly<ForwardErrorOptions>): Response {
   const { state, error, callerSignal, reservation } = options;
-  if (callerSignal?.aborted) {
-    _cancelAuxiliaryReservation({ state, reservation });
-    throw _toAbortError(callerSignal.reason);
-  }
   const latched = state.options.session.getFailure();
   if (latched !== undefined) {
     _dropAuxiliaryReservation(reservation);
-    throw new Error(latched.message);
+    return _createTerminalBlockResponse({
+      code: latched.code ?? "runtime-blocked",
+      message: latched.message,
+    });
+  }
+  if (callerSignal?.aborted) {
+    _cancelAuxiliaryReservation({ state, reservation });
+    throw _toAbortError(callerSignal.reason);
   }
   if (!_isTransportActive(state) || state.options.session.signal.aborted) {
     _cancelAuxiliaryReservation({ state, reservation });
@@ -1986,7 +2099,7 @@ function _handleForwardError(options: Readonly<ForwardErrorOptions>): never {
   }
   if (_isRedirectError(error)) {
     _dropAuxiliaryReservation(reservation);
-    _latchAndThrow({
+    return _latchAndBlock({
       state,
       code: "chat-redirect-denied",
       message: `Magpie blocked a redirect on ${CHAT_COMPLETIONS_URL}; redirects are denied.`,
@@ -1997,29 +2110,46 @@ function _handleForwardError(options: Readonly<ForwardErrorOptions>): never {
   throw error;
 }
 
-/** Rejects aborted, stale, redirected, or lock-drifted provider responses. */
-async function _rejectIfResponseBlocked(
+/** Cancels response on abort, inactive transport, or existing latch. */
+async function _rejectIfResponseInactiveOrLatched(
   options: Readonly<PostResponseOptions>,
-): Promise<void> {
+): Promise<Response | undefined> {
   const { state, response, callerSignal, reservation } = options;
+  const latched = state.options.session.getFailure();
+  if (latched !== undefined) {
+    await _cancelResponseBody(response);
+    _dropAuxiliaryReservation(reservation);
+    return _createTerminalBlockResponse({
+      code: latched.code ?? "runtime-blocked",
+      message: latched.message,
+    });
+  }
   if (callerSignal?.aborted) {
     await _cancelResponseBody(response);
     _cancelAuxiliaryReservation({ state, reservation });
     throw _toAbortError(callerSignal.reason);
   }
-  if (
-    !_isTransportActive(state) ||
-    state.options.session.getFailure() !== undefined ||
-    state.options.session.signal.aborted
-  ) {
+  if (!_isTransportActive(state) || state.options.session.signal.aborted) {
     await _cancelResponseBody(response);
     _cancelAuxiliaryReservation({ state, reservation });
-    _assertActiveAndUnlatched({ state, callerSignal });
+    return _checkActiveOrBlocked({ state, callerSignal });
   }
+  return undefined;
+}
+
+/** Rejects aborted, stale, redirected, or lock-drifted provider responses. */
+async function _rejectIfResponseBlocked(
+  options: Readonly<PostResponseOptions>,
+): Promise<Response | undefined> {
+  const preCheckBlock = await _rejectIfResponseInactiveOrLatched(options);
+  if (preCheckBlock !== undefined) {
+    return preCheckBlock;
+  }
+  const { state, response, reservation } = options;
   if (_isRedirectResponse(response)) {
     await _cancelResponseBody(response);
     _dropAuxiliaryReservation(reservation);
-    _latchAndThrow({
+    return _latchAndBlock({
       state,
       code: "chat-redirect-denied",
       message: `Magpie blocked an HTTP ${response.status} redirect on ${CHAT_COMPLETIONS_URL}; redirects are denied.`,
@@ -2029,23 +2159,27 @@ async function _rejectIfResponseBlocked(
   if (!_evaluateModelLock(state.options.checkModel).ok) {
     await _cancelResponseBody(response);
     _dropAuxiliaryReservation(reservation);
-    _latchAndThrow({
+    return _latchAndBlock({
       state,
       code: "chat-model-lock-drift",
       message: `Magpie blocked provider chat response because the locked model ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} drifted.`,
       fix: "Check `ollama ps`, verify local model settings, then relaunch Magpie.",
     });
   }
+  return undefined;
 }
 
 /** Inspects a fetched response before handing it to the SDK. */
 async function _finalizeProviderResponse(
   options: Readonly<PostResponseOptions>,
 ): Promise<Response> {
-  await _rejectIfResponseBlocked(options);
+  const blocked = await _rejectIfResponseBlocked(options);
+  if (blocked !== undefined) {
+    return blocked;
+  }
   return options.reservation === undefined
     ? options.response
-    : await _wrapAuxiliaryResponse({
+    : _wrapAuxiliaryResponse({
         state: options.state,
         response: options.response,
         reservation: options.reservation,
@@ -2062,23 +2196,50 @@ function _recheckImmediatelyBeforeSend(
     callerSignal: AbortSignal | undefined;
     reservation: AuxiliaryReservationHandle | undefined;
   }>,
-): void {
+): Response | undefined {
   const { state, callerSignal, reservation } = options;
+  let blocked: Response | undefined;
   try {
-    _assertActiveAndUnlatched({ state, callerSignal });
+    blocked = _checkActiveOrBlocked({ state, callerSignal });
   } catch (error: unknown) {
     _cancelAuxiliaryReservation({ state, reservation });
     throw error;
   }
+  if (blocked !== undefined) {
+    _dropAuxiliaryReservation(reservation);
+    return blocked;
+  }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
     _dropAuxiliaryReservation(reservation);
-    _latchAndThrow({
+    return _latchAndBlock({
       state,
       code: "chat-model-lock-drift",
       message: `Magpie blocked provider chat send because the locked model ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} drifted.`,
       fix: "Check `ollama ps`, verify local model settings, then relaunch Magpie.",
     });
   }
+  return undefined;
+}
+
+/** Converts a latched `beforeAttempt` rejection into a terminal 403 block. */
+function _resolveBeforeAttemptError(
+  options: Readonly<{
+    state: Readonly<TransportState>;
+    callerSignal: AbortSignal | undefined;
+    error: unknown;
+  }>,
+): AttemptReservationResult {
+  const latched = options.state.options.session.getFailure();
+  if (latched !== undefined && options.callerSignal?.aborted !== true) {
+    return {
+      ok: false,
+      response: _createTerminalBlockResponse({
+        code: latched.code ?? "runtime-blocked",
+        message: latched.message,
+      }),
+    };
+  }
+  throw options.error;
 }
 
 /** Runs `beforeAttempt()` with an explicit token for auxiliary streams. */
@@ -2088,7 +2249,7 @@ async function _acquireAttemptReservation(
     callerSignal: AbortSignal | undefined;
     isNormalTurn: boolean;
   }>,
-): Promise<AuxiliaryReservationHandle | undefined> {
+): Promise<AttemptReservationResult> {
   const { state, callerSignal, isNormalTurn } = options;
   const reservation: AuxiliaryReservationHandle | undefined = isNormalTurn
     ? undefined
@@ -2102,30 +2263,34 @@ async function _acquireAttemptReservation(
     );
   } catch (error: unknown) {
     _dropAuxiliaryReservation(reservation);
-    throw error;
+    return _resolveBeforeAttemptError({ state, callerSignal, error });
   }
   if (!attemptOutcome.ok) {
     _dropAuxiliaryReservation(reservation);
-    throw new Error(attemptOutcome.failure.message);
+    return {
+      ok: false,
+      response: _createTerminalBlockResponse({
+        code: attemptOutcome.failure.code ?? "runtime-blocked",
+        message: attemptOutcome.failure.message,
+      }),
+    };
   }
   if (reservation !== undefined) {
     reservation.isReserved = true;
   }
-  return reservation;
+  return { ok: true, reservation };
 }
 
-/** Runs pre-attempt check, rechecks gates, sends snapshot, checks response. */
-async function _executeProviderAttempt(
-  options: Readonly<SendAttemptOptions>,
+/** Forwards the immutable snapshot through `baseFetch` and checks response. */
+async function _forwardProviderSnapshot(
+  options: Readonly<{
+    state: TransportState;
+    snapshot: Readonly<RequestSnapshot>;
+    callerSignal: AbortSignal | undefined;
+    reservation: AuxiliaryReservationHandle | undefined;
+  }>,
 ): Promise<Response> {
-  const { state, snapshot, isNormalTurn } = options;
-  const { callerSignal } = snapshot;
-  const reservation = await _acquireAttemptReservation({
-    state,
-    callerSignal,
-    isNormalTurn,
-  });
-  _recheckImmediatelyBeforeSend({ state, callerSignal, reservation });
+  const { state, snapshot, callerSignal, reservation } = options;
   const combinedSignal =
     callerSignal === undefined
       ? state.options.session.signal
@@ -2141,15 +2306,45 @@ async function _executeProviderAttempt(
       }),
     );
   } catch (error: unknown) {
-    _handleForwardError({ state, error, callerSignal, reservation });
+    return _handleForwardError({ state, error, callerSignal, reservation });
   }
-  return await _finalizeProviderResponse({
+  return _finalizeProviderResponse({
     state,
     response,
     isStreamed: snapshot.isStreamed,
     callerSignal,
     combinedSignal,
     reservation,
+  });
+}
+
+/** Runs pre-attempt check, rechecks gates, sends snapshot, checks response. */
+async function _executeProviderAttempt(
+  options: Readonly<SendAttemptOptions>,
+): Promise<Response> {
+  const { state, snapshot, isNormalTurn } = options;
+  const { callerSignal } = snapshot;
+  const acquired = await _acquireAttemptReservation({
+    state,
+    callerSignal,
+    isNormalTurn,
+  });
+  if (!acquired.ok) {
+    return acquired.response;
+  }
+  const preSendBlock = _recheckImmediatelyBeforeSend({
+    state,
+    callerSignal,
+    reservation: acquired.reservation,
+  });
+  if (preSendBlock !== undefined) {
+    return preSendBlock;
+  }
+  return _forwardProviderSnapshot({
+    state,
+    snapshot,
+    callerSignal,
+    reservation: acquired.reservation,
   });
 }
 
@@ -2164,7 +2359,7 @@ async function _executeCorrelatedAttempt(
 ): Promise<Response> {
   const { state, snapshot, payload, correlation } = options;
   if (correlation.kind === "reject-ambiguous") {
-    _latchAndThrow({
+    return _latchAndBlock({
       state,
       code: "chat-correlation-ambiguous",
       message: correlation.message,
@@ -2172,7 +2367,7 @@ async function _executeCorrelatedAttempt(
     });
   }
   if (correlation.kind === "auxiliary") {
-    return await _executeProviderAttempt({
+    return _executeProviderAttempt({
       state,
       snapshot,
       isNormalTurn: false,
@@ -2197,6 +2392,40 @@ async function _executeCorrelatedAttempt(
   }
 }
 
+/** Validates snapshot, rechecks active/abort gates, then correlates send. */
+async function _validateAndExecuteProviderRequest(
+  options: Readonly<{
+    state: TransportState;
+    admission: Readonly<CapturedAdmissionHeader>;
+    precheckedModel: NormalizedModelCheck | undefined;
+  }>,
+): Promise<Response> {
+  const { state, admission, precheckedModel } = options;
+  const validated = await _validateProviderRequest({
+    state,
+    admission,
+    precheckedModel,
+  });
+  if (!validated.ok) {
+    return validated.response;
+  }
+  const postValidationBlock = _checkActiveOrBlocked({
+    state,
+    callerSignal: admission.callerSignal,
+  });
+  if (postValidationBlock !== undefined) {
+    return postValidationBlock;
+  }
+  const { snapshot, payload } = validated;
+  const correlation = _correlatePhysicalAttempt({ state, snapshot, payload });
+  return _executeCorrelatedAttempt({
+    state,
+    snapshot,
+    payload,
+    correlation,
+  });
+}
+
 /** Routes one intercepted `globalThis.fetch` call through Magpie guards. */
 async function _handleGuardedFetch(
   options: Readonly<{
@@ -2210,10 +2439,13 @@ async function _handleGuardedFetch(
   const parsedUrl = _tryParseUrl(rawUrl);
   const classified = _classifyProviderRequest({ state, rawUrl, parsedUrl });
   if (!classified.isProvider) {
-    return await state.baseFetch(input, init);
+    return state.baseFetch(input, init);
   }
   const callerSignal = _extractCallerSignal({ input, init });
-  _assertActiveAndUnlatched({ state, callerSignal });
+  const initialBlock = _checkActiveOrBlocked({ state, callerSignal });
+  if (initialBlock !== undefined) {
+    return initialBlock;
+  }
   const admission = _captureAdmissionHeader({
     input,
     init,
@@ -2221,17 +2453,10 @@ async function _handleGuardedFetch(
     parsedUrl,
     callerSignal,
   });
-  const { snapshot, payload } = await _validateProviderRequest({
+  return _validateAndExecuteProviderRequest({
     state,
     admission,
     precheckedModel: classified.modelCheck,
-  });
-  const correlation = _correlatePhysicalAttempt({ state, snapshot, payload });
-  return await _executeCorrelatedAttempt({
-    state,
-    snapshot,
-    payload,
-    correlation,
   });
 }
 
@@ -2272,7 +2497,11 @@ async function _handleDetachedGateFetch(
       "Magpie chat transport is no longer active for the current session.",
     );
   }
-  throw gateState.onBlocked();
+  const blockedError = gateState.onBlocked();
+  return _createTerminalBlockResponse({
+    code: "runtime-blocked",
+    message: blockedError.message,
+  });
 }
 
 /** Installs a tagged detached admission gate over `baseFetch`. */

@@ -665,13 +665,24 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   downstream payload edits, capacity overflow, nor identical payloads can
   credit a summary to the primary turn. In `bindSession()`, known
   pre-preparation ambiguity on a non-aborted run latches
-  `chat-correlation-ambiguous` immediately at `before_provider_request`, and
-  in `chatTransport.ts`, any physical `reject-ambiguous` correlation latches
-  `chat-correlation-ambiguous` on the session before throwing so pinned pi's
-  OpenAI-completions retry path (`stopReason: "error"`) cannot retry, leave
-  the child ready, or accept subsequent prompts (while genuine caller
-  cancellations and ordinary network errors remain recoverable under their
-  existing rules). `correlateAttempt`
+  `chat-correlation-ambiguous` immediately at `before_provider_request`. In
+  `chatTransport.ts`, immediately after the outer snapshot validation `await`
+  and before `correlateAttempt` can inspect or mutate state, Magpie rechecks
+  transport ownership, any existing latch, and caller/session cancellation so
+  a cancellation winning before classification aborts cleanly without latching
+  `chat-correlation-ambiguous` (while an abort arriving after ambiguity has
+  already latched retains the integrity failure). Whenever a permanent runtime
+  latch or transport policy denial blocks a provider send (already latched,
+  `reject-ambiguous`, redirect denial, endpoint or model-lock drift, invalid
+  payload/method, failed `beforeAttempt()`, or the detached admission gate),
+  the guarded fetch returns a synthetic non-retryable HTTP `403` JSON
+  `Response` (`x-should-retry: false`, `x-magpie-runtime-blocked`,
+  `error.type: "magpie_runtime_blocked"`) rather than rejecting as a
+  connection error, so neither `openai@7.59.0` nor pinned pi's
+  `retryProviderRequest()` retries or backs off even when the provider omits a
+  caller `AbortSignal` (while genuine caller cancellations and ordinary
+  transient network errors still throw to preserve abort and retry recovery).
+  `correlateAttempt`
   correlates the primary turn and its internal SDK retries (after HTTP `503`,
   including payloads transformed by later `before_provider_request` extensions)
   to that unambiguously bound nonce, re-running `accounting.begin()` only when
@@ -698,10 +709,11 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   `HTTPS_PROXY` / `ALL_PROXY` and pi's `EnvHttpProxyAgent`) and
   `redirect: "manual"`. Any `301`, `302`, `303`, `307`, `308`, `redirected`, or
   `opaqueredirect` response is cancelled, latched (`chat-redirect-denied`,
-  without echoing `Location`), and rejected before the SDK sees it. Ordinary
-  network errors and caller cancellations remain unlatched so ordinary retry
-  and abort semantics stay intact; once latched, every retry is denied with
-  zero checks or wire traffic.
+  without echoing `Location`), and replaced with the synthetic non-retryable
+  HTTP `403` JSON block before the SDK sees it. Ordinary network errors and
+  caller cancellations remain unlatched and throw so ordinary retry and abort
+  semantics stay intact; once latched, every retry is blocked terminally with
+  zero checks, zero wire traffic, and zero retry backoff.
 
 ### Auxiliary Compaction and Summary Streams
 
@@ -716,8 +728,9 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   token at most once (releasing non-`2xx` responses immediately unwrapped via
   `session.cancelAttempt(reservationToken)` so unread error bodies never leak
   reservations and never disturb other live streams), and wraps `2xx` responses
-  in a single-pass `ReadableStream` pass-through (never consuming
-  `response.body` twice or reusing normal assistant counts): when the physical
+  in a demand-driven (`highWaterMark: 0`) single-pass `ReadableStream`
+  pass-through (never consuming `response.body` twice, eagerly completing before
+  consumer reads, or reusing normal assistant counts): when the physical
   request snapshot requested `stream: true`, it detects the `data: [DONE]`
   sentinel incrementally regardless of the response `Content-Type` header and
   runs post-chat `session.complete({ signal, reservationToken })` before
