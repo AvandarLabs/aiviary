@@ -158,7 +158,8 @@ type TargetValidationOptions = {
 };
 
 type ValidatedLease =
-  | { ok: true; isIndefinite: boolean; remainingMs: number | undefined }
+  | { ok: true; isIndefinite: true; remainingMs: undefined }
+  | { ok: true; isIndefinite: false; remainingMs: number }
   | ReadinessFailureResult;
 
 type BaselineInspection =
@@ -186,12 +187,6 @@ type ProveResidentsOptions = {
   priorTargets: ReadonlyArray<Readonly<ResidentTargetObservation>>;
 };
 
-type AcquireAndProveOptions = {
-  context: Readonly<ReadinessContext>;
-  expectedForeign: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
-  priorTargets: ReadonlyArray<Readonly<ResidentTargetObservation>>;
-};
-
 type RenewWarmTargetOptions = {
   context: Readonly<ReadinessContext>;
   initialResidents: Readonly<ResidentsObservation>;
@@ -204,12 +199,6 @@ type ContinueWarmRenewalOptions = {
   initialTarget: Readonly<ResidentTargetObservation>;
   recheckResidents: Readonly<ResidentsObservation>;
   recheckNowMs: number;
-};
-
-type PresentTargetOptions = {
-  context: Readonly<ReadinessContext>;
-  initialResidents: Readonly<ResidentsObservation>;
-  target: Readonly<ResidentTargetObservation>;
 };
 
 /** Normalizes an abort reason into an `Error` instance for propagation. */
@@ -358,7 +347,7 @@ function _validateInstalledObservation(
   return undefined;
 }
 
-/** Validates defensive invariants on a `/api/show` configuration observation. */
+/** Validates defensive invariants on a `/api/show` observation. */
 function _validateConfigurationObservation(
   configuration: Readonly<ConfigurationObservation>,
 ): ReadinessFailureResult | undefined {
@@ -410,6 +399,7 @@ async function _readValidatedResidents(options: {
 > {
   _throwIfAborted(options.signal);
   const result = await options.dependencies.ollama.residents(options.signal);
+  _throwIfAborted(options.signal);
   if (!result.ok) {
     return _wrapAdapterFailure(result);
   }
@@ -702,7 +692,14 @@ function _validateTargetLease(
         });
   }
   const remainingMs = target.expiresAtMs - nowMs;
-  if (!Number.isSafeInteger(remainingMs) || remainingMs <= 0) {
+  if (!Number.isSafeInteger(remainingMs)) {
+    return _buildPolicyFailure({
+      code: leaseCode,
+      message: `Resident ${MAGPIE_MODEL.id} during ${options.contextLabel} has an invalid expiry timestamp.`,
+      fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+    });
+  }
+  if (remainingMs <= 0) {
     return _buildPolicyFailure({
       code: leaseCode,
       message: `Resident ${MAGPIE_MODEL.id} during ${options.contextLabel} has an expired lease (observed ${remainingMs} ms remaining, required > 0 ms).`,
@@ -742,10 +739,10 @@ function _validateResidentTarget(
   return _validateTargetLease(options);
 }
 
-/** Proves final residency, foreign inventory stability, and minimum lease. */
-function _proveResidentsSnapshot(
+/** Verifies foreign inventory stability and target presence for final proof. */
+function _validateFinalProofEnvelope(
   options: Readonly<ProveResidentsOptions>,
-): ReadinessResult {
+): { ok: true; target: ResidentTargetObservation } | ReadinessFailureResult {
   const { finalResidents, expectedForeign, failureCode, contextLabel } =
     options;
   const sameForeign = _areSameForeignInventories({
@@ -755,46 +752,63 @@ function _proveResidentsSnapshot(
   if (!sameForeign) {
     return _buildPolicyFailure({
       code: failureCode,
-      message: `Ollama resident inventory changed during ${contextLabel} (observed ${finalResidents.foreignCount} foreign model(s), expected ${expectedForeign.length}).`,
+      message: `Ollama foreign resident identities changed during ${contextLabel} (observed ${finalResidents.foreignCount} foreign model(s), expected ${expectedForeign.length}).`,
       fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
     });
   }
-  const target = finalResidents.target;
-  if (target === undefined) {
+  if (finalResidents.target === undefined) {
     return _buildPolicyFailure({
       code: failureCode,
       message: `${MAGPIE_MODEL.id} was not resident in GET /api/ps during ${contextLabel} (observed 0 targets, required 1).`,
       fix: "Check `ollama ps`, wait for other work to finish or free memory, then relaunch Magpie.",
     });
   }
+  return { ok: true, target: finalResidents.target };
+}
+
+/** Proves final residency, foreign inventory stability, and minimum lease. */
+function _proveResidentsSnapshot(
+  options: Readonly<ProveResidentsOptions>,
+): ReadinessResult {
+  const envelope = _validateFinalProofEnvelope(options);
+  if (!envelope.ok) {
+    return envelope;
+  }
   const validated = _validateResidentTarget({
-    target,
+    target: envelope.target,
     nowMs: options.nowMs,
     minRemainingMs: options.minRemainingMs,
     allowIndefinite: options.allowIndefinite,
-    healthCode: failureCode,
-    leaseCode: failureCode,
-    contextLabel,
+    healthCode: options.failureCode,
+    leaseCode: options.failureCode,
+    contextLabel: options.contextLabel,
   });
-  return validated.ok
-    ? _finalizeVerifiedSnapshot({
-        context: options.context,
-        target,
-        checkedAtMs: options.nowMs,
-        residents: finalResidents,
-        acquired: options.acquired,
-        observedTargets: [...options.priorTargets, target],
-      })
-    : validated;
+  if (!validated.ok) {
+    return validated;
+  }
+  const observedTargets = options.acquired
+    ? options.priorTargets
+    : [...options.priorTargets, envelope.target];
+  return _finalizeVerifiedSnapshot({
+    context: options.context,
+    target: envelope.target,
+    checkedAtMs: options.nowMs,
+    residents: options.finalResidents,
+    acquired: options.acquired,
+    observedTargets,
+  });
 }
 
 /** Runs `acquire` and proves residency from a fresh `GET /api/ps` snapshot. */
-async function _acquireAndProve(
-  options: Readonly<AcquireAndProveOptions>,
-): Promise<ReadinessResult> {
+async function _acquireAndProve(options: {
+  context: Readonly<ReadinessContext>;
+  expectedForeign: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
+  priorTargets: ReadonlyArray<Readonly<ResidentTargetObservation>>;
+}): Promise<ReadinessResult> {
   const { dependencies, signal } = options.context;
   _throwIfAborted(signal);
   const acquireResult = await dependencies.ollama.acquire(signal);
+  _throwIfAborted(signal);
   if (!acquireResult.ok) {
     return _wrapAdapterFailure(acquireResult);
   }
@@ -827,7 +841,7 @@ async function _acquireAndProve(
   });
 }
 
-/** Verifies the second empty resident list and memory reading before loading. */
+/** Verifies the second empty resident list and memory check before load. */
 async function _recheckColdAdmission(options: {
   context: Readonly<ReadinessContext>;
   requiredBytes: number;
@@ -995,8 +1009,7 @@ async function _continueWarmRenewal(
   const { target, lease } = validated;
   if (
     lease.isIndefinite ||
-    (lease.remainingMs !== undefined &&
-      lease.remainingMs >= READINESS_THRESHOLDS.skipRenewMs)
+    lease.remainingMs >= READINESS_THRESHOLDS.skipRenewMs
   ) {
     return _finalizeVerifiedSnapshot({
       context,
@@ -1043,9 +1056,11 @@ async function _renewWarmTarget(
 }
 
 /** Handles an already-present target resident in place. */
-async function _handlePresentTarget(
-  options: Readonly<PresentTargetOptions>,
-): Promise<ReadinessResult> {
+async function _handlePresentTarget(options: {
+  context: Readonly<ReadinessContext>;
+  initialResidents: Readonly<ResidentsObservation>;
+  target: Readonly<ResidentTargetObservation>;
+}): Promise<ReadinessResult> {
   const { context, initialResidents, target } = options;
   const initialNowResult = _readNowMsResult(context.dependencies.now);
   if (!initialNowResult.ok) {
@@ -1065,8 +1080,7 @@ async function _handlePresentTarget(
   }
   if (
     initialLease.isIndefinite ||
-    (initialLease.remainingMs !== undefined &&
-      initialLease.remainingMs >= READINESS_THRESHOLDS.skipRenewMs)
+    initialLease.remainingMs >= READINESS_THRESHOLDS.skipRenewMs
   ) {
     return await _verifyWarmWithoutAcquire({
       context,
@@ -1078,11 +1092,11 @@ async function _handlePresentTarget(
     context,
     initialResidents,
     initialTarget: target,
-    initialRemainingMs: initialLease.remainingMs ?? 0,
+    initialRemainingMs: initialLease.remainingMs,
   });
 }
 
-/** Runs mandatory `installed`, `configuration`, and initial `residents` checks. */
+/** Runs mandatory `installed`, `configuration`, and `residents` checks. */
 async function _inspectBaseline(options: {
   dependencies: Readonly<ReadinessDependencies>;
   signal: AbortSignal | undefined;
@@ -1090,6 +1104,7 @@ async function _inspectBaseline(options: {
   const { dependencies, signal } = options;
   _throwIfAborted(signal);
   const installedResult = await dependencies.ollama.installed(signal);
+  _throwIfAborted(signal);
   if (!installedResult.ok) {
     return _wrapAdapterFailure(installedResult);
   }
@@ -1099,6 +1114,7 @@ async function _inspectBaseline(options: {
   }
   _throwIfAborted(signal);
   const configurationResult = await dependencies.ollama.configuration(signal);
+  _throwIfAborted(signal);
   if (!configurationResult.ok) {
     return _wrapAdapterFailure(configurationResult);
   }

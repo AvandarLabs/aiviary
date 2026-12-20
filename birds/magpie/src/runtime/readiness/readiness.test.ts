@@ -72,12 +72,22 @@ type ReadinessHarness = {
   dependencies: ReadinessDependencies;
 };
 
-function _resolveScriptStep<TValue>(options: {
+type ResolveScriptStepOptions<TValue> = {
   name: string;
   steps: ReadonlyArray<ScriptStep<TValue>>;
   index: number;
   signal: AbortSignal | undefined;
-}): Promise<OllamaResult<TValue>> | OllamaResult<TValue> {
+};
+
+type ClockController = {
+  now: () => number;
+  advanceTime: (deltaMs: number) => void;
+  setTime: (nextNowMs: number) => void;
+};
+
+function _resolveScriptStep<TValue>(
+  options: Readonly<ResolveScriptStepOptions<TValue>>,
+): Promise<OllamaResult<TValue>> | OllamaResult<TValue> {
   const step = options.steps[options.index];
   if (step === undefined) {
     throw new Error(
@@ -87,116 +97,119 @@ function _resolveScriptStep<TValue>(options: {
   return typeof step === "function" ? step(options.signal) : step;
 }
 
-function _createReadinessHarness(
-  options: Readonly<HarnessOptions> = {},
-): ReadinessHarness {
-  const calls: string[] = [];
-  const progressMessages: string[] = [];
-  const warningMessages: string[] = [];
-  const installedSteps = options.installed ?? [
-    { ok: true, value: createInstalledObservation() },
-  ];
-  const configurationSteps = options.configuration ?? [
-    { ok: true, value: createConfigurationObservation() },
-  ];
-  const residentsSteps = options.residents ?? [];
-  const acquireSteps = options.acquire ?? [
-    { ok: true, value: createAcquireObservation() },
-  ];
-  const memoryReadings = options.memoryReadings ?? [];
-  let installedIndex = 0;
-  let configurationIndex = 0;
-  let residentsIndex = 0;
-  let acquireIndex = 0;
-  let memoryIndex = 0;
+function _createScriptedMethod<TValue>(options: {
+  name: string;
+  calls: string[];
+  steps: ReadonlyArray<ScriptStep<TValue>>;
+}): (signal?: AbortSignal) => Promise<OllamaResult<TValue>> {
+  let stepIndex = 0;
+  return async (signal) => {
+    options.calls.push(options.name);
+    const result = await _resolveScriptStep({
+      name: options.name,
+      steps: options.steps,
+      index: stepIndex,
+      signal,
+    });
+    stepIndex += 1;
+    return result;
+  };
+}
+
+function _createScriptedOllamaAdapter(options: {
+  calls: string[];
+  harness: Readonly<HarnessOptions>;
+}): ReadinessOllamaAdapter {
+  const { calls, harness } = options;
+  return {
+    installed: _createScriptedMethod({
+      name: "installed",
+      calls,
+      steps: harness.installed ?? [
+        { ok: true, value: createInstalledObservation() },
+      ],
+    }),
+    configuration: _createScriptedMethod({
+      name: "configuration",
+      calls,
+      steps: harness.configuration ?? [
+        { ok: true, value: createConfigurationObservation() },
+      ],
+    }),
+    residents: _createScriptedMethod({
+      name: "residents",
+      calls,
+      steps: harness.residents ?? [],
+    }),
+    acquire: _createScriptedMethod({
+      name: "acquire",
+      calls,
+      steps: harness.acquire ?? [
+        { ok: true, value: createAcquireObservation() },
+      ],
+    }),
+  };
+}
+
+function _createClockController(
+  options: Readonly<HarnessOptions>,
+): ClockController {
   let nowIndex = 0;
   let currentNowMs = options.nowMs ?? FIXED_NOW_MS;
-
-  const ollama: ReadinessOllamaAdapter = {
-    installed: async (signal) => {
-      calls.push("installed");
-      const result = await _resolveScriptStep({
-        name: "installed",
-        steps: installedSteps,
-        index: installedIndex,
-        signal,
-      });
-      installedIndex += 1;
-      return result;
-    },
-    configuration: async (signal) => {
-      calls.push("configuration");
-      const result = await _resolveScriptStep({
-        name: "configuration",
-        steps: configurationSteps,
-        index: configurationIndex,
-        signal,
-      });
-      configurationIndex += 1;
-      return result;
-    },
-    residents: async (signal) => {
-      calls.push("residents");
-      const result = await _resolveScriptStep({
-        name: "residents",
-        steps: residentsSteps,
-        index: residentsIndex,
-        signal,
-      });
-      residentsIndex += 1;
-      return result;
-    },
-    acquire: async (signal) => {
-      calls.push("acquire");
-      const result = await _resolveScriptStep({
-        name: "acquire",
-        steps: acquireSteps,
-        index: acquireIndex,
-        signal,
-      });
-      acquireIndex += 1;
-      return result;
-    },
-  };
-
-  const now = (): number => {
-    if (options.nowSequence !== undefined) {
-      const scripted = options.nowSequence[nowIndex];
-      nowIndex += 1;
-      if (scripted !== undefined) {
-        currentNowMs = scripted;
-      }
-    }
-    return currentNowMs;
-  };
-
-  const availableMemory = (): number | undefined => {
-    if (options.throwOnMemory) {
-      throw new Error("availableMemory must not be called for a warm target.");
-    }
-    calls.push("memory");
-    const entry = memoryReadings[memoryIndex];
-    memoryIndex += 1;
-    if (typeof entry === "function") {
-      return entry();
-    }
-    return entry;
-  };
-
   return {
-    calls,
-    progressMessages,
-    warningMessages,
+    now: () => {
+      if (options.nowSequence !== undefined) {
+        const scripted = options.nowSequence[nowIndex];
+        nowIndex += 1;
+        if (scripted !== undefined) {
+          currentNowMs = scripted;
+        }
+      }
+      return currentNowMs;
+    },
     advanceTime: (deltaMs) => {
       currentNowMs += deltaMs;
     },
     setTime: (nextNowMs) => {
       currentNowMs = nextNowMs;
     },
+  };
+}
+
+function _createMemoryReader(options: {
+  calls: string[];
+  harness: Readonly<HarnessOptions>;
+}): () => number | undefined {
+  const readings = options.harness.memoryReadings ?? [];
+  let memoryIndex = 0;
+  return () => {
+    if (options.harness.throwOnMemory) {
+      throw new Error("availableMemory must not be called for a warm target.");
+    }
+    options.calls.push("memory");
+    const entry = readings[memoryIndex];
+    memoryIndex += 1;
+    return typeof entry === "function" ? entry() : entry;
+  };
+}
+
+function _createReadinessHarness(
+  options: Readonly<HarnessOptions> = {},
+): ReadinessHarness {
+  const calls: string[] = [];
+  const progressMessages: string[] = [];
+  const warningMessages: string[] = [];
+  const clock = _createClockController(options);
+  return {
+    calls,
+    progressMessages,
+    warningMessages,
+    advanceTime: clock.advanceTime,
+    setTime: clock.setTime,
     dependencies: {
-      ollama,
-      now,
-      availableMemory,
+      ollama: _createScriptedOllamaAdapter({ calls, harness: options }),
+      now: clock.now,
+      availableMemory: _createMemoryReader({ calls, harness: options }),
       onProgress: (message) => {
         progressMessages.push(message);
       },
@@ -334,6 +347,7 @@ describe("ensureReady cold-load admission", () => {
     expect(rejectedHarness.calls).not.toContain("acquire");
     expect(rejectedHarness.progressMessages).toEqual([]);
     if (!rejected.ok) {
+      expect(rejected.code).toBe("insufficient-memory");
       expect(rejected.failure.message).toContain(String(37 * GIB - 1));
       expect(rejected.failure.message).toContain(String(37 * GIB));
       expect(rejected.failure.fix).toContain("ollama ps");
@@ -364,17 +378,17 @@ describe("ensureReady cold-load admission", () => {
   });
 
   it.each([
-    ["one byte below threshold", 32 * GIB - 1],
-    ["unknown (undefined)", undefined],
-    ["NaN", Number.NaN],
-    ["Infinity", Number.POSITIVE_INFINITY],
-    ["-Infinity", Number.NEGATIVE_INFINITY],
-    ["negative", -1],
-    ["fractional", 32 * GIB + 0.5],
-    ["unsafe integer", Number.MAX_SAFE_INTEGER + 1],
-  ])(
+    ["one byte below threshold", 32 * GIB - 1, "insufficient-memory"],
+    ["unknown (undefined)", undefined, "unknown-memory"],
+    ["NaN", Number.NaN, "unknown-memory"],
+    ["Infinity", Number.POSITIVE_INFINITY, "unknown-memory"],
+    ["-Infinity", Number.NEGATIVE_INFINITY, "unknown-memory"],
+    ["negative", -1, "unknown-memory"],
+    ["fractional", 32 * GIB + 0.5, "unknown-memory"],
+    ["unsafe integer", Number.MAX_SAFE_INTEGER + 1, "unknown-memory"],
+  ] as const)(
     "stops before second check and acquire on invalid first memory reading (%s)",
-    async (_label, reading) => {
+    async (_label, reading, expectedCode) => {
       const emptyResidents = createResidentsObservation({ target: undefined });
       const harness = _createReadinessHarness({
         residents: [{ ok: true, value: emptyResidents }],
@@ -395,6 +409,7 @@ describe("ensureReady cold-load admission", () => {
       ]);
       expect(harness.progressMessages).toEqual([]);
       if (!result.ok) {
+        expect(result.code).toBe(expectedCode);
         expect(result.failure.message).toContain(String(32 * GIB));
         expect(result.failure.fix).toContain("ollama ps");
       }
@@ -402,11 +417,11 @@ describe("ensureReady cold-load admission", () => {
   );
 
   it.each([
-    ["falls one byte below threshold", 32 * GIB - 1],
-    ["becomes unknown (undefined)", undefined],
-  ])(
+    ["falls one byte below threshold", 32 * GIB - 1, "insufficient-memory"],
+    ["becomes unknown (undefined)", undefined, "unknown-memory"],
+  ] as const)(
     "stops before acquire when the second memory reading %s",
-    async (_label, secondReading) => {
+    async (_label, secondReading, expectedCode) => {
       const emptyResidents = createResidentsObservation({ target: undefined });
       const harness = _createReadinessHarness({
         residents: [
@@ -431,6 +446,9 @@ describe("ensureReady cold-load admission", () => {
         "memory",
       ]);
       expect(harness.progressMessages).toEqual([]);
+      if (!result.ok) {
+        expect(result.code).toBe(expectedCode);
+      }
     },
   );
 
@@ -450,6 +468,9 @@ describe("ensureReady cold-load admission", () => {
     });
 
     expect(targetAppeared.ok).toBe(false);
+    if (!targetAppeared.ok) {
+      expect(targetAppeared.code).toBe("inventory-changed");
+    }
     expect(targetAppearedHarness.calls).toEqual([
       "installed",
       "configuration",
@@ -481,6 +502,9 @@ describe("ensureReady cold-load admission", () => {
     });
 
     expect(foreignAppeared.ok).toBe(false);
+    if (!foreignAppeared.ok) {
+      expect(foreignAppeared.code).toBe("inventory-changed");
+    }
     expect(foreignAppearedHarness.calls).toEqual([
       "installed",
       "configuration",
@@ -517,6 +541,7 @@ describe("ensureReady cold-load admission", () => {
     expect(harness.calls).not.toContain("acquire");
     expect(harness.progressMessages).toEqual([]);
     if (!result.ok) {
+      expect(result.code).toBe("foreign-resident");
       expect(result.failure.message).toContain("1");
       expect(result.failure.message).not.toContain("gemma3:4b");
       expect(result.failure.fix).toContain("ollama ps");
@@ -549,6 +574,7 @@ describe("ensureReady cold-load admission", () => {
       ]);
       expect(harness.calls).not.toContain("acquire");
       if (!result.ok) {
+        expect(result.code).toBe("absent-during-session");
         expect(result.failure.fix).toContain("ollama ps");
       }
     },
@@ -1246,7 +1272,7 @@ describe("ensureReady warm renewal and post-acquire proof", () => {
     });
     const postExpiry = FIXED_NOW_MS + 600_000;
 
-    const passHarness = _createReadinessHarness({
+    const passHarness: ReadinessHarness = _createReadinessHarness({
       residents: [
         {
           ok: true,
@@ -1267,7 +1293,7 @@ describe("ensureReady warm renewal and post-acquire proof", () => {
       ],
       acquire: [
         () => {
-          harnessAdvance(passHarness, 60_000);
+          passHarness.advanceTime(60_000);
           return { ok: true, value: createAcquireObservation() };
         },
       ],
@@ -1283,7 +1309,7 @@ describe("ensureReady warm renewal and post-acquire proof", () => {
       expect(passResult.value.acquired).toBe(true);
     }
 
-    const failHarness = _createReadinessHarness({
+    const failHarness: ReadinessHarness = _createReadinessHarness({
       residents: [
         {
           ok: true,
@@ -1304,7 +1330,7 @@ describe("ensureReady warm renewal and post-acquire proof", () => {
       ],
       acquire: [
         () => {
-          harnessAdvance(failHarness, 60_001);
+          failHarness.advanceTime(60_001);
           return { ok: true, value: createAcquireObservation() };
         },
       ],
@@ -1403,10 +1429,6 @@ describe("ensureReady warm renewal and post-acquire proof", () => {
     }
   });
 });
-
-function harnessAdvance(harness: ReadinessHarness, deltaMs: number): void {
-  harness.advanceTime(deltaMs);
-}
 
 describe("ensureReady complete-phase shortened lease warnings", () => {
   it("warns when chat shortens a previously 30m lease to 5m, even after renewal succeeds", async () => {
@@ -2101,6 +2123,245 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
     expect(harness.calls).toEqual(["installed", "configuration", "residents"]);
     if (!result.ok) {
       expect(result.code).toBe("invalid-observation");
+    }
+  });
+
+  it("does not warn when a naturally decayed longer lease renews with 540000..599998 ms remaining", async () => {
+    const longExpiry = FIXED_NOW_MS + 1_800_000;
+    const preChatTarget = createResidentTargetObservation({
+      expiresAtMs: longExpiry,
+    });
+    const requestHarness = _createReadinessHarness({
+      nowMs: FIXED_NOW_MS,
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({ target: preChatTarget }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({ target: preChatTarget }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+    const preChat = await ensureReady({
+      phase: "request",
+      dependencies: requestHarness.dependencies,
+    });
+    expect(preChat.ok).toBe(true);
+    if (!preChat.ok) {
+      return;
+    }
+
+    const completeNow = FIXED_NOW_MS + 1_200_001;
+    const renewedTarget = createResidentTargetObservation({
+      expiresAtMs: completeNow + 599_000,
+    });
+    const completeHarness = _createReadinessHarness({
+      nowMs: completeNow,
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({ target: preChatTarget }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({ target: preChatTarget }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({ target: renewedTarget }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+
+    const completed = await ensureReady({
+      phase: "complete",
+      previous: preChat.value,
+      dependencies: completeHarness.dependencies,
+    });
+
+    expect(completed.ok).toBe(true);
+    expect(completeHarness.warningMessages).toEqual([]);
+    if (completed.ok) {
+      expect(completed.value.acquired).toBe(true);
+      expect(completed.value.remainingMs).toBe(599_000);
+      expect(completed.value.warnings).toEqual([]);
+    }
+  });
+
+  it.each(["installed", "configuration", "residents", "acquire"] as const)(
+    "propagates mid-flight abort after awaited %s resolves to a failure",
+    async (step) => {
+      const controller = new AbortController();
+      const adapterFailure = {
+        available: false as const,
+        message: "Adapter failed during abort race.",
+        fix: "Check `ollama serve`, then retry Magpie.",
+      };
+      const shortTarget = createResidentTargetObservation({
+        expiresAtMs: FIXED_NOW_MS + 300_000,
+      });
+      const harness = _createReadinessHarness({
+        installed:
+          step === "installed"
+            ? [
+                async () => {
+                  controller.abort(new Error("aborted during installed"));
+                  return { ok: false, failure: adapterFailure };
+                },
+              ]
+            : undefined,
+        configuration:
+          step === "configuration"
+            ? [
+                async () => {
+                  controller.abort(new Error("aborted during configuration"));
+                  return { ok: false, failure: adapterFailure };
+                },
+              ]
+            : undefined,
+        residents:
+          step === "residents"
+            ? [
+                async () => {
+                  controller.abort(new Error("aborted during residents"));
+                  return {
+                    ok: true,
+                    value: createResidentsObservation({ target: undefined }),
+                  };
+                },
+              ]
+            : [
+                {
+                  ok: true,
+                  value: createResidentsObservation({ target: shortTarget }),
+                },
+                {
+                  ok: true,
+                  value: createResidentsObservation({ target: shortTarget }),
+                },
+              ],
+        acquire:
+          step === "acquire"
+            ? [
+                async () => {
+                  controller.abort(new Error("aborted during acquire"));
+                  return { ok: false, failure: adapterFailure };
+                },
+              ]
+            : undefined,
+        throwOnMemory: true,
+      });
+
+      await expect(
+        ensureReady({
+          phase: "idle",
+          signal: controller.signal,
+          dependencies: harness.dependencies,
+        }),
+      ).rejects.toThrow(`aborted during ${step}`);
+    },
+  );
+
+  it.each([
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["fractional", FIXED_NOW_MS + 0.5],
+    ["unsafe integer", Number.MAX_SAFE_INTEGER + 1],
+  ])(
+    "returns invalid-clock when now() yields %s",
+    async (_label, invalidNow) => {
+      const harness = _createReadinessHarness({
+        nowMs: invalidNow,
+        residents: [{ ok: true, value: createResidentsObservation() }],
+        throwOnMemory: true,
+      });
+
+      const result = await ensureReady({
+        phase: "request",
+        dependencies: harness.dependencies,
+      });
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe("invalid-clock");
+        expect(result.failure.fix).toContain("ollama ps");
+      }
+    },
+  );
+
+  it("reports invalid expiry rather than expired on positive remainingMs overflow", async () => {
+    const harness = _createReadinessHarness({
+      nowMs: -1_000,
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({
+            target: createResidentTargetObservation({
+              expiresAtMs: Number.MAX_SAFE_INTEGER,
+            }),
+          }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+
+    const result = await ensureReady({
+      phase: "request",
+      dependencies: harness.dependencies,
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("expired-lease");
+      expect(result.failure.message).toContain("invalid expiry");
+      expect(result.failure.message).not.toContain("expired lease");
+    }
+  });
+
+  it("fails final proof when same-count foreign resident identities swap between PS reads", async () => {
+    const healthyTarget = createResidentTargetObservation({
+      expiresAtMs: FIXED_NOW_MS + 900_000,
+    });
+    const harness = _createReadinessHarness({
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({
+            target: healthyTarget,
+            foreignIdentities: [
+              { name: "alpha:latest", digest: FOREIGN_DIGEST_ALPHA },
+            ],
+          }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({
+            target: healthyTarget,
+            foreignIdentities: [
+              { name: "beta:latest", digest: FOREIGN_DIGEST_BETA },
+            ],
+          }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+
+    const result = await ensureReady({
+      phase: "idle",
+      dependencies: harness.dependencies,
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("final-proof-failed");
+      expect(result.failure.message).toContain("identities changed");
+      expect(result.failure.message).not.toContain("alpha:latest");
+      expect(result.failure.message).not.toContain("beta:latest");
+      expect(result.failure.fix).toContain("ollama ps");
     }
   });
 });
