@@ -83,8 +83,10 @@ helpers shared by Magpie's model and runtime checks:
 - Parent startup readiness runs through `checkMagpieModel()` in
   `MagpieModelHelpers.ts`, wired from `birds/magpie/src/main.ts` to the full
   bounded Ollama inspection, cold-load admission, and warm-lease proof
-  described below. Child session enforcement, lease renewal, and response
-  accounting remain to be wired in subsequent M3 steps.
+  described below. Per-request input integrity accounting is implemented
+  independently under `birds/magpie/src/runtime/inputIntegrity/`; child
+  session enforcement, lease renewal, and hook wiring remain to be connected
+  in subsequent M3 steps.
 
 ## Bounded Direct Ollama Observation Adapter
 
@@ -289,6 +291,90 @@ no background work in the parent process.
   and exact finite `POST /api/generate` with per-server refreshed expiry, and
   derives body-based chat `prompt_tokens` / `total_tokens` for current Magpie
   traffic after a successful `POST /api/show`.
+
+## Per-Request Input Integrity Accounting
+
+`birds/magpie/src/runtime/inputIntegrity/inputIntegrity.ts` accounts for one
+prepared provider request at a time without depending on the CLI or network.
+It retains only numeric counts and stream validity flags, never storing or
+logging prompt payloads, tool arguments, generated text, or raw stream chunks.
+
+### Local Estimate and Attempt Lifecycle
+
+- **Compact Unicode code-point estimate:** `estimateInput(payload)` validates
+  that `payload` is an object with a `messages` array and an optional `tools`
+  array, serializes only `{ messages, tools }` with `JSON.stringify` (leaving
+  an `undefined` `tools` property omitted), and returns
+  `Math.ceil(Array.from(compactJson).length / 4)`. Counting Unicode code points
+  rather than UTF-8 bytes or UTF-16 code units avoids inflating astral
+  characters, includes system text, tool schemas, tool calls, and tool results,
+  and stays invariant to sampling parameters or `max_tokens`.
+- **Per-request and per-attempt state:** `createAccounting()` exposes
+  `begin(payload)`, `resetAttempt()`, `observe(data)`, `finish(usage)`, and
+  `clear()`:
+  - `begin(payload)` clears all prior counts first (even if validation throws),
+    computes the local estimate for the prepared request, and discards the
+    payload reference immediately. Multi-turn requests and post-compaction
+    requests always recompute fresh estimates from their own payloads rather
+    than reusing prior or cumulative counts.
+  - `resetAttempt()` clears only raw stream tracking state when a physical
+    attempt retries while retaining the current prepared request's estimate.
+  - `observe(data)` inspects parsed `provider_stream_event` chunks, ignores
+    chunks without `usage` and streaming `usage: null` placeholders, and tracks
+    the last actual top-level `usage.prompt_tokens`. It fails closed on
+    malformed usage frames (including non-object frames or missing
+    `prompt_tokens`) and on non-top-level or conflicting `choices[*].usage`
+    sources, and never repairs missing counts from `total_tokens`, output
+    tokens, session history, or earlier attempts.
+  - `finish(usage)` reconciles the pending request against pi's final usage and
+    always clears all pending state in `finally`, including when reading
+    `usage` throws an exception.
+  - `clear()` discards pending counts without emitting a verification verdict
+    for caller aborts, transport failures, or teardown, keeping missing usage
+    on a completed response (`"input unverified"`) distinct from transport
+    errors and cancellations.
+
+### Reconciliation, Thresholds, and Last Verified Input
+
+`verifyCounts({ estimate, raw, usage })` independently validates `estimate`
+(positive safe integer), `raw` (`usage.prompt_tokens`, nonnegative safe
+integer), and pi's three counters (`usage.input`, `usage.cacheRead`,
+`usage.cacheWrite`, each a nonnegative safe integer) before summing
+`reported = usage.input + usage.cacheRead + usage.cacheWrite`. Because pi
+subtracts cached reads and cache writes from `usage.input`, adding each back
+once reconstructs total server input while excluding output tokens and catching
+double counts or unsafe integer sums.
+
+- **Unavailable counts (`"input unverified"`):** Any missing, non-integer,
+  negative, zero-total, overflowing, malformed, or conflicting count (including
+  `raw !== reported`) returns `kind: "input unverified"` while preserving any
+  independently validated counts (`estimate`, `raw`, `reported`, `threshold`)
+  for diagnostics.
+- **Shortfall threshold (`"possible input truncation"`):** For a positive
+  reconciled `reported === raw`, let `shortfall = estimate - reported` and
+  `threshold = max(2048, ceil(estimate * 0.3))`. When `shortfall >= threshold`,
+  Magpie flags `kind: "possible input truncation"` (for example, `estimate =
+10000` stops at `7000` and passes at `7001`; `estimate = 5000` stops at
+  `2952` and passes at `2953`).
+- **Last verified input:** Only a `kind: "verified"` result provides a trusted
+  `reported` input token count to display as the session's last verified input
+  (prior to the first verified response, or when counts are unavailable, the
+  verified input remains unknown/`?` and stale counts are never reused).
+
+### Heuristic Limitations
+
+- **Approximation margin:** Dividing compact JSON Unicode code points by four
+  is a tokenizer-independent heuristic rather than an exact token count. The
+  `2048`-token absolute floor absorbs small-prompt framing overhead, and the
+  `30%` relative margin absorbs normal tokenization variance across prose,
+  code, JSON schemas, and Unicode.
+- **One-sided truncation signal:** A server report larger than the local
+  estimate (`shortfall < 0`) is never treated as truncation. Conversely,
+  silent server-side truncation smaller than `max(2048, ceil(estimate * 0.3))`
+  cannot be caught by this heuristic alone.
+- **Pending live calibration:** Real-server usage calibration on Ollama 0.40.21
+  across prose, long code, repeated prefixes, cached turns, and tool results
+  remains to be recorded in Task 10.
 
 ## Deliberate Digest Replacement Policy
 
