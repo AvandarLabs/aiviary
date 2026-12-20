@@ -153,6 +153,90 @@ operations against `http://127.0.0.1:11434`:
   `/api/ps` and `/api/generate` payloads on the prescribed host remain to be
   verified and reconciled in Task 10.
 
+## Cold-Load Admission and Warm-Lease Readiness Policy
+
+`birds/magpie/src/runtime/readiness/readiness.ts` owns Magpie's pure admission
+and lease-verification policy without timers or process globals. `ensureReady()`
+consumes an injected Ollama adapter, a millisecond wall-clock reader `now()`,
+an optional `availableMemory()` reader, and optional `onProgress` / `onWarning`
+callbacks across five lifecycle phases (`launch`, `start`, `idle`, `request`,
+and `complete`).
+
+### Mandatory Inspection Order and Memory Rule
+
+Every `ensureReady()` call validates `installed` (`GET /api/tags`),
+`configuration` (`POST /api/show`), and initial `residents` (`GET /api/ps`) in
+order before admitting a load or verifying a lease:
+
+- **Cold-load memory rule:** `requiredMemory(installedBytes)` computes
+  `max(24 GiB, installedBytes) + 8 GiB`, throwing `RangeError` on non-positive,
+  non-integer, or unsafe arithmetic (handled fail-closed inside `ensureReady()`
+  as a policy failure).
+- **Launch-only double-checked admission:** An absent target may trigger a cold
+  load only when `phase === "launch"` and the resident list is empty. Magpie
+  requires two empty-list `GET /api/ps` observations and two passing memory
+  readings in exact order (`installed -> configuration -> residents -> memory
+-> residents -> memory -> acquire -> residents`), emitting `onProgress`
+  immediately before `acquire`.
+- **Fail-closed thresholds and races:** Equality (`available === required`) is
+  admitted; one byte below, unknown (`undefined`), non-finite, unsafe, or a
+  falling second reading stops before `POST /api/generate`. If the second
+  `GET /api/ps` shows any resident change (even if the target appeared), Magpie
+  fails closed so a racing client cannot cause an unintended load.
+- **No child cold reload or warm memory reads:** Absent targets during child
+  phases (`start`, `idle`, `request`, `complete`) always fail with zero
+  acquisitions and zero memory reads. Warm targets never invoke
+  `availableMemory()`.
+
+### Warm-Lease Proof, Mixed-Resident Policy, and Racing Clients
+
+When the prescribed target is already present in `GET /api/ps`, Magpie
+validates identity, pinned digest, active `context_length === 131072`, optional
+`mlx` runner, full GPU residency (`size_vram === size > 0`), and expiry against
+a fresh `now()` read after I/O:
+
+- **Fail in place on unhealthy or expired residents:** Wrong digest/name, wrong
+  active window, non-MLX runner, partial or zero GPU residency, invalid expiry,
+  or an expired timestamp (`expiresAtMs <= now`) fail in place with observed
+  and required values and zero `acquire` calls.
+- **Skip renewal for long-lived or indefinite leases:** Healthy targets with at
+  least `600000 ms` (10 minutes) remaining or Ollama's evidenced Go zero-time
+  indefinite lease (`0001-01-01T00:00:00Z`, `-62135596800000 ms`; never missing
+  or invalid dates) skip `POST /api/generate` so Magpie never shortens another
+  client's lease. Magpie verifies a fresh `GET /api/ps` snapshot and requires
+  at least `120000 ms` (2 minutes) remaining (or indefinite), full GPU
+  residency, matching identity, and unchanged foreign inventory.
+- **Mixed-resident policy:** Foreign residents are compared exclusively through
+  Task 2's sorted `foreignIdentities` `(name, digest)` list, ignoring normal
+  foreign expiry countdowns and list order. Healthy mixed inspection without
+  renewal (`>= 600000 ms` or indefinite) is permitted without forced reload.
+  Cold loads alongside foreign models and renewals when `< 600000 ms` remain
+  alongside foreign models fail closed without calling `acquire`, because
+  Ollama has no atomic renew-without-eviction operation.
+- **Solo renewal and post-acquire proof:** When the target is solo and healthy
+  with `0 < remaining < 600000 ms`, Magpie rechecks `GET /api/ps` first. If the
+  target disappeared, drifted, expired, or a foreign model appeared, Magpie
+  fails without mutating Ollama; if another client already extended the lease
+  to `>= 600000 ms` or indefinite, Magpie skips `acquire`. Otherwise Magpie
+  sends `acquire` (`keep_alive: "10m"`) and requires a fresh `GET /api/ps`
+  snapshot proving single target identity, full GPU residency, active
+  `context_length === 131072`, unchanged empty foreign inventory, and a finite
+  lease with at least `540000 ms` (9 minutes) remaining (rejecting ignored
+  `keep_alive`, slow loads, or indefinite zero-time after a finite request).
+- **Shortened pre-chat lease warnings:** In `phase === "complete"`, if the
+  `previous` snapshot held a strictly longer (`> 600000 ms`, preserved across
+  unchanged pre-chat checks) or indefinite lease and post-chat observations
+  show a reduced or finite lease, Magpie emits an `onWarning` notice (and
+  records it on `snapshot.warnings`) even when a subsequent renewal succeeds.
+
+### Natural Expiry
+
+Readiness never sends unload, stop, delete, or zero-duration requests and never
+requests an indefinite lease. Any finite `10m` lease acquired or renewed by
+Magpie expires naturally in Ollama if the process exits or crashes. Live warm
+`/api/ps` responses and indefinite-lease encodings on Ollama 0.40.21 remain to
+be confirmed on the prescribed host in Task 10.
+
 ## Deliberate Digest Replacement Policy
 
 Magpie ships its prescribed SHA-256 digest directly inside
