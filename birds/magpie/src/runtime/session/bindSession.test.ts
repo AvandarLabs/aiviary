@@ -303,9 +303,11 @@ function _trackHandle(handle: BoundExtensionHandle): BoundExtensionHandle {
 
 afterEach(async () => {
   vi.useRealTimers();
-  for (const handle of activeHandles.splice(0)) {
-    await handle.dispose();
-  }
+  await Promise.all(
+    activeHandles.splice(0).map((handle) => {
+      return handle.dispose();
+    }),
+  );
   globalThis.fetch = originalFetch;
   Reflect.deleteProperty(globalThis, MAGPIE_RUNTIME_OWNER_SYMBOL);
 });
@@ -877,8 +879,9 @@ describe("bindSession", () => {
     expect(ctxHandle.shutdown).not.toHaveBeenCalled();
   });
 
-  it("invokes onOneShotFailure for json/print modes only and never shuts down rpc/tui sessions", async () => {
-    for (const mode of ["json", "print", "rpc", "tui"] as const) {
+  it.each(["json", "print", "rpc", "tui"] as const)(
+    "invokes onOneShotFailure for json/print only and never shuts down %s sessions",
+    async (mode) => {
       const owner = createSessionOwner();
       const check = vi.fn(async () => {
         return _failedReadiness();
@@ -916,8 +919,8 @@ describe("bindSession", () => {
         expect(onOneShotFailure).not.toHaveBeenCalled();
       }
       await handle.dispose();
-    }
-  });
+    },
+  );
 
   it("keeps a healthy session running on a cancelled foreign switch and cleans up on shutdown or interrupted replacement", async () => {
     vi.useFakeTimers();
@@ -1232,4 +1235,239 @@ describe("bindSession", () => {
       expect(owner.getFailure()).toBeDefined();
     },
   );
+
+  it("stays fail-closed when ctx.ui.notify throws on switch, lock failure, and agent start", async () => {
+    const owner = createSessionOwner();
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const ctxHandle = _createFakeContext({
+      mode: "rpc",
+      initialModel: _createForeignModel(),
+      scopedModels: [],
+    });
+    ctxHandle.notify.mockImplementation(() => {
+      throw new Error("Extension runner invalidated");
+    });
+    const ext = _createFakeExtension();
+
+    const handle = _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check: vi.fn(async () => {
+          return _healthyReadiness();
+        }),
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        assertSession: async () => {
+          throw new Error("outside session directory");
+        },
+        reportError,
+      }),
+    );
+
+    // Unconfined switch and failed assertion must still return cancel: true.
+    expect(
+      await ext.emit(
+        "session_before_switch",
+        { type: "session_before_switch", reason: "resume" },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({ cancel: true });
+    expect(
+      await ext.emit(
+        "session_before_switch",
+        {
+          type: "session_before_switch",
+          reason: "resume",
+          targetSessionFile: "/tmp/foreign.jsonl",
+        },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({ cancel: true });
+
+    // Lock restoration failure must still latch and abort when notify throws.
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+    expect(owner.getFailure()).toBeDefined();
+    expect(reportError).toHaveBeenCalledTimes(1);
+    expect(ctxHandle.abort).toHaveBeenCalled();
+
+    // Agent run must still abort even when notify throws.
+    const abortsBeforeRun = ctxHandle.abort.mock.calls.length;
+    await ext.emit(
+      "before_agent_start",
+      { type: "before_agent_start" },
+      ctxHandle.ctx,
+    );
+    expect(ctxHandle.abort.mock.calls.length).toBeGreaterThan(abortsBeforeRun);
+    await handle.dispose();
+  });
+
+  it("notifies with the mid-generation drift message and latches steering input drift", async () => {
+    const owner = createSessionOwner();
+    const fakeDispatcher = _createFakeDispatcher();
+    const ctxHandle = _createFakeContext({ mode: "rpc" });
+    const ext = _createFakeExtension();
+
+    const handle = _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check: vi.fn(async () => {
+          return _healthyReadiness();
+        }),
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError: vi.fn(),
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "streaming turn" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+
+    // Steering input arriving while generating with drifted model latches.
+    ctxHandle.setActiveModel(
+      _createLockedModel({ baseUrl: "http://127.0.0.1:9999/v1" }),
+    );
+    expect(
+      await ext.emit(
+        "input",
+        {
+          type: "input",
+          text: "steer",
+          source: "rpc",
+          streamingBehavior: "steer",
+        },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "handled" });
+    expect(ext.setModel).not.toHaveBeenCalled();
+    expect(owner.getFailure()?.code).toBe("model-drift-during-generation");
+    expect(ctxHandle.notify).toHaveBeenCalledWith(
+      expect.stringContaining("aborted generation"),
+      "error",
+    );
+    await handle.dispose();
+  });
+
+  it("isolates synchronous throws from unsubscribe and dispatcher.close during shutdown", async () => {
+    _installFakeChatFetch();
+    const unwrappedFetch = globalThis.fetch;
+    const owner = createSessionOwner();
+    const closeSpy = vi.fn(() => {
+      throw new Error("sync close failure");
+    });
+    const unsubscribeCalls: string[] = [];
+    const handlers = new Map<string, FakeEventHandler>();
+    let registrationIndex = 0;
+    const pi = {
+      on: (event: string, handler: FakeEventHandler) => {
+        handlers.set(event, handler);
+        const currentIndex = registrationIndex;
+        registrationIndex += 1;
+        return () => {
+          unsubscribeCalls.push(event);
+          if (currentIndex === 0) {
+            throw new Error("first unsubscribe threw");
+          }
+          handlers.delete(event);
+        };
+      },
+      setModel: vi.fn(async () => {
+        return true;
+      }),
+    } as unknown as ExtensionAPI;
+
+    const ctxHandle = _createFakeContext({ mode: "rpc" });
+    bindSession({
+      pi,
+      owner,
+      check: vi.fn(async () => {
+        return _healthyReadiness();
+      }),
+      createDispatcher: () => {
+        return { close: closeSpy } as unknown as Dispatcher;
+      },
+      reportError: vi.fn(),
+    });
+
+    await handlers.get("session_start")?.(
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+    await expect(
+      handlers.get("session_shutdown")?.(
+        { type: "session_shutdown", reason: "quit" },
+        ctxHandle.ctx,
+      ),
+    ).resolves.toBeUndefined();
+
+    expect(unsubscribeCalls.length).toBeGreaterThan(2);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(globalThis.fetch).toBe(unwrappedFetch);
+    expect(owner.getCurrent()).toBeUndefined();
+  });
+
+  it("rolls back ownership, transport, handlers, and dispatcher if bindSession setup throws", async () => {
+    _installFakeChatFetch();
+    const unwrappedFetch = globalThis.fetch;
+    const owner = createSessionOwner();
+    const fakeDispatcher = _createFakeDispatcher();
+    const unsubscribed: string[] = [];
+    let count = 0;
+    const failingPi = {
+      on: (event: string) => {
+        count += 1;
+        if (count === 3) {
+          throw new Error("registration failure");
+        }
+        return () => {
+          unsubscribed.push(event);
+        };
+      },
+      setModel: vi.fn(async () => {
+        return true;
+      }),
+    } as unknown as ExtensionAPI;
+
+    expect(() => {
+      bindSession({
+        pi: failingPi,
+        owner,
+        check: vi.fn(async () => {
+          return _healthyReadiness();
+        }),
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError: vi.fn(),
+      });
+    }).toThrow("registration failure");
+
+    await Promise.resolve();
+    expect(owner.getCurrent()).toBeUndefined();
+    expect(globalThis.fetch).toBe(unwrappedFetch);
+    expect(unsubscribed).toHaveLength(2);
+    expect(fakeDispatcher.close).toHaveBeenCalledTimes(1);
+  });
 });

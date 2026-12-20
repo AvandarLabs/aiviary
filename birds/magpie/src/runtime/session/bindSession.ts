@@ -116,13 +116,25 @@ type AssistantRoleMessage = Extract<
   { role: "assistant" }
 >;
 
-type GlobalOwnerStore = Record<PropertyKey, unknown>;
-
 type CreateBoundRuntimeOptions = {
   options: Readonly<BindSessionOptions>;
   session: ChildSession;
   accounting: InputAccounting;
   dispatcher: Dispatcher;
+};
+
+type LatchModelLockFailureOptions = {
+  runtime: BoundRuntime;
+  ctx: ExtensionContext;
+  code: string;
+  message?: string;
+};
+
+type CreateClaimedSessionOptions = {
+  owner: SessionOwner;
+  clock: Readonly<SessionClock> | undefined;
+  getCheck: () => SessionCheck | undefined;
+  getRuntime: () => BoundRuntime | undefined;
 };
 
 /** No-op callback for default teardown placeholders. */
@@ -140,11 +152,32 @@ function _abortContextSafely(ctx: ExtensionContext | undefined): void {
   }
 }
 
+/** Safely notifies UI, ignoring throws on invalidated or non-UI contexts. */
+function _notifySafely(
+  options: Readonly<{
+    ctx: ExtensionContext;
+    message: string;
+    level?: "info" | "warning" | "error";
+  }>,
+): void {
+  try {
+    options.ctx.ui.notify(options.message, options.level ?? "error");
+  } catch {
+    // Ignore UI notification errors on invalidated contexts.
+  }
+}
+
 /** Triggers the one-shot exit callback for `json` and `print` modes only. */
 function _markOneShotExitIfNeeded(
   options: Readonly<{ runtime: Readonly<BoundRuntime>; ctx: ExtensionContext }>,
 ): void {
-  if (options.ctx.mode === "json" || options.ctx.mode === "print") {
+  let mode: ExtensionContext["mode"] | undefined;
+  try {
+    mode = options.ctx.mode;
+  } catch {
+    return;
+  }
+  if (mode === "json" || mode === "print") {
     options.runtime.onOneShotFailure?.();
   }
 }
@@ -186,21 +219,15 @@ function _checkTransportModel(
   };
 }
 
-/** Latches a model-lock failure, notifies UI, and aborts the active context. */
+/** Latches a model-lock failure, aborts the active context, then notifies. */
 function _latchModelLockFailure(
-  options: Readonly<{
-    runtime: BoundRuntime;
-    ctx: ExtensionContext;
-    code: string;
-    message?: string;
-  }>,
+  options: Readonly<LatchModelLockFailureOptions>,
 ): void {
   const { runtime, ctx, code } = options;
   if (!runtime.session.isCurrent()) {
     return;
   }
   const message = options.message ?? UNAVAILABLE_MODEL_MESSAGE;
-  ctx.ui.notify(UNAVAILABLE_MODEL_MESSAGE, "error");
   runtime.session.fail({
     available: false,
     code,
@@ -208,6 +235,7 @@ function _latchModelLockFailure(
     fix: MODEL_LOCK_FIX,
   });
   _abortContextSafely(ctx);
+  _notifySafely({ ctx, message });
 }
 
 /** Restores Magpie's locked model under a reentrancy guard, latching faults. */
@@ -305,7 +333,7 @@ async function _onSessionBeforeSwitch(
   }
   const sessionDir = ctx.sessionManager.getSessionDir();
   if (event.targetSessionFile === undefined || sessionDir === "") {
-    ctx.ui.notify(UNCONFINED_SWITCH_MESSAGE, "error");
+    _notifySafely({ ctx, message: UNCONFINED_SWITCH_MESSAGE });
     return { cancel: true };
   }
   const rawPackageDir = runtime.getPackageDir();
@@ -321,7 +349,7 @@ async function _onSessionBeforeSwitch(
     return undefined;
   } catch (error: unknown) {
     const detail = error instanceof Error ? `: ${error.message}` : "";
-    ctx.ui.notify(`Magpie blocked session switch${detail}`, "error");
+    _notifySafely({ ctx, message: `Magpie blocked session switch${detail}` });
     return { cancel: true };
   }
 }
@@ -412,6 +440,15 @@ async function _onInput(
     return { action: "handled" };
   }
   if (!isLockedModel(ctx.model)) {
+    if (runtime.isPreparedTurn || runtime.session.getSnapshot().isGenerating) {
+      _latchModelLockFailure({
+        runtime,
+        ctx,
+        code: "model-drift-during-generation",
+        message: `Magpie aborted generation because the model drifted from ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}.`,
+      });
+      return { action: "handled" };
+    }
     await _ensureLockedModel({ runtime, ctx, currentModel: ctx.model });
   }
   return runtime.session.isBlocked() || !isLockedModel(ctx.model)
@@ -431,8 +468,8 @@ function _onAgentRun(
   const failure = runtime.session.getFailure();
   if (failure !== undefined) {
     _markOneShotExitIfNeeded({ runtime, ctx });
-    ctx.ui.notify(failure.message, "error");
     _abortContextSafely(ctx);
+    _notifySafely({ ctx, message: failure.message });
     return;
   }
   if (!isLockedModel(ctx.model)) {
@@ -440,12 +477,12 @@ function _onAgentRun(
     return;
   }
   if (runtime.session.isBlocked()) {
-    ctx.ui.notify(UNAVAILABLE_MODEL_MESSAGE, "error");
     _abortContextSafely(ctx);
+    _notifySafely({ ctx, message: UNAVAILABLE_MODEL_MESSAGE });
   }
 }
 
-/** Initializes per-request accounting, latching and aborting on invalid data. */
+/** Initializes per-request accounting, latching and aborting on bad data. */
 function _tryBeginTurnAccounting(
   options: Readonly<{
     runtime: BoundRuntime;
@@ -510,7 +547,7 @@ function _onBeforeProviderRequest(
 async function _handleAssistantMessageEnd(
   options: Readonly<{
     runtime: BoundRuntime;
-    message: AssistantRoleMessage;
+    message: Readonly<AssistantRoleMessage>;
     ctx: ExtensionContext;
   }>,
 ): Promise<MessageEndEventResult | undefined> {
@@ -655,18 +692,32 @@ function _onFirstFailure(
   }
 }
 
+/** Invokes a cleanup callback, ignoring throws so teardown finishes. */
+function _runCleanupSafely(cleanup: () => void): void {
+  try {
+    cleanup();
+  } catch {
+    // Ignore secondary cleanup errors during teardown.
+  }
+}
+
+/** Closes `dispatcher`, catching both synchronous throws and rejections. */
+function _closeDispatcherSafely(dispatcher: Dispatcher): Promise<void> {
+  try {
+    return Promise.resolve(dispatcher.close()).catch(_noop);
+  } catch {
+    return Promise.resolve();
+  }
+}
+
 /** Cleans up handlers, transport, accounting, context, and dispatcher. */
 function _disposeBoundResources(runtime: BoundRuntime): Promise<void> {
   runtime.currentCtx = undefined;
   runtime.isPreparedTurn = false;
   runtime.accounting.clear();
-  runtime.restoreTransport();
-  runtime.unsubscribes.splice(0).forEach((unsubscribe) => {
-    unsubscribe();
-  });
-  runtime.closeDispatcherPromise ??= Promise.resolve(
-    runtime.dispatcher.close(),
-  ).catch(() => {});
+  _runCleanupSafely(runtime.restoreTransport);
+  runtime.unsubscribes.splice(0).forEach(_runCleanupSafely);
+  runtime.closeDispatcherPromise ??= _closeDispatcherSafely(runtime.dispatcher);
   return runtime.closeDispatcherPromise;
 }
 
@@ -809,7 +860,7 @@ function _resolveSessionCheck(
 }
 
 /** Installs the guarded provider chat transport for `runtime`. */
-function _installBoundTransport(runtime: BoundRuntime): () => void {
+function _installBoundTransport(runtime: Readonly<BoundRuntime>): () => void {
   return installChatTransport({
     session: runtime.session,
     accounting: runtime.accounting,
@@ -832,7 +883,7 @@ function _installBoundTransport(runtime: BoundRuntime): () => void {
  * cannot erase a latched runtime failure.
  */
 export function getProcessSessionOwner(): SessionOwner {
-  const store = globalThis as GlobalOwnerStore;
+  const store = globalThis as Record<PropertyKey, unknown>;
   const existing = store[MAGPIE_RUNTIME_OWNER_SYMBOL] as
     | SessionOwner
     | undefined;
@@ -846,12 +897,7 @@ export function getProcessSessionOwner(): SessionOwner {
 
 /** Claims owner identity first so un-shutdown predecessors restore fetch. */
 function _createClaimedSession(
-  options: Readonly<{
-    owner: SessionOwner;
-    clock: Readonly<SessionClock> | undefined;
-    getCheck: () => SessionCheck | undefined;
-    getRuntime: () => BoundRuntime | undefined;
-  }>,
+  options: Readonly<CreateClaimedSessionOptions>,
 ): ChildSession {
   return createSession({
     owner: options.owner,
@@ -884,34 +930,36 @@ function _createClaimedSession(
   });
 }
 
-/**
- * Binds Magpie's model lock, child lease coordinator, per-request accounting,
- * guarded chat transport, footer status, and teardown hooks to a pi extension.
- */
-export function bindSession(
-  options: Readonly<BindSessionOptions>,
-): BoundExtensionHandle {
-  const dispatcher = (options.createDispatcher ?? createDirectDispatcher)();
-  const accounting = options.accounting ?? createAccounting();
-  const lateRefs: {
-    check: SessionCheck | undefined;
-    runtime: BoundRuntime | undefined;
-  } = {
-    check: undefined,
-    runtime: undefined,
-  };
+/** Rolls back partial setup if `bindSession` fails after claiming ownership. */
+function _rollbackPartialBind(
+  options: Readonly<{
+    session: ChildSession;
+    dispatcher: Dispatcher;
+    hasRuntime: boolean;
+  }>,
+): void {
+  void options.session.dispose().catch(_noop);
+  if (!options.hasRuntime) {
+    void _closeDispatcherSafely(options.dispatcher);
+  }
+}
 
-  const session = _createClaimedSession({
-    owner: options.owner,
-    clock: options.clock,
-    getCheck: () => {
-      return lateRefs.check;
-    },
-    getRuntime: () => {
-      return lateRefs.runtime;
-    },
-  });
+type BindLateRefs = {
+  check: SessionCheck | undefined;
+  runtime: BoundRuntime | undefined;
+};
 
+type WireBoundRuntimeOptions = {
+  options: Readonly<BindSessionOptions>;
+  session: ChildSession;
+  accounting: InputAccounting;
+  dispatcher: Dispatcher;
+  lateRefs: BindLateRefs;
+};
+
+/** Resolves check, creates runtime, installs transport, and registers hooks. */
+function _wireBoundRuntime(params: Readonly<WireBoundRuntimeOptions>): void {
+  const { options, session, accounting, dispatcher, lateRefs } = params;
   lateRefs.check = _resolveSessionCheck({ bindOptions: options, dispatcher });
   const runtime = _createBoundRuntime({
     options,
@@ -923,6 +971,39 @@ export function bindSession(
   runtime.restoreTransport = _installBoundTransport(runtime);
   _registerLifecycleHandlers(runtime);
   _registerGuardHandlers(runtime);
+}
+
+/**
+ * Binds Magpie's model lock, child lease coordinator, per-request accounting,
+ * guarded chat transport, footer status, and teardown hooks to a pi extension.
+ */
+export function bindSession(
+  options: Readonly<BindSessionOptions>,
+): BoundExtensionHandle {
+  const dispatcher = (options.createDispatcher ?? createDirectDispatcher)();
+  const accounting = options.accounting ?? createAccounting();
+  const lateRefs: BindLateRefs = { check: undefined, runtime: undefined };
+  const session = _createClaimedSession({
+    owner: options.owner,
+    clock: options.clock,
+    getCheck: () => {
+      return lateRefs.check;
+    },
+    getRuntime: () => {
+      return lateRefs.runtime;
+    },
+  });
+
+  try {
+    _wireBoundRuntime({ options, session, accounting, dispatcher, lateRefs });
+  } catch (error: unknown) {
+    _rollbackPartialBind({
+      session,
+      dispatcher,
+      hasRuntime: lateRefs.runtime !== undefined,
+    });
+    throw error;
+  }
 
   return {
     session,

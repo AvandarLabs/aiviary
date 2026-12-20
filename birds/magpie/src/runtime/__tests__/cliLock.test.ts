@@ -66,13 +66,15 @@ function _parseJsonLines(stdout: string): Array<Record<string, unknown>> {
     });
 }
 
+type BuildToolCallSseBodyOptions = {
+  toolCallId: string;
+  toolName: string;
+  argumentsJson: string;
+  promptTokens: number;
+};
+
 function _buildToolCallSseBody(
-  options: Readonly<{
-    toolCallId: string;
-    toolName: string;
-    argumentsJson: string;
-    promptTokens: number;
-  }>,
+  options: Readonly<BuildToolCallSseBodyOptions>,
 ): string {
   const baseChunk = {
     id: "chatcmpl-tool-turn",
@@ -80,25 +82,18 @@ function _buildToolCallSseBody(
     created: 0,
     model: OBSERVED_MODEL_ID,
   };
+  const toolCall = {
+    index: 0,
+    id: options.toolCallId,
+    type: "function",
+    function: { name: options.toolName, arguments: options.argumentsJson },
+  };
   const firstFrame = {
     ...baseChunk,
     choices: [
       {
         index: 0,
-        delta: {
-          role: "assistant",
-          tool_calls: [
-            {
-              index: 0,
-              id: options.toolCallId,
-              type: "function",
-              function: {
-                name: options.toolName,
-                arguments: options.argumentsJson,
-              },
-            },
-          ],
-        },
+        delta: { role: "assistant", tool_calls: [toolCall] },
         finish_reason: null,
       },
     ],
@@ -145,6 +140,13 @@ type RpcDriverState = {
   exitPromise: Promise<{ code: number | null; stderr: string }>;
 };
 
+type WaitForRpcStatusOptions = {
+  state: RpcDriverState;
+  predicate: (text: string | undefined) => boolean;
+  fromIndex: number;
+  timeoutMs: number;
+};
+
 async function _spawnRpcChild(
   options: Readonly<{
     fixture: Readonly<CliFixture>;
@@ -169,27 +171,24 @@ async function _spawnRpcChild(
     "cfg",
     Buffer.from(JSON.stringify(config), "utf8").toString("base64url"),
   );
-  return spawn(
-    process.execPath,
-    [
-      "--import",
-      importUrl.href,
-      MAGPIE_MAIN_PATH,
-      "--mode",
-      "rpc",
-      ...options.extraArgs,
-    ],
-    {
-      cwd: fixture.project,
-      env: {
-        PATH: process.env["PATH"],
-        HOME: fixture.home,
-        USERPROFILE: fixture.home,
-        MAGPIE_HOME: fixture.birdHome,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
+  const args = [
+    "--import",
+    importUrl.href,
+    MAGPIE_MAIN_PATH,
+    "--mode",
+    "rpc",
+    ...options.extraArgs,
+  ];
+  return spawn(process.execPath, args, {
+    cwd: fixture.project,
+    env: {
+      PATH: process.env["PATH"],
+      HOME: fixture.home,
+      USERPROFILE: fixture.home,
+      MAGPIE_HOME: fixture.birdHome,
     },
-  );
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 }
 
 function _onRpcStdoutLine(
@@ -265,12 +264,7 @@ function _sendRpcCommand(
 }
 
 function _waitForRpcStatus(
-  options: Readonly<{
-    state: RpcDriverState;
-    predicate: (text: string | undefined) => boolean;
-    fromIndex: number;
-    timeoutMs: number;
-  }>,
+  options: Readonly<WaitForRpcStatusOptions>,
 ): Promise<string | undefined> {
   const { state, predicate, fromIndex, timeoutMs } = options;
   const recentStatuses = state.statusHistory.slice(fromIndex);
@@ -300,16 +294,7 @@ function _waitForRpcStatus(
   });
 }
 
-async function _startRpcDriver(
-  options: Readonly<{
-    fixture: Readonly<CliFixture>;
-    extraArgs?: readonly string[];
-  }>,
-): Promise<RpcSessionDriver> {
-  const child = await _spawnRpcChild({
-    fixture: options.fixture,
-    extraArgs: options.extraArgs ?? [],
-  });
+function _createRpcDriverState(child: ChildProcess): RpcDriverState {
   let resolveExit!: (result: { code: number | null; stderr: string }) => void;
   const exitPromise = new Promise<{ code: number | null; stderr: string }>(
     (resolveFn) => {
@@ -333,11 +318,15 @@ async function _startRpcDriver(
     state.exitCode = code;
     resolveExit({ code, stderr: state.stderr });
   });
-  child.stderr?.on("data", (chunk: Buffer) => {
+  return state;
+}
+
+function _attachRpcStreamListeners(state: RpcDriverState): void {
+  state.child.stderr?.on("data", (chunk: Buffer) => {
     state.stderr += chunk.toString("utf8");
   });
   let stdoutBuffer = "";
-  child.stdout?.on("data", (chunk: Buffer) => {
+  state.child.stdout?.on("data", (chunk: Buffer) => {
     stdoutBuffer += chunk.toString("utf8");
     const lines = stdoutBuffer.split("\n");
     stdoutBuffer = lines.pop() ?? "";
@@ -345,7 +334,9 @@ async function _startRpcDriver(
       _onRpcStdoutLine({ state, rawLine });
     });
   });
+}
 
+function _buildRpcDriverFacade(state: RpcDriverState): RpcSessionDriver {
   return {
     sendCommand: (command) => {
       return _sendRpcCommand({ state, command });
@@ -366,9 +357,9 @@ async function _startRpcDriver(
       return !state.exited && state.exitCode === null;
     },
     close: async () => {
-      child.stdin?.end();
+      state.child.stdin?.end();
       const timeout = setTimeout(() => {
-        child.kill("SIGKILL");
+        state.child.kill("SIGKILL");
       }, 10_000);
       timeout.unref?.();
       try {
@@ -380,6 +371,21 @@ async function _startRpcDriver(
   };
 }
 
+async function _startRpcDriver(
+  options: Readonly<{
+    fixture: Readonly<CliFixture>;
+    extraArgs?: readonly string[];
+  }>,
+): Promise<RpcSessionDriver> {
+  const child = await _spawnRpcChild({
+    fixture: options.fixture,
+    extraArgs: options.extraArgs ?? [],
+  });
+  const state = _createRpcDriverState(child);
+  _attachRpcStreamListeners(state);
+  return _buildRpcDriverFacade(state);
+}
+
 afterEach(async () => {
   await Promise.all(
     fixtures.splice(0).map((fixture) => {
@@ -389,14 +395,17 @@ afterEach(async () => {
 });
 
 describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
-  it("fails nonzero with zero chat requests when child startup detects drift after parent preflight", async () => {
-    const fixture = await _buildFixture();
-    const secretSentinel = "SECRET_PROMPT_DO_NOT_LEAK_7171";
-
-    for (const args of [
-      ["--mode", "json", "--print", "--no-session"],
-      ["--print", "--no-session"],
-    ]) {
+  it.each([
+    {
+      label: "json print",
+      args: ["--mode", "json", "--print", "--no-session"],
+    },
+    { label: "text print", args: ["--print", "--no-session"] },
+  ])(
+    "fails nonzero in $label mode with zero chat requests when child startup detects drift",
+    async ({ args }) => {
+      const fixture = await _buildFixture();
+      const secretSentinel = "SECRET_PROMPT_DO_NOT_LEAK_7171";
       const result = await fixture.runCli({
         args,
         input: `${secretSentinel}\n`,
@@ -426,8 +435,9 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
           return _parseJsonLines(result.stdout);
         }).not.toThrow();
       }
-    }
-  }, 30_000);
+    },
+    30_000,
+  );
 
   it("stops before the second chat request when residency is lost between tool turns", async () => {
     const fixture = await _buildFixture();
@@ -547,11 +557,12 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
     });
   }, 30_000);
 
-  it("denies 307 and 308 chat redirects with zero sink hits after positive sink control", async () => {
-    const fixture = await _buildFixture();
-    expect(await fixture.verifySinkReachable()).toBe(1);
+  it.each([307, 308] as const)(
+    "denies HTTP %d chat redirect with zero sink hits after positive sink control",
+    async (redirectStatus) => {
+      const fixture = await _buildFixture();
+      expect(await fixture.verifySinkReachable()).toBe(1);
 
-    for (const redirectStatus of [307, 308] as const) {
       const trapPath = `/chat-${redirectStatus}-trap-secret`;
       const result = await fixture.runCli({
         args: ["--mode", "json", "--print", "--no-session"],
@@ -575,8 +586,9 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
       expect(() => {
         return _parseJsonLines(result.stdout);
       }).not.toThrow();
-    }
-  }, 30_000);
+    },
+    30_000,
+  );
 
   it("blocks a transient-error retry when the retry pre-send check fails, sending zero additional chat requests", async () => {
     const fixture = await _buildFixture();
