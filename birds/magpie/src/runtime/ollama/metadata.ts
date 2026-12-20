@@ -1,29 +1,26 @@
 import type { BirdModelReadiness } from "@avandar/aiviary-core";
 import { z } from "zod";
 import {
+  hasRemoteIndicator,
   isTargetName,
   MAGPIE_MODEL,
+  MAGPIE_PRESCRIBED_BUILD,
   normalizeDigest,
   selectTarget,
 } from "../../model/prescription/prescription.ts";
 import type { SelectedTarget } from "../../model/prescription/prescription.ts";
 
-const EXPECTED_ARCHITECTURE = "inkling2_loop" as const;
-const EXPECTED_QUANTIZATION = "nvfp4" as const;
-const EXPECTED_RUNNER = "mlx" as const;
-const REQUIRED_CAPABILITIES = ["completion", "tools", "thinking"] as const;
+/** Epoch milliseconds for Go's exact zero-time indefinite lease sentinel. */
+export const INDEFINITE_EXPIRES_AT_MS = Date.parse("0001-01-01T00:00:00Z");
+
 const NUM_CTX_LINE_PATTERN = new RegExp(
   `^\\s*num_ctx\\s+${MAGPIE_MODEL.contextWindow}\\s*$`,
 );
-const REMOTE_STRING_KEYS = [
-  "remote_host",
-  "remote_model",
-  "remoteHost",
-  "remoteModel",
-] as const;
+const NONZERO_ISO_FRACTION_PATTERN = /\.\d*[1-9]\d*(?:[Zz]|[+-])/;
 
 const RECORD_SCHEMA = z.record(z.string(), z.unknown());
 const POSITIVE_SAFE_INT_SCHEMA = z.int().positive();
+const NONNEGATIVE_SAFE_INT_SCHEMA = z.int().nonnegative();
 const ISO_OFFSET_DATETIME_SCHEMA = z.iso.datetime({ offset: true });
 const MODELS_ENVELOPE_SCHEMA = z.looseObject({
   models: z.array(z.unknown()),
@@ -33,15 +30,15 @@ const TAG_SIZE_SCHEMA = z.looseObject({
 });
 const RESIDENT_TARGET_SCHEMA = z.looseObject({
   size: POSITIVE_SAFE_INT_SCHEMA,
-  size_vram: POSITIVE_SAFE_INT_SCHEMA,
+  size_vram: NONNEGATIVE_SAFE_INT_SCHEMA,
   context_length: POSITIVE_SAFE_INT_SCHEMA,
   expires_at: ISO_OFFSET_DATETIME_SCHEMA,
   details: RECORD_SCHEMA.optional(),
 });
 const SHOW_DETAILS_SCHEMA = z.looseObject({
-  family: z.literal(EXPECTED_ARCHITECTURE),
-  quantization_level: z.literal(EXPECTED_QUANTIZATION),
-  runner: z.literal(EXPECTED_RUNNER),
+  family: z.literal(MAGPIE_PRESCRIBED_BUILD.architecture),
+  quantization_level: z.literal(MAGPIE_PRESCRIBED_BUILD.quantizationLevel),
+  runner: z.literal(MAGPIE_PRESCRIBED_BUILD.runner),
 });
 const SHOW_THINKING_SCHEMA = z.looseObject({
   default: z.literal(MAGPIE_MODEL.thinking),
@@ -76,13 +73,13 @@ export type InstalledObservation = {
 
 /** Validated `POST /api/show` configuration observation. */
 export type ConfigurationObservation = {
-  architecture: "inkling2_loop";
-  family: "inkling2_loop";
-  quantizationLevel: "nvfp4";
-  runner: "mlx";
+  architecture: typeof MAGPIE_PRESCRIBED_BUILD.architecture;
+  family: typeof MAGPIE_PRESCRIBED_BUILD.architecture;
+  quantizationLevel: typeof MAGPIE_PRESCRIBED_BUILD.quantizationLevel;
+  runner: typeof MAGPIE_PRESCRIBED_BUILD.runner;
   capabilities: string[];
-  thinkingDefault: "high";
-  configuredContextLength: 131_072;
+  thinkingDefault: typeof MAGPIE_MODEL.thinking;
+  configuredContextLength: typeof MAGPIE_MODEL.contextWindow;
 };
 
 /** Stable identity of a non-target resident model in `GET /api/ps`. */
@@ -99,6 +96,7 @@ export type ResidentTargetObservation = {
   sizeVram: number;
   contextLength: number;
   expiresAtMs: number;
+  isIndefiniteLease: boolean;
   runner?: string;
 };
 
@@ -148,10 +146,12 @@ function _buildMetadataFailure(
 }
 
 /** Builds a digest mismatch failure naming safe observed and expected hex. */
-function _buildDigestMismatchFailure(options: {
-  operation: string;
-  observedDigest: string;
-}): OllamaFailureResult {
+function _buildDigestMismatchFailure(
+  options: Readonly<{
+    operation: string;
+    observedDigest: string;
+  }>,
+): OllamaFailureResult {
   return {
     ok: false,
     failure: {
@@ -175,45 +175,25 @@ function _buildMissingTagFailure(): OllamaFailureResult {
 }
 
 /** Compares two strings by deterministic UTF-16 code-unit order. */
-function _compareStrings(left: string, right: string): number {
-  if (left < right) {
+function _compareStrings(
+  options: Readonly<{ left: string; right: string }>,
+): number {
+  if (options.left < options.right) {
     return -1;
   }
-  if (left > right) {
+  if (options.left > options.right) {
     return 1;
   }
   return 0;
 }
 
-/** Returns true when a record exposes any remote host, model, or flag. */
-function _hasRemoteFields(record: Readonly<Record<string, unknown>>): boolean {
-  const hasRemoteString = REMOTE_STRING_KEYS.some((key) => {
-    const value = record[key];
-    return value !== undefined && value !== "";
-  });
-  if (hasRemoteString) {
-    return true;
-  }
-  const remoteFlag = record["remote"];
-  return remoteFlag !== undefined && remoteFlag !== false;
-}
-
-/** Returns true when a record or its `details` marks a remote model. */
-function _hasRemoteIndicator(
-  record: Readonly<Record<string, unknown>>,
-): boolean {
-  if (_hasRemoteFields(record)) {
-    return true;
-  }
-  const detailsResult = RECORD_SCHEMA.safeParse(record["details"]);
-  return detailsResult.success && _hasRemoteFields(detailsResult.data);
-}
-
 /** Validates the top-level JSON record and rejects HTTP 200 error envelopes. */
-function _parseEnvelopeRecord(options: {
-  payload: unknown;
-  operation: string;
-}): OllamaResult<Record<string, unknown>> {
+function _parseEnvelopeRecord(
+  options: Readonly<{
+    payload: unknown;
+    operation: string;
+  }>,
+): OllamaResult<Record<string, unknown>> {
   const parsed = RECORD_SCHEMA.safeParse(options.payload);
   if (!parsed.success) {
     return _buildMetadataFailure({
@@ -242,6 +222,21 @@ function _parseValidatedTimestampMs(timestamp: string): number | undefined {
     : undefined;
 }
 
+/**
+ * Returns true when `rawTimestamp` is a valid timezone-qualified RFC3339Nano
+ * representation of Go's exact zero instant (`0001-01-01T00:00:00Z`) without
+ * non-zero sub-millisecond fractional digits.
+ */
+export function isIndefiniteLeaseTimestamp(rawTimestamp: string): boolean {
+  if (!ISO_OFFSET_DATETIME_SCHEMA.safeParse(rawTimestamp).success) {
+    return false;
+  }
+  if (_parseValidatedTimestampMs(rawTimestamp) !== INDEFINITE_EXPIRES_AT_MS) {
+    return false;
+  }
+  return !NONZERO_ISO_FRACTION_PATTERN.test(rawTimestamp);
+}
+
 /** Parses an ISO-8601 timestamp with timezone offset to finite epoch ms. */
 function _parseIsoTimestampMs(rawTimestamp: string): number | undefined {
   if (!ISO_OFFSET_DATETIME_SCHEMA.safeParse(rawTimestamp).success) {
@@ -251,11 +246,13 @@ function _parseIsoTimestampMs(rawTimestamp: string): number | undefined {
 }
 
 /** Validates an optional string target-name field (`name` or `model`). */
-function _validateOptionalTargetField(options: {
-  record: Readonly<Record<string, unknown>>;
-  field: "name" | "model";
-  operation: string;
-}): OllamaFailureResult | undefined {
+function _validateOptionalTargetField(
+  options: Readonly<{
+    record: Readonly<Record<string, unknown>>;
+    field: "name" | "model";
+    operation: string;
+  }>,
+): OllamaFailureResult | undefined {
   const rawValue = options.record[options.field];
   if (
     rawValue !== undefined &&
@@ -271,10 +268,12 @@ function _validateOptionalTargetField(options: {
 }
 
 /** Validates optional identity fields (`name`, `model`, `digest`). */
-function _validateOptionalIdentity(options: {
-  record: Readonly<Record<string, unknown>>;
-  operation: string;
-}): OllamaFailureResult | undefined {
+function _validateOptionalIdentity(
+  options: Readonly<{
+    record: Readonly<Record<string, unknown>>;
+    operation: string;
+  }>,
+): OllamaFailureResult | undefined {
   const { record, operation } = options;
   const fieldError =
     _validateOptionalTargetField({ record, field: "name", operation }) ??
@@ -301,17 +300,19 @@ function _validateOptionalIdentity(options: {
 }
 
 /** Validates any reported top-level or `details.runner` field against MLX. */
-function _validateReportedRunner(options: {
-  record: Readonly<Record<string, unknown>>;
-  operation: string;
-}): OllamaResult<string | undefined> {
+function _validateReportedRunner(
+  options: Readonly<{
+    record: Readonly<Record<string, unknown>>;
+    operation: string;
+  }>,
+): OllamaResult<string | undefined> {
   const { record, operation } = options;
   const topRunner = record["runner"];
-  if (topRunner !== undefined && topRunner !== EXPECTED_RUNNER) {
+  if (topRunner !== undefined && topRunner !== MAGPIE_PRESCRIBED_BUILD.runner) {
     return _buildMetadataFailure({
       operation,
       field: "runner",
-      detail: `expected ${EXPECTED_RUNNER}.`,
+      detail: `expected ${MAGPIE_PRESCRIBED_BUILD.runner}.`,
     });
   }
   const rawDetails = record["details"];
@@ -328,11 +329,14 @@ function _validateReportedRunner(options: {
     });
   }
   const detailsRunner = parsedDetails.data["runner"];
-  if (detailsRunner !== undefined && detailsRunner !== EXPECTED_RUNNER) {
+  if (
+    detailsRunner !== undefined &&
+    detailsRunner !== MAGPIE_PRESCRIBED_BUILD.runner
+  ) {
     return _buildMetadataFailure({
       operation,
       field: "details.runner",
-      detail: `expected ${EXPECTED_RUNNER}.`,
+      detail: `expected ${MAGPIE_PRESCRIBED_BUILD.runner}.`,
     });
   }
   return { ok: true, value: detailsRunner ?? topRunner };
@@ -366,19 +370,24 @@ function _sortForeignIdentities(
   rows: readonly unknown[],
 ): ForeignResidentIdentity[] {
   return rows.map(_extractForeignIdentity).sort((left, right) => {
-    const nameOrder = _compareStrings(left.name, right.name);
+    const nameOrder = _compareStrings({ left: left.name, right: right.name });
     if (nameOrder !== 0) {
       return nameOrder;
     }
-    return _compareStrings(left.digest ?? "", right.digest ?? "");
+    return _compareStrings({
+      left: left.digest ?? "",
+      right: right.digest ?? "",
+    });
   });
 }
 
 /** Validates a `{ models: [...] }` envelope and selects the target row. */
-function _selectModelsEnvelope(options: {
-  payload: unknown;
-  operation: string;
-}): OllamaResult<ModelListSelection> {
+function _selectModelsEnvelope(
+  options: Readonly<{
+    payload: unknown;
+    operation: string;
+  }>,
+): OllamaResult<ModelListSelection> {
   const { payload, operation } = options;
   const envelope = _parseEnvelopeRecord({ payload, operation });
   if (!envelope.ok) {
@@ -414,10 +423,12 @@ function _selectModelsEnvelope(options: {
 }
 
 /** Rejects generated text, thinking, or tool calls on a preload response. */
-function _validateNoGeneratedContent(options: {
-  record: Readonly<Record<string, unknown>>;
-  operation: string;
-}): OllamaFailureResult | undefined {
+function _validateNoGeneratedContent(
+  options: Readonly<{
+    record: Readonly<Record<string, unknown>>;
+    operation: string;
+  }>,
+): OllamaFailureResult | undefined {
   const { record, operation } = options;
   const rawResponse = record["response"];
   if (rawResponse !== undefined && rawResponse !== "") {
@@ -457,10 +468,12 @@ function _validateNoGeneratedContent(options: {
 }
 
 /** Rejects nonzero token counts or invalid `created_at` on a load response. */
-function _validateLoadCountersAndTimestamp(options: {
-  record: Readonly<Record<string, unknown>>;
-  operation: string;
-}): OllamaFailureResult | undefined {
+function _validateLoadCountersAndTimestamp(
+  options: Readonly<{
+    record: Readonly<Record<string, unknown>>;
+    operation: string;
+  }>,
+): OllamaFailureResult | undefined {
   const { record, operation } = options;
   const rawEvalCount = record["eval_count"];
   if (rawEvalCount !== undefined && rawEvalCount !== 0) {
@@ -541,11 +554,13 @@ function _validateShowModelInfo(
   modelInfo: Readonly<Record<string, unknown>>,
 ): OllamaFailureResult | undefined {
   const operation = "POST /api/show";
-  if (modelInfo["general.architecture"] !== EXPECTED_ARCHITECTURE) {
+  if (
+    modelInfo["general.architecture"] !== MAGPIE_PRESCRIBED_BUILD.architecture
+  ) {
     return _buildMetadataFailure({
       operation,
       field: 'model_info["general.architecture"]',
-      detail: `expected ${EXPECTED_ARCHITECTURE}.`,
+      detail: `expected ${MAGPIE_PRESCRIBED_BUILD.architecture}.`,
     });
   }
   const ceiling = modelInfo["inkling2_loop.context_length"];
@@ -571,9 +586,11 @@ function _validateShowSemantics(
   if (modelInfoError !== undefined) {
     return modelInfoError;
   }
-  const hasCapabilities = REQUIRED_CAPABILITIES.every((capability) => {
-    return parsedData.capabilities.includes(capability);
-  });
+  const hasCapabilities = MAGPIE_PRESCRIBED_BUILD.requiredCapabilities.every(
+    (capability) => {
+      return parsedData.capabilities.includes(capability);
+    },
+  );
   if (!hasCapabilities) {
     return _buildMetadataFailure({
       operation,
@@ -591,7 +608,7 @@ function _validateShowSemantics(
   return {
     ok: true,
     value: {
-      architecture: EXPECTED_ARCHITECTURE,
+      architecture: MAGPIE_PRESCRIBED_BUILD.architecture,
       family: parsedData.details.family,
       quantizationLevel: parsedData.details.quantization_level,
       runner: parsedData.details.runner,
@@ -611,7 +628,7 @@ export function decodeConfigurationPayload(
   if (!envelope.ok) {
     return envelope;
   }
-  if (_hasRemoteIndicator(envelope.value)) {
+  if (hasRemoteIndicator(envelope.value)) {
     return _buildMetadataFailure({
       operation,
       field: "remote",
@@ -650,6 +667,7 @@ type CreateResidentTargetOptions = {
   digest: string;
   row: Readonly<z.infer<typeof RESIDENT_TARGET_SCHEMA>>;
   expiresAtMs: number;
+  isIndefiniteLease: boolean;
   runner: string | undefined;
 };
 
@@ -657,13 +675,15 @@ type CreateResidentTargetOptions = {
 function _createResidentTarget(
   options: Readonly<CreateResidentTargetOptions>,
 ): ResidentTargetObservation {
+  const sizeVram = options.row.size_vram === 0 ? 0 : options.row.size_vram;
   const target: ResidentTargetObservation = {
     name: options.name,
     digest: options.digest,
     size: options.row.size,
-    sizeVram: options.row.size_vram,
+    sizeVram,
     contextLength: options.row.context_length,
     expiresAtMs: options.expiresAtMs,
+    isIndefiniteLease: options.isIndefiniteLease,
   };
   if (options.runner !== undefined) {
     target.runner = options.runner;
@@ -672,11 +692,9 @@ function _createResidentTarget(
 }
 
 /** Decodes a single matched target resident row from `GET /api/ps`. */
-function _decodeResidentTarget(options: {
-  name: string;
-  digest: string;
-  row: unknown;
-}): OllamaResult<ResidentTargetObservation> {
+function _decodeResidentTarget(
+  options: Readonly<{ name: string; digest: string; row: unknown }>,
+): OllamaResult<ResidentTargetObservation> {
   const operation = "GET /api/ps";
   const parsedRow = RESIDENT_TARGET_SCHEMA.safeParse(options.row);
   if (!parsedRow.success) {
@@ -684,7 +702,7 @@ function _decodeResidentTarget(options: {
       operation,
       field: "resident target",
       detail:
-        "expected positive safe integer sizes, context_length, and timezone-qualified expires_at.",
+        "expected positive safe integer size/context_length, non-negative size_vram, and timezone-qualified expires_at.",
       cause: parsedRow.error,
     });
   }
@@ -710,6 +728,7 @@ function _decodeResidentTarget(options: {
       digest: options.digest,
       row: parsedRow.data,
       expiresAtMs,
+      isIndefiniteLease: isIndefiniteLeaseTimestamp(parsedRow.data.expires_at),
       runner: runnerResult.value,
     }),
   };
@@ -749,10 +768,12 @@ export function decodeResidentsPayload(
 }
 
 /** Validates identity, runner, and absence of generated output on acquire. */
-function _validateAcquireDetails(options: {
-  record: Readonly<Record<string, unknown>>;
-  model: string;
-}): OllamaResult<AcquireObservation> {
+function _validateAcquireDetails(
+  options: Readonly<{
+    record: Readonly<Record<string, unknown>>;
+    model: string;
+  }>,
+): OllamaResult<AcquireObservation> {
   const operation = "POST /api/generate";
   const identityError = _validateOptionalIdentity({
     record: options.record,
@@ -789,7 +810,7 @@ export function decodeAcquirePayload(
   if (!envelope.ok) {
     return envelope;
   }
-  if (_hasRemoteIndicator(envelope.value)) {
+  if (hasRemoteIndicator(envelope.value)) {
     return _buildMetadataFailure({
       operation,
       field: "remote",

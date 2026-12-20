@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createAccounting,
   estimateInput,
@@ -95,6 +95,26 @@ describe("estimateInput", () => {
       Math.ceil(Buffer.byteLength(expectedCompactJson, "utf8") / 4),
     ).not.toBe(expectedEstimate);
     expect(estimateInput(payload)).toBe(expectedEstimate);
+  });
+
+  it("counts Unicode code points without materializing an Array.from character array", () => {
+    const astralText = "🐦🚀𐍈😀🎉".repeat(64);
+    const payload = _deepFreeze({
+      messages: [{ role: "user", content: `prefix ${astralText} suffix` }],
+    });
+    const expectedCompactJson = JSON.stringify({ messages: payload.messages });
+    const expectedCodePoints = Array.from(expectedCompactJson).length;
+    const expectedEstimate = Math.ceil(
+      expectedCodePoints / INPUT_INTEGRITY_THRESHOLDS.charsPerToken,
+    );
+
+    const arrayFromSpy = vi.spyOn(Array, "from");
+    try {
+      expect(estimateInput(payload)).toBe(expectedEstimate);
+      expect(arrayFromSpy).not.toHaveBeenCalled();
+    } finally {
+      arrayFromSpy.mockRestore();
+    }
   });
 
   it("preserves JSON omission of an undefined tools member", () => {

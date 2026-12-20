@@ -27,6 +27,7 @@ import type {
 } from "../readiness/readiness.ts";
 import {
   SESSION_IDLE_HEARTBEAT_MS,
+  createDefaultSessionClock,
   createReadinessCheck,
   createSession,
   createSessionOwner,
@@ -269,9 +270,6 @@ function _createSpyClock(): {
   let unrefCalls = 0;
   const delays: number[] = [];
   const clock: SessionClock = {
-    now: () => {
-      return Date.now();
-    },
     setTimeout: (callback, delayMs) => {
       delays.push(delayMs);
       const rawHandle = globalThis.setTimeout(callback, delayMs);
@@ -600,9 +598,6 @@ describe("createSession", () => {
     const checkLog: ChildReadinessPhase[] = [];
     const scheduledCallbacks: Array<() => void> = [];
     const customClock: SessionClock = {
-      now: () => {
-        return Date.now();
-      },
       setTimeout: (callback) => {
         scheduledCallbacks.push(callback);
         return { unref: _noop };
@@ -1941,5 +1936,92 @@ describe("createSession", () => {
     ).toHaveLength(0);
 
     await session.dispose();
+  });
+
+  it.each([
+    ["first-then-second", "first"],
+    ["second-then-first", "second"],
+  ] as const)(
+    "defers renewal and idle timer between overlapping stream completions (%s)",
+    async (_label, firstToComplete) => {
+      const phases: ChildReadinessPhase[] = [];
+      const session = createSession({
+        owner: createSessionOwner(),
+        publish: _noop,
+        check: (request) => {
+          phases.push(request.phase);
+          return Promise.resolve(_healthyResult());
+        },
+      });
+      const tokenA = {};
+      const tokenB = {};
+      await session.start();
+      await session.beforeAttempt({ reservationToken: tokenA });
+      await session.beforeAttempt({ reservationToken: tokenB });
+      expect(phases).toEqual(["start", "request", "request"]);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const first = firstToComplete === "first" ? tokenA : tokenB;
+      const second = firstToComplete === "first" ? tokenB : tokenA;
+      expect((await session.complete({ reservationToken: first })).ok).toBe(
+        true,
+      );
+      await vi.advanceTimersByTimeAsync(360_000);
+      session.cancelAttempt(first);
+      await session.complete({ reservationToken: first });
+      expect(session.getSnapshot().isGenerating).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(phases).toEqual(["start", "request", "request"]);
+
+      expect((await session.complete({ reservationToken: second })).ok).toBe(
+        true,
+      );
+      expect(session.getSnapshot().isGenerating).toBe(false);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(phases).toEqual(["start", "request", "request", "complete"]);
+      await vi.advanceTimersByTimeAsync(SESSION_IDLE_HEARTBEAT_MS);
+      expect(phases).toEqual([
+        "start",
+        "request",
+        "request",
+        "complete",
+        "idle",
+      ]);
+      await session.dispose();
+    },
+  );
+
+  it("runs deferred complete check when the last overlapping stream cancels after another completed", async () => {
+    const owner = createSessionOwner();
+    const phases: ChildReadinessPhase[] = [];
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        phases.push(request.phase);
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    const tokenA = {};
+    const tokenB = {};
+
+    await session.start();
+    await session.beforeAttempt({ reservationToken: tokenA });
+    await session.beforeAttempt({ reservationToken: tokenB });
+    await session.complete({ reservationToken: tokenA });
+    expect(phases).toEqual(["start", "request", "request"]);
+    expect(vi.getTimerCount()).toBe(0);
+
+    session.cancelAttempt(tokenB);
+    await _flushMicrotasks();
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(phases).toEqual(["start", "request", "request", "complete"]);
+    await session.dispose();
+  });
+
+  it("omits unused wall-clock now() from the default session timer clock", () => {
+    const clock = createDefaultSessionClock();
+    expect("now" in clock).toBe(false);
   });
 });

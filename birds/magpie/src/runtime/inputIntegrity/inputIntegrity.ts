@@ -350,6 +350,18 @@ function _finishAccounting(
   });
 }
 
+/** Counts Unicode code points in `text` without allocating an array. */
+function _countUnicodeCodePoints(text: string): number {
+  let codePointCount = 0;
+  let index = 0;
+  while (index < text.length) {
+    const codePoint = text.codePointAt(index);
+    index += codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
+    codePointCount += 1;
+  }
+  return codePointCount;
+}
+
 /**
  * Estimates local input tokens from a prepared provider request payload.
  *
@@ -377,7 +389,7 @@ export function estimateInput(payload: unknown): number {
       { cause: error },
     );
   }
-  const codePointCount = Array.from(compactJson).length;
+  const codePointCount = _countUnicodeCodePoints(compactJson);
   return Math.ceil(codePointCount / INPUT_INTEGRITY_THRESHOLDS.charsPerToken);
 }
 

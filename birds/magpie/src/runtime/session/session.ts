@@ -29,12 +29,14 @@ export type SessionTimerHandle = {
   unref?: () => void;
 };
 
-/** Clock abstraction for wall-clock reads and unreferenced idle timeouts. */
+/** Timer abstraction for scheduling and clearing unreferenced idle timers. */
 export type SessionClock = {
-  now: () => number;
   setTimeout: (callback: () => void, delayMs: number) => SessionTimerHandle;
   clearTimeout: (handle: SessionTimerHandle) => void;
 };
+
+/** Opaque reservation handle identifying one live generation stream. */
+export type SessionReservationToken = object;
 
 /** Request arguments supplied to a child session's readiness checker. */
 export type SessionCheckRequest = {
@@ -53,12 +55,22 @@ export type SessionCheckOutcome =
   | { ok: true; resident: VerifiedResidentSnapshot }
   | { ok: false; failure: SessionFailure };
 
+/** Options for admitting a physical generation attempt. */
+export type BeforeAttemptOptions = {
+  /** Optional caller cancellation signal for the readiness check. */
+  signal?: AbortSignal;
+  /** Explicit stream reservation token owned by one physical stream. */
+  reservationToken?: SessionReservationToken;
+};
+
 /** Options for mandatory post-chat verification and input acceptance. */
 export type CompleteAttemptOptions = {
   /** Accepted verified input token count from input integrity checking. */
   verifiedInput?: number;
   /** Optional caller cancellation signal for the post-chat check. */
   signal?: AbortSignal;
+  /** Explicit stream reservation token to settle instead of default slot. */
+  reservationToken?: SessionReservationToken;
 };
 
 /** Point-in-time read-only view of a child session's runtime state. */
@@ -139,13 +151,15 @@ export type ChildSession = {
   /** Synchronously reserves generation and cancels any idle timer. */
   reserveAttempt: () => boolean;
   /** Reserves generation, awaits prior work, and runs `request` check. */
-  beforeAttempt: (signal?: AbortSignal) => Promise<SessionCheckOutcome>;
+  beforeAttempt: (
+    signalOrOptions?: AbortSignal | Readonly<BeforeAttemptOptions>,
+  ) => Promise<SessionCheckOutcome>;
   /** Runs mandatory post-chat check/renewal and accepts verified input. */
   complete: (
     options?: Readonly<CompleteAttemptOptions>,
   ) => Promise<SessionCheckOutcome>;
   /** Releases an aborted or failed generation reservation. */
-  cancelAttempt: () => void;
+  cancelAttempt: (reservationToken?: SessionReservationToken) => void;
   /** Synchronously latches a failure if this session is still current. */
   fail: (failure: Readonly<SessionFailure>) => SessionFailure | undefined;
   /** Tears down ownership, timers, pending checks, and outgoing footer. */
@@ -153,7 +167,7 @@ export type ChildSession = {
 };
 
 type CompletingCall = {
-  generationToken: object | undefined;
+  token: SessionReservationToken | undefined;
 };
 
 type SessionRuntime = {
@@ -169,9 +183,11 @@ type SessionRuntime = {
   idleTimer: SessionTimerHandle | undefined;
   lastResident: VerifiedResidentSnapshot | undefined;
   lastVerifiedInput: number | undefined;
-  generationToken: object | undefined;
+  defaultGenerationToken: SessionReservationToken | undefined;
+  activeReservations: Set<SessionReservationToken>;
+  needsDeferredComplete: boolean;
   pendingCompletes: Set<CompletingCall>;
-  pendingAttempts: Set<object>;
+  pendingAttempts: Set<SessionReservationToken>;
   isReadyState: boolean;
   isDisposed: boolean;
   activeWaiters: number;
@@ -183,6 +199,7 @@ type SerializedOperationOptions = {
   runtime: SessionRuntime;
   phase: ChildReadinessPhase;
   callerSignal: AbortSignal | undefined;
+  beforeCheck?: () => SessionCheckOutcome | undefined;
   onEarlyAbort: () => void;
   onSuccess: (resident: VerifiedResidentSnapshot) => void;
   onFinally: () => void;
@@ -193,6 +210,7 @@ type ExecutePhaseCheckOptions = {
   phase: ChildReadinessPhase;
   callerSignal: AbortSignal | undefined;
   combinedSignal: AbortSignal;
+  beforeCheck?: () => SessionCheckOutcome | undefined;
   stopRacing: () => void;
   onSuccess: (resident: VerifiedResidentSnapshot) => void;
 };
@@ -346,8 +364,58 @@ function _isSessionReady(runtime: Readonly<SessionRuntime>): boolean {
 /** Returns true when generation or a pending attempt holds a reservation. */
 function _isGenerationReserved(runtime: Readonly<SessionRuntime>): boolean {
   return (
-    runtime.generationToken !== undefined || runtime.pendingAttempts.size > 0
+    runtime.activeReservations.size > 0 || runtime.pendingAttempts.size > 0
   );
+}
+
+/** Returns true when another active or pending generation exists. */
+function _hasOtherLiveGeneration(
+  options: Readonly<{
+    runtime: Readonly<SessionRuntime>;
+    excludingToken: SessionReservationToken | undefined;
+  }>,
+): boolean {
+  const { runtime, excludingToken } = options;
+  if (runtime.pendingAttempts.size > 0) {
+    return true;
+  }
+  if (
+    excludingToken !== undefined &&
+    runtime.activeReservations.has(excludingToken)
+  ) {
+    return runtime.activeReservations.size > 1;
+  }
+  return runtime.activeReservations.size > 0;
+}
+
+/** Returns true when `token` is currently referenced by an open complete. */
+function _isTokenCompleting(
+  options: Readonly<{
+    runtime: Readonly<SessionRuntime>;
+    token: SessionReservationToken;
+  }>,
+): boolean {
+  return [...options.runtime.pendingCompletes].some((entry) => {
+    return entry.token === options.token;
+  });
+}
+
+/** Releases one exact reservation token from `runtime.activeReservations`. */
+function _settleReservationToken(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    token: SessionReservationToken | undefined;
+  }>,
+): boolean {
+  const { runtime, token } = options;
+  if (token === undefined) {
+    return false;
+  }
+  const removed = runtime.activeReservations.delete(token);
+  if (runtime.defaultGenerationToken === token) {
+    runtime.defaultGenerationToken = undefined;
+  }
+  return removed;
 }
 
 /** Returns true when an idle heartbeat is permitted to run I/O. */
@@ -406,6 +474,11 @@ function _syncIdleTimer(runtime: SessionRuntime): void {
     _clearIdleTimer(runtime);
     return;
   }
+  if (runtime.needsDeferredComplete) {
+    _clearIdleTimer(runtime);
+    _scheduleDeferredComplete(runtime);
+    return;
+  }
   if (runtime.idleTimer !== undefined) {
     return;
   }
@@ -433,7 +506,9 @@ function _latchFailure(
     return firstFailure;
   }
   runtime.isReadyState = false;
-  runtime.generationToken = undefined;
+  runtime.defaultGenerationToken = undefined;
+  runtime.activeReservations.clear();
+  runtime.needsDeferredComplete = false;
   runtime.pendingCompletes.clear();
   runtime.pendingAttempts.clear();
   runtime.lastResident = undefined;
@@ -466,7 +541,9 @@ function _teardownLocalState(
   const { runtime, reason } = options;
   runtime.isDisposed = true;
   runtime.isReadyState = false;
-  runtime.generationToken = undefined;
+  runtime.defaultGenerationToken = undefined;
+  runtime.activeReservations.clear();
+  runtime.needsDeferredComplete = false;
   runtime.pendingCompletes.clear();
   runtime.pendingAttempts.clear();
   runtime.lastResident = undefined;
@@ -478,22 +555,33 @@ function _teardownLocalState(
   }
 }
 
-/** Runs the queued idle heartbeat check after rechecking reservation state. */
-async function _runIdleHeartbeatCheck(runtime: SessionRuntime): Promise<void> {
+/** Returns true when a background check can still apply its result. */
+function _canApplyBackgroundCheck(runtime: Readonly<SessionRuntime>): boolean {
+  return (
+    _isCurrentAlive(runtime) &&
+    !runtime.controller.signal.aborted &&
+    runtime.owner.getFailure() === undefined
+  );
+}
+
+/** Runs a queued background `"idle"` or deferred `"complete"` lease check. */
+async function _runBackgroundCheck(
+  options: Readonly<{ runtime: SessionRuntime; phase: "idle" | "complete" }>,
+): Promise<void> {
+  const { runtime, phase } = options;
   if (!_canRunIdleHeartbeat(runtime)) {
+    if (phase === "complete" && _isSessionReady(runtime)) {
+      runtime.needsDeferredComplete = true;
+    }
     return;
   }
   try {
     const result = await runtime.check({
-      phase: "idle",
+      phase,
       signal: runtime.controller.signal,
       previous: runtime.lastResident,
     });
-    if (
-      !_isCurrentAlive(runtime) ||
-      runtime.controller.signal.aborted ||
-      runtime.owner.getFailure() !== undefined
-    ) {
+    if (!_canApplyBackgroundCheck(runtime)) {
       return;
     }
     if (!result.ok) {
@@ -506,17 +594,29 @@ async function _runIdleHeartbeatCheck(runtime: SessionRuntime): Promise<void> {
     runtime.lastResident = result.value;
     _publishCurrentStatus(runtime);
   } catch (error: unknown) {
-    if (
-      _isCurrentAlive(runtime) &&
-      !runtime.controller.signal.aborted &&
-      runtime.owner.getFailure() === undefined
-    ) {
+    if (_canApplyBackgroundCheck(runtime)) {
       _latchFailure({
         runtime,
-        failure: _createUnexpectedCheckFailure({ phase: "idle", cause: error }),
+        failure: _createUnexpectedCheckFailure({ phase, cause: error }),
       });
     }
   }
+}
+
+/** Queues a deferred `"complete"` check once all overlapping streams end. */
+function _scheduleDeferredComplete(runtime: SessionRuntime): void {
+  runtime.needsDeferredComplete = false;
+  void _scheduleOnTail({
+    runtime,
+    task: async () => {
+      try {
+        await _runBackgroundCheck({ runtime, phase: "complete" });
+      } finally {
+        runtime.pendingOperations -= 1;
+        _syncIdleTimer(runtime);
+      }
+    },
+  });
 }
 
 /** Handles the single 2m idle timer firing by queueing a serialized check. */
@@ -529,7 +629,7 @@ function _onIdleTimerFired(runtime: SessionRuntime): void {
     runtime,
     task: async () => {
       try {
-        await _runIdleHeartbeatCheck(runtime);
+        await _runBackgroundCheck({ runtime, phase: "idle" });
       } finally {
         runtime.pendingOperations -= 1;
         _syncIdleTimer(runtime);
@@ -612,6 +712,10 @@ async function _executePhaseCheck(
   }
   if (options.phase !== "start" && !options.runtime.isReadyState) {
     return { ok: false, failure: _cloneFailure(NOT_READY_FAILURE) };
+  }
+  const shortCircuit = options.beforeCheck?.();
+  if (shortCircuit !== undefined) {
+    return shortCircuit;
   }
   try {
     const result = await options.runtime.check({
@@ -856,16 +960,48 @@ function _runStart(
   });
 }
 
-/** Allocates a fresh generation token when idle or superseding a complete. */
-function _needsFreshGenerationToken(
-  runtime: Readonly<SessionRuntime>,
-): boolean {
-  return (
-    runtime.generationToken === undefined ||
-    [...runtime.pendingCompletes].some((entry) => {
-      return entry.generationToken === runtime.generationToken;
-    })
-  );
+/** Normalizes `beforeAttempt` input into optional signal and token. */
+function _normalizeBeforeAttemptInput(
+  signalOrOptions: AbortSignal | Readonly<BeforeAttemptOptions> | undefined,
+): {
+  signal: AbortSignal | undefined;
+  reservationToken: SessionReservationToken | undefined;
+} {
+  if (signalOrOptions === undefined) {
+    return { signal: undefined, reservationToken: undefined };
+  }
+  if (signalOrOptions instanceof AbortSignal) {
+    return { signal: signalOrOptions, reservationToken: undefined };
+  }
+  return {
+    signal: signalOrOptions.signal,
+    reservationToken: signalOrOptions.reservationToken,
+  };
+}
+
+/** Commits a verified attempt reservation into `runtime.activeReservations`. */
+function _commitAttemptReservation(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    attemptToken: SessionReservationToken;
+    isExplicitToken: boolean;
+  }>,
+): void {
+  const { runtime, attemptToken, isExplicitToken } = options;
+  runtime.pendingAttempts.delete(attemptToken);
+  if (isExplicitToken) {
+    runtime.activeReservations.add(attemptToken);
+    return;
+  }
+  const priorDefault = runtime.defaultGenerationToken;
+  if (
+    priorDefault !== undefined &&
+    !_isTokenCompleting({ runtime, token: priorDefault })
+  ) {
+    runtime.activeReservations.delete(priorDefault);
+  }
+  runtime.defaultGenerationToken = attemptToken;
+  runtime.activeReservations.add(attemptToken);
 }
 
 /** Returns an early settled Promise when a non-start call is pre-blocked. */
@@ -895,15 +1031,19 @@ function _resolveReadyPreGate(
 function _runBeforeAttempt(
   options: Readonly<{
     runtime: SessionRuntime;
-    signal: AbortSignal | undefined;
+    signalOrOptions: AbortSignal | Readonly<BeforeAttemptOptions> | undefined;
   }>,
 ): Promise<SessionCheckOutcome> {
-  const { runtime, signal } = options;
+  const { runtime } = options;
+  const { signal, reservationToken } = _normalizeBeforeAttemptInput(
+    options.signalOrOptions,
+  );
   const blocked = _resolveReadyPreGate({ runtime, callerSignal: signal });
   if (blocked !== undefined) {
     return blocked;
   }
-  const attemptToken = {};
+  const attemptToken = reservationToken ?? {};
+  const isExplicitToken = reservationToken !== undefined;
   runtime.pendingAttempts.add(attemptToken);
   _clearIdleTimer(runtime);
   const waiter = _acquireWaiter(runtime);
@@ -919,8 +1059,7 @@ function _runBeforeAttempt(
     },
     onSuccess: (resident) => {
       runtime.lastResident = resident;
-      runtime.pendingAttempts.delete(attemptToken);
-      runtime.generationToken = attemptToken;
+      _commitAttemptReservation({ runtime, attemptToken, isExplicitToken });
       waiter.release();
       waiter.publishOnce();
     },
@@ -932,12 +1071,14 @@ function _runBeforeAttempt(
   });
 }
 
-/** Commits verified resident, accepted input count, and reservation release. */
-function _applyCompletedAttempt(
-  options: Readonly<ApplyCompletedAttemptOptions>,
+/** Updates `lastVerifiedInput` when `verifiedInput` is a positive safe int. */
+function _applyVerifiedInput(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    verifiedInput: number | undefined;
+  }>,
 ): void {
-  const { runtime, resident, verifiedInput, completingToken } = options;
-  runtime.lastResident = resident;
+  const { runtime, verifiedInput } = options;
   if (
     verifiedInput !== undefined &&
     Number.isSafeInteger(verifiedInput) &&
@@ -945,10 +1086,112 @@ function _applyCompletedAttempt(
   ) {
     runtime.lastVerifiedInput = verifiedInput;
   }
-  if (runtime.generationToken === completingToken) {
-    runtime.generationToken = undefined;
-  }
+}
+
+/** Commits verified resident, accepted input count, and reservation release. */
+function _applyCompletedAttempt(
+  options: Readonly<ApplyCompletedAttemptOptions>,
+): void {
+  const { runtime, resident, verifiedInput, completingToken } = options;
+  runtime.lastResident = resident;
+  _applyVerifiedInput({ runtime, verifiedInput });
+  _settleReservationToken({ runtime, token: completingToken });
   _publishCurrentStatus(runtime);
+}
+
+/** Handles exact-once settlement or deferred renewal when other streams run. */
+function _tryShortCircuitComplete(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    explicitToken: SessionReservationToken | undefined;
+    completingToken: SessionReservationToken | undefined;
+    verifiedInput: number | undefined;
+  }>,
+): SessionCheckOutcome | undefined {
+  const { runtime, explicitToken, completingToken, verifiedInput } = options;
+  if (
+    explicitToken !== undefined &&
+    !runtime.activeReservations.has(explicitToken)
+  ) {
+    return runtime.lastResident === undefined
+      ? undefined
+      : { ok: true, resident: _cloneResident(runtime.lastResident) };
+  }
+  if (
+    _hasOtherLiveGeneration({ runtime, excludingToken: completingToken }) &&
+    runtime.lastResident !== undefined
+  ) {
+    _settleReservationToken({ runtime, token: completingToken });
+    runtime.needsDeferredComplete = true;
+    _applyVerifiedInput({ runtime, verifiedInput });
+    _publishCurrentStatus(runtime);
+    return { ok: true, resident: _cloneResident(runtime.lastResident) };
+  }
+  runtime.needsDeferredComplete = false;
+  return undefined;
+}
+
+/** Tracks an open `complete` call and returns an idempotent cleanup handle. */
+function _trackCompletingCall(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    token: SessionReservationToken | undefined;
+  }>,
+): () => void {
+  const call: CompletingCall = { token: options.token };
+  options.runtime.pendingCompletes.add(call);
+  return () => {
+    options.runtime.pendingCompletes.delete(call);
+  };
+}
+
+type EnqueueCompleteOptions = {
+  runtime: SessionRuntime;
+  callerSignal: AbortSignal | undefined;
+  explicitToken: SessionReservationToken | undefined;
+  completingToken: SessionReservationToken | undefined;
+  verifiedInput: number | undefined;
+};
+
+/** Enqueues one serialized post-chat completion on the session tail. */
+function _enqueueCompleteCheck(
+  options: Readonly<EnqueueCompleteOptions>,
+): Promise<SessionCheckOutcome> {
+  const {
+    runtime,
+    callerSignal,
+    explicitToken,
+    completingToken,
+    verifiedInput,
+  } = options;
+  const clearCall = _trackCompletingCall({ runtime, token: completingToken });
+  _clearIdleTimer(runtime);
+  return _enqueueSerializedOperation({
+    runtime,
+    phase: "complete",
+    callerSignal,
+    beforeCheck: () => {
+      return _tryShortCircuitComplete({
+        runtime,
+        explicitToken,
+        completingToken,
+        verifiedInput,
+      });
+    },
+    onEarlyAbort: () => {
+      clearCall();
+      _syncIdleTimer(runtime);
+    },
+    onSuccess: (resident) => {
+      _applyCompletedAttempt({
+        runtime,
+        resident,
+        verifiedInput,
+        completingToken,
+      });
+    },
+    onFinally: clearCall,
+  });
 }
 
 /** Runs mandatory post-chat check/renewal and accepts verified input. */
@@ -964,31 +1207,13 @@ function _runComplete(
   if (blocked !== undefined) {
     return blocked;
   }
-  const completingToken = runtime.generationToken;
-  const completingCall: CompletingCall = { generationToken: completingToken };
-  runtime.pendingCompletes.add(completingCall);
-  const clearCompletingCall = () => {
-    runtime.pendingCompletes.delete(completingCall);
-  };
-  const verifiedInput = completeOptions?.verifiedInput;
-  _clearIdleTimer(runtime);
-  return _enqueueSerializedOperation({
+  const explicitToken = completeOptions?.reservationToken;
+  return _enqueueCompleteCheck({
     runtime,
-    phase: "complete",
     callerSignal,
-    onEarlyAbort: () => {
-      clearCompletingCall();
-      _syncIdleTimer(runtime);
-    },
-    onSuccess: (resident) => {
-      _applyCompletedAttempt({
-        runtime,
-        resident,
-        verifiedInput,
-        completingToken,
-      });
-    },
-    onFinally: clearCompletingCall,
+    explicitToken,
+    completingToken: explicitToken ?? runtime.defaultGenerationToken,
+    verifiedInput: completeOptions?.verifiedInput,
   });
 }
 
@@ -997,21 +1222,41 @@ function _reserveAttempt(runtime: SessionRuntime): boolean {
   if (!_isSessionReady(runtime)) {
     return false;
   }
-  if (_needsFreshGenerationToken(runtime)) {
-    runtime.generationToken = {};
+  const needsFresh =
+    runtime.defaultGenerationToken === undefined ||
+    _isTokenCompleting({ runtime, token: runtime.defaultGenerationToken });
+  if (needsFresh) {
+    const nextToken: SessionReservationToken = {};
+    runtime.defaultGenerationToken = nextToken;
+    runtime.activeReservations.add(nextToken);
   }
   _clearIdleTimer(runtime);
   return true;
 }
 
-/** Releases an active generation reservation and syncs status and timer. */
-function _cancelAttempt(runtime: SessionRuntime): void {
+/** Releases one active generation reservation and syncs status and timer. */
+function _cancelAttempt(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    reservationToken: SessionReservationToken | undefined;
+  }>,
+): void {
+  const { runtime, reservationToken } = options;
   if (!_isCurrentAlive(runtime)) {
     return;
   }
-  const hadReservation = runtime.generationToken !== undefined;
-  runtime.generationToken = undefined;
-  runtime.pendingCompletes.clear();
+  const targetToken = reservationToken ?? runtime.defaultGenerationToken;
+  const hadReservation = _settleReservationToken({
+    runtime,
+    token: targetToken,
+  });
+  if (targetToken !== undefined) {
+    runtime.pendingCompletes.forEach((entry) => {
+      if (entry.token === targetToken) {
+        runtime.pendingCompletes.delete(entry);
+      }
+    });
+  }
   if (hadReservation && runtime.owner.getFailure() === undefined) {
     _publishCurrentStatus(runtime);
   }
@@ -1031,9 +1276,6 @@ function _disposeRuntime(runtime: SessionRuntime): Promise<void> {
 /** Creates the default global-timer clock supporting fake timers and unref. */
 export function createDefaultSessionClock(): SessionClock {
   return {
-    now: () => {
-      return Date.now();
-    },
     setTimeout: (callback, delayMs) => {
       const handle = globalThis.setTimeout(callback, delayMs);
       handle.unref?.();
@@ -1185,14 +1427,14 @@ function _createSessionFacade(runtime: SessionRuntime): ChildSession {
     reserveAttempt: () => {
       return _reserveAttempt(runtime);
     },
-    beforeAttempt: (signal) => {
-      return _runBeforeAttempt({ runtime, signal });
+    beforeAttempt: (signalOrOptions) => {
+      return _runBeforeAttempt({ runtime, signalOrOptions });
     },
     complete: (completeOptions) => {
       return _runComplete({ runtime, completeOptions });
     },
-    cancelAttempt: () => {
-      _cancelAttempt(runtime);
+    cancelAttempt: (reservationToken) => {
+      _cancelAttempt({ runtime, reservationToken });
     },
     fail: (failure) => {
       return _latchFailure({ runtime, failure });
@@ -1224,7 +1466,9 @@ export function createSession(
     idleTimer: undefined,
     lastResident: undefined,
     lastVerifiedInput: undefined,
-    generationToken: undefined,
+    defaultGenerationToken: undefined,
+    activeReservations: new Set(),
+    needsDeferredComplete: false,
     pendingCompletes: new Set(),
     pendingAttempts: new Set(),
     isReadyState: false,

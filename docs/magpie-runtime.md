@@ -49,6 +49,14 @@ the required pi provider and model fields into `<launch>/agent/models.json`:
 `birds/magpie/src/model/prescription/prescription.ts` provides strict identity
 helpers shared by Magpie's model and runtime checks:
 
+- `MAGPIE_PRESCRIBED_BUILD` freezes the shared build metadata
+  (`architecture: "inkling2_loop"`, `quantizationLevel: "nvfp4"`,
+  `runner: "mlx"`, `requiredCapabilities: ["completion", "tools", "thinking"]`)
+  consumed by both Ollama metadata decoding and readiness policy validation.
+- `hasRemoteIndicator(record)` is the shared remote-field predicate used by
+  both `selectTarget()` and Ollama metadata decoding to reject top-level or
+  nested `details` remote indicators (`remote_host`, `remote_model`,
+  `remoteHost`, `remoteModel`, `remote`).
 - `isTargetName(name)` matches only exact equality to `inkling-2-mini-128k` or
   `inkling-2-mini-128k:latest`. It rejects alternate tags (such as `:dev`),
   double tags (`:latest:latest`), whitespace, case variants, and remote-prefixed
@@ -109,12 +117,12 @@ lease policy separate for subsequent readiness modules.
 A single internal request helper restricts control traffic to four literal
 operations against `http://127.0.0.1:11434`:
 
-| Operation            | Body                                                                | Deadline | Validated observation                                                                                                                                                  |
-| -------------------- | ------------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/tags`      | none                                                                | 3000 ms  | Single local target (`name`, pinned `digest`, positive safe `installedBytes`); allows blank tag family and quantization                                                |
-| `POST /api/show`     | `{"model":"inkling-2-mini-128k"}`                                   | 3000 ms  | Prescribed `inkling2_loop` / `nvfp4` / `mlx` build, `completion` + `tools` + `thinking`, `thinking.default === "high"`, single `num_ctx 131072` line                   |
-| `GET /api/ps`        | none                                                                | 3000 ms  | Optional single local target (`name`, `digest`, `size`, `sizeVram`, `contextLength`, `expiresAtMs`, optional MLX `runner`), `foreignCount`, sorted `foreignIdentities` |
-| `POST /api/generate` | `{"model":"inkling-2-mini-128k","stream":false,"keep_alive":"10m"}` | 60000 ms | Prescribed identity, `done === true`, `done_reason === "load"`, and no generated content, tool calls, or server errors                                                 |
+| Operation            | Body                                                                | Deadline | Validated observation                                                                                                                                                                                             |
+| -------------------- | ------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/tags`      | none                                                                | 3000 ms  | Single local target (`name`, pinned `digest`, positive safe `installedBytes`); allows blank tag family and quantization                                                                                           |
+| `POST /api/show`     | `{"model":"inkling-2-mini-128k"}`                                   | 3000 ms  | Prescribed `inkling2_loop` / `nvfp4` / `mlx` build, `completion` + `tools` + `thinking`, `thinking.default === "high"`, single `num_ctx 131072` line                                                              |
+| `GET /api/ps`        | none                                                                | 3000 ms  | Optional single local target (`name`, `digest`, positive `size`, non-negative `sizeVram`, `contextLength`, `expiresAtMs`, `isIndefiniteLease`, optional MLX `runner`), `foreignCount`, sorted `foreignIdentities` |
+| `POST /api/generate` | `{"model":"inkling-2-mini-128k","stream":false,"keep_alive":"10m"}` | 60000 ms | Prescribed identity, `done === true`, `done_reason === "load"`, and no generated content, tool calls, or server errors                                                                                            |
 
 - **Direct dispatch without global mutation:** `createDirectDispatcher()` wraps
   Undici's `new Agent()` in `Dispatcher1Wrapper` so the same direct dispatcher
@@ -138,9 +146,14 @@ operations against `http://127.0.0.1:11434`:
   failures; internal causes are preserved separately on the result without
   echoing raw server bodies or arbitrary server strings in diagnostics.
 - **No lease-time comparisons in decoding:** `decodeResidentsPayload()` parses
-  timezone-qualified ISO-8601 `expires_at` strings to finite `expiresAtMs` and
-  decodes positive safe integer byte/context counts without comparing against a
-  wall clock or enforcing residency policy.
+  timezone-qualified ISO-8601 `expires_at` strings to finite `expiresAtMs`,
+  determines `isIndefiniteLease` from the original RFC3339Nano string before
+  `Date` millisecond truncation (so sub-millisecond non-zero fractions such as
+  `0001-01-01T00:00:00.0005Z` are classified as finite rather than indefinite),
+  and decodes positive safe integer `size`/`context_length` plus non-negative
+  safe integer `size_vram` (allowing CPU-only `size_vram: 0` through decoding
+  so readiness policy reports observed vs required GPU bytes) without comparing
+  against a wall clock or enforcing residency policy.
 
 ### Observed Ollama 0.40.21 Metadata and Fixture Comparison
 
@@ -220,10 +233,12 @@ a fresh `now()` read after I/O:
   and required values and zero `acquire` calls.
 - **Skip renewal for long-lived or indefinite leases:** Healthy targets with at
   least `600000 ms` (10 minutes) remaining or Ollama's evidenced Go zero-time
-  indefinite lease (`0001-01-01T00:00:00Z`, `-62135596800000 ms`; never missing
-  or invalid dates) skip `POST /api/generate` so Magpie never shortens another
-  client's lease. Magpie verifies a fresh `GET /api/ps` snapshot and requires
-  at least `120000 ms` (2 minutes) remaining (or indefinite), full GPU
+  indefinite lease (`0001-01-01T00:00:00Z`, `-62135596800000 ms`, verified from
+  the original RFC3339Nano string before millisecond truncation so neighboring
+  finite values such as `0001-01-01T00:00:00.0005Z` fail as expired; never
+  missing or invalid dates) skip `POST /api/generate` so Magpie never shortens
+  another client's lease. Magpie verifies a fresh `GET /api/ps` snapshot and
+  requires at least `120000 ms` (2 minutes) remaining (or indefinite), full GPU
   residency, matching identity, and unchanged foreign inventory.
 - **Mixed-resident policy:** Foreign residents are compared exclusively through
   Task 2's sorted `foreignIdentities` `(name, digest)` list, ignoring normal
@@ -245,8 +260,10 @@ a fresh `now()` read after I/O:
 - **Shortened pre-chat lease warnings:** In `phase === "complete"`, if the
   `previous` snapshot held a strictly longer (`> 600000 ms`, preserved across
   unchanged pre-chat checks) or indefinite lease and post-chat observations
-  show a reduced or finite lease, Magpie emits an `onWarning` notice (and
-  records it on `snapshot.warnings`) even when a subsequent renewal succeeds.
+  show a reduced or finite lease, Magpie records and emits `onWarning` once as
+  soon as shortening is observed (and attaches it to `snapshot.warnings` on
+  success), even if a later check fails (such as a foreign resident refusing
+  renewal).
 
 ### Natural Expiry
 
@@ -322,9 +339,10 @@ logging prompt payloads, tool arguments, generated text, or raw stream chunks.
 - **Compact Unicode code-point estimate:** `estimateInput(payload)` validates
   that `payload` is an object with a `messages` array and an optional `tools`
   array, serializes only `{ messages, tools }` with `JSON.stringify` (leaving
-  an `undefined` `tools` property omitted), and returns
-  `Math.ceil(Array.from(compactJson).length / 4)`. Counting Unicode code points
-  rather than UTF-8 bytes or UTF-16 code units avoids inflating astral
+  an `undefined` `tools` property omitted), and counts Unicode code points
+  directly via `codePointAt()` without materializing a temporary character
+  array, returning `Math.ceil(codePointCount / 4)`. Counting Unicode code
+  points rather than UTF-8 bytes or UTF-16 code units avoids inflating astral
   characters, includes system text, tool schemas, tool calls, and tool results,
   and stays invariant to sampling parameters or `max_tokens`.
 - **Per-request and per-attempt state:** `createAccounting()` exposes
@@ -411,10 +429,12 @@ or unload requests.
   never cleared or overwritten by later failures, reloads, or replacement
   sessions.
 - **Per-session runtime (`createSession()`):** Owns a fresh object identity,
-  one `AbortController`, a single serialized promise tail, at most one
+  one `AbortController`, a single serialized promise tail, a timer-only
+  `SessionClock` (`setTimeout` / `clearTimeout`) managing at most one
   unreferenced `setTimeout` handle (`SESSION_IDLE_HEARTBEAT_MS = 120000` ms),
   the last verified `VerifiedResidentSnapshot`, the last accepted verified
-  input token count, and a generation reservation token.
+  input token count, and per-stream generation reservations (`activeReservations`
+  plus the default turn slot).
 - **Child-only readiness bridge (`createReadinessCheck()`):** Reuses Task 3's
   `ensureReady()` strictly for child phases (`"start"`, `"idle"`, `"request"`,
   and `"complete"`), forbidding `"launch"` at both the type and runtime
@@ -438,17 +458,23 @@ or unload requests.
   behind earlier work rechecks the generation reservation before issuing I/O
   and exits without arming a timer; any idle renewal already in flight finishes
   first before `beforeAttempt()`'s `"request"` check runs.
-- **Active generation, retries, and completion:** The generation reservation
-  remains held across HTTP headers, streaming, retries (which may recheck via
-  `beforeAttempt()` within the active reservation), and the mandatory
-  post-chat `complete()` check/renewal. No idle heartbeat runs during
-  generation, even when a turn exceeds two minutes. When `complete()` runs
-  after chat shortens a lease (for example to five minutes), renewal and fresh
-  residency proof precede acceptance; `lastVerifiedInput` updates only after
-  `complete()` succeeds, which releases the reservation (unless a newer turn
-  already reserved behind it) and rearms the single `120000` ms idle timer. On
-  caller aborts or transport errors, `cancelAttempt()` releases the reservation
-  and rearms the idle timer when the session remains healthy.
+- **Active generation, retries, and completion:** Each independent physical
+  stream receives its own `reservationToken` (alongside the default turn slot
+  used by normal turns and retries) and settles that exact reservation at most
+  once. No idle heartbeat or post-chat renewal runs while any other live
+  generation remains active, even when a turn exceeds two minutes. When an
+  overlapping stream completes while another stream is still open, Magpie
+  releases only that stream's token, keeps the idle timer disarmed, and defers
+  `phase: "complete"` renewal until no other live generation remains (whether
+  the last stream finishes via `complete()` or `cancelAttempt()`). When
+  `complete()` runs with no other live generation after chat shortens a lease
+  (for example to five minutes), renewal and fresh residency proof precede
+  acceptance; `lastVerifiedInput` updates only after `complete()` succeeds,
+  which releases the reservation (unless a newer turn already reserved behind
+  it) and rearms the single `120000` ms idle timer. On caller aborts or
+  transport errors, `cancelAttempt(reservationToken?)` releases only the target
+  reservation and rearms the idle timer when no other generation remains active
+  and the session stays healthy.
 
 ### Serialization, Failure Latching, and Teardown
 
@@ -498,7 +524,8 @@ decimal place, or `? GiB`):
 
 `birds/magpie/src/runtime/chatTransport/chatTransport.ts` enforces Magpie's
 physical provider send rules at the child `globalThis.fetch` boundary via
-`installChatTransport({ session, accounting, dispatcher, isCurrent, checkModel })`.
+`installChatTransport({ session, accounting, dispatcher, checkModel })`, using
+`session.isCurrent()` as the single ownership check alongside local disposal.
 
 ### Pinned Engine Dependency and Wrapper Ownership
 
@@ -526,23 +553,30 @@ physical provider send rules at the child `globalThis.fetch` boundary via
 
 ### Physical Send Rules, Retries, and Redirect Denial
 
-- **Exact loopback contract before send:** Every intercepted provider request
-  (including `string`, `URL`, `Request`, `Uint8Array`, and `Blob` inputs) must
-  target exact `http://127.0.0.1:11434/v1/chat/completions` with `POST`, zero
-  URL credentials, zero query or fragment data, no alternate host, port,
-  protocol, or non-chat `/v1/*` path, a valid model lock (`checkModel()`,
-  including rejecting drifted `ctx.model.baseUrl` endpoints), and exact payload
-  model `inkling-2-mini-128k`. Caller request methods, headers, exact body
-  bytes, and `Request` stream readability (`input.clone()`) are preserved
-  without rewriting.
+- **Exact loopback contract and immutable request snapshot:** At admission,
+  every intercepted provider request (including `string`, `URL`, `Request`,
+  `Uint8Array`, and `Blob` inputs) is captured into a private immutable
+  snapshot (URL, HTTP method, cloned headers, private body byte copy, `stream`
+  mode, and static request options) before any async readiness wait, so caller
+  mutations to `URL`, `RequestInit`, `Headers`, `Request.headers`, or typed
+  array buffers cannot change what is sent on the wire. Reading `Blob` or
+  cloned `Request` bodies (`input.clone()`) observes combined caller, session,
+  and transport-disposal cancellation so disposal never hangs on a stalled
+  body producer. The validated snapshot must target exact
+  `http://127.0.0.1:11434/v1/chat/completions` with `POST`, zero URL
+  credentials, zero query or fragment data, no alternate host, port, protocol,
+  or non-chat `/v1/*` path, a valid model lock (`checkModel()`, including
+  rejecting drifted `ctx.model.baseUrl` endpoints), and exact payload model
+  `inkling-2-mini-128k`. Exact wire bytes, headers, and caller `Request`
+  unread state (`bodyUsed === false`) are preserved without rewriting.
 - **Per-attempt checks and estimate alignment:** On each physical attempt
-  (including internal SDK retries after HTTP `503`), the transport clears stale
-  response counts (`accounting.resetAttempt()`), aligns normal hook estimates
-  from the actual serialized `{ messages, tools }` when a later explicit
-  extension transforms them (discarding the parsed payload immediately), awaits
-  `session.beforeAttempt()`, and rechecks ownership, lock, latch, and combined
-  caller/session cancellation immediately before invoking the captured base
-  fetch.
+  (including internal SDK retries after HTTP `503`), the transport aligns
+  normal hook estimates from the actual serialized `{ messages, tools }` via
+  `accounting.begin()` (which already resets raw stream state without a
+  redundant `resetAttempt()` and discards the parsed payload immediately),
+  awaits `session.beforeAttempt()`, and rechecks ownership, lock, latch, and
+  combined caller/session cancellation immediately before forwarding the
+  immutable snapshot through the captured base fetch.
 - **Direct dispatch and manual redirect denial:** Every guarded send attaches
   Magpie's private direct Undici dispatcher (bypassing `HTTP_PROXY` /
   `HTTPS_PROXY` / `ALL_PROXY` and pi's `EnvHttpProxyAgent`) and
@@ -555,27 +589,32 @@ physical provider send rules at the child `globalThis.fetch` boundary via
 
 ### Auxiliary Compaction and Summary Streams
 
-- **Separate reservation and single-pass cleanup:** Pi's compaction and branch
-  summarization flows call the provider stream without `before_provider_request`
-  or assistant `message_end` hooks. Auxiliary provider calls are denied
-  immediately during a latch and never mutate normal assistant accounting
-  (`accounting.begin()` or `accounting.resetAttempt()`). When healthy,
-  `installChatTransport()` tracks pending and reserved auxiliary tokens before
-  awaiting `session.beforeAttempt()` (releasing non-`2xx` responses immediately
-  unwrapped so unread error bodies never leak reservations, and cancelling the
-  session reservation only when auxiliary ownership still holds and the last
-  reserved auxiliary stream settles) and wraps `2xx` responses in a single-pass
-  `ReadableStream` pass-through (never consuming `response.body` twice or
-  reusing normal assistant counts): for `2xx` SSE streams it detects the
-  `data: [DONE]` sentinel incrementally and runs post-chat `session.complete()`
-  before delivering `[DONE]` (so pinned `openai@7.59.0`, which breaks on
-  `[DONE]` and calls `reader.cancel()` before EOF while suppressing post-`[DONE]`
-  cleanup errors, both renews the lease and aborts acceptance on drift), while
-  non-SSE `2xx` and null-body responses complete at EOF with full error/abort
-  cleanup and pre-sentinel cancellations, caller aborts, and stream errors
-  release the reservation via `session.cancelAttempt()`.
-  `lastVerifiedInput` stays untouched, and the next prepared normal turn starts
-  with its own fresh estimate.
+- **Separate per-stream reservation and single-pass cleanup:** Pi's compaction
+  and branch summarization flows call the provider stream without
+  `before_provider_request` or assistant `message_end` hooks. Auxiliary
+  provider calls are denied immediately during a latch and never mutate normal
+  assistant accounting (`accounting.begin()`). When healthy,
+  `installChatTransport()` allocates an independent `reservationToken` for each
+  auxiliary stream, admits it via
+  `session.beforeAttempt({ signal, reservationToken })`, settles that exact
+  token at most once (releasing non-`2xx` responses immediately unwrapped via
+  `session.cancelAttempt(reservationToken)` so unread error bodies never leak
+  reservations and never disturb other live streams), and wraps `2xx` responses
+  in a single-pass `ReadableStream` pass-through (never consuming
+  `response.body` twice or reusing normal assistant counts): when the physical
+  request snapshot requested `stream: true`, it detects the `data: [DONE]`
+  sentinel incrementally regardless of the response `Content-Type` header and
+  runs post-chat `session.complete({ signal, reservationToken })` before
+  delivering `[DONE]` (so pinned `openai@7.59.0`, which selects SSE reading
+  from the request's `stream` option, breaks on `[DONE]`, and calls
+  `reader.cancel()` before EOF while suppressing post-`[DONE]` cleanup errors,
+  both renews the lease when idle and aborts acceptance on drift), while
+  non-streamed `2xx` and null-body responses complete at EOF with full
+  error/abort cleanup and pre-sentinel cancellations, caller aborts, and stream
+  errors release that stream's exact reservation via
+  `session.cancelAttempt(reservationToken)`. `lastVerifiedInput` stays
+  untouched, and the next prepared normal turn starts with its own fresh
+  estimate.
 - **Real-CLI redirect proof requirement:** Controlled unit tests in
   `birds/magpie/src/runtime/chatTransport/chatTransport.test.ts` prove redirect
   denial across `301`/`302`/`303`/`307`/`308` and proxy bypass against

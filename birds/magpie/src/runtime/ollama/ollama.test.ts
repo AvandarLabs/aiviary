@@ -202,6 +202,7 @@ describe("createOllama", () => {
           sizeVram: SYNTHETIC_LOADED_SIZE,
           contextLength: OBSERVED_CONTEXT_LENGTH,
           expiresAtMs: FIXED_NOW_MS + 600_000,
+          isIndefiniteLease: false,
           runner: "mlx",
         },
         foreignCount: 0,
@@ -899,6 +900,57 @@ describe("residents (GET /api/ps) validation", () => {
     }
   });
 
+  it("decodes CPU-only zero size_vram as a valid numeric observation", async () => {
+    const row = createSyntheticResidentRow({
+      size: SYNTHETIC_LOADED_SIZE,
+      size_vram: 0,
+    });
+    const scripted = _createScriptedFetch([
+      () => {
+        return _createJsonResponse(createSyntheticPsPayload([row]));
+      },
+    ]);
+    const ollama = createOllama({ fetcher: scripted.fetcher });
+
+    const result = await ollama.residents();
+    await ollama.close();
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.target?.size).toBe(SYNTHETIC_LOADED_SIZE);
+      expect(result.value.target?.sizeVram).toBe(0);
+    }
+  });
+
+  it.each([
+    ["0001-01-01T00:00:00Z", true],
+    ["0001-01-01T00:00:00+00:00", true],
+    ["0001-01-01T00:00:00.000000000Z", true],
+    ["0001-01-01T00:00:00.0005Z", false],
+    ["0001-01-01T00:00:00.000000001Z", false],
+    ["0001-01-01T00:00:00.0005+00:00", false],
+    [new Date(FIXED_NOW_MS + 600_000).toISOString(), false],
+  ] as const)(
+    "classifies exact zero-instant RFC3339Nano timestamp %s as indefinite=%s",
+    async (expiresAt, expectedIndefinite) => {
+      const row = createSyntheticResidentRow({ expires_at: expiresAt });
+      const scripted = _createScriptedFetch([
+        () => {
+          return _createJsonResponse(createSyntheticPsPayload([row]));
+        },
+      ]);
+      const ollama = createOllama({ fetcher: scripted.fetcher });
+
+      const result = await ollama.residents();
+      await ollama.close();
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.value.target?.isIndefiniteLease).toBe(expectedIndefinite);
+      }
+    },
+  );
+
   it.each([
     ["missing models array", {}],
     ["non-array models", { models: null }],
@@ -966,10 +1018,6 @@ describe("residents (GET /api/ps) validation", () => {
       createSyntheticPsPayload([
         createSyntheticResidentRow({ size: Number.MAX_SAFE_INTEGER + 1 }),
       ]),
-    ],
-    [
-      "zero size_vram",
-      createSyntheticPsPayload([createSyntheticResidentRow({ size_vram: 0 })]),
     ],
     [
       "negative size_vram",

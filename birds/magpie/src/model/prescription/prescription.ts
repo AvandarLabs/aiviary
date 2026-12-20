@@ -18,6 +18,18 @@ export const MAGPIE_MODEL = Object.freeze({
   thinking: "high",
 } as const);
 
+/** Prescribed local Ollama build metadata shared across runtime checks. */
+export const MAGPIE_PRESCRIBED_BUILD = Object.freeze({
+  architecture: "inkling2_loop",
+  quantizationLevel: "nvfp4",
+  runner: "mlx",
+  requiredCapabilities: Object.freeze([
+    "completion",
+    "tools",
+    "thinking",
+  ] as const),
+} as const);
+
 const LATEST_TAG = `${MAGPIE_MODEL.id}:latest` as const;
 const DIGEST_PATTERN = /^(?:sha256:)?([a-fA-F0-9]{64})$/;
 const WHITESPACE_PATTERN = /\s/;
@@ -128,10 +140,9 @@ function _hasExplicitTag(reference: string): boolean {
 }
 
 /** Returns true when `name` and optional `model` refer to the same tag. */
-function _areCompatibleAliases(options: {
-  name: string;
-  model: string;
-}): boolean {
+function _areCompatibleAliases(
+  options: Readonly<{ name: string; model: string }>,
+): boolean {
   const { name, model } = options;
   if (name === model) {
     return true;
@@ -156,7 +167,7 @@ function _hasRemoteFields(record: Readonly<Record<string, unknown>>): boolean {
 }
 
 /** Returns true when a row or its `details` object marks a remote model. */
-function _hasRemoteIndicator(
+export function hasRemoteIndicator(
   record: Readonly<Record<string, unknown>>,
 ): boolean {
   if (_hasRemoteFields(record)) {
@@ -167,11 +178,13 @@ function _hasRemoteIndicator(
 }
 
 /** Builds a structured malformed selection failure. */
-function _buildMalformed(options: {
-  code: TargetMalformedCode;
-  reason: string;
-  observedDigest?: string;
-}): RowFailure {
+function _buildMalformed(
+  options: Readonly<{
+    code: TargetMalformedCode;
+    reason: string;
+    observedDigest?: string;
+  }>,
+): RowFailure {
   return options.observedDigest === undefined
     ? { status: "malformed", code: options.code, reason: options.reason }
     : {
@@ -190,7 +203,7 @@ function _isValidUnrelatedDigest(
   if (rawDigest === undefined) {
     return true;
   }
-  if (rawDigest === "" && _hasRemoteIndicator(record)) {
+  if (rawDigest === "" && hasRemoteIndicator(record)) {
     return true;
   }
   return (
@@ -199,10 +212,12 @@ function _isValidUnrelatedDigest(
 }
 
 /** Wraps a malformed failure in a row classification failure result. */
-function _buildFailureResult(options: {
-  code: TargetMalformedCode;
-  reason: string;
-}): { kind: "failure"; failure: RowFailure } {
+function _buildFailureResult(
+  options: Readonly<{
+    code: TargetMalformedCode;
+    reason: string;
+  }>,
+): { kind: "failure"; failure: RowFailure } {
   return { kind: "failure", failure: _buildMalformed(options) };
 }
 
@@ -242,7 +257,7 @@ function _validateRowIdentity(
   return { kind: "ok", name: rawName };
 }
 
-/** Classifies a single row after inspecting both `name` and optional `model`. */
+/** Classifies a row after inspecting both `name` and optional `model`. */
 function _classifyRow<TRow>(row: TRow): RowClassification<TRow> {
   const parsed = ROW_SCHEMA.safeParse(row);
   if (!parsed.success) {
@@ -269,12 +284,14 @@ function _classifyRow<TRow>(row: TRow): RowClassification<TRow> {
 }
 
 /** Validates a single candidate's locality and pinned SHA-256 digest. */
-function _validateCandidate<TRow>(options: {
-  candidate: Readonly<CandidateEntry<TRow>>;
-  others: TRow[];
-}): SelectTargetResult<TRow> {
+function _validateCandidate<TRow>(
+  options: Readonly<{
+    candidate: Readonly<CandidateEntry<TRow>>;
+    others: TRow[];
+  }>,
+): SelectTargetResult<TRow> {
   const { candidate, others } = options;
-  if (_hasRemoteIndicator(candidate.record)) {
+  if (hasRemoteIndicator(candidate.record)) {
     return _buildMalformed({
       code: "remote-candidate",
       reason: "Prescribed model entry contains remote indicators.",

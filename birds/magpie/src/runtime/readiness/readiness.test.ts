@@ -756,6 +756,10 @@ describe("ensureReady warm skip and final proof without acquire", () => {
     expect(isIndefiniteLease(Date.parse("0001-01-01T00:00:00+00:00"))).toBe(
       true,
     );
+    expect(isIndefiniteLease("0001-01-01T00:00:00Z")).toBe(true);
+    expect(isIndefiniteLease("0001-01-01T00:00:00.000000Z")).toBe(true);
+    expect(isIndefiniteLease("0001-01-01T00:00:00.0005Z")).toBe(false);
+    expect(isIndefiniteLease("0001-01-01T00:00:00.000000001Z")).toBe(false);
     expect(isIndefiniteLease(0)).toBe(false);
     expect(isIndefiniteLease(FIXED_NOW_MS + 600_000)).toBe(false);
     expect(isIndefiniteLease(Number.NaN)).toBe(false);
@@ -1908,6 +1912,103 @@ describe("ensureReady complete-phase shortened lease warnings", () => {
     expect(completed.ok).toBe(true);
     expect(completeHarness.warningMessages).toHaveLength(1);
   });
+
+  it("emits shortened-lease warning once when foreign resident refuses renewal", async () => {
+    const preObs = createResidentsObservation({
+      target: createResidentTargetObservation({
+        expiresAtMs: FIXED_NOW_MS + 1_800_000,
+      }),
+    });
+    const preChat = await ensureReady({
+      phase: "request",
+      dependencies: _createReadinessHarness({
+        residents: [
+          { ok: true, value: preObs },
+          { ok: true, value: preObs },
+        ],
+        throwOnMemory: true,
+      }).dependencies,
+    });
+    expect(preChat.ok).toBe(true);
+    if (!preChat.ok) {
+      return;
+    }
+
+    const mixedHarness = _createReadinessHarness({
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({
+            target: createResidentTargetObservation({
+              expiresAtMs: FIXED_NOW_MS + 300_000,
+            }),
+            foreignIdentities: [
+              { name: "gemma3:4b", digest: FOREIGN_DIGEST_ALPHA },
+            ],
+          }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+    const result = await ensureReady({
+      phase: "complete",
+      previous: preChat.value,
+      dependencies: mixedHarness.dependencies,
+    });
+    expect(!result.ok && result.code).toBe("unsafe-mixed-renewal");
+    expect(mixedHarness.calls).not.toContain("acquire");
+    expect(mixedHarness.warningMessages).toHaveLength(1);
+    expect(mixedHarness.warningMessages[0]).toContain("shortened");
+  });
+
+  it("emits indefinite shortened-lease warning once when recheck sees foreign resident", async () => {
+    const preObs = createResidentsObservation({
+      target: createResidentTargetObservation({
+        expiresAtMs: READINESS_THRESHOLDS.indefiniteExpiresAtMs,
+      }),
+    });
+    const preChat = await ensureReady({
+      phase: "request",
+      dependencies: _createReadinessHarness({
+        residents: [
+          { ok: true, value: preObs },
+          { ok: true, value: preObs },
+        ],
+        throwOnMemory: true,
+      }).dependencies,
+    });
+    expect(preChat.ok).toBe(true);
+    if (!preChat.ok) {
+      return;
+    }
+
+    const shortened = createResidentTargetObservation({
+      expiresAtMs: FIXED_NOW_MS + 300_000,
+    });
+    const recheckHarness = _createReadinessHarness({
+      residents: [
+        { ok: true, value: createResidentsObservation({ target: shortened }) },
+        {
+          ok: true,
+          value: createResidentsObservation({
+            target: shortened,
+            foreignIdentities: [
+              { name: "gemma3:4b", digest: FOREIGN_DIGEST_ALPHA },
+            ],
+          }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+    const result = await ensureReady({
+      phase: "complete",
+      previous: preChat.value,
+      dependencies: recheckHarness.dependencies,
+    });
+    expect(!result.ok && result.code).toBe("unsafe-mixed-renewal");
+    expect(recheckHarness.warningMessages).toHaveLength(1);
+    expect(recheckHarness.warningMessages[0]).toContain("indefinite");
+  });
 });
 
 describe("ensureReady aborts, adapter failures, and createOllama integration", () => {
@@ -2362,6 +2463,84 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
       expect(result.failure.message).not.toContain("alpha:latest");
       expect(result.failure.message).not.toContain("beta:latest");
       expect(result.failure.fix).toContain("ollama ps");
+    }
+  });
+
+  it("rejects decoded CPU-only size_vram=0 with GPU residency remedy", async () => {
+    const psPayload = createSyntheticPsPayload([
+      createSyntheticResidentRow({ size_vram: 0 }),
+    ]);
+    const fetcher: OllamaFetcher = (input) => {
+      const path = new URL(String(input)).pathname;
+      const body =
+        path === "/api/tags"
+          ? createObservedTagsPayload()
+          : path === "/api/show"
+            ? createObservedShowPayload()
+            : psPayload;
+      return Promise.resolve(
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    };
+    const ollama = createOllama({ fetcher });
+    const result = await ensureReady({
+      phase: "launch",
+      dependencies: {
+        ollama,
+        now: () => {
+          return FIXED_NOW_MS;
+        },
+      },
+    });
+    await ollama.close();
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("unhealthy-resident");
+      expect(result.failure.message).toContain("size_vram 0 bytes");
+      expect(result.failure.message).toContain(String(SYNTHETIC_LOADED_SIZE));
+      expect(result.failure.fix).toContain("free memory");
+    }
+  });
+
+  it("rejects decoded 0001-01-01T00:00:00.0005Z as expired finite lease", async () => {
+    const psPayload = createSyntheticPsPayload([
+      createSyntheticResidentRow({ expires_at: "0001-01-01T00:00:00.0005Z" }),
+    ]);
+    const fetcher: OllamaFetcher = (input) => {
+      const path = new URL(String(input)).pathname;
+      const body =
+        path === "/api/tags"
+          ? createObservedTagsPayload()
+          : path === "/api/show"
+            ? createObservedShowPayload()
+            : psPayload;
+      return Promise.resolve(
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    };
+    const ollama = createOllama({ fetcher });
+    const result = await ensureReady({
+      phase: "request",
+      dependencies: {
+        ollama,
+        now: () => {
+          return FIXED_NOW_MS;
+        },
+      },
+    });
+    await ollama.close();
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("expired-lease");
+      expect(result.failure.message).toContain("expired lease");
     }
   });
 });

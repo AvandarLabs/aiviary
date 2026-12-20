@@ -164,9 +164,6 @@ function _createDeferred<TValue>(): Deferred<TValue> {
 function _createPassiveClock(): SessionClock {
   let nextHandleId = 0;
   return {
-    now: () => {
-      return FIXED_NOW_MS;
-    },
     setTimeout: () => {
       nextHandleId += 1;
       const handle: SessionTimerHandle & { id: number } = {
@@ -177,6 +174,102 @@ function _createPassiveClock(): SessionClock {
     },
     clearTimeout: () => {},
   };
+}
+
+/** Creates an interactive fake timer clock for asserting idle timer traces. */
+function _createManualTimerClock(): {
+  clock: SessionClock;
+  timerCount: () => number;
+  fireNextTimer: () => boolean;
+} {
+  let nextHandleId = 0;
+  const activeTimers = new Map<SessionTimerHandle, () => void>();
+  const clock: SessionClock = {
+    setTimeout: (callback) => {
+      nextHandleId += 1;
+      const handle: SessionTimerHandle & { id: number } = {
+        id: nextHandleId,
+        unref: () => {},
+      };
+      activeTimers.set(handle, callback);
+      return handle;
+    },
+    clearTimeout: (handle) => {
+      activeTimers.delete(handle);
+    },
+  };
+  return {
+    clock,
+    timerCount: () => {
+      return activeTimers.size;
+    },
+    fireNextTimer: () => {
+      const firstEntry = activeTimers.entries().next().value;
+      if (firstEntry === undefined) {
+        return false;
+      }
+      activeTimers.delete(firstEntry[0]);
+      firstEntry[1]();
+      return true;
+    },
+  };
+}
+
+/** Creates a manually controllable SSE stream for overlapping stream tests. */
+function _createControlledSseStream(): {
+  stream: ReadableStream<Uint8Array>;
+  sendDone: () => void;
+} {
+  const encoder = new TextEncoder();
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start: (controller) => {
+      streamController = controller;
+      controller.enqueue(
+        encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'),
+      );
+    },
+  });
+  return {
+    stream,
+    sendDone: () => {
+      streamController.enqueue(encoder.encode("data: [DONE]\n\n"));
+      streamController.close();
+    },
+  };
+}
+
+/** Creates a `Request` whose streaming body stalls until aborted. */
+function _createStalledStreamRequest(signal?: AbortSignal): Request {
+  const stalledBody = new ReadableStream<Uint8Array>({
+    start: () => {},
+  });
+  return new Request(CHAT_COMPLETIONS_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: stalledBody,
+    signal,
+    duplex: "half",
+  } as RequestInit);
+}
+
+/** Races a promise against a short timeout to detect hung disposal waits. */
+function _settleOrStall(promise: Promise<unknown>): Promise<string> {
+  return Promise.race([
+    promise.then(
+      () => {
+        return "RESOLVED";
+      },
+      (error: unknown) => {
+        return error instanceof Error ? error.message : String(error);
+      },
+    ),
+    new Promise<string>((resolve) => {
+      setTimeout(() => {
+        resolve("STALLED");
+      }, 150);
+    }),
+  ]);
 }
 
 /** Builds a healthy verified resident snapshot for child session tests. */
@@ -767,9 +860,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -783,6 +873,7 @@ describe("installChatTransport", () => {
       "x-magpie-wire-check": "exact-value",
     };
 
+    let callerRequest: Request | undefined;
     const inputs: Array<{ label: string; call: () => Promise<Response> }> = [
       {
         label: "string",
@@ -807,12 +898,12 @@ describe("installChatTransport", () => {
       {
         label: "Request",
         call: () => {
-          const request = new Request(CHAT_COMPLETIONS_URL, {
+          callerRequest = new Request(CHAT_COMPLETIONS_URL, {
             method: "POST",
             headers: customHeaders,
             body: payloadBody,
           });
-          return globalThis.fetch(request);
+          return globalThis.fetch(callerRequest);
         },
       },
       {
@@ -861,7 +952,7 @@ describe("installChatTransport", () => {
       expect(call.redirect).toBe("manual");
       expect(call.dispatcher).toBe(dispatcher);
     });
-    expect(providerCalls[2]?.requestBodyUsedBeforeFetch).toBe(false);
+    expect(callerRequest?.bodyUsed).toBe(false);
     expect(harness.providerHits).toHaveLength(5);
     harness.providerHits.forEach((hit) => {
       expect(hit.bodyText).toBe(payloadBody);
@@ -908,9 +999,6 @@ describe("installChatTransport", () => {
         session,
         accounting,
         dispatcher,
-        isCurrent: () => {
-          return session.isCurrent();
-        },
         checkModel: () => {
           return true;
         },
@@ -993,9 +1081,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -1045,9 +1130,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -1096,7 +1178,7 @@ describe("installChatTransport", () => {
       }),
     ).toEqual([CHAT_COMPLETIONS_URL]);
     expect(getChecksBeforeAttempts()).toBe(2);
-    expect(getResetCalls()).toBe(2);
+    expect(getResetCalls()).toBe(0);
 
     dispose();
     expect(globalThis.fetch).toBe(originalFetch);
@@ -1124,9 +1206,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -1155,7 +1234,7 @@ describe("installChatTransport", () => {
     expect(session.getFailure()).toBeUndefined();
     expect(providerCalls).toHaveLength(2);
     expect(getChecksBeforeAttempts()).toBe(2);
-    expect(getResetCalls()).toBe(2);
+    expect(getResetCalls()).toBe(0);
 
     const preAborted = new AbortController();
     preAborted.abort(new Error("user cancelled"));
@@ -1187,12 +1266,14 @@ describe("installChatTransport", () => {
     let isModelValid: ChatModelCheckResult = true;
     let isOwnerCurrent = true;
     const dispose = installChatTransport({
-      session,
+      session: {
+        ...session,
+        isCurrent: () => {
+          return isOwnerCurrent && session.isCurrent();
+        },
+      },
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return isOwnerCurrent && session.isCurrent();
-      },
       checkModel: () => {
         return isModelValid;
       },
@@ -1335,9 +1416,6 @@ describe("installChatTransport", () => {
         session,
         accounting,
         dispatcher,
-        isCurrent: () => {
-          return session.isCurrent();
-        },
         checkModel:
           testCase.checkModel ??
           (() => {
@@ -1404,9 +1482,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -1484,9 +1559,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -1671,9 +1743,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -1814,9 +1883,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -1895,9 +1961,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -1978,9 +2041,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         checkModelCalls += 1;
         // Abort callerSignal synchronously on post-response lock check.
@@ -2047,9 +2107,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2126,9 +2183,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2214,9 +2268,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2329,9 +2380,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2373,9 +2421,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2438,9 +2483,6 @@ describe("installChatTransport", () => {
       session: blobSession,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return blobSession.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2460,9 +2502,6 @@ describe("installChatTransport", () => {
       session: reqSession,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return reqSession.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2510,9 +2549,6 @@ describe("installChatTransport", () => {
       session: trackedSession,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2550,9 +2586,6 @@ describe("installChatTransport", () => {
       session: session1,
       accounting: accounting1,
       dispatcher: dispatcher1,
-      isCurrent: () => {
-        return session1.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2578,9 +2611,6 @@ describe("installChatTransport", () => {
       session: session1,
       accounting: accounting1,
       dispatcher: dispatcher1,
-      isCurrent: () => {
-        return session1.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2591,9 +2621,6 @@ describe("installChatTransport", () => {
       session: session2,
       accounting: accounting2,
       dispatcher: dispatcher2,
-      isCurrent: () => {
-        return session2.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2632,9 +2659,6 @@ describe("installChatTransport", () => {
       session: session2,
       accounting: accounting2,
       dispatcher: dispatcher2,
-      isCurrent: () => {
-        return session2.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2676,9 +2700,6 @@ describe("installChatTransport", () => {
       session,
       accounting,
       dispatcher,
-      isCurrent: () => {
-        return session.isCurrent();
-      },
       checkModel: () => {
         return true;
       },
@@ -2735,5 +2756,398 @@ describe("installChatTransport", () => {
 
     dispose();
     expect(globalThis.fetch).toBe(capturingFetch);
+  });
+
+  it.each([
+    ["first-then-second", "first"],
+    ["second-then-first", "second"],
+  ] as const)(
+    "preserves reservation, timer, and lease trace between overlapping stream completions (%s)",
+    async (_label, order) => {
+      const harness = await _createTestHarness();
+      const fakeClock = _createManualTimerClock();
+      const phases: string[] = [];
+      const session = createSession({
+        owner: createSessionOwner(),
+        clock: fakeClock.clock,
+        publish: () => {},
+        check: (request) => {
+          phases.push(request.phase);
+          return Promise.resolve(_healthyReadiness());
+        },
+      });
+      await session.start();
+      const streams = [
+        _createControlledSseStream(),
+        _createControlledSseStream(),
+      ];
+      let streamIndex = 0;
+      globalThis.fetch = _createCapturingFetch({
+        providerPort: harness.providerServer.port,
+        overrideProviderCall: () => {
+          const chosen = streams[streamIndex]!.stream;
+          streamIndex += 1;
+          return new Response(chosen, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        },
+      }).capturingFetch;
+      const dispose = installChatTransport({
+        session,
+        accounting: _createTrackedAccounting().accounting,
+        dispatcher: _createManagedDispatcher(),
+        checkModel: () => {
+          return true;
+        },
+      });
+      cleanupTasks.push(dispose);
+
+      const body = JSON.stringify(_buildChatPayload());
+      const init = {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      };
+      const [respA, respB] = [
+        await globalThis.fetch(CHAT_COMPLETIONS_URL, init),
+        await globalThis.fetch(CHAT_COMPLETIONS_URL, init),
+      ];
+      const ordered =
+        order === "first"
+          ? [
+              { resp: respA, done: streams[0]!.sendDone },
+              { resp: respB, done: streams[1]!.sendDone },
+            ]
+          : [
+              { resp: respB, done: streams[1]!.sendDone },
+              { resp: respA, done: streams[0]!.sendDone },
+            ];
+      ordered[0]!.done();
+      await ordered[0]!.resp.text();
+      expect(session.getSnapshot().isGenerating).toBe(true);
+      expect(fakeClock.timerCount()).toBe(0);
+      expect(phases).toEqual(["start", "request", "request"]);
+
+      ordered[1]!.done();
+      await ordered[1]!.resp.text();
+      expect(session.getSnapshot().isGenerating).toBe(false);
+      expect(fakeClock.timerCount()).toBe(1);
+      expect(phases).toEqual(["start", "request", "request", "complete"]);
+      expect(fakeClock.fireNextTimer()).toBe(true);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 10);
+      });
+      expect(phases).toEqual([
+        "start",
+        "request",
+        "request",
+        "complete",
+        "idle",
+      ]);
+      await session.dispose();
+    },
+  );
+
+  it.each([
+    ["missing Content-Type", undefined],
+    ["wrong text/plain Content-Type", "text/plain"],
+    ["wrong application/json Content-Type", "application/json"],
+  ] as const)(
+    "runs auxiliary [DONE] post-chat proof regardless of %s when stream remains open",
+    async (_label, contentType) => {
+      const harness = await _createTestHarness();
+      const { session, getCompleteCalls, setCheckHandler } =
+        await _createReadySession();
+      globalThis.fetch = _createCapturingFetch({
+        providerPort: harness.providerServer.port,
+        overrideProviderCall: () => {
+          let sent = false;
+          const body = new ReadableStream<Uint8Array>({
+            pull: (controller) => {
+              if (!sent) {
+                sent = true;
+                controller.enqueue(
+                  new TextEncoder().encode("data: [DONE]\n\n"),
+                );
+                return;
+              }
+              return new Promise<void>(() => {});
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers:
+              contentType === undefined
+                ? undefined
+                : { "content-type": contentType },
+          });
+        },
+      }).capturingFetch;
+      const dispose = installChatTransport({
+        session,
+        accounting: _createTrackedAccounting().accounting,
+        dispatcher: _createManagedDispatcher(),
+        checkModel: () => {
+          return true;
+        },
+      });
+      cleanupTasks.push(dispose);
+
+      const reqInit = {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(_buildChatPayload({ stream: true })),
+      };
+      const reader = (
+        await globalThis.fetch(CHAT_COMPLETIONS_URL, reqInit)
+      ).body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      expect(getCompleteCalls()).toBe(1);
+      await reader.cancel("done");
+      expect(session.getSnapshot().isGenerating).toBe(false);
+
+      setCheckHandler((request) => {
+        return request.phase === "complete"
+          ? _driftFailureReadiness()
+          : _healthyReadiness();
+      });
+      const drifted = (
+        await globalThis.fetch(CHAT_COMPLETIONS_URL, reqInit)
+      ).body!.getReader();
+      await expect(drifted.read()).rejects.toThrow(/disappeared/i);
+      expect(session.getFailure()?.code).toBe("absent-during-session");
+      dispose();
+    },
+  );
+
+  it("defers non-streamed auxiliary completion to EOF even if response claims text/event-stream", async () => {
+    const harness = await _createTestHarness();
+    const { session, getCompleteCalls } = await _createReadySession();
+    const encoder = new TextEncoder();
+    const eofGate = _createDeferred<void>();
+    let step = 0;
+    globalThis.fetch = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: () => {
+        const body = new ReadableStream<Uint8Array>({
+          pull: async (controller) => {
+            step += 1;
+            if (step === 1) {
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              return;
+            }
+            await eofGate.promise;
+            controller.close();
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    }).capturingFetch;
+    const dispose = installChatTransport({
+      session,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload({ stream: false })),
+    });
+    const reader = response.body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    expect(getCompleteCalls()).toBe(0);
+    eofGate.resolve();
+    expect((await reader.read()).done).toBe(true);
+    expect(getCompleteCalls()).toBe(1);
+    dispose();
+  });
+
+  it("snapshots mutable URL, init, Headers, and Uint8Array bytes at admission across async wait", async () => {
+    const harness = await _createTestHarness();
+    const { session, setCheckHandler } = await _createReadySession();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const gate = _createDeferred<ReadinessResult>();
+    setCheckHandler(() => {
+      return gate.promise;
+    });
+    const dispose = installChatTransport({
+      session,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const originalJson = JSON.stringify(_buildChatPayload());
+    const mutableUrl = new URL(CHAT_COMPLETIONS_URL);
+    const mutableHeaders = new Headers({
+      "content-type": "application/json",
+      "x-snapshot-check": "original",
+    });
+    const mutableBytes = new TextEncoder().encode(originalJson);
+    const mutableInit: RequestInit = {
+      method: "POST",
+      headers: mutableHeaders,
+      body: mutableBytes,
+    };
+
+    expect(session.reserveAttempt()).toBe(true);
+    const pending = globalThis.fetch(mutableUrl, mutableInit);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    mutableUrl.port = String(harness.sinkServer.port);
+    mutableUrl.pathname = "/hijacked";
+    mutableInit.method = "GET";
+    mutableHeaders.set("x-snapshot-check", "mutated");
+    mutableHeaders.set("x-injected", "evil");
+    mutableBytes.fill(0x20);
+    mutableInit.body = JSON.stringify({ model: "other-model", messages: [] });
+
+    gate.resolve(_healthyReadiness());
+    await (await pending).text();
+
+    expect(harness.sinkRequests).toHaveLength(0);
+    expect(providerCalls[0]?.url).toBe(CHAT_COMPLETIONS_URL);
+    expect(providerCalls[0]?.method).toBe("POST");
+    expect(providerCalls[0]?.headers["x-snapshot-check"]).toBe("original");
+    expect(providerCalls[0]?.headers["x-injected"]).toBeUndefined();
+    expect(providerCalls[0]?.bodyText).toBe(originalJson);
+    expect(harness.providerHits[0]?.bodyText).toBe(originalJson);
+    dispose();
+  });
+
+  it("snapshots mutable Request headers at admission across async readiness wait", async () => {
+    const harness = await _createTestHarness();
+    const { session, setCheckHandler } = await _createReadySession();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const gate = _createDeferred<ReadinessResult>();
+    setCheckHandler(() => {
+      return gate.promise;
+    });
+    const dispose = installChatTransport({
+      session,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const originalJson = JSON.stringify(_buildChatPayload());
+    const mutableRequest = new Request(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-req-header": "before-wait",
+      },
+      body: originalJson,
+    });
+    expect(session.reserveAttempt()).toBe(true);
+    const pending = globalThis.fetch(mutableRequest);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    mutableRequest.headers.set("x-req-header", "mutated-during-wait");
+    gate.resolve(_healthyReadiness());
+    await (await pending).text();
+
+    expect(providerCalls[0]?.headers["x-req-header"]).toBe("before-wait");
+    expect(providerCalls[0]?.bodyText).toBe(originalJson);
+    expect(mutableRequest.bodyUsed).toBe(false);
+    dispose();
+  });
+
+  it("settles stalled cloned Request body read on session disposal", async () => {
+    const harness = await _createTestHarness();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const { session } = await _createReadySession();
+    const dispose = installChatTransport({
+      session,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const pending = globalThis.fetch(_createStalledStreamRequest());
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    await session.dispose();
+    expect(await _settleOrStall(pending)).toMatch(/disposed|active/i);
+    expect(session.getFailure()).toBeUndefined();
+    expect(providerCalls).toHaveLength(0);
+    dispose();
+  });
+
+  it("settles stalled cloned Request body read on transport disposal or caller abort", async () => {
+    const harness = await _createTestHarness();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const { session } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const disposeTransport = installChatTransport({
+      session,
+      accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    const pendingDispose = globalThis.fetch(_createStalledStreamRequest());
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    disposeTransport();
+    expect(await _settleOrStall(pendingDispose)).toMatch(/active/i);
+
+    const disposeAbort = installChatTransport({
+      session,
+      accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    const callerAbort = new AbortController();
+    const pendingAbort = globalThis.fetch(
+      _createStalledStreamRequest(callerAbort.signal),
+    );
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    callerAbort.abort(new Error("caller aborted body read"));
+    expect(await _settleOrStall(pendingAbort)).toMatch(
+      /caller aborted body read/,
+    );
+    expect(session.getFailure()).toBeUndefined();
+    expect(providerCalls).toHaveLength(0);
+    disposeAbort();
   });
 });

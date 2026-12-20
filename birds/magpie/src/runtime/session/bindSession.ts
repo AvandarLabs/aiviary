@@ -1154,9 +1154,6 @@ function _installBoundTransport(runtime: Readonly<BoundRuntime>): () => void {
     session: runtime.session,
     accounting: runtime.accounting,
     dispatcher: runtime.dispatcher,
-    isCurrent: () => {
-      return runtime.session.isCurrent();
-    },
     checkModel: () => {
       return _checkTransportModel(runtime);
     },

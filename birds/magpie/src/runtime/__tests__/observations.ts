@@ -1,3 +1,4 @@
+import { INDEFINITE_EXPIRES_AT_MS } from "../ollama/metadata.ts";
 import type {
   AcquireObservation,
   ConfigurationObservation,
@@ -213,13 +214,17 @@ export function createConfigurationObservation(
 export function createResidentTargetObservation(
   overrides: Readonly<Partial<ResidentTargetObservation>> = {},
 ): ResidentTargetObservation {
+  const expiresAtMs = overrides.expiresAtMs ?? FIXED_NOW_MS + 600_000;
+  const isIndefiniteLease =
+    overrides.isIndefiniteLease ?? expiresAtMs === INDEFINITE_EXPIRES_AT_MS;
   return {
     name: `${OBSERVED_MODEL_ID}:latest`,
     digest: OBSERVED_PINNED_DIGEST,
     size: SYNTHETIC_LOADED_SIZE,
     sizeVram: SYNTHETIC_LOADED_SIZE,
     contextLength: OBSERVED_CONTEXT_LENGTH,
-    expiresAtMs: FIXED_NOW_MS + 600_000,
+    expiresAtMs,
+    isIndefiniteLease,
     runner: "mlx",
     ...overrides,
   };

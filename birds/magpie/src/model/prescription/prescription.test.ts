@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  hasRemoteIndicator,
   isTargetName,
   MAGPIE_MODEL,
+  MAGPIE_PRESCRIBED_BUILD,
   normalizeDigest,
   selectTarget,
 } from "./prescription.ts";
@@ -30,6 +32,39 @@ describe("MAGPIE_MODEL", () => {
       maxTokensField: "max_tokens",
       thinking: "high",
     });
+  });
+  it("freezes the prescribed build definition shared across runtime checks", () => {
+    expect(Object.isFrozen(MAGPIE_PRESCRIBED_BUILD)).toBe(true);
+    expect(Object.isFrozen(MAGPIE_PRESCRIBED_BUILD.requiredCapabilities)).toBe(
+      true,
+    );
+    expect(MAGPIE_PRESCRIBED_BUILD).toEqual({
+      architecture: "inkling2_loop",
+      quantizationLevel: "nvfp4",
+      runner: "mlx",
+      requiredCapabilities: ["completion", "tools", "thinking"],
+    });
+  });
+
+  it("detects top-level and nested remote indicators via shared predicate", () => {
+    expect(hasRemoteIndicator({ remote_host: "https://ollama.com" })).toBe(
+      true,
+    );
+    expect(hasRemoteIndicator({ remote_model: "cloud:latest" })).toBe(true);
+    expect(hasRemoteIndicator({ remoteHost: "https://ollama.com" })).toBe(true);
+    expect(hasRemoteIndicator({ remoteModel: "cloud:latest" })).toBe(true);
+    expect(hasRemoteIndicator({ remote: true })).toBe(true);
+    expect(hasRemoteIndicator({ details: { remote: true } })).toBe(true);
+    expect(
+      hasRemoteIndicator({ details: { remote_host: "https://ollama.com" } }),
+    ).toBe(true);
+    expect(
+      hasRemoteIndicator({
+        remote_host: "",
+        remote: false,
+        details: { remote_model: "", remote: false },
+      }),
+    ).toBe(false);
   });
 });
 

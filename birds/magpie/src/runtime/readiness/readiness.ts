@@ -1,8 +1,13 @@
 import {
   isTargetName,
   MAGPIE_MODEL,
+  MAGPIE_PRESCRIBED_BUILD,
   normalizeDigest,
 } from "../../model/prescription/prescription.ts";
+import {
+  INDEFINITE_EXPIRES_AT_MS,
+  isIndefiniteLeaseTimestamp,
+} from "../ollama/metadata.ts";
 import type {
   ConfigurationObservation,
   ForeignResidentIdentity,
@@ -14,10 +19,6 @@ import type {
 import type { OllamaClient } from "../ollama/ollama.ts";
 
 const GIB = 2 ** 30;
-const EXPECTED_ARCHITECTURE = "inkling2_loop" as const;
-const EXPECTED_QUANTIZATION = "nvfp4" as const;
-const EXPECTED_RUNNER = "mlx" as const;
-const REQUIRED_CAPABILITIES = ["completion", "tools", "thinking"] as const;
 
 /** Fixed memory and lease thresholds enforced by Magpie readiness policy. */
 export const READINESS_THRESHOLDS = Object.freeze({
@@ -26,7 +27,7 @@ export const READINESS_THRESHOLDS = Object.freeze({
   skipRenewMs: 600_000,
   afterAcquireMinRemainingMs: 540_000,
   finalProofMinRemainingMs: 120_000,
-  indefiniteExpiresAtMs: Date.parse("0001-01-01T00:00:00Z"),
+  indefiniteExpiresAtMs: INDEFINITE_EXPIRES_AT_MS,
 } as const);
 
 /** Lifecycle phase for a Magpie readiness verification. */
@@ -126,6 +127,7 @@ type ReadinessContext = {
   previous: Readonly<VerifiedResidentSnapshot> | undefined;
   dependencies: Readonly<ReadinessDependencies>;
   installedBytes: number;
+  warnings: string[];
 };
 
 type SnapshotBuildOptions = {
@@ -144,7 +146,6 @@ type FinalizeSnapshotOptions = {
   checkedAtMs: number;
   residents: Readonly<ResidentsObservation>;
   acquired: boolean;
-  observedTargets: ReadonlyArray<Readonly<ResidentTargetObservation>>;
 };
 
 type TargetValidationOptions = {
@@ -175,7 +176,7 @@ type ResidentsWithClock =
   | ReadinessFailureResult;
 
 type ProveResidentsOptions = {
-  context: Readonly<ReadinessContext>;
+  context: ReadinessContext;
   finalResidents: Readonly<ResidentsObservation>;
   expectedForeign: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
   nowMs: number;
@@ -184,19 +185,16 @@ type ProveResidentsOptions = {
   acquired: boolean;
   failureCode: ReadinessFailureCode;
   contextLabel: string;
-  priorTargets: ReadonlyArray<Readonly<ResidentTargetObservation>>;
 };
 
 type RenewWarmTargetOptions = {
-  context: Readonly<ReadinessContext>;
+  context: ReadinessContext;
   initialResidents: Readonly<ResidentsObservation>;
-  initialTarget: Readonly<ResidentTargetObservation>;
   initialRemainingMs: number;
 };
 
 type ContinueWarmRenewalOptions = {
-  context: Readonly<ReadinessContext>;
-  initialTarget: Readonly<ResidentTargetObservation>;
+  context: ReadinessContext;
   recheckResidents: Readonly<ResidentsObservation>;
   recheckNowMs: number;
 };
@@ -238,10 +236,12 @@ function _buildPolicyFailure(
 }
 
 /** Wraps an adapter failure in a `ReadinessFailureResult`. */
-function _wrapAdapterFailure(options: {
-  failure: Readonly<OllamaFailure>;
-  cause?: unknown;
-}): ReadinessFailureResult {
+function _wrapAdapterFailure(
+  options: Readonly<{
+    failure: Readonly<OllamaFailure>;
+    cause?: unknown;
+  }>,
+): ReadinessFailureResult {
   const failure: OllamaFailure = {
     available: false,
     message: options.failure.message,
@@ -253,11 +253,17 @@ function _wrapAdapterFailure(options: {
 }
 
 /**
- * Returns true when `expiresAtMs` matches Ollama's evidenced Go zero-time
+ * Returns true when `expiresAt` matches Ollama's evidenced Go zero-time
  * representation (`0001-01-01T00:00:00Z`) for an indefinite lease.
+ *
+ * String timestamps are checked before millisecond truncation so sub-ms
+ * non-zero fractions such as `0001-01-01T00:00:00.0005Z` return false.
  */
-export function isIndefiniteLease(expiresAtMs: number): boolean {
-  return expiresAtMs === READINESS_THRESHOLDS.indefiniteExpiresAtMs;
+export function isIndefiniteLease(expiresAt: number | string): boolean {
+  if (typeof expiresAt === "string") {
+    return isIndefiniteLeaseTimestamp(expiresAt);
+  }
+  return expiresAt === READINESS_THRESHOLDS.indefiniteExpiresAtMs;
 }
 
 /**
@@ -311,10 +317,12 @@ function _cloneForeignIdentities(
 }
 
 /** Returns true when two sorted foreign identity arrays are identical. */
-function _areSameForeignInventories(options: {
-  left: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
-  right: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
-}): boolean {
+function _areSameForeignInventories(
+  options: Readonly<{
+    left: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
+    right: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
+  }>,
+): boolean {
   if (options.left.length !== options.right.length) {
     return false;
   }
@@ -351,14 +359,17 @@ function _validateInstalledObservation(
 function _validateConfigurationObservation(
   configuration: Readonly<ConfigurationObservation>,
 ): ReadinessFailureResult | undefined {
-  const hasCapabilities = REQUIRED_CAPABILITIES.every((capability) => {
-    return configuration.capabilities.includes(capability);
-  });
+  const hasCapabilities = MAGPIE_PRESCRIBED_BUILD.requiredCapabilities.every(
+    (capability) => {
+      return configuration.capabilities.includes(capability);
+    },
+  );
   const isValid =
-    configuration.architecture === EXPECTED_ARCHITECTURE &&
-    configuration.family === EXPECTED_ARCHITECTURE &&
-    configuration.quantizationLevel === EXPECTED_QUANTIZATION &&
-    configuration.runner === EXPECTED_RUNNER &&
+    configuration.architecture === MAGPIE_PRESCRIBED_BUILD.architecture &&
+    configuration.family === MAGPIE_PRESCRIBED_BUILD.architecture &&
+    configuration.quantizationLevel ===
+      MAGPIE_PRESCRIBED_BUILD.quantizationLevel &&
+    configuration.runner === MAGPIE_PRESCRIBED_BUILD.runner &&
     configuration.thinkingDefault === MAGPIE_MODEL.thinking &&
     configuration.configuredContextLength === MAGPIE_MODEL.contextWindow &&
     hasCapabilities;
@@ -391,12 +402,12 @@ function _validateResidentsStructure(
 }
 
 /** Reads `GET /api/ps` and validates resident inventory invariants. */
-async function _readValidatedResidents(options: {
-  dependencies: Readonly<ReadinessDependencies>;
-  signal: AbortSignal | undefined;
-}): Promise<
-  { ok: true; value: ResidentsObservation } | ReadinessFailureResult
-> {
+async function _readValidatedResidents(
+  options: Readonly<{
+    dependencies: Readonly<ReadinessDependencies>;
+    signal: AbortSignal | undefined;
+  }>,
+): Promise<{ ok: true; value: ResidentsObservation } | ReadinessFailureResult> {
   _throwIfAborted(options.signal);
   const result = await options.dependencies.ollama.residents(options.signal);
   _throwIfAborted(options.signal);
@@ -408,10 +419,12 @@ async function _readValidatedResidents(options: {
 }
 
 /** Reads `GET /api/ps` and captures a fresh wall-clock timestamp after I/O. */
-async function _readResidentsWithClock(options: {
-  dependencies: Readonly<ReadinessDependencies>;
-  signal: AbortSignal | undefined;
-}): Promise<ResidentsWithClock> {
+async function _readResidentsWithClock(
+  options: Readonly<{
+    dependencies: Readonly<ReadinessDependencies>;
+    signal: AbortSignal | undefined;
+  }>,
+): Promise<ResidentsWithClock> {
   const residentsResult = await _readValidatedResidents(options);
   if (!residentsResult.ok) {
     return residentsResult;
@@ -440,11 +453,13 @@ function _computeRequiredMemorySafe(
 }
 
 /** Reads and validates local available memory against `requiredBytes`. */
-function _checkAvailableMemory(options: {
-  availableMemory: (() => number | undefined) | undefined;
-  requiredBytes: number;
-  stepLabel: string;
-}): ReadinessFailureResult | undefined {
+function _checkAvailableMemory(
+  options: Readonly<{
+    availableMemory: (() => number | undefined) | undefined;
+    requiredBytes: number;
+    stepLabel: string;
+  }>,
+): ReadinessFailureResult | undefined {
   const reading = options.availableMemory?.();
   if (reading === undefined || !Number.isSafeInteger(reading) || reading < 0) {
     return _buildPolicyFailure({
@@ -507,37 +522,56 @@ function _hasLongerLeaseFlag(
   );
 }
 
-/** Returns a warning when `complete` sees chat shortened a longer lease. */
-function _buildShortenedLeaseWarning(options: {
-  context: Readonly<ReadinessContext>;
-  observedTargets: ReadonlyArray<Readonly<ResidentTargetObservation>>;
-  acquired: boolean;
-}): string | undefined {
-  const { phase, previous } = options.context;
+/** Returns true when `target` shows a valid observed shortened lease. */
+function _isObservedLeaseShortened(
+  options: Readonly<{
+    previous: Readonly<VerifiedResidentSnapshot>;
+    target: Readonly<ResidentTargetObservation>;
+  }>,
+): boolean {
+  const { previous, target } = options;
   if (
-    phase !== "complete" ||
-    previous === undefined ||
-    !_hadLongerOrIndefiniteLease(previous)
+    !isTargetName(target.name) ||
+    target.digest !== MAGPIE_MODEL.digest ||
+    !Number.isSafeInteger(target.expiresAtMs)
   ) {
-    return undefined;
+    return false;
   }
-  const wasShortened = options.observedTargets.some((target) => {
-    const indefinite = isIndefiniteLease(target.expiresAtMs);
-    if (previous.isIndefiniteLease) {
-      return !indefinite;
-    }
-    return !indefinite && target.expiresAtMs < previous.expiresAtMs;
-  });
-  if (!wasShortened) {
-    return undefined;
+  if (
+    target.isIndefiniteLease &&
+    target.expiresAtMs !== READINESS_THRESHOLDS.indefiniteExpiresAtMs
+  ) {
+    return false;
   }
-  const renewalSuffix = options.acquired
-    ? " Magpie renewed it with a finite 10m lease."
-    : "";
   if (previous.isIndefiniteLease) {
-    return `Chat shortened a previously indefinite lease for ${MAGPIE_MODEL.id} to a finite lease.${renewalSuffix}`;
+    return !target.isIndefiniteLease;
   }
-  return `Chat shortened a previously longer lease for ${MAGPIE_MODEL.id}.${renewalSuffix}`;
+  return !target.isIndefiniteLease && target.expiresAtMs < previous.expiresAtMs;
+}
+
+/** Records and emits the shortened-lease warning once on first observation. */
+function _recordShortenedLeaseIfObserved(options: {
+  context: ReadinessContext;
+  target: Readonly<ResidentTargetObservation>;
+}): void {
+  const { context, target } = options;
+  if (
+    context.warnings.length > 0 ||
+    context.phase !== "complete" ||
+    context.previous === undefined ||
+    !_hadLongerOrIndefiniteLease(context.previous)
+  ) {
+    return;
+  }
+  if (!_isObservedLeaseShortened({ previous: context.previous, target })) {
+    return;
+  }
+  _throwIfAborted(context.signal);
+  const warning = context.previous.isIndefiniteLease
+    ? `Chat shortened a previously indefinite lease for ${MAGPIE_MODEL.id} to a finite lease.`
+    : `Chat shortened a previously longer lease for ${MAGPIE_MODEL.id}.`;
+  context.warnings.push(warning);
+  context.dependencies.onWarning?.(warning);
 }
 
 /** Builds a mutable `VerifiedResidentSnapshot` from validated observations. */
@@ -545,7 +579,7 @@ function _createVerifiedSnapshot(
   options: Readonly<SnapshotBuildOptions>,
 ): VerifiedResidentSnapshot {
   const { target, checkedAtMs } = options;
-  const indefinite = isIndefiniteLease(target.expiresAtMs);
+  const indefinite = target.isIndefiniteLease;
   const remainingMs = indefinite ? undefined : target.expiresAtMs - checkedAtMs;
   const snapshot: VerifiedResidentSnapshot = {
     name: target.name,
@@ -578,20 +612,11 @@ function _createVerifiedSnapshot(
   return snapshot;
 }
 
-/** Emits any shortened-lease warning and builds the final ready result. */
+/** Builds the final ready result carrying any observed warnings. */
 function _finalizeVerifiedSnapshot(
   options: Readonly<FinalizeSnapshotOptions>,
 ): ReadinessResult {
   _throwIfAborted(options.context.signal);
-  const warning = _buildShortenedLeaseWarning({
-    context: options.context,
-    observedTargets: options.observedTargets,
-    acquired: options.acquired,
-  });
-  const warnings = warning === undefined ? [] : [warning];
-  if (warning !== undefined) {
-    options.context.dependencies.onWarning?.(warning);
-  }
   return {
     ok: true,
     value: _createVerifiedSnapshot({
@@ -601,17 +626,19 @@ function _finalizeVerifiedSnapshot(
       residents: options.residents,
       acquired: options.acquired,
       previous: options.context.previous,
-      warnings,
+      warnings: options.context.warnings,
     }),
   };
 }
 
 /** Validates target name and pinned SHA-256 digest without raw echoes. */
-function _validateTargetIdentity(options: {
-  target: Readonly<ResidentTargetObservation>;
-  code: ReadinessFailureCode;
-  contextLabel: string;
-}): ReadinessFailureResult | undefined {
+function _validateTargetIdentity(
+  options: Readonly<{
+    target: Readonly<ResidentTargetObservation>;
+    code: ReadinessFailureCode;
+    contextLabel: string;
+  }>,
+): ReadinessFailureResult | undefined {
   const { target, code, contextLabel } = options;
   if (!isTargetName(target.name)) {
     return _buildPolicyFailure({
@@ -632,11 +659,13 @@ function _validateTargetIdentity(options: {
 }
 
 /** Validates active context window, MLX runner, and full GPU residency. */
-function _validateTargetResources(options: {
-  target: Readonly<ResidentTargetObservation>;
-  code: ReadinessFailureCode;
-  contextLabel: string;
-}): ReadinessFailureResult | undefined {
+function _validateTargetResources(
+  options: Readonly<{
+    target: Readonly<ResidentTargetObservation>;
+    code: ReadinessFailureCode;
+    contextLabel: string;
+  }>,
+): ReadinessFailureResult | undefined {
   const { target, code, contextLabel } = options;
   if (
     !Number.isSafeInteger(target.contextLength) ||
@@ -648,10 +677,13 @@ function _validateTargetResources(options: {
       fix: `Check \`ollama ps\` and \`ollama show ${MAGPIE_MODEL.id}\`, wait for the resident to expire or other work to finish, then relaunch Magpie.`,
     });
   }
-  if (target.runner !== undefined && target.runner !== EXPECTED_RUNNER) {
+  if (
+    target.runner !== undefined &&
+    target.runner !== MAGPIE_PRESCRIBED_BUILD.runner
+  ) {
     return _buildPolicyFailure({
       code,
-      message: `Resident ${MAGPIE_MODEL.id} during ${contextLabel} is not using the required ${EXPECTED_RUNNER} runner.`,
+      message: `Resident ${MAGPIE_MODEL.id} during ${contextLabel} is not using the required ${MAGPIE_PRESCRIBED_BUILD.runner} runner.`,
       fix: `Check \`ollama ps\`, \`ollama --version\`, and \`ollama show ${MAGPIE_MODEL.id}\`, then relaunch Magpie.`,
     });
   }
@@ -670,19 +702,32 @@ function _validateTargetResources(options: {
   return undefined;
 }
 
+/** Builds a policy failure for an invalid resident expiry timestamp. */
+function _buildInvalidExpiryFailure(
+  options: Readonly<{ code: ReadinessFailureCode; contextLabel: string }>,
+): ReadinessFailureResult {
+  return _buildPolicyFailure({
+    code: options.code,
+    message: `Resident ${MAGPIE_MODEL.id} during ${options.contextLabel} has an invalid expiry timestamp.`,
+    fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+  });
+}
+
 /** Validates target expiry against `nowMs` and required minimum lease. */
 function _validateTargetLease(
   options: Readonly<TargetValidationOptions>,
 ): ValidatedLease {
   const { target, nowMs, minRemainingMs, allowIndefinite, leaseCode } = options;
-  if (!Number.isSafeInteger(target.expiresAtMs)) {
-    return _buildPolicyFailure({
+  const hasInvalidIndefinite =
+    target.isIndefiniteLease &&
+    target.expiresAtMs !== READINESS_THRESHOLDS.indefiniteExpiresAtMs;
+  if (!Number.isSafeInteger(target.expiresAtMs) || hasInvalidIndefinite) {
+    return _buildInvalidExpiryFailure({
       code: leaseCode,
-      message: `Resident ${MAGPIE_MODEL.id} during ${options.contextLabel} has an invalid expiry timestamp.`,
-      fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+      contextLabel: options.contextLabel,
     });
   }
-  if (isIndefiniteLease(target.expiresAtMs)) {
+  if (target.isIndefiniteLease) {
     return allowIndefinite
       ? { ok: true, isIndefinite: true, remainingMs: undefined }
       : _buildPolicyFailure({
@@ -693,10 +738,9 @@ function _validateTargetLease(
   }
   const remainingMs = target.expiresAtMs - nowMs;
   if (!Number.isSafeInteger(remainingMs)) {
-    return _buildPolicyFailure({
+    return _buildInvalidExpiryFailure({
       code: leaseCode,
-      message: `Resident ${MAGPIE_MODEL.id} during ${options.contextLabel} has an invalid expiry timestamp.`,
-      fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+      contextLabel: options.contextLabel,
     });
   }
   if (remainingMs <= 0) {
@@ -770,6 +814,12 @@ function _validateFinalProofEnvelope(
 function _proveResidentsSnapshot(
   options: Readonly<ProveResidentsOptions>,
 ): ReadinessResult {
+  if (!options.acquired && options.finalResidents.target !== undefined) {
+    _recordShortenedLeaseIfObserved({
+      context: options.context,
+      target: options.finalResidents.target,
+    });
+  }
   const envelope = _validateFinalProofEnvelope(options);
   if (!envelope.ok) {
     return envelope;
@@ -786,25 +836,22 @@ function _proveResidentsSnapshot(
   if (!validated.ok) {
     return validated;
   }
-  const observedTargets = options.acquired
-    ? options.priorTargets
-    : [...options.priorTargets, envelope.target];
   return _finalizeVerifiedSnapshot({
     context: options.context,
     target: envelope.target,
     checkedAtMs: options.nowMs,
     residents: options.finalResidents,
     acquired: options.acquired,
-    observedTargets,
   });
 }
 
 /** Runs `acquire` and proves residency from a fresh `GET /api/ps` snapshot. */
-async function _acquireAndProve(options: {
-  context: Readonly<ReadinessContext>;
-  expectedForeign: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
-  priorTargets: ReadonlyArray<Readonly<ResidentTargetObservation>>;
-}): Promise<ReadinessResult> {
+async function _acquireAndProve(
+  options: Readonly<{
+    context: ReadinessContext;
+    expectedForeign: ReadonlyArray<Readonly<ForeignResidentIdentity>>;
+  }>,
+): Promise<ReadinessResult> {
   const { dependencies, signal } = options.context;
   _throwIfAborted(signal);
   const acquireResult = await dependencies.ollama.acquire(signal);
@@ -837,15 +884,16 @@ async function _acquireAndProve(options: {
     acquired: true,
     failureCode: "post-acquire-proof-failed",
     contextLabel: "post-acquire proof",
-    priorTargets: options.priorTargets,
   });
 }
 
 /** Verifies the second empty resident list and memory check before load. */
-async function _recheckColdAdmission(options: {
-  context: Readonly<ReadinessContext>;
-  requiredBytes: number;
-}): Promise<ReadinessFailureResult | undefined> {
+async function _recheckColdAdmission(
+  options: Readonly<{
+    context: Readonly<ReadinessContext>;
+    requiredBytes: number;
+  }>,
+): Promise<ReadinessFailureResult | undefined> {
   const { dependencies, signal } = options.context;
   const recheckResult = await _readValidatedResidents({ dependencies, signal });
   if (!recheckResult.ok) {
@@ -871,7 +919,7 @@ async function _recheckColdAdmission(options: {
 
 /** Admits and executes a cold load during `launch` after double checks. */
 async function _admitColdLoad(
-  context: Readonly<ReadinessContext>,
+  context: ReadinessContext,
 ): Promise<ReadinessResult> {
   const requiredResult = _computeRequiredMemorySafe(context.installedBytes);
   if (!requiredResult.ok) {
@@ -900,15 +948,16 @@ async function _admitColdLoad(
   return await _acquireAndProve({
     context,
     expectedForeign: [],
-    priorTargets: [],
   });
 }
 
 /** Handles an absent target according to phase and foreign residency. */
-async function _handleAbsentTarget(options: {
-  context: Readonly<ReadinessContext>;
-  initialResidents: Readonly<ResidentsObservation>;
-}): Promise<ReadinessResult> {
+async function _handleAbsentTarget(
+  options: Readonly<{
+    context: ReadinessContext;
+    initialResidents: Readonly<ResidentsObservation>;
+  }>,
+): Promise<ReadinessResult> {
   if (options.context.phase !== "launch") {
     return _buildPolicyFailure({
       code: "absent-during-session",
@@ -927,12 +976,13 @@ async function _handleAbsentTarget(options: {
 }
 
 /** Verifies fresh PS without acquiring for a long-lived or indefinite lease. */
-async function _verifyWarmWithoutAcquire(options: {
-  context: Readonly<ReadinessContext>;
-  initialResidents: Readonly<ResidentsObservation>;
-  initialTarget: Readonly<ResidentTargetObservation>;
-}): Promise<ReadinessResult> {
-  const { context, initialResidents, initialTarget } = options;
+async function _verifyWarmWithoutAcquire(
+  options: Readonly<{
+    context: ReadinessContext;
+    initialResidents: Readonly<ResidentsObservation>;
+  }>,
+): Promise<ReadinessResult> {
+  const { context, initialResidents } = options;
   const finalState = await _readResidentsWithClock({
     dependencies: context.dependencies,
     signal: context.signal,
@@ -950,15 +1000,16 @@ async function _verifyWarmWithoutAcquire(options: {
     acquired: false,
     failureCode: "final-proof-failed",
     contextLabel: "warm final proof",
-    priorTargets: [initialTarget],
   });
 }
 
 /** Validates solo presence and health on the pre-renewal recheck snapshot. */
-function _validatePreRenewalRecheck(options: {
-  recheckResidents: Readonly<ResidentsObservation>;
-  recheckNowMs: number;
-}):
+function _validatePreRenewalRecheck(
+  options: Readonly<{
+    recheckResidents: Readonly<ResidentsObservation>;
+    recheckNowMs: number;
+  }>,
+):
   | {
       ok: true;
       target: ResidentTargetObservation;
@@ -998,7 +1049,13 @@ function _validatePreRenewalRecheck(options: {
 async function _continueWarmRenewal(
   options: Readonly<ContinueWarmRenewalOptions>,
 ): Promise<ReadinessResult> {
-  const { context, initialTarget, recheckResidents, recheckNowMs } = options;
+  const { context, recheckResidents, recheckNowMs } = options;
+  if (recheckResidents.target !== undefined) {
+    _recordShortenedLeaseIfObserved({
+      context,
+      target: recheckResidents.target,
+    });
+  }
   const validated = _validatePreRenewalRecheck({
     recheckResidents,
     recheckNowMs,
@@ -1017,13 +1074,11 @@ async function _continueWarmRenewal(
       checkedAtMs: recheckNowMs,
       residents: recheckResidents,
       acquired: false,
-      observedTargets: [initialTarget, target],
     });
   }
   return await _acquireAndProve({
     context,
     expectedForeign: [],
-    priorTargets: [initialTarget, target],
   });
 }
 
@@ -1031,8 +1086,7 @@ async function _continueWarmRenewal(
 async function _renewWarmTarget(
   options: Readonly<RenewWarmTargetOptions>,
 ): Promise<ReadinessResult> {
-  const { context, initialResidents, initialTarget, initialRemainingMs } =
-    options;
+  const { context, initialResidents, initialRemainingMs } = options;
   if (initialResidents.foreignCount > 0) {
     return _buildPolicyFailure({
       code: "unsafe-mixed-renewal",
@@ -1049,19 +1103,21 @@ async function _renewWarmTarget(
   }
   return await _continueWarmRenewal({
     context,
-    initialTarget,
     recheckResidents: recheckState.residents,
     recheckNowMs: recheckState.nowMs,
   });
 }
 
 /** Handles an already-present target resident in place. */
-async function _handlePresentTarget(options: {
-  context: Readonly<ReadinessContext>;
-  initialResidents: Readonly<ResidentsObservation>;
-  target: Readonly<ResidentTargetObservation>;
-}): Promise<ReadinessResult> {
+async function _handlePresentTarget(
+  options: Readonly<{
+    context: ReadinessContext;
+    initialResidents: Readonly<ResidentsObservation>;
+    target: Readonly<ResidentTargetObservation>;
+  }>,
+): Promise<ReadinessResult> {
   const { context, initialResidents, target } = options;
+  _recordShortenedLeaseIfObserved({ context, target });
   const initialNowResult = _readNowMsResult(context.dependencies.now);
   if (!initialNowResult.ok) {
     return initialNowResult;
@@ -1085,22 +1141,22 @@ async function _handlePresentTarget(options: {
     return await _verifyWarmWithoutAcquire({
       context,
       initialResidents,
-      initialTarget: target,
     });
   }
   return await _renewWarmTarget({
     context,
     initialResidents,
-    initialTarget: target,
     initialRemainingMs: initialLease.remainingMs,
   });
 }
 
 /** Runs mandatory `installed`, `configuration`, and `residents` checks. */
-async function _inspectBaseline(options: {
-  dependencies: Readonly<ReadinessDependencies>;
-  signal: AbortSignal | undefined;
-}): Promise<BaselineInspection> {
+async function _inspectBaseline(
+  options: Readonly<{
+    dependencies: Readonly<ReadinessDependencies>;
+    signal: AbortSignal | undefined;
+  }>,
+): Promise<BaselineInspection> {
   const { dependencies, signal } = options;
   _throwIfAborted(signal);
   const installedResult = await dependencies.ollama.installed(signal);
@@ -1159,6 +1215,7 @@ export async function ensureReady(
     previous: options.previous,
     dependencies: options.dependencies,
     installedBytes: baseline.installedBytes,
+    warnings: [],
   };
   if (baseline.residents.target === undefined) {
     return await _handleAbsentTarget({
