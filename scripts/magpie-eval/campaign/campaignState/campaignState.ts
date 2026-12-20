@@ -1,73 +1,32 @@
 import { basename } from "node:path";
-import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
-import type { SaveEvidenceOptions } from "../evidence/evidence.ts";
 import type {
   Attempt,
   ObservedExecutionPhase,
   ReasonCode,
-} from "../evidence/schemas.ts";
-import { isCompleteMeasuredRow } from "../report/bootstrap.ts";
-import { buildReport } from "../report/report.ts";
-import type { Summary } from "../report/report.ts";
-import type { Slot } from "../schedule/schedule.ts";
-import { createBoundaryFaultError } from "../supervisor/cgroup.ts";
-import type { ActiveSlotTeardown, ExecutionState } from "./campaignTypes.ts";
+} from "../../evidence/schemas.ts";
+import { isCompleteMeasuredRow } from "../../report/bootstrap.ts";
+import type { Summary } from "../../report/report.ts";
+import type { Slot } from "../../schedule/schedule.ts";
+import { createBoundaryFaultError } from "../../supervisor/cgroup.ts";
+import type { ActiveSlotTeardown, ExecutionState } from "../campaignTypes.ts";
 import {
   buildFaultAttemptFromReservation,
   extractSafeAttemptFaults,
   getKnownTaskMetadataFromInputs,
-} from "./recovery.ts";
+} from "../recovery.ts";
 import type {
   KnownTaskMetadata,
   ObservedResidencyInfo,
-  PairMarkersFile,
   SlotReservation,
-} from "./recovery.ts";
-
-/** Builds a `PairMarkersFile` payload from current execution state. */
-export function buildPairMarkersFromState(
-  state: Readonly<ExecutionState>,
-): PairMarkersFile {
-  const completedPairs: PairMarkersFile["completedPairs"] = {};
-  state.completedPairGroups.forEach((attemptGroup, pairId) => {
-    const rows = state.completedRowsByPair.get(pairId) ?? [];
-    const ordered = [...rows].sort((left, right) => {
-      return left.slot.arm.localeCompare(right.slot.arm);
-    });
-    completedPairs[pairId] = {
-      attemptGroup,
-      pairSha256: sha256Hex(canonicalizeJson(ordered)),
-    };
-  });
-  return {
-    schemaVersion: 1,
-    runId: state.campaign.runId,
-    completedPairs,
-    invalidGroups: Object.fromEntries(state.invalidGroupsByPair.entries()),
-    ...(state.slotReservations.length > 0
-      ? { slotReservations: [...state.slotReservations] }
-      : {}),
-    ...(state.ownershipRecords.size > 0
-      ? { ownershipRecords: [...state.ownershipRecords.values()] }
-      : {}),
-  };
-}
-
-/** Serializes `pair-markers.json` writes, building snapshots from live state. */
-export function persistPairMarkers(state: ExecutionState): Promise<void> {
-  const runWrite = (): Promise<void> => {
-    if (state.lockReleased) {
-      return Promise.resolve();
-    }
-    return state.writePairMarkers(
-      state.runtimeDir,
-      buildPairMarkersFromState(state),
-    );
-  };
-  const writePromise = state.pairMarkersWriteQueue.then(runWrite, runWrite);
-  state.pairMarkersWriteQueue = writePromise.catch(() => {});
-  return writePromise;
-}
+} from "../recovery.ts";
+import {
+  isExecutionInterrupted,
+  persistEvidenceRecord,
+  persistPairMarkers,
+  publishPartialFaultSummary,
+  recordInvalidGroup,
+  saveOrdinaryEvidence,
+} from "./evidencePersistenceHelpers.ts";
 
 /** Wraps a teardown callback so concurrent or repeat calls share one run. */
 export function memoizeTeardown(
@@ -99,130 +58,6 @@ export function setInFlightPhase(
   if (state.inFlightReservation !== undefined) {
     state.inFlightReservation.lastObservedPhase = phase;
   }
-}
-
-/** Returns true once signal handling, abort, or lock release has begun. */
-export function isExecutionInterrupted(
-  state: Readonly<ExecutionState>,
-): boolean {
-  return (
-    state.signalHandlingStarted ||
-    state.abortController.signal.aborted ||
-    state.lockReleased
-  );
-}
-
-/** Tracks an ordinary evidence write, skipping if interrupted or unlocked. */
-export function saveOrdinaryEvidence(
-  state: ExecutionState,
-  record: Readonly<SaveEvidenceOptions>,
-  onSaved?: () => void,
-): Promise<boolean> {
-  if (isExecutionInterrupted(state)) {
-    return Promise.resolve(false);
-  }
-  let writePromise: Promise<void>;
-  try {
-    writePromise = Promise.resolve(state.saveEvidence(record));
-  } catch (error: unknown) {
-    return Promise.reject(error);
-  }
-  const operation = writePromise.then(() => {
-    onSaved?.();
-    return true;
-  });
-  const tracked = operation.then(
-    () => {},
-    () => {},
-  );
-  state.inFlightEvidenceWrites.add(tracked);
-  const cleanup = (): void => {
-    state.inFlightEvidenceWrites.delete(tracked);
-  };
-  tracked.then(cleanup, cleanup);
-  return operation;
-}
-
-/** Awaits already-admitted ordinary evidence writes until all settle. */
-export async function drainInFlightEvidenceWrites(
-  state: ExecutionState,
-): Promise<void> {
-  const writes = [...state.inFlightEvidenceWrites];
-  if (writes.length === 0) {
-    return;
-  }
-  await Promise.allSettled(writes);
-  if (state.inFlightEvidenceWrites.size > 0) {
-    await drainInFlightEvidenceWrites(state);
-  }
-}
-
-/** Records an attempt group as invalid for `pairId` in ascending order. */
-function _recordInvalidGroup(
-  state: ExecutionState,
-  pairId: string,
-  attemptGroup: number,
-): void {
-  const existing = state.invalidGroupsByPair.get(pairId) ?? [];
-  if (!existing.includes(attemptGroup)) {
-    state.invalidGroupsByPair.set(
-      pairId,
-      [...existing, attemptGroup].sort((left, right) => {
-        return left - right;
-      }),
-    );
-  }
-}
-
-/** Saves an evidence record via signal-settlement or tracked ordinary path. */
-async function _persistEvidenceRecord(options: {
-  state: ExecutionState;
-  record: Readonly<SaveEvidenceOptions>;
-  allowDuringSignal: boolean;
-  onSaved?: () => void;
-}): Promise<boolean> {
-  const { state, record, allowDuringSignal, onSaved } = options;
-  if (allowDuringSignal) {
-    if (state.lockReleased) {
-      return false;
-    }
-    await state.saveEvidence(record);
-    onSaved?.();
-    return true;
-  }
-  return saveOrdinaryEvidence(state, record, onSaved);
-}
-
-/** Builds and persists the partial summary for a halted campaign. */
-async function _publishPartialFaultSummary(
-  state: ExecutionState,
-  allowDuringSignal: boolean,
-): Promise<Summary> {
-  const partial = buildReport({
-    campaign: state.campaign,
-    resources: state.resources,
-    attempts: state.attempts,
-    root: state.repoRoot,
-  });
-  await _persistEvidenceRecord({
-    state,
-    record: { out: state.canonicalOut, kind: "summary", value: partial },
-    allowDuringSignal,
-  });
-  return partial;
-}
-
-/** Records an invalidated attempt group, markers, and partial summary. */
-export async function recordFaultAndHalt(
-  state: ExecutionState,
-  pairId: string,
-  attemptGroup: number,
-  options: Readonly<{ allowDuringSignal?: boolean }> = {},
-): Promise<Summary> {
-  state.halted = true;
-  _recordInvalidGroup(state, pairId, attemptGroup);
-  await persistPairMarkers(state);
-  return _publishPartialFaultSummary(state, options.allowDuringSignal === true);
 }
 
 /** Builds one durable `SlotReservation` payload before dispatch. */
@@ -318,11 +153,14 @@ function _updateReservationStatus(
 
 /** Applies a persisted fault attempt to in-memory state and reservation. */
 function _applyInFlightFaultRow(
-  state: ExecutionState,
-  active: NonNullable<ExecutionState["inFlightReservation"]>,
-  faultRow: Readonly<Attempt>,
-  faultCode: ReasonCode,
+  options: Readonly<{
+    state: ExecutionState;
+    active: NonNullable<ExecutionState["inFlightReservation"]>;
+    faultRow: Readonly<Attempt>;
+    faultCode: ReasonCode;
+  }>,
 ): void {
+  const { state, active, faultRow, faultCode } = options;
   state.halted = true;
   active.settled = true;
   state.attempts.push(faultRow);
@@ -332,11 +170,11 @@ function _applyInFlightFaultRow(
     "faulted",
     faultCode,
   );
-  _recordInvalidGroup(
+  recordInvalidGroup({
     state,
-    active.reservation.pairId,
-    active.reservation.attemptGroup,
-  );
+    pairId: active.reservation.pairId,
+    attemptGroup: active.reservation.attemptGroup,
+  });
 }
 
 /** Atomically settles an in-flight reservation with a sanitized attempt row. */
@@ -350,14 +188,14 @@ export async function settleSlotWithAttempt(
   }
   const complete = isCompleteMeasuredRow(attempt);
   let markerPersist: Promise<void> | undefined;
-  const saved = await saveOrdinaryEvidence(
+  const saved = await saveOrdinaryEvidence({
     state,
-    {
+    record: {
       out: state.canonicalOut,
       kind: "attempt",
       value: attempt,
     },
-    () => {
+    onSaved: () => {
       if (state.inFlightReservation !== undefined) {
         state.inFlightReservation.settled = true;
       }
@@ -370,7 +208,7 @@ export async function settleSlotWithAttempt(
       );
       markerPersist = persistPairMarkers(state);
     },
-  );
+  });
   if (saved && markerPersist !== undefined) {
     await markerPersist;
   }
@@ -378,11 +216,14 @@ export async function settleSlotWithAttempt(
 
 /** Builds the typed fault attempt row for the active in-flight slot. */
 function _buildInFlightFaultAttempt(
-  state: Readonly<ExecutionState>,
-  active: Readonly<NonNullable<ExecutionState["inFlightReservation"]>>,
-  faultCode: ReasonCode,
-  additionalFaultCodes?: readonly ReasonCode[],
+  options: Readonly<{
+    state: Readonly<ExecutionState>;
+    active: Readonly<NonNullable<ExecutionState["inFlightReservation"]>>;
+    faultCode: ReasonCode;
+    additionalFaultCodes?: readonly ReasonCode[];
+  }>,
 ): Attempt {
+  const { state, active, faultCode, additionalFaultCodes } = options;
   return buildFaultAttemptFromReservation({
     campaignId: state.campaign.runId,
     slot: active.slot,
@@ -396,13 +237,24 @@ function _buildInFlightFaultAttempt(
   });
 }
 
-/** Atomically settles an unfinished in-flight reservation as a typed fault. */
+/**
+ * Atomically settles an unfinished in-flight slot reservation as a typed fault
+ * attempt, updates `pair-markers.json`, and publishes a partial summary.
+ * Called by `slotDispatch` on dispatch errors and `campaignTeardown` on signal
+ * interruption.
+ *
+ * @param options Execution state, fault reason codes, and signal-path flag.
+ * @returns Published partial `Summary`, or `undefined` if already settled.
+ */
 export async function settleInFlightAsFault(
-  state: ExecutionState,
-  faultCode: ReasonCode,
-  additionalFaultCodes?: readonly ReasonCode[],
-  options: Readonly<{ allowDuringSignal?: boolean }> = {},
+  options: Readonly<{
+    state: ExecutionState;
+    faultCode: ReasonCode;
+    additionalFaultCodes?: readonly ReasonCode[];
+    allowDuringSignal?: boolean;
+  }>,
 ): Promise<Summary | undefined> {
+  const { state, faultCode, additionalFaultCodes } = options;
   const active = state.inFlightReservation;
   const allowDuringSignal = options.allowDuringSignal === true;
   if (active === undefined || active.settled || state.lockReleased) {
@@ -411,19 +263,19 @@ export async function settleInFlightAsFault(
   if (!allowDuringSignal && isExecutionInterrupted(state)) {
     return undefined;
   }
-  const faultRow = _buildInFlightFaultAttempt(
+  const faultRow = _buildInFlightFaultAttempt({
     state,
     active,
     faultCode,
     additionalFaultCodes,
-  );
+  });
   let markerPersist: Promise<void> | undefined;
-  const saved = await _persistEvidenceRecord({
+  const saved = await persistEvidenceRecord({
     state,
     record: { out: state.canonicalOut, kind: "attempt", value: faultRow },
     allowDuringSignal,
     onSaved: () => {
-      _applyInFlightFaultRow(state, active, faultRow, faultCode);
+      _applyInFlightFaultRow({ state, active, faultRow, faultCode });
       if (!allowDuringSignal) {
         markerPersist = persistPairMarkers(state);
       }
@@ -433,7 +285,7 @@ export async function settleInFlightAsFault(
     return undefined;
   }
   await (markerPersist ?? persistPairMarkers(state));
-  return _publishPartialFaultSummary(state, allowDuringSignal);
+  return publishPartialFaultSummary({ state, allowDuringSignal });
 }
 
 /** Records active scratch ownership in memory and returns its record ID. */

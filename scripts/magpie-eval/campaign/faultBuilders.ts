@@ -48,7 +48,7 @@ function _buildUnsettledFaultExecution(
   const reason = isInterrupted
     ? ("process_killed" as const)
     : ("unobserved" as const);
-  const unk = { status: "unknown" as const, reason };
+  const unknownOutcome = { status: "unknown" as const, reason };
   const isObservedPreLaunch =
     !isInterrupted &&
     (lastObservedPhase === "pre_launch" ||
@@ -56,27 +56,27 @@ function _buildUnsettledFaultExecution(
   return {
     exitCode: null,
     signal: null,
-    supervisorTimeout: isObservedPreLaunch ? false : unk,
-    nativeTimeout: isObservedPreLaunch ? false : unk,
+    supervisorTimeout: isObservedPreLaunch ? false : unknownOutcome,
+    nativeTimeout: isObservedPreLaunch ? false : unknownOutcome,
     terminalReason: isObservedPreLaunch ? "launch_error" : "unknown",
     lastObservedPhase,
-    turns: unk,
-    requestedCalls: unk,
-    callStarts: unk,
-    callFailures: unk,
-    errors: unk,
-    guardEvents: unk,
-    editEvents: unk,
-    compactionEvents: unk,
-    requests: unk,
-    firstPromptTokens: unk,
-    inputTokens: unk,
-    cacheReadTokens: unk,
-    cacheWriteTokens: unk,
-    outputTokens: unk,
-    interruptedRequests: unk,
-    drainedRequests: unk,
-    deliveredBytes: unk,
+    turns: unknownOutcome,
+    requestedCalls: unknownOutcome,
+    callStarts: unknownOutcome,
+    callFailures: unknownOutcome,
+    errors: unknownOutcome,
+    guardEvents: unknownOutcome,
+    editEvents: unknownOutcome,
+    compactionEvents: unknownOutcome,
+    requests: unknownOutcome,
+    firstPromptTokens: unknownOutcome,
+    inputTokens: unknownOutcome,
+    cacheReadTokens: unknownOutcome,
+    cacheWriteTokens: unknownOutcome,
+    outputTokens: unknownOutcome,
+    interruptedRequests: unknownOutcome,
+    drainedRequests: unknownOutcome,
+    deliveredBytes: unknownOutcome,
     counterSource: "none",
     coverage: "missing",
   };

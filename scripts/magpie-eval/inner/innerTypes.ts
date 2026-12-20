@@ -116,7 +116,7 @@ export type BuildSmevalsToolEnvOptions = {
   graderContainersFile?: string;
   graderStagingDirsFile?: string;
   graderStagingRoot?: string;
-  dockerMountTempRootOptions?: Readonly<ResolveDockerMountTempRootOptions>;
+  dockerMountTempRootOptions?: ResolveDockerMountTempRootOptions;
   stagedNode?: string;
 };
 

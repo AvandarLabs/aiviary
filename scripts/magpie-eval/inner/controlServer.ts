@@ -27,7 +27,7 @@ import type {
   ControlServerState,
   RunInnerRunnerOptions,
 } from "./innerTypes.ts";
-import { assertFreshRunDirInNamespace } from "./smevalsCli.ts";
+import { assertFreshRunDirInNamespace } from "./smevalsCli/smevalsCli.ts";
 
 /** Sends one JSON control payload over a Unix socket and reads the reply. */
 function _callParentControlSocket(

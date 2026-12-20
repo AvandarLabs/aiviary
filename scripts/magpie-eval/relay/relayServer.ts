@@ -5,7 +5,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { isAbsolute } from "node:path";
 import { getErrorCode } from "../shared/fsNoFollow.ts";
-import { handleChatRequest } from "./chatStream.ts";
+import { handleChatRequest } from "./chatStream/chatStream.ts";
 import {
   assertSafeRequestHeaders,
   RELAY_AUTH_TOKEN_HEADER,
@@ -197,19 +197,19 @@ function _cutRelayDelivery(
 ): void {
   const alreadyCut = state.deliveryCut;
   state.deliveryCut = true;
-  const activeSocket = state.activeChat?.responseSocket ?? null;
+  const activeSocket = state.activeChat?.responseSocket;
   if (!alreadyCut) {
     state.activeChat?.onCut();
   }
   const waiter = state.pendingPostDoneWaiter;
   state.pendingPostDoneWaiter = undefined;
-  const waiterSocket = waiter?.response.socket ?? null;
+  const waiterSocket = waiter?.response.socket ?? undefined;
   const preservedSocket =
     options.forceDestroyWaiter !== true &&
-    waiterSocket !== null &&
+    waiterSocket !== undefined &&
     waiterSocket !== activeSocket
       ? waiterSocket
-      : null;
+      : undefined;
   if (waiter !== undefined) {
     waiter.onCut();
   }

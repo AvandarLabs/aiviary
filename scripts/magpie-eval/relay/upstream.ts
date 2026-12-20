@@ -2,6 +2,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIP } from "node:net";
+import type { Readable } from "node:stream";
 import { z } from "zod";
 import { BARE_PI_LOCKED_MODEL } from "../barePi/barePi.ts";
 import { isRecord } from "../shared/fsNoFollow.ts";
@@ -9,6 +10,7 @@ import type {
   LocalLookupFn,
   PinnedLocalUpstream,
   RelayState,
+  RelayWritableResponse,
 } from "./relayTypes.ts";
 import { parseStrictUniqueJson } from "./strictJson.ts";
 
@@ -149,7 +151,7 @@ export async function getLocalUpstreamFromUrl(
 
 /** Writes a minimal JSON error response without leaking upstream details. */
 export function sendJsonError(
-  response: ServerResponse,
+  response: RelayWritableResponse,
   statusCode: number,
   code: string,
 ): void {
@@ -171,7 +173,7 @@ export function sendJsonError(
 
 /** Reads an incoming HTTP request body up to `maxBytes` without re-encoding. */
 export function readBoundedRequestBody(
-  request: IncomingMessage,
+  request: Readable,
   maxBytes: number,
 ): Promise<Buffer> {
   return new Promise((resolvePromise, reject) => {

@@ -2,11 +2,11 @@
 import { runInnerChecker } from "../../../../scripts/magpie-eval/innerGrade/innerGrade.ts";
 
 const abortController = new AbortController();
-const onTerminateSignal = () => {
+function _onTerminateSignal() {
   abortController.abort();
-};
-process.once("SIGTERM", onTerminateSignal);
-process.once("SIGINT", onTerminateSignal);
+}
+process.once("SIGTERM", _onTerminateSignal);
+process.once("SIGINT", _onTerminateSignal);
 
 try {
   const result = await runInnerChecker({
@@ -29,6 +29,6 @@ try {
   process.stdout.write(`${JSON.stringify(result.payload)}\n`);
   process.exitCode = result.exitCode;
 } finally {
-  process.off("SIGTERM", onTerminateSignal);
-  process.off("SIGINT", onTerminateSignal);
+  process.off("SIGTERM", _onTerminateSignal);
+  process.off("SIGINT", _onTerminateSignal);
 }

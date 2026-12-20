@@ -1,18 +1,18 @@
 import { execFile } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
-import { spawnArmControlChild } from "../../calibration/l2ControlProcess.ts";
-import { spawnNativeProcess } from "../../inner/smevalsCli.ts";
+import { spawnArmControlChild } from "../../calibration/l2ControlProcess/l2ControlProcess.ts";
+import { spawnNativeProcess } from "../../inner/smevalsCli/nativeProcessRunnerHelpers.ts";
 import { getErrorCode } from "../fsNoFollow.ts";
 import {
   ensureProcessGroupExited,
   isProcessGroupAlive,
-} from "../processGroup.ts";
+} from "./processGroupUtils.ts";
+import type { ProcessGroupChild } from "./processGroupUtils.ts";
 
 /** Probes a specific PID directly with POSIX signal 0 (not `-pid`). */
 function _isPidAlive(pid: number): boolean {
@@ -27,11 +27,11 @@ function _isPidAlive(pid: number): boolean {
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const PROCESS_GROUP_HREF = pathToFileURL(
-  resolve(THIS_DIR, "..", "processGroup.ts"),
+  resolve(THIS_DIR, "processGroupUtils.ts"),
 ).href;
 const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..", "..");
 
-describe("processGroup termination, timer liveness, and failure propagation", () => {
+describe("processGroupUtils termination, timer liveness, and failure propagation", () => {
   it("keeps cleanup poll timer referenced across top-level await until KILL confirms exit (I6, N3)", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "pg-tla-"));
     const childPidFile = join(tempRoot, "grandchild.pid");
@@ -80,7 +80,7 @@ describe("processGroup termination, timer liveness, and failure propagation", ()
         "  detached: true,",
         "});",
         'await new Promise((resolveClose) => { leader.once("close", resolveClose); });',
-        "const exited = await ensureProcessGroupExited(leader, { graceMs: 80, killConfirmMs: 500 });",
+        "const exited = await ensureProcessGroupExited({ child: leader, graceMs: 80, killConfirmMs: 500 });",
         'process.stdout.write(JSON.stringify({ exited, leaderPid: leader.pid }) + "\\n");',
       ].join("\n"),
     );
@@ -109,19 +109,19 @@ describe("processGroup termination, timer liveness, and failure propagation", ()
   }, 15_000);
 
   it("reserves a dedicated post-KILL confirmation window even when graceMs equals timeoutMs (I7)", async () => {
-    const fakeChild = {
+    const fakeChild: ProcessGroupChild = {
       pid: 999_991,
       kill: () => {
         return true;
       },
-    } as unknown as ChildProcess;
+    };
     let killSentAt: number | undefined;
     const realKill = process.kill.bind(process);
     const killSpy = vi
       .spyOn(process, "kill")
       .mockImplementation((pid: number, signal?: string | number) => {
         if (pid !== -999_991) {
-          return realKill(pid, signal as never);
+          return realKill(pid, signal);
         }
         if (signal === "SIGKILL") {
           killSentAt = Date.now();
@@ -142,7 +142,8 @@ describe("processGroup termination, timer liveness, and failure propagation", ()
         return true;
       });
     try {
-      const exited = await ensureProcessGroupExited(fakeChild, {
+      const exited = await ensureProcessGroupExited({
+        child: fakeChild,
         graceMs: 120,
         timeoutMs: 120,
       });
@@ -162,7 +163,7 @@ describe("processGroup termination, timer liveness, and failure propagation", ()
         if (pid < 0) {
           return true;
         }
-        return realKill(pid, signal as never);
+        return realKill(pid, signal);
       });
     try {
       await expect(

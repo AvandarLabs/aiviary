@@ -1,10 +1,8 @@
 import { EVAL_NODE_PATH } from "../barePi/barePi.ts";
 import type { Grade } from "../evidence/schemas.ts";
 import { loadFixture } from "../fixtures/fixtures.ts";
-import {
-  assertSafeDockerBindPath,
-  runInOfflineDockerGrader,
-} from "./dockerGrader.ts";
+import { runInOfflineDockerGrader } from "./dockerGrader/dockerGrader.ts";
+import { assertSafeDockerBindPath } from "./dockerGrader/gradingResourceTrackingHelpers.ts";
 import {
   CHECKER_ENV_SCHEMA,
   DEFAULT_GRADING_CEILING_MS,
@@ -27,9 +25,9 @@ import { assertAbsoluteCanonicalDir } from "./treeInspect.ts";
 
 export {
   appendBoundedStreamChunk,
-  buildGradingContainerArgv,
   finalizeBoundedStream,
-} from "./dockerGrader.ts";
+} from "./dockerGrader/boundedUtf8StreamHelpers.ts";
+export { buildGradingContainerArgv } from "./dockerGrader/dockerGrader.ts";
 export {
   DEFAULT_GRADING_CEILING_MS,
   MAX_GRADING_STREAM_BYTES,
@@ -58,7 +56,9 @@ export {
   inspectLocalDirectoryTree,
 } from "./treeInspect.ts";
 
-/** Validates optional host bind paths (`nodeBinDirHost`, `stagingMountRoot`). */
+/**
+ * Validates optional host bind paths (`nodeBinDirHost`, `stagingMountRoot`).
+ */
 async function _validateOptionalHostBindPaths(
   options: Readonly<GradeFixtureOptions>,
 ): Promise<string | undefined> {

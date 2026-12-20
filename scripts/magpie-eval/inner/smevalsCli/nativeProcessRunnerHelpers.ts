@@ -1,209 +1,45 @@
 import { spawn } from "node:child_process";
-import { isAbsolute, join, relative, sep } from "node:path";
-import { INNER_EVAL_NAME } from "../fixtures/fixtures.ts";
 import {
   ensureRecordedGradingContainersRemoved,
   ensureRecordedGradingStagingDirsRemoved,
-} from "../innerGrade/dockerGrader.ts";
-import { SNAPSHOT_DIR_NAME } from "../innerGrade/innerGrade.ts";
-import {
-  assertCanonicalDirectory,
-  pathExistsNoFollow,
-} from "../shared/fsNoFollow.ts";
+} from "../../innerGrade/dockerGrader/gradingResourceTrackingHelpers.ts";
 import {
   ensureProcessGroupExited,
   signalProcessGroup,
-} from "../shared/processGroup.ts";
+} from "../../shared/processGroupUtils/processGroupUtils.ts";
 import {
-  buildDefaultHostToolPath,
-  getDockerHostFromEnv,
-  getUvPythonInstallDirFromEnv,
-  resolveCanonicalDockerMountTempRoot,
-} from "../supervisor/docker.ts";
-import {
-  CONTROL_RUNS_ENV,
-  CONTROL_SOCKET_ENV,
-  CONTROL_TOKEN_ENV,
   DEFAULT_CLI_TIMEOUT_MS,
-  DEFAULT_GRADER_NAME,
   GRADER_CONTAINERS_FILE_ENV,
-  GRADER_IMAGE_ENV,
   GRADER_STAGING_DIRS_FILE_ENV,
   GRADER_STAGING_ROOT_ENV,
-  SMEVALS_PIN,
-  STAGED_NODE_ENV,
-} from "./innerTypes.ts";
+} from "../innerTypes.ts";
 import type {
-  BuildSmevalsRunArgvOptions,
-  BuildSmevalsToolEnvOptions,
   NativeProcessInvocation,
   NativeProcessResult,
   NativeProcessRunner,
-} from "./innerTypes.ts";
+} from "../innerTypes.ts";
 
 const ABORT_KILL_GRACE_MS = 2_000 as const;
 
-/** Asserts `dirPath` is an existing absolute canonical non-symlink dir. */
-export async function assertAbsoluteCanonicalDir(
-  dirPath: string,
-  label: string,
-): Promise<string> {
-  if (dirPath === "" || dirPath.includes("\0") || !isAbsolute(dirPath)) {
-    throw new Error(`${label} must be a non-empty absolute path.`);
-  }
-  if (dirPath.split(/[/\\]/).includes("..")) {
-    throw new Error(`${label} must not contain traversal segments.`);
-  }
-  return assertCanonicalDirectory(dirPath, label);
-}
+type FinalizeNativeChildExitOptions = {
+  child: ReturnType<typeof spawn>;
+  invocation: Readonly<NativeProcessInvocation>;
+  forceImmediateKill: boolean;
+  onConfirmed: () => void;
+  primaryError?: Error;
+  reject: (reason: unknown) => void;
+};
 
-/** Asserts `runDir` lies in `<runs>/magpie-m2-inner` with no prior state. */
-export async function assertFreshRunDirInNamespace(
-  runDir: string,
-  runsDir: string,
-): Promise<string> {
-  const canonicalRuns = await assertAbsoluteCanonicalDir(
-    runsDir,
-    "runs directory",
-  );
-  const canonicalRun = await assertAbsoluteCanonicalDir(
-    runDir,
-    "SMEVALS_RUN_DIR",
-  );
-  const expectedRoot = join(canonicalRuns, INNER_EVAL_NAME);
-  const relativePath = relative(expectedRoot, canonicalRun);
-  if (
-    relativePath === "" ||
-    relativePath === ".." ||
-    relativePath.startsWith(`..${sep}`) ||
-    isAbsolute(relativePath)
-  ) {
-    throw new Error("SMEVALS_RUN_DIR escapes the magpie-m2-inner namespace.");
-  }
-  const [hasRunYaml, hasGrades, hasSnapshot] = await Promise.all([
-    pathExistsNoFollow(join(canonicalRun, "run.yaml")),
-    pathExistsNoFollow(join(canonicalRun, "grades")),
-    pathExistsNoFollow(join(canonicalRun, SNAPSHOT_DIR_NAME)),
-  ]);
-  if (hasRunYaml || hasGrades || hasSnapshot) {
-    throw new Error("SMEVALS_RUN_DIR must be a fresh empty run directory.");
-  }
-  return canonicalRun;
-}
+type NativeChildSettlementOptions = {
+  child: ReturnType<typeof spawn>;
+  invocation: Readonly<NativeProcessInvocation>;
+  capture: Readonly<{ getOutput: () => { stdout: string; stderr: string } }>;
+  cleanupTimers: () => void;
+  resolvePromise: (result: NativeProcessResult) => void;
+  reject: (reason: unknown) => void;
+};
 
-/**
- * Builds validated argv matching `uvx --offline smevals@0.2.0 run`.
- *
- * @param options Eval directory, arm config, task ID, and runs directory.
- * @returns Direct argv array passed to `uvx`.
- */
-export function buildSmevalsRunArgv(
-  options: Readonly<BuildSmevalsRunArgvOptions>,
-): string[] {
-  return [
-    "--offline",
-    SMEVALS_PIN,
-    "run",
-    options.evalDir,
-    "-c",
-    options.arm,
-    "-t",
-    options.task,
-    "-g",
-    DEFAULT_GRADER_NAME,
-    "--runs-dir",
-    options.runsDir,
-  ];
-}
-
-/**
- * Builds validated argv matching `uvx --offline smevals@0.2.0 grade` (never
- * `--regrade`).
- *
- * @param options Eval directory and runs directory.
- * @returns Direct argv array passed to `uvx`.
- */
-export function buildSmevalsGradeArgv(
-  options: Readonly<{ evalDir: string; runsDir: string }>,
-): string[] {
-  return [
-    "--offline",
-    SMEVALS_PIN,
-    "grade",
-    options.evalDir,
-    "-g",
-    DEFAULT_GRADER_NAME,
-    "--runs-dir",
-    options.runsDir,
-  ];
-}
-
-/**
- * Builds validated argv matching `uvx --offline smevals@0.2.0 report`.
- *
- * @param options Eval directory and runs directory.
- * @returns Direct argv array passed to `uvx`.
- */
-export function buildSmevalsReportArgv(
-  options: Readonly<{ evalDir: string; runsDir: string }>,
-): string[] {
-  return [
-    "--offline",
-    SMEVALS_PIN,
-    "report",
-    options.evalDir,
-    "--runs-dir",
-    options.runsDir,
-  ];
-}
-
-/**
- * Builds a sterile offline tooling environment for `uvx --offline
- * smevals@0.2.0` with an empty HOME, offline uv cache, controlled PATH, and
- * zero credentials.
- *
- * @param options Empty HOME, offline uv cache, optional PATH/control channel.
- * @returns Clean environment record.
- */
-export function buildSmevalsToolEnv(
-  options: Readonly<BuildSmevalsToolEnvOptions>,
-): Record<string, string> {
-  const env: Record<string, string> = {
-    HOME: options.emptyHome,
-    UV_OFFLINE: "1",
-    UV_NO_CONFIG: "1",
-    UV_PYTHON_DOWNLOADS: "never",
-    UV_CACHE_DIR: options.uvCacheDir,
-    PATH: options.path ?? buildDefaultHostToolPath(),
-    TZ: "UTC",
-    LANG: "C.UTF-8",
-    LC_ALL: "C.UTF-8",
-    TERM: "dumb",
-    NO_COLOR: "1",
-  };
-  const graderStagingRoot =
-    options.graderStagingRoot ??
-    resolveCanonicalDockerMountTempRoot(options.dockerMountTempRootOptions);
-  const optionalPairs: ReadonlyArray<readonly [string, string | undefined]> = [
-    ["DOCKER_HOST", options.dockerHost],
-    ["UV_PYTHON_INSTALL_DIR", options.uvPythonInstallDir],
-    ["UV_TOOL_DIR", options.uvToolDir],
-    [CONTROL_SOCKET_ENV, options.controlSocket],
-    [CONTROL_TOKEN_ENV, options.controlToken],
-    [CONTROL_RUNS_ENV, options.runsDir],
-    [GRADER_IMAGE_ENV, options.graderImageDigest],
-    [GRADER_CONTAINERS_FILE_ENV, options.graderContainersFile],
-    [GRADER_STAGING_DIRS_FILE_ENV, options.graderStagingDirsFile],
-    [GRADER_STAGING_ROOT_ENV, graderStagingRoot],
-    [STAGED_NODE_ENV, options.stagedNode],
-  ];
-  optionalPairs.forEach(([key, value]) => {
-    if (value !== undefined) {
-      env[key] = value;
-    }
-  });
-  return env;
-}
+const CONFIRMED_CLEANUP_PRIMARY_ERRORS = new WeakSet<object>();
 
 /** Wires timeout and `AbortSignal` termination timers onto a native child. */
 function _bindNativeChildTimers(
@@ -212,15 +48,15 @@ function _bindNativeChildTimers(
 ): () => void {
   let abortKillTimer: NodeJS.Timeout | undefined;
   const onAbort = (): void => {
-    signalProcessGroup(child, "SIGTERM");
+    signalProcessGroup({ child, signalName: "SIGTERM" });
     abortKillTimer = setTimeout(() => {
-      signalProcessGroup(child, "SIGKILL");
+      signalProcessGroup({ child, signalName: "SIGKILL" });
     }, ABORT_KILL_GRACE_MS);
     abortKillTimer.unref();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   const timer = setTimeout(() => {
-    signalProcessGroup(child, "SIGKILL");
+    signalProcessGroup({ child, signalName: "SIGKILL" });
   }, DEFAULT_CLI_TIMEOUT_MS);
   timer.unref();
   return () => {
@@ -240,16 +76,17 @@ async function _verifyRecordedGradingResources(
   const containersRemoved =
     containersFile === undefined
       ? true
-      : await ensureRecordedGradingContainersRemoved(
+      : await ensureRecordedGradingContainersRemoved({
           containersFile,
-          invocation.env,
-        );
+          env: invocation.env,
+        });
   const stagingDirsFile = invocation.env[GRADER_STAGING_DIRS_FILE_ENV];
   const stagingMountRoot = invocation.env[GRADER_STAGING_ROOT_ENV];
   const stagingDirsRemoved =
     stagingDirsFile === undefined || !containersRemoved
       ? containersRemoved
-      : await ensureRecordedGradingStagingDirsRemoved(stagingDirsFile, {
+      : await ensureRecordedGradingStagingDirsRemoved({
+          stagingDirsFile,
           stagingMountRoot,
         });
   return { containersRemoved, stagingDirsRemoved };
@@ -280,7 +117,8 @@ async function _confirmNativeCleanup(
   invocation: Readonly<NativeProcessInvocation>,
   forceImmediateKill: boolean,
 ): Promise<void> {
-  const groupExited = await ensureProcessGroupExited(child, {
+  const groupExited = await ensureProcessGroupExited({
+    child,
     forceImmediateKill,
     graceMs: invocation.cleanupGraceMs ?? ABORT_KILL_GRACE_MS,
     killConfirmMs: invocation.cleanupKillConfirmMs,
@@ -332,8 +170,6 @@ function _captureNativeOutput(child: ReturnType<typeof spawn>): {
   };
 }
 
-const CONFIRMED_CLEANUP_PRIMARY_ERRORS = new WeakSet<object>();
-
 /** Marks a primary spawn error whose process/resource cleanup succeeded. */
 function _markConfirmedCleanupPrimaryError(error: unknown): void {
   if (typeof error === "object" && error !== null) {
@@ -341,16 +177,9 @@ function _markConfirmedCleanupPrimaryError(error: unknown): void {
   }
 }
 
-/** Returns true iff `error` is a primary spawn error with confirmed cleanup. */
-function _isConfirmedCleanupPrimaryError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    CONFIRMED_CLEANUP_PRIMARY_ERRORS.has(error)
-  );
-}
-
-/** Invokes `runner`, converting any synchronous throw into a rejected promise. */
+/**
+ * Invokes `runner`, converting any synchronous throw into a rejected promise.
+ */
 function _invokeNativeRunner(
   runner: NativeProcessRunner,
   invocation: Readonly<NativeProcessInvocation>,
@@ -363,14 +192,9 @@ function _invokeNativeRunner(
 }
 
 /** Confirms cleanup after child error/close and settles the run promise. */
-function _finalizeNativeChildExit(options: {
-  child: ReturnType<typeof spawn>;
-  invocation: Readonly<NativeProcessInvocation>;
-  forceImmediateKill: boolean;
-  onConfirmed: () => void;
-  primaryError?: Error;
-  reject: (reason: unknown) => void;
-}): void {
+function _finalizeNativeChildExit(
+  options: Readonly<FinalizeNativeChildExitOptions>,
+): void {
   void _confirmNativeCleanup(
     options.child,
     options.invocation,
@@ -384,15 +208,6 @@ function _finalizeNativeChildExit(options: {
     },
   );
 }
-
-type NativeChildSettlementOptions = {
-  child: ReturnType<typeof spawn>;
-  invocation: Readonly<NativeProcessInvocation>;
-  capture: Readonly<{ getOutput: () => { stdout: string; stderr: string } }>;
-  cleanupTimers: () => void;
-  resolvePromise: (result: NativeProcessResult) => void;
-  reject: (reason: unknown) => void;
-};
 
 /** Wires `error` and `close` cleanup confirmation handlers onto `child`. */
 function _attachNativeChildSettlement(
@@ -460,7 +275,14 @@ function _finalizeNoChildSpawnError(
     );
 }
 
-/** Default native process runner spawning `uvx` directly without a shell. */
+/**
+ * Default native process runner spawning `uvx` directly without a shell and
+ * confirming process-group and grading-resource cleanup before settling.
+ * Used by `inner`, `smevalsRecovery`, and resilience tests.
+ *
+ * @param invocation Command, argv, cwd, env, and optional abort/cleanup timing.
+ * @returns Captured exit code, stdout, and stderr once cleanup is confirmed.
+ */
 export function spawnNativeProcess(
   invocation: Readonly<NativeProcessInvocation>,
 ): Promise<NativeProcessResult> {
@@ -491,7 +313,14 @@ export function spawnNativeProcess(
   });
 }
 
-/** Runs one native process with teardown registration before side effects. */
+/**
+ * Runs one native process with teardown registration before side effects so
+ * campaign teardown awaits settled cleanup confirmation. Used by `inner` and
+ * `smevalsRecovery`.
+ *
+ * @param options Native runner, invocation, abort label, and teardown callback.
+ * @returns Settled native process result.
+ */
 export async function runTrackedNativeProcess(options: {
   runner: NativeProcessRunner;
   invocation: Readonly<NativeProcessInvocation>;
@@ -516,55 +345,15 @@ export async function runTrackedNativeProcess(options: {
   processSettled = runPromise.then(
     () => {},
     (error: unknown) => {
-      if (!_isConfirmedCleanupPrimaryError(error)) {
+      if (
+        typeof error !== "object" ||
+        error === null ||
+        !CONFIRMED_CLEANUP_PRIMARY_ERRORS.has(error)
+      ) {
         cleanupError = error;
         hasCleanupError = true;
       }
     },
   );
   return runPromise;
-}
-
-/** Gets optional host `DOCKER_HOST` for inner offline `smevals` runs. */
-function _getInnerDockerHost(
-  options: Readonly<{ dockerHost?: string; runProcess?: NativeProcessRunner }>,
-): Promise<string | undefined> {
-  if (options.dockerHost !== undefined) {
-    return getDockerHostFromEnv({ explicit: options.dockerHost });
-  }
-  return options.runProcess === undefined
-    ? getDockerHostFromEnv()
-    : Promise.resolve(undefined);
-}
-
-/** Gets optional `UV_PYTHON_INSTALL_DIR` for offline `uvx smevals`. */
-function _getInnerUvPythonInstallDir(
-  options: Readonly<{
-    uvPythonInstallDir?: string;
-    runProcess?: NativeProcessRunner;
-  }>,
-): Promise<string | undefined> {
-  if (options.uvPythonInstallDir !== undefined) {
-    return getUvPythonInstallDirFromEnv({
-      explicit: options.uvPythonInstallDir,
-    });
-  }
-  return options.runProcess === undefined
-    ? getUvPythonInstallDirFromEnv()
-    : Promise.resolve(undefined);
-}
-
-/** Resolves optional `dockerHost` and `uvPythonInstallDir` for inner runs. */
-export async function getInnerToolingPaths(
-  options: Readonly<{
-    dockerHost?: string;
-    uvPythonInstallDir?: string;
-    runProcess?: NativeProcessRunner;
-  }>,
-): Promise<{ dockerHost?: string; uvPythonInstallDir?: string }> {
-  const [dockerHost, uvPythonInstallDir] = await Promise.all([
-    _getInnerDockerHost(options),
-    _getInnerUvPythonInstallDir(options),
-  ]);
-  return { dockerHost, uvPythonInstallDir };
 }

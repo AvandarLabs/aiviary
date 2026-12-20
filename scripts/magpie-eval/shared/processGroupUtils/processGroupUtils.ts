@@ -1,13 +1,17 @@
 import type { ChildProcess } from "node:child_process";
-import { getErrorCode } from "./fsNoFollow.ts";
+import { getErrorCode } from "../fsNoFollow.ts";
 
 const DEFAULT_GROUP_POLL_MS = 25 as const;
 const DEFAULT_GROUP_GRACE_MS = 250 as const;
 const DEFAULT_KILL_CONFIRM_MS = 1_000 as const;
 const DEFAULT_GROUP_TIMEOUT_MS = 2_000 as const;
 
+/** Minimal child-process contract needed to signal or reap a process group. */
+export type ProcessGroupChild = Pick<ChildProcess, "pid" | "kill">;
+
 /** Options controlling POSIX process-group exit confirmation. */
 export type EnsureProcessGroupExitedOptions = {
+  child: ProcessGroupChild;
   graceMs?: number;
   killConfirmMs?: number;
   timeoutMs?: number;
@@ -15,16 +19,19 @@ export type EnsureProcessGroupExitedOptions = {
 };
 
 /**
- * Returns true iff any process in POSIX process group `pgid` still exists.
+ * Reports whether any process in POSIX process group `pgid` is still running.
+ * Use during teardown or probes to verify no detached descendants remain live,
+ * for example before releasing a campaign lock or deleting a scratch dir.
  *
  * @param pgid Positive process group ID (typically `child.pid` when detached).
- * @returns `true` unless `process.kill(-pgid, 0)` reports `ESRCH`.
+ * @returns `true` while any member of the group exists; `false` otherwise.
  */
 export function isProcessGroupAlive(pgid: number): boolean {
   if (process.platform === "win32" || !Number.isInteger(pgid) || pgid <= 0) {
     return false;
   }
   try {
+    // Signal 0 probes group existence; ESRCH means every member has exited.
     process.kill(-pgid, 0);
     return true;
   } catch (error: unknown) {
@@ -33,18 +40,22 @@ export function isProcessGroupAlive(pgid: number): boolean {
 }
 
 /**
- * Signals the spawned child's POSIX process group (`-child.pid`) when running
- * detached on POSIX, falling back to `child.kill(signalName)` otherwise.
+ * Delivers `signalName` to a detached child's entire POSIX process group so
+ * descendant helpers terminate alongside the leader, such as during timeout or
+ * cancellation teardown of an eval subprocess.
  *
- * @param child Spawned `ChildProcess` handle.
- * @param signalName POSIX signal to deliver.
+ * @param options Child handle and POSIX signal name to deliver.
  */
 export function signalProcessGroup(
-  child: Readonly<ChildProcess>,
-  signalName: NodeJS.Signals,
+  options: Readonly<{
+    child: Readonly<ProcessGroupChild>;
+    signalName: NodeJS.Signals;
+  }>,
 ): void {
+  const { child, signalName } = options;
   if (process.platform !== "win32" && child.pid !== undefined) {
     try {
+      // Negative PID targets the entire detached group; ignore already-exited.
       process.kill(-child.pid, signalName);
       return;
     } catch (error: unknown) {
@@ -100,19 +111,17 @@ function _computeEscalationBudgets(
 }
 
 /**
- * Ensures all descendants in a detached child's POSIX process group have
- * exited before returning, escalating from `SIGTERM` to `SIGKILL` (or sending
- * immediate `SIGKILL` when `forceImmediateKill` is set) while reserving a
- * dedicated post-`SIGKILL` confirmation window.
+ * Reaps a detached child's POSIX process group and confirms every descendant
+ * has exited before returning. Use during subprocess teardown (for example
+ * after a runner exits or aborts) so no orphan workers outlive a slot.
  *
- * @param child Detached `ChildProcess` handle whose group should be reaped.
- * @param options Optional grace period, post-KILL window, total cap, or immediate kill.
- * @returns `true` once the process group reports `ESRCH` (or on Windows).
+ * @param options Child handle and optional grace, kill-confirm, or total caps.
+ * @returns `true` once the process group has exited (or on Windows).
  */
 export async function ensureProcessGroupExited(
-  child: Readonly<ChildProcess>,
-  options: Readonly<EnsureProcessGroupExitedOptions> = {},
+  options: Readonly<EnsureProcessGroupExitedOptions>,
 ): Promise<boolean> {
+  const { child } = options;
   if (process.platform === "win32" || child.pid === undefined) {
     return true;
   }
@@ -125,11 +134,12 @@ export async function ensureProcessGroupExited(
       0,
       options.timeoutMs ?? options.killConfirmMs ?? DEFAULT_GROUP_TIMEOUT_MS,
     );
-    signalProcessGroup(child, "SIGKILL");
+    signalProcessGroup({ child, signalName: "SIGKILL" });
     return _pollProcessGroupGone(pgid, Date.now() + immediateTimeoutMs);
   }
+  // Escalate SIGTERM -> SIGKILL while preserving a post-KILL confirm window.
   const { graceMs, killConfirmMs } = _computeEscalationBudgets(options);
-  signalProcessGroup(child, "SIGTERM");
+  signalProcessGroup({ child, signalName: "SIGTERM" });
   if (
     graceMs > 0 &&
     (await _pollProcessGroupGone(pgid, Date.now() + graceMs))
@@ -139,6 +149,6 @@ export async function ensureProcessGroupExited(
   if (!isProcessGroupAlive(pgid)) {
     return true;
   }
-  signalProcessGroup(child, "SIGKILL");
+  signalProcessGroup({ child, signalName: "SIGKILL" });
   return _pollProcessGroupGone(pgid, Date.now() + killConfirmMs);
 }

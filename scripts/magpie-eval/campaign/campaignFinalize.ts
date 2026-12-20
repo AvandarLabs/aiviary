@@ -21,7 +21,7 @@ import type { MachineLockHandle } from "../supervisor/supervisor.ts";
 import {
   isExecutionInterrupted,
   saveOrdinaryEvidence,
-} from "./campaignState.ts";
+} from "./campaignState/evidencePersistenceHelpers.ts";
 import {
   registerSignalCleanup,
   teardownExecutionState,
@@ -128,7 +128,7 @@ function _isVerifiedFullRunSummary(
 }
 
 /** Awaits active signal cleanup and returns or rethrows its settled result. */
-async function _resolveSignalSettlement(
+async function _awaitSignalSettlement(
   state: ExecutionState,
 ): Promise<Summary | undefined> {
   if (state.signalCleanupPromise !== undefined) {
@@ -143,12 +143,39 @@ async function _resolveSignalSettlement(
   return undefined;
 }
 
+/** Promotes campaign gate L4 when a full run verifies all 11 pairs. */
+async function _promoteFullRunGateIfReady(
+  state: ExecutionState,
+  phase: "smoke" | "run",
+  summary: Readonly<Summary>,
+): Promise<void> {
+  if (
+    isExecutionInterrupted(state) ||
+    !_isVerifiedFullRunSummary(state, phase, summary) ||
+    state.campaign.gates.L4 === "passed"
+  ) {
+    return;
+  }
+  state.campaign = {
+    ...state.campaign,
+    gates: { ...state.campaign.gates, L4: "passed" },
+  };
+  await saveOrdinaryEvidence({
+    state,
+    record: {
+      out: state.canonicalOut,
+      kind: "campaign",
+      value: state.campaign,
+    },
+  });
+}
+
 /** Verifies completion (11 valid pairs: 8 inner, 3 outer) and promotes L4. */
 async function _finalizeCampaignPhase(
   state: ExecutionState,
   phase: "smoke" | "run",
 ): Promise<Summary> {
-  const settledBefore = await _resolveSignalSettlement(state);
+  const settledBefore = await _awaitSignalSettlement(state);
   if (settledBefore !== undefined) {
     return settledBefore;
   }
@@ -158,34 +185,18 @@ async function _finalizeCampaignPhase(
     attempts: state.attempts,
     root: state.repoRoot,
   });
-  const savedSummary = await saveOrdinaryEvidence(state, {
-    out: state.canonicalOut,
-    kind: "summary",
-    value: summary,
+  const savedSummary = await saveOrdinaryEvidence({
+    state,
+    record: { out: state.canonicalOut, kind: "summary", value: summary },
   });
   if (!savedSummary || isExecutionInterrupted(state)) {
-    const settledAfter = await _resolveSignalSettlement(state);
+    const settledAfter = await _awaitSignalSettlement(state);
     if (settledAfter !== undefined) {
       return settledAfter;
     }
   }
-  if (
-    !isExecutionInterrupted(state) &&
-    _isVerifiedFullRunSummary(state, phase, summary) &&
-    state.campaign.gates.L4 !== "passed"
-  ) {
-    state.campaign = {
-      ...state.campaign,
-      gates: { ...state.campaign.gates, L4: "passed" },
-    };
-    await saveOrdinaryEvidence(state, {
-      out: state.canonicalOut,
-      kind: "campaign",
-      value: state.campaign,
-    });
-  }
-  const settledAtEnd = await _resolveSignalSettlement(state);
-  return settledAtEnd ?? summary;
+  await _promoteFullRunGateIfReady(state, phase, summary);
+  return (await _awaitSignalSettlement(state)) ?? summary;
 }
 
 /** Computes next global ordinal strictly above all rows and reservations. */

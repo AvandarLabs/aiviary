@@ -10,7 +10,7 @@ import {
   persistPairMarkers,
   recordFaultAndHalt,
   saveOrdinaryEvidence,
-} from "./campaignState.ts";
+} from "./campaignState/evidencePersistenceHelpers.ts";
 import type {
   CommitValidatedPairOptions,
   ExecutePairsOptions,
@@ -22,7 +22,7 @@ import {
   SMOKE_INNER_PAIR_ID,
   SMOKE_OUTER_PAIR_ID,
 } from "./recovery.ts";
-import { executeOneSlot } from "./slotDispatch.ts";
+import { executeOneSlot } from "./slotDispatch/slotDispatch.ts";
 
 /** Computes next attemptGroup above any prior attempt or reservation. */
 function _nextAttemptGroupForPair(
@@ -90,10 +90,13 @@ async function _promoteSmokeGateIfReady(state: ExecutionState): Promise<void> {
     ...state.campaign,
     gates: { ...state.campaign.gates, L3: "passed" },
   };
-  await saveOrdinaryEvidence(state, {
-    out: state.canonicalOut,
-    kind: "campaign",
-    value: state.campaign,
+  await saveOrdinaryEvidence({
+    state,
+    record: {
+      out: state.canonicalOut,
+      kind: "campaign",
+      value: state.campaign,
+    },
   });
 }
 
@@ -116,10 +119,13 @@ async function _commitValidatedPair(
       attempts: state.attempts,
       root: state.repoRoot,
     });
-    const savedSummary = await saveOrdinaryEvidence(state, {
-      out: state.canonicalOut,
-      kind: "summary",
-      value: summary,
+    const savedSummary = await saveOrdinaryEvidence({
+      state,
+      record: {
+        out: state.canonicalOut,
+        kind: "summary",
+        value: summary,
+      },
     });
     if (!savedSummary) {
       return;
@@ -155,7 +161,7 @@ async function _runAndPersistPairArm(
     return;
   }
   if (!isCompleteMeasuredRow(attempt)) {
-    await recordFaultAndHalt(state, pair.pairId, attemptGroup);
+    await recordFaultAndHalt({ state, pairId: pair.pairId, attemptGroup });
   }
 }
 
@@ -192,7 +198,7 @@ export async function executeOnePair(options: {
     pair.pairId !== SMOKE_OUTER_PAIR_ID ||
     hasActualHarborVerifierExecution(pairRows);
   if (!normalized.ok || !outerVerifierOk) {
-    await recordFaultAndHalt(state, pair.pairId, attemptGroup);
+    await recordFaultAndHalt({ state, pairId: pair.pairId, attemptGroup });
     return;
   }
   await _commitValidatedPair({

@@ -26,13 +26,16 @@ type ExplicitInputFiles = {
  * Asserts wrapper-targeted signal delivery, expected per-driver termination
  * evidence (RPC vs PTY), and clean isolation probe invariants.
  *
- * @param probe Probe report returned by `probeLaunch`.
- * @param options Driver kind (`"rpc"` or `"pty"`) and expected POSIX signal.
+ * @param options Probe report, driver kind (`"rpc"` or `"pty"`), and signal.
  */
 export function assertSignalledProbe(
-  probe: Readonly<Probe>,
-  options: Readonly<{ driver: "rpc" | "pty"; signal: NodeJS.Signals }>,
+  options: Readonly<{
+    probe: Readonly<Probe>;
+    driver: "rpc" | "pty";
+    signal: NodeJS.Signals;
+  }>,
 ): void {
+  const { probe } = options;
   assert.ok(probe.childArgv.length > 0, "expected signalled run to spawn");
   assert.equal(
     probe.signalDelivered,
@@ -106,7 +109,11 @@ async function _runFailureAndSignalCases(
     signalAfterMs: 150,
     signalReadyChildSuffix: PI_CLI_SUFFIX,
   });
-  assertSignalledProbe(signalled, { driver: "rpc", signal: "SIGTERM" });
+  assertSignalledProbe({
+    probe: signalled,
+    driver: "rpc",
+    signal: "SIGTERM",
+  });
   await _assertNoLaunchLeftover(birdHome);
 }
 
@@ -126,7 +133,7 @@ async function _runLifecycleMatrixCases(
     signalReadyChildSuffix: PI_CLI_SUFFIX,
     timeoutMs: 15000,
   });
-  assertSignalledProbe(tui, { driver: "pty", signal: "SIGTERM" });
+  assertSignalledProbe({ probe: tui, driver: "pty", signal: "SIGTERM" });
   await _assertNoLaunchLeftover(birdHome);
   await _runFailureAndSignalCases(launch, base, birdHome);
 }

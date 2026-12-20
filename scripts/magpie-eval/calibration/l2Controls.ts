@@ -37,10 +37,12 @@ import type { L2ControlVerification } from "./calibrationTypes.ts";
 import {
   didObserveSuccessfulVccRecall,
   hasNonEmptySessionJsonl,
+  verifyObserveLogLocalRoutes,
+} from "./l2ControlProcess/controlProcessVerifyHelpers.ts";
+import {
   readAndVerifyProbeRoutes,
   spawnArmControlChild,
-  verifyObserveLogLocalRoutes,
-} from "./l2ControlProcess.ts";
+} from "./l2ControlProcess/l2ControlProcess.ts";
 import {
   BARE_EDIT_PROMPT,
   CONTROL_NOTE_EXPECTED,

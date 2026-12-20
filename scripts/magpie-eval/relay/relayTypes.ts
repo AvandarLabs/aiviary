@@ -1,9 +1,4 @@
-import type {
-  ClientRequest,
-  IncomingMessage,
-  Server,
-  ServerResponse,
-} from "node:http";
+import type { ClientRequest, IncomingMessage, Server } from "node:http";
 import type { Socket } from "node:net";
 import type { Arm } from "../barePi/barePi.ts";
 
@@ -82,9 +77,40 @@ export type Relay = {
   isDeliveryCut: () => boolean;
 };
 
+/** Minimal writable HTTP response contract used by relay handlers. */
+export type RelayWritableResponse = {
+  destroyed: boolean;
+  writableEnded: boolean;
+  writableFinished?: boolean;
+  headersSent: boolean;
+  socket: Socket | null;
+  writeHead: (
+    statusCode: number,
+    headers?: Readonly<Record<string, string>>,
+  ) => unknown;
+  write: (
+    chunk: Buffer | string,
+    callback?: (error?: Error | null) => void,
+  ) => boolean;
+  end: (chunk?: Buffer | string) => unknown;
+  destroy: () => unknown;
+  on: (
+    event: "drain" | "close" | "finish" | "error",
+    listener: () => void,
+  ) => unknown;
+  once: (
+    event: "drain" | "close" | "finish" | "error",
+    listener: () => void,
+  ) => unknown;
+  off: (
+    event: "drain" | "close" | "finish" | "error",
+    listener: () => void,
+  ) => unknown;
+};
+
 /** Single pending post-`[DONE]` waiter awaiting active upstream EOF. */
 export type PendingPostDoneWaiter = {
-  response: ServerResponse;
+  response: RelayWritableResponse;
   onCut: () => void;
 };
 
@@ -93,7 +119,7 @@ export type ActiveChatState = {
   requestOrdinal: number;
   upstreamReq: ClientRequest;
   upstreamRes: IncomingMessage | undefined;
-  responseSocket: Socket | null;
+  responseSocket: Socket | undefined;
   donePromise: Promise<void>;
   doneSentinelDelivered: boolean;
   onSettledWake: (() => void) | undefined;

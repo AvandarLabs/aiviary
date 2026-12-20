@@ -18,7 +18,7 @@ import {
 import {
   ensureProcessGroupExited,
   signalProcessGroup,
-} from "../../shared/processGroup.ts";
+} from "../../shared/processGroupUtils/processGroupUtils.ts";
 import {
   appendBoundedStreamChunk,
   finalizeBoundedStream,
@@ -79,7 +79,8 @@ function _settleTapSandboxResult(
   options: Readonly<SettleTapSandboxOptions>,
 ): void {
   clearTimeout(options.timer);
-  void ensureProcessGroupExited(options.child, {
+  void ensureProcessGroupExited({
+    child: options.child,
     forceImmediateKill: options.forceImmediateKill,
     timeoutMs: options.cleanupTimeoutMs,
   }).then((groupExited) => {
@@ -123,6 +124,19 @@ function _attachBoundedTapStreams(
   return buffers;
 }
 
+/** Finalizes sandbox stdout/stderr buffers and returns truncation flag. */
+function _finalizeTapBuffers(
+  buffers: Readonly<{
+    stdout: BoundedStreamBuffer;
+    stderr: BoundedStreamBuffer;
+  }>,
+  maxOutputBytes: number,
+): boolean {
+  finalizeBoundedStream({ target: buffers.stdout, maxBytes: maxOutputBytes });
+  finalizeBoundedStream({ target: buffers.stderr, maxBytes: maxOutputBytes });
+  return buffers.stdout.truncated || buffers.stderr.truncated;
+}
+
 /** Runs `node --test --test-reporter=tap` in its own POSIX process group. */
 function _executeTapInSandbox(
   options: Readonly<ExecuteTapInSandboxOptions>,
@@ -137,15 +151,13 @@ function _executeTapInSandbox(
     const buffers = _attachBoundedTapStreams(child, options.maxOutputBytes);
     const timer = setTimeout(() => {
       timedOut = true;
-      signalProcessGroup(child, "SIGKILL");
+      signalProcessGroup({ child, signalName: "SIGKILL" });
     }, options.timeoutMs);
     timer.unref();
     const settle = (
       launcherStarted: boolean,
       exitCode: number | null,
     ): void => {
-      finalizeBoundedStream(buffers.stdout, options.maxOutputBytes);
-      finalizeBoundedStream(buffers.stderr, options.maxOutputBytes);
       _settleTapSandboxResult({
         child,
         timer,
@@ -156,7 +168,7 @@ function _executeTapInSandbox(
           timedOut: launcherStarted && timedOut,
           exitCode,
           tapOutput: buffers.stdout.text,
-          outputTruncated: buffers.stdout.truncated || buffers.stderr.truncated,
+          outputTruncated: _finalizeTapBuffers(buffers, options.maxOutputBytes),
         },
         resolvePromise,
       });

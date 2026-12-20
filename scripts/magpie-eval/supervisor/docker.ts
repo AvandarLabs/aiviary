@@ -57,15 +57,18 @@ export type { RuntimeComposeSpec } from "./dockerIsolation.ts";
 
 export {
   buildDefaultHostToolPath,
-  createDockerMountTempDir,
   linkDockerComposePlugin,
   parseDockerComposePluginPathJson,
   getDockerComposePluginPathFromEnv,
   getDockerHostFromEnv,
-  getDockerMountTempRootFromEnv,
   getUvPythonInstallDirFromEnv,
-  resolveCanonicalDockerMountTempRoot,
-} from "./dockerEnv.ts";
+} from "./dockerEnv/dockerEnv.ts";
+
+export {
+  createDockerMountTempDir,
+  getCanonicalDockerMountTempRootFromEnv,
+  getDockerMountTempRootFromEnv,
+} from "./dockerEnv/dockerMountTempRootHelpers.ts";
 
 export { startGatedWorkerLifecycle } from "./dockerLifecycle.ts";
 

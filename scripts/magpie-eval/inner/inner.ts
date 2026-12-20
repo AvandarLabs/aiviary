@@ -24,13 +24,15 @@ import {
   reconcileNativeGrade,
 } from "./reconcile.ts";
 import {
+  runTrackedNativeProcess,
+  spawnNativeProcess,
+} from "./smevalsCli/nativeProcessRunnerHelpers.ts";
+import {
   assertAbsoluteCanonicalDir,
   buildSmevalsRunArgv,
   buildSmevalsToolEnv,
   getInnerToolingPaths,
-  runTrackedNativeProcess,
-  spawnNativeProcess,
-} from "./smevalsCli.ts";
+} from "./smevalsCli/smevalsCli.ts";
 import { recoverMissingInnerGrade } from "./smevalsRecovery.ts";
 
 export { runInnerRunner } from "./controlServer.ts";
@@ -51,7 +53,7 @@ export {
   buildSmevalsReportArgv,
   buildSmevalsRunArgv,
   buildSmevalsToolEnv,
-} from "./smevalsCli.ts";
+} from "./smevalsCli/smevalsCli.ts";
 export {
   extractSmevalsReportCounts,
   recoverMissingInnerGrade,

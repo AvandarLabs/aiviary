@@ -19,7 +19,9 @@ export const SNAPSHOT_BYTES_FILE = "submission.bin" as const;
 /** Sentinel emitted by the grading container entrypoint once running. */
 export const GRADER_READY_SENTINEL = "__MAGPIE_GRADER_READY__" as const;
 
-/** Env var holding the outer-owned file tracking launched grading containers. */
+/**
+ * Env var holding the outer-owned file tracking launched grading containers.
+ */
 export const GRADER_CONTAINERS_FILE_ENV =
   "MAGPIE_INNER_GRADER_CONTAINERS_FILE" as const;
 

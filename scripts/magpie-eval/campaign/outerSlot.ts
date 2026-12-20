@@ -4,9 +4,9 @@ import { runOuter } from "../outer/outer.ts";
 import type { OuterTeardownMetadata, RunOuterOptions } from "../outer/outer.ts";
 import {
   memoizeTeardown,
-  persistPairMarkers,
   setInFlightPhase,
-} from "./campaignState.ts";
+} from "./campaignState/campaignState.ts";
+import { persistPairMarkers } from "./campaignState/evidencePersistenceHelpers.ts";
 import type {
   ActiveSlotTeardown,
   ExecutePairsOptions,

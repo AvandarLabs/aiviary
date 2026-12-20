@@ -11,10 +11,11 @@ import type {
   FilterContext,
   Probe,
   ProbeLaunchOptions,
+  RunChildOptions,
   RunChildResult,
   TreeInventory,
 } from "./probeTypes.ts";
-import { PTY_DRIVER, runObservedChild } from "./rpcSession.ts";
+import { PTY_DRIVER, runObservedChild } from "./rpcSession/rpcSession.ts";
 import {
   expandManyPaths,
   extractWireSummary,
@@ -159,7 +160,9 @@ type BuildChildInvocationOptions = {
 };
 
 /** Builds child command, args, and options for `runObservedChild`. */
-function _buildChildInvocation(params: Readonly<BuildChildInvocationOptions>) {
+function _buildChildInvocation(
+  params: Readonly<BuildChildInvocationOptions>,
+): RunChildOptions {
   const { options, observeHref, logPath, readyPath, ptySignalAckPath } = params;
   const nodeArgs = ["--import", observeHref, options.entry, ...options.args];
   return {
@@ -190,12 +193,6 @@ function _buildChildInvocation(params: Readonly<BuildChildInvocationOptions>) {
   };
 }
 
-type ProbeRunPaths = {
-  logPath: string;
-  readyPath: string;
-  ptySignalAckPath: string | undefined;
-};
-
 type ExecuteProbeRunResult = {
   sessionDir: string | undefined;
   before: Record<string, TreeInventory>;
@@ -206,7 +203,11 @@ type ExecuteProbeRunResult = {
 /** Resolves session paths and spawns the observed child process. */
 async function _executeProbeRun(
   options: Readonly<ProbeLaunchOptions>,
-  paths: Readonly<ProbeRunPaths>,
+  paths: Readonly<{
+    logPath: string;
+    readyPath: string;
+    ptySignalAckPath: string | undefined;
+  }>,
   fakePort: number | undefined,
 ): Promise<ExecuteProbeRunResult> {
   const protectedRoots = options.protectedRoots ?? [];

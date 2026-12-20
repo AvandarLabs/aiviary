@@ -10,14 +10,16 @@ import type {
   SmevalsReportCounts,
 } from "./innerTypes.ts";
 import {
+  runTrackedNativeProcess,
+  spawnNativeProcess,
+} from "./smevalsCli/nativeProcessRunnerHelpers.ts";
+import {
   assertAbsoluteCanonicalDir,
   buildSmevalsGradeArgv,
   buildSmevalsReportArgv,
   buildSmevalsToolEnv,
   getInnerToolingPaths,
-  runTrackedNativeProcess,
-  spawnNativeProcess,
-} from "./smevalsCli.ts";
+} from "./smevalsCli/smevalsCli.ts";
 
 /** Checks whether `runDir` is missing a grade while inputs are intact. */
 async function _canRecoverMissingGrade(canonicalRun: string): Promise<boolean> {

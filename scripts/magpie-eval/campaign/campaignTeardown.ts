@@ -2,10 +2,12 @@ import { basename } from "node:path";
 import { buildReport } from "../report/report.ts";
 import {
   cleanupScratchConfirmingOwnership,
+  settleInFlightAsFault,
+} from "./campaignState/campaignState.ts";
+import {
   drainInFlightEvidenceWrites,
   persistPairMarkers,
-  settleInFlightAsFault,
-} from "./campaignState.ts";
+} from "./campaignState/evidencePersistenceHelpers.ts";
 import type { ExecutionState } from "./campaignTypes.ts";
 import { assertMachineLockClearOrOwned } from "./recovery.ts";
 
@@ -84,12 +86,12 @@ async function _publishSignalSettledSummary(
     return;
   }
   try {
-    const faultSummary = await settleInFlightAsFault(
+    const faultSummary = await settleInFlightAsFault({
       state,
-      teardownConfirmed ? "interrupted" : "stop_unconfirmed",
-      teardownConfirmed ? undefined : ["interrupted"],
-      { allowDuringSignal: true },
-    );
+      faultCode: teardownConfirmed ? "interrupted" : "stop_unconfirmed",
+      additionalFaultCodes: teardownConfirmed ? undefined : ["interrupted"],
+      allowDuringSignal: true,
+    });
     if (faultSummary !== undefined) {
       state.signalSettledSummary = faultSummary;
       return;
