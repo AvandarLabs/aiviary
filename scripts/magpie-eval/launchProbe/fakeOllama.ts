@@ -25,6 +25,39 @@ type FakeOllamaState = {
   residentExpiresAtMs: number;
 };
 
+type ChatResponseOptions = {
+  response: ServerResponse;
+  body: unknown;
+  replyText: string;
+  isCurrentClient: boolean;
+};
+
+type ControlRequestOptions = {
+  response: ServerResponse;
+  parsed: unknown;
+  modelAvailable: boolean;
+  state: FakeOllamaState;
+};
+
+type DispatchRouteOptions = {
+  method: string;
+  url: string;
+  parsed: unknown;
+  response: ServerResponse;
+  modelAvailable: boolean;
+  replyText: string;
+  state: FakeOllamaState;
+};
+
+type FakeOllamaRequestOptions = {
+  request: IncomingMessage;
+  response: ServerResponse;
+  requests: CapturedRequest[];
+  modelAvailable: boolean;
+  replyText: string;
+  state: FakeOllamaState;
+};
+
 /** Reads an incoming HTTP request body into a UTF-8 string. */
 function _readRequestBody(request: IncomingMessage): Promise<string> {
   return new Promise((resolvePromise, reject) => {
@@ -41,38 +74,49 @@ function _readRequestBody(request: IncomingMessage): Promise<string> {
 
 /** Checks that a record contains exactly the expected keys. */
 function _hasExactKeys(
-  record: Readonly<Record<string, unknown>>,
-  expectedKeys: readonly string[],
+  options: Readonly<{
+    record: Readonly<Record<string, unknown>>;
+    expectedKeys: readonly string[];
+  }>,
 ): boolean {
-  const keys = Object.keys(record);
+  const keys = Object.keys(options.record);
   return (
-    keys.length === expectedKeys.length &&
-    expectedKeys.every((key) => {
-      return Object.hasOwn(record, key);
+    keys.length === options.expectedKeys.length &&
+    options.expectedKeys.every((key) => {
+      return Object.hasOwn(options.record, key);
     })
   );
 }
 
 /** Writes a JSON HTTP response with the given status code. */
 function _writeJson(
-  response: ServerResponse,
-  status: number,
-  payload: unknown,
+  options: Readonly<{
+    response: ServerResponse;
+    status: number;
+    payload: unknown;
+  }>,
 ): void {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(payload));
+  options.response.writeHead(options.status, {
+    "content-type": "application/json",
+  });
+  options.response.end(JSON.stringify(options.payload));
 }
 
 /** Computes legacy fixed usage or current-Magpie body-derived usage. */
-function _buildChatUsage(body: unknown, isCurrentClient: boolean): ChatUsage {
-  if (!isCurrentClient || !isRecord(body)) {
+function _buildChatUsage(
+  options: Readonly<{ body: unknown; isCurrentClient: boolean }>,
+): ChatUsage {
+  if (!options.isCurrentClient || !isRecord(options.body)) {
     return { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 };
   }
   const promptTokens = Math.max(
     1,
     Math.ceil(
       Array.from(
-        JSON.stringify({ messages: body["messages"], tools: body["tools"] }),
+        JSON.stringify({
+          messages: options.body["messages"],
+          tools: options.body["tools"],
+        }),
       ).length / 4,
     ),
   );
@@ -84,35 +128,39 @@ function _buildChatUsage(body: unknown, isCurrentClient: boolean): ChatUsage {
 }
 
 /** Writes a non-streaming JSON chat completion response. */
-function _writeJsonChat(options: {
-  response: ServerResponse;
-  replyText: string;
-  usage: Readonly<ChatUsage>;
-}): void {
-  _writeJson(options.response, 200, {
-    id: "chatcmpl-probe",
-    object: "chat.completion",
-    created: 0,
-    model: PRESCRIBED_MODEL_ID,
-    choices: [
-      {
-        index: 0,
-        message: { role: "assistant", content: options.replyText },
-        finish_reason: "stop",
-      },
-    ],
-    usage: options.usage,
+function _writeJsonChat(
+  options: Readonly<{
+    response: ServerResponse;
+    replyText: string;
+    usage: Readonly<ChatUsage>;
+  }>,
+): void {
+  _writeJson({
+    response: options.response,
+    status: 200,
+    payload: {
+      id: "chatcmpl-probe",
+      object: "chat.completion",
+      created: 0,
+      model: PRESCRIBED_MODEL_ID,
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: options.replyText },
+          finish_reason: "stop",
+        },
+      ],
+      usage: options.usage,
+    },
   });
 }
 
 /** Writes an OpenAI-compatible SSE or JSON chat completion response. */
-function _writeChatResponse(options: {
-  response: ServerResponse;
-  body: unknown;
-  replyText: string;
-  isCurrentClient: boolean;
-}): void {
-  const usage = _buildChatUsage(options.body, options.isCurrentClient);
+function _writeChatResponse(options: Readonly<ChatResponseOptions>): void {
+  const usage = _buildChatUsage({
+    body: options.body,
+    isCurrentClient: options.isCurrentClient,
+  });
   if (isRecord(options.body) && options.body["stream"] === false) {
     _writeJsonChat({
       response: options.response,
@@ -204,10 +252,12 @@ function _buildShowPayload(): Record<string, unknown> {
 
 /** Builds the synthetic long-lived `/api/ps` resident payload. */
 function _buildPsPayload(
-  modelAvailable: boolean,
-  state: Readonly<FakeOllamaState>,
+  options: Readonly<{
+    modelAvailable: boolean;
+    state: Readonly<FakeOllamaState>;
+  }>,
 ): Record<string, unknown> {
-  if (!modelAvailable || !state.isResidentLoaded) {
+  if (!options.modelAvailable || !options.state.isResidentLoaded) {
     return { models: [] };
   }
   return {
@@ -219,7 +269,7 @@ function _buildPsPayload(
         size: SYNTHETIC_LOADED_SIZE,
         size_vram: SYNTHETIC_LOADED_SIZE,
         context_length: PRESCRIBED_CONTEXT_LENGTH,
-        expires_at: new Date(state.residentExpiresAtMs).toISOString(),
+        expires_at: new Date(options.state.residentExpiresAtMs).toISOString(),
         details: {
           family: "inkling2_loop",
           quantization_level: "nvfp4",
@@ -231,76 +281,87 @@ function _buildPsPayload(
 }
 
 /** Handles `POST /api/show` and marks current-client traffic on success. */
-function _onShowRequest(options: {
-  response: ServerResponse;
-  parsed: unknown;
-  modelAvailable: boolean;
-  state: FakeOllamaState;
-}): void {
+function _onShowRequest(options: Readonly<ControlRequestOptions>): void {
   const { response, parsed, modelAvailable, state } = options;
   if (
     !isRecord(parsed) ||
-    !_hasExactKeys(parsed, ["model"]) ||
+    !_hasExactKeys({ record: parsed, expectedKeys: ["model"] }) ||
     parsed["model"] !== PRESCRIBED_MODEL_ID
   ) {
-    _writeJson(response, 400, { error: "unexpected show payload" });
+    _writeJson({
+      response,
+      status: 400,
+      payload: { error: "unexpected show payload" },
+    });
     return;
   }
   if (!modelAvailable) {
-    _writeJson(response, 404, { error: "model not found" });
+    _writeJson({
+      response,
+      status: 404,
+      payload: { error: "model not found" },
+    });
     return;
   }
   state.hasSeenCurrentShow = true;
-  _writeJson(response, 200, _buildShowPayload());
+  _writeJson({ response, status: 200, payload: _buildShowPayload() });
 }
 
 /** Handles exact finite `POST /api/generate` loads with refreshed expiry. */
-function _onGenerateRequest(options: {
-  response: ServerResponse;
-  parsed: unknown;
-  modelAvailable: boolean;
-  state: FakeOllamaState;
-}): void {
+function _onGenerateRequest(options: Readonly<ControlRequestOptions>): void {
   const { response, parsed, modelAvailable, state } = options;
   const isValidBody =
     isRecord(parsed) &&
-    _hasExactKeys(parsed, ["model", "stream", "keep_alive"]) &&
+    _hasExactKeys({
+      record: parsed,
+      expectedKeys: ["model", "stream", "keep_alive"],
+    }) &&
     parsed["model"] === PRESCRIBED_MODEL_ID &&
     parsed["stream"] === false &&
     parsed["keep_alive"] === "10m";
   if (!isValidBody) {
-    _writeJson(response, 400, { error: "unexpected generate payload" });
+    _writeJson({
+      response,
+      status: 400,
+      payload: { error: "unexpected generate payload" },
+    });
     return;
   }
   if (!modelAvailable) {
-    _writeJson(response, 404, { error: "model not found" });
+    _writeJson({
+      response,
+      status: 404,
+      payload: { error: "model not found" },
+    });
     return;
   }
   state.isResidentLoaded = true;
   state.residentExpiresAtMs = Date.now() + RENEWED_LEASE_MS;
-  _writeJson(response, 200, {
-    model: PRESCRIBED_MODEL_ID,
-    created_at: new Date().toISOString(),
-    response: "",
-    done: true,
-    done_reason: "load",
+  _writeJson({
+    response,
+    status: 200,
+    payload: {
+      model: PRESCRIBED_MODEL_ID,
+      created_at: new Date().toISOString(),
+      response: "",
+      done: true,
+      done_reason: "load",
+    },
   });
 }
 
 /** Dispatches a parsed fake Ollama request to its matching HTTP route. */
-function _dispatchFakeOllamaRoute(options: {
-  method: string;
-  url: string;
-  parsed: unknown;
-  response: ServerResponse;
-  modelAvailable: boolean;
-  replyText: string;
-  state: FakeOllamaState;
-}): void {
+function _dispatchFakeOllamaRoute(
+  options: Readonly<DispatchRouteOptions>,
+): void {
   const { method, url, parsed, response, modelAvailable, replyText, state } =
     options;
   if (method === "GET" && url === "/api/tags") {
-    _writeJson(response, 200, _buildTagsPayload(modelAvailable));
+    _writeJson({
+      response,
+      status: 200,
+      payload: _buildTagsPayload(modelAvailable),
+    });
     return;
   }
   if (method === "POST" && url === "/api/show") {
@@ -308,7 +369,11 @@ function _dispatchFakeOllamaRoute(options: {
     return;
   }
   if (method === "GET" && url === "/api/ps") {
-    _writeJson(response, 200, _buildPsPayload(modelAvailable, state));
+    _writeJson({
+      response,
+      status: 200,
+      payload: _buildPsPayload({ modelAvailable, state }),
+    });
     return;
   }
   if (method === "POST" && url === "/api/generate") {
@@ -329,14 +394,9 @@ function _dispatchFakeOllamaRoute(options: {
 }
 
 /** Handles one HTTP request on the fake loopback Ollama server. */
-async function _onFakeOllamaRequest(options: {
-  request: IncomingMessage;
-  response: ServerResponse;
-  requests: CapturedRequest[];
-  modelAvailable: boolean;
-  replyText: string;
-  state: FakeOllamaState;
-}): Promise<void> {
+async function _onFakeOllamaRequest(
+  options: Readonly<FakeOllamaRequestOptions>,
+): Promise<void> {
   const rawBody = await _readRequestBody(options.request);
   const parsed = _parseOptionalJson(rawBody);
   const method = options.request.method ?? "GET";
@@ -353,11 +413,24 @@ async function _onFakeOllamaRequest(options: {
   });
 }
 
+/** Closes the fake HTTP server, stopping accepts before dropping sockets. */
+function _closeFakeServer(server: Server): Promise<void> {
+  const closing = new Promise<void>((resolvePromise) => {
+    server.close(() => {
+      resolvePromise();
+    });
+  });
+  server.closeAllConnections?.();
+  return closing;
+}
+
 /** Starts an ephemeral loopback fake Ollama server on port 0. */
-export async function startFakeOllama(options: {
-  modelAvailable: boolean;
-  replyText: string;
-}): Promise<FakeOllamaServer> {
+export async function startFakeOllama(
+  options: Readonly<{
+    modelAvailable: boolean;
+    replyText: string;
+  }>,
+): Promise<FakeOllamaServer> {
   const requests: CapturedRequest[] = [];
   const state: FakeOllamaState = {
     hasSeenCurrentShow: false,
@@ -391,11 +464,7 @@ export async function startFakeOllama(options: {
     port: address.port,
     requests,
     close: () => {
-      return new Promise((resolvePromise) => {
-        server.close(() => {
-          resolvePromise();
-        });
-      });
+      return _closeFakeServer(server);
     },
   };
 }

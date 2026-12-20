@@ -84,7 +84,7 @@ describe("Magpie parent CLI preflight", () => {
     const result = await fixture.runCli({
       args: ["--mode", "json", "--print", "--no-session"],
       input: "Reply with OK.\n",
-      availableMemoryBytes: null,
+      availableMemoryBytes: "unavailable",
     });
 
     expect(result.code, result.stderr).toBe(0);
@@ -257,7 +257,7 @@ describe("Magpie parent CLI preflight", () => {
     const failed = await fixture.runCli({
       args: ["--mode", "json", "--print", "--no-session"],
       input: "Reply with OK.\n",
-      availableMemoryBytes: null,
+      availableMemoryBytes: "unavailable",
     });
 
     expect(failed.code).toBe(1);
@@ -272,6 +272,28 @@ describe("Magpie parent CLI preflight", () => {
     expect(failed.stderr).toContain("ollama ps");
     expect(failed.stderr).toContain(String(32 * GIB));
   }, 20_000);
+
+  it("tears down timed-out runs cleanly without leaking delayed handlers", async () => {
+    const fixture = await _buildFixture("warm");
+    const result = await fixture.runCli({
+      args: ["--mode", "json", "--print", "--no-session"],
+      input: "Reply with OK.\n",
+      timeoutMs: 300,
+      handlers: {
+        tags: () => {
+          return {
+            status: 200,
+            delayMs: 10_000,
+            body: createObservedTagsPayload(),
+          };
+        },
+      },
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(_findPiSpawns(result.spawns)).toEqual([]);
+    expect(result.sinkHits).toBe(0);
+  }, 10_000);
 
   it("blocks spawn with server recovery copy when local Ollama is unavailable", async () => {
     const fixture = await _buildFixture("warm");

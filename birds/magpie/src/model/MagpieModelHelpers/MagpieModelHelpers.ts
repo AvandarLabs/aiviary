@@ -15,17 +15,17 @@ import { MAGPIE_MODEL } from "../prescription/prescription.ts";
 
 export { MAGPIE_MODEL };
 
-/** Injectable runtime dependencies for parent preflight in `checkMagpieModel`. */
+/** Injectable dependencies for parent preflight in `checkMagpieModel`. */
 export type CheckMagpieModelDependencies = {
   /** Millisecond wall-clock reader (defaults to `Date.now`). */
   now?: () => number;
-  /** Local available memory reader in bytes (defaults to `process.availableMemory`). */
+  /** Local available memory reader in bytes (defaults to Node's reader). */
   availableMemory?: () => number | undefined;
   /** Optional progress callback invoked before a cold load begins. */
   onProgress?: (message: string) => void;
   /** Optional warning callback forwarded to readiness verification. */
   onWarning?: (message: string) => void;
-  /** Direct Undici dispatcher factory (defaults to `createDirectDispatcher`). */
+  /** Direct dispatcher factory (defaults to `createDirectDispatcher`). */
   createDispatcher?: () => Dispatcher;
   /** Optional per-operation deadline overrides. */
   deadlines?: Readonly<Partial<OllamaDeadlines>>;

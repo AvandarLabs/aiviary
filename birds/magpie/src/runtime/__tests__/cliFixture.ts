@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
@@ -81,7 +82,7 @@ export type CliServerHandlers = {
 
 /** Options for creating a disposable real-CLI Magpie test fixture. */
 export type CreateCliFixtureOptions = {
-  /** Initial server resident mode (`"warm"` skips load; `"cold"` starts empty). */
+  /** Initial server resident mode (`"warm"` skips load; `"cold"` is empty). */
   initialResident?: "warm" | "cold";
   /** Default assistant reply text for `/v1/chat/completions`. */
   replyText?: string;
@@ -95,10 +96,10 @@ export type RunCliOptions = {
   input?: string;
   env?: Readonly<Record<string, string | undefined>>;
   /**
-   * Controlled `process.availableMemory()` return value in the wrapper preload.
-   * Pass `null` to simulate an unavailable (`undefined`) memory reading.
+   * Controlled `process.availableMemory()` return value in the preload.
+   * Pass `"unavailable"` to simulate an `undefined` memory reading.
    */
-  availableMemoryBytes?: number | null;
+  availableMemoryBytes?: number | "unavailable";
   /** When true, sockets to `127.0.0.1:11434` fail with `ECONNREFUSED`. */
   ollamaUnavailable?: boolean;
   /** Optional per-run server handler overrides. */
@@ -132,11 +133,11 @@ export type CliFixture = {
   ollamaPort: number;
   sinkPort: number;
   sinkUrl: string;
-  /** Executes real `birds/magpie/src/main.ts` under the socket-remapping preload. */
+  /** Runs real `birds/magpie/src/main.ts` under the remapping preload. */
   runCli: (options: Readonly<RunCliOptions>) => Promise<RunCliResult>;
   /**
-   * Independent positive control proving the preload allows connections to the
-   * redirect sink when a redirect is followed, then resets the sink counter.
+   * Independent positive control proving the preload allows connections to
+   * the redirect sink when a redirect is followed, then resets the counter.
    */
   verifySinkReachable: () => Promise<number>;
   /** Resets captured counters and optionally updates resident mode. */
@@ -146,6 +147,20 @@ export type CliFixture = {
 };
 
 type EndpointKey = "tags" | "show" | "ps" | "generate" | "chat";
+
+type ChatUsage = {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+};
+
+type FixtureWorkspace = {
+  root: string;
+  project: string;
+  home: string;
+  birdHome: string;
+  preloadHref: string;
+};
 
 type PreloadConfig = {
   logPath: string;
@@ -199,6 +214,46 @@ type FixtureRuntime = {
   getSinkHits: () => number;
   resetSinkHits: () => void;
   nextRunId: () => number;
+};
+
+type DispatchValidEndpointOptions = {
+  endpoint: EndpointKey;
+  captured: Readonly<CliHttpRequest>;
+  response: ServerResponse;
+  state: MutableServerState;
+  sinkUrl: string;
+};
+
+type OllamaRequestOptions = {
+  request: IncomingMessage;
+  response: ServerResponse;
+  state: MutableServerState;
+  sinkUrl: string;
+};
+
+type WrapperPreloadConfigOptions = {
+  logPath: string;
+  preloadHref: string;
+  ollamaPort: number;
+  sinkPort: number;
+  runOptions: Readonly<RunCliOptions>;
+};
+
+type ArmProcessTimeoutOptions = {
+  child: ChildProcess;
+  isDetached: boolean;
+  timeoutMs: number;
+  onTimeout: () => void;
+};
+
+type CreateRuntimeOptions = {
+  workspace: Readonly<FixtureWorkspace>;
+  options: Readonly<CreateCliFixtureOptions>;
+  ollamaPort: number;
+  sinkPort: number;
+  sinkUrl: string;
+  state: MutableServerState;
+  sinkCounter: { count: number };
 };
 
 /** Builds preload socket target parsing and argument rewriting helpers. */
@@ -270,8 +325,8 @@ function installNetworkHooks(config) {
 }`;
 }
 
-/** Builds the preload process-spawn recording and child-forwarding source. */
-function _buildPreloadProcessSource(): string {
+/** Builds the preload spawn-argument normalizer helper source. */
+function _buildPreloadSpawnNormalizer(): string {
   return `
 function normalizeSpawnArgs(rawArgs) {
   const command = rawArgs[0];
@@ -287,12 +342,13 @@ function normalizeSpawnArgs(rawArgs) {
     restStart += 1;
   }
   return { command, args, options, tail: rawArgs.slice(restStart) };
+}`;
 }
-function installProcessHooks(emit, rawRealpathSync, selfExecPath, childHref) {
-  const isNode = (cmd) => {
-    if (typeof cmd !== "string" || cmd === "") { return false; }
-    try { return rawRealpathSync(cmd) === selfExecPath; } catch { return false; }
-  };
+
+/** Builds preload `spawn`/`execFile` recording and forwarding hooks. */
+function _buildPreloadSpawnHooks(): string {
+  return `
+function installSpawnHooks(emit, isNode, childHref) {
   ["spawn", "spawnSync", "execFile", "execFileSync"].forEach((name) => {
     const orig = childProcess[name];
     if (typeof orig !== "function") { return; }
@@ -304,6 +360,13 @@ function installProcessHooks(emit, rawRealpathSync, selfExecPath, childHref) {
       return options !== undefined ? orig.call(this, command, forwarded, options, ...tail) : orig.call(this, command, forwarded, ...tail);
     };
   });
+}`;
+}
+
+/** Builds preload `exec` and `fork` recording and forwarding hooks. */
+function _buildPreloadExecAndForkHooks(): string {
+  return `
+function installExecAndForkHooks(emit, selfExecPath, childHref) {
   ["exec", "execSync"].forEach((name) => {
     const orig = childProcess[name];
     if (typeof orig !== "function") { return; }
@@ -321,6 +384,21 @@ function installProcessHooks(emit, rawRealpathSync, selfExecPath, childHref) {
     const nextOptions = { ...options, execArgv: ["--import", childHref, ...(options?.execArgv ?? [])] };
     return origFork.call(this, modulePath, args, nextOptions);
   };
+}`;
+}
+
+/** Composes the preload process-spawn recording and child-forwarding source. */
+function _buildPreloadProcessSource(): string {
+  return `${_buildPreloadSpawnNormalizer()}
+${_buildPreloadSpawnHooks()}
+${_buildPreloadExecAndForkHooks()}
+function installProcessHooks(emit, rawRealpathSync, selfExecPath, childHref) {
+  const isNode = (cmd) => {
+    if (typeof cmd !== "string" || cmd === "") { return false; }
+    try { return rawRealpathSync(cmd) === selfExecPath; } catch { return false; }
+  };
+  installSpawnHooks(emit, isNode, childHref);
+  installExecAndForkHooks(emit, selfExecPath, childHref);
 }`;
 }
 
@@ -394,24 +472,22 @@ function _parseJsonBody(
 
 /** Checks that an object has exact keys and no extras. */
 function _hasExactKeys(
-  record: Readonly<Record<string, unknown>>,
-  expectedKeys: readonly string[],
+  options: Readonly<{
+    record: Readonly<Record<string, unknown>>;
+    expectedKeys: readonly string[];
+  }>,
 ): boolean {
-  const keys = Object.keys(record);
+  const keys = Object.keys(options.record);
   return (
-    keys.length === expectedKeys.length &&
-    expectedKeys.every((key) => {
-      return Object.hasOwn(record, key);
+    keys.length === options.expectedKeys.length &&
+    options.expectedKeys.every((key) => {
+      return Object.hasOwn(options.record, key);
     })
   );
 }
 
 /** Computes realistic input token counts from `{ messages, tools }`. */
-function _computeChatUsage(body: unknown): {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-} {
+function _computeChatUsage(body: unknown): ChatUsage {
   const record = RECORD_SCHEMA.safeParse(body);
   const serialized = JSON.stringify({
     messages: record.success ? record.data["messages"] : undefined,
@@ -429,15 +505,13 @@ function _computeChatUsage(body: unknown): {
 }
 
 /** Writes an OpenAI-compatible non-streaming JSON chat completion response. */
-function _writeJsonChatResponse(options: {
-  response: ServerResponse;
-  replyText: string;
-  usage: Readonly<{
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-  }>;
-}): void {
+function _writeJsonChatResponse(
+  options: Readonly<{
+    response: ServerResponse;
+    replyText: string;
+    usage: Readonly<ChatUsage>;
+  }>,
+): void {
   options.response.writeHead(200, { "content-type": "application/json" });
   options.response.end(
     JSON.stringify({
@@ -458,15 +532,13 @@ function _writeJsonChatResponse(options: {
 }
 
 /** Writes an OpenAI-compatible SSE chat completion stream with final usage. */
-function _writeSseChatResponse(options: {
-  response: ServerResponse;
-  replyText: string;
-  usage: Readonly<{
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-  }>;
-}): void {
+function _writeSseChatResponse(
+  options: Readonly<{
+    response: ServerResponse;
+    replyText: string;
+    usage: Readonly<ChatUsage>;
+  }>,
+): void {
   const baseChunk = {
     id: "chatcmpl-cli-fixture",
     object: "chat.completion.chunk",
@@ -500,11 +572,13 @@ function _writeSseChatResponse(options: {
 }
 
 /** Writes an OpenAI-compatible JSON or SSE chat completion response. */
-function _writeDefaultChatResponse(options: {
-  response: ServerResponse;
-  body: unknown;
-  replyText: string;
-}): void {
+function _writeDefaultChatResponse(
+  options: Readonly<{
+    response: ServerResponse;
+    body: unknown;
+    replyText: string;
+  }>,
+): void {
   const usage = _computeChatUsage(options.body);
   const record = RECORD_SCHEMA.safeParse(options.body);
   if (record.success && record.data["stream"] === false) {
@@ -522,16 +596,34 @@ function _writeDefaultChatResponse(options: {
   });
 }
 
+/** Waits for `delayMs`, cancelling immediately if `response` closes early. */
+function _waitResponseDelay(
+  options: Readonly<{ response: ServerResponse; delayMs: number }>,
+): Promise<void> {
+  return new Promise((resolvePromise) => {
+    const onClose = (): void => {
+      clearTimeout(timer);
+      resolvePromise();
+    };
+    const timer = setTimeout(() => {
+      options.response.removeListener("close", onClose);
+      resolvePromise();
+    }, options.delayMs);
+    timer.unref?.();
+    options.response.once("close", onClose);
+  });
+}
+
 /** Writes a scripted `CliEndpointResponse` with optional delay. */
 async function _writeCustomResponse(
-  response: ServerResponse,
-  custom: Readonly<CliEndpointResponse>,
+  options: Readonly<{
+    response: ServerResponse;
+    custom: Readonly<CliEndpointResponse>;
+  }>,
 ): Promise<void> {
+  const { response, custom } = options;
   if (custom.delayMs !== undefined && custom.delayMs > 0) {
-    await new Promise<void>((resolvePromise) => {
-      const timer = setTimeout(resolvePromise, custom.delayMs);
-      timer.unref?.();
-    });
+    await _waitResponseDelay({ response, delayMs: custom.delayMs });
   }
   if (response.destroyed || response.writableEnded) {
     return;
@@ -548,7 +640,7 @@ async function _writeCustomResponse(
   response.end(isObjectBody ? JSON.stringify(custom.body) : custom.body);
 }
 
-/** Validates request method/body and returns a matched endpoint key if valid. */
+/** Validates request method and body and returns a matched endpoint key. */
 function _matchValidEndpoint(
   captured: Readonly<CliHttpRequest>,
 ): EndpointKey | undefined {
@@ -561,7 +653,7 @@ function _matchValidEndpoint(
   if (captured.method === "POST" && captured.path === "/api/show") {
     const parsed = RECORD_SCHEMA.safeParse(captured.body);
     return parsed.success &&
-      _hasExactKeys(parsed.data, ["model"]) &&
+      _hasExactKeys({ record: parsed.data, expectedKeys: ["model"] }) &&
       parsed.data["model"] === OBSERVED_MODEL_ID
       ? "show"
       : undefined;
@@ -569,7 +661,10 @@ function _matchValidEndpoint(
   if (captured.method === "POST" && captured.path === "/api/generate") {
     const parsed = RECORD_SCHEMA.safeParse(captured.body);
     return parsed.success &&
-      _hasExactKeys(parsed.data, ["model", "stream", "keep_alive"]) &&
+      _hasExactKeys({
+        record: parsed.data,
+        expectedKeys: ["model", "stream", "keep_alive"],
+      }) &&
       parsed.data["model"] === OBSERVED_MODEL_ID &&
       parsed.data["stream"] === false &&
       parsed.data["keep_alive"] === "10m"
@@ -584,9 +679,12 @@ function _matchValidEndpoint(
 
 /** Builds the default response for one of the four Ollama control endpoints. */
 function _buildDefaultControlResponse(
-  endpoint: Exclude<EndpointKey, "chat">,
-  state: MutableServerState,
+  options: Readonly<{
+    endpoint: Exclude<EndpointKey, "chat">;
+    state: MutableServerState;
+  }>,
 ): CliEndpointResponse {
+  const { endpoint, state } = options;
   if (endpoint === "tags") {
     return { status: 200, body: createObservedTagsPayload() };
   }
@@ -614,13 +712,9 @@ function _buildDefaultControlResponse(
 }
 
 /** Dispatches a validated request to an endpoint override or default reply. */
-async function _dispatchValidEndpoint(options: {
-  endpoint: EndpointKey;
-  captured: Readonly<CliHttpRequest>;
-  response: ServerResponse;
-  state: MutableServerState;
-  sinkUrl: string;
-}): Promise<void> {
+async function _dispatchValidEndpoint(
+  options: Readonly<DispatchValidEndpointOptions>,
+): Promise<void> {
   const { endpoint, captured, response, state, sinkUrl } = options;
   if (endpoint === "chat") {
     state.chatRequests.push(captured);
@@ -634,7 +728,7 @@ async function _dispatchValidEndpoint(options: {
     callIndex,
   });
   if (override !== undefined) {
-    await _writeCustomResponse(response, override);
+    await _writeCustomResponse({ response, custom: override });
     return;
   }
   if (endpoint === "chat") {
@@ -645,19 +739,16 @@ async function _dispatchValidEndpoint(options: {
     });
     return;
   }
-  await _writeCustomResponse(
+  await _writeCustomResponse({
     response,
-    _buildDefaultControlResponse(endpoint, state),
-  );
+    custom: _buildDefaultControlResponse({ endpoint, state }),
+  });
 }
 
 /** Handles one HTTP request on the fixture's primary fake Ollama server. */
-async function _onOllamaRequest(options: {
-  request: IncomingMessage;
-  response: ServerResponse;
-  state: MutableServerState;
-  sinkUrl: string;
-}): Promise<void> {
+async function _onOllamaRequest(
+  options: Readonly<OllamaRequestOptions>,
+): Promise<void> {
   const rawBody = await _readRequestBody(options.request);
   const parsedBody = _parseJsonBody(rawBody);
   const captured: CliHttpRequest = {
@@ -699,14 +790,15 @@ async function _listenLoopback(server: Server): Promise<number> {
   return address.port;
 }
 
-/** Closes an HTTP server, dropping any lingering keep-alive sockets. */
+/** Closes an HTTP server, stopping accepts before dropping open sockets. */
 function _closeServer(server: Server): Promise<void> {
-  server.closeAllConnections?.();
-  return new Promise((resolvePromise) => {
+  const closing = new Promise<void>((resolvePromise) => {
     server.close(() => {
       resolvePromise();
     });
   });
+  server.closeAllConnections?.();
+  return closing;
 }
 
 /** Reads and validates spawn records logged by the preload script. */
@@ -720,7 +812,11 @@ async function _readSpawnRecords(logPath: string): Promise<CliSpawnRecord[]> {
       return line.trim() !== "";
     })
     .flatMap((line) => {
-      const parsed = SPAWN_RECORD_SCHEMA.safeParse(JSON.parse(line) as unknown);
+      const parsedJson = _parseJsonBody(line);
+      if (!parsedJson.ok) {
+        return [];
+      }
+      const parsed = SPAWN_RECORD_SCHEMA.safeParse(parsedJson.value);
       if (!parsed.success) {
         return [];
       }
@@ -739,18 +835,49 @@ function _buildPreloadHref(config: Readonly<PreloadConfig>): string {
   return url.href;
 }
 
-/** Attaches bounded `SIGTERM` then `SIGKILL` timeout cleanup to a child. */
-function _armProcessTimeout(options: {
-  child: ReturnType<typeof spawn>;
-  timeoutMs: number;
-  onTimeout: () => void;
-}): () => void {
+/** Signals a detached POSIX process group or falls back to `child.kill()`. */
+function _signalProcessGroup(
+  options: Readonly<{
+    child: ChildProcess;
+    signal: NodeJS.Signals;
+    isDetached: boolean;
+  }>,
+): void {
+  const { child, signal, isDetached } = options;
+  if (isDetached && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        return;
+      }
+    }
+  }
+  child.kill(signal);
+}
+
+/** Attaches bounded `SIGTERM` then `SIGKILL` process-group timeout cleanup. */
+function _armProcessTimeout(
+  options: Readonly<ArmProcessTimeoutOptions>,
+): () => void {
   let killTimer: NodeJS.Timeout | undefined;
   const timeoutTimer = setTimeout(() => {
     options.onTimeout();
-    options.child.kill("SIGTERM");
+    _signalProcessGroup({
+      child: options.child,
+      signal: "SIGTERM",
+      isDetached: options.isDetached,
+    });
     killTimer = setTimeout(() => {
-      options.child.kill("SIGKILL");
+      _signalProcessGroup({
+        child: options.child,
+        signal: "SIGKILL",
+        isDetached: options.isDetached,
+      });
+      options.child.stdin?.destroy();
+      options.child.stdout?.destroy();
+      options.child.stderr?.destroy();
     }, 2000);
     killTimer.unref?.();
   }, options.timeoutMs);
@@ -763,30 +890,22 @@ function _armProcessTimeout(options: {
   };
 }
 
-/** Runs an async Node child process with bounded timeout and forced cleanup. */
-function _runNodeProcess(
-  options: Readonly<SpawnProcessOptions>,
+/** Attaches stdio capture and exit listeners to a spawned child process. */
+function _awaitSpawnOutcome(
+  options: Readonly<{
+    child: ChildProcess;
+    clearTimers: () => void;
+    hasTimedOut: () => boolean;
+  }>,
 ): Promise<SpawnProcessOutcome> {
+  const { child, clearTimers, hasTimedOut } = options;
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [...options.args], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
-    let timedOut = false;
-    const clearTimers = _armProcessTimeout({
-      child,
-      timeoutMs: options.timeoutMs,
-      onTimeout: () => {
-        timedOut = true;
-      },
-    });
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       stdoutChunks.push(chunk);
     });
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       stderrChunks.push(chunk);
     });
     child.once("error", (error) => {
@@ -798,13 +917,44 @@ function _runNodeProcess(
       resolvePromise({
         code,
         signal,
-        timedOut,
+        timedOut: hasTimedOut(),
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: Buffer.concat(stderrChunks).toString("utf8"),
       });
     });
-    child.stdin.end(options.input ?? "");
   });
+}
+
+/** Runs an async Node child process with bounded timeout and forced cleanup. */
+function _runNodeProcess(
+  options: Readonly<SpawnProcessOptions>,
+): Promise<SpawnProcessOutcome> {
+  const isDetached = process.platform !== "win32";
+  const child = spawn(process.execPath, [...options.args], {
+    cwd: options.cwd,
+    env: options.env,
+    detached: isDetached,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let timedOut = false;
+  const clearTimers = _armProcessTimeout({
+    child,
+    isDetached,
+    timeoutMs: options.timeoutMs,
+    onTimeout: () => {
+      timedOut = true;
+    },
+  });
+  child.stdin.on("error", () => {});
+  const outcomePromise = _awaitSpawnOutcome({
+    child,
+    clearTimers,
+    hasTimedOut: () => {
+      return timedOut;
+    },
+  });
+  child.stdin.end(options.input ?? "");
+  return outcomePromise;
 }
 
 /** Creates an empty call-count map for the server's five endpoints. */
@@ -813,11 +963,13 @@ function _createEmptyCallCounts(): MutableServerState["callCounts"] {
 }
 
 /** Resets server counters and optional resident state for a clean run. */
-function _resetServerState(options: {
-  state: MutableServerState;
-  initialResident: "warm" | "cold";
-  handlers: Readonly<CliServerHandlers>;
-}): void {
+function _resetServerState(
+  options: Readonly<{
+    state: MutableServerState;
+    initialResident: "warm" | "cold";
+    handlers: Readonly<CliServerHandlers>;
+  }>,
+): void {
   const { state, initialResident, handlers } = options;
   state.isLoaded = initialResident === "warm";
   state.expiresAtMs = Date.now() + DEFAULT_WARM_LEASE_MS;
@@ -829,15 +981,11 @@ function _resetServerState(options: {
 }
 
 /** Builds the wrapper preload configuration for one execution. */
-function _buildWrapperPreloadConfig(options: {
-  logPath: string;
-  preloadHref: string;
-  ollamaPort: number;
-  sinkPort: number;
-  runOptions: Readonly<RunCliOptions>;
-}): PreloadConfig {
+function _buildWrapperPreloadConfig(
+  options: Readonly<WrapperPreloadConfigOptions>,
+): PreloadConfig {
   const { runOptions } = options;
-  const memoryUndefined = runOptions.availableMemoryBytes === null;
+  const memoryUnavailable = runOptions.availableMemoryBytes === "unavailable";
   return {
     logPath: options.logPath,
     role: "wrapper",
@@ -845,18 +993,37 @@ function _buildWrapperPreloadConfig(options: {
     ollamaPort:
       runOptions.ollamaUnavailable === true ? undefined : options.ollamaPort,
     sinkPort: options.sinkPort,
-    availableMemoryMode: memoryUndefined ? "undefined" : "bytes",
-    availableMemoryBytes: memoryUndefined
+    availableMemoryMode: memoryUnavailable ? "undefined" : "bytes",
+    availableMemoryBytes: memoryUnavailable
       ? undefined
       : (runOptions.availableMemoryBytes ?? DEFAULT_AVAILABLE_MEMORY_BYTES),
   };
 }
 
+/** Builds the child environment for one Magpie CLI run. */
+function _buildCliRunEnv(
+  options: Readonly<{
+    runtime: Readonly<FixtureRuntime>;
+    envOverrides: Readonly<Record<string, string | undefined>> | undefined;
+  }>,
+): Record<string, string | undefined> {
+  return {
+    PATH: process.env["PATH"],
+    HOME: options.runtime.home,
+    USERPROFILE: options.runtime.home,
+    MAGPIE_HOME: options.runtime.birdHome,
+    ...options.envOverrides,
+  };
+}
+
 /** Executes one controlled Magpie CLI run against `runtime`. */
 async function _executeCliRun(
-  runtime: Readonly<FixtureRuntime>,
-  runOptions: Readonly<RunCliOptions>,
+  options: Readonly<{
+    runtime: Readonly<FixtureRuntime>;
+    runOptions: Readonly<RunCliOptions>;
+  }>,
 ): Promise<RunCliResult> {
+  const { runtime, runOptions } = options;
   const logPath = join(runtime.root, `spawns-${runtime.nextRunId()}.jsonl`);
   await writeFile(logPath, "", "utf8");
   runtime.resetSinkHits();
@@ -878,13 +1045,7 @@ async function _executeCliRun(
   const outcome = await _runNodeProcess({
     args: ["--import", importHref, MAGPIE_MAIN_PATH, ...runOptions.args],
     cwd: runtime.project,
-    env: {
-      PATH: process.env["PATH"],
-      HOME: runtime.home,
-      USERPROFILE: runtime.home,
-      MAGPIE_HOME: runtime.birdHome,
-      ...runOptions.env,
-    },
+    env: _buildCliRunEnv({ runtime, envOverrides: runOptions.env }),
     input: runOptions.input,
     timeoutMs: runOptions.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   });
@@ -901,9 +1062,9 @@ async function _executeCliRun(
 
 /** Builds the wrapper preload configuration for the positive sink probe. */
 function _buildSinkControlPreloadHref(
-  runtime: Readonly<FixtureRuntime>,
-  logPath: string,
+  options: Readonly<{ runtime: Readonly<FixtureRuntime>; logPath: string }>,
 ): string {
+  const { runtime, logPath } = options;
   return _buildPreloadHref({
     logPath,
     role: "wrapper",
@@ -915,16 +1076,11 @@ function _buildSinkControlPreloadHref(
   });
 }
 
-/** Runs an independent redirect-following probe to prove sink reachability. */
-async function _verifySinkControl(
-  runtime: Readonly<FixtureRuntime>,
-  resetFixture: () => void,
-): Promise<number> {
-  const logPath = join(
-    runtime.root,
-    `sink-control-${runtime.nextRunId()}.jsonl`,
-  );
-  await writeFile(logPath, "", "utf8");
+const SINK_PROBE_SCRIPT =
+  'const res = await fetch("http://127.0.0.1:11434/api/tags", { redirect: "follow" }); if (!res.ok) { process.exitCode = 1; }';
+
+/** Installs the temporary 302 redirect handler for the sink control probe. */
+function _installSinkRedirectHandler(runtime: Readonly<FixtureRuntime>): void {
   runtime.resetSinkHits();
   _resetServerState({
     state: runtime.state,
@@ -938,34 +1094,52 @@ async function _verifySinkControl(
       },
     },
   });
-  const outcome = await _runNodeProcess({
-    args: [
-      "--import",
-      _buildSinkControlPreloadHref(runtime, logPath),
-      "--input-type=module",
-      "--eval",
-      'const res = await fetch("http://127.0.0.1:11434/api/tags", { redirect: "follow" }); if (!res.ok) { process.exitCode = 1; }',
-    ],
-    cwd: runtime.project,
-    env: { PATH: process.env["PATH"], HOME: runtime.home },
-    input: "",
-    timeoutMs: 10_000,
-  });
-  if (outcome.code !== 0) {
-    throw new Error(
-      `Positive sink control failed (code=${String(outcome.code)}): ${outcome.stderr}`,
-    );
+}
+
+/** Runs an independent redirect-following probe to prove sink reachability. */
+async function _verifySinkControl(
+  options: Readonly<{
+    runtime: Readonly<FixtureRuntime>;
+    resetFixture: () => void;
+  }>,
+): Promise<number> {
+  const { runtime, resetFixture } = options;
+  const logPath = join(
+    runtime.root,
+    `sink-control-${runtime.nextRunId()}.jsonl`,
+  );
+  await writeFile(logPath, "", "utf8");
+  _installSinkRedirectHandler(runtime);
+  try {
+    const outcome = await _runNodeProcess({
+      args: [
+        "--import",
+        _buildSinkControlPreloadHref({ runtime, logPath }),
+        "--input-type=module",
+        "--eval",
+        SINK_PROBE_SCRIPT,
+      ],
+      cwd: runtime.project,
+      env: { PATH: process.env["PATH"], HOME: runtime.home },
+      input: "",
+      timeoutMs: 10_000,
+    });
+    if (outcome.code !== 0) {
+      throw new Error(
+        `Positive sink control failed (code=${String(outcome.code)}): ${outcome.stderr}`,
+      );
+    }
+    return runtime.getSinkHits();
+  } finally {
+    resetFixture();
   }
-  const observedHits = runtime.getSinkHits();
-  resetFixture();
-  return observedHits;
 }
 
 /** Creates and binds the fixture's primary fake Ollama HTTP server. */
 async function _startOllamaServer(
-  state: MutableServerState,
-  sinkUrl: string,
+  options: Readonly<{ state: MutableServerState; sinkUrl: string }>,
 ): Promise<{ server: Server; port: number }> {
+  const { state, sinkUrl } = options;
   const server = createServer((request, response) => {
     void _onOllamaRequest({ request, response, state, sinkUrl }).catch(() => {
       if (!response.headersSent && !response.destroyed) {
@@ -1013,11 +1187,13 @@ function _createInitialServerState(
 }
 
 /** Assembles the public `CliFixture` handle from its bound runtime state. */
-function _buildCliFixtureHandle(options: {
-  runtime: Readonly<FixtureRuntime>;
-  ollamaServer: Server;
-  sinkServer: Server;
-}): CliFixture {
+function _buildCliFixtureHandle(
+  options: Readonly<{
+    runtime: Readonly<FixtureRuntime>;
+    ollamaServer: Server;
+    sinkServer: Server;
+  }>,
+): CliFixture {
   const { runtime, ollamaServer, sinkServer } = options;
   const reset = (initialResident?: "warm" | "cold"): void => {
     runtime.resetSinkHits();
@@ -1036,11 +1212,14 @@ function _buildCliFixtureHandle(options: {
     sinkPort: runtime.sinkPort,
     sinkUrl: runtime.sinkUrl,
     runCli: (runOptions) => {
-      return _executeCliRun(runtime, runOptions);
+      return _executeCliRun({ runtime, runOptions });
     },
     verifySinkReachable: () => {
-      return _verifySinkControl(runtime, () => {
-        reset();
+      return _verifySinkControl({
+        runtime,
+        resetFixture: () => {
+          reset();
+        },
       });
     },
     reset,
@@ -1052,47 +1231,30 @@ function _buildCliFixtureHandle(options: {
 }
 
 /** Prepares the disposable directories and preload script for a fixture. */
-async function _createFixtureWorkspace(): Promise<{
-  root: string;
-  project: string;
-  home: string;
-  birdHome: string;
-  preloadHref: string;
-}> {
+async function _createFixtureWorkspace(): Promise<FixtureWorkspace> {
   const root = await mkdtemp(join(tmpdir(), "magpie-cli-fixture-"));
-  const project = join(root, "project");
-  const home = join(root, "home");
-  const birdHome = join(home, ".magpie");
-  const preloadPath = join(root, "cli-preload.mjs");
-  await Promise.all([
-    mkdir(project, { recursive: true }),
-    mkdir(home, { recursive: true }),
-    writeFile(preloadPath, _buildPreloadScriptSource(), "utf8"),
-  ]);
-  return {
-    root,
-    project,
-    home,
-    birdHome,
-    preloadHref: pathToFileURL(preloadPath).href,
-  };
+  try {
+    const project = join(root, "project");
+    const home = join(root, "home");
+    const birdHome = join(home, ".magpie");
+    const preloadPath = join(root, "cli-preload.mjs");
+    await Promise.all([
+      mkdir(project, { recursive: true }),
+      mkdir(home, { recursive: true }),
+      writeFile(preloadPath, _buildPreloadScriptSource(), "utf8"),
+    ]);
+    return {
+      root,
+      project,
+      home,
+      birdHome,
+      preloadHref: pathToFileURL(preloadPath).href,
+    };
+  } catch (error: unknown) {
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
 }
-
-type CreateRuntimeOptions = {
-  workspace: Readonly<{
-    root: string;
-    project: string;
-    home: string;
-    birdHome: string;
-    preloadHref: string;
-  }>;
-  options: Readonly<CreateCliFixtureOptions>;
-  ollamaPort: number;
-  sinkPort: number;
-  sinkUrl: string;
-  state: MutableServerState;
-  sinkCounter: { count: number };
-};
 
 /** Assembles the internal `FixtureRuntime` state for one fixture instance. */
 function _createFixtureRuntime(
@@ -1138,7 +1300,7 @@ export async function createCliFixture(
     });
     sinkServer = sink.server;
     const state = _createInitialServerState(options);
-    const ollama = await _startOllamaServer(state, sink.url);
+    const ollama = await _startOllamaServer({ state, sinkUrl: sink.url });
     ollamaServer = ollama.server;
     const runtime = _createFixtureRuntime({
       workspace,
