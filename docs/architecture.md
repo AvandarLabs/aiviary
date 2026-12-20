@@ -188,9 +188,21 @@ model fields pi expects into an exclusive (`wx`, `0600`) Ollama-only
 loopback `http://127.0.0.1:11434/v1` for `inkling-2-mini-128k` (131072-token
 context window, 32768 max tokens, `input: ["text"]`,
 `compat.maxTokensField: "max_tokens"`), keeping runtime-only fields such as the
-pinned digest and thinking default private. `checkMagpieModel()` verifies
-`http://localhost:11434/api/tags` reports the exact bare or `:latest` model
-within 3000 ms with HTTP redirects denied before a session starts. Magpie keeps
+pinned digest and thinking default private. `checkMagpieModel()` gates every real launch before spawning pi by running
+Magpie's direct loopback (`http://127.0.0.1:11434`) preflight sequence through
+`createOllama()` and `ensureReady({ phase: "launch", ... })` (receiving
+`fetch`, `Date.now`, `process.availableMemory`, and core `Output` callbacks
+from `birds/magpie/src/main.ts`, closing its direct Undici dispatcher in
+`finally`, and performing no background parent work): verifying `GET /api/tags`
+(exact bare or `:latest` match, positive byte size, pinned SHA-256 digest),
+`POST /api/show` (prescribed `inkling2_loop`/`nvfp4`/`mlx` build, required
+capabilities, high thinking default, and a single `num_ctx 131072` directive),
+and `GET /api/ps` (double-checked empty-resident cold-load admission requiring
+`max(24 GiB, installed) + 8 GiB` available memory and finite `10m`
+`POST /api/generate` preload, or warm verification skipping preload on healthy
+long-lived/indefinite leases, followed by fresh `/api/ps` final proof) with
+HTTP redirects denied and `--help`, `--version`, `--pi-help`, and rejected
+flags remaining completely network-free. Magpie keeps
 the base model prescribed through M9; M10 re-evaluates the adapter after the
 harness is built out. `--model`, `--provider`, and `--models` are refused,
 and Magpie's `magpieModelLock.ts` extension guards `session_before_switch` with

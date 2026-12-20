@@ -13,6 +13,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import magpieModelLock from "../extensions/magpieModelLock.ts";
 import { MAGPIE_MODEL } from "./model/MagpieModelHelpers/MagpieModelHelpers.ts";
+import { createCliFixture } from "./runtime/__tests__/cliFixture.ts";
 
 function _writeFixture(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -29,12 +30,10 @@ function _writeSkill(directory: string, name: string): string {
 }
 
 describe("Magpie's skill discovery", () => {
-  it("loads explicitly selected skills without discovering machine, home or project skills", () => {
-    const directory = mkdtempSync(join(tmpdir(), "magpie-skills-"));
+  it("loads explicitly selected skills without discovering machine, home or project skills", async () => {
+    const fixture = await createCliFixture({ initialResident: "warm" });
     try {
-      const home = join(directory, "home");
-      const magpieHome = join(home, ".magpie");
-      const project = join(directory, "project");
+      const { root: directory, home, birdHome: magpieHome, project } = fixture;
       _writeSkill(join(home, ".agents", "skills"), "global-probe");
       _writeSkill(join(magpieHome, "agent", "skills"), "home-probe");
       _writeSkill(join(project, ".agents", "skills"), "project-probe");
@@ -54,7 +53,6 @@ describe("Magpie's skill discovery", () => {
         }
       `,
       );
-      const mainPath = fileURLToPath(new URL("./main.ts", import.meta.url));
       const args = [
         "--mode",
         "rpc",
@@ -65,40 +63,32 @@ describe("Magpie's skill discovery", () => {
         "--extension",
         extensionPath,
       ];
-      const result = spawnSync(
-        process.execPath,
-        [
-          "--input-type=module",
-          "--eval",
-          `
-          globalThis.fetch = async () => Response.json({ models: [{ name: ${JSON.stringify(MAGPIE_MODEL.id)} }] });
-          process.argv = ${JSON.stringify([process.execPath, mainPath, ...args])};
-          await import(${JSON.stringify(mainPath)});
-        `,
-        ],
-        {
-          cwd: project,
-          env: {
-            ...process.env,
-            HOME: home,
-            USERPROFILE: home,
-            MAGPIE_HOME: magpieHome,
-            MAGPIE_OFFLINE: "1",
-          },
-          encoding: "utf8",
-          timeout: 15000,
-          input: "",
-        },
-      );
-      expect(result.error).toBeUndefined();
-      expect(result.status, result.stderr).toBe(0);
+      const result = await fixture.runCli({
+        args,
+        env: { MAGPIE_OFFLINE: "1" },
+        input: "",
+        timeoutMs: 15_000,
+      });
+      expect(result.timedOut).toBe(false);
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.unexpectedRequests).toEqual([]);
+      expect(
+        result.requests.map(({ method, path }) => {
+          return `${method} ${path}`;
+        }),
+      ).toEqual([
+        "GET /api/tags",
+        "POST /api/show",
+        "GET /api/ps",
+        "GET /api/ps",
+      ]);
       const prompt = readFileSync(promptPath, "utf8");
       expect(prompt).toContain("explicit-probe");
       expect(prompt).not.toContain("global-probe");
       expect(prompt).not.toContain("home-probe");
       expect(prompt).not.toContain("project-probe");
     } finally {
-      rmSync(directory, { recursive: true, force: true });
+      await fixture.close();
     }
   }, 20000);
 

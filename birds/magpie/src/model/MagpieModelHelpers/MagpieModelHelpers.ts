@@ -1,87 +1,39 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { isTargetName, MAGPIE_MODEL } from "../prescription/prescription.ts";
+import type { BirdModelReadiness } from "@avandar/aiviary-core";
+import type { Dispatcher } from "undici";
+import {
+  createDirectDispatcher,
+  createOllama,
+} from "../../runtime/ollama/ollama.ts";
+import type {
+  CreateDeadlineSignal,
+  OllamaDeadlines,
+} from "../../runtime/ollama/ollama.ts";
+import { ensureReady } from "../../runtime/readiness/readiness.ts";
+import { MAGPIE_MODEL } from "../prescription/prescription.ts";
 
 export { MAGPIE_MODEL };
 
-const OLLAMA_TAGS_URL = "http://localhost:11434/api/tags";
-
-type MagpieModelReadiness =
-  | { available: true }
-  | { available: false; message: string; fix: string };
-
-type OllamaModelPayloadResult =
-  | { kind: "payload"; payload: unknown }
-  | {
-      kind: "failure";
-      readiness: Exclude<MagpieModelReadiness, { available: true }>;
-    };
-
-function _isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function _getOllamaModelNamesFromPayload(
-  payload: unknown,
-): string[] | undefined {
-  if (!_isRecord(payload) || !Array.isArray(payload["models"])) {
-    return undefined;
-  }
-  const models: unknown[] = payload["models"];
-  const modelNames = models.flatMap((model) => {
-    if (!_isRecord(model) || typeof model["name"] !== "string") {
-      return [];
-    }
-    return [model["name"]];
-  });
-  return modelNames.length === models.length ? modelNames : undefined;
-}
-
-function _buildFailure(message: string, fix: string): OllamaModelPayloadResult {
-  return { kind: "failure", readiness: { available: false, message, fix } };
-}
-
-async function _fetchOllamaModelPayload(
-  fetcher: typeof fetch,
-): Promise<OllamaModelPayloadResult> {
-  let response: Response;
-  try {
-    response = await fetcher(OLLAMA_TAGS_URL, {
-      redirect: "error",
-      signal: AbortSignal.timeout(3000),
-    });
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? ` (${error.message})` : "";
-    return _buildFailure(
-      `Ollama is unavailable at http://localhost:11434${detail}.`,
-      "Start the local server with `ollama serve`, then retry.",
-    );
-  }
-  if (
-    response.redirected ||
-    response.type === "opaqueredirect" ||
-    (response.status >= 300 && response.status < 400)
-  ) {
-    return _buildFailure(
-      "Ollama returned a redirect while listing models; redirects are denied.",
-      "Point Ollama directly at http://localhost:11434 without redirects, then retry Magpie.",
-    );
-  }
-  if (!response.ok) {
-    return _buildFailure(
-      `Ollama returned HTTP ${response.status} while listing models.`,
-      "Check the local Ollama server, then retry Magpie.",
-    );
-  }
-  try {
-    return { kind: "payload", payload: await response.json() };
-  } catch {
-    return _buildFailure(
-      "Ollama returned an unreadable model list.",
-      "Check the local Ollama server, then retry Magpie.",
-    );
-  }
-}
+/** Injectable runtime dependencies for parent preflight in `checkMagpieModel`. */
+export type CheckMagpieModelDependencies = {
+  /** Millisecond wall-clock reader (defaults to `Date.now`). */
+  now?: () => number;
+  /** Local available memory reader in bytes (defaults to `process.availableMemory`). */
+  availableMemory?: () => number | undefined;
+  /** Optional progress callback invoked before a cold load begins. */
+  onProgress?: (message: string) => void;
+  /** Optional warning callback forwarded to readiness verification. */
+  onWarning?: (message: string) => void;
+  /** Direct Undici dispatcher factory (defaults to `createDirectDispatcher`). */
+  createDispatcher?: () => Dispatcher;
+  /** Optional per-operation deadline overrides. */
+  deadlines?: Readonly<Partial<OllamaDeadlines>>;
+  /** Optional deadline signal factory for deterministic timeout tests. */
+  createDeadlineSignal?: CreateDeadlineSignal;
+  /** Optional caller abort signal propagated through preflight. */
+  signal?: AbortSignal;
+};
 
 /**
  * Writes Magpie's fixed Ollama-only `models.json` exclusively into a fresh
@@ -118,36 +70,47 @@ export async function writeMagpieModelsConfig(agentDir: string): Promise<void> {
 }
 
 /**
- * Checks whether Ollama has Magpie's prescribed model, with actionable
- * diagnostics when a local session cannot start.
+ * Verifies local Ollama readiness for Magpie's prescribed model at parent
+ * launch, admitting safe cold loads and proving final residency before spawn.
  *
- * @param fetcher Fetch implementation, defaulting to the global fetch.
- * @returns Whether Magpie can start, with an actionable diagnostic on failure.
+ * Always closes its direct Undici dispatcher in `finally`, including on
+ * readiness failures or caller aborts.
+ *
+ * @param fetcher Fetch implementation, defaulting to global `fetch`.
+ * @param dependencies Optional clock, memory, output, and transport overrides.
+ * @returns `{ available: true }` only after final proof, or actionable failure.
  */
 export async function checkMagpieModel(
   fetcher: typeof fetch = fetch,
-): Promise<MagpieModelReadiness> {
-  const payloadResult = await _fetchOllamaModelPayload(fetcher);
-  if (payloadResult.kind === "failure") {
-    return payloadResult.readiness;
+  dependencies: Readonly<CheckMagpieModelDependencies> = {},
+): Promise<BirdModelReadiness> {
+  const dispatcher = (
+    dependencies.createDispatcher ?? createDirectDispatcher
+  )();
+  try {
+    const ollama = createOllama({
+      fetcher,
+      dispatcher,
+      deadlines: dependencies.deadlines,
+      createDeadlineSignal: dependencies.createDeadlineSignal,
+    });
+    const result = await ensureReady({
+      phase: "launch",
+      signal: dependencies.signal,
+      dependencies: {
+        ollama,
+        now: dependencies.now ?? Date.now,
+        availableMemory:
+          dependencies.availableMemory ??
+          (() => {
+            return process.availableMemory();
+          }),
+        onProgress: dependencies.onProgress,
+        onWarning: dependencies.onWarning,
+      },
+    });
+    return result.ok ? { available: true } : result.failure;
+  } finally {
+    await dispatcher.close();
   }
-  const modelNames = _getOllamaModelNamesFromPayload(payloadResult.payload);
-  if (modelNames === undefined) {
-    return {
-      available: false,
-      message: "Ollama returned an invalid model list.",
-      fix: "Check the local Ollama server, then retry Magpie.",
-    };
-  }
-
-  const hasMagpieModel = modelNames.some((name) => {
-    return isTargetName(name);
-  });
-  return hasMagpieModel
-    ? { available: true }
-    : {
-        available: false,
-        message: `Ollama does not have ${MAGPIE_MODEL.id}.`,
-        fix: `Create a Modelfile with FROM inkling-2-mini and PARAMETER num_ctx 131072, then run \`ollama create ${MAGPIE_MODEL.id} -f Modelfile\`.`,
-      };
 }

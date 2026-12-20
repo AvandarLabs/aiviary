@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runBird } from "@avandar/aiviary-core";
+import { Output, runBird } from "@avandar/aiviary-core";
 import { MAGPIE_BRAND } from "./brand.ts";
 import {
   checkMagpieModel,
@@ -22,6 +22,14 @@ const packageDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const { version } = JSON.parse(
   readFileSync(join(packageDir, "package.json"), "utf8"),
 ) as { version: string };
+const checkModelDependencies = {
+  now: Date.now,
+  availableMemory: () => {
+    return process.availableMemory();
+  },
+  onProgress: Output.progress,
+  onWarning: Output.warning,
+};
 
 process.exitCode = await runBird(
   {
@@ -40,7 +48,9 @@ process.exitCode = await runBird(
     },
     isolation: {
       writeModels: writeMagpieModelsConfig,
-      checkModel: checkMagpieModel,
+      checkModel: () => {
+        return checkMagpieModel(fetch, checkModelDependencies);
+      },
     },
   },
   process.argv.slice(2),

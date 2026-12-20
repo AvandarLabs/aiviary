@@ -80,10 +80,11 @@ helpers shared by Magpie's model and runtime checks:
   workspace lockfile) for explicit direct HTTP dispatch without proxy
   discovery. `@avandar/aiviary-core`, `birds/magpie-legacy`, and sealed
   evaluation baselines remain untouched.
-- Parent startup readiness stays connected through `checkMagpieModel()` in
-  `MagpieModelHelpers.ts` (using `isTargetName()` for strict tag matching)
-  until the full Ollama inspection, lease admission, and child session runtime
-  modules are wired in subsequent M3 steps.
+- Parent startup readiness runs through `checkMagpieModel()` in
+  `MagpieModelHelpers.ts`, wired from `birds/magpie/src/main.ts` to the full
+  bounded Ollama inspection, cold-load admission, and warm-lease proof
+  described below. Child session enforcement, lease renewal, and response
+  accounting remain to be wired in subsequent M3 steps.
 
 ## Bounded Direct Ollama Observation Adapter
 
@@ -236,6 +237,58 @@ requests an indefinite lease. Any finite `10m` lease acquired or renewed by
 Magpie expires naturally in Ollama if the process exits or crashes. Live warm
 `/api/ps` responses and indefinite-lease encodings on Ollama 0.40.21 remain to
 be confirmed on the prescribed host in Task 10.
+
+## Parent Preflight Wiring and Controlled CLI Verification
+
+`birds/magpie/src/main.ts` wires `BirdDefinition.isolation.checkModel` to
+`checkMagpieModel(fetch, dependencies)`, injecting `Date.now`,
+`() => process.availableMemory()`, `Output.progress`, and `Output.warning` at
+the entry boundary while keeping `isolation.writeModels` unchanged and running
+no background work in the parent process.
+
+- **Direct dispatcher lifecycle:** `checkMagpieModel()` preserves its
+  injectable `fetcher` first parameter for helper tests and accepts optional
+  dependencies (`now`, `availableMemory`, `onProgress`, `onWarning`,
+  `createDispatcher`, `deadlines`, `createDeadlineSignal`, `signal`). It
+  constructs a fresh direct Undici dispatcher per check via
+  `createDirectDispatcher()`, executes `ensureReady({ phase: "launch", ... })`,
+  returns `{ available: true }` only after final proof (or the typed
+  `BirdModelReadiness` failure reported once through core `Output.error`), and
+  always awaits `dispatcher.close()` in `finally`, including on failed reads
+  and caller aborts.
+- **Network-free paths and recovery copy:** Because `@avandar/aiviary-core`
+  runs `checkModel()` only before a real launch, `--help`, `--version`,
+  `--pi-help`, forbidden redirects (`--agent-dir`, `--session-dir`,
+  `--api-key`), and locked model flags (`--model`, `--models`, `--provider` in
+  split, equals, and missing-value forms) make zero HTTP calls. Preflight
+  failures never echo arbitrary server strings and name concrete remedies:
+  `ollama serve` and retry for unreachable/timed-out endpoints,
+  `ollama --version` and `ollama show inkling-2-mini-128k` for bad statuses,
+  redirects, schema/build mismatches, or digest mismatches, separate Modelfile
+  lines (`FROM inkling-2-mini`, `PARAMETER num_ctx 131072`) plus
+  `ollama create inkling-2-mini-128k -f Modelfile` and digest verification for
+  missing tags, and observed vs required values with `ollama ps` and relaunch
+  guidance for memory, resident, context, or lease failures.
+- **Controlled real-CLI fixture:** `birds/magpie/src/runtime/__tests__/cliFixture.ts`
+  and `cliPreflight.test.ts` execute the real `birds/magpie/src/main.ts` entry
+  against an ephemeral loopback fake Ollama server and an independent redirect
+  sink server. A temporary preload forwarded into spawned Node children via
+  `syncBuiltinESMExports()` remaps only `127.0.0.1:11434` sockets, allows the
+  sink address (proved reachable by an independent redirect-following positive
+  control before asserting zero sink hits), blocks all other outbound sockets,
+  and injects controlled `process.availableMemory()` readings in the wrapper
+  without mocking runtime code, hooks, CLI, fetch redirect behavior, or the
+  provider.
+- **Shared evaluation fake compatibility (D20):**
+  `scripts/magpie-eval/launchProbe/fakeOllama.ts` extends only its loopback
+  fake for current Magpie while leaving `birds/magpie-legacy`, bare pi, sealed
+  manifests, wire goldens, and existing assertions untouched. It preserves
+  `modelAvailable: false`, request capture, reply text, and legacy fixed usage
+  for frozen arms, enriches `/api/tags` with observed size and pinned digest,
+  serves observed `POST /api/show`, healthy long-lived synthetic `GET /api/ps`,
+  and exact finite `POST /api/generate` with per-server refreshed expiry, and
+  derives body-based chat `prompt_tokens` / `total_tokens` for current Magpie
+  traffic after a successful `POST /api/show`.
 
 ## Deliberate Digest Replacement Policy
 

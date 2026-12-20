@@ -1,0 +1,1165 @@
+import { spawn } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { z } from "zod";
+import {
+  OBSERVED_MODEL_ID,
+  createObservedShowPayload,
+  createObservedTagsPayload,
+  createSyntheticAcquirePayload,
+  createSyntheticPsPayload,
+  createSyntheticResidentRow,
+} from "./observations.ts";
+
+/** Absolute path to Magpie's real CLI entry point. */
+export const MAGPIE_MAIN_PATH = fileURLToPath(
+  new URL("../../main.ts", import.meta.url),
+);
+
+const DEFAULT_AVAILABLE_MEMORY_BYTES = 48 * 2 ** 30;
+const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_WARM_LEASE_MS = 20 * 60_000;
+const RENEWED_LEASE_MS = 10 * 60_000;
+
+const RECORD_SCHEMA = z.record(z.string(), z.unknown());
+const SPAWN_RECORD_SCHEMA = z.object({
+  kind: z.literal("spawn"),
+  role: z.enum(["wrapper", "child"]),
+  op: z.string(),
+  command: z.string(),
+  args: z.array(z.string()),
+  cwd: z.string(),
+});
+
+/** Recorded child-process spawn emitted by the test preload. */
+export type CliSpawnRecord = {
+  role: "wrapper" | "child";
+  op: string;
+  command: string;
+  args: string[];
+  cwd: string;
+};
+
+/** Captured HTTP request received by the fixture's loopback Ollama server. */
+export type CliHttpRequest = {
+  method: string;
+  path: string;
+  rawBody: string;
+  body: unknown;
+};
+
+/** Custom HTTP response returned by an endpoint handler override. */
+export type CliEndpointResponse = {
+  status: number;
+  headers?: Readonly<Record<string, string>>;
+  body?: string | Record<string, unknown>;
+  delayMs?: number;
+};
+
+/** Endpoint handler callback for scripted preflight or chat behavior. */
+export type CliEndpointHandler = (
+  request: Readonly<CliHttpRequest>,
+  context: Readonly<{ sinkUrl: string; callIndex: number }>,
+) =>
+  | CliEndpointResponse
+  | Promise<CliEndpointResponse>
+  | undefined
+  | Promise<undefined>;
+
+/** Per-endpoint scripted overrides for the fixture's fake Ollama server. */
+export type CliServerHandlers = {
+  tags?: CliEndpointHandler;
+  show?: CliEndpointHandler;
+  ps?: CliEndpointHandler;
+  generate?: CliEndpointHandler;
+  chat?: CliEndpointHandler;
+};
+
+/** Options for creating a disposable real-CLI Magpie test fixture. */
+export type CreateCliFixtureOptions = {
+  /** Initial server resident mode (`"warm"` skips load; `"cold"` starts empty). */
+  initialResident?: "warm" | "cold";
+  /** Default assistant reply text for `/v1/chat/completions`. */
+  replyText?: string;
+  /** Optional endpoint handler overrides applied to the loopback server. */
+  handlers?: Readonly<CliServerHandlers>;
+};
+
+/** Options for one `runCli()` execution against the fixture. */
+export type RunCliOptions = {
+  args: readonly string[];
+  input?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  /**
+   * Controlled `process.availableMemory()` return value in the wrapper preload.
+   * Pass `null` to simulate an unavailable (`undefined`) memory reading.
+   */
+  availableMemoryBytes?: number | null;
+  /** When true, sockets to `127.0.0.1:11434` fail with `ECONNREFUSED`. */
+  ollamaUnavailable?: boolean;
+  /** Optional per-run server handler overrides. */
+  handlers?: Readonly<CliServerHandlers>;
+  /** Reset resident state before this run (`"warm"` or `"cold"`). */
+  initialResident?: "warm" | "cold";
+  /** Bounded execution timeout in milliseconds (defaults to 20000 ms). */
+  timeoutMs?: number;
+};
+
+/** Result of one controlled real-CLI execution. */
+export type RunCliResult = {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  spawns: CliSpawnRecord[];
+  requests: CliHttpRequest[];
+  chatRequests: CliHttpRequest[];
+  unexpectedRequests: CliHttpRequest[];
+  sinkHits: number;
+};
+
+/** Handle for a disposable real-CLI Magpie fixture with redirect sink. */
+export type CliFixture = {
+  root: string;
+  project: string;
+  home: string;
+  birdHome: string;
+  ollamaPort: number;
+  sinkPort: number;
+  sinkUrl: string;
+  /** Executes real `birds/magpie/src/main.ts` under the socket-remapping preload. */
+  runCli: (options: Readonly<RunCliOptions>) => Promise<RunCliResult>;
+  /**
+   * Independent positive control proving the preload allows connections to the
+   * redirect sink when a redirect is followed, then resets the sink counter.
+   */
+  verifySinkReachable: () => Promise<number>;
+  /** Resets captured counters and optionally updates resident mode. */
+  reset: (initialResident?: "warm" | "cold") => void;
+  /** Stops both HTTP servers and deletes the disposable temporary root. */
+  close: () => Promise<void>;
+};
+
+type EndpointKey = "tags" | "show" | "ps" | "generate" | "chat";
+
+type PreloadConfig = {
+  logPath: string;
+  role: "wrapper" | "child";
+  preloadHref: string;
+  ollamaPort: number | undefined;
+  sinkPort: number;
+  availableMemoryMode: "bytes" | "undefined";
+  availableMemoryBytes: number | undefined;
+};
+
+type MutableServerState = {
+  isLoaded: boolean;
+  expiresAtMs: number;
+  replyText: string;
+  handlers: Readonly<CliServerHandlers>;
+  requests: CliHttpRequest[];
+  chatRequests: CliHttpRequest[];
+  unexpectedRequests: CliHttpRequest[];
+  callCounts: Record<EndpointKey, number>;
+};
+
+type SpawnProcessOptions = {
+  args: readonly string[];
+  cwd: string;
+  env: Readonly<Record<string, string | undefined>>;
+  input: string | undefined;
+  timeoutMs: number;
+};
+
+type SpawnProcessOutcome = {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+};
+
+type FixtureRuntime = {
+  root: string;
+  project: string;
+  home: string;
+  birdHome: string;
+  preloadHref: string;
+  defaultInitialResident: "warm" | "cold";
+  defaultHandlers: Readonly<CliServerHandlers>;
+  ollamaPort: number;
+  sinkPort: number;
+  sinkUrl: string;
+  state: MutableServerState;
+  getSinkHits: () => number;
+  resetSinkHits: () => void;
+  nextRunId: () => number;
+};
+
+/** Builds preload socket target parsing and argument rewriting helpers. */
+function _buildPreloadConnectHelpers(): string {
+  return `
+function parseConnectTarget(args) {
+  const first = args[0];
+  if (Array.isArray(first) && typeof first[0] === "object" && first[0] !== null) {
+    return { host: first[0].host ?? first[0].path, port: first[0].port };
+  }
+  if (typeof first === "object" && first !== null) {
+    return { host: first.host ?? first.path, port: first.port };
+  }
+  if (typeof first === "number" || (typeof first === "string" && !Number.isNaN(Number(first)))) {
+    return { port: Number(first), host: typeof args[1] === "string" ? args[1] : "127.0.0.1" };
+  }
+  return { host: first, port: undefined };
+}
+function rewriteConnectArgs(targetPort, args) {
+  const first = args[0];
+  if (Array.isArray(first) && typeof first[0] === "object" && first[0] !== null) {
+    const updated = { ...first[0], host: "127.0.0.1", port: targetPort, family: 4 };
+    delete updated.lookup;
+    const copied = [updated, first[1]];
+    Object.getOwnPropertySymbols(first).forEach((sym) => { copied[sym] = first[sym]; });
+    return [copied, ...args.slice(1)];
+  }
+  if (typeof first === "object" && first !== null) {
+    const updated = { ...first, host: "127.0.0.1", port: targetPort, family: 4 };
+    delete updated.lookup;
+    return [updated, ...args.slice(1)];
+  }
+  if (typeof args[1] === "string") {
+    return [targetPort, "127.0.0.1", ...args.slice(2)];
+  }
+  return [targetPort, "127.0.0.1", ...args.slice(1)];
+}`;
+}
+
+/** Builds preload hooks remapping `127.0.0.1:11434` and allowing the sink. */
+function _buildPreloadNetworkHooks(): string {
+  return `
+function installNetworkHooks(config) {
+  const originalConnect = net.Socket.prototype.connect;
+  net.Socket.prototype.connect = function wrappedConnect(...args) {
+    const { host, port } = parseConnectTarget(args);
+    const normalizedHost = host === undefined ? "127.0.0.1" : String(host);
+    if (Number(port) === 11434 && normalizedHost === "127.0.0.1") {
+      if (typeof config.ollamaPort === "number") {
+        return originalConnect.apply(this, rewriteConnectArgs(config.ollamaPort, args));
+      }
+      const refused = Object.assign(new Error("ECONNREFUSED 127.0.0.1:11434"), { code: "ECONNREFUSED" });
+      queueMicrotask(() => { this.destroy(refused); });
+      return this;
+    }
+    if (typeof config.sinkPort === "number" && Number(port) === config.sinkPort && normalizedHost === "127.0.0.1") {
+      return originalConnect.apply(this, args);
+    }
+    const blocked = Object.assign(new Error(\`Blocked outbound socket: \${normalizedHost}:\${port}\`), { code: "ECONNREFUSED" });
+    queueMicrotask(() => { this.destroy(blocked); });
+    return this;
+  };
+  tls.connect = function blockedTls() {
+    throw Object.assign(new Error("Blocked outbound TLS in cliFixture."), { code: "ECONNREFUSED" });
+  };
+  dgram.createSocket = function blockedDgram() {
+    throw Object.assign(new Error("Blocked outbound UDP in cliFixture."), { code: "EACCES" });
+  };
+}`;
+}
+
+/** Builds the preload process-spawn recording and child-forwarding source. */
+function _buildPreloadProcessSource(): string {
+  return `
+function normalizeSpawnArgs(rawArgs) {
+  const command = rawArgs[0];
+  let args = [];
+  let options = undefined;
+  let restStart = 1;
+  if (Array.isArray(rawArgs[1])) {
+    args = rawArgs[1].map((item) => String(item));
+    restStart = 2;
+  }
+  if (typeof rawArgs[restStart] === "object" && rawArgs[restStart] !== null && !Array.isArray(rawArgs[restStart])) {
+    options = rawArgs[restStart];
+    restStart += 1;
+  }
+  return { command, args, options, tail: rawArgs.slice(restStart) };
+}
+function installProcessHooks(emit, rawRealpathSync, selfExecPath, childHref) {
+  const isNode = (cmd) => {
+    if (typeof cmd !== "string" || cmd === "") { return false; }
+    try { return rawRealpathSync(cmd) === selfExecPath; } catch { return false; }
+  };
+  ["spawn", "spawnSync", "execFile", "execFileSync"].forEach((name) => {
+    const orig = childProcess[name];
+    if (typeof orig !== "function") { return; }
+    childProcess[name] = function wrappedSpawn(...rawArgs) {
+      const { command, args, options, tail } = normalizeSpawnArgs(rawArgs);
+      emit({ kind: "spawn", op: name, command: String(command), args, cwd: options?.cwd ? String(options.cwd) : process.cwd() });
+      const already = args.some((item) => item.includes("cli-preload.mjs?cfg="));
+      const forwarded = isNode(String(command)) && !already ? ["--import", childHref, ...args] : args;
+      return options !== undefined ? orig.call(this, command, forwarded, options, ...tail) : orig.call(this, command, forwarded, ...tail);
+    };
+  });
+  ["exec", "execSync"].forEach((name) => {
+    const orig = childProcess[name];
+    if (typeof orig !== "function") { return; }
+    childProcess[name] = function wrappedExec(command, ...rest) {
+      const options = typeof rest[0] === "object" && rest[0] !== null ? rest[0] : undefined;
+      emit({ kind: "spawn", op: name, command: String(command), args: [], cwd: options?.cwd ? String(options.cwd) : process.cwd() });
+      return orig.call(this, command, ...rest);
+    };
+  });
+  const origFork = childProcess.fork;
+  childProcess.fork = function wrappedFork(modulePath, ...rest) {
+    const args = Array.isArray(rest[0]) ? rest[0].map((item) => String(item)) : [];
+    const options = Array.isArray(rest[0]) ? rest[1] : rest[0];
+    emit({ kind: "spawn", op: "fork", command: selfExecPath, args: [String(modulePath), ...args], cwd: options?.cwd ? String(options.cwd) : process.cwd() });
+    const nextOptions = { ...options, execArgv: ["--import", childHref, ...(options?.execArgv ?? [])] };
+    return origFork.call(this, modulePath, args, nextOptions);
+  };
+}`;
+}
+
+/** Builds the complete ESM preload script written into the disposable root. */
+function _buildPreloadScriptSource(): string {
+  return `import childProcess from "node:child_process";
+import dgram from "node:dgram";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
+import { resolve } from "node:path";
+import tls from "node:tls";
+${_buildPreloadConnectHelpers()}
+${_buildPreloadNetworkHooks()}
+${_buildPreloadProcessSource()}
+const rawCfg = new URL(import.meta.url).searchParams.get("cfg");
+const config = rawCfg ? JSON.parse(Buffer.from(rawCfg, "base64url").toString("utf8")) : undefined;
+if (config !== undefined && typeof config.logPath === "string") {
+  const rawOpenSync = fs.openSync.bind(fs);
+  const rawWriteSync = fs.writeSync.bind(fs);
+  const rawRealpathSync = fs.realpathSync.bind(fs);
+  const selfExecPath = rawRealpathSync(process.execPath);
+  const logFd = rawOpenSync(resolve(config.logPath), fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT, 0o600);
+  const childUrl = new URL(String(config.preloadHref));
+  childUrl.searchParams.set("cfg", Buffer.from(JSON.stringify({ ...config, role: "child" }), "utf8").toString("base64url"));
+  const emit = (record) => {
+    try { rawWriteSync(logFd, \`\${JSON.stringify({ ...record, role: config.role })}\\n\`); } catch {}
+  };
+  if (config.role === "wrapper") {
+    if (config.availableMemoryMode === "undefined") {
+      process.availableMemory = () => undefined;
+    } else if (typeof config.availableMemoryBytes === "number") {
+      const bytes = config.availableMemoryBytes;
+      process.availableMemory = () => bytes;
+    }
+  }
+  installProcessHooks(emit, rawRealpathSync, selfExecPath, childUrl.href);
+  installNetworkHooks(config);
+  syncBuiltinESMExports();
+}
+`;
+}
+
+/** Reads an incoming HTTP request body into a UTF-8 string. */
+function _readRequestBody(request: IncomingMessage): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      resolvePromise(Buffer.concat(chunks).toString("utf8"));
+    });
+    request.on("error", reject);
+  });
+}
+
+/** Parses a JSON request body when present, returning `undefined` if empty. */
+function _parseJsonBody(
+  rawBody: string,
+): { ok: true; value: unknown } | { ok: false } {
+  if (rawBody === "") {
+    return { ok: true, value: undefined };
+  }
+  try {
+    return { ok: true, value: JSON.parse(rawBody) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Checks that an object has exact keys and no extras. */
+function _hasExactKeys(
+  record: Readonly<Record<string, unknown>>,
+  expectedKeys: readonly string[],
+): boolean {
+  const keys = Object.keys(record);
+  return (
+    keys.length === expectedKeys.length &&
+    expectedKeys.every((key) => {
+      return Object.hasOwn(record, key);
+    })
+  );
+}
+
+/** Computes realistic input token counts from `{ messages, tools }`. */
+function _computeChatUsage(body: unknown): {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+} {
+  const record = RECORD_SCHEMA.safeParse(body);
+  const serialized = JSON.stringify({
+    messages: record.success ? record.data["messages"] : undefined,
+    tools: record.success ? record.data["tools"] : undefined,
+  });
+  const promptTokens = Math.max(
+    1,
+    Math.ceil(Array.from(serialized).length / 4),
+  );
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: 2,
+    total_tokens: promptTokens + 2,
+  };
+}
+
+/** Writes an OpenAI-compatible non-streaming JSON chat completion response. */
+function _writeJsonChatResponse(options: {
+  response: ServerResponse;
+  replyText: string;
+  usage: Readonly<{
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+  }>;
+}): void {
+  options.response.writeHead(200, { "content-type": "application/json" });
+  options.response.end(
+    JSON.stringify({
+      id: "chatcmpl-cli-fixture",
+      object: "chat.completion",
+      created: 0,
+      model: OBSERVED_MODEL_ID,
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: options.replyText },
+          finish_reason: "stop",
+        },
+      ],
+      usage: options.usage,
+    }),
+  );
+}
+
+/** Writes an OpenAI-compatible SSE chat completion stream with final usage. */
+function _writeSseChatResponse(options: {
+  response: ServerResponse;
+  replyText: string;
+  usage: Readonly<{
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+  }>;
+}): void {
+  const baseChunk = {
+    id: "chatcmpl-cli-fixture",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: OBSERVED_MODEL_ID,
+  };
+  options.response.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache",
+  });
+  options.response.write(
+    `data: ${JSON.stringify({
+      ...baseChunk,
+      choices: [
+        {
+          index: 0,
+          delta: { role: "assistant", content: options.replyText },
+          finish_reason: null,
+        },
+      ],
+    })}\n\n`,
+  );
+  options.response.write(
+    `data: ${JSON.stringify({
+      ...baseChunk,
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      usage: options.usage,
+    })}\n\n`,
+  );
+  options.response.end("data: [DONE]\n\n");
+}
+
+/** Writes an OpenAI-compatible JSON or SSE chat completion response. */
+function _writeDefaultChatResponse(options: {
+  response: ServerResponse;
+  body: unknown;
+  replyText: string;
+}): void {
+  const usage = _computeChatUsage(options.body);
+  const record = RECORD_SCHEMA.safeParse(options.body);
+  if (record.success && record.data["stream"] === false) {
+    _writeJsonChatResponse({
+      response: options.response,
+      replyText: options.replyText,
+      usage,
+    });
+    return;
+  }
+  _writeSseChatResponse({
+    response: options.response,
+    replyText: options.replyText,
+    usage,
+  });
+}
+
+/** Writes a scripted `CliEndpointResponse` with optional delay. */
+async function _writeCustomResponse(
+  response: ServerResponse,
+  custom: Readonly<CliEndpointResponse>,
+): Promise<void> {
+  if (custom.delayMs !== undefined && custom.delayMs > 0) {
+    await new Promise<void>((resolvePromise) => {
+      const timer = setTimeout(resolvePromise, custom.delayMs);
+      timer.unref?.();
+    });
+  }
+  if (response.destroyed || response.writableEnded) {
+    return;
+  }
+  const isObjectBody = typeof custom.body === "object" && custom.body !== null;
+  const headers: Record<string, string> = isObjectBody
+    ? { "content-type": "application/json", ...custom.headers }
+    : { ...custom.headers };
+  response.writeHead(custom.status, headers);
+  if (custom.body === undefined) {
+    response.end();
+    return;
+  }
+  response.end(isObjectBody ? JSON.stringify(custom.body) : custom.body);
+}
+
+/** Validates request method/body and returns a matched endpoint key if valid. */
+function _matchValidEndpoint(
+  captured: Readonly<CliHttpRequest>,
+): EndpointKey | undefined {
+  if (captured.method === "GET" && captured.path === "/api/tags") {
+    return captured.rawBody === "" ? "tags" : undefined;
+  }
+  if (captured.method === "GET" && captured.path === "/api/ps") {
+    return captured.rawBody === "" ? "ps" : undefined;
+  }
+  if (captured.method === "POST" && captured.path === "/api/show") {
+    const parsed = RECORD_SCHEMA.safeParse(captured.body);
+    return parsed.success &&
+      _hasExactKeys(parsed.data, ["model"]) &&
+      parsed.data["model"] === OBSERVED_MODEL_ID
+      ? "show"
+      : undefined;
+  }
+  if (captured.method === "POST" && captured.path === "/api/generate") {
+    const parsed = RECORD_SCHEMA.safeParse(captured.body);
+    return parsed.success &&
+      _hasExactKeys(parsed.data, ["model", "stream", "keep_alive"]) &&
+      parsed.data["model"] === OBSERVED_MODEL_ID &&
+      parsed.data["stream"] === false &&
+      parsed.data["keep_alive"] === "10m"
+      ? "generate"
+      : undefined;
+  }
+  if (captured.method === "POST" && captured.path === "/v1/chat/completions") {
+    return RECORD_SCHEMA.safeParse(captured.body).success ? "chat" : undefined;
+  }
+  return undefined;
+}
+
+/** Builds the default response for one of the four Ollama control endpoints. */
+function _buildDefaultControlResponse(
+  endpoint: Exclude<EndpointKey, "chat">,
+  state: MutableServerState,
+): CliEndpointResponse {
+  if (endpoint === "tags") {
+    return { status: 200, body: createObservedTagsPayload() };
+  }
+  if (endpoint === "show") {
+    return { status: 200, body: createObservedShowPayload() };
+  }
+  if (endpoint === "ps") {
+    const models = state.isLoaded
+      ? [
+          createSyntheticResidentRow({
+            expires_at: new Date(state.expiresAtMs).toISOString(),
+          }),
+        ]
+      : [];
+    return { status: 200, body: createSyntheticPsPayload(models) };
+  }
+  state.isLoaded = true;
+  state.expiresAtMs = Date.now() + RENEWED_LEASE_MS;
+  return {
+    status: 200,
+    body: createSyntheticAcquirePayload({
+      created_at: new Date().toISOString(),
+    }),
+  };
+}
+
+/** Dispatches a validated request to an endpoint override or default reply. */
+async function _dispatchValidEndpoint(options: {
+  endpoint: EndpointKey;
+  captured: Readonly<CliHttpRequest>;
+  response: ServerResponse;
+  state: MutableServerState;
+  sinkUrl: string;
+}): Promise<void> {
+  const { endpoint, captured, response, state, sinkUrl } = options;
+  if (endpoint === "chat") {
+    state.chatRequests.push(captured);
+  } else {
+    state.requests.push(captured);
+  }
+  const callIndex = state.callCounts[endpoint];
+  state.callCounts[endpoint] = callIndex + 1;
+  const override = await state.handlers[endpoint]?.(captured, {
+    sinkUrl,
+    callIndex,
+  });
+  if (override !== undefined) {
+    await _writeCustomResponse(response, override);
+    return;
+  }
+  if (endpoint === "chat") {
+    _writeDefaultChatResponse({
+      response,
+      body: captured.body,
+      replyText: state.replyText,
+    });
+    return;
+  }
+  await _writeCustomResponse(
+    response,
+    _buildDefaultControlResponse(endpoint, state),
+  );
+}
+
+/** Handles one HTTP request on the fixture's primary fake Ollama server. */
+async function _onOllamaRequest(options: {
+  request: IncomingMessage;
+  response: ServerResponse;
+  state: MutableServerState;
+  sinkUrl: string;
+}): Promise<void> {
+  const rawBody = await _readRequestBody(options.request);
+  const parsedBody = _parseJsonBody(rawBody);
+  const captured: CliHttpRequest = {
+    method: options.request.method ?? "GET",
+    path: options.request.url ?? "/",
+    rawBody,
+    body: parsedBody.ok ? parsedBody.value : rawBody,
+  };
+  const endpoint = parsedBody.ok ? _matchValidEndpoint(captured) : undefined;
+  if (endpoint === undefined) {
+    options.state.unexpectedRequests.push(captured);
+    options.state.requests.push(captured);
+    options.response.writeHead(400, { "content-type": "application/json" });
+    options.response.end(JSON.stringify({ error: "unexpected request" }));
+    return;
+  }
+  await _dispatchValidEndpoint({
+    endpoint,
+    captured,
+    response: options.response,
+    state: options.state,
+    sinkUrl: options.sinkUrl,
+  });
+}
+
+/** Binds an HTTP server to `127.0.0.1` on an ephemeral port. */
+async function _listenLoopback(server: Server): Promise<number> {
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", reject);
+      resolvePromise();
+    });
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("Loopback test server failed to bind a TCP port.");
+  }
+  return address.port;
+}
+
+/** Closes an HTTP server, dropping any lingering keep-alive sockets. */
+function _closeServer(server: Server): Promise<void> {
+  server.closeAllConnections?.();
+  return new Promise((resolvePromise) => {
+    server.close(() => {
+      resolvePromise();
+    });
+  });
+}
+
+/** Reads and validates spawn records logged by the preload script. */
+async function _readSpawnRecords(logPath: string): Promise<CliSpawnRecord[]> {
+  const raw = await readFile(logPath, "utf8").catch(() => {
+    return "";
+  });
+  return raw
+    .split("\n")
+    .filter((line) => {
+      return line.trim() !== "";
+    })
+    .flatMap((line) => {
+      const parsed = SPAWN_RECORD_SCHEMA.safeParse(JSON.parse(line) as unknown);
+      if (!parsed.success) {
+        return [];
+      }
+      const { role, op, command, args, cwd } = parsed.data;
+      return [{ role, op, command, args, cwd }];
+    });
+}
+
+/** Builds the `--import` URL encoding the preload configuration. */
+function _buildPreloadHref(config: Readonly<PreloadConfig>): string {
+  const url = new URL(config.preloadHref);
+  url.searchParams.set(
+    "cfg",
+    Buffer.from(JSON.stringify(config), "utf8").toString("base64url"),
+  );
+  return url.href;
+}
+
+/** Attaches bounded `SIGTERM` then `SIGKILL` timeout cleanup to a child. */
+function _armProcessTimeout(options: {
+  child: ReturnType<typeof spawn>;
+  timeoutMs: number;
+  onTimeout: () => void;
+}): () => void {
+  let killTimer: NodeJS.Timeout | undefined;
+  const timeoutTimer = setTimeout(() => {
+    options.onTimeout();
+    options.child.kill("SIGTERM");
+    killTimer = setTimeout(() => {
+      options.child.kill("SIGKILL");
+    }, 2000);
+    killTimer.unref?.();
+  }, options.timeoutMs);
+  timeoutTimer.unref?.();
+  return () => {
+    clearTimeout(timeoutTimer);
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer);
+    }
+  };
+}
+
+/** Runs an async Node child process with bounded timeout and forced cleanup. */
+function _runNodeProcess(
+  options: Readonly<SpawnProcessOptions>,
+): Promise<SpawnProcessOutcome> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [...options.args], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let timedOut = false;
+    const clearTimers = _armProcessTimeout({
+      child,
+      timeoutMs: options.timeoutMs,
+      onTimeout: () => {
+        timedOut = true;
+      },
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+    child.once("error", (error) => {
+      clearTimers();
+      reject(error);
+    });
+    child.once("close", (code, signal) => {
+      clearTimers();
+      resolvePromise({
+        code,
+        signal,
+        timedOut,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    });
+    child.stdin.end(options.input ?? "");
+  });
+}
+
+/** Creates an empty call-count map for the server's five endpoints. */
+function _createEmptyCallCounts(): MutableServerState["callCounts"] {
+  return { tags: 0, show: 0, ps: 0, generate: 0, chat: 0 };
+}
+
+/** Resets server counters and optional resident state for a clean run. */
+function _resetServerState(options: {
+  state: MutableServerState;
+  initialResident: "warm" | "cold";
+  handlers: Readonly<CliServerHandlers>;
+}): void {
+  const { state, initialResident, handlers } = options;
+  state.isLoaded = initialResident === "warm";
+  state.expiresAtMs = Date.now() + DEFAULT_WARM_LEASE_MS;
+  state.handlers = handlers;
+  state.requests = [];
+  state.chatRequests = [];
+  state.unexpectedRequests = [];
+  state.callCounts = _createEmptyCallCounts();
+}
+
+/** Builds the wrapper preload configuration for one execution. */
+function _buildWrapperPreloadConfig(options: {
+  logPath: string;
+  preloadHref: string;
+  ollamaPort: number;
+  sinkPort: number;
+  runOptions: Readonly<RunCliOptions>;
+}): PreloadConfig {
+  const { runOptions } = options;
+  const memoryUndefined = runOptions.availableMemoryBytes === null;
+  return {
+    logPath: options.logPath,
+    role: "wrapper",
+    preloadHref: options.preloadHref,
+    ollamaPort:
+      runOptions.ollamaUnavailable === true ? undefined : options.ollamaPort,
+    sinkPort: options.sinkPort,
+    availableMemoryMode: memoryUndefined ? "undefined" : "bytes",
+    availableMemoryBytes: memoryUndefined
+      ? undefined
+      : (runOptions.availableMemoryBytes ?? DEFAULT_AVAILABLE_MEMORY_BYTES),
+  };
+}
+
+/** Executes one controlled Magpie CLI run against `runtime`. */
+async function _executeCliRun(
+  runtime: Readonly<FixtureRuntime>,
+  runOptions: Readonly<RunCliOptions>,
+): Promise<RunCliResult> {
+  const logPath = join(runtime.root, `spawns-${runtime.nextRunId()}.jsonl`);
+  await writeFile(logPath, "", "utf8");
+  runtime.resetSinkHits();
+  _resetServerState({
+    state: runtime.state,
+    initialResident:
+      runOptions.initialResident ?? runtime.defaultInitialResident,
+    handlers: runOptions.handlers ?? runtime.defaultHandlers,
+  });
+  const importHref = _buildPreloadHref(
+    _buildWrapperPreloadConfig({
+      logPath,
+      preloadHref: runtime.preloadHref,
+      ollamaPort: runtime.ollamaPort,
+      sinkPort: runtime.sinkPort,
+      runOptions,
+    }),
+  );
+  const outcome = await _runNodeProcess({
+    args: ["--import", importHref, MAGPIE_MAIN_PATH, ...runOptions.args],
+    cwd: runtime.project,
+    env: {
+      PATH: process.env["PATH"],
+      HOME: runtime.home,
+      USERPROFILE: runtime.home,
+      MAGPIE_HOME: runtime.birdHome,
+      ...runOptions.env,
+    },
+    input: runOptions.input,
+    timeoutMs: runOptions.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+  });
+  const spawns = await _readSpawnRecords(logPath);
+  return {
+    ...outcome,
+    spawns,
+    requests: [...runtime.state.requests],
+    chatRequests: [...runtime.state.chatRequests],
+    unexpectedRequests: [...runtime.state.unexpectedRequests],
+    sinkHits: runtime.getSinkHits(),
+  };
+}
+
+/** Builds the wrapper preload configuration for the positive sink probe. */
+function _buildSinkControlPreloadHref(
+  runtime: Readonly<FixtureRuntime>,
+  logPath: string,
+): string {
+  return _buildPreloadHref({
+    logPath,
+    role: "wrapper",
+    preloadHref: runtime.preloadHref,
+    ollamaPort: runtime.ollamaPort,
+    sinkPort: runtime.sinkPort,
+    availableMemoryMode: "bytes",
+    availableMemoryBytes: DEFAULT_AVAILABLE_MEMORY_BYTES,
+  });
+}
+
+/** Runs an independent redirect-following probe to prove sink reachability. */
+async function _verifySinkControl(
+  runtime: Readonly<FixtureRuntime>,
+  resetFixture: () => void,
+): Promise<number> {
+  const logPath = join(
+    runtime.root,
+    `sink-control-${runtime.nextRunId()}.jsonl`,
+  );
+  await writeFile(logPath, "", "utf8");
+  runtime.resetSinkHits();
+  _resetServerState({
+    state: runtime.state,
+    initialResident: runtime.defaultInitialResident,
+    handlers: {
+      tags: (_request, context) => {
+        return {
+          status: 302,
+          headers: { location: `${context.sinkUrl}/positive-control` },
+        };
+      },
+    },
+  });
+  const outcome = await _runNodeProcess({
+    args: [
+      "--import",
+      _buildSinkControlPreloadHref(runtime, logPath),
+      "--input-type=module",
+      "--eval",
+      'const res = await fetch("http://127.0.0.1:11434/api/tags", { redirect: "follow" }); if (!res.ok) { process.exitCode = 1; }',
+    ],
+    cwd: runtime.project,
+    env: { PATH: process.env["PATH"], HOME: runtime.home },
+    input: "",
+    timeoutMs: 10_000,
+  });
+  if (outcome.code !== 0) {
+    throw new Error(
+      `Positive sink control failed (code=${String(outcome.code)}): ${outcome.stderr}`,
+    );
+  }
+  const observedHits = runtime.getSinkHits();
+  resetFixture();
+  return observedHits;
+}
+
+/** Creates and binds the fixture's primary fake Ollama HTTP server. */
+async function _startOllamaServer(
+  state: MutableServerState,
+  sinkUrl: string,
+): Promise<{ server: Server; port: number }> {
+  const server = createServer((request, response) => {
+    void _onOllamaRequest({ request, response, state, sinkUrl }).catch(() => {
+      if (!response.headersSent && !response.destroyed) {
+        response.writeHead(500);
+        response.end("internal error");
+      } else if (!response.destroyed) {
+        response.destroy();
+      }
+    });
+  });
+  const port = await _listenLoopback(server);
+  return { server, port };
+}
+
+/** Creates and binds the independent loopback redirect sink server. */
+async function _startSinkServer(onHit: () => void): Promise<{
+  server: Server;
+  port: number;
+  url: string;
+}> {
+  const server = createServer((_request, response) => {
+    onHit();
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ sinkReached: true }));
+  });
+  const port = await _listenLoopback(server);
+  return { server, port, url: `http://127.0.0.1:${port}` };
+}
+
+/** Creates initial mutable server state for a new fixture instance. */
+function _createInitialServerState(
+  options: Readonly<CreateCliFixtureOptions>,
+): MutableServerState {
+  const initialResident = options.initialResident ?? "warm";
+  return {
+    isLoaded: initialResident === "warm",
+    expiresAtMs: Date.now() + DEFAULT_WARM_LEASE_MS,
+    replyText: options.replyText ?? "OK",
+    handlers: options.handlers ?? {},
+    requests: [],
+    chatRequests: [],
+    unexpectedRequests: [],
+    callCounts: _createEmptyCallCounts(),
+  };
+}
+
+/** Assembles the public `CliFixture` handle from its bound runtime state. */
+function _buildCliFixtureHandle(options: {
+  runtime: Readonly<FixtureRuntime>;
+  ollamaServer: Server;
+  sinkServer: Server;
+}): CliFixture {
+  const { runtime, ollamaServer, sinkServer } = options;
+  const reset = (initialResident?: "warm" | "cold"): void => {
+    runtime.resetSinkHits();
+    _resetServerState({
+      state: runtime.state,
+      initialResident: initialResident ?? runtime.defaultInitialResident,
+      handlers: runtime.defaultHandlers,
+    });
+  };
+  return {
+    root: runtime.root,
+    project: runtime.project,
+    home: runtime.home,
+    birdHome: runtime.birdHome,
+    ollamaPort: runtime.ollamaPort,
+    sinkPort: runtime.sinkPort,
+    sinkUrl: runtime.sinkUrl,
+    runCli: (runOptions) => {
+      return _executeCliRun(runtime, runOptions);
+    },
+    verifySinkReachable: () => {
+      return _verifySinkControl(runtime, () => {
+        reset();
+      });
+    },
+    reset,
+    close: async () => {
+      await Promise.all([_closeServer(ollamaServer), _closeServer(sinkServer)]);
+      await rm(runtime.root, { recursive: true, force: true });
+    },
+  };
+}
+
+/** Prepares the disposable directories and preload script for a fixture. */
+async function _createFixtureWorkspace(): Promise<{
+  root: string;
+  project: string;
+  home: string;
+  birdHome: string;
+  preloadHref: string;
+}> {
+  const root = await mkdtemp(join(tmpdir(), "magpie-cli-fixture-"));
+  const project = join(root, "project");
+  const home = join(root, "home");
+  const birdHome = join(home, ".magpie");
+  const preloadPath = join(root, "cli-preload.mjs");
+  await Promise.all([
+    mkdir(project, { recursive: true }),
+    mkdir(home, { recursive: true }),
+    writeFile(preloadPath, _buildPreloadScriptSource(), "utf8"),
+  ]);
+  return {
+    root,
+    project,
+    home,
+    birdHome,
+    preloadHref: pathToFileURL(preloadPath).href,
+  };
+}
+
+type CreateRuntimeOptions = {
+  workspace: Readonly<{
+    root: string;
+    project: string;
+    home: string;
+    birdHome: string;
+    preloadHref: string;
+  }>;
+  options: Readonly<CreateCliFixtureOptions>;
+  ollamaPort: number;
+  sinkPort: number;
+  sinkUrl: string;
+  state: MutableServerState;
+  sinkCounter: { count: number };
+};
+
+/** Assembles the internal `FixtureRuntime` state for one fixture instance. */
+function _createFixtureRuntime(
+  params: Readonly<CreateRuntimeOptions>,
+): FixtureRuntime {
+  let runCounter = 0;
+  return {
+    ...params.workspace,
+    defaultInitialResident: params.options.initialResident ?? "warm",
+    defaultHandlers: params.options.handlers ?? {},
+    ollamaPort: params.ollamaPort,
+    sinkPort: params.sinkPort,
+    sinkUrl: params.sinkUrl,
+    state: params.state,
+    getSinkHits: () => {
+      return params.sinkCounter.count;
+    },
+    resetSinkHits: () => {
+      params.sinkCounter.count = 0;
+    },
+    nextRunId: () => {
+      runCounter += 1;
+      return runCounter;
+    },
+  };
+}
+
+/**
+ * Creates a disposable Magpie-only real-CLI fixture with a loopback fake
+ * Ollama server, an independent redirect sink server, and a socket-remapping
+ * Node preload.
+ */
+export async function createCliFixture(
+  options: Readonly<CreateCliFixtureOptions> = {},
+): Promise<CliFixture> {
+  const workspace = await _createFixtureWorkspace();
+  const sinkCounter = { count: 0 };
+  let sinkServer: Server | undefined;
+  let ollamaServer: Server | undefined;
+  try {
+    const sink = await _startSinkServer(() => {
+      sinkCounter.count += 1;
+    });
+    sinkServer = sink.server;
+    const state = _createInitialServerState(options);
+    const ollama = await _startOllamaServer(state, sink.url);
+    ollamaServer = ollama.server;
+    const runtime = _createFixtureRuntime({
+      workspace,
+      options,
+      ollamaPort: ollama.port,
+      sinkPort: sink.port,
+      sinkUrl: sink.url,
+      state,
+      sinkCounter,
+    });
+    return _buildCliFixtureHandle({
+      runtime,
+      ollamaServer: ollama.server,
+      sinkServer: sink.server,
+    });
+  } catch (error: unknown) {
+    await Promise.all([
+      ollamaServer ? _closeServer(ollamaServer) : Promise.resolve(),
+      sinkServer ? _closeServer(sinkServer) : Promise.resolve(),
+    ]);
+    await rm(workspace.root, { recursive: true, force: true });
+    throw error;
+  }
+}
