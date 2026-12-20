@@ -1,14 +1,11 @@
 import { basename } from "node:path";
 import {
-  buildPairMarkersFromState,
   cleanupScratchConfirmingOwnership,
+  persistPairMarkers,
   settleInFlightAsFault,
 } from "./campaignState.ts";
 import type { ExecutionState } from "./campaignTypes.ts";
-import {
-  assertMachineLockClearOrOwned,
-  writePairMarkersAtomic,
-} from "./recovery.ts";
+import { assertMachineLockClearOrOwned } from "./recovery.ts";
 
 /** Drains all registered teardown callbacks (including newly arrived ones). */
 async function _drainAllActiveTeardowns(
@@ -49,10 +46,7 @@ async function _retainUncertainOwnershipFaults(
       });
     }
   });
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  ).catch(() => {});
+  await persistPairMarkers(state).catch(() => {});
 }
 
 /** Cleans remaining unfailed scratch dirs, removing records on confirmation. */
@@ -93,6 +87,7 @@ export async function runActiveTeardownsAndRelease(
     ).catch(() => {});
   }
   if (!teardownConfirmed) {
+    await state.pairMarkersWriteQueue;
     return;
   }
   state.ownershipRecords.forEach((record, id) => {
@@ -101,6 +96,7 @@ export async function runActiveTeardownsAndRelease(
     }
   });
   await _cleanupRemainingActiveScratchDirs(state);
+  await state.pairMarkersWriteQueue;
   if (state.lockReleased) {
     return;
   }
@@ -157,6 +153,7 @@ export async function teardownExecutionState(
     await state.signalCleanupPromise;
   }
   if (state.teardownFailed) {
+    await state.pairMarkersWriteQueue;
     return;
   }
   await runActiveTeardownsAndRelease(state);

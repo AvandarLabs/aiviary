@@ -11,13 +11,18 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { readEvidence } from "../../evidence/evidence.ts";
+import { readEvidence, saveEvidence } from "../../evidence/evidence.ts";
+import { SUMMARY_SCHEMA } from "../../evidence/schemas.ts";
 import { runInner, runNativeSmevalsReport } from "../../inner/inner.ts";
 import { GRADER_CONTAINERS_FILE_ENV } from "../../inner/innerTypes.ts";
 import { spawnNativeProcess } from "../../inner/smevalsCli.ts";
 import { executePairs } from "../campaign.ts";
 import { provisionInnerContainer } from "../innerContainer.ts";
-import { makeSiblingRuntimeDirFromOut, recoverCampaign } from "../recovery.ts";
+import {
+  makeSiblingRuntimeDirFromOut,
+  recoverCampaign,
+  writePairMarkersAtomic,
+} from "../recovery.ts";
 import {
   buildSyntheticAttempt,
   getRepoPins,
@@ -875,6 +880,232 @@ describe("durable ownership records across scratch, Compose, and outer teardowns
           verifyRepoBaseline: verifyCachedBaseline,
         }),
       ).rejects.toThrow(/stop_unconfirmed|native_process|teardown/i);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("serializes pair-markers.json writes so a delayed report-cleanup write cannot regress faulted reservation or drop invalidGroups (R5-1)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-r5-1-")),
+    );
+    try {
+      for (const delayedCleanupWriteOrdinal of [1, 2]) {
+        const out = join(
+          sandbox,
+          `campaign-r5-1-${delayedCleanupWriteOrdinal}`,
+        );
+        const lockPath = join(
+          sandbox,
+          `r5-1-${delayedCleanupWriteOrdinal}.lock`,
+        );
+        await seedCalibratedCampaign({ out });
+        let cleanupFailedWrites = 0;
+        let delayedWrites = 0;
+        let activeWrites = 0;
+        let maxConcurrentWrites = 0;
+        let runPromise: Promise<unknown> | undefined;
+        await new Promise<void>((resolveDone) => {
+          runPromise = executePairs({
+            out,
+            phase: "smoke",
+            repoRoot: REPO_ROOT,
+            lockPath,
+            verifyRepoBaseline: verifyCachedBaseline,
+            ollamaClient: makeFakeOllama([]),
+            onSignalExit: () => {
+              resolveDone();
+            },
+            writePairMarkers: async (runtimeDir, markers) => {
+              activeWrites += 1;
+              maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites);
+              try {
+                const hasNativeCleanupFault =
+                  markers.ownershipRecords?.some((record) => {
+                    return (
+                      record.kind === "native_process" &&
+                      record.status === "cleanup_failed"
+                    );
+                  }) === true;
+                if (hasNativeCleanupFault) {
+                  cleanupFailedWrites += 1;
+                  if (cleanupFailedWrites === delayedCleanupWriteOrdinal) {
+                    delayedWrites += 1;
+                    await new Promise((resolveWait) => {
+                      setTimeout(resolveWait, 250);
+                    });
+                  }
+                }
+                await writePairMarkersAtomic(runtimeDir, markers);
+              } finally {
+                activeWrites -= 1;
+              }
+            },
+            runInnerSlot: async (context) => {
+              return buildSyntheticAttempt({
+                campaignId: context.campaignId,
+                slot: context.slot,
+                configId: context.configId,
+                attemptGroup: context.attemptGroup,
+                actualOrder: context.actualOrder,
+                mode: "pass",
+              });
+            },
+            runInnerReport: (context) => {
+              return runNativeSmevalsReport({
+                evalDir: context.evalDir,
+                runsDir: context.runsDir,
+                uvCacheDir: context.uvCacheDir,
+                uvPythonInstallDir: context.uvPythonInstallDir,
+                dockerHost: context.dockerHost,
+                toolPath: context.toolPath,
+                signal: context.signal,
+                onTeardownRegistered: (teardown) => {
+                  context.registerTeardown(teardown);
+                },
+                runProcess: async (inv) => {
+                  const childPromise = spawnNativeProcess({
+                    ...inv,
+                    command: process.execPath,
+                    argv: ["-e", "setInterval(() => {}, 1000);"],
+                  });
+                  queueMicrotask(() => {
+                    process.emit("SIGINT", "SIGINT");
+                  });
+                  await childPromise;
+                  throw new Error(
+                    "injected post-exit native report cleanup failure",
+                  );
+                },
+              });
+            },
+          });
+          runPromise.catch(() => {});
+        });
+        await runPromise?.catch(() => {});
+
+        expect(delayedWrites).toBe(1);
+        expect(maxConcurrentWrites).toBe(1);
+        const markersRaw = JSON.parse(
+          await readFile(
+            join(makeSiblingRuntimeDirFromOut(out), "pair-markers.json"),
+            "utf8",
+          ),
+        ) as {
+          invalidGroups?: Record<string, number[]>;
+          slotReservations?: Array<{
+            pairId: string;
+            attemptGroup: number;
+            status: string;
+            faultCode?: string;
+          }>;
+        };
+        const reservation = markersRaw.slotReservations?.[0];
+        expect(reservation?.status).toBe("faulted");
+        expect(reservation?.faultCode).toBe("stop_unconfirmed");
+        expect(markersRaw.invalidGroups?.[reservation?.pairId ?? ""]).toContain(
+          reservation?.attemptGroup,
+        );
+      }
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("awaits active signal settlement before phase finalization saves summary.json under adverse rename timing (R5-2)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-r5-2-")),
+    );
+    const out = join(sandbox, "campaign-r5-2");
+    const lockPath = join(sandbox, "r5-2.lock");
+    try {
+      await seedCalibratedCampaign({ out });
+      const writtenSummaryReasons: string[][] = [];
+      let delayedAttemptPersist = false;
+      let runPromise: Promise<unknown> | undefined;
+      await new Promise<void>((resolveDone) => {
+        runPromise = executePairs({
+          out,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: verifyCachedBaseline,
+          ollamaClient: makeFakeOllama([]),
+          onSignalExit: () => {
+            resolveDone();
+          },
+          saveEvidence: async (record) => {
+            if (record.kind === "attempt") {
+              delayedAttemptPersist = true;
+              await new Promise((resolveWait) => {
+                setTimeout(resolveWait, 150);
+              });
+            }
+            if (record.kind === "summary") {
+              const summary = SUMMARY_SCHEMA.parse(record.value);
+              writtenSummaryReasons.push([...summary.reasonCodes]);
+              if (!summary.reasonCodes.includes("interrupted")) {
+                await new Promise((resolveWait) => {
+                  setTimeout(resolveWait, 300);
+                });
+              }
+            }
+            return saveEvidence(record);
+          },
+          runInnerSlot: async (context) => {
+            return buildSyntheticAttempt({
+              campaignId: context.campaignId,
+              slot: context.slot,
+              configId: context.configId,
+              attemptGroup: context.attemptGroup,
+              actualOrder: context.actualOrder,
+              mode: "pass",
+            });
+          },
+          runInnerReport: (context) => {
+            return runNativeSmevalsReport({
+              evalDir: context.evalDir,
+              runsDir: context.runsDir,
+              uvCacheDir: context.uvCacheDir,
+              uvPythonInstallDir: context.uvPythonInstallDir,
+              dockerHost: context.dockerHost,
+              toolPath: context.toolPath,
+              signal: context.signal,
+              onTeardownRegistered: (teardown) => {
+                context.registerTeardown(teardown);
+              },
+              runProcess: async (inv) => {
+                const childPromise = spawnNativeProcess({
+                  ...inv,
+                  command: process.execPath,
+                  argv: ["-e", "setInterval(() => {}, 1000);"],
+                });
+                queueMicrotask(() => {
+                  process.emit("SIGINT", "SIGINT");
+                });
+                await childPromise;
+                throw new Error(
+                  "injected post-exit native report cleanup failure",
+                );
+              },
+            });
+          },
+        });
+        runPromise.catch(() => {});
+      });
+      await runPromise?.catch(() => {});
+
+      expect(delayedAttemptPersist).toBe(true);
+      expect(writtenSummaryReasons.length).toBeGreaterThanOrEqual(1);
+      writtenSummaryReasons.forEach((reasons) => {
+        expect(reasons).toContain("interrupted");
+        expect(reasons).toContain("stop_unconfirmed");
+      });
+      const summaryRaw = JSON.parse(
+        await readFile(join(out, "summary.json"), "utf8"),
+      ) as { reasonCodes?: string[] };
+      expect(summaryRaw.reasonCodes).toContain("interrupted");
+      expect(summaryRaw.reasonCodes).toContain("stop_unconfirmed");
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

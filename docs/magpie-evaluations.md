@@ -351,10 +351,12 @@ host:
   The Docker grading client runs inside the caller's process group
   (`detached: false`), stages under one parent-resolved canonical mount root
   shared explicitly via `MAGPIE_INNER_GRADER_STAGING_ROOT` (preserving exact
-  canonical pathnames without trimming trailing spaces, enforcing `0700`
-  whenever the dedicated macOS cache root is selected even via the explicit
-  override, preserving existing permissions on general-purpose Linux temp
-  parents, and enforcing strict direct-child containment), records its host staging
+  canonical pathnames without trimming trailing spaces, rejecting any symlink
+  or non-directory at the dedicated macOS cache leaf via `lstat` before
+  resolving/exporting or staging, enforcing `0700` whenever the dedicated
+  macOS cache root is selected even via the explicit override, preserving
+  existing permissions on unrelated shared Linux or explicit temp parents, and
+  enforcing strict direct-child containment), records its host staging
   directory to an outer-owned `MAGPIE_INNER_GRADER_STAGING_DIRS_FILE` upon
   creation and its container name to `MAGPIE_INNER_GRADER_CONTAINERS_FILE`
   before launch, and awaits confirmed `docker rm -f` plus `docker inspect`
@@ -372,7 +374,13 @@ host:
   confirmed cleanup outcome (including during signal cancellation, where failed
   teardown records `stop_unconfirmed` alongside `interrupted` on the attempt
   and `stop_unconfirmed` on the faulted reservation while retaining interruption
-  context). Detached local child-spawning
+  context). All campaign `pair-markers.json` writes are serialized through one
+  async write queue on `ExecutionState` that builds each snapshot from live
+  mutated state at write time (preventing delayed earlier writes from
+  regressing a faulted reservation or dropping `invalidGroups`), and phase
+  finalization awaits any active `signalCleanupPromise` before computing or
+  saving `summary.json` so signal settlement can never be overwritten by a
+  stale pre-interruption summary. Detached local child-spawning
   helpers across `inner`, `calibration`, `launchProbe`, and `innerGrade` tests
   reap their POSIX process group (`-pid`) via
   `scripts/magpie-eval/shared/processGroup.ts` using referenced poll timers, a

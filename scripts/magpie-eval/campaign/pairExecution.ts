@@ -1,4 +1,3 @@
-import { saveEvidence } from "../evidence/evidence.ts";
 import type { Attempt } from "../evidence/schemas.ts";
 import {
   isCompleteMeasuredRow,
@@ -6,10 +5,7 @@ import {
 } from "../report/bootstrap.ts";
 import { buildReport } from "../report/report.ts";
 import type { SchedulePair } from "../schedule/schedule.ts";
-import {
-  buildPairMarkersFromState,
-  recordFaultAndHalt,
-} from "./campaignState.ts";
+import { persistPairMarkers, recordFaultAndHalt } from "./campaignState.ts";
 import type {
   CommitValidatedPairOptions,
   ExecutePairsOptions,
@@ -20,7 +16,6 @@ import {
   hasActualHarborVerifierExecution,
   SMOKE_INNER_PAIR_ID,
   SMOKE_OUTER_PAIR_ID,
-  writePairMarkersAtomic,
 } from "./recovery.ts";
 import { executeOneSlot } from "./slotDispatch.ts";
 
@@ -80,10 +75,7 @@ async function _commitValidatedPair(
   const { state, pair, attemptGroup, pairRows, execOptions } = options;
   state.completedPairGroups.set(pair.pairId, attemptGroup);
   state.completedRowsByPair.set(pair.pairId, [...pairRows]);
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  );
+  await persistPairMarkers(state);
   await execOptions.onPairCommitted?.(pair.pairId);
   if (pair.smoke) {
     const summary = buildReport({
@@ -92,7 +84,7 @@ async function _commitValidatedPair(
       attempts: state.attempts,
       root: state.repoRoot,
     });
-    await saveEvidence({
+    await state.saveEvidence({
       out: state.canonicalOut,
       kind: "summary",
       value: summary,
@@ -108,7 +100,7 @@ async function _commitValidatedPair(
       ...state.campaign,
       gates: { ...state.campaign.gates, L3: "passed" },
     };
-    await saveEvidence({
+    await state.saveEvidence({
       out: state.canonicalOut,
       kind: "campaign",
       value: state.campaign,

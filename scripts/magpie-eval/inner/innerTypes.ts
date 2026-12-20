@@ -6,6 +6,7 @@ import { INNER_FIXTURE_IDS } from "../fixtures/fixtures.ts";
 import type { Fixture, InnerFixtureId } from "../fixtures/fixtures.ts";
 import { ARM_SCHEMA, SCHEDULE_MODEL } from "../schedule/schedule.ts";
 import type { Slot } from "../schedule/schedule.ts";
+import type { ResolveDockerMountTempRootOptions } from "../supervisor/docker.ts";
 import type {
   RunSlotOptions,
   RunSlotResult,
@@ -115,6 +116,7 @@ export type BuildSmevalsToolEnvOptions = {
   graderContainersFile?: string;
   graderStagingDirsFile?: string;
   graderStagingRoot?: string;
+  dockerMountTempRootOptions?: Readonly<ResolveDockerMountTempRootOptions>;
   stagedNode?: string;
 };
 

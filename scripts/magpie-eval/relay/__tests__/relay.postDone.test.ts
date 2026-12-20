@@ -1304,6 +1304,26 @@ describe("Relay post-[DONE] EOF serialization and interruption semantics", () =>
       headersSent = false;
       socket: Socket | null = null;
       callbacks: Array<(error?: Error | null) => void> = [];
+      #resolveHeldWrite!: () => void;
+      #resolveFinishListenerInstalled!: () => void;
+      readonly heldWriteInvoked: Promise<void>;
+      readonly finishListenerInstalled: Promise<void>;
+      constructor() {
+        super();
+        this.heldWriteInvoked = new Promise<void>((resolveWait) => {
+          this.#resolveHeldWrite = resolveWait;
+        });
+        this.finishListenerInstalled = new Promise<void>((resolveWait) => {
+          this.#resolveFinishListenerInstalled = resolveWait;
+        });
+      }
+      override once(...args: Parameters<EventEmitter["once"]>): this {
+        super.once(...args);
+        if (args[0] === "finish") {
+          this.#resolveFinishListenerInstalled();
+        }
+        return this;
+      }
       writeHead(): this {
         this.headersSent = true;
         return this;
@@ -1314,6 +1334,7 @@ describe("Relay post-[DONE] EOF serialization and interruption semantics", () =>
       ): boolean {
         if (callback !== undefined) {
           this.callbacks.push(callback);
+          this.#resolveHeldWrite();
         }
         return true;
       }
@@ -1368,17 +1389,15 @@ describe("Relay post-[DONE] EOF serialization and interruption semantics", () =>
         ]) as unknown as IncomingMessage;
         await handleChatRequest(state, req, res as unknown as ServerResponse);
         await staged.firstFlushed;
-        await new Promise((resolveWait) => {
-          setTimeout(resolveWait, 25);
-        });
+        await res.heldWriteInvoked;
         expect(res.callbacks.length).toBeGreaterThanOrEqual(1);
         expect(state.activeChat?.doneSentinelDelivered).toBe(false);
+        expect(res.listenerCount("finish")).toBe(0);
         const donePromise = state.activeChat!.donePromise;
         // Upstream reaches EOF FIRST so the EOF settlement waiter is actively installed.
         staged.releaseFirstEof();
-        await new Promise((resolveWait) => {
-          setTimeout(resolveWait, 25);
-        });
+        await res.finishListenerInstalled;
+        expect(res.listenerCount("finish")).toBe(1);
         expect(endEvents).toHaveLength(0);
         // Destroy response AFTER the EOF waiter is installed and notify settlement.
         res.destroyed = true;

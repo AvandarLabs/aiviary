@@ -7,9 +7,9 @@ import type { Slot } from "../schedule/schedule.ts";
 import { cloneVerifiedUvCacheToScratch } from "../stage/stagedCache.ts";
 import { ensureModelResidency } from "../supervisor/supervisor.ts";
 import {
-  buildPairMarkersFromState,
   cleanupScratchConfirmingOwnership,
   memoizeTeardown,
+  persistPairMarkers,
   reserveSlotDurably,
   setInFlightPhase,
   settleInFlightAsFault,
@@ -31,10 +31,7 @@ import type {
 } from "./campaignTypes.ts";
 import { defaultRunInnerSlot } from "./innerSlot.ts";
 import { defaultRunOuterSlot } from "./outerSlot.ts";
-import {
-  assertMachineLockClearOrOwned,
-  writePairMarkersAtomic,
-} from "./recovery.ts";
+import { assertMachineLockClearOrOwned } from "./recovery.ts";
 import type { SlotReservation } from "./recovery.ts";
 
 /** Marks an inner attempt faulted with safe report or cleanup reason codes. */
@@ -111,10 +108,7 @@ async function _persistActiveInnerReportOwnership(
     teardownUncertain: true,
   });
   try {
-    await writePairMarkersAtomic(
-      state.runtimeDir,
-      buildPairMarkersFromState(state),
-    );
+    await persistPairMarkers(state);
   } catch (error: unknown) {
     state.ownershipRecords.delete(meta.ownerId);
     throw error;
@@ -143,10 +137,7 @@ async function _settleInnerReportTeardowns(
   });
   if (!hasRejection) {
     if (state.ownershipRecords.delete(meta.ownerId)) {
-      await writePairMarkersAtomic(
-        state.runtimeDir,
-        buildPairMarkersFromState(state),
-      ).catch(() => {});
+      await persistPairMarkers(state).catch(() => {});
     }
     return true;
   }
@@ -164,10 +155,7 @@ async function _settleInnerReportTeardowns(
     scratchName: meta.scratchName,
     teardownUncertain: true,
   });
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  ).catch(() => {});
+  await persistPairMarkers(state).catch(() => {});
   return false;
 }
 
@@ -232,10 +220,7 @@ async function _clearUnspawnedInnerReportOwnership(
   ownerId: string,
 ): Promise<void> {
   if (state.ownershipRecords.delete(ownerId)) {
-    await writePairMarkersAtomic(
-      state.runtimeDir,
-      buildPairMarkersFromState(state),
-    ).catch(() => {});
+    await persistPairMarkers(state).catch(() => {});
   }
 }
 

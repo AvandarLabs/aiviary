@@ -1,6 +1,5 @@
 import { basename } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../baseline/baseline.ts";
-import { saveEvidence } from "../evidence/evidence.ts";
 import type {
   Attempt,
   ObservedExecutionPhase,
@@ -15,7 +14,6 @@ import {
   buildFaultAttemptFromReservation,
   extractSafeAttemptFaults,
   getKnownTaskMetadataFromInputs,
-  writePairMarkersAtomic,
 } from "./recovery.ts";
 import type {
   KnownTaskMetadata,
@@ -51,6 +49,19 @@ export function buildPairMarkersFromState(
       ? { ownershipRecords: [...state.ownershipRecords.values()] }
       : {}),
   };
+}
+
+/** Serializes `pair-markers.json` writes, building snapshots from live state. */
+export function persistPairMarkers(state: ExecutionState): Promise<void> {
+  const runWrite = (): Promise<void> => {
+    return state.writePairMarkers(
+      state.runtimeDir,
+      buildPairMarkersFromState(state),
+    );
+  };
+  const writePromise = state.pairMarkersWriteQueue.then(runWrite, runWrite);
+  state.pairMarkersWriteQueue = writePromise.catch(() => {});
+  return writePromise;
 }
 
 /** Wraps a teardown callback so concurrent or repeat calls share one run. */
@@ -101,17 +112,14 @@ export async function recordFaultAndHalt(
       }),
     );
   }
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  );
+  await persistPairMarkers(state);
   const partial = buildReport({
     campaign: state.campaign,
     resources: state.resources,
     attempts: state.attempts,
     root: state.repoRoot,
   });
-  await saveEvidence({
+  await state.saveEvidence({
     out: state.canonicalOut,
     kind: "summary",
     value: partial,
@@ -180,10 +188,7 @@ export async function reserveSlotDurably(
     lastObservedPhase: "pre_launch",
     observedResidency: { ...observedResidency },
   };
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  );
+  await persistPairMarkers(state);
   return reservation;
 }
 
@@ -215,7 +220,7 @@ export async function settleSlotWithAttempt(
   if (state.inFlightReservation !== undefined) {
     state.inFlightReservation.settled = true;
   }
-  await saveEvidence({
+  await state.saveEvidence({
     out: state.canonicalOut,
     kind: "attempt",
     value: attempt,
@@ -228,10 +233,7 @@ export async function settleSlotWithAttempt(
     complete ? "settled" : "faulted",
     complete ? undefined : extractSafeAttemptFaults(attempt)[0],
   );
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  );
+  await persistPairMarkers(state);
 }
 
 /** Atomically settles an unfinished in-flight reservation as a typed fault. */
@@ -256,7 +258,7 @@ export async function settleInFlightAsFault(
     lastObservedPhase: active.lastObservedPhase,
     observedResidency: active.observedResidency,
   });
-  await saveEvidence({
+  await state.saveEvidence({
     out: state.canonicalOut,
     kind: "attempt",
     value: faultRow,
@@ -316,10 +318,7 @@ export async function cleanupScratchConfirmingOwnership(options: {
     });
     state.activeScratchDirs.delete(scratchDir);
     state.ownershipRecords.delete(scratchOwnerId);
-    await writePairMarkersAtomic(
-      state.runtimeDir,
-      buildPairMarkersFromState(state),
-    ).catch(() => {});
+    await persistPairMarkers(state).catch(() => {});
   } catch {
     state.failedScratchDirs.add(scratchDir);
     state.halted = true;
@@ -332,10 +331,7 @@ export async function cleanupScratchConfirmingOwnership(options: {
         teardownUncertain: false,
       });
     }
-    await writePairMarkersAtomic(
-      state.runtimeDir,
-      buildPairMarkersFromState(state),
-    ).catch(() => {});
+    await persistPairMarkers(state).catch(() => {});
     if (!suppressThrow) {
       throw createBoundaryFaultError({
         faultCode: "process_error",

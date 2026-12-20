@@ -4,8 +4,8 @@ import type { Attempt } from "../evidence/schemas.ts";
 import { runInner } from "../inner/inner.ts";
 import { createBoundaryFaultError } from "../supervisor/cgroup.ts";
 import {
-  buildPairMarkersFromState,
   memoizeTeardown,
+  persistPairMarkers,
   setInFlightPhase,
 } from "./campaignState.ts";
 import type {
@@ -21,7 +21,6 @@ import {
   buildDefaultRunInnerOptions,
   isAddrInUseError,
 } from "./innerSlotOptions.ts";
-import { writePairMarkersAtomic } from "./recovery.ts";
 
 const MAX_INNER_PORT_RETRY_ATTEMPTS = 3;
 
@@ -41,10 +40,7 @@ async function _markComposeOwnershipFailed(
       teardownUncertain: true,
     });
   }
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  ).catch(() => {});
+  await persistPairMarkers(state).catch(() => {});
 }
 
 /** Handles failed `provisionInnerContainer` without dropping teardowns. */
@@ -64,10 +60,7 @@ async function _handleFailedInnerProvision(options: {
     await registeredStackTeardown();
     unregisterStack?.();
     state.ownershipRecords.delete(composeOwnerId);
-    await writePairMarkersAtomic(
-      state.runtimeDir,
-      buildPairMarkersFromState(state),
-    ).catch(() => {});
+    await persistPairMarkers(state).catch(() => {});
   } catch {
     await _markComposeOwnershipFailed(state, composeOwnerId);
   }
@@ -130,10 +123,7 @@ async function _registerActiveInnerStackTeardown(options: {
     scratchName: options.scratchName,
     composeProject: options.projectName,
   });
-  await writePairMarkersAtomic(
-    options.state.runtimeDir,
-    buildPairMarkersFromState(options.state),
-  );
+  await persistPairMarkers(options.state);
   return { memoized, unregister };
 }
 
@@ -214,10 +204,7 @@ async function _provisionTrackedInnerStack(
     composeProject: provisioned.projectName,
     containerId: provisioned.containerId,
   });
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  );
+  await persistPairMarkers(state);
   return {
     provisioned,
     cleanupOnce,
@@ -274,10 +261,7 @@ async function _markInnerNativeOwnershipFailed(options: {
     scratchName: existing?.scratchName ?? scratchName,
     teardownUncertain: true,
   });
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  ).catch(() => {});
+  await persistPairMarkers(state).catch(() => {});
 }
 
 /** Confirms inner native/relay teardowns independently before unregistering. */
@@ -302,10 +286,7 @@ async function _settleInnerNativeTeardowns(options: {
     return false;
   }
   if (options.state.ownershipRecords.delete(options.nativeOwnerId)) {
-    await writePairMarkersAtomic(
-      options.state.runtimeDir,
-      buildPairMarkersFromState(options.state),
-    ).catch(() => {});
+    await persistPairMarkers(options.state).catch(() => {});
   }
   return true;
 }
@@ -327,10 +308,7 @@ async function _finalizeTrackedInnerStack(options: {
     await tracked.cleanupOnce();
     tracked.unregisterStack();
     state.ownershipRecords.delete(tracked.composeOwnerId);
-    await writePairMarkersAtomic(
-      state.runtimeDir,
-      buildPairMarkersFromState(state),
-    ).catch(() => {});
+    await persistPairMarkers(state).catch(() => {});
   } catch {
     composeFailed = true;
     await _markComposeOwnershipFailed(state, tracked.composeOwnerId);
@@ -388,10 +366,7 @@ function _createInnerTeardownRegistrars(options: {
       context,
       scratchName,
     });
-    await writePairMarkersAtomic(
-      state.runtimeDir,
-      buildPairMarkersFromState(state),
-    );
+    await persistPairMarkers(state);
   };
   return { onNativeTeardown, onRelayTeardown };
 }

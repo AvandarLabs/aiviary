@@ -3,6 +3,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -1107,6 +1108,117 @@ describe("innerGrade fault classification", () => {
         }),
       ).toBe(true);
       await expect(lstat(stageRoot)).rejects.toThrow();
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a symlinked dedicated macOS cache leaf before exporting or staging while preserving unrelated shared roots (R5-3)", async () => {
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "inner-grade-r5-3-darwin-symlink-")),
+    );
+    const fakeHome = join(tempRoot, "fake-home");
+    const danglingHome = join(tempRoot, "dangling-home");
+    const sharedTarget = join(tempRoot, "shared-target");
+    const unrelatedDarwinRoot = join(tempRoot, "unrelated-darwin-root");
+    const linuxTmpDir = join(tempRoot, "linux-shared-tmp");
+    const emptyHome = join(tempRoot, "empty-home");
+    const uvCacheDir = join(tempRoot, "uv-cache");
+    const darwinCacheLeaf = join(
+      fakeHome,
+      ".cache",
+      "avandar-magpie-docker-tmp",
+    );
+    const danglingLeaf = join(
+      danglingHome,
+      ".cache",
+      "avandar-magpie-docker-tmp",
+    );
+    try {
+      await Promise.all([
+        mkdir(join(fakeHome, ".cache"), { recursive: true, mode: 0o700 }),
+        mkdir(join(danglingHome, ".cache"), { recursive: true, mode: 0o700 }),
+        mkdir(sharedTarget, { mode: 0o755 }),
+        mkdir(unrelatedDarwinRoot, { mode: 0o755 }),
+        mkdir(linuxTmpDir, { mode: 0o755 }),
+        mkdir(emptyHome, { mode: 0o700 }),
+        mkdir(uvCacheDir, { mode: 0o700 }),
+      ]);
+      await chmod(sharedTarget, 0o755);
+      await chmod(unrelatedDarwinRoot, 0o755);
+      await chmod(linuxTmpDir, 0o755);
+      await symlink(sharedTarget, darwinCacheLeaf);
+      await symlink(join(tempRoot, "missing-target"), danglingLeaf);
+
+      // Parent env resolution must reject a symlinked dedicated macOS cache leaf before exporting.
+      expect(() => {
+        resolveCanonicalDockerMountTempRoot({
+          platform: "darwin",
+          home: fakeHome,
+        });
+      }).toThrow(/symlink|regular/i);
+      expect(() => {
+        buildSmevalsToolEnv({
+          emptyHome,
+          uvCacheDir,
+          dockerMountTempRootOptions: { platform: "darwin", home: fakeHome },
+        });
+      }).toThrow(/symlink|regular/i);
+      expect(() => {
+        buildSmevalsToolEnv({
+          emptyHome,
+          uvCacheDir,
+          dockerMountTempRootOptions: {
+            platform: "darwin",
+            home: danglingHome,
+          },
+        });
+      }).toThrow(/symlink|regular/i);
+
+      // Staging must reject both the symlinked leaf and its resolved target before creating files.
+      await expect(
+        createGradingStageRoot("csv-quoted-fields", sharedTarget, {
+          platform: "darwin",
+          home: fakeHome,
+        }),
+      ).rejects.toThrow(/symlink|regular/i);
+      await expect(
+        createGradingStageRoot("csv-quoted-fields", darwinCacheLeaf, {
+          platform: "darwin",
+          home: fakeHome,
+        }),
+      ).rejects.toThrow(/symlink|regular/i);
+      await expect(
+        createGradingStageRoot("csv-quoted-fields", undefined, {
+          platform: "darwin",
+          home: fakeHome,
+        }),
+      ).rejects.toThrow(/symlink|regular/i);
+      await expect(
+        createGradingStageRoot("csv-quoted-fields", danglingLeaf, {
+          platform: "darwin",
+          home: danglingHome,
+        }),
+      ).rejects.toThrow(/symlink|regular/i);
+      expect(await readdir(sharedTarget)).toEqual([]);
+      expect((await lstat(sharedTarget)).mode & 0o777).toBe(0o755);
+
+      // Unrelated shared Linux and explicit roots preserve their existing permissions.
+      const linuxStageRoot = await createGradingStageRoot(
+        "csv-quoted-fields",
+        linuxTmpDir,
+        { platform: "linux", osTmpDir: linuxTmpDir },
+      );
+      expect(dirname(linuxStageRoot)).toBe(linuxTmpDir);
+      expect((await lstat(linuxTmpDir)).mode & 0o777).toBe(0o755);
+
+      const unrelatedStageRoot = await createGradingStageRoot(
+        "csv-quoted-fields",
+        unrelatedDarwinRoot,
+        { platform: "darwin", home: fakeHome },
+      );
+      expect(dirname(unrelatedStageRoot)).toBe(unrelatedDarwinRoot);
+      expect((await lstat(unrelatedDarwinRoot)).mode & 0o777).toBe(0o755);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

@@ -1,5 +1,8 @@
 import type { Arm } from "../barePi/barePi.ts";
-import type { cleanupOwnedScratch } from "../evidence/evidence.ts";
+import type {
+  cleanupOwnedScratch,
+  saveEvidence,
+} from "../evidence/evidence.ts";
 import type {
   Attempt,
   Campaign,
@@ -23,6 +26,7 @@ import type {
   OwnershipRecord,
   RecoverySnapshot,
   SlotReservation,
+  writePairMarkersAtomic,
 } from "./recovery.ts";
 
 /** Teardown callback registered while a container stack or child is active. */
@@ -103,6 +107,8 @@ export type ExecutePairsOptions = {
   onPairCommitted?: (pairId: string) => void | Promise<void>;
   verifyRepoBaseline?: (root: string) => Promise<{ commonId: string }>;
   cleanupOwnedScratch?: typeof cleanupOwnedScratch;
+  writePairMarkers?: typeof writePairMarkersAtomic;
+  saveEvidence?: typeof saveEvidence;
   onSignalExit?: (signal: NodeJS.Signals) => void;
 };
 
@@ -138,6 +144,9 @@ export type ExecutionState = {
   upstream: URL;
   ollamaClient: Readonly<OllamaResidencyClient>;
   cleanupScratch: typeof cleanupOwnedScratch;
+  writePairMarkers: typeof writePairMarkersAtomic;
+  saveEvidence: typeof saveEvidence;
+  pairMarkersWriteQueue: Promise<void>;
   dockerHost?: string;
   uvPythonInstallDir?: string;
   toolPath?: string;

@@ -529,14 +529,15 @@ async function _resolveExpectedStagingParent(
       const canonical = await realpath(explicitRoot);
       return canonical === explicitRoot ? canonical : undefined;
     } catch (error: unknown) {
-      if (getErrorCode(error) !== "ENOENT") {
+      if (getErrorCode(error) !== "ENOENT" || process.platform !== "darwin") {
         return undefined;
       }
-      const defaultDarwinRoot =
-        process.platform === "darwin"
-          ? resolveCanonicalDockerMountTempRoot()
-          : undefined;
-      return explicitRoot === defaultDarwinRoot ? explicitRoot : undefined;
+      try {
+        const defaultDarwinRoot = resolveCanonicalDockerMountTempRoot();
+        return explicitRoot === defaultDarwinRoot ? explicitRoot : undefined;
+      } catch {
+        return undefined;
+      }
     }
   }
   const lexicalBase = getDockerMountTempRootFromEnv();
@@ -763,6 +764,27 @@ function _spawnGradingDocker(
   });
 }
 
+/** Rejects if a symlink or non-dir macOS cache leaf selects `stagingMountRoot`. */
+async function _rejectIfSymlinkedDarwinRootSelected(
+  stagingMountRoot: string,
+  lexicalDarwinRoot: string,
+  isSymlink: boolean,
+): Promise<void> {
+  const resolvedLexical = isSymlink
+    ? await realpath(lexicalDarwinRoot).catch(() => {
+        return undefined;
+      })
+    : undefined;
+  if (
+    stagingMountRoot === lexicalDarwinRoot ||
+    (resolvedLexical !== undefined && stagingMountRoot === resolvedLexical)
+  ) {
+    throw new Error(
+      `Dedicated macOS grading staging root must be a regular non-symlink directory: ${lexicalDarwinRoot}`,
+    );
+  }
+}
+
 /** Checks whether `stagingMountRoot` selects the dedicated macOS cache root. */
 async function _isDedicatedDarwinStagingRoot(
   stagingMountRoot: string,
@@ -776,14 +798,22 @@ async function _isDedicatedDarwinStagingRoot(
     ...rootOptions,
     platform,
   });
-  const lexicalIsSymlink = await lstat(lexicalDarwinRoot)
-    .then((stats) => {
-      return stats.isSymbolicLink();
-    })
-    .catch((error: unknown) => {
-      return getErrorCode(error) === "ENOENT" ? false : Promise.reject(error);
-    });
-  if (lexicalIsSymlink) {
+  const lexicalStats = await lstat(lexicalDarwinRoot).catch(
+    (error: unknown) => {
+      return getErrorCode(error) === "ENOENT"
+        ? undefined
+        : Promise.reject(error);
+    },
+  );
+  if (
+    lexicalStats !== undefined &&
+    (lexicalStats.isSymbolicLink() || !lexicalStats.isDirectory())
+  ) {
+    await _rejectIfSymlinkedDarwinRootSelected(
+      stagingMountRoot,
+      lexicalDarwinRoot,
+      lexicalStats.isSymbolicLink(),
+    );
     return false;
   }
   return (

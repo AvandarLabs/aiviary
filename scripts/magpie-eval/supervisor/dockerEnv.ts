@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import {
   chmod,
   lstat,
@@ -357,11 +357,30 @@ function _canonicalizeExistingOrAncestorSync(
   }
 }
 
+/** Rejects a symlink or non-directory at the dedicated macOS cache leaf. */
+function _assertNonSymlinkDarwinMountRootSync(lexicalRoot: string): void {
+  let stats;
+  try {
+    stats = lstatSync(lexicalRoot);
+  } catch (error: unknown) {
+    if (getErrorCode(error) === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error(
+      `Dedicated macOS Docker mount temp root must be a regular non-symlink directory: ${lexicalRoot}`,
+    );
+  }
+}
+
 /**
  * Resolves one canonical, non-symlink host temp root for Docker bind mounts
  * (resolving symlinked parents such as `/tmp` -> `/private/tmp` or overridden
- * Linux `TMPDIR`) so parent and sterile child processes share the exact same
- * staging mount root.
+ * Linux `TMPDIR`, while rejecting any symlink at the dedicated macOS cache
+ * leaf) so parent and sterile child processes share the exact same staging
+ * mount root.
  *
  * @param options Optional platform/home/tmpdir overrides for testing.
  * @returns Canonical absolute parent directory path.
@@ -369,7 +388,11 @@ function _canonicalizeExistingOrAncestorSync(
 export function resolveCanonicalDockerMountTempRoot(
   options: Readonly<ResolveDockerMountTempRootOptions> = {},
 ): string {
-  const lexical = getDockerMountTempRootFromEnv(options);
+  const platform = options.platform ?? process.platform;
+  const lexical = getDockerMountTempRootFromEnv({ ...options, platform });
+  if (platform === "darwin") {
+    _assertNonSymlinkDarwinMountRootSync(lexical);
+  }
   const canonical = _canonicalizeExistingOrAncestorSync(lexical);
   if (!_isSafeAbsoluteHostPath(canonical)) {
     throw new Error("Invalid docker mount temp root from environment.");

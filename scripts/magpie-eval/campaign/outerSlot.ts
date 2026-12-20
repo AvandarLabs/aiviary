@@ -3,8 +3,8 @@ import type { Attempt } from "../evidence/schemas.ts";
 import { runOuter } from "../outer/outer.ts";
 import type { OuterTeardownMetadata, RunOuterOptions } from "../outer/outer.ts";
 import {
-  buildPairMarkersFromState,
   memoizeTeardown,
+  persistPairMarkers,
   setInFlightPhase,
 } from "./campaignState.ts";
 import type {
@@ -13,7 +13,6 @@ import type {
   ExecutionState,
   OuterSlotExecContext,
 } from "./campaignTypes.ts";
-import { writePairMarkersAtomic } from "./recovery.ts";
 
 type RegisteredTeardownEntry = {
   teardown: ActiveSlotTeardown;
@@ -99,10 +98,7 @@ async function _persistActiveOuterOwnership(options: {
     composeProject: outerProjectToken,
     teardownUncertain: true,
   });
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  );
+  await persistPairMarkers(state);
 }
 
 /** Retains durable outer ownership when teardown is unconfirmed. */
@@ -128,10 +124,7 @@ async function _persistOuterOwnershipFailed(
     containerId: existing?.containerId,
     teardownUncertain: true,
   });
-  await writePairMarkersAtomic(
-    state.runtimeDir,
-    buildPairMarkersFromState(state),
-  ).catch(() => {});
+  await persistPairMarkers(state).catch(() => {});
 }
 
 /** Confirms registered outer teardowns and settles durable outer ownership. */
@@ -159,10 +152,7 @@ async function _settleOuterSlotOwnership(options: {
     return;
   }
   if (options.state.ownershipRecords.delete(options.ownerId)) {
-    await writePairMarkersAtomic(
-      options.state.runtimeDir,
-      buildPairMarkersFromState(options.state),
-    ).catch(() => {});
+    await persistPairMarkers(options.state).catch(() => {});
   }
 }
 

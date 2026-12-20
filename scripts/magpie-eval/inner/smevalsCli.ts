@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { INNER_EVAL_NAME } from "../fixtures/fixtures.ts";
 import {
@@ -8,6 +9,7 @@ import {
 import { SNAPSHOT_DIR_NAME } from "../innerGrade/innerGrade.ts";
 import {
   assertCanonicalDirectory,
+  getErrorCode,
   pathExistsNoFollow,
 } from "../shared/fsNoFollow.ts";
 import {
@@ -17,9 +19,11 @@ import {
 import {
   buildDefaultHostToolPath,
   getDockerHostFromEnv,
+  getDockerMountTempRootFromEnv,
   getUvPythonInstallDirFromEnv,
   resolveCanonicalDockerMountTempRoot,
 } from "../supervisor/docker.ts";
+import type { ResolveDockerMountTempRootOptions } from "../supervisor/docker.ts";
 import {
   CONTROL_RUNS_ENV,
   CONTROL_SOCKET_ENV,
@@ -157,6 +161,36 @@ export function buildSmevalsReportArgv(
   ];
 }
 
+/** Resolves default staging root, rejecting a symlinked macOS cache leaf. */
+function _resolveDefaultGraderStagingRoot(
+  rootOptions?: Readonly<ResolveDockerMountTempRootOptions>,
+): string {
+  const platform = rootOptions?.platform ?? process.platform;
+  if (platform === "darwin") {
+    const lexicalDarwinRoot = getDockerMountTempRootFromEnv({
+      ...rootOptions,
+      platform,
+    });
+    let stats;
+    try {
+      stats = lstatSync(lexicalDarwinRoot);
+    } catch (error: unknown) {
+      if (getErrorCode(error) !== "ENOENT") {
+        throw error;
+      }
+    }
+    if (
+      stats !== undefined &&
+      (stats.isSymbolicLink() || !stats.isDirectory())
+    ) {
+      throw new Error(
+        `Dedicated macOS grading staging root must be a regular non-symlink directory: ${lexicalDarwinRoot}`,
+      );
+    }
+  }
+  return resolveCanonicalDockerMountTempRoot(rootOptions);
+}
+
 /**
  * Builds a sterile offline tooling environment for `uvx --offline
  * smevals@0.2.0` with an empty HOME, offline uv cache, controlled PATH, and
@@ -182,7 +216,8 @@ export function buildSmevalsToolEnv(
     NO_COLOR: "1",
   };
   const graderStagingRoot =
-    options.graderStagingRoot ?? resolveCanonicalDockerMountTempRoot();
+    options.graderStagingRoot ??
+    _resolveDefaultGraderStagingRoot(options.dockerMountTempRootOptions);
   const optionalPairs: ReadonlyArray<readonly [string, string | undefined]> = [
     ["DOCKER_HOST", options.dockerHost],
     ["UV_PYTHON_INSTALL_DIR", options.uvPythonInstallDir],

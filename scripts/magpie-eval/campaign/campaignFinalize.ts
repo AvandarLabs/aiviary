@@ -35,6 +35,7 @@ import {
   inspectAndRecoverCampaign,
   SMOKE_INNER_PAIR_ID,
   SMOKE_OUTER_PAIR_ID,
+  writePairMarkersAtomic,
 } from "./recovery.ts";
 import type { OwnershipRecord, RecoverySnapshot } from "./recovery.ts";
 
@@ -106,13 +107,16 @@ async function _finalizeCampaignPhase(
   state: ExecutionState,
   phase: "smoke" | "run",
 ): Promise<Summary> {
+  if (state.signalCleanupPromise !== undefined) {
+    await state.signalCleanupPromise;
+  }
   const summary = buildReport({
     campaign: state.campaign,
     resources: state.resources,
     attempts: state.attempts,
     root: state.repoRoot,
   });
-  await saveEvidence({
+  await state.saveEvidence({
     out: state.canonicalOut,
     kind: "summary",
     value: summary,
@@ -134,7 +138,7 @@ async function _finalizeCampaignPhase(
       ...state.campaign,
       gates: { ...state.campaign.gates, L4: "passed" },
     };
-    await saveEvidence({
+    await state.saveEvidence({
       out: state.canonicalOut,
       kind: "campaign",
       value: state.campaign,
@@ -206,6 +210,9 @@ function _createExecutionStateFromSnapshot(
     upstream: options.upstream,
     ollamaClient: options.ollamaClient,
     cleanupScratch: execOptions.cleanupOwnedScratch ?? cleanupOwnedScratch,
+    writePairMarkers: execOptions.writePairMarkers ?? writePairMarkersAtomic,
+    saveEvidence: execOptions.saveEvidence ?? saveEvidence,
+    pairMarkersWriteQueue: Promise.resolve(),
     dockerHost: execOptions.dockerHost,
     uvPythonInstallDir: execOptions.uvPythonInstallDir,
     toolPath: execOptions.toolPath,
