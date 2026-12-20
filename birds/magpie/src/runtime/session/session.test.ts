@@ -2050,6 +2050,8 @@ describe("createSession", () => {
       nowMs: number;
       expiresAtMs: number;
       residentPresent: boolean;
+      foreignIdentities: Array<{ name: string; digest: string }>;
+      failAcquire: boolean;
     },
     ops: string[],
   ) {
@@ -2070,11 +2072,24 @@ describe("createSession", () => {
         });
         return {
           ok: true as const,
-          value: createResidentsObservation({ target }),
+          value: createResidentsObservation({
+            target,
+            foreignIdentities: state.foreignIdentities,
+          }),
         };
       },
       acquire: async () => {
         ops.push("acquire");
+        if (state.failAcquire) {
+          return {
+            ok: false as const,
+            failure: {
+              available: false as const,
+              message: "Simulated renewal failure.",
+              fix: "Check `ollama ps` and relaunch Magpie.",
+            },
+          };
+        }
         state.expiresAtMs = state.nowMs + 600_000;
         return { ok: true as const, value: createAcquireObservation() };
       },
@@ -2091,6 +2106,8 @@ describe("createSession", () => {
           ? READINESS_THRESHOLDS.indefiniteExpiresAtMs
           : FIXED_NOW_MS + (options.initialLeaseMs ?? 20 * 60_000),
       residentPresent: true,
+      foreignIdentities: [] as Array<{ name: string; digest: string }>,
+      failAcquire: false,
     };
     const ops: string[] = [];
     const warnings: string[] = [];
@@ -2115,6 +2132,16 @@ describe("createSession", () => {
       warnings,
       dropResident: () => {
         state.residentPresent = false;
+      },
+      setForeignIdentities: (
+        identities: ReadonlyArray<Readonly<{ name: string; digest: string }>>,
+      ) => {
+        state.foreignIdentities = identities.map((entry) => {
+          return { name: entry.name, digest: entry.digest };
+        });
+      },
+      setFailAcquire: (shouldFail: boolean) => {
+        state.failAcquire = shouldFail;
       },
       setRemainingMs: (remainingMs: number) => {
         state.expiresAtMs = state.nowMs + remainingMs;
@@ -2172,7 +2199,7 @@ describe("createSession", () => {
     await harness.session.dispose();
   });
 
-  it("coordinates overlapping request renewals without acquiring or erasing the 20m baseline warning", async () => {
+  it("keeps overlapping 5m completion pending until final renewal succeeds, publishing input and warning once", async () => {
     const harness = _createControlledPolicySession({
       initialLeaseMs: 20 * 60_000,
     });
@@ -2189,49 +2216,243 @@ describe("createSession", () => {
     expect(harness.ops.slice(opsBeforeSecond)).not.toContain("acquire");
     expect(harness.warnings).toEqual([]);
 
-    const opsBeforeFirstComplete = harness.ops.length;
-    const firstDone = await harness.session.complete({ verifiedInput: 321 });
-    expect(firstDone.ok).toBe(true);
-    expect(harness.ops.slice(opsBeforeFirstComplete)).not.toContain("acquire");
+    let firstSettled = false;
+    const firstPending = harness.session
+      .complete({ verifiedInput: 321 })
+      .then((outcome) => {
+        firstSettled = true;
+        return outcome;
+      });
+    await _flushMicrotasks();
+    expect(firstSettled).toBe(false);
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    expect(harness.ops).not.toContain("acquire");
     expect(harness.warnings).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
 
-    const opsBeforeLastComplete = harness.ops.length;
+    const opsBeforeLast = harness.ops.length;
     const lastDone = await harness.session.complete({
       reservationToken: auxToken,
     });
+    const firstDone = await firstPending;
     expect(lastDone.ok).toBe(true);
-    expect(harness.ops.slice(opsBeforeLastComplete)).toContain("acquire");
+    expect(firstDone.ok).toBe(true);
+    expect(harness.ops.slice(opsBeforeLast)).toContain("acquire");
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBe(321);
     expect(harness.warnings).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(1);
     await harness.session.dispose();
   });
 
-  it("preserves an indefinite baseline warning across overlapping admission and renews when second stream cancels", async () => {
+  it("preserves an indefinite baseline warning and settles waiting completion when second stream cancels", async () => {
     const harness = _createControlledPolicySession({ isIndefinite: true });
     const auxToken = {};
     await harness.session.start();
     await harness.session.beforeAttempt();
     harness.setRemainingMs(5 * 60_000);
 
-    const second = await harness.session.beforeAttempt({
-      reservationToken: auxToken,
-    });
-    expect(second.ok).toBe(true);
+    expect(
+      (await harness.session.beforeAttempt({ reservationToken: auxToken })).ok,
+    ).toBe(true);
     expect(harness.ops).not.toContain("acquire");
 
-    const first = await harness.session.complete({ verifiedInput: 222 });
-    expect(first.ok).toBe(true);
-    expect(harness.ops).not.toContain("acquire");
+    let firstSettled = false;
+    const firstPending = harness.session
+      .complete({ verifiedInput: 222 })
+      .then((outcome) => {
+        firstSettled = true;
+        return outcome;
+      });
+    await _flushMicrotasks();
+    expect(firstSettled).toBe(false);
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
     expect(harness.warnings).toHaveLength(1);
     expect(harness.warnings[0]).toContain("indefinite");
     expect(vi.getTimerCount()).toBe(0);
 
     harness.session.cancelAttempt(auxToken);
-    await _flushMicrotasks();
+    const firstDone = await firstPending;
+    expect(firstDone.ok).toBe(true);
     expect(harness.ops).toContain("acquire");
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBe(222);
     expect(harness.warnings).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(1);
+    await harness.session.dispose();
+  });
+
+  it("rejects waiting completion without publishing verified input when final renewal fails", async () => {
+    const harness = _createControlledPolicySession({
+      initialLeaseMs: 20 * 60_000,
+    });
+    const auxToken = {};
+    await harness.session.start();
+    await harness.session.beforeAttempt();
+    harness.setRemainingMs(5 * 60_000);
+    await harness.session.beforeAttempt({ reservationToken: auxToken });
+
+    const firstPending = harness.session.complete({ verifiedInput: 321 });
+    await _flushMicrotasks();
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+
+    harness.setFailAcquire(true);
+    const lastOutcome = await harness.session.complete({
+      reservationToken: auxToken,
+    });
+    const firstOutcome = await firstPending;
+    expect(lastOutcome.ok).toBe(false);
+    expect(firstOutcome.ok).toBe(false);
+    expect(harness.session.isBlocked()).toBe(true);
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    await harness.session.dispose();
+  });
+
+  it("rejects waiting completion when sibling cancels and deferred renewal fails", async () => {
+    const harness = _createControlledPolicySession({
+      initialLeaseMs: 20 * 60_000,
+    });
+    const auxToken = {};
+    await harness.session.start();
+    await harness.session.beforeAttempt();
+    harness.setRemainingMs(5 * 60_000);
+    await harness.session.beforeAttempt({ reservationToken: auxToken });
+
+    const firstPending = harness.session.complete({ verifiedInput: 321 });
+    await _flushMicrotasks();
+    harness.setFailAcquire(true);
+    harness.session.cancelAttempt(auxToken);
+
+    const firstOutcome = await firstPending;
+    expect(firstOutcome.ok).toBe(false);
+    expect(harness.session.isBlocked()).toBe(true);
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    await harness.session.dispose();
+  });
+
+  it("aborts a waiting completion cleanly and releases its reservation without blocking sibling renewal", async () => {
+    const harness = _createControlledPolicySession({
+      initialLeaseMs: 20 * 60_000,
+    });
+    const auxToken = {};
+    await harness.session.start();
+    await harness.session.beforeAttempt();
+    harness.setRemainingMs(5 * 60_000);
+    await harness.session.beforeAttempt({ reservationToken: auxToken });
+
+    const waiterAbort = new AbortController();
+    const firstPending = harness.session.complete({
+      verifiedInput: 321,
+      signal: waiterAbort.signal,
+    });
+    await _flushMicrotasks();
+
+    waiterAbort.abort(new Error("waiter cancelled"));
+    await expect(firstPending).rejects.toThrow("waiter cancelled");
+    expect(harness.session.isBlocked()).toBe(false);
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    expect(harness.session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const lastOutcome = await harness.session.complete({
+      reservationToken: auxToken,
+    });
+    expect(lastOutcome.ok).toBe(true);
+    expect(harness.ops).toContain("acquire");
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    expect(harness.session.getSnapshot().isGenerating).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+    await harness.session.dispose();
+  });
+
+  it("allows solo auxiliary renewal when primary only holds a logical preparation reservation", async () => {
+    const harness = _createControlledPolicySession({
+      initialLeaseMs: 20 * 60_000,
+    });
+    const auxToken = {};
+    await harness.session.start();
+    harness.setRemainingMs(90_000);
+
+    expect(harness.session.reserveAttempt()).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(harness.session.getSnapshot().isGenerating).toBe(true);
+
+    const auxAdmitted = await harness.session.beforeAttempt({
+      reservationToken: auxToken,
+    });
+    expect(auxAdmitted.ok).toBe(true);
+    expect(harness.ops).toContain("acquire");
+
+    expect(
+      (await harness.session.complete({ reservationToken: auxToken })).ok,
+    ).toBe(true);
+    expect(harness.session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    expect((await harness.session.beforeAttempt()).ok).toBe(true);
+    expect((await harness.session.complete({ verifiedInput: 111 })).ok).toBe(
+      true,
+    );
+    expect(harness.session.getSnapshot().isGenerating).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+    await harness.session.dispose();
+  });
+
+  it("allows auxiliary renewal and suppresses primary renewal when auxiliary admits before primary prepares", async () => {
+    const harness = _createControlledPolicySession({
+      initialLeaseMs: 20 * 60_000,
+    });
+    const auxToken = {};
+    await harness.session.start();
+    harness.setRemainingMs(90_000);
+
+    expect(
+      (await harness.session.beforeAttempt({ reservationToken: auxToken })).ok,
+    ).toBe(true);
+    expect(harness.ops).toContain("acquire");
+
+    expect(harness.session.reserveAttempt()).toBe(true);
+    harness.setRemainingMs(5 * 60_000);
+    const opsBeforePrimary = harness.ops.length;
+    expect((await harness.session.beforeAttempt()).ok).toBe(true);
+    expect(harness.ops.slice(opsBeforePrimary)).not.toContain("acquire");
+
+    harness.session.cancelAttempt(auxToken);
+    expect((await harness.session.complete({ verifiedInput: 222 })).ok).toBe(
+      true,
+    );
+    expect(harness.session.getSnapshot().isGenerating).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+    await harness.session.dispose();
+  });
+
+  it("reports shortened-lease warning once when overlapping request fails unsafe-mixed-renewal", async () => {
+    const harness = _createControlledPolicySession({
+      initialLeaseMs: 20 * 60_000,
+    });
+    const auxToken = {};
+    await harness.session.start();
+    await harness.session.beforeAttempt();
+
+    harness.setRemainingMs(5 * 60_000);
+    harness.setForeignIdentities([
+      { name: "alpha:latest", digest: "b".repeat(64) },
+    ]);
+
+    const overlapOutcome = await harness.session.beforeAttempt({
+      reservationToken: auxToken,
+    });
+    expect(overlapOutcome.ok).toBe(false);
+    expect(harness.owner.getFailure()?.code).toBe("unsafe-mixed-renewal");
+    expect(harness.ops).not.toContain("acquire");
+    expect(harness.warnings).toHaveLength(1);
+    expect(harness.warnings[0]).toContain("shortened");
+
+    const laterComplete = await harness.session.complete({
+      verifiedInput: 321,
+    });
+    expect(laterComplete.ok).toBe(false);
+    expect(harness.owner.getFailure()?.code).toBe("unsafe-mixed-renewal");
+    expect(harness.ops).not.toContain("acquire");
+    expect(harness.warnings).toHaveLength(1);
     await harness.session.dispose();
   });
 

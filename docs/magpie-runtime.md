@@ -253,23 +253,30 @@ a fresh `now()` read after I/O:
   physical stream is actively generating), Magpie never sends `acquire`: mixed
   residents still fail `unsafe-mixed-renewal`, while solo healthy residents
   must pass a fresh `GET /api/ps` warm proof (`>= 120000 ms` remaining and
-  unchanged empty foreign inventory) and defer renewal until no other stream is
-  active. When `allowRenew` is `true`, Magpie rechecks `GET /api/ps` first. If
-  the target disappeared, drifted, expired, or a foreign model appeared, Magpie
-  fails without mutating Ollama; if another client already extended the lease
-  to `>= 600000 ms` or indefinite, Magpie skips `acquire`. Otherwise Magpie
-  sends `acquire` (`keep_alive: "10m"`) and requires a fresh `GET /api/ps`
-  snapshot proving single target identity, full GPU residency, active
-  `context_length === 131072`, unchanged empty foreign inventory, and a finite
-  lease with at least `540000 ms` (9 minutes) remaining (rejecting ignored
-  `keep_alive`, slow loads, or indefinite zero-time after a finite request).
-- **Shortened pre-chat lease warnings:** In `phase === "complete"`, if the
-  `previous` snapshot held a strictly longer (`> 600000 ms`, preserved across
-  unchanged pre-chat checks) or indefinite lease and post-chat observations
-  show a reduced or finite lease, Magpie records and emits `onWarning` once as
-  soon as shortening is observed (and attaches it to `snapshot.warnings` on
-  success), even if a later check fails (such as a foreign resident refusing
-  renewal).
+  unchanged empty foreign inventory) and mark `renewalDeferred: true` on the
+  snapshot whenever renewal remains due (`< 600000 ms` and finite) so the
+  session coordinator keeps completion pending until physical generation drains
+  and a serialized renewal succeeds. When `allowRenew` is `true`, Magpie
+  rechecks `GET /api/ps` first. If the target disappeared, drifted, expired, or
+  a foreign model appeared, Magpie fails without mutating Ollama; if another
+  client already extended the lease to `>= 600000 ms` or indefinite, Magpie
+  skips `acquire`. Otherwise Magpie sends `acquire` (`keep_alive: "10m"`) and
+  requires a fresh `GET /api/ps` snapshot proving single target identity, full
+  GPU residency, active `context_length === 131072`, unchanged empty foreign
+  inventory, and a finite lease with at least `540000 ms` (9 minutes) remaining
+  (rejecting ignored `keep_alive`, slow loads, or indefinite zero-time after a
+  finite request).
+- **Shortened pre-chat lease warnings:** If the `previous` snapshot held a
+  strictly longer (`> 600000 ms`, preserved across unchanged pre-chat checks)
+  or indefinite lease and observations show a reduced or finite lease,
+  `phase === "complete"` records and emits `onWarning` once on first
+  observation (and attaches it to `snapshot.warnings` on success) even when a
+  later check fails. During `phase === "request"` with `allowRenew === false`
+  (overlapping admission during an active chat), Magpie retains the observed
+  shortening warning and emits `onWarning` once if that request-phase check
+  fails (such as `unsafe-mixed-renewal`), while deferring emission on
+  successful overlapping admissions so the completion path still warns only
+  once.
 
 ### Natural Expiry
 
@@ -458,38 +465,51 @@ or unload requests.
   or `cancelAttempt()`, the coordinator arms a single unreferenced `setTimeout`
   for `120000` ms only when the session is current, ready, unlatched, outside
   generation, and has no pending queued work.
-- **Idle to generating transition:** `reserveAttempt()` and `beforeAttempt()`
-  reserve generation synchronously and cancel the idle timer immediately before
-  awaiting prior work on the serialized tail. Any idle heartbeat already queued
-  behind earlier work rechecks the generation reservation before issuing I/O
-  and exits without arming a timer; any idle renewal already in flight finishes
-  first before `beforeAttempt()`'s `"request"` check runs.
+- **Idle to generating transition:** `reserveAttempt()` records a logical
+  preparation hold (`logicalHoldToken`) synchronously and cancels the idle
+  timer immediately without placing a logical hold into the physical stream
+  set (`activeReservations`), so a prepared turn with no physical chat in
+  flight never forces `allowRenew: false` on an admitted solo auxiliary
+  request. `beforeAttempt()` reserves a pending attempt, cancels the idle timer,
+  awaits prior work on the serialized tail, and commits the stream into
+  `activeReservations` (consuming the logical hold for default turns) only on
+  physical admission. Any idle heartbeat already queued behind earlier work
+  rechecks generation/hold reservations before issuing I/O and exits without
+  arming a timer; any idle renewal already in flight finishes first before
+  `beforeAttempt()`'s `"request"` check runs.
 - **Active generation, retries, and completion:** Each independent physical
   stream receives its own `reservationToken` (alongside the default turn slot
   used by normal turns and retries) and settles that exact reservation at most
   once. No idle heartbeat or `POST /api/generate` renewal runs while any other
-  live physical generation remains active, even when a turn exceeds two minutes:
-  both `beforeAttempt()` and `complete()` pass `allowRenew: false` whenever
-  another active stream holds a reservation in `activeReservations`. During
-  overlapping `request` checks, `session.ts` preserves any prior longer or
-  indefinite lease snapshot in `pendingLongerLeaseBaseline` until a `complete`
-  check evaluates and reports shortening, so an overlapping admission can never
-  renew mid-generation or erase the shortening warning baseline. Every
-  `complete()` call runs a fresh post-chat residency proof before exposing
-  completion, verified status, `lastVerifiedInput`, auxiliary `[DONE]`, or tool
-  calls (never returning early success from an old resident snapshot): if
-  residency was lost while another stream was active or pending, the first
-  completing stream fails and latches immediately. When an overlapping
-  `complete()` passes with `allowRenew: false`, Magpie releases only that
-  stream's token, keeps the idle timer disarmed, and marks deferred renewal so
-  that once all streams drain (via the final `complete()` or via
-  `cancelAttempt()` scheduling a deferred `complete` with `allowRenew: true`),
-  shortened leases are renewed and proved before rearming the single `120000`
-  ms idle timer. `lastVerifiedInput` updates only after `complete()` succeeds.
-  On caller aborts or transport errors, `cancelAttempt(reservationToken?)`
-  releases only the target reservation and rearms the idle timer (or runs the
-  deferred renewing `complete`) when no other generation remains active and the
-  session stays healthy.
+  live physical generation remains active in `activeReservations`, even when a
+  turn exceeds two minutes: both `beforeAttempt()` and `complete()` pass
+  `allowRenew: false` whenever another physical stream holds a reservation in
+  `activeReservations`. During overlapping `request` checks, `session.ts`
+  preserves any prior longer or indefinite lease snapshot in
+  `pendingLongerLeaseBaseline` until a `complete` check evaluates and reports
+  shortening (while failing active-chat `request` checks flush the observed
+  shortening warning once before latching). Every `complete()` call runs a
+  fresh post-chat residency proof before exposing completion, verified status,
+  `lastVerifiedInput`, auxiliary `[DONE]`, or tool calls (never returning early
+  success from an old resident snapshot): if residency was lost while another
+  stream was active or pending, the first completing stream fails and latches
+  immediately. When an overlapping `complete()` runs with `allowRenew: false`
+  and proof reports that renewal is due (`renewalDeferred: true` or finite
+  `< 600000 ms` remaining), Magpie releases only that stream's physical token
+  and keeps acceptance pending in `pendingRenewalWaiters` without publishing
+  `lastVerifiedInput` until physical generation drains and a serialized
+  `allowRenew: true` renewal succeeds (running immediately if siblings already
+  drained during proof, or settling waiters in order when the final stream
+  completes or when `cancelAttempt()` triggers deferred renewal). A failed
+  final renewal latches and rejects all waiting completions without publishing
+  `lastVerifiedInput`; aborting a waiting completion via its `AbortSignal`
+  removes the waiter, releases its reservation cleanly, and leaves sibling
+  streams and session health intact. `lastVerifiedInput` updates only after
+  required verification and renewal succeed. On caller aborts or transport
+  errors, `cancelAttempt(reservationToken?)` releases only the target
+  reservation (plus the logical hold on default-turn cancel) and rearms the
+  idle timer or runs deferred renewing `complete` when no physical generation
+  remains active and the session stays healthy.
 
 ### Serialization, Failure Latching, and Teardown
 
@@ -599,25 +619,30 @@ physical provider send rules at the child `globalThis.fetch` boundary via
 - **Single-path per-attempt correlation, retries, and estimate alignment:**
   `createTurnCorrelator()` in `chatTransport.ts` is the single production
   correlation path consumed by `bindSession()` (no dual `isPreparedTurn` or
-  unused per-stream token tracking). On normal turns, `before_provider_headers`
-  injects a private per-request `x-magpie-turn-correlation` nonce that
-  `chatTransport` strips at admission before forwarding on the wire (preserving
-  exact wire headers). `correlateAttempt` correlates the primary turn and its
-  internal SDK retries (after HTTP `503`, including payloads transformed by
-  later `before_provider_request` extensions) to that nonce, re-running
-  `accounting.begin()` only when the physical `{ messages, tools }` digest
-  differs from the currently estimated payload, and confirming
-  `hasConfirmedPrimaryResponse()` only when a correlated physical primary
-  attempt completes with HTTP `2xx`. If a later `before_provider_headers`
-  extension filters out the correlation header, untransformed requests still
-  correlate by exact `{ messages, tools }` digest, whereas header-filtered
-  requests with a transformed payload remain unattributed as primary so
-  overlapping auxiliary calls never mutate primary counts and assistant
-  `message_end` blocks any unconfirmed turn as `"input unverified"`.
-  Overlapping auxiliary calls without a matching nonce run with their own
-  reservation and fresh post-chat completion without mutating primary estimates
-  or raw usage; unexpected duplicate/mismatched tokens or headerless ambiguous
-  overlaps are rejected before mutating counts. Each physical attempt awaits
+  unused per-stream token tracking). On every provider stream opened through
+  pinned pi's shared `agent.streamFunction`, `before_provider_headers` injects
+  a fresh private `x-magpie-turn-correlation` nonce that `chatTransport` strips
+  at admission before forwarding on the wire (preserving exact wire headers).
+  `beginPreparedTurn()` binds a single unambiguous pending nonce to the
+  prepared primary turn (moving any concurrent pre-prep or post-prep Magpie
+  nonces into a bounded FIFO `auxiliaryHeaderTokens` set). `correlateAttempt`
+  correlates the primary turn and its internal SDK retries (after HTTP `503`,
+  including payloads transformed by later `before_provider_request` extensions)
+  to that bound nonce, re-running `accounting.begin()` only when the physical
+  `{ messages, tools }` digest differs from the currently estimated payload,
+  and confirming `hasConfirmedPrimaryResponse()` only when that correlated
+  physical primary attempt completes with HTTP `2xx`. Fresh Magpie nonces
+  issued for separate physical operations (such as overlapping compaction or
+  branch summaries running through the shared header hook, plus their retries)
+  classify as `auxiliary` rather than `reject-ambiguous`. Headerless requests
+  during a prepared turn never receive primary attribution (classifying as
+  `auxiliary` when a primary nonce was issued, or `reject-ambiguous` when no
+  nonce was issued), so independent headerless calls with identical
+  `{ messages, tools }` never mutate primary counts or confirm primary
+  responses, and header-filtered turns whose correlation nonce was stripped
+  fail closed at assistant `message_end` as `"input unverified"`. Unissued or
+  forged nonces and duplicate or payload-mutated primary nonces fail as
+  `reject-ambiguous` before mutating counts. Each physical attempt awaits
   `session.beforeAttempt()` and rechecks ownership, lock, latch, and combined
   caller/session cancellation immediately before forwarding the immutable
   snapshot through the captured base fetch.
@@ -802,23 +827,31 @@ together with `isLockedModel()` and `restoreMagpieModel()` in
   active session or clears its footer. In addition, `bindSession()` attaches a
   non-stacking confinement gate
   (`Symbol.for("avandar.magpie.sessionManagerGate.v1")`) to
-  `ctx.sessionManager.constructor` (`open`, `create`, `continueRecent`,
-  `forkFrom`, `inMemory`, and `prototype.setSessionFile`) that passes through
-  while an active session owns `owner` and fails closed whenever the process is
-  detached (`owner.getCurrent() === undefined`). On `session_shutdown`, Magpie
-  distinguishes replacement (`reload`, `new`, `resume`, `fork`) from final
-  `quit`: every shutdown cancels only its own checks and timer, unsubscribes
-  its handlers, clears `magpie-runtime` with `undefined`, and closes its
-  private direct dispatcher without resetting any latched process failure,
-  while replacement shutdowns, interrupted superseding, and failed
-  `bindSession()` setup (handled solely by `bindSession()` rollback and
-  `retainProcessAdmissionGate()` with per-owner diagnostic deduplication so
-  the extension entry never double-reports) keep both the detached fail-closed
-  `globalThis.fetch` admission gate and the detached `SessionManager`
-  confinement gate installed so neither provider chat nor foreign session opens
-  can proceed unless a replacement session binds and passes startup
-  verification. Only final `quit` (or explicit full `dispose()`) uninstalls
-  the transport and session-manager gates when still current.
+  `ctx.sessionManager.constructor` (static `open`, `create`, `continueRecent`,
+  `forkFrom`, `inMemory`, `list`, `listAll` plus prototype `setSessionFile`,
+  `getSessionDir`, `getCustomSessionDir`, `newSession`, and
+  `createBranchedSession`, with a single-use carve-out only for a healthy
+  in-memory `fork` immediately after `session_shutdown("fork")` on a
+  non-persisted session) that passes through while an active session owns
+  `owner` and fails closed whenever the process is detached
+  (`owner.getCurrent() === undefined`). Blocking `getSessionDir()` while
+  detached rejects interactive `AgentSessionRuntime.importFromJsonl()` before
+  `mkdirSync` or `copyFileSync`, preventing a failed reload from leaving a
+  copied foreign session file in Magpie's persisted session history. On
+  `session_shutdown`, Magpie distinguishes replacement (`reload`, `new`,
+  `resume`, `fork`) from final `quit`: every shutdown cancels only its own
+  checks and timer, unsubscribes its handlers, clears `magpie-runtime` with
+  `undefined`, and closes its private direct dispatcher without resetting any
+  latched process failure, while replacement shutdowns, interrupted
+  superseding, and failed `bindSession()` setup (handled solely by
+  `bindSession()` rollback and `retainProcessAdmissionGate()` with per-owner
+  diagnostic deduplication so the extension entry never double-reports) keep
+  both the detached fail-closed `globalThis.fetch` admission gate and the
+  detached `SessionManager` confinement gate installed so neither provider chat
+  nor foreign session opens or imports can proceed unless a replacement session
+  binds and passes startup verification. Only final `quit` (or explicit full
+  `dispose()`) uninstalls the transport and session-manager gates when still
+  current.
 - **Mode behavior and exit status:** Footer state is published via
   `ctx.ui.setStatus("magpie-runtime", text)` (forwarded as `setStatus`
   `extension_ui_request` events in RPC mode). On the first runtime fault,

@@ -172,6 +172,18 @@ type CompletingCall = {
   token: SessionReservationToken | undefined;
 };
 
+type RenewalWaiter = {
+  verifiedInput: number | undefined;
+  logicalHoldToClear: SessionReservationToken | undefined;
+  detachAbort: () => void;
+  resolve: (outcome: SessionCheckOutcome) => void;
+  reject: (reason?: unknown) => void;
+};
+
+type PhaseCheckResolution =
+  | { kind: "outcome"; outcome: SessionCheckOutcome }
+  | { kind: "deferred"; waiterPromise: Promise<SessionCheckOutcome> };
+
 type SessionRuntime = {
   identity: object;
   owner: SessionOwner;
@@ -186,9 +198,11 @@ type SessionRuntime = {
   lastResident: VerifiedResidentSnapshot | undefined;
   pendingLongerLeaseBaseline: VerifiedResidentSnapshot | undefined;
   lastVerifiedInput: number | undefined;
+  logicalHoldToken: SessionReservationToken | undefined;
   defaultGenerationToken: SessionReservationToken | undefined;
   activeReservations: Set<SessionReservationToken>;
   needsDeferredComplete: boolean;
+  pendingRenewalWaiters: Set<RenewalWaiter>;
   pendingCompletes: Set<CompletingCall>;
   pendingAttempts: Set<SessionReservationToken>;
   isReadyState: boolean;
@@ -204,7 +218,12 @@ type SerializedOperationOptions = {
   callerSignal: AbortSignal | undefined;
   getAllowRenew?: () => boolean;
   onEarlyAbort: () => void;
-  onSuccess: (resident: VerifiedResidentSnapshot, allowRenew: boolean) => void;
+  onSuccess: (
+    resident: VerifiedResidentSnapshot,
+    allowRenew: boolean,
+    combinedSignal: AbortSignal,
+    stopRacing: () => void,
+  ) => Promise<PhaseCheckResolution> | PhaseCheckResolution | void;
   onFinally: () => void;
 };
 
@@ -215,7 +234,12 @@ type ExecutePhaseCheckOptions = {
   combinedSignal: AbortSignal;
   getAllowRenew?: () => boolean;
   stopRacing: () => void;
-  onSuccess: (resident: VerifiedResidentSnapshot, allowRenew: boolean) => void;
+  onSuccess: (
+    resident: VerifiedResidentSnapshot,
+    allowRenew: boolean,
+    combinedSignal: AbortSignal,
+    stopRacing: () => void,
+  ) => Promise<PhaseCheckResolution> | PhaseCheckResolution | void;
 };
 
 type CheckRejectionOptions = {
@@ -233,7 +257,7 @@ type AbortedOutcomeOptions = {
 };
 
 type RaceWithSignalOptions = AbortedOutcomeOptions & {
-  queuedPromise: Promise<SessionCheckOutcome>;
+  queuedPromise: Promise<PhaseCheckResolution>;
 };
 
 type AbortResolutionOptions = AbortedOutcomeOptions & {
@@ -246,6 +270,7 @@ type ApplyCompletedAttemptOptions = {
   resident: VerifiedResidentSnapshot;
   verifiedInput: number | undefined;
   completingToken: object | undefined;
+  logicalHoldToClear: SessionReservationToken | undefined;
   allowRenew: boolean;
 };
 
@@ -365,10 +390,13 @@ function _isSessionReady(runtime: Readonly<SessionRuntime>): boolean {
   );
 }
 
-/** Returns true when generation or a pending attempt holds a reservation. */
+/** Returns true when generation, logical hold, or renewal wait is active. */
 function _isGenerationReserved(runtime: Readonly<SessionRuntime>): boolean {
   return (
-    runtime.activeReservations.size > 0 || runtime.pendingAttempts.size > 0
+    runtime.logicalHoldToken !== undefined ||
+    runtime.activeReservations.size > 0 ||
+    runtime.pendingAttempts.size > 0 ||
+    runtime.pendingRenewalWaiters.size > 0
   );
 }
 
@@ -529,15 +557,113 @@ function _clearIdleTimer(runtime: SessionRuntime): void {
   runtime.clock.clearTimeout(timer);
 }
 
+/** Returns true when a non-renewing proof still requires a lease renewal. */
+function _needsDeferredRenewal(
+  options: Readonly<{
+    resident: Readonly<VerifiedResidentSnapshot>;
+    allowRenew: boolean;
+  }>,
+): boolean {
+  if (options.allowRenew) {
+    return false;
+  }
+  if (options.resident.renewalDeferred === true) {
+    return true;
+  }
+  return (
+    !options.resident.isIndefiniteLease &&
+    options.resident.remainingMs !== undefined &&
+    options.resident.remainingMs < READINESS_THRESHOLDS.skipRenewMs
+  );
+}
+
+/** Clears `runtime.logicalHoldToken` only if it matches `expectedToken`. */
+function _clearMatchingLogicalHold(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    expectedToken: SessionReservationToken | undefined;
+  }>,
+): boolean {
+  if (
+    options.expectedToken === undefined ||
+    options.runtime.logicalHoldToken !== options.expectedToken
+  ) {
+    return false;
+  }
+  options.runtime.logicalHoldToken = undefined;
+  return true;
+}
+
+/** Resolves all parked renewal waiters after a renewing check succeeds. */
+function _settleRenewalWaitersSuccess(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    resident: Readonly<VerifiedResidentSnapshot>;
+  }>,
+): void {
+  const waiters = [...options.runtime.pendingRenewalWaiters];
+  options.runtime.pendingRenewalWaiters.clear();
+  waiters.forEach((waiter) => {
+    waiter.detachAbort();
+    _applyVerifiedInput({
+      runtime: options.runtime,
+      verifiedInput: waiter.verifiedInput,
+    });
+    _clearMatchingLogicalHold({
+      runtime: options.runtime,
+      expectedToken: waiter.logicalHoldToClear,
+    });
+    waiter.resolve({ ok: true, resident: _cloneResident(options.resident) });
+  });
+}
+
+/** Settles all parked renewal waiters with the latched failure outcome. */
+function _settleRenewalWaitersFailure(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    failure: Readonly<SessionFailure>;
+  }>,
+): void {
+  const waiters = [...options.runtime.pendingRenewalWaiters];
+  options.runtime.pendingRenewalWaiters.clear();
+  waiters.forEach((waiter) => {
+    waiter.detachAbort();
+    waiter.resolve({ ok: false, failure: _cloneFailure(options.failure) });
+  });
+}
+
+/** Rejects all parked renewal waiters when the session disposes or resets. */
+function _rejectRenewalWaiters(
+  options: Readonly<{ runtime: SessionRuntime; error: Error }>,
+): void {
+  const waiters = [...options.runtime.pendingRenewalWaiters];
+  options.runtime.pendingRenewalWaiters.clear();
+  waiters.forEach((waiter) => {
+    waiter.detachAbort();
+    waiter.reject(options.error);
+  });
+}
+
 /** Synchronizes the single unreferenced idle timer with session invariants. */
 function _syncIdleTimer(runtime: SessionRuntime): void {
-  if (!_canRunIdleHeartbeat(runtime) || runtime.pendingOperations > 0) {
+  if (
+    !_isSessionReady(runtime) ||
+    runtime.controller.signal.aborted ||
+    runtime.pendingOperations > 0
+  ) {
     _clearIdleTimer(runtime);
     return;
   }
-  if (runtime.needsDeferredComplete) {
+  if (
+    runtime.activeReservations.size === 0 &&
+    (runtime.needsDeferredComplete || runtime.pendingRenewalWaiters.size > 0)
+  ) {
     _clearIdleTimer(runtime);
     _scheduleDeferredComplete(runtime);
+    return;
+  }
+  if (_isGenerationReserved(runtime)) {
+    _clearIdleTimer(runtime);
     return;
   }
   if (runtime.idleTimer !== undefined) {
@@ -567,6 +693,7 @@ function _latchFailure(
     return firstFailure;
   }
   runtime.isReadyState = false;
+  runtime.logicalHoldToken = undefined;
   runtime.defaultGenerationToken = undefined;
   runtime.activeReservations.clear();
   runtime.needsDeferredComplete = false;
@@ -576,6 +703,7 @@ function _latchFailure(
   runtime.pendingLongerLeaseBaseline = undefined;
   runtime.lastVerifiedInput = undefined;
   _clearIdleTimer(runtime);
+  _settleRenewalWaitersFailure({ runtime, failure: firstFailure });
   _publishCurrentStatus(runtime);
   if (!runtime.controller.signal.aborted) {
     runtime.controller.abort(_createSessionAbortError(firstFailure.message));
@@ -601,8 +729,10 @@ function _teardownLocalState(
   options: Readonly<{ runtime: SessionRuntime; reason: string }>,
 ): void {
   const { runtime, reason } = options;
+  const abortError = _createSessionAbortError(reason);
   runtime.isDisposed = true;
   runtime.isReadyState = false;
+  runtime.logicalHoldToken = undefined;
   runtime.defaultGenerationToken = undefined;
   runtime.activeReservations.clear();
   runtime.needsDeferredComplete = false;
@@ -613,8 +743,9 @@ function _teardownLocalState(
   runtime.lastVerifiedInput = undefined;
   runtime.activeWaiters = 0;
   _clearIdleTimer(runtime);
+  _rejectRenewalWaiters({ runtime, error: abortError });
   if (!runtime.controller.signal.aborted) {
-    runtime.controller.abort(_createSessionAbortError(reason));
+    runtime.controller.abort(abortError);
   }
 }
 
@@ -627,12 +758,29 @@ function _canApplyBackgroundCheck(runtime: Readonly<SessionRuntime>): boolean {
   );
 }
 
+/** Returns true when a queued background check may execute I/O now. */
+function _canRunBackgroundCheck(
+  options: Readonly<{
+    runtime: Readonly<SessionRuntime>;
+    phase: "idle" | "complete";
+  }>,
+): boolean {
+  if (options.phase === "idle") {
+    return _canRunIdleHeartbeat(options.runtime);
+  }
+  return (
+    _isSessionReady(options.runtime) &&
+    !options.runtime.controller.signal.aborted &&
+    options.runtime.activeReservations.size === 0
+  );
+}
+
 /** Runs a queued background `"idle"` or deferred `"complete"` lease check. */
 async function _runBackgroundCheck(
   options: Readonly<{ runtime: SessionRuntime; phase: "idle" | "complete" }>,
 ): Promise<void> {
   const { runtime, phase } = options;
-  if (!_canRunIdleHeartbeat(runtime)) {
+  if (!_canRunBackgroundCheck({ runtime, phase })) {
     if (phase === "complete" && _isSessionReady(runtime)) {
       runtime.needsDeferredComplete = true;
     }
@@ -657,6 +805,9 @@ async function _runBackgroundCheck(
     }
     runtime.pendingLongerLeaseBaseline = undefined;
     runtime.lastResident = result.value;
+    if (phase === "complete") {
+      _settleRenewalWaitersSuccess({ runtime, resident: result.value });
+    }
     _publishCurrentStatus(runtime);
   } catch (error: unknown) {
     if (_canApplyBackgroundCheck(runtime)) {
@@ -767,16 +918,89 @@ function _handleCheckRejection(
   throw options.error;
 }
 
+/** Converts a failed `ReadinessResult` into a latched outcome resolution. */
+function _resolveFailedCheck(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    result: Readonly<Extract<ReadinessResult, { ok: false }>>;
+    stopRacing: () => void;
+  }>,
+): PhaseCheckResolution {
+  options.stopRacing();
+  const failure = _readinessFailureToSessionFailure(options.result);
+  return {
+    kind: "outcome",
+    outcome: {
+      ok: false,
+      failure: _latchFailure({ runtime: options.runtime, failure }) ?? failure,
+    },
+  };
+}
+
+/** Evaluates pre-check latch and ready-state gates before running I/O. */
+function _checkPhaseEntry(
+  options: Readonly<ExecutePhaseCheckOptions>,
+): PhaseCheckResolution | undefined {
+  const preGate = _checkOperationGate(options);
+  if (preGate.kind === "latched") {
+    return {
+      kind: "outcome",
+      outcome: { ok: false, failure: preGate.failure },
+    };
+  }
+  if (options.phase !== "start" && !options.runtime.isReadyState) {
+    return {
+      kind: "outcome",
+      outcome: { ok: false, failure: _cloneFailure(NOT_READY_FAILURE) },
+    };
+  }
+  return undefined;
+}
+
+/** Processes a completed `runtime.check` result under post-await gates. */
+async function _finalizePhaseCheckResult(
+  options: Readonly<{
+    checkOptions: Readonly<ExecutePhaseCheckOptions>;
+    result: ReadinessResult;
+    allowRenew: boolean;
+  }>,
+): Promise<PhaseCheckResolution> {
+  const { checkOptions, result, allowRenew } = options;
+  const postGate = _checkOperationGate(checkOptions);
+  if (postGate.kind === "latched") {
+    return {
+      kind: "outcome",
+      outcome: { ok: false, failure: postGate.failure },
+    };
+  }
+  if (!result.ok) {
+    return _resolveFailedCheck({
+      runtime: checkOptions.runtime,
+      result,
+      stopRacing: checkOptions.stopRacing,
+    });
+  }
+  const custom = await checkOptions.onSuccess(
+    result.value,
+    allowRenew,
+    checkOptions.combinedSignal,
+    checkOptions.stopRacing,
+  );
+  return (
+    custom ?? {
+      kind: "outcome",
+      outcome: { ok: true, resident: _cloneResident(result.value) },
+    }
+  );
+}
+
 /** Runs one caller-driven phase check inside the serialized queue. */
 async function _executePhaseCheck(
   options: Readonly<ExecutePhaseCheckOptions>,
-): Promise<SessionCheckOutcome> {
-  const preGate = _checkOperationGate(options);
-  if (preGate.kind === "latched") {
-    return { ok: false, failure: preGate.failure };
-  }
-  if (options.phase !== "start" && !options.runtime.isReadyState) {
-    return { ok: false, failure: _cloneFailure(NOT_READY_FAILURE) };
+): Promise<PhaseCheckResolution> {
+  const blocked = _checkPhaseEntry(options);
+  if (blocked !== undefined) {
+    return blocked;
   }
   const allowRenew = options.getAllowRenew?.() ?? true;
   try {
@@ -786,29 +1010,22 @@ async function _executePhaseCheck(
       previous: _getPreviousResidentForCheck(options.runtime),
       allowRenew,
     });
-    const postGate = _checkOperationGate(options);
-    if (postGate.kind === "latched") {
-      return { ok: false, failure: postGate.failure };
-    }
-    if (!result.ok) {
-      options.stopRacing();
-      const failure = _readinessFailureToSessionFailure(result);
-      return {
-        ok: false,
-        failure:
-          _latchFailure({ runtime: options.runtime, failure }) ?? failure,
-      };
-    }
-    options.onSuccess(result.value, allowRenew);
-    return { ok: true, resident: _cloneResident(result.value) };
+    return await _finalizePhaseCheckResult({
+      checkOptions: options,
+      result,
+      allowRenew,
+    });
   } catch (error: unknown) {
     options.stopRacing();
-    return _handleCheckRejection({
-      runtime: options.runtime,
-      phase: options.phase,
-      callerSignal: options.callerSignal,
-      error,
-    });
+    return {
+      kind: "outcome",
+      outcome: _handleCheckRejection({
+        runtime: options.runtime,
+        phase: options.phase,
+        callerSignal: options.callerSignal,
+        error,
+      }),
+    };
   }
 }
 
@@ -838,6 +1055,21 @@ function _createAbortedOutcomePromise(
   return new Promise<SessionCheckOutcome>((resolve, reject) => {
     _settleFromAbort({ ...options, resolve, reject });
   });
+}
+
+/** Resolves `resolution` onto a raced caller promise's settle callbacks. */
+function _forwardPhaseResolution(
+  options: Readonly<{
+    resolution: PhaseCheckResolution;
+    resolve: (outcome: SessionCheckOutcome) => void;
+    reject: (reason?: unknown) => void;
+  }>,
+): void {
+  if (options.resolution.kind === "deferred") {
+    options.resolution.waiterPromise.then(options.resolve, options.reject);
+    return;
+  }
+  options.resolve(options.resolution.outcome);
 }
 
 /** Races a queued check against cancellation so callers never hang on abort. */
@@ -871,9 +1103,9 @@ function _raceQueuedWithSignal(options: Readonly<RaceWithSignalOptions>): {
     };
     options.combinedSignal.addEventListener("abort", onAbort, { once: true });
     options.queuedPromise.then(
-      (outcome) => {
+      (resolution) => {
         finish(() => {
-          resolve(outcome);
+          _forwardPhaseResolution({ resolution, resolve, reject });
         });
       },
       (error: unknown) => {
@@ -901,7 +1133,7 @@ function _scheduleOnTail<TResult>(
 /** Runs one queued phase check and releases tail bookkeeping in `finally`. */
 async function _runSerializedTask(
   options: Readonly<ExecutePhaseCheckOptions & { onFinally: () => void }>,
-): Promise<SessionCheckOutcome> {
+): Promise<PhaseCheckResolution> {
   try {
     return await _executePhaseCheck(options);
   } finally {
@@ -909,6 +1141,17 @@ async function _runSerializedTask(
     options.runtime.pendingOperations -= 1;
     _syncIdleTimer(options.runtime);
   }
+}
+
+/** Unwraps a `PhaseCheckResolution` into its final `SessionCheckOutcome`. */
+function _unwrapResolution(
+  promise: Promise<PhaseCheckResolution>,
+): Promise<SessionCheckOutcome> {
+  return promise.then((resolution) => {
+    return resolution.kind === "deferred"
+      ? resolution.waiterPromise
+      : resolution.outcome;
+  });
 }
 
 /** Enqueues a caller-driven verification operation on the serialized tail. */
@@ -945,7 +1188,7 @@ function _enqueueSerializedOperation(
     },
   });
   if (raceStopped) {
-    return queuedPromise;
+    return _unwrapResolution(queuedPromise);
   }
   const raced = _raceQueuedWithSignal({ ...abortOptions, queuedPromise });
   detachRace = raced.stopRacing;
@@ -1064,6 +1307,7 @@ function _commitAttemptReservation(
   ) {
     runtime.activeReservations.delete(priorDefault);
   }
+  runtime.logicalHoldToken = undefined;
   runtime.defaultGenerationToken = attemptToken;
   runtime.activeReservations.add(attemptToken);
 }
@@ -1179,14 +1423,143 @@ function _applyVerifiedInput(
 function _applyCompletedAttempt(
   options: Readonly<ApplyCompletedAttemptOptions>,
 ): void {
-  const { runtime, resident, verifiedInput, completingToken, allowRenew } =
-    options;
+  const {
+    runtime,
+    resident,
+    verifiedInput,
+    completingToken,
+    logicalHoldToClear,
+    allowRenew,
+  } = options;
   runtime.pendingLongerLeaseBaseline = undefined;
   runtime.lastResident = resident;
-  runtime.needsDeferredComplete = !allowRenew;
+  if (allowRenew) {
+    runtime.needsDeferredComplete = false;
+    _settleRenewalWaitersSuccess({ runtime, resident });
+  } else {
+    runtime.needsDeferredComplete = true;
+  }
   _applyVerifiedInput({ runtime, verifiedInput });
   _settleReservationToken({ runtime, token: completingToken });
+  _clearMatchingLogicalHold({ runtime, expectedToken: logicalHoldToClear });
   _publishCurrentStatus(runtime);
+}
+
+type ParkRenewalWaiterOptions = {
+  runtime: SessionRuntime;
+  callerSignal: AbortSignal | undefined;
+  verifiedInput: number | undefined;
+  logicalHoldToClear: SessionReservationToken | undefined;
+};
+
+/** Parks a completing caller until sibling streams drain and renewal runs. */
+function _parkRenewalWaiter(
+  options: Readonly<ParkRenewalWaiterOptions>,
+): Promise<SessionCheckOutcome> {
+  const { runtime, callerSignal, verifiedInput, logicalHoldToClear } = options;
+  if (callerSignal?.aborted) {
+    _clearMatchingLogicalHold({ runtime, expectedToken: logicalHoldToClear });
+    _syncIdleTimer(runtime);
+    return Promise.reject(_toAbortError(callerSignal.reason));
+  }
+  return new Promise<SessionCheckOutcome>((resolve, reject) => {
+    const waiter: RenewalWaiter = {
+      verifiedInput,
+      logicalHoldToClear,
+      detachAbort: _noop,
+      resolve,
+      reject,
+    };
+    if (callerSignal !== undefined) {
+      const onAbort = (): void => {
+        runtime.pendingRenewalWaiters.delete(waiter);
+        _clearMatchingLogicalHold({
+          runtime,
+          expectedToken: logicalHoldToClear,
+        });
+        _syncIdleTimer(runtime);
+        reject(_toAbortError(callerSignal.reason));
+      };
+      waiter.detachAbort = () => {
+        callerSignal.removeEventListener("abort", onAbort);
+      };
+      callerSignal.addEventListener("abort", onAbort, { once: true });
+    }
+    runtime.pendingRenewalWaiters.add(waiter);
+  });
+}
+
+type CompleteWithDeferredRenewalOptions = {
+  runtime: SessionRuntime;
+  resident: VerifiedResidentSnapshot;
+  verifiedInput: number | undefined;
+  completingToken: SessionReservationToken | undefined;
+  logicalHoldToClear: SessionReservationToken | undefined;
+  callerSignal: AbortSignal | undefined;
+  combinedSignal: AbortSignal;
+  stopRacing: () => void;
+};
+
+/** Executes immediate final renewal when siblings already drained. */
+async function _runImmediateFinalRenewal(
+  options: Readonly<CompleteWithDeferredRenewalOptions>,
+): Promise<PhaseCheckResolution> {
+  const { runtime, verifiedInput, logicalHoldToClear, callerSignal } = options;
+  const renewed = await runtime.check({
+    phase: "complete",
+    signal: options.combinedSignal,
+    previous: _getPreviousResidentForCheck(runtime),
+    allowRenew: true,
+  });
+  const postGate = _checkOperationGate({ runtime, callerSignal });
+  if (postGate.kind === "latched") {
+    return {
+      kind: "outcome",
+      outcome: { ok: false, failure: postGate.failure },
+    };
+  }
+  if (!renewed.ok) {
+    return _resolveFailedCheck({
+      runtime,
+      result: renewed,
+      stopRacing: options.stopRacing,
+    });
+  }
+  _applyCompletedAttempt({
+    runtime,
+    resident: renewed.value,
+    verifiedInput,
+    completingToken: undefined,
+    logicalHoldToClear,
+    allowRenew: true,
+  });
+  return {
+    kind: "outcome",
+    outcome: { ok: true, resident: _cloneResident(renewed.value) },
+  };
+}
+
+/** Runs immediate renewal if siblings drained, or parks waiter until ready. */
+function _completeAfterDeferredRenewal(
+  options: Readonly<CompleteWithDeferredRenewalOptions>,
+): Promise<PhaseCheckResolution> | PhaseCheckResolution {
+  const { runtime, resident, completingToken } = options;
+  runtime.pendingLongerLeaseBaseline = undefined;
+  runtime.lastResident = resident;
+  runtime.needsDeferredComplete = true;
+  _settleReservationToken({ runtime, token: completingToken });
+  if (runtime.activeReservations.size > 0) {
+    return {
+      kind: "deferred",
+      waiterPromise: _parkRenewalWaiter({
+        runtime,
+        callerSignal: options.callerSignal,
+        verifiedInput: options.verifiedInput,
+        logicalHoldToClear: options.logicalHoldToClear,
+      }),
+    };
+  }
+  return _runImmediateFinalRenewal(options);
 }
 
 /** Tracks an open `complete` call and returns an idempotent cleanup handle. */
@@ -1207,14 +1580,55 @@ type EnqueueCompleteOptions = {
   runtime: SessionRuntime;
   callerSignal: AbortSignal | undefined;
   completingToken: SessionReservationToken | undefined;
+  logicalHoldToClear: SessionReservationToken | undefined;
   verifiedInput: number | undefined;
 };
+
+/** Releases a completing attempt's reservation when aborted before proof. */
+function _abortPendingComplete(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    completingToken: SessionReservationToken | undefined;
+    logicalHoldToClear: SessionReservationToken | undefined;
+    clearCall: () => void;
+  }>,
+): void {
+  const { runtime, completingToken, logicalHoldToClear, clearCall } = options;
+  clearCall();
+  if (
+    completingToken !== undefined &&
+    !_isTokenCompleting({ runtime, token: completingToken })
+  ) {
+    _settleReservationToken({ runtime, token: completingToken });
+  }
+  _clearMatchingLogicalHold({ runtime, expectedToken: logicalHoldToClear });
+  _syncIdleTimer(runtime);
+}
+
+/** Handles post-proof completion, deferring acceptance when renewal is due. */
+function _handleCompleteProofSuccess(
+  options: Readonly<
+    CompleteWithDeferredRenewalOptions & { allowRenew: boolean }
+  >,
+): Promise<PhaseCheckResolution> | PhaseCheckResolution | undefined {
+  if (
+    _needsDeferredRenewal({
+      resident: options.resident,
+      allowRenew: options.allowRenew,
+    })
+  ) {
+    return _completeAfterDeferredRenewal(options);
+  }
+  _applyCompletedAttempt(options);
+  return undefined;
+}
 
 /** Enqueues one serialized post-chat completion on the session tail. */
 function _enqueueCompleteCheck(
   options: Readonly<EnqueueCompleteOptions>,
 ): Promise<SessionCheckOutcome> {
-  const { runtime, callerSignal, completingToken, verifiedInput } = options;
+  const { runtime, callerSignal, completingToken, logicalHoldToClear } =
+    options;
   const clearCall = _trackCompletingCall({ runtime, token: completingToken });
   _clearIdleTimer(runtime);
   return _enqueueSerializedOperation({
@@ -1228,16 +1642,20 @@ function _enqueueCompleteCheck(
       });
     },
     onEarlyAbort: () => {
-      clearCall();
-      _syncIdleTimer(runtime);
-    },
-    onSuccess: (resident, allowRenew) => {
-      _applyCompletedAttempt({
+      _abortPendingComplete({
         runtime,
-        resident,
-        verifiedInput,
         completingToken,
+        logicalHoldToClear,
+        clearCall,
+      });
+    },
+    onSuccess: (resident, allowRenew, combinedSignal, stopRacing) => {
+      return _handleCompleteProofSuccess({
+        ...options,
+        resident,
         allowRenew,
+        combinedSignal,
+        stopRacing,
       });
     },
     onFinally: clearCall,
@@ -1262,23 +1680,18 @@ function _runComplete(
     runtime,
     callerSignal,
     completingToken: explicitToken ?? runtime.defaultGenerationToken,
+    logicalHoldToClear:
+      explicitToken === undefined ? runtime.logicalHoldToken : undefined,
     verifiedInput: completeOptions?.verifiedInput,
   });
 }
 
-/** Synchronously reserves generation and cancels any armed idle timer. */
+/** Synchronously holds a logical preparation slot and cancels idle timer. */
 function _reserveAttempt(runtime: SessionRuntime): boolean {
   if (!_isSessionReady(runtime)) {
     return false;
   }
-  const needsFresh =
-    runtime.defaultGenerationToken === undefined ||
-    _isTokenCompleting({ runtime, token: runtime.defaultGenerationToken });
-  if (needsFresh) {
-    const nextToken: SessionReservationToken = {};
-    runtime.defaultGenerationToken = nextToken;
-    runtime.activeReservations.add(nextToken);
-  }
+  runtime.logicalHoldToken ??= {};
   _clearIdleTimer(runtime);
   return true;
 }
@@ -1299,6 +1712,11 @@ function _cancelAttempt(
     runtime,
     token: targetToken,
   });
+  const hadLogicalHold =
+    reservationToken === undefined && runtime.logicalHoldToken !== undefined;
+  if (hadLogicalHold) {
+    runtime.logicalHoldToken = undefined;
+  }
   if (targetToken !== undefined) {
     runtime.pendingCompletes.forEach((entry) => {
       if (entry.token === targetToken) {
@@ -1306,7 +1724,10 @@ function _cancelAttempt(
       }
     });
   }
-  if (hadReservation && runtime.owner.getFailure() === undefined) {
+  if (
+    (hadReservation || hadLogicalHold) &&
+    runtime.owner.getFailure() === undefined
+  ) {
     _publishCurrentStatus(runtime);
   }
   _syncIdleTimer(runtime);
@@ -1495,15 +1916,11 @@ function _createSessionFacade(runtime: SessionRuntime): ChildSession {
   };
 }
 
-/**
- * Creates a serialized child session coordinator owning one `AbortController`,
- * promise tail, unreferenced 2m idle timer, generation reservation, last
- * verified resident, and last verified input count.
- */
-export function createSession(
+/** Creates the initial mutable `SessionRuntime` record for `createSession`. */
+function _createSessionRuntime(
   options: Readonly<CreateSessionOptions>,
-): ChildSession {
-  const runtime: SessionRuntime = {
+): SessionRuntime {
+  return {
     identity: {},
     owner: options.owner,
     check: options.check,
@@ -1517,9 +1934,11 @@ export function createSession(
     lastResident: undefined,
     pendingLongerLeaseBaseline: undefined,
     lastVerifiedInput: undefined,
+    logicalHoldToken: undefined,
     defaultGenerationToken: undefined,
     activeReservations: new Set(),
     needsDeferredComplete: false,
+    pendingRenewalWaiters: new Set(),
     pendingCompletes: new Set(),
     pendingAttempts: new Set(),
     isReadyState: false,
@@ -1528,7 +1947,17 @@ export function createSession(
     pendingOperations: 0,
     disposePromise: undefined,
   };
+}
 
+/**
+ * Creates a serialized child session coordinator owning one `AbortController`,
+ * promise tail, unreferenced 2m idle timer, generation reservation, last
+ * verified resident, and last verified input count.
+ */
+export function createSession(
+  options: Readonly<CreateSessionOptions>,
+): ChildSession {
+  const runtime = _createSessionRuntime(options);
   runtime.owner.claim({
     identity: runtime.identity,
     onSuperseded: () => {
@@ -1536,12 +1965,10 @@ export function createSession(
       void _runDisposeHookOnce(runtime).catch(_noop);
     },
   });
-
   const existingFailure = runtime.owner.getFailure();
   if (existingFailure !== undefined) {
     runtime.controller.abort(_createSessionAbortError(existingFailure.message));
   }
   _publishCurrentStatus(runtime);
-
   return _createSessionFacade(runtime);
 }

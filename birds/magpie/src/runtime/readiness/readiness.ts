@@ -90,6 +90,7 @@ export type VerifiedResidentSnapshot = {
   foreignIdentities: ForeignResidentIdentity[];
   acquired: boolean;
   hasLongerLease: boolean;
+  renewalDeferred?: boolean;
   warnings: string[];
   runner?: string;
 };
@@ -99,7 +100,7 @@ export type EnsureReadyOptions = {
   phase: ReadinessPhase;
   signal?: AbortSignal;
   previous?: Readonly<VerifiedResidentSnapshot>;
-  /** Whether solo warm renewal via `acquire` is permitted (defaults to true). */
+  /** Whether solo warm renewal via `acquire` is allowed (default: true). */
   allowRenew?: boolean;
   dependencies: Readonly<ReadinessDependencies>;
 };
@@ -131,6 +132,7 @@ type ReadinessContext = {
   dependencies: Readonly<ReadinessDependencies>;
   installedBytes: number;
   warnings: string[];
+  pendingFailureWarning: string | undefined;
 };
 
 type SnapshotBuildOptions = {
@@ -139,6 +141,7 @@ type SnapshotBuildOptions = {
   checkedAtMs: number;
   residents: Readonly<ResidentsObservation>;
   acquired: boolean;
+  renewalDeferred?: boolean;
   previous: Readonly<VerifiedResidentSnapshot> | undefined;
   warnings: readonly string[];
 };
@@ -149,6 +152,7 @@ type FinalizeSnapshotOptions = {
   checkedAtMs: number;
   residents: Readonly<ResidentsObservation>;
   acquired: boolean;
+  renewalDeferred?: boolean;
 };
 
 type TargetValidationOptions = {
@@ -186,6 +190,7 @@ type ProveResidentsOptions = {
   minRemainingMs: number;
   allowIndefinite: boolean;
   acquired: boolean;
+  renewalDeferred?: boolean;
   failureCode: ReadinessFailureCode;
   contextLabel: string;
 };
@@ -552,6 +557,24 @@ function _isObservedLeaseShortened(
   return !target.isIndefiniteLease && target.expiresAtMs < previous.expiresAtMs;
 }
 
+/** Builds the shortened-lease warning text if `target` shortened `previous`. */
+function _buildShortenedLeaseWarning(
+  options: Readonly<{
+    previous: Readonly<VerifiedResidentSnapshot>;
+    target: Readonly<ResidentTargetObservation>;
+  }>,
+): string | undefined {
+  if (!_hadLongerOrIndefiniteLease(options.previous)) {
+    return undefined;
+  }
+  if (!_isObservedLeaseShortened(options)) {
+    return undefined;
+  }
+  return options.previous.isIndefiniteLease
+    ? `Chat shortened a previously indefinite lease for ${MAGPIE_MODEL.id} to a finite lease.`
+    : `Chat shortened a previously longer lease for ${MAGPIE_MODEL.id}.`;
+}
+
 /** Records and emits the shortened-lease warning once on first observation. */
 function _recordShortenedLeaseIfObserved(
   options: Readonly<{
@@ -560,23 +583,38 @@ function _recordShortenedLeaseIfObserved(
   }>,
 ): void {
   const { context, target } = options;
+  if (context.warnings.length > 0 || context.previous === undefined) {
+    return;
+  }
+  const warning = _buildShortenedLeaseWarning({
+    previous: context.previous,
+    target,
+  });
+  if (warning === undefined) {
+    return;
+  }
+  if (context.phase === "complete") {
+    _throwIfAborted(context.signal);
+    context.warnings.push(warning);
+    context.dependencies.onWarning?.(warning);
+    return;
+  }
+  if (context.phase === "request" && !context.allowRenew) {
+    context.pendingFailureWarning ??= warning;
+  }
+}
+
+/** Emits a deferred active-chat request warning when the check fails. */
+function _flushPendingFailureWarning(context: ReadinessContext): void {
   if (
-    context.warnings.length > 0 ||
-    context.phase !== "complete" ||
-    context.previous === undefined ||
-    !_hadLongerOrIndefiniteLease(context.previous)
+    context.pendingFailureWarning === undefined ||
+    context.warnings.length > 0
   ) {
     return;
   }
-  if (!_isObservedLeaseShortened({ previous: context.previous, target })) {
-    return;
-  }
   _throwIfAborted(context.signal);
-  const warning = context.previous.isIndefiniteLease
-    ? `Chat shortened a previously indefinite lease for ${MAGPIE_MODEL.id} to a finite lease.`
-    : `Chat shortened a previously longer lease for ${MAGPIE_MODEL.id}.`;
-  context.warnings.push(warning);
-  context.dependencies.onWarning?.(warning);
+  context.warnings.push(context.pendingFailureWarning);
+  context.dependencies.onWarning?.(context.pendingFailureWarning);
 }
 
 /** Builds a mutable `VerifiedResidentSnapshot` from validated observations. */
@@ -611,6 +649,9 @@ function _createVerifiedSnapshot(
     }),
     warnings: [...options.warnings],
   };
+  if (options.renewalDeferred === true) {
+    snapshot.renewalDeferred = true;
+  }
   if (target.runner !== undefined) {
     snapshot.runner = target.runner;
   }
@@ -630,6 +671,7 @@ function _finalizeVerifiedSnapshot(
       checkedAtMs: options.checkedAtMs,
       residents: options.residents,
       acquired: options.acquired,
+      renewalDeferred: options.renewalDeferred,
       previous: options.context.previous,
       warnings: options.context.warnings,
     }),
@@ -841,12 +883,17 @@ function _proveResidentsSnapshot(
   if (!validated.ok) {
     return validated;
   }
+  const renewalDeferred =
+    options.renewalDeferred === true &&
+    !validated.isIndefinite &&
+    validated.remainingMs < READINESS_THRESHOLDS.skipRenewMs;
   return _finalizeVerifiedSnapshot({
     context: options.context,
     target: envelope.target,
     checkedAtMs: options.nowMs,
     residents: options.finalResidents,
     acquired: options.acquired,
+    renewalDeferred,
   });
 }
 
@@ -985,6 +1032,7 @@ async function _verifyWarmWithoutAcquire(
   options: Readonly<{
     context: ReadinessContext;
     initialResidents: Readonly<ResidentsObservation>;
+    renewalDeferred?: boolean;
   }>,
 ): Promise<ReadinessResult> {
   const { context, initialResidents } = options;
@@ -1003,6 +1051,7 @@ async function _verifyWarmWithoutAcquire(
     minRemainingMs: READINESS_THRESHOLDS.finalProofMinRemainingMs,
     allowIndefinite: true,
     acquired: false,
+    renewalDeferred: options.renewalDeferred,
     failureCode: "final-proof-failed",
     contextLabel: "warm final proof",
   });
@@ -1148,7 +1197,11 @@ async function _verifyOrRenewPresentTarget(
         initialRemainingMs: initialLease.remainingMs,
       });
     }
-    return await _verifyWarmWithoutAcquire({ context, initialResidents });
+    return await _verifyWarmWithoutAcquire({
+      context,
+      initialResidents,
+      renewalDeferred: true,
+    });
   }
   return await _renewWarmTarget({
     context,
@@ -1257,6 +1310,7 @@ export async function ensureReady(
     dependencies: options.dependencies,
     installedBytes: baseline.installedBytes,
     warnings: [],
+    pendingFailureWarning: undefined,
   };
   if (baseline.residents.target === undefined) {
     return await _handleAbsentTarget({
@@ -1264,9 +1318,13 @@ export async function ensureReady(
       initialResidents: baseline.residents,
     });
   }
-  return await _handlePresentTarget({
+  const result = await _handlePresentTarget({
     context,
     initialResidents: baseline.residents,
     target: baseline.residents.target,
   });
+  if (!result.ok) {
+    _flushPendingFailureWarning(context);
+  }
+  return result;
 }

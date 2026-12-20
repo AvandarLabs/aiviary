@@ -32,6 +32,7 @@ const LOOPBACK_OLLAMA_HOSTS = new Set([
 ]);
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 const MAX_SSE_DONE_LINE_LENGTH = 16;
+const MAX_TRACKED_AUXILIARY_TOKENS = 128;
 const SSE_LINE_SPLIT_PATTERN = /\r\n|\n|\r/;
 const CHAT_PAYLOAD_SCHEMA = z.looseObject({
   model: z.string(),
@@ -1016,13 +1017,26 @@ export function hashChatPayload(
 
 type PreparedTurnRecord = {
   headerToken: string | undefined;
-  preparedPayloadHash: string;
   estimatedPayloadHash: string;
   admittedPayloadHash: string | undefined;
   inFlightPrimaryCount: number;
   hasAdmittedPrimary: boolean;
   hasCompletedPrimaryResponse: boolean;
 };
+
+/** Records a Magpie-issued auxiliary nonce in a bounded FIFO set. */
+function _rememberAuxiliaryToken(
+  options: Readonly<{ tokens: Set<string>; token: string }>,
+): void {
+  options.tokens.delete(options.token);
+  options.tokens.add(options.token);
+  if (options.tokens.size > MAX_TRACKED_AUXILIARY_TOKENS) {
+    const oldest = options.tokens.values().next().value;
+    if (oldest !== undefined) {
+      options.tokens.delete(oldest);
+    }
+  }
+}
 
 /** Claims the primary slot on `turn` and returns its single-settle hook. */
 function _claimCorrelatedPrimary(
@@ -1056,40 +1070,50 @@ function _claimCorrelatedPrimary(
   };
 }
 
-/** Correlates a physical attempt carrying an explicit header nonce. */
-function _correlateTaggedAttempt(
+/** Validates that a tagged primary token matches and is not duplicated. */
+function _findTaggedPrimaryConflict(
   options: Readonly<{
-    turn: PreparedTurnRecord;
+    turn: Readonly<PreparedTurnRecord>;
     input: Readonly<CorrelateAttemptInput>;
   }>,
-): AttemptCorrelationResult {
+): string | undefined {
   const { turn, input } = options;
   if (
     turn.headerToken === undefined ||
     input.correlationToken !== turn.headerToken
   ) {
-    return {
-      kind: "reject-ambiguous",
-      message:
-        "Magpie blocked a provider request with an unexpected turn correlation token.",
-    };
+    return "Magpie blocked a provider request with an unexpected turn correlation token.";
   }
   if (turn.inFlightPrimaryCount > 0 || turn.hasCompletedPrimaryResponse) {
-    return {
-      kind: "reject-ambiguous",
-      message:
-        "Magpie blocked an ambiguous duplicate primary provider request.",
-    };
+    return "Magpie blocked an ambiguous duplicate primary provider request.";
   }
   if (
     turn.hasAdmittedPrimary &&
     turn.admittedPayloadHash !== input.payloadHash
   ) {
-    return {
-      kind: "reject-ambiguous",
-      message:
-        "Magpie blocked a retried primary provider request whose payload changed unexpectedly.",
-    };
+    return "Magpie blocked a retried primary provider request whose payload changed unexpectedly.";
+  }
+  return undefined;
+}
+
+/** Correlates a physical attempt carrying an explicit header nonce. */
+function _correlateTaggedAttempt(
+  options: Readonly<{
+    turn: PreparedTurnRecord;
+    auxiliaryHeaderTokens: ReadonlySet<string>;
+    input: Readonly<CorrelateAttemptInput>;
+  }>,
+): AttemptCorrelationResult {
+  const { turn, auxiliaryHeaderTokens, input } = options;
+  if (
+    input.correlationToken !== undefined &&
+    auxiliaryHeaderTokens.has(input.correlationToken)
+  ) {
+    return { kind: "auxiliary" };
+  }
+  const conflict = _findTaggedPrimaryConflict({ turn, input });
+  if (conflict !== undefined) {
+    return { kind: "reject-ambiguous", message: conflict };
   }
   return _claimCorrelatedPrimary({
     turn,
@@ -1100,38 +1124,14 @@ function _correlateTaggedAttempt(
 
 /** Correlates a physical attempt that arrived without a correlation header. */
 function _correlateHeaderlessAttempt(
-  options: Readonly<{
-    turn: PreparedTurnRecord;
-    input: Readonly<CorrelateAttemptInput>;
-  }>,
+  turn: Readonly<PreparedTurnRecord>,
 ): AttemptCorrelationResult {
-  const { turn, input } = options;
-  if (turn.inFlightPrimaryCount > 0 || turn.hasCompletedPrimaryResponse) {
-    return { kind: "auxiliary" };
-  }
-  if (!turn.hasAdmittedPrimary) {
-    if (input.payloadHash === turn.preparedPayloadHash) {
-      return _claimCorrelatedPrimary({
-        turn,
-        payloadHash: input.payloadHash,
-        shouldRecomputeEstimate: false,
-      });
-    }
-    if (turn.headerToken === undefined) {
-      return {
-        kind: "reject-ambiguous",
-        message:
-          "Magpie blocked an ambiguous overlapping provider request without turn correlation.",
-      };
-    }
-    return { kind: "auxiliary" };
-  }
-  if (input.payloadHash === turn.admittedPayloadHash) {
-    return _claimCorrelatedPrimary({
-      turn,
-      payloadHash: input.payloadHash,
-      shouldRecomputeEstimate: false,
-    });
+  if (turn.headerToken === undefined) {
+    return {
+      kind: "reject-ambiguous",
+      message:
+        "Magpie blocked an ambiguous overlapping provider request without turn correlation.",
+    };
   }
   return { kind: "auxiliary" };
 }
@@ -1145,7 +1145,6 @@ function _createPreparedTurnRecord(
 ): PreparedTurnRecord {
   return {
     headerToken: options.headerToken,
-    preparedPayloadHash: options.payloadHash,
     estimatedPayloadHash: options.payloadHash,
     admittedPayloadHash: undefined,
     inFlightPrimaryCount: 0,
@@ -1154,52 +1153,165 @@ function _createPreparedTurnRecord(
   };
 }
 
+/** Claims a pending nonce for `beginPreparedTurn`, moving ambiguous extras. */
+function _claimPendingPrimaryToken(
+  options: Readonly<{
+    pendingHeaderTokens: string[];
+    auxiliaryHeaderTokens: Set<string>;
+  }>,
+): string | undefined {
+  const { pendingHeaderTokens, auxiliaryHeaderTokens } = options;
+  if (pendingHeaderTokens.length === 1) {
+    return pendingHeaderTokens.pop();
+  }
+  pendingHeaderTokens.splice(0).forEach((token) => {
+    _rememberAuxiliaryToken({ tokens: auxiliaryHeaderTokens, token });
+  });
+  return undefined;
+}
+
+/** Moves a consumed pending nonce to `auxiliaryHeaderTokens` when unbound. */
+function _consumeUnboundPendingToken(
+  options: Readonly<{
+    pendingHeaderTokens: string[];
+    auxiliaryHeaderTokens: Set<string>;
+    correlationToken: string | undefined;
+  }>,
+): void {
+  const { pendingHeaderTokens, auxiliaryHeaderTokens, correlationToken } =
+    options;
+  if (correlationToken === undefined) {
+    return;
+  }
+  const index = pendingHeaderTokens.indexOf(correlationToken);
+  if (index !== -1) {
+    pendingHeaderTokens.splice(index, 1);
+    _rememberAuxiliaryToken({
+      tokens: auxiliaryHeaderTokens,
+      token: correlationToken,
+    });
+  }
+}
+
+/** Records a newly issued header nonce into auxiliary or pending storage. */
+function _recordIssuedHeaderToken(
+  options: Readonly<{
+    token: string;
+    hasPreparedTurn: boolean;
+    pendingHeaderTokens: string[];
+    auxiliaryHeaderTokens: Set<string>;
+  }>,
+): void {
+  const { token, hasPreparedTurn, pendingHeaderTokens, auxiliaryHeaderTokens } =
+    options;
+  if (hasPreparedTurn) {
+    _rememberAuxiliaryToken({ tokens: auxiliaryHeaderTokens, token });
+    return;
+  }
+  pendingHeaderTokens.push(token);
+  if (pendingHeaderTokens.length > MAX_TRACKED_AUXILIARY_TOKENS) {
+    const overflow = pendingHeaderTokens.shift();
+    if (overflow !== undefined) {
+      _rememberAuxiliaryToken({
+        tokens: auxiliaryHeaderTokens,
+        token: overflow,
+      });
+    }
+  }
+}
+
+/** Routes one physical correlation lookup against `preparedTurn` state. */
+function _correlateWithState(
+  options: Readonly<{
+    preparedTurn: PreparedTurnRecord | undefined;
+    pendingHeaderTokens: string[];
+    auxiliaryHeaderTokens: Set<string>;
+    input: Readonly<CorrelateAttemptInput>;
+  }>,
+): AttemptCorrelationResult {
+  const { preparedTurn, pendingHeaderTokens, auxiliaryHeaderTokens, input } =
+    options;
+  if (preparedTurn === undefined) {
+    _consumeUnboundPendingToken({
+      pendingHeaderTokens,
+      auxiliaryHeaderTokens,
+      correlationToken: input.correlationToken,
+    });
+    return { kind: "auxiliary" };
+  }
+  return input.correlationToken !== undefined
+    ? _correlateTaggedAttempt({
+        turn: preparedTurn,
+        auxiliaryHeaderTokens,
+        input,
+      })
+    : _correlateHeaderlessAttempt(preparedTurn);
+}
+
+type TurnCorrelatorState = {
+  pendingHeaderTokens: string[];
+  auxiliaryHeaderTokens: Set<string>;
+  preparedTurn: PreparedTurnRecord | undefined;
+};
+
+/** Begins tracking a prepared turn inside `state` using its single nonce. */
+function _beginPreparedTurnInState(
+  options: Readonly<{
+    state: TurnCorrelatorState;
+    payload: Readonly<{
+      messages: readonly unknown[];
+      tools?: readonly unknown[];
+    }>;
+  }>,
+): void {
+  const headerToken = _claimPendingPrimaryToken({
+    pendingHeaderTokens: options.state.pendingHeaderTokens,
+    auxiliaryHeaderTokens: options.state.auxiliaryHeaderTokens,
+  });
+  options.state.preparedTurn = _createPreparedTurnRecord({
+    headerToken,
+    payloadHash: hashChatPayload(options.payload),
+  });
+}
+
 /**
  * Creates the single production turn correlator used by `bindSession` and
  * correlation tests to distinguish primary turns, retries, and auxiliary calls.
  */
 export function createTurnCorrelator(): TurnCorrelator {
-  let pendingHeaderToken: string | undefined;
-  let preparedTurn: PreparedTurnRecord | undefined;
+  const state: TurnCorrelatorState = {
+    pendingHeaderTokens: [],
+    auxiliaryHeaderTokens: new Set<string>(),
+    preparedTurn: undefined,
+  };
 
   return {
     recordHeaderToken: (token) => {
-      pendingHeaderToken = token;
-    },
-    beginPreparedTurn: (payload) => {
-      const headerToken = pendingHeaderToken;
-      pendingHeaderToken = undefined;
-      preparedTurn = _createPreparedTurnRecord({
-        headerToken,
-        payloadHash: hashChatPayload(payload),
+      _recordIssuedHeaderToken({
+        token,
+        hasPreparedTurn: state.preparedTurn !== undefined,
+        pendingHeaderTokens: state.pendingHeaderTokens,
+        auxiliaryHeaderTokens: state.auxiliaryHeaderTokens,
       });
     },
+    beginPreparedTurn: (payload) => {
+      _beginPreparedTurnInState({ state, payload });
+    },
     correlate: (input) => {
-      if (
-        input.correlationToken !== undefined &&
-        pendingHeaderToken === input.correlationToken
-      ) {
-        pendingHeaderToken = undefined;
-      }
-      if (preparedTurn === undefined) {
-        return { kind: "auxiliary" };
-      }
-      return input.correlationToken !== undefined
-        ? _correlateTaggedAttempt({ turn: preparedTurn, input })
-        : _correlateHeaderlessAttempt({ turn: preparedTurn, input });
+      return _correlateWithState({ ...state, input });
     },
     hasConfirmedPrimaryResponse: () => {
-      return preparedTurn?.hasCompletedPrimaryResponse === true;
+      return state.preparedTurn?.hasCompletedPrimaryResponse === true;
     },
     isPrepared: () => {
-      return preparedTurn !== undefined;
+      return state.preparedTurn !== undefined;
     },
     clearPendingHeader: () => {
-      pendingHeaderToken = undefined;
+      state.pendingHeaderTokens.length = 0;
     },
     clear: () => {
-      preparedTurn = undefined;
-      pendingHeaderToken = undefined;
+      state.preparedTurn = undefined;
+      state.pendingHeaderTokens.length = 0;
     },
   };
 }

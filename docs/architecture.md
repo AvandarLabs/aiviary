@@ -215,17 +215,22 @@ verifies the full prescribed model contract via `isLockedModel()` and
 `session_start`, reasserts the lock on `model_select` (aborting mid-generation
 drift and never clearing a latched failure), wraps direct chat attempts with `installChatTransport()` and retains both a
 detached process-lifetime fetch admission gate and a detached `SessionManager`
-confinement gate across extension replacement (`reload`, `new`, `resume`,
-`fork`, or failed `bindSession()` rollback via `retainProcessAdmissionGate()`
-with single per-owner diagnostic reporting) while retiring both gates only on
-final `quit` so failed reloads never leave the child without provider or
-session-confinement enforcement, correlates normal primary turns and retries via
-`createTurnCorrelator()` and a wire-stripped `before_provider_headers` token
-(binding assistant acceptance to a confirmed physical `2xx` primary response
-with an estimate of its actual payload so header-filtered transformed requests
-fail closed as unverified and overlapping auxiliary calls stay isolated),
-coordinates non-renewing overlapping admissions and fresh post-chat residency
-proofs across concurrent streams, coordinates per-request estimation, stream usage and bare/`:latest` wire-model (`chunk.model`,
+confinement gate (gating static opens/lists and prototype `getSessionDir`/fork
+methods so detached interactive `importFromJsonl()` fails before copying any
+foreign file into Magpie's session directory) across extension replacement
+(`reload`, `new`, `resume`, `fork`, or failed `bindSession()` rollback via
+`retainProcessAdmissionGate()` with single per-owner diagnostic reporting)
+while retiring both gates only on final `quit` so failed reloads never leave
+the child without provider or session-confinement enforcement, correlates
+normal primary turns, retries, and overlapping auxiliary nonces via
+`createTurnCorrelator()` and wire-stripped `before_provider_headers` tokens
+(recognizing separate Magpie-issued nonces for compaction summaries while never
+crediting headerless callers to primary attribution and failing stripped-header
+turns closed as unverified), separates logical preparation holds from physical
+in-flight streams so prepared turns never block solo auxiliary renewal, keeps
+overlapping completions pending until required lease renewal succeeds, and
+emits observed shortened-lease warnings once on both successful overlaps and
+active-chat request failures, coordinates per-request estimation, stream usage and bare/`:latest` wire-model (`chunk.model`,
 `message.responseModel`) observation, run-signal-aware post-chat verification
 (`ctx.signal` into `session.complete()`, preserving ordinary cancellation
 without latching), and compaction/settlement cleanup across

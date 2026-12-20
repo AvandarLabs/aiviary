@@ -1,7 +1,19 @@
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readdir, realpath, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { Output } from "@avandar/aiviary-core";
+import {
+  AgentSessionRuntime,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import magpieModelLock from "../../../extensions/magpieModelLock.ts";
 import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
+import {
+  MAGPIE_RUNTIME_OWNER_SYMBOL,
+  bindSession,
+} from "../session/bindSession.ts";
+import { createSessionOwner } from "../session/session.ts";
 import {
   createCliFixture,
   createSseChatResponse,
@@ -96,6 +108,7 @@ function _buildSameDirSeedLines(
 }
 
 async function _seedSessionSwitchFiles(fixture: Readonly<CliFixture>): Promise<{
+  sessionDir: string;
   foreignFile: string;
   sameDirFile: string;
   reloadExt: string;
@@ -130,7 +143,7 @@ async function _seedSessionSwitchFiles(fixture: Readonly<CliFixture>): Promise<{
       "utf8",
     ),
   ]);
-  return { foreignFile, sameDirFile, reloadExt };
+  return { sessionDir, foreignFile, sameDirFile, reloadExt };
 }
 
 function _isReadyStatus(text: string | undefined): boolean {
@@ -270,11 +283,13 @@ async function _assertFailedReloadBlocksForeignSwitch(
   options: Readonly<{
     rpc: Readonly<RpcSessionDriver>;
     markerPath: string;
+    sessionDir: string;
     foreignFile: string;
     expectedStderrFragment: string;
   }>,
 ): Promise<void> {
-  const { rpc, markerPath, foreignFile, expectedStderrFragment } = options;
+  const { rpc, markerPath, sessionDir, foreignFile, expectedStderrFragment } =
+    options;
   const beforeState = await rpc.sendCommand({
     id: "state-before",
     type: "get_state",
@@ -282,6 +297,7 @@ async function _assertFailedReloadBlocksForeignSwitch(
   const originalSession = (
     beforeState["data"] as { sessionFile?: string } | undefined
   )?.sessionFile;
+  const beforeInventory = (await readdir(sessionDir)).sort();
   await _triggerBrokenReload({ rpc, markerPath });
 
   const foreignSwitch = await rpc.sendCommand({
@@ -304,6 +320,7 @@ async function _assertFailedReloadBlocksForeignSwitch(
   )?.sessionFile;
   expect(currentSession).not.toBe(foreignFile);
   expect(currentSession).toBe(originalSession);
+  expect((await readdir(sessionDir)).sort()).toEqual(beforeInventory);
   expect(rpc.getStderr()).toContain(expectedStderrFragment);
   expect(rpc.isAlive()).toBe(true);
   _assertValidJsonlOutput(rpc);
@@ -756,7 +773,8 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
 
   it("blocks opening a foreign bird session after magpieModelLock fails to reload from a healthy session", async () => {
     const fixture = await _buildFixture();
-    const { foreignFile, reloadExt } = await _seedSessionSwitchFiles(fixture);
+    const { sessionDir, foreignFile, reloadExt } =
+      await _seedSessionSwitchFiles(fixture);
     const markerPath = join(fixture.root, "fail-magpie-reload-confinement");
 
     await _withRpcSession({
@@ -768,6 +786,7 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
         await _assertFailedReloadBlocksForeignSwitch({
           rpc,
           markerPath,
+          sessionDir,
           foreignFile,
           expectedStderrFragment: "session replacement",
         });
@@ -786,7 +805,8 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
         },
       },
     });
-    const { foreignFile, reloadExt } = await _seedSessionSwitchFiles(fixture);
+    const { sessionDir, foreignFile, reloadExt } =
+      await _seedSessionSwitchFiles(fixture);
     const markerPath = join(fixture.root, "fail-magpie-reload-latched-switch");
 
     await _withRpcSession({
@@ -805,10 +825,151 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
         await _assertFailedReloadBlocksForeignSwitch({
           rpc,
           markerPath,
+          sessionDir,
           foreignFile,
           expectedStderrFragment: "ollama ps",
         });
       },
     });
   }, 45_000);
+
+  function _createFakePiForImport(): {
+    pi: ExtensionAPI;
+    handlers: Map<string, (ev: unknown, ctx: unknown) => unknown>;
+  } {
+    const handlers = new Map<string, (ev: unknown, ctx: unknown) => unknown>();
+    const pi = {
+      on: (event: string, fn: (ev: unknown, ctx: unknown) => unknown) => {
+        handlers.set(event, fn);
+        return () => {
+          handlers.delete(event);
+        };
+      },
+      setModel: vi.fn(async () => {
+        return true;
+      }),
+    } as unknown as ExtensionAPI;
+    return { pi, handlers };
+  }
+
+  function _createImportContext(
+    manager: SessionManager,
+  ): Record<string, unknown> {
+    return {
+      mode: "tui",
+      model: {
+        provider: MAGPIE_MODEL.provider,
+        id: MAGPIE_MODEL.id,
+        api: MAGPIE_MODEL.api,
+        baseUrl: MAGPIE_MODEL.baseUrl,
+        contextWindow: MAGPIE_MODEL.contextWindow,
+        maxTokens: MAGPIE_MODEL.maxTokens,
+        input: [MAGPIE_MODEL.input],
+        compat: { maxTokensField: MAGPIE_MODEL.maxTokensField },
+      },
+      scopedModels: [],
+      sessionManager: manager,
+      ui: { notify: vi.fn(), setStatus: vi.fn() },
+      abort: vi.fn(),
+      shutdown: vi.fn(),
+    };
+  }
+
+  async function _restoreDetachedImportGlobals(
+    options: Readonly<{
+      ctx: Record<string, unknown>;
+      originalFetch: typeof fetch;
+      savedOwner: unknown;
+    }>,
+  ): Promise<void> {
+    const { pi, handlers } = _createFakePiForImport();
+    const quitHandle = bindSession({
+      pi,
+      owner: createSessionOwner(),
+      check: vi.fn(async () => {
+        return {
+          ok: false as const,
+          code: "absent-during-session" as const,
+          failure: { available: false as const, message: "x", fix: "y" },
+        };
+      }),
+      reportError: vi.fn(),
+    });
+    await handlers.get("session_before_switch")?.(
+      { type: "session_before_switch", reason: "new" },
+      options.ctx,
+    );
+    await quitHandle.dispose();
+    globalThis.fetch = options.originalFetch;
+    const store = globalThis as Record<PropertyKey, unknown>;
+    if (options.savedOwner === undefined) {
+      Reflect.deleteProperty(store, MAGPIE_RUNTIME_OWNER_SYMBOL);
+    } else {
+      store[MAGPIE_RUNTIME_OWNER_SYMBOL] = options.savedOwner;
+    }
+  }
+
+  async function _runDetachedImportCheck(
+    options: Readonly<{
+      sessionDir: string;
+      project: string;
+      foreignFile: string;
+    }>,
+  ): Promise<void> {
+    const store = globalThis as Record<PropertyKey, unknown>;
+    const savedOwner = store[MAGPIE_RUNTIME_OWNER_SYMBOL];
+    const originalFetch = globalThis.fetch;
+    const errorSpy = vi.spyOn(Output, "error").mockImplementation(() => {});
+    const { pi, handlers } = _createFakePiForImport();
+    const manager = SessionManager.create(options.project, options.sessionDir);
+    const ctx = _createImportContext(manager);
+    store[MAGPIE_RUNTIME_OWNER_SYMBOL] = createSessionOwner();
+    try {
+      magpieModelLock(pi);
+      const beforeFiles = (await readdir(options.sessionDir)).sort();
+      const originalFile = manager.getSessionFile();
+      await handlers.get("session_before_switch")?.(
+        { type: "session_before_switch", reason: "new" },
+        ctx,
+      );
+      await handlers.get("session_shutdown")?.(
+        { type: "session_shutdown", reason: "reload" },
+        ctx,
+      );
+      const runtime = new AgentSessionRuntime(
+        {
+          sessionManager: manager,
+          sessionFile: originalFile,
+          extensionRunner: {
+            hasHandlers: () => {
+              return false;
+            },
+          },
+        } as never,
+        { cwd: options.project, agentDir: options.project } as never,
+        async () => {
+          throw new Error("createRuntime should not run");
+        },
+      );
+      await expect(
+        runtime.importFromJsonl(options.foreignFile),
+      ).rejects.toThrow(/replacement|relaunch Magpie/i);
+      expect((await readdir(options.sessionDir)).sort()).toEqual(beforeFiles);
+      expect(runtime.session.sessionFile).toBe(originalFile);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+      await _restoreDetachedImportGlobals({ ctx, originalFetch, savedOwner });
+    }
+  }
+
+  it("prevents pinned AgentSessionRuntime.importFromJsonl from copying a foreign file into Magpie history after detached reload", async () => {
+    const fixture = await _buildFixture();
+    const { sessionDir, foreignFile } = await _seedSessionSwitchFiles(fixture);
+    await _runDetachedImportCheck({
+      sessionDir,
+      project: fixture.project,
+      foreignFile,
+    });
+  }, 30_000);
 });

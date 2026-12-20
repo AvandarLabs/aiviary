@@ -1,4 +1,11 @@
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Output } from "@avandar/aiviary-core";
+import {
+  AgentSessionRuntime,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Dispatcher } from "undici";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1746,6 +1753,81 @@ describe("bindSession", () => {
     };
   }
 
+  async function _finishResponseAndMessageEnd(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctx: Record<string, unknown>;
+      promptTokens: number;
+      chunkModels?: ReadonlyArray<string | undefined>;
+      messageOverrides?: Readonly<Record<string, unknown>>;
+    }>,
+  ): Promise<unknown> {
+    await options.ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      options.ctx,
+    );
+    await _emitStreamChunks({
+      ext: options.ext,
+      ctx: options.ctx,
+      promptTokens: options.promptTokens,
+      chunkModels: options.chunkModels ?? [undefined],
+    });
+    return await options.ext.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: _createAssistantMessage(options.messageOverrides),
+      },
+      options.ctx,
+    );
+  }
+
+  async function _prepareTaggedPrimary(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctx: Record<string, unknown>;
+      payload: Readonly<Record<string, unknown>>;
+    }>,
+  ): Promise<Record<string, string>> {
+    const primaryHeaders: Record<string, string> = {};
+    await options.ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers: primaryHeaders },
+      options.ctx,
+    );
+    await options.ext.emit(
+      "before_provider_request",
+      { type: "before_provider_request", payload: options.payload },
+      options.ctx,
+    );
+    return primaryHeaders;
+  }
+
+  async function _emitStaleAttemptUsage(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctx: Record<string, unknown>;
+    }>,
+  ): Promise<void> {
+    await options.ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: { usage: { prompt_tokens: "stale-bad-attempt" } },
+      },
+      options.ctx,
+    );
+    await options.ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      options.ctx,
+    );
+  }
+
   it("resets stale raw usage on after_provider_response, filters foreign stream events, and accepts cache split at 7001", async () => {
     const { owner, ext, ctxHandle } = await _createStartedBindHarness({
       mode: "json",
@@ -1755,22 +1837,7 @@ describe("bindSession", () => {
       ctx: ctxHandle.ctx,
       payload: _buildExact10kPayload(),
     });
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: { usage: { prompt_tokens: "stale-bad-attempt" } },
-      },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "after_provider_response",
-      { type: "after_provider_response", status: 200, headers: {} },
-      ctxHandle.ctx,
-    );
+    await _emitStaleAttemptUsage({ ext, ctx: ctxHandle.ctx });
     await _emitForeignStreamEvents({ ext, ctx: ctxHandle.ctx });
     await _emitStreamChunks({
       ext,
@@ -1784,14 +1851,15 @@ describe("bindSession", () => {
       cacheRead: 1500,
       cacheWrite: 500,
     });
-    const msg = _createAssistantMessage({ stopReason: "length", usage });
-    expect(
-      await ext.emit(
-        "message_end",
-        { type: "message_end", message: msg },
-        ctxHandle.ctx,
-      ),
-    ).toBeUndefined();
+    const result = await ext.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: _createAssistantMessage({ stopReason: "length", usage }),
+      },
+      ctxHandle.ctx,
+    );
+    expect(result).toBeUndefined();
     expect(owner.getFailure()).toBeUndefined();
     expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
       MAGPIE_RUNTIME_STATUS_KEY,
@@ -2007,29 +2075,47 @@ describe("bindSession", () => {
     },
   );
 
-  it("clears ordinary transport errors on verified recovery and clears accounting on compaction", async () => {
-    const { owner, ext, ctxHandle, handle, reportError, onOneShotFailure } =
-      await _createStartedBindHarness({ mode: "json" });
-    const reqPayload = {
-      model: MAGPIE_MODEL.id,
-      messages: [{ role: "user", content: "retry me" }],
-    };
-    await ext.emit(
+  async function _emitOrdinaryTransportErrorTurn(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctx: Record<string, unknown>;
+      content: string;
+      errorMessage: string;
+    }>,
+  ): Promise<unknown> {
+    await options.ext.emit(
       "before_provider_request",
-      { type: "before_provider_request", payload: reqPayload },
-      ctxHandle.ctx,
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: options.content }],
+        },
+      },
+      options.ctx,
     );
     const errMsg = _createAssistantMessage({
       stopReason: "error",
       content: [],
-      errorMessage: "Connection error.",
+      errorMessage: options.errorMessage,
     });
+    return await options.ext.emit(
+      "message_end",
+      { type: "message_end", message: errMsg },
+      options.ctx,
+    );
+  }
+
+  it("clears ordinary transport errors on verified recovery and clears accounting on compaction", async () => {
+    const { owner, ext, ctxHandle, handle, reportError, onOneShotFailure } =
+      await _createStartedBindHarness({ mode: "json" });
     expect(
-      await ext.emit(
-        "message_end",
-        { type: "message_end", message: errMsg },
-        ctxHandle.ctx,
-      ),
+      await _emitOrdinaryTransportErrorTurn({
+        ext,
+        ctx: ctxHandle.ctx,
+        content: "retry me",
+        errorMessage: "Connection error.",
+      }),
     ).toBeUndefined();
     expect(
       await _emitVerifiedTurn({ ext, ctx: ctxHandle.ctx, content: "retry me" }),
@@ -2042,7 +2128,6 @@ describe("bindSession", () => {
     expect(owner.getFailure()).toBeUndefined();
     expect(onOneShotFailure).not.toHaveBeenCalled();
     expect(reportError).not.toHaveBeenCalled();
-
     handle.accounting.begin({
       messages: [{ role: "user", content: "stale before compact" }],
     });
@@ -2293,34 +2378,8 @@ describe("bindSession", () => {
   });
 
   it("handles unexpected before_provider_request failures locally by latching and aborting without throwing", async () => {
-    const owner = createSessionOwner();
-    const fakeDispatcher = _createFakeDispatcher();
-    const reportError = vi.fn();
-    const ext = _createFakeExtension();
-    const ctxHandle = _createFakeContext({ mode: "json" });
-    const onOneShotFailure = vi.fn();
-
-    const handle = _trackHandle(
-      bindSession({
-        pi: ext.pi,
-        owner,
-        check: vi.fn(async () => {
-          return _healthyReadiness();
-        }),
-        createDispatcher: () => {
-          return fakeDispatcher.dispatcher;
-        },
-        reportError,
-        onOneShotFailure,
-      }),
-    );
-
-    await ext.emit(
-      "session_start",
-      { type: "session_start", reason: "startup" },
-      ctxHandle.ctx,
-    );
-
+    const { owner, ext, ctxHandle, reportError, onOneShotFailure } =
+      await _createStartedBindHarness({ mode: "json" });
     const throwingCtx = {
       ...ctxHandle.ctx,
       get model() {
@@ -2345,7 +2404,6 @@ describe("bindSession", () => {
     expect(ctxHandle.abort).toHaveBeenCalled();
     expect(reportError).toHaveBeenCalledTimes(1);
     expect(onOneShotFailure).toHaveBeenCalledTimes(1);
-    await handle.dispose();
   });
 
   it.each([
@@ -2643,51 +2701,41 @@ describe("bindSession", () => {
     await response.text();
   }
 
+  async function _postChatPayload(
+    options: Readonly<{
+      payload: Readonly<Record<string, unknown>>;
+      headers?: Readonly<Record<string, string>>;
+    }>,
+  ): Promise<void> {
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...options.headers },
+      body: JSON.stringify(options.payload),
+    });
+    await response.text();
+  }
+
   it("correlates primary turns via before_provider_headers so post-prep auxiliary calls never overwrite counts", async () => {
     const { owner, ext, ctxHandle, requests, check } =
       await _createStartedBindHarness();
-    const primaryHeaders: Record<string, string> = {};
-    await ext.emit(
-      "before_provider_headers",
-      { type: "before_provider_headers", headers: primaryHeaders },
-      ctxHandle.ctx,
-    );
     const largePrimary = {
       model: MAGPIE_MODEL.id,
       messages: [{ role: "user", content: "p".repeat(40_000) }],
     };
-    await ext.emit(
-      "before_provider_request",
-      { type: "before_provider_request", payload: largePrimary },
-      ctxHandle.ctx,
-    );
-    await _sendAuxChat("tiny aux");
-    const primaryResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...primaryHeaders },
-      body: JSON.stringify(largePrimary),
+    const primaryHeaders = await _prepareTaggedPrimary({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: largePrimary,
     });
-    await primaryResp.text();
+    await _sendAuxChat("tiny aux");
+    await _postChatPayload({ payload: largePrimary, headers: primaryHeaders });
     expect(requests[1]?.headers["x-magpie-turn-correlation"]).toBeUndefined();
-    await ext.emit(
-      "after_provider_response",
-      { type: "after_provider_response", status: 200, headers: {} },
-      ctxHandle.ctx,
-    );
-    await _emitStreamChunks({
+    const replaced = await _finishResponseAndMessageEnd({
       ext,
       ctx: ctxHandle.ctx,
       promptTokens: 10,
-      chunkModels: [undefined],
+      messageOverrides: { usage: _buildUsageCounts({ input: 10, output: 2 }) },
     });
-    const msg = _createAssistantMessage({
-      usage: _buildUsageCounts({ input: 10, output: 2 }),
-    });
-    const replaced = await ext.emit(
-      "message_end",
-      { type: "message_end", message: msg },
-      ctxHandle.ctx,
-    );
     expect(replaced).toMatchObject({
       message: { stopReason: "error", content: [] },
     });
@@ -2955,17 +3003,135 @@ describe("bindSession", () => {
     ).toMatchObject({ block: true });
   });
 
-  it("accepts header-filtered primary turns whose outgoing payload matches the prepared hash", async () => {
-    const { owner, ext, ctxHandle, handle } = await _createStartedBindHarness();
-    const accepted = await _emitVerifiedTurn({
+  it("blocks header-filtered primary turns as input unverified even when outgoing payload matches prepared hash", async () => {
+    const { owner, ext, ctxHandle, reportError } =
+      await _createStartedBindHarness({ mode: "json" });
+    const blocked = await _emitVerifiedTurn({
       ext,
       ctx: ctxHandle.ctx,
       stripHeader: true,
       promptTokens: 100,
     });
-    expect(accepted).toBeUndefined();
+    expect(blocked).toMatchObject({
+      message: {
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()?.code).toBe("input-unverified");
+    expect(reportError).toHaveBeenCalledTimes(1);
+  });
+
+  it("never credits a headerless identical-payload auxiliary response to the primary turn", async () => {
+    const { owner, ext, ctxHandle, reportError } =
+      await _createStartedBindHarness({ mode: "json" });
+    const sharedPayload = {
+      model: MAGPIE_MODEL.id,
+      messages: [{ role: "user", content: "identical messages" }],
+    };
+    await ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers: {} },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "before_provider_request",
+      { type: "before_provider_request", payload: sharedPayload },
+      ctxHandle.ctx,
+    );
+    await _sendAuxChat("identical messages");
+    await ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      ctxHandle.ctx,
+    );
+    await _emitStreamChunks({
+      ext,
+      ctx: ctxHandle.ctx,
+      promptTokens: 100,
+      chunkModels: [undefined],
+    });
+    const blocked = await ext.emit(
+      "message_end",
+      { type: "message_end", message: _createAssistantMessage() },
+      ctxHandle.ctx,
+    );
+    expect(blocked).toMatchObject({
+      message: {
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()?.code).toBe("input-unverified");
+    expect(reportError).toHaveBeenCalledTimes(1);
+  });
+
+  async function _sendTaggedSummary(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctx: Record<string, unknown>;
+      content: string;
+    }>,
+  ): Promise<void> {
+    const summaryHeaders: Record<string, string> = {};
+    await options.ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers: summaryHeaders },
+      options.ctx,
+    );
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...summaryHeaders },
+      body: JSON.stringify({
+        model: MAGPIE_MODEL.id,
+        messages: [{ role: "user", content: options.content }],
+      }),
+    });
+    await response.text();
+  }
+
+  it("allows an overlapping compaction summary issued via before_provider_headers during a tagged primary turn", async () => {
+    const { owner, ext, ctxHandle, handle, requests } =
+      await _createStartedBindHarness();
+    const largePrimary = {
+      model: MAGPIE_MODEL.id,
+      messages: [{ role: "user", content: "p".repeat(40_000) }],
+    };
+    const primaryHeaders = await _prepareTaggedPrimary({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: largePrimary,
+    });
+    await _sendTaggedSummary({
+      ext,
+      ctx: ctxHandle.ctx,
+      content: "compaction before primary fetch",
+    });
+    await _postChatPayload({ payload: largePrimary, headers: primaryHeaders });
+    await _sendTaggedSummary({
+      ext,
+      ctx: ctxHandle.ctx,
+      content: "compaction during active primary",
+    });
+    expect(requests).toHaveLength(3);
+    requests.forEach((request) => {
+      expect(request.headers["x-magpie-turn-correlation"]).toBeUndefined();
+    });
+    const result = await _finishResponseAndMessageEnd({
+      ext,
+      ctx: ctxHandle.ctx,
+      promptTokens: 10_010,
+      messageOverrides: {
+        usage: _buildUsageCounts({ input: 10_010, output: 4 }),
+      },
+    });
+    expect(result).toBeUndefined();
     expect(owner.getFailure()).toBeUndefined();
-    expect(handle.session.getSnapshot().lastVerifiedInput).toBe(100);
+    expect(handle.session.getSnapshot().lastVerifiedInput).toBe(10_010);
   });
 
   it("blocks assistant message_end as input unverified when no physical primary response ran", async () => {
@@ -3052,6 +3218,103 @@ describe("bindSession", () => {
     expect(FakeSessionManager.open("/tmp/after-quit.jsonl")).toEqual({
       path: "/tmp/after-quit.jsonl",
     });
+  });
+
+  async function _seedRealImportWorkspace(): Promise<{
+    root: string;
+    sessionDir: string;
+    foreignFile: string;
+    manager: SessionManager;
+  }> {
+    const root = await mkdtemp(join(tmpdir(), "magpie-import-gate-"));
+    const sessionDir = join(root, "sessions");
+    const foreignDir = join(root, "foreign");
+    await Promise.all([
+      mkdir(sessionDir, { recursive: true }),
+      mkdir(foreignDir, { recursive: true }),
+    ]);
+    const foreignFile = join(foreignDir, "foreign-import.jsonl");
+    await writeFile(
+      foreignFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "imp01", timestamp: new Date().toISOString(), cwd: root })}\n`,
+      "utf8",
+    );
+    const manager = SessionManager.create(root, sessionDir);
+    return { root, sessionDir, foreignFile, manager };
+  }
+
+  async function _restoreRealSessionManagerGate(
+    manager: SessionManager,
+  ): Promise<void> {
+    const cleanup = await _createStartedBindHarness();
+    cleanup.ctxHandle.ctx["sessionManager"] = manager;
+    await cleanup.ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      cleanup.ctxHandle.ctx,
+    );
+    await cleanup.handle.dispose();
+  }
+
+  function _createDetachedImportRuntime(
+    options: Readonly<{
+      manager: SessionManager;
+      sessionFile: string | undefined;
+      root: string;
+    }>,
+  ): AgentSessionRuntime {
+    return new AgentSessionRuntime(
+      {
+        sessionManager: options.manager,
+        sessionFile: options.sessionFile,
+        extensionRunner: {
+          hasHandlers: () => {
+            return false;
+          },
+        },
+      } as never,
+      { cwd: options.root, agentDir: options.root } as never,
+      async () => {
+        throw new Error("createRuntime should not run");
+      },
+    );
+  }
+
+  it("rejects pinned AgentSessionRuntime.importFromJsonl before copying foreign files after detached reload", async () => {
+    const { root, sessionDir, foreignFile, manager } =
+      await _seedRealImportWorkspace();
+    try {
+      const { owner, ext, ctxHandle, reportError } =
+        await _createStartedBindHarness();
+      ctxHandle.ctx["sessionManager"] = manager;
+      await ext.emit(
+        "session_start",
+        { type: "session_start", reason: "startup" },
+        ctxHandle.ctx,
+      );
+      const originalFile = manager.getSessionFile();
+      const beforeFiles = await readdir(sessionDir);
+      await ext.emit(
+        "session_shutdown",
+        { type: "session_shutdown", reason: "reload" },
+        ctxHandle.ctx,
+      );
+      const detached = _createDetachedImportRuntime({
+        manager,
+        sessionFile: originalFile,
+        root,
+      });
+      await expect(detached.importFromJsonl(foreignFile)).rejects.toThrow(
+        /replacement|relaunch Magpie/i,
+      );
+      expect(await readdir(sessionDir)).toEqual(beforeFiles);
+      expect(detached.session.sessionFile).toBe(originalFile);
+      expect(owner.getFailure()?.code).toBe("session-replacement-failed");
+      expect(reportError).toHaveBeenCalledTimes(1);
+    } finally {
+      await _restoreRealSessionManagerGate(manager);
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("emits the partial-bind failure diagnostic exactly once through magpieModelLock followed by a denied fetch", async () => {

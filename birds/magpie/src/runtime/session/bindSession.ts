@@ -77,6 +77,15 @@ const SESSION_MANAGER_STATIC_METHODS = [
   "continueRecent",
   "forkFrom",
   "inMemory",
+  "list",
+  "listAll",
+] as const;
+const SESSION_MANAGER_PROTO_METHODS = [
+  "setSessionFile",
+  "getSessionDir",
+  "getCustomSessionDir",
+  "newSession",
+  "createBranchedSession",
 ] as const;
 const REPORTED_FAILURE_OWNERS = new WeakSet<SessionOwner>();
 
@@ -156,23 +165,23 @@ type BuildIntegrityFailureOptions = {
 };
 
 type SessionManagerStaticKey = (typeof SESSION_MANAGER_STATIC_METHODS)[number];
+type SessionManagerProtoKey = (typeof SESSION_MANAGER_PROTO_METHODS)[number];
 type AnyMethod = (...args: unknown[]) => unknown;
 
 type SessionManagerGateRecord = {
   owner: SessionOwner;
   activeToken: object;
   onBlocked: () => Error;
+  pendingInMemoryForkTarget: unknown;
+  isInMemoryForkActive: boolean;
   originals: Partial<Record<SessionManagerStaticKey, AnyMethod>>;
-  originalSetSessionFile: AnyMethod | undefined;
+  protoOriginals: Partial<Record<SessionManagerProtoKey, AnyMethod>>;
 };
 
-type SessionManagerConstructor = {
-  open?: AnyMethod;
-  create?: AnyMethod;
-  continueRecent?: AnyMethod;
-  forkFrom?: AnyMethod;
-  inMemory?: AnyMethod;
-  prototype?: { setSessionFile?: AnyMethod };
+type SessionManagerConstructor = Partial<
+  Record<SessionManagerStaticKey, AnyMethod>
+> & {
+  prototype?: Partial<Record<SessionManagerProtoKey, AnyMethod>>;
   [SESSION_MANAGER_GATE_SYMBOL]?: SessionManagerGateRecord;
 };
 
@@ -337,16 +346,50 @@ function _restoreSessionManagerGate(
       options.ctor[methodKey] = original;
     }
   });
-  if (
-    record.originalSetSessionFile !== undefined &&
-    options.ctor.prototype !== undefined
-  ) {
-    options.ctor.prototype.setSessionFile = record.originalSetSessionFile;
+  const proto = options.ctor.prototype;
+  if (proto !== undefined) {
+    SESSION_MANAGER_PROTO_METHODS.forEach((methodKey) => {
+      const original = record.protoOriginals[methodKey];
+      if (original !== undefined) {
+        proto[methodKey] = original;
+      }
+    });
   }
   Reflect.deleteProperty(options.ctor, SESSION_MANAGER_GATE_SYMBOL);
 }
 
-/** Installs non-stacking wrappers on `SessionManager` to preserve confinement. */
+/** Runs one guarded `SessionManager.prototype` call with fork carve-out. */
+function _invokeGuardedProtoMethod(
+  options: Readonly<{
+    record: SessionManagerGateRecord;
+    methodKey: SessionManagerProtoKey;
+    original: AnyMethod;
+    receiver: unknown;
+    args: readonly unknown[];
+  }>,
+): unknown {
+  const { record, methodKey, original, receiver, args } = options;
+  if (record.owner.getCurrent() !== undefined) {
+    return Reflect.apply(original, receiver, args);
+  }
+  if (methodKey === "getSessionDir" && record.isInMemoryForkActive) {
+    return Reflect.apply(original, receiver, args);
+  }
+  const isForkOp =
+    methodKey === "newSession" || methodKey === "createBranchedSession";
+  if (isForkOp && receiver === record.pendingInMemoryForkTarget) {
+    record.pendingInMemoryForkTarget = undefined;
+    record.isInMemoryForkActive = true;
+    try {
+      return Reflect.apply(original, receiver, args);
+    } finally {
+      record.isInMemoryForkActive = false;
+    }
+  }
+  throw record.onBlocked();
+}
+
+/** Installs non-stacking wrappers on `SessionManager` for confinement. */
 function _installSessionManagerWrappers(
   options: Readonly<{
     ctor: SessionManagerConstructor;
@@ -367,22 +410,92 @@ function _installSessionManagerWrappers(
       return original.apply(this, args);
     };
   });
-  const protoSet = ctor.prototype?.setSessionFile;
-  if (typeof protoSet === "function" && ctor.prototype !== undefined) {
-    record.originalSetSessionFile = protoSet;
-    ctor.prototype.setSessionFile = function guardedSetSessionFile(
-      ...args: unknown[]
-    ) {
-      if (record.owner.getCurrent() === undefined) {
-        throw record.onBlocked();
+  const proto = ctor.prototype;
+  if (proto !== undefined) {
+    SESSION_MANAGER_PROTO_METHODS.forEach((methodKey) => {
+      const original = proto[methodKey];
+      if (typeof original !== "function") {
+        return;
       }
-      return protoSet.apply(this, args);
-    };
+      record.protoOriginals[methodKey] = original;
+      proto[methodKey] = function guardedProtoMethod(...args: unknown[]) {
+        return _invokeGuardedProtoMethod({
+          record,
+          methodKey,
+          original,
+          receiver: this,
+          args,
+        });
+      };
+    });
   }
   Object.defineProperty(ctor, SESSION_MANAGER_GATE_SYMBOL, {
     value: record,
     enumerable: false,
     configurable: true,
+  });
+}
+
+/** Records single-use in-memory fork grace or clears it on other shutdowns. */
+function _updateInMemoryForkGrace(
+  options: Readonly<{
+    runtime: Readonly<BoundRuntime>;
+    reason: SessionShutdownEvent["reason"];
+    ctx: ExtensionContext;
+  }>,
+): void {
+  const record =
+    options.runtime.guardedSessionCtor?.[SESSION_MANAGER_GATE_SYMBOL];
+  if (record === undefined) {
+    return;
+  }
+  record.isInMemoryForkActive = false;
+  if (options.reason !== "fork") {
+    record.pendingInMemoryForkTarget = undefined;
+    return;
+  }
+  let manager: unknown;
+  try {
+    manager = options.ctx.sessionManager;
+  } catch {
+    record.pendingInMemoryForkTarget = undefined;
+    return;
+  }
+  const candidate = manager as { isPersisted?: () => boolean } | undefined;
+  const isInMemory =
+    typeof candidate?.isPersisted === "function" && !candidate.isPersisted();
+  record.pendingInMemoryForkTarget = isInMemory ? manager : undefined;
+}
+
+/** Updates an existing gate record or installs wrappers on `ctor`. */
+function _upsertSessionManagerGateRecord(
+  options: Readonly<{
+    ctor: SessionManagerConstructor;
+    owner: SessionOwner;
+    activeToken: object;
+    onBlocked: () => Error;
+  }>,
+): void {
+  const existing = options.ctor[SESSION_MANAGER_GATE_SYMBOL];
+  if (existing !== undefined) {
+    existing.owner = options.owner;
+    existing.activeToken = options.activeToken;
+    existing.onBlocked = options.onBlocked;
+    existing.pendingInMemoryForkTarget = undefined;
+    existing.isInMemoryForkActive = false;
+    return;
+  }
+  _installSessionManagerWrappers({
+    ctor: options.ctor,
+    record: {
+      owner: options.owner,
+      activeToken: options.activeToken,
+      onBlocked: options.onBlocked,
+      pendingInMemoryForkTarget: undefined,
+      isInMemoryForkActive: false,
+      originals: {},
+      protoOriginals: {},
+    },
   });
 }
 
@@ -403,23 +516,12 @@ function _attachSessionManagerGate(
       return options.runtime.lastMode;
     },
   });
-  const existing = ctor[SESSION_MANAGER_GATE_SYMBOL];
-  if (existing !== undefined) {
-    existing.owner = options.runtime.owner;
-    existing.activeToken = activeToken;
-    existing.onBlocked = onBlocked;
-  } else {
-    _installSessionManagerWrappers({
-      ctor,
-      record: {
-        owner: options.runtime.owner,
-        activeToken,
-        onBlocked,
-        originals: {},
-        originalSetSessionFile: undefined,
-      },
-    });
-  }
+  _upsertSessionManagerGateRecord({
+    ctor,
+    owner: options.runtime.owner,
+    activeToken,
+    onBlocked,
+  });
   options.runtime.guardedSessionCtor = ctor;
   options.runtime.restoreSessionGate = (disposeOptions) => {
     _restoreSessionManagerGate({
@@ -776,13 +878,17 @@ function _buildAbortedMessageReplacement(
 /** Validates an in-session switch target inside Magpie's session directory. */
 async function _onSessionBeforeSwitch(
   options: Readonly<{
-    runtime: Readonly<BoundRuntime>;
+    runtime: BoundRuntime;
     event: SessionBeforeSwitchEvent;
     ctx: ExtensionContext;
   }>,
 ): Promise<{ cancel: true } | undefined> {
   const { runtime, event, ctx } = options;
-  if (!runtime.session.isCurrent() || event.reason === "new") {
+  if (!runtime.session.isCurrent()) {
+    return undefined;
+  }
+  _attachSessionManagerGate({ runtime, ctx });
+  if (event.reason === "new") {
     return undefined;
   }
   const sessionDir = ctx.sessionManager.getSessionDir();
@@ -1441,6 +1547,7 @@ async function _onSessionShutdown(
   const { runtime, event, ctx } = options;
   if (runtime.session.isCurrent()) {
     _setCurrentContext({ runtime, ctx });
+    _updateInMemoryForkGrace({ runtime, reason: event.reason, ctx });
   }
   runtime.disposeMode = event.reason === "quit" ? "quit" : "replacement";
   await runtime.session.dispose();

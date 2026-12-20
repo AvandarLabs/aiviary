@@ -2624,4 +2624,122 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
     expect(harness.calls).not.toContain("acquire");
     expect(!result.ok && result.code).toBe("unsafe-mixed-renewal");
   });
+
+  it("marks renewalDeferred when allowRenew is false on a healthy 5m solo resident", async () => {
+    const shortTarget = createResidentTargetObservation({
+      expiresAtMs: FIXED_NOW_MS + 300_000,
+    });
+    const harness = _createReadinessHarness({
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({ target: shortTarget }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({ target: shortTarget }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+
+    const result = await ensureReady({
+      phase: "complete",
+      allowRenew: false,
+      dependencies: harness.dependencies,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(harness.calls).not.toContain("acquire");
+    if (result.ok) {
+      expect(result.value.renewalDeferred).toBe(true);
+      expect(result.value.remainingMs).toBe(300_000);
+    }
+  });
+
+  async function _verify20mPreChatSnapshot() {
+    const preObs = createResidentsObservation({
+      target: createResidentTargetObservation({
+        expiresAtMs: FIXED_NOW_MS + 1_200_000,
+      }),
+    });
+    const preHarness = _createReadinessHarness({
+      residents: [
+        { ok: true, value: preObs },
+        { ok: true, value: preObs },
+      ],
+      throwOnMemory: true,
+    });
+    const preChat = await ensureReady({
+      phase: "request",
+      dependencies: preHarness.dependencies,
+    });
+    expect(preChat.ok).toBe(true);
+    return preChat.ok ? preChat.value : undefined;
+  }
+
+  it("emits shortened-lease warning on active request-phase unsafe-mixed-renewal failure", async () => {
+    const preSnapshot = await _verify20mPreChatSnapshot();
+    expect(preSnapshot).toBeDefined();
+    const mixedHarness = _createReadinessHarness({
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({
+            target: createResidentTargetObservation({
+              expiresAtMs: FIXED_NOW_MS + 300_000,
+            }),
+            foreignIdentities: [
+              { name: "alpha:latest", digest: FOREIGN_DIGEST_ALPHA },
+            ],
+          }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+
+    const result = await ensureReady({
+      phase: "request",
+      allowRenew: false,
+      previous: preSnapshot,
+      dependencies: mixedHarness.dependencies,
+    });
+
+    expect(!result.ok && result.code).toBe("unsafe-mixed-renewal");
+    expect(mixedHarness.calls).not.toContain("acquire");
+    expect(mixedHarness.warningMessages).toHaveLength(1);
+    expect(mixedHarness.warningMessages[0]).toContain("shortened");
+  });
+
+  it("defers shortened-lease warning when active request-phase overlap succeeds", async () => {
+    const preSnapshot = await _verify20mPreChatSnapshot();
+    expect(preSnapshot).toBeDefined();
+    const shortTarget = createResidentTargetObservation({
+      expiresAtMs: FIXED_NOW_MS + 300_000,
+    });
+    const overlapHarness = _createReadinessHarness({
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({ target: shortTarget }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({ target: shortTarget }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+
+    const result = await ensureReady({
+      phase: "request",
+      allowRenew: false,
+      previous: preSnapshot,
+      dependencies: overlapHarness.dependencies,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(overlapHarness.calls).not.toContain("acquire");
+    expect(overlapHarness.warningMessages).toEqual([]);
+  });
 });

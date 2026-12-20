@@ -39,6 +39,7 @@ import {
   CHAT_COMPLETIONS_URL,
   MAGPIE_TURN_CORRELATION_HEADER,
   createTurnCorrelator,
+  hashChatPayload,
   installChatTransport,
 } from "./chatTransport.ts";
 import type {
@@ -3349,6 +3350,117 @@ describe("installChatTransport", () => {
     firstGate.resolve(_healthyReadiness());
     await (await primaryPending).text();
     expect(providerCalls).toHaveLength(1);
+    dispose();
+  });
+
+  it("does not grant primary attribution to an identical-payload headerless request when a nonce was issued", () => {
+    const correlator = createTurnCorrelator();
+    const messages = [{ role: "user", content: "identical payload" }];
+    correlator.recordHeaderToken("primary-nonce");
+    correlator.beginPreparedTurn({ messages });
+
+    const payloadHash = hashChatPayload({ messages });
+    const headerless = correlator.correlate({
+      correlationToken: undefined,
+      payloadHash,
+    });
+    expect(headerless).toEqual({ kind: "auxiliary" });
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+
+    const tagged = correlator.correlate({
+      correlationToken: "primary-nonce",
+      payloadHash,
+    });
+    expect(tagged.kind).toBe("primary");
+    if (tagged.kind === "primary") {
+      tagged.onAttemptSettled(true);
+    }
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(true);
+  });
+
+  it("recognizes a fresh Magpie nonce issued during a prepared turn as an auxiliary operation while rejecting unknown tokens", () => {
+    const correlator = createTurnCorrelator();
+    const primaryMessages = [{ role: "user", content: "primary prompt" }];
+    const summaryMessages = [{ role: "user", content: "compact summary" }];
+    correlator.recordHeaderToken("primary-1");
+    correlator.beginPreparedTurn({ messages: primaryMessages });
+    correlator.recordHeaderToken("summary-2");
+
+    const summaryHash = hashChatPayload({ messages: summaryMessages });
+    expect(
+      correlator.correlate({
+        correlationToken: "summary-2",
+        payloadHash: summaryHash,
+      }),
+    ).toEqual({ kind: "auxiliary" });
+    expect(
+      correlator.correlate({
+        correlationToken: "summary-2",
+        payloadHash: summaryHash,
+      }),
+    ).toEqual({ kind: "auxiliary" });
+    expect(
+      correlator.correlate({
+        correlationToken: "forged-3",
+        payloadHash: summaryHash,
+      }),
+    ).toMatchObject({ kind: "reject-ambiguous" });
+    expect(
+      correlator.correlate({
+        correlationToken: "primary-1",
+        payloadHash: hashChatPayload({ messages: primaryMessages }),
+      }).kind,
+    ).toBe("primary");
+  });
+
+  async function _postChatAndRead(
+    payload: Readonly<Record<string, unknown>>,
+    headers?: Readonly<Record<string, string>>,
+  ): Promise<void> {
+    const response = await globalThis.fetch(
+      CHAT_COMPLETIONS_URL,
+      _buildJsonPostInit(payload, headers),
+    );
+    await response.text();
+  }
+
+  it("keeps identical-payload headerless auxiliary and tagged overlapping summary isolated from primary transport counts", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { getBeginCalls } = _createTrackedAccounting();
+    const correlator = createTurnCorrelator();
+    const dispose = _installCorrelatedMockTransport({
+      providerPort: harness.providerServer.port,
+      session,
+      correlator,
+    });
+
+    const primary = _buildChatPayload({
+      messages: [{ role: "user", content: "shared prompt" }],
+    });
+    const summary = _buildChatPayload({
+      messages: [{ role: "user", content: "compaction summary" }],
+    });
+    correlator.recordHeaderToken("primary-t1");
+    correlator.beginPreparedTurn({
+      messages: primary["messages"] as readonly unknown[],
+    });
+    correlator.recordHeaderToken("summary-t2");
+    expect(session.reserveAttempt()).toBe(true);
+
+    await _postChatAndRead(primary);
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+    await _postChatAndRead(summary, {
+      [MAGPIE_TURN_CORRELATION_HEADER]: "summary-t2",
+    });
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+    expect(getBeginCalls()).toBe(0);
+
+    await _postChatAndRead(primary, {
+      [MAGPIE_TURN_CORRELATION_HEADER]: "primary-t1",
+    });
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(true);
+    session.cancelAttempt();
     dispose();
   });
 });
