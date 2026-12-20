@@ -23,8 +23,11 @@ type RpcSessionDriver = {
     command: Readonly<Record<string, unknown>>,
   ) => Promise<Record<string, unknown>>;
   waitForStatus: (
-    predicate: (text: string | undefined) => boolean,
-    timeoutMs?: number,
+    options: Readonly<{
+      predicate: (text: string | undefined) => boolean;
+      fromIndex?: number;
+      timeoutMs?: number;
+    }>,
   ) => Promise<string | undefined>;
   getStatusHistory: () => Array<string | undefined>;
   getAllStdoutLines: () => string[];
@@ -265,12 +268,14 @@ function _waitForRpcStatus(
   options: Readonly<{
     state: RpcDriverState;
     predicate: (text: string | undefined) => boolean;
+    fromIndex: number;
     timeoutMs: number;
   }>,
 ): Promise<string | undefined> {
-  const { state, predicate, timeoutMs } = options;
-  if (state.statusHistory.some(predicate)) {
-    return Promise.resolve(state.statusHistory.find(predicate));
+  const { state, predicate, fromIndex, timeoutMs } = options;
+  const recentStatuses = state.statusHistory.slice(fromIndex);
+  if (recentStatuses.some(predicate)) {
+    return Promise.resolve(recentStatuses.find(predicate));
   }
   return new Promise((resolveStatus, rejectStatus) => {
     const entry: RpcStatusWaiter = {
@@ -286,7 +291,7 @@ function _waitForRpcStatus(
       });
       rejectStatus(
         new Error(
-          `Timed out waiting for magpie-runtime status. history=${JSON.stringify(state.statusHistory)} stderr=${state.stderr}`,
+          `Timed out waiting for magpie-runtime status from index ${fromIndex}. history=${JSON.stringify(state.statusHistory)} stderr=${state.stderr}`,
         ),
       );
     }, timeoutMs);
@@ -345,8 +350,8 @@ async function _startRpcDriver(
     sendCommand: (command) => {
       return _sendRpcCommand({ state, command });
     },
-    waitForStatus: (predicate, timeoutMs = 15_000) => {
-      return _waitForRpcStatus({ state, predicate, timeoutMs });
+    waitForStatus: ({ predicate, fromIndex = 0, timeoutMs = 15_000 }) => {
+      return _waitForRpcStatus({ state, predicate, fromIndex, timeoutMs });
     },
     getStatusHistory: () => {
       return [...state.statusHistory];
@@ -695,9 +700,12 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
       fixture,
       extraArgs: ["--extension", reloadExt],
     });
+    let rpcClosed = false;
     try {
-      const readyStatus = await rpc.waitForStatus((text) => {
-        return text !== undefined && text.startsWith("ready ·");
+      const readyStatus = await rpc.waitForStatus({
+        predicate: (text) => {
+          return text !== undefined && text.startsWith("ready ·");
+        },
       });
       expect(readyStatus).toContain(
         `${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}`,
@@ -744,6 +752,7 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
       expect(
         (await rpc.sendCommand({ id: "new1", type: "new_session" }))["success"],
       ).toBe(true);
+      const reloadCursor = rpc.getStatusHistory().length;
       expect(
         (
           await rpc.sendCommand({
@@ -753,44 +762,109 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
           })
         )["success"],
       ).toBe(true);
-      expect(rpc.getStatusHistory()).toContain(undefined);
+      const reloadReady = await rpc.waitForStatus({
+        predicate: (text) => {
+          return text !== undefined && text.startsWith("ready ·");
+        },
+        fromIndex: reloadCursor,
+      });
+      expect(reloadReady).toMatch(/^ready ·/);
+      const reloadTransitions = rpc.getStatusHistory().slice(reloadCursor);
+      expect(reloadTransitions).toContain(undefined);
+      expect(reloadTransitions.at(-1)).toMatch(/^ready ·/);
 
-      // Trigger child failure on next reload; RPC stays alive and blocked,
-      // and a subsequent reload + prompt sends zero chat requests.
+      // Trigger child failure on next reload; verify fresh post-reload status
+      // replaces ready with blocked and RPC remains alive.
+      const failCursor = rpc.getStatusHistory().length;
       dropResident = true;
-      await rpc.sendCommand({
+      const reloadFail = await rpc.sendCommand({
         id: "reload-fail",
         type: "prompt",
         message: "/probe-reload",
       });
-      await rpc.waitForStatus((text) => {
-        return text !== undefined && text.startsWith("blocked ·");
+      expect(reloadFail).toMatchObject({
+        success: true,
+        data: { disposition: "handled" },
       });
+      await rpc.waitForStatus({
+        predicate: (text) => {
+          return text !== undefined && text.startsWith("blocked ·");
+        },
+        fromIndex: failCursor,
+      });
+      const failTransitions = rpc.getStatusHistory().slice(failCursor);
+      expect(failTransitions).toContain(undefined);
+      expect(
+        failTransitions.some((text) => {
+          return text !== undefined && text.startsWith("waiting ·");
+        }),
+      ).toBe(true);
+      expect(failTransitions.at(-1)).toMatch(/^blocked ·/);
       expect(rpc.isAlive()).toBe(true);
       expect(rpc.getStderr()).toContain("ollama ps");
 
       // Restore healthy Ollama; another reload must not clear the latch.
+      const postLatchCursor = rpc.getStatusHistory().length;
       dropResident = false;
       const reloadAfterLatch = await rpc.sendCommand({
         id: "reload-after-latch",
         type: "prompt",
         message: "/probe-reload",
       });
-      expect(reloadAfterLatch["success"]).toBe(true);
-      await rpc.sendCommand({
+      expect(reloadAfterLatch).toMatchObject({
+        success: true,
+        data: { disposition: "handled" },
+      });
+      await rpc.waitForStatus({
+        predicate: (text) => {
+          return text !== undefined && text.startsWith("blocked ·");
+        },
+        fromIndex: postLatchCursor,
+      });
+      const postLatchTransitions = rpc
+        .getStatusHistory()
+        .slice(postLatchCursor);
+      expect(postLatchTransitions).toContain(undefined);
+      expect(
+        postLatchTransitions.some((text) => {
+          return (
+            text !== undefined &&
+            (text.startsWith("ready ·") || text.startsWith("waiting ·"))
+          );
+        }),
+      ).toBe(false);
+      expect(postLatchTransitions.at(-1)).toMatch(/^blocked ·/);
+
+      // Verify blocked prompt settles as handled and never starts chat.
+      const blockedPrompt = await rpc.sendCommand({
         id: "blocked-prompt",
         type: "prompt",
         message: "should not reach provider",
       });
-      expect(chatPaths).toHaveLength(0);
+      expect(blockedPrompt).toMatchObject({
+        success: true,
+        data: { disposition: "handled" },
+      });
+      const stateAfterBlocked = await rpc.sendCommand({
+        id: "state-after-blocked",
+        type: "get_state",
+      });
+      expect(stateAfterBlocked["success"]).toBe(true);
+      expect(rpc.getStatusHistory().at(-1)).toMatch(/^blocked ·/);
       expect(rpc.isAlive()).toBe(true);
       expect(() => {
         rpc.getAllStdoutLines().forEach((line) => {
           JSON.parse(line);
         });
       }).not.toThrow();
-    } finally {
+
       await rpc.close();
+      rpcClosed = true;
+      expect(chatPaths).toHaveLength(0);
+    } finally {
+      if (!rpcClosed) {
+        await rpc.close();
+      }
     }
 
     // A fresh healthy process still succeeds afterward.

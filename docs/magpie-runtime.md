@@ -73,8 +73,11 @@ helpers shared by Magpie's model and runtime checks:
 - `birds/magpie/src/main.ts` imports `MAGPIE_MODEL` directly from
   `birds/magpie/src/model/prescription/prescription.ts` to configure
   `lockedModel` (`provider` and `id`).
-- `MagpieModelHelpers.ts` re-exports `MAGPIE_MODEL` for existing Magpie model
-  helpers and `extensions/magpieModelLock.ts`.
+- `MagpieModelHelpers.ts` re-exports `MAGPIE_MODEL` for Magpie model-helper
+  consumers and tests (such as `birds/magpie/src/main.test.ts`), while
+  `birds/magpie/extensions/magpieModelLock.ts` delegates to
+  `birds/magpie/src/runtime/session/bindSession.ts`, which imports
+  `MAGPIE_MODEL` directly from `prescription.ts`.
 - `birds/magpie/package.json` declares `zod` (from the workspace catalog) for
   validating external data and `undici` (`8.12.4`, already resolved in the
   workspace lockfile) for explicit direct HTTP dispatch without proxy
