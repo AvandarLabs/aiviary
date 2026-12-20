@@ -59,6 +59,26 @@ export type CliEndpointResponse = {
   headers?: Readonly<Record<string, string>>;
   body?: string | Record<string, unknown>;
   delayMs?: number;
+  stream?: (response: ServerResponse) => Promise<void> | void;
+};
+
+/** Tool call descriptor serialized into OpenAI SSE delta frames. */
+export type CliSseToolCall = {
+  id: string;
+  name: string;
+  argumentsJson: string;
+};
+
+/** Options for constructing realistic OpenAI SSE chat completion frames. */
+export type BuildSseChatFramesOptions = {
+  text?: string;
+  toolCall?: Readonly<CliSseToolCall>;
+  finishReason?: "stop" | "tool_calls" | "length";
+  includeNullIntermediateUsage?: boolean;
+  choiceUsage?: Readonly<Record<string, unknown>>;
+  usage?: Readonly<Record<string, unknown>> | null;
+  usagePlacement?: "final-frame" | "inline" | "omit";
+  includeDone?: boolean;
 };
 
 /** Endpoint handler callback for scripted preflight or chat behavior. */
@@ -486,17 +506,123 @@ function _hasExactKeys(
   );
 }
 
-/** Computes realistic input token counts from `{ messages, tools }`. */
-function _computeChatUsage(body: unknown): ChatUsage {
+/** Estimates local input tokens for a chat request body matching Magpie. */
+export function estimateChatPayloadTokens(body: unknown): number {
   const record = RECORD_SCHEMA.safeParse(body);
   const serialized = JSON.stringify({
     messages: record.success ? record.data["messages"] : undefined,
     tools: record.success ? record.data["tools"] : undefined,
   });
-  const promptTokens = Math.max(
-    1,
-    Math.ceil(Array.from(serialized).length / 4),
-  );
+  return Math.max(1, Math.ceil(Array.from(serialized).length / 4));
+}
+
+/** Builds the first assistant delta chunk for an OpenAI SSE chat stream. */
+function _buildSseDeltaFrame(
+  options: Readonly<{
+    baseChunk: Readonly<Record<string, unknown>>;
+    sse: Readonly<BuildSseChatFramesOptions>;
+  }>,
+): Record<string, unknown> {
+  const delta: Record<string, unknown> = { role: "assistant" };
+  if (options.sse.text !== undefined) {
+    delta["content"] = options.sse.text;
+  }
+  if (options.sse.toolCall !== undefined) {
+    delta["tool_calls"] = [
+      {
+        index: 0,
+        id: options.sse.toolCall.id,
+        type: "function",
+        function: {
+          name: options.sse.toolCall.name,
+          arguments: options.sse.toolCall.argumentsJson,
+        },
+      },
+    ];
+  }
+  const frame: Record<string, unknown> = {
+    ...options.baseChunk,
+    choices: [{ index: 0, delta, finish_reason: null }],
+  };
+  if (options.sse.includeNullIntermediateUsage === true) {
+    frame["usage"] = null;
+  }
+  return frame;
+}
+
+/** Builds the finish_reason chunk for an OpenAI SSE chat stream. */
+function _buildSseFinishFrame(
+  options: Readonly<{
+    baseChunk: Readonly<Record<string, unknown>>;
+    sse: Readonly<BuildSseChatFramesOptions>;
+    usagePlacement: "final-frame" | "inline" | "omit";
+  }>,
+): Record<string, unknown> {
+  const finishReason =
+    options.sse.finishReason ??
+    (options.sse.toolCall !== undefined ? "tool_calls" : "stop");
+  const choice: Record<string, unknown> = {
+    index: 0,
+    delta: {},
+    finish_reason: finishReason,
+  };
+  if (options.sse.choiceUsage !== undefined) {
+    choice["usage"] = options.sse.choiceUsage;
+  }
+  const frame: Record<string, unknown> = {
+    ...options.baseChunk,
+    choices: [choice],
+  };
+  if (options.usagePlacement === "inline" && options.sse.usage !== undefined) {
+    frame["usage"] = options.sse.usage;
+  } else if (options.sse.includeNullIntermediateUsage === true) {
+    frame["usage"] = null;
+  }
+  return frame;
+}
+
+/** Builds formatted OpenAI SSE `data: ...` frames for controlled chat tests. */
+export function buildSseChatFrames(
+  options: Readonly<BuildSseChatFramesOptions> = {},
+): string[] {
+  const baseChunk = {
+    id: "chatcmpl-cli-fixture",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: OBSERVED_MODEL_ID,
+  };
+  const usagePlacement = options.usagePlacement ?? "final-frame";
+  const frames: string[] = [
+    `data: ${JSON.stringify(_buildSseDeltaFrame({ baseChunk, sse: options }))}\n\n`,
+    `data: ${JSON.stringify(_buildSseFinishFrame({ baseChunk, sse: options, usagePlacement }))}\n\n`,
+  ];
+  if (usagePlacement === "final-frame" && options.usage !== undefined) {
+    const usageFrame = { ...baseChunk, choices: [], usage: options.usage };
+    frames.push(`data: ${JSON.stringify(usageFrame)}\n\n`);
+  }
+  if (options.includeDone !== false) {
+    frames.push("data: [DONE]\n\n");
+  }
+  return frames;
+}
+
+/** Creates an SSE `CliEndpointResponse` from `BuildSseChatFramesOptions`. */
+export function createSseChatResponse(
+  options: Readonly<BuildSseChatFramesOptions> = {},
+): CliEndpointResponse {
+  return {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+    },
+    body: buildSseChatFrames(options).join(""),
+  };
+}
+
+/** Computes realistic input token counts from `{ messages, tools }`. */
+function _computeChatUsage(body: unknown): ChatUsage {
+  const promptTokens = estimateChatPayloadTokens(body);
   return {
     prompt_tokens: promptTokens,
     completion_tokens: 2,
@@ -626,6 +752,10 @@ async function _writeCustomResponse(
     await _waitResponseDelay({ response, delayMs: custom.delayMs });
   }
   if (response.destroyed || response.writableEnded) {
+    return;
+  }
+  if (custom.stream !== undefined) {
+    await custom.stream(response);
     return;
   }
   const isObjectBody = typeof custom.body === "object" && custom.body !== null;

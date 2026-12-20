@@ -1,6 +1,8 @@
 import { Output, assertBirdSession } from "@avandar/aiviary-core";
 import type { AssertBirdSessionOptions } from "@avandar/aiviary-core";
 import type {
+  AfterProviderResponseEvent,
+  AgentSettledEvent,
   BeforeProviderRequestEvent,
   ExtensionAPI,
   ExtensionContext,
@@ -8,6 +10,7 @@ import type {
   MessageEndEvent,
   MessageEndEventResult,
   ModelSelectEvent,
+  ProviderStreamEvent,
   SessionBeforeSwitchEvent,
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
@@ -21,7 +24,10 @@ import type { LockedModelCandidate } from "../../model/restoreMagpieModel/restor
 import { installChatTransport } from "../chatTransport/chatTransport.ts";
 import type { ChatModelCheckResult } from "../chatTransport/chatTransport.ts";
 import { createAccounting } from "../inputIntegrity/inputIntegrity.ts";
-import type { InputAccounting } from "../inputIntegrity/inputIntegrity.ts";
+import type {
+  InputAccounting,
+  InputIntegrityResult,
+} from "../inputIntegrity/inputIntegrity.ts";
 import { createDirectDispatcher, createOllama } from "../ollama/ollama.ts";
 import type {
   CreateDeadlineSignal,
@@ -93,6 +99,18 @@ export type BoundExtensionHandle = {
   dispose: () => Promise<void>;
 };
 
+type OrdinaryTerminalOutcome = "transport-error" | "aborted";
+
+type FailedIntegrityVerdict = Exclude<
+  InputIntegrityResult,
+  { kind: "verified" }
+>;
+
+type BuildIntegrityFailureOptions = {
+  verdict: Readonly<FailedIntegrityVerdict>;
+  activeWindow: number | undefined;
+};
+
 type BoundRuntime = {
   pi: ExtensionAPI;
   owner: SessionOwner;
@@ -106,6 +124,7 @@ type BoundRuntime = {
   currentCtx: ExtensionContext | undefined;
   isRestoring: boolean;
   isPreparedTurn: boolean;
+  lastOrdinaryOutcome: OrdinaryTerminalOutcome | undefined;
   restoreTransport: () => void;
   unsubscribes: Array<() => void>;
   closeDispatcherPromise: Promise<void> | undefined;
@@ -295,12 +314,93 @@ async function _startSessionVerification(
 
 /** Runs `session.complete()`, swallowing abort rejections on disposal. */
 async function _completeSessionVerification(
-  runtime: Readonly<BoundRuntime>,
+  options: Readonly<{
+    runtime: Readonly<BoundRuntime>;
+    verifiedInput: number;
+  }>,
 ): Promise<SessionCheckOutcome | undefined> {
   try {
-    return await runtime.session.complete();
+    return await options.runtime.session.complete({
+      verifiedInput: options.verifiedInput,
+    });
   } catch {
     return undefined;
+  }
+}
+
+/** Checks that a stream event or assistant message matches `MAGPIE_MODEL`. */
+function _hasPrescribedIdentity(
+  identity: Readonly<{ provider: unknown; api: unknown; model: unknown }>,
+): boolean {
+  return (
+    identity.provider === MAGPIE_MODEL.provider &&
+    identity.api === MAGPIE_MODEL.api &&
+    identity.model === MAGPIE_MODEL.id
+  );
+}
+
+/** Formats known input integrity counts without echoing untrusted text. */
+function _formatIntegrityMetrics(
+  options: Readonly<BuildIntegrityFailureOptions>,
+): string {
+  const { verdict, activeWindow } = options;
+  const entries: Array<readonly [string, number | undefined]> = [
+    ["estimate", verdict.estimate],
+    ["raw", verdict.raw],
+    ["reconstructed", verdict.reported],
+    ["active window", activeWindow],
+    ["shortfall", verdict.shortfall],
+    ["threshold", verdict.threshold],
+  ];
+  return entries
+    .filter((entry): entry is readonly [string, number] => {
+      return entry[1] !== undefined;
+    })
+    .map(([label, value]) => {
+      return `${label}=${value}`;
+    })
+    .join(", ");
+}
+
+/** Builds a sanitized runtime failure for an unverified or suspect reply. */
+function _buildIntegrityFailure(
+  options: Readonly<BuildIntegrityFailureOptions>,
+): SessionFailure {
+  const { verdict } = options;
+  const metrics = _formatIntegrityMetrics(options);
+  const metricSuffix = metrics === "" ? "" : ` (${metrics})`;
+  const code =
+    verdict.kind === "possible input truncation"
+      ? "possible-input-truncation"
+      : "input-unverified";
+  return {
+    available: false,
+    code,
+    message: `Magpie blocked an unreliable response (${verdict.kind})${metricSuffix}: ${verdict.reason} Any already streamed text is unreliable.`,
+    fix: `Check local Ollama usage reporting and active context with \`ollama ps\` and \`ollama show ${MAGPIE_MODEL.id}\`, discard any streamed output, and relaunch Magpie with a shorter fresh session.`,
+  };
+}
+
+/** Finishes per-request accounting, failing closed on unexpected throws. */
+function _finishTurnAccounting(
+  options: Readonly<{
+    runtime: Readonly<BoundRuntime>;
+    message: Readonly<AssistantRoleMessage>;
+  }>,
+): InputIntegrityResult {
+  try {
+    return options.runtime.accounting.finish(options.message.usage);
+  } catch {
+    options.runtime.accounting.clear();
+    return {
+      kind: "input unverified",
+      estimate: undefined,
+      raw: undefined,
+      reported: undefined,
+      shortfall: undefined,
+      threshold: undefined,
+      reason: "Unable to read provider usage counts from assistant message.",
+    };
   }
 }
 
@@ -509,6 +609,42 @@ function _tryBeginTurnAccounting(
   }
 }
 
+/** Validates lock and session, begins accounting, and reserves attempt. */
+function _prepareProviderRequest(
+  options: Readonly<{
+    runtime: BoundRuntime;
+    event: BeforeProviderRequestEvent;
+    ctx: ExtensionContext;
+  }>,
+): void {
+  const { runtime, event, ctx } = options;
+  if (runtime.session.isBlocked()) {
+    runtime.isPreparedTurn = false;
+    runtime.accounting.clear();
+    if (runtime.session.getFailure() !== undefined) {
+      _markOneShotExitIfNeeded({ runtime, ctx });
+    }
+    _abortContextSafely(ctx);
+    return;
+  }
+  if (!isLockedModel(ctx.model)) {
+    runtime.isPreparedTurn = false;
+    runtime.accounting.clear();
+    _latchModelLockFailure({ runtime, ctx, code: "model-lock-drift" });
+    return;
+  }
+  if (!_tryBeginTurnAccounting({ runtime, payload: event.payload, ctx })) {
+    return;
+  }
+  if (!runtime.session.reserveAttempt()) {
+    runtime.isPreparedTurn = false;
+    runtime.accounting.clear();
+    _abortContextSafely(ctx);
+    return;
+  }
+  runtime.isPreparedTurn = true;
+}
+
 /** Begins accounting and reserves the session attempt before provider send. */
 function _onBeforeProviderRequest(
   options: Readonly<{
@@ -522,24 +658,114 @@ function _onBeforeProviderRequest(
     return undefined;
   }
   runtime.currentCtx = ctx;
-  if (runtime.session.isBlocked()) {
+  try {
+    _prepareProviderRequest({ runtime, event, ctx });
+  } catch (error: unknown) {
+    runtime.isPreparedTurn = false;
+    runtime.accounting.clear();
+    runtime.session.fail({
+      available: false,
+      code: "before-provider-request-error",
+      message: `Magpie failed to validate the outgoing provider request for ${MAGPIE_MODEL.id}.`,
+      fix: "Verify local Ollama status with `ollama ps`, then relaunch Magpie.",
+      cause: error,
+    });
     _abortContextSafely(ctx);
-    return undefined;
+  }
+  return undefined;
+}
+
+/** Resets per-attempt raw stream state before parsing response chunks. */
+function _onAfterProviderResponse(
+  options: Readonly<{
+    runtime: BoundRuntime;
+    event: AfterProviderResponseEvent;
+    ctx: ExtensionContext;
+  }>,
+): void {
+  const { runtime, ctx } = options;
+  if (!runtime.session.isCurrent()) {
+    return;
+  }
+  runtime.currentCtx = ctx;
+  runtime.accounting.resetAttempt();
+}
+
+/** Observes raw stream chunks matching the prescribed provider, API, model. */
+function _onProviderStreamEvent(
+  options: Readonly<{
+    runtime: BoundRuntime;
+    event: ProviderStreamEvent;
+    ctx: ExtensionContext;
+  }>,
+): void {
+  const { runtime, event, ctx } = options;
+  if (!runtime.session.isCurrent()) {
+    return;
+  }
+  runtime.currentCtx = ctx;
+  if (runtime.session.getFailure() !== undefined) {
+    return;
+  }
+  if (!_hasPrescribedIdentity(event)) {
+    return;
+  }
+  try {
+    runtime.accounting.observe(event.data);
+  } catch (error: unknown) {
+    runtime.isPreparedTurn = false;
+    runtime.accounting.clear();
+    runtime.session.fail({
+      available: false,
+      code: "provider-stream-observe-error",
+      message: `Magpie failed to inspect a provider stream frame for ${MAGPIE_MODEL.id}.`,
+      fix: `Check local Ollama usage reporting with \`ollama show ${MAGPIE_MODEL.id}\`, then relaunch Magpie.`,
+      cause: error,
+    });
+    _abortContextSafely(ctx);
+  }
+}
+
+/** Reconciles accounting, verifies residency, and accepts or blocks reply. */
+async function _verifyAndCompleteAssistantMessage(
+  options: Readonly<{
+    runtime: BoundRuntime;
+    message: Readonly<AssistantRoleMessage>;
+    ctx: ExtensionContext;
+  }>,
+): Promise<MessageEndEventResult | undefined> {
+  const { runtime, message, ctx } = options;
+  if (!isLockedModel(ctx.model) || !_hasPrescribedIdentity(message)) {
+    _latchModelLockFailure({ runtime, ctx, code: "model-lock-drift" });
+    return _buildBlockedMessageReplacement(message);
+  }
+  const activeWindow = runtime.session.getSnapshot().resident?.contextLength;
+  const verdict = _finishTurnAccounting({ runtime, message });
+  if (verdict.kind !== "verified") {
+    runtime.session.fail(_buildIntegrityFailure({ verdict, activeWindow }));
+    _abortContextSafely(ctx);
+    return _buildBlockedMessageReplacement(message);
+  }
+  const outcome = await _completeSessionVerification({
+    runtime,
+    verifiedInput: verdict.reported,
+  });
+  const isAccepted =
+    outcome !== undefined &&
+    outcome.ok &&
+    runtime.session.isCurrent() &&
+    runtime.session.getFailure() === undefined;
+  if (!isAccepted) {
+    if (runtime.session.isCurrent()) {
+      _abortContextSafely(ctx);
+    }
+    return _buildBlockedMessageReplacement(message);
   }
   if (!isLockedModel(ctx.model)) {
     _latchModelLockFailure({ runtime, ctx, code: "model-lock-drift" });
-    return undefined;
+    return _buildBlockedMessageReplacement(message);
   }
-  if (!_tryBeginTurnAccounting({ runtime, payload: event.payload, ctx })) {
-    return undefined;
-  }
-  if (!runtime.session.reserveAttempt()) {
-    runtime.isPreparedTurn = false;
-    runtime.accounting.clear();
-    _abortContextSafely(ctx);
-    return undefined;
-  }
-  runtime.isPreparedTurn = true;
+  runtime.lastOrdinaryOutcome = undefined;
   return undefined;
 }
 
@@ -559,31 +785,17 @@ async function _handleAssistantMessageEnd(
     _abortContextSafely(ctx);
     return _buildBlockedMessageReplacement(message);
   }
-  if (message.stopReason === "error" || message.stopReason === "aborted") {
+  if (message.stopReason === "error") {
+    runtime.lastOrdinaryOutcome = "transport-error";
     runtime.session.cancelAttempt();
     return undefined;
   }
-  if (!isLockedModel(ctx.model)) {
-    _latchModelLockFailure({ runtime, ctx, code: "model-lock-drift" });
-    return _buildBlockedMessageReplacement(message);
+  if (message.stopReason === "aborted") {
+    runtime.lastOrdinaryOutcome = "aborted";
+    runtime.session.cancelAttempt();
+    return undefined;
   }
-  const outcome = await _completeSessionVerification(runtime);
-  const isAccepted =
-    outcome !== undefined &&
-    outcome.ok &&
-    runtime.session.isCurrent() &&
-    runtime.session.getFailure() === undefined;
-  if (!isAccepted) {
-    if (runtime.session.isCurrent()) {
-      _abortContextSafely(ctx);
-    }
-    return _buildBlockedMessageReplacement(message);
-  }
-  if (!isLockedModel(ctx.model)) {
-    _latchModelLockFailure({ runtime, ctx, code: "model-lock-drift" });
-    return _buildBlockedMessageReplacement(message);
-  }
-  return undefined;
+  return await _verifyAndCompleteAssistantMessage({ runtime, message, ctx });
 }
 
 /** Runs post-chat checks for assistant messages and clears counts on exit. */
@@ -643,11 +855,23 @@ function _onToolCall(
   return undefined;
 }
 
-/** Releases a dangling attempt reservation if a turn aborted before end. */
+/** Clears pending accounting counts after compaction completes or fails. */
+function _onSessionCompact(runtime: BoundRuntime): void {
+  if (!runtime.session.isCurrent()) {
+    return;
+  }
+  runtime.accounting.clear();
+}
+
+/** Releases dangling reservations and marks failed one-shot runs nonzero. */
 function _onAgentSettled(
-  options: Readonly<{ runtime: BoundRuntime; ctx: ExtensionContext }>,
+  options: Readonly<{
+    runtime: BoundRuntime;
+    event: AgentSettledEvent;
+    ctx: ExtensionContext;
+  }>,
 ): void {
-  const { runtime, ctx } = options;
+  const { runtime, event, ctx } = options;
   if (!runtime.session.isCurrent()) {
     return;
   }
@@ -656,6 +880,18 @@ function _onAgentSettled(
     runtime.isPreparedTurn = false;
     runtime.accounting.clear();
     runtime.session.cancelAttempt();
+  } else {
+    runtime.accounting.clear();
+  }
+  const terminalOutcome = runtime.lastOrdinaryOutcome;
+  runtime.lastOrdinaryOutcome = undefined;
+  if (
+    runtime.session.getFailure() !== undefined ||
+    terminalOutcome === "transport-error" ||
+    terminalOutcome === "aborted" ||
+    event.aborted
+  ) {
+    _markOneShotExitIfNeeded({ runtime, ctx });
   }
 }
 
@@ -679,6 +915,7 @@ function _onFirstFailure(
 ): void {
   const { runtime, failure } = options;
   runtime.isPreparedTurn = false;
+  runtime.lastOrdinaryOutcome = undefined;
   runtime.accounting.clear();
   runtime.reportError({
     command: "magpie",
@@ -714,6 +951,7 @@ function _closeDispatcherSafely(dispatcher: Dispatcher): Promise<void> {
 function _disposeBoundResources(runtime: BoundRuntime): Promise<void> {
   runtime.currentCtx = undefined;
   runtime.isPreparedTurn = false;
+  runtime.lastOrdinaryOutcome = undefined;
   runtime.accounting.clear();
   _runCleanupSafely(runtime.restoreTransport);
   runtime.unsubscribes.splice(0).forEach(_runCleanupSafely);
@@ -756,13 +994,48 @@ function _registerLifecycleHandlers(runtime: BoundRuntime): void {
   });
   _trackUnsubscribe({
     runtime,
+    unsubscribe: pi.on("session_compact", () => {
+      _onSessionCompact(runtime);
+    }),
+  });
+  _trackUnsubscribe({
+    runtime,
+    unsubscribe: pi.on("session_compact_failed", () => {
+      _onSessionCompact(runtime);
+    }),
+  });
+  _trackUnsubscribe({
+    runtime,
     unsubscribe: pi.on("session_shutdown", (_event, ctx) => {
       return _onSessionShutdown({ runtime, ctx });
     }),
   });
 }
 
-/** Registers input, agent, provider, message, and tool guard handlers. */
+/** Registers provider request, response, and stream observation handlers. */
+function _registerProviderHandlers(runtime: BoundRuntime): void {
+  const { pi } = runtime;
+  _trackUnsubscribe({
+    runtime,
+    unsubscribe: pi.on("before_provider_request", (event, ctx) => {
+      return _onBeforeProviderRequest({ runtime, event, ctx });
+    }),
+  });
+  _trackUnsubscribe({
+    runtime,
+    unsubscribe: pi.on("after_provider_response", (event, ctx) => {
+      _onAfterProviderResponse({ runtime, event, ctx });
+    }),
+  });
+  _trackUnsubscribe({
+    runtime,
+    unsubscribe: pi.on("provider_stream_event", (event, ctx) => {
+      _onProviderStreamEvent({ runtime, event, ctx });
+    }),
+  });
+}
+
+/** Registers input, agent, message, settlement, and tool guard handlers. */
 function _registerGuardHandlers(runtime: BoundRuntime): void {
   const { pi } = runtime;
   const onAgentRun = (_event: unknown, ctx: ExtensionContext): void => {
@@ -784,12 +1057,6 @@ function _registerGuardHandlers(runtime: BoundRuntime): void {
   });
   _trackUnsubscribe({
     runtime,
-    unsubscribe: pi.on("before_provider_request", (event, ctx) => {
-      return _onBeforeProviderRequest({ runtime, event, ctx });
-    }),
-  });
-  _trackUnsubscribe({
-    runtime,
     unsubscribe: pi.on("message_end", (event, ctx) => {
       return _onMessageEnd({ runtime, event, ctx });
     }),
@@ -802,8 +1069,8 @@ function _registerGuardHandlers(runtime: BoundRuntime): void {
   });
   _trackUnsubscribe({
     runtime,
-    unsubscribe: pi.on("agent_settled", (_event, ctx) => {
-      _onAgentSettled({ runtime, ctx });
+    unsubscribe: pi.on("agent_settled", (event, ctx) => {
+      _onAgentSettled({ runtime, event, ctx });
     }),
   });
 }
@@ -830,6 +1097,7 @@ function _createBoundRuntime(
     currentCtx: undefined,
     isRestoring: false,
     isPreparedTurn: false,
+    lastOrdinaryOutcome: undefined,
     restoreTransport: _noop,
     unsubscribes: [],
     closeDispatcherPromise: undefined,
@@ -970,6 +1238,7 @@ function _wireBoundRuntime(params: Readonly<WireBoundRuntimeOptions>): void {
   lateRefs.runtime = runtime;
   runtime.restoreTransport = _installBoundTransport(runtime);
   _registerLifecycleHandlers(runtime);
+  _registerProviderHandlers(runtime);
   _registerGuardHandlers(runtime);
 }
 

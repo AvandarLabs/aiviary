@@ -213,15 +213,23 @@ target session without treating cancelled foreign switches as disposal,
 verifies the full prescribed model contract via `isLockedModel()` and
 `restoreMagpieModel()` before independently checking local residency on
 `session_start`, reasserts the lock on `model_select` (aborting mid-generation
-drift and never clearing a latched failure), wraps direct chat attempts with
-`installChatTransport()`, coordinates per-turn reservations and post-chat
-verification across `before_provider_request`, `message_end`, and `tool_call`,
-publishes `magpie-runtime` footer status via `ctx.ui.setStatus()`, emits
-sanitized `Output.error` diagnostics on stderr, sets `process.exitCode = 1` for
-failed `json`/`print` one-shot runs without calling `process.exit()` or
-shutting down blocked `rpc`/`tui` sessions, and blocks generation (`input`,
-`before_agent_start`, `agent_start`, `tool_call`, and chat sends) whenever the
-child is unready or latched. Its explicit extension order is core branding,
+drift and never clearing a latched failure), wraps direct chat attempts with `installChatTransport()`, coordinates
+per-request estimation, stream usage observation, post-chat verification, and
+compaction/settlement cleanup across `before_provider_request`,
+`after_provider_response`, `provider_stream_event`, `message_end`,
+`session_compact`/`session_compact_failed`, `agent_settled`, and `tool_call`,
+rejects unverified or suspect truncated assistant responses in place at
+`message_end` before persistence or tool execution (replacing them with empty
+same-role error content, marking any already-streamed text unreliable, and
+requiring a fresh launch after correction), preserves ordinary transport errors
+and cancellations separately so retries can recover while failing unrecovered
+one-shot runs nonzero at `agent_settled`, publishes `magpie-runtime` footer
+status (including the last verified reconciled input count) via
+`ctx.ui.setStatus()`, emits sanitized `Output.error` diagnostics on stderr,
+sets `process.exitCode = 1` for failed `json`/`print` one-shot runs without
+calling `process.exit()` or shutting down blocked `rpc`/`tui` sessions, and
+blocks generation (`input`, `before_agent_start`, `agent_start`, `tool_call`,
+and chat sends) whenever the child is unready or latched. Its explicit extension order is core branding,
 `extensions/magpieModelLock.ts`, `vendor/read-dir-redirect.ts`,
 `vendor/repetition-loop-abort.ts` (from `alisorcorp/pi-small-model-addons`
 commit `e251d0bb5b650b30b395b61cd8de901533b3944a`), and the resolved

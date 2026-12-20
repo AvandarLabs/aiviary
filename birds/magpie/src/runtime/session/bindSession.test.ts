@@ -785,7 +785,7 @@ describe("bindSession", () => {
     ).toBeUndefined();
     expect(phases).toEqual(["start"]);
 
-    // Turn 1: healthy request -> assistant message_end succeeds.
+    // Turn 1: healthy request and verified stream succeed at message_end.
     expect(
       await ext.emit(
         "before_provider_request",
@@ -799,6 +799,43 @@ describe("bindSession", () => {
         ctxHandle.ctx,
       ),
     ).toBeUndefined();
+    await ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: {
+          choices: [{ index: 0, delta: { content: "OK" } }],
+          usage: null,
+        },
+      },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: {
+          choices: [],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            total_tokens: 105,
+          },
+        },
+      },
+      ctxHandle.ctx,
+    );
     expect(
       await ext.emit(
         "message_end",
@@ -807,6 +844,10 @@ describe("bindSession", () => {
       ),
     ).toBeUndefined();
     expect(phases).toEqual(["start", "complete"]);
+    expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      `ready · ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} · 100/131072 · 22.0 GiB`,
+    );
 
     // Turn 2: ordinary error message releases reservation without latching.
     await ext.emit(
@@ -837,7 +878,7 @@ describe("bindSession", () => {
     expect(owner.getFailure()).toBeUndefined();
     expect(phases).toEqual(["start", "complete"]);
 
-    // Turn 3: post-check failure replaces assistant with empty error.
+    // Turn 3: post-check failure replaces verified assistant with empty error.
     failComplete = true;
     await ext.emit(
       "before_provider_request",
@@ -846,6 +887,29 @@ describe("bindSession", () => {
         payload: {
           model: MAGPIE_MODEL.id,
           messages: [{ role: "user", content: "turn 3" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: {
+          choices: [],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            total_tokens: 105,
+          },
         },
       },
       ctxHandle.ctx,
@@ -1469,5 +1533,924 @@ describe("bindSession", () => {
     expect(globalThis.fetch).toBe(unwrappedFetch);
     expect(unsubscribed).toHaveLength(2);
     expect(fakeDispatcher.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets raw usage on after_provider_response, filters provider_stream_event identity, and reconciles cache splits and threshold boundaries", async () => {
+    const owner = createSessionOwner();
+    const check = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const onOneShotFailure = vi.fn();
+    const ctxHandle = _createFakeContext({ mode: "json" });
+    const ext = _createFakeExtension();
+
+    const handle = _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+        onOneShotFailure,
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+
+    // Build a payload whose exact compact JSON code point count is 40000
+    // so estimateInput(payload) === 10000 exactly.
+    const basePayload = { messages: [{ role: "user", content: "" }] };
+    const baseLength = Array.from(JSON.stringify(basePayload)).length;
+    const exact10kPayload = {
+      messages: [{ role: "user", content: "a".repeat(40_000 - baseLength) }],
+    };
+
+    // Turn 1: stale malformed chunk from a 503 attempt is cleared by
+    // after_provider_response; wrong provider/api/model events are ignored;
+    // intermediate usage: null does not fail; split 5001+1500+500=7001 passes!
+    await ext.emit(
+      "before_provider_request",
+      { type: "before_provider_request", payload: exact10kPayload },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: { usage: { prompt_tokens: "stale-bad-attempt" } },
+      },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      ctxHandle.ctx,
+    );
+    // Ignored foreign provider / api / model events must not pollute observe().
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: "openai",
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: { usage: { prompt_tokens: 1 } },
+      },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: "anthropic-messages",
+        model: MAGPIE_MODEL.id,
+        data: { usage: { prompt_tokens: 1 } },
+      },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: "other-model",
+        data: { usage: { prompt_tokens: 1 } },
+      },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: { choices: [{ delta: { content: "hi" } }], usage: null },
+      },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: {
+          choices: [],
+          usage: {
+            prompt_tokens: 7001,
+            completion_tokens: 4,
+            total_tokens: 7005,
+          },
+        },
+      },
+      ctxHandle.ctx,
+    );
+    const acceptedSplit = await ext.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: _createAssistantMessage({
+          stopReason: "length",
+          usage: {
+            input: 5001,
+            output: 4,
+            cacheRead: 1500,
+            cacheWrite: 500,
+            totalTokens: 7005,
+            cost: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              total: 0,
+            },
+          },
+        }),
+      },
+      ctxHandle.ctx,
+    );
+    expect(acceptedSplit).toBeUndefined();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      `ready · ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} · 7001/131072 · 22.0 GiB`,
+    );
+
+    // Turn 2: fully cached turn (input=0, cacheRead=10000, cacheWrite=0).
+    await ext.emit(
+      "before_provider_request",
+      { type: "before_provider_request", payload: exact10kPayload },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: {
+          choices: [],
+          usage: {
+            prompt_tokens: 10_000,
+            completion_tokens: 2,
+            total_tokens: 10_002,
+          },
+        },
+      },
+      ctxHandle.ctx,
+    );
+    expect(
+      await ext.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: _createAssistantMessage({
+            usage: {
+              input: 0,
+              output: 2,
+              cacheRead: 10_000,
+              cacheWrite: 0,
+              totalTokens: 10_002,
+              cost: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                total: 0,
+              },
+            },
+          }),
+        },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      `ready · ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} · 10000/131072 · 22.0 GiB`,
+    );
+
+    // Turn 3: exact boundary (estimate=10000, reported=7000, shortfall=3000).
+    const secret = "PRIVATE_UNIT_PROMPT_SENTINEL_777";
+    const truncatedPayload = {
+      messages: [
+        {
+          role: "user",
+          content: `${secret}${"b".repeat(40_000 - baseLength - secret.length)}`,
+        },
+      ],
+    };
+    await ext.emit(
+      "before_provider_request",
+      { type: "before_provider_request", payload: truncatedPayload },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: {
+          choices: [],
+          usage: {
+            prompt_tokens: 7000,
+            completion_tokens: 5,
+            total_tokens: 7005,
+          },
+        },
+      },
+      ctxHandle.ctx,
+    );
+    const badToolMessage = _createAssistantMessage({
+      stopReason: "toolUse",
+      content: [
+        { type: "text", text: "Streamed text" },
+        { type: "toolCall", id: "w1", name: "write", arguments: {} },
+      ],
+      usage: {
+        input: 5000,
+        output: 5,
+        cacheRead: 1500,
+        cacheWrite: 500,
+        totalTokens: 7005,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    });
+    const replaced = await ext.emit(
+      "message_end",
+      { type: "message_end", message: badToolMessage },
+      ctxHandle.ctx,
+    );
+
+    expect(replaced).toEqual({
+      message: {
+        ...badToolMessage,
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()?.code).toBe("possible-input-truncation");
+    expect(ctxHandle.abort).toHaveBeenCalled();
+    expect(onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(reportError).toHaveBeenCalledTimes(1);
+    const reported = reportError.mock.calls[0]?.[0] as {
+      command: string;
+      message: string;
+      fix: string;
+    };
+    expect(reported.command).toBe("magpie");
+    expect(reported.message).toContain("possible input truncation");
+    expect(reported.message).toContain("10000");
+    expect(reported.message).toContain("7000");
+    expect(reported.message).toContain("131072");
+    expect(reported.message).toContain("3000");
+    expect(reported.message).not.toContain(secret);
+    expect(reported.fix).toContain("shorter fresh session");
+    expect(check).toHaveBeenCalledTimes(3); // start + 2 accepted completes; NOT called for rejected turn 3!
+    await handle.dispose();
+  });
+
+  it("rejects missing, malformed, and conflicting usage with input unverified diagnostics", async () => {
+    const scenarios = [
+      {
+        label: "missing final usage after null intermediate",
+        frames: [{ choices: [{ delta: { content: "hi" } }], usage: null }],
+        usage: {
+          input: 0,
+          output: 2,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+        },
+      },
+      {
+        label: "malformed raw usage",
+        frames: [{ choices: [], usage: { prompt_tokens: "bad" } }],
+        usage: {
+          input: 100,
+          output: 2,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 102,
+        },
+      },
+      {
+        label: "conflicting raw vs reconstructed usage",
+        frames: [
+          {
+            choices: [],
+            usage: { prompt_tokens: 150, completion_tokens: 2 },
+          },
+        ],
+        usage: {
+          input: 100,
+          output: 2,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 102,
+        },
+      },
+    ];
+
+    await Promise.all(
+      scenarios.map(async ({ frames, usage }) => {
+        const owner = createSessionOwner();
+        const check = vi.fn(async () => {
+          return _healthyReadiness();
+        });
+        const fakeDispatcher = _createFakeDispatcher();
+        const reportError = vi.fn();
+        const ctxHandle = _createFakeContext({ mode: "json" });
+        const ext = _createFakeExtension();
+
+        const handle = _trackHandle(
+          bindSession({
+            pi: ext.pi,
+            owner,
+            check,
+            createDispatcher: () => {
+              return fakeDispatcher.dispatcher;
+            },
+            reportError,
+            onOneShotFailure: vi.fn(),
+          }),
+        );
+
+        await ext.emit(
+          "session_start",
+          { type: "session_start", reason: "startup" },
+          ctxHandle.ctx,
+        );
+        await ext.emit(
+          "before_provider_request",
+          {
+            type: "before_provider_request",
+            payload: {
+              model: MAGPIE_MODEL.id,
+              messages: [{ role: "user", content: "verify usage" }],
+            },
+          },
+          ctxHandle.ctx,
+        );
+        await ext.emit(
+          "after_provider_response",
+          { type: "after_provider_response", status: 200, headers: {} },
+          ctxHandle.ctx,
+        );
+        await frames.reduce(async (chain, data) => {
+          await chain;
+          await ext.emit(
+            "provider_stream_event",
+            {
+              type: "provider_stream_event",
+              provider: MAGPIE_MODEL.provider,
+              api: MAGPIE_MODEL.api,
+              model: MAGPIE_MODEL.id,
+              data,
+            },
+            ctxHandle.ctx,
+          );
+        }, Promise.resolve());
+
+        const originalMessage = _createAssistantMessage({
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "c1", name: "write", arguments: {} },
+          ],
+          usage: {
+            ...usage,
+            cost: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              total: 0,
+            },
+          },
+        });
+        const replaced = await ext.emit(
+          "message_end",
+          { type: "message_end", message: originalMessage },
+          ctxHandle.ctx,
+        );
+
+        expect(replaced).toEqual({
+          message: {
+            ...originalMessage,
+            role: "assistant",
+            content: [],
+            stopReason: "error",
+            errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+          },
+        });
+        expect(owner.getFailure()?.code).toBe("input-unverified");
+        const reported = reportError.mock.calls[0]?.[0] as {
+          message: string;
+          fix: string;
+        };
+        expect(reported.message).toContain("input unverified");
+        expect(reported.message).toContain("131072");
+        expect(check).toHaveBeenCalledTimes(1); // Only start; complete never ran.
+        await handle.dispose();
+      }),
+    );
+  });
+
+  it("tracks ordinary transport errors separately, clears on recovery, marks unrecovered one-shot nonzero at agent_settled, and clears accounting on compaction", async () => {
+    const owner = createSessionOwner();
+    const check = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const onOneShotFailure = vi.fn();
+    const ctxHandle = _createFakeContext({ mode: "json" });
+    const ext = _createFakeExtension();
+
+    const handle = _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+        onOneShotFailure,
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+
+    // 1. Ordinary transport error followed by verified recovery stays exit 0.
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "retry me" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    expect(
+      await ext.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: _createAssistantMessage({
+            stopReason: "error",
+            content: [],
+            errorMessage: "Connection error.",
+          }),
+        },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(onOneShotFailure).not.toHaveBeenCalled();
+
+    // Recovery attempt succeeds:
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "retry me" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: {
+          choices: [],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            total_tokens: 105,
+          },
+        },
+      },
+      ctxHandle.ctx,
+    );
+    expect(
+      await ext.emit(
+        "message_end",
+        { type: "message_end", message: _createAssistantMessage() },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    await ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      ctxHandle.ctx,
+    );
+    expect(onOneShotFailure).not.toHaveBeenCalled();
+    expect(reportError).not.toHaveBeenCalled();
+
+    // 2. Compaction clears any pending accounting counts cleanly.
+    handle.accounting.begin({
+      messages: [{ role: "user", content: "stale before compact" }],
+    });
+    await ext.emit(
+      "session_compact",
+      { type: "session_compact", reason: "manual", willRetry: false },
+      ctxHandle.ctx,
+    );
+    expect(
+      handle.accounting.finish({ input: 10, cacheRead: 0, cacheWrite: 0 }).kind,
+    ).toBe("input unverified");
+
+    // 3. Unrecovered transport error marks one-shot nonzero at agent_settled
+    // without latching the session.
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "fail transport" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    expect(
+      await ext.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: _createAssistantMessage({
+            stopReason: "error",
+            content: [],
+            errorMessage: "socket hang up",
+          }),
+        },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(onOneShotFailure).not.toHaveBeenCalled();
+    await ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      ctxHandle.ctx,
+    );
+    expect(onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(owner.getFailure()).toBeUndefined();
+    expect(reportError).not.toHaveBeenCalled();
+    await handle.dispose();
+  });
+
+  it("checks ownership again after session.complete() renewal before accepting a verified response", async () => {
+    const owner = createSessionOwner();
+    const completeDeferred = _createDeferred<ReadinessResult>();
+    const check = vi.fn(async (request: Readonly<SessionCheckRequest>) => {
+      if (request.phase === "complete") {
+        return await completeDeferred.promise;
+      }
+      return _healthyReadiness();
+    });
+    const firstDispatcher = _createFakeDispatcher();
+    const firstExt = _createFakeExtension();
+    const firstCtx = _createFakeContext({ mode: "rpc" });
+
+    _trackHandle(
+      bindSession({
+        pi: firstExt.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return firstDispatcher.dispatcher;
+        },
+        reportError: vi.fn(),
+      }),
+    );
+
+    await firstExt.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      firstCtx.ctx,
+    );
+    await firstExt.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "turn" }],
+        },
+      },
+      firstCtx.ctx,
+    );
+    await firstExt.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
+      firstCtx.ctx,
+    );
+    await firstExt.emit(
+      "provider_stream_event",
+      {
+        type: "provider_stream_event",
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: MAGPIE_MODEL.id,
+        data: {
+          choices: [],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            total_tokens: 105,
+          },
+        },
+      },
+      firstCtx.ctx,
+    );
+
+    const toolMsg = _createAssistantMessage({
+      stopReason: "toolUse",
+      content: [{ type: "toolCall", id: "t1", name: "write", arguments: {} }],
+    });
+    const messageEndPromise = firstExt.emit(
+      "message_end",
+      { type: "message_end", message: toolMsg },
+      firstCtx.ctx,
+    );
+    await Promise.resolve();
+
+    // Supersede first session while complete() renewal is in flight.
+    const secondDispatcher = _createFakeDispatcher();
+    const secondExt = _createFakeExtension();
+    const secondHandle = _trackHandle(
+      bindSession({
+        pi: secondExt.pi,
+        owner,
+        check: vi.fn(async () => {
+          return _healthyReadiness();
+        }),
+        createDispatcher: () => {
+          return secondDispatcher.dispatcher;
+        },
+        reportError: vi.fn(),
+      }),
+    );
+    completeDeferred.resolve(_healthyReadiness());
+
+    const replaced = await messageEndPromise;
+    expect(replaced).toEqual({
+      message: {
+        ...toolMsg,
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()).toBeUndefined();
+    await secondHandle.dispose();
+  });
+
+  it("distinguishes cancellation from transport failure, preserves existing latches, clears on session_compact_failed, and blocks drifted assistant identity", async () => {
+    const owner = createSessionOwner();
+    const check = vi.fn(async () => {
+      return _healthyReadiness();
+    });
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const onOneShotFailure = vi.fn();
+    const ctxHandle = _createFakeContext({ mode: "rpc" });
+    const ext = _createFakeExtension();
+
+    const handle = _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check,
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+        onOneShotFailure,
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+
+    // Ordinary cancellation preserves aborted message, releases reservation,
+    // does not latch, and never marks RPC one-shot failure.
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "abort me" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    expect(
+      await ext.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: _createAssistantMessage({
+            stopReason: "aborted",
+            content: [],
+            errorMessage: "Request was aborted",
+          }),
+        },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    await ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: true },
+      ctxHandle.ctx,
+    );
+    expect(owner.getFailure()).toBeUndefined();
+    expect(handle.session.getSnapshot().isGenerating).toBe(false);
+    expect(onOneShotFailure).not.toHaveBeenCalled();
+
+    // Failed compaction clears any pending accounting counts.
+    handle.accounting.begin({
+      messages: [{ role: "user", content: "before failed compact" }],
+    });
+    await ext.emit(
+      "session_compact_failed",
+      {
+        type: "session_compact_failed",
+        reason: "manual",
+        aborted: false,
+        willRetry: false,
+        fromExtension: false,
+      },
+      ctxHandle.ctx,
+    );
+    expect(
+      handle.accounting.finish({ input: 10, cacheRead: 0, cacheWrite: 0 }).kind,
+    ).toBe("input unverified");
+
+    // Drifted assistant message identity latches even when ctx.model is locked.
+    await ext.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "drift msg" }],
+        },
+      },
+      ctxHandle.ctx,
+    );
+    const driftedAssistant = _createAssistantMessage({
+      provider: "openai",
+      model: "gpt-4o",
+    });
+    expect(
+      await ext.emit(
+        "message_end",
+        { type: "message_end", message: driftedAssistant },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({
+      message: {
+        ...driftedAssistant,
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()?.code).toBe("model-lock-drift");
+
+    // Subsequent ordinary error/aborted never erases an existing runtime latch.
+    const lateError = _createAssistantMessage({
+      stopReason: "error",
+      content: [],
+      errorMessage: "late network error",
+    });
+    expect(
+      await ext.emit(
+        "message_end",
+        { type: "message_end", message: lateError },
+        ctxHandle.ctx,
+      ),
+    ).toEqual({
+      message: {
+        ...lateError,
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()?.code).toBe("model-lock-drift");
+    await handle.dispose();
+  });
+
+  it("handles unexpected before_provider_request failures locally by latching and aborting without throwing", async () => {
+    const owner = createSessionOwner();
+    const fakeDispatcher = _createFakeDispatcher();
+    const reportError = vi.fn();
+    const ext = _createFakeExtension();
+    const ctxHandle = _createFakeContext({ mode: "json" });
+    const onOneShotFailure = vi.fn();
+
+    const handle = _trackHandle(
+      bindSession({
+        pi: ext.pi,
+        owner,
+        check: vi.fn(async () => {
+          return _healthyReadiness();
+        }),
+        createDispatcher: () => {
+          return fakeDispatcher.dispatcher;
+        },
+        reportError,
+        onOneShotFailure,
+      }),
+    );
+
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+
+    const throwingCtx = {
+      ...ctxHandle.ctx,
+      get model() {
+        throw new Error("corrupt model getter");
+      },
+    };
+    await expect(
+      ext.emit(
+        "before_provider_request",
+        {
+          type: "before_provider_request",
+          payload: {
+            model: MAGPIE_MODEL.id,
+            messages: [{ role: "user", content: "hi" }],
+          },
+        },
+        throwingCtx,
+      ),
+    ).resolves.toBeUndefined();
+
+    expect(owner.getFailure()?.code).toBe("before-provider-request-error");
+    expect(ctxHandle.abort).toHaveBeenCalled();
+    expect(reportError).toHaveBeenCalledTimes(1);
+    expect(onOneShotFailure).toHaveBeenCalledTimes(1);
+    await handle.dispose();
   });
 });

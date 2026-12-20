@@ -93,7 +93,8 @@ helpers shared by Magpie's model and runtime checks:
   `birds/magpie/extensions/magpieModelLock.ts`), and physical provider chat
   send enforcement lives under `birds/magpie/src/runtime/chatTransport/`.
   Assistant usage-verdict reconciliation inside the bound `message_end`
-  handler and live host calibration remain for Tasks 9 and 10.
+  handler is wired and verified against the real pinned CLI; live host
+  calibration and release evidence remain for Task 10.
 
 ## Bounded Direct Ollama Observation Adapter
 
@@ -610,17 +611,67 @@ together with `isLockedModel()` and `restoreMagpieModel()` in
 - **Gate-first startup and per-turn hooks:** Every new session starts blocked.
   On `session_start`, Magpie binds the active context, publishes `"blocked"`,
   restores the locked model, and independently verifies the local resident via
-  `session.start()` before opening `input`. `before_provider_request` begins
-  per-request accounting and reserves the turn (`session.reserveAttempt()`),
-  `installChatTransport()` enforces physical send rules and retries, assistant
-  `message_end` runs `session.complete()` on completed responses (or
-  `session.cancelAttempt()` on ordinary `error`/`aborted`) and clears counts in
-  `finally` (replacing failed post-checks with empty same-role error content
-  and a stable non-retryable message), `agent_settled` cleans up dangling
-  reservations if a run aborts before `message_end`, and `tool_call` acts as a
-  last-resort `{ block: true, reason }` gate. Task 9 extends this same
-  `message_end` handler with the input-integrity usage verdict without doubling
-  lifecycle checks.
+  `session.start()` before opening `input`. `before_provider_request` validates
+  lock and session state, begins per-request accounting
+  (`accounting.begin(event.payload)`), reserves the turn
+  (`session.reserveAttempt()`), returns `undefined` to preserve the payload,
+  and latches/aborts locally on any failure without throwing.
+  `installChatTransport()` enforces physical send rules and retries.
+  `after_provider_response` resets per-attempt raw stream state
+  (`accounting.resetAttempt()`) before raw chunks arrive so retries never carry
+  stale counts, and `provider_stream_event` verifies `event.provider`,
+  `event.api`, and `event.model` against `MAGPIE_MODEL` before passing
+  `event.data` to `accounting.observe()` (ignoring intermediate `usage: null`
+  frames without confusing them with a missing final usage frame).
+- **Pre-tool assistant verification, streaming caveat, and restart remedy:**
+  At assistant `message_end` (ignoring non-assistant roles), an already-latched
+  runtime failure is never erased and always aborts and replaces the response.
+  For a completed assistant turn (including `stop`, `toolUse`, and `length`
+  stops), Magpie verifies `ctx.model` and the message's `provider`/`api`/`model`,
+  reconciles `accounting.finish(message.usage)` against `raw` and
+  `input + cacheRead + cacheWrite`, rejects any `"input unverified"` or
+  `"possible input truncation"` verdict (`shortfall >= max(2048, ceil(0.30 *
+estimate))`) before `session.complete()`, and requires a verified
+  `session.complete({ verifiedInput })` (rechecking ownership and model lock
+  after renewal) before accepting the message and updating the footer with the
+  reconciled input count. On any integrity or post-check failure, Magpie
+  synchronously latches the process owner, aborts the active run, emits
+  sanitized `Output.error` diagnostics naming the verdict, known counts
+  (`estimate`, `raw`, `reconstructed`, `active window`, `shortfall`,
+  `threshold`), and never printing prompt contents, and returns a same-role
+  replacement (`role: "assistant"`, `content: []`, `stopReason: "error"`,
+  non-retryable `errorMessage: "Magpie blocked this unreliable response.
+Relaunch after correction."`). Pinned pi applies that replacement in place
+  before session persistence and tool execution (never relying on `turn_end`,
+  hook throws, or UI warnings alone), while `tool_call` keeps an independent
+  last-resort `{ block: true, reason }` gate and queued steering/follow-up
+  continuations, fresh prompts, model reselection, forks, switches, and reloads
+  all remain blocked for the lifetime of the child process. Because streaming
+  tokens may already have rendered before `message_end` in JSON, RPC, or TUI
+  output, both the replaced message and stderr diagnostic mark any streamed
+  text unreliable and direct the person to check server usage reporting and
+  active context (`ollama ps` and `ollama show inkling-2-mini-128k`), discard
+  already-streamed text, and relaunch Magpie with a shorter fresh session.
+- **Ordinary errors, cancellations, compaction, and settlement:** Ordinary
+  unlatched `stopReason: "error"` (transport failure) and `"aborted"`
+  (cancellation) assistant messages release the attempt reservation via
+  `session.cancelAttempt()`, preserve the original message without latching,
+  and record the terminal outcome separately from the process latch so retries
+  and interactive sessions can recover. A subsequent verified accepted turn
+  clears the recorded outcome; `agent_settled` releases any dangling
+  reservation, clears accounting, and marks unrecovered failed one-shot runs
+  nonzero (`json` and `print` modes only) while preserving exit `0` for
+  successful recoveries. Pending counts are cleared on every `message_end`
+  path (`finally`), `session_compact`, `session_compact_failed`,
+  `agent_settled`, retry replacement, and teardown, so post-compaction turns
+  always compute fresh estimates. Real-CLI end-to-end tests in
+  `birds/magpie/src/runtime/__tests__/cliIntegrity.test.ts` prove positive
+  control writes, blocked `write` tool calls leaving `marker.txt` absent across
+  truncation, missing/malformed/conflicting usage, and failed post-chat PS,
+  fully cached and `5001/1500/500 = 7001` cache splits, 503 and mid-stream drop
+  recoveries, nonzero unrecovered JSON transport failures, multi-turn `read`
+  and `write` runs, and RPC abort, compaction, queued steer/follow-up, and
+  post-latch persistence checks.
 - **Session switches and replacement teardown:** `session_before_switch`
   preserves `assertBirdSession()` confinement (including `PI_PACKAGE_DIR`
   `configDir` collision checks and the `reason === "new"` exception); a
