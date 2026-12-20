@@ -156,10 +156,12 @@ function _failureResult(
   };
 }
 
-/** Builds a JSON HTTP `Response` for fake Ollama transport tests. */
-function _jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
+/** Creates a JSON HTTP `Response` for fake Ollama transport tests. */
+function _createJsonResponse(
+  options: Readonly<{ payload: unknown; status?: number }>,
+): Response {
+  return new Response(JSON.stringify(options.payload), {
+    status: options.status ?? 200,
     headers: { "content-type": "application/json" },
   });
 }
@@ -194,7 +196,9 @@ function _buildPsPayloadFromState(
 /** Handles `POST /api/generate` against mutable fake Ollama server state. */
 function _handleFakeGenerate(state: FakeOllamaServerState): Promise<Response> {
   if (state.failAcquire) {
-    return Promise.resolve(_jsonResponse({ error: "load failed" }, 500));
+    return Promise.resolve(
+      _createJsonResponse({ payload: { error: "load failed" }, status: 500 }),
+    );
   }
   if (state.deferAcquire) {
     const deferred = _createDeferred<Response>();
@@ -204,11 +208,11 @@ function _handleFakeGenerate(state: FakeOllamaServerState): Promise<Response> {
   }
   state.expiresAtMs = Date.now() + 600_000;
   return Promise.resolve(
-    _jsonResponse(
-      createSyntheticAcquirePayload({
+    _createJsonResponse({
+      payload: createSyntheticAcquirePayload({
         created_at: new Date(Date.now()).toISOString(),
       }),
-    ),
+    }),
   );
 }
 
@@ -238,15 +242,15 @@ function _createFakeOllamaTransport(
     const body = typeof init?.body === "string" ? init.body : undefined;
     requests.push({ method, path: url.pathname, body });
     if (url.pathname === "/api/tags") {
-      return _jsonResponse(createObservedTagsPayload());
+      return _createJsonResponse({ payload: createObservedTagsPayload() });
     }
     if (url.pathname === "/api/show") {
-      return _jsonResponse(createObservedShowPayload());
+      return _createJsonResponse({ payload: createObservedShowPayload() });
     }
     if (url.pathname === "/api/ps") {
       return state.failPs
-        ? _jsonResponse({ error: "ps failed" }, 500)
-        : _jsonResponse(_buildPsPayloadFromState(state));
+        ? _createJsonResponse({ payload: { error: "ps failed" }, status: 500 })
+        : _createJsonResponse({ payload: _buildPsPayloadFromState(state) });
     }
     if (url.pathname === "/api/generate") {
       return await _handleFakeGenerate(state);
@@ -301,10 +305,12 @@ function _createSpyClock(): {
 }
 
 /** Wraps a deferred promise so `signal` rejects it immediately when aborted. */
-function _awaitDeferredWithAbort(options: {
-  deferred: Readonly<Deferred<ReadinessResult>>;
-  signal: AbortSignal;
-}): Promise<ReadinessResult> {
+function _awaitDeferredWithAbort(
+  options: Readonly<{
+    deferred: Readonly<Deferred<ReadinessResult>>;
+    signal: AbortSignal;
+  }>,
+): Promise<ReadinessResult> {
   return new Promise<ReadinessResult>((resolve, reject) => {
     const onAbort = (): void => {
       reject(options.signal.reason);
@@ -744,11 +750,11 @@ describe("createSession", () => {
 
     transport.state.expiresAtMs = Date.now() + 600_000;
     transport.state.pendingAcquire?.resolve(
-      _jsonResponse(
-        createSyntheticAcquirePayload({
+      _createJsonResponse({
+        payload: createSyntheticAcquirePayload({
           created_at: new Date(Date.now()).toISOString(),
         }),
-      ),
+      }),
     );
     const completed = await completing;
     expect(completed.ok).toBe(true);
@@ -1829,5 +1835,62 @@ describe("createSession", () => {
       "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
     );
     await replacement?.dispose();
+  });
+
+  it("keeps Turn 2 reserveAttempt intact when an aborted complete unwinds behind a retried complete", async () => {
+    const owner = createSessionOwner();
+    const complete1Deferred = _createDeferred<ReadinessResult>();
+    const complete2Deferred = _createDeferred<ReadinessResult>();
+    const phases: ChildReadinessPhase[] = [];
+    let completeCalls = 0;
+
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        phases.push(request.phase);
+        if (request.phase === "complete") {
+          completeCalls += 1;
+          return completeCalls === 1
+            ? complete1Deferred.promise
+            : complete2Deferred.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    await session.start();
+    await session.beforeAttempt();
+
+    // 1. Start complete #1 and abort it while its check is still unwinding.
+    const abort1 = new AbortController();
+    const abortErr1 = new Error("aborted complete #1");
+    const complete1 = session.complete({ signal: abort1.signal });
+    abort1.abort(abortErr1);
+    await expect(complete1).rejects.toBe(abortErr1);
+
+    // 2. Retry complete #2 for the same generation while #1 unwinds.
+    const complete2 = session.complete({ verifiedInput: 4096 });
+    complete1Deferred.reject(abortErr1);
+    await _flushMicrotasks();
+    expect(completeCalls).toBe(2);
+
+    // 3. Turn 2 reserves while retried complete #2 is still in flight.
+    expect(session.reserveAttempt()).toBe(true);
+
+    // 4. Retried complete #2 finishes; Turn 2 must stay reserved with 0 timers.
+    complete2Deferred.resolve(_healthyResult());
+    expect((await complete2).ok).toBe(true);
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(360_000);
+    expect(
+      phases.filter((phase) => {
+        return phase === "idle";
+      }),
+    ).toHaveLength(0);
+
+    await session.dispose();
   });
 });

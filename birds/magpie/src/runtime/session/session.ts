@@ -86,7 +86,9 @@ export type SessionOwner = {
     failure: SessionFailure;
   };
   /** Claims ownership for a new session, silently cleaning up any prior. */
-  claim: (options: { identity: object; onSuperseded: () => void }) => void;
+  claim: (
+    options: Readonly<{ identity: object; onSuperseded: () => void }>,
+  ) => void;
   /** Releases ownership only when `identity` is still current. */
   release: (identity: object) => boolean;
 };
@@ -150,6 +152,11 @@ export type ChildSession = {
   dispose: () => Promise<void>;
 };
 
+type CompletingCall = {
+  callToken: object;
+  generationToken: object | undefined;
+};
+
 type SessionRuntime = {
   identity: object;
   owner: SessionOwner;
@@ -164,7 +171,7 @@ type SessionRuntime = {
   lastResident: VerifiedResidentSnapshot | undefined;
   lastVerifiedInput: number | undefined;
   generationToken: object | undefined;
-  completingGenerationToken: object | undefined;
+  completingCall: CompletingCall | undefined;
   pendingAttempts: Set<object>;
   isReadyState: boolean;
   isDisposed: boolean;
@@ -191,21 +198,34 @@ type ExecutePhaseCheckOptions = {
   onSuccess: (resident: VerifiedResidentSnapshot) => void;
 };
 
-type RaceWithSignalOptions = {
+type CheckRejectionOptions = {
   runtime: SessionRuntime;
-  queuedPromise: Promise<SessionCheckOutcome>;
+  phase: ChildReadinessPhase;
+  callerSignal: AbortSignal | undefined;
+  error: unknown;
+};
+
+type AbortedOutcomeOptions = {
+  runtime: Readonly<SessionRuntime>;
   callerSignal: AbortSignal | undefined;
   combinedSignal: AbortSignal;
   onEarlyAbort: () => void;
 };
 
-type AbortResolutionOptions = {
-  runtime: Readonly<SessionRuntime>;
-  callerSignal: AbortSignal | undefined;
-  combinedSignal: AbortSignal;
-  onEarlyAbort: () => void;
+type RaceWithSignalOptions = AbortedOutcomeOptions & {
+  queuedPromise: Promise<SessionCheckOutcome>;
+};
+
+type AbortResolutionOptions = AbortedOutcomeOptions & {
   resolve: (outcome: SessionCheckOutcome) => void;
   reject: (reason?: unknown) => void;
+};
+
+type ApplyCompletedAttemptOptions = {
+  runtime: SessionRuntime;
+  resident: VerifiedResidentSnapshot;
+  verifiedInput: number | undefined;
+  completingToken: object | undefined;
 };
 
 type PreGateResult =
@@ -285,10 +305,9 @@ function _readinessFailureToSessionFailure(
 }
 
 /** Builds a sanitized failure for an unexpected check exception. */
-function _createUnexpectedCheckFailure(options: {
-  phase: ChildReadinessPhase;
-  cause: unknown;
-}): SessionFailure {
+function _createUnexpectedCheckFailure(
+  options: Readonly<{ phase: ChildReadinessPhase; cause: unknown }>,
+): SessionFailure {
   return {
     available: false,
     code: "session-check-error",
@@ -299,10 +318,12 @@ function _createUnexpectedCheckFailure(options: {
 }
 
 /** Combines the session abort signal with an optional caller abort signal. */
-function _combineSignals(options: {
-  sessionSignal: AbortSignal;
-  callerSignal: AbortSignal | undefined;
-}): AbortSignal {
+function _combineSignals(
+  options: Readonly<{
+    sessionSignal: AbortSignal;
+    callerSignal: AbortSignal | undefined;
+  }>,
+): AbortSignal {
   if (options.callerSignal === undefined) {
     return options.sessionSignal;
   }
@@ -398,9 +419,12 @@ function _syncIdleTimer(runtime: SessionRuntime): void {
 
 /** Synchronously latches a failure if `runtime` is still current and alive. */
 function _latchFailure(
-  runtime: SessionRuntime,
-  failure: Readonly<SessionFailure>,
+  options: Readonly<{
+    runtime: SessionRuntime;
+    failure: Readonly<SessionFailure>;
+  }>,
 ): SessionFailure | undefined {
+  const { runtime, failure } = options;
   if (!_isCurrentAlive(runtime)) {
     return runtime.owner.getFailure();
   }
@@ -411,7 +435,7 @@ function _latchFailure(
   }
   runtime.isReadyState = false;
   runtime.generationToken = undefined;
-  runtime.completingGenerationToken = undefined;
+  runtime.completingCall = undefined;
   runtime.pendingAttempts.clear();
   runtime.lastResident = undefined;
   runtime.lastVerifiedInput = undefined;
@@ -437,11 +461,14 @@ function _runDisposeHookOnce(runtime: SessionRuntime): Promise<void> {
 }
 
 /** Clears local runtime state and aborts pending work during teardown. */
-function _teardownLocalState(runtime: SessionRuntime, reason: string): void {
+function _teardownLocalState(
+  options: Readonly<{ runtime: SessionRuntime; reason: string }>,
+): void {
+  const { runtime, reason } = options;
   runtime.isDisposed = true;
   runtime.isReadyState = false;
   runtime.generationToken = undefined;
-  runtime.completingGenerationToken = undefined;
+  runtime.completingCall = undefined;
   runtime.pendingAttempts.clear();
   runtime.lastResident = undefined;
   runtime.lastVerifiedInput = undefined;
@@ -471,7 +498,10 @@ async function _runIdleHeartbeatCheck(runtime: SessionRuntime): Promise<void> {
       return;
     }
     if (!result.ok) {
-      _latchFailure(runtime, _readinessFailureToSessionFailure(result));
+      _latchFailure({
+        runtime,
+        failure: _readinessFailureToSessionFailure(result),
+      });
       return;
     }
     runtime.lastResident = result.value;
@@ -482,10 +512,10 @@ async function _runIdleHeartbeatCheck(runtime: SessionRuntime): Promise<void> {
       !runtime.controller.signal.aborted &&
       runtime.owner.getFailure() === undefined
     ) {
-      _latchFailure(
+      _latchFailure({
         runtime,
-        _createUnexpectedCheckFailure({ phase: "idle", cause: error }),
-      );
+        failure: _createUnexpectedCheckFailure({ phase: "idle", cause: error }),
+      });
     }
   }
 }
@@ -496,25 +526,26 @@ function _onIdleTimerFired(runtime: SessionRuntime): void {
   if (!_canRunIdleHeartbeat(runtime)) {
     return;
   }
-  const runIdle = async (): Promise<void> => {
-    try {
-      await _runIdleHeartbeatCheck(runtime);
-    } finally {
-      runtime.pendingOperations -= 1;
-      _syncIdleTimer(runtime);
-    }
-  };
-  const wasIdle = runtime.pendingOperations === 0;
-  runtime.pendingOperations += 1;
-  const idleTask = wasIdle ? runIdle() : runtime.tail.then(runIdle);
-  runtime.tail = idleTask.then(_noop, _noop);
+  void _scheduleOnTail({
+    runtime,
+    task: async () => {
+      try {
+        await _runIdleHeartbeatCheck(runtime);
+      } finally {
+        runtime.pendingOperations -= 1;
+        _syncIdleTimer(runtime);
+      }
+    },
+  });
 }
 
 /** Checks ownership, caller abort, and latch before or after an await. */
-function _checkOperationGate(options: {
-  runtime: Readonly<SessionRuntime>;
-  callerSignal: AbortSignal | undefined;
-}): { kind: "ok" } | { kind: "latched"; failure: SessionFailure } {
+function _checkOperationGate(
+  options: Readonly<{
+    runtime: Readonly<SessionRuntime>;
+    callerSignal: AbortSignal | undefined;
+  }>,
+): { kind: "ok" } | { kind: "latched"; failure: SessionFailure } {
   if (options.callerSignal?.aborted) {
     throw _toAbortError(options.callerSignal.reason);
   }
@@ -532,10 +563,12 @@ function _checkOperationGate(options: {
 }
 
 /** Evaluates pre-entry abort, ownership, and latch without throwing sync. */
-function _tryPreGate(options: {
-  runtime: Readonly<SessionRuntime>;
-  callerSignal: AbortSignal | undefined;
-}): PreGateResult {
+function _tryPreGate(
+  options: Readonly<{
+    runtime: Readonly<SessionRuntime>;
+    callerSignal: AbortSignal | undefined;
+  }>,
+): PreGateResult {
   try {
     return _checkOperationGate(options);
   } catch (error: unknown) {
@@ -544,12 +577,9 @@ function _tryPreGate(options: {
 }
 
 /** Handles a thrown exception from `runtime.check`, latching if current. */
-function _handleCheckRejection(options: {
-  runtime: SessionRuntime;
-  phase: ChildReadinessPhase;
-  callerSignal: AbortSignal | undefined;
-  error: unknown;
-}): SessionCheckOutcome {
+function _handleCheckRejection(
+  options: Readonly<CheckRejectionOptions>,
+): SessionCheckOutcome {
   if (options.callerSignal?.aborted) {
     throw _toAbortError(options.callerSignal.reason);
   }
@@ -563,13 +593,13 @@ function _handleCheckRejection(options: {
   if (options.runtime.controller.signal.aborted) {
     throw _toAbortError(options.runtime.controller.signal.reason);
   }
-  _latchFailure(
-    options.runtime,
-    _createUnexpectedCheckFailure({
+  _latchFailure({
+    runtime: options.runtime,
+    failure: _createUnexpectedCheckFailure({
       phase: options.phase,
       cause: options.error,
     }),
-  );
+  });
   throw options.error;
 }
 
@@ -599,7 +629,8 @@ async function _executePhaseCheck(
       const failure = _readinessFailureToSessionFailure(result);
       return {
         ok: false,
-        failure: _latchFailure(options.runtime, failure) ?? failure,
+        failure:
+          _latchFailure({ runtime: options.runtime, failure }) ?? failure,
       };
     }
     options.onSuccess(result.value);
@@ -635,12 +666,9 @@ function _settleFromAbort(options: Readonly<AbortResolutionOptions>): void {
 }
 
 /** Immediately settles a Promise from an already-aborted combined signal. */
-function _createAbortedOutcomePromise(options: {
-  runtime: Readonly<SessionRuntime>;
-  callerSignal: AbortSignal | undefined;
-  combinedSignal: AbortSignal;
-  onEarlyAbort: () => void;
-}): Promise<SessionCheckOutcome> {
+function _createAbortedOutcomePromise(
+  options: Readonly<AbortedOutcomeOptions>,
+): Promise<SessionCheckOutcome> {
   return new Promise<SessionCheckOutcome>((resolve, reject) => {
     _settleFromAbort({ ...options, resolve, reject });
   });
@@ -659,7 +687,7 @@ function _raceQueuedWithSignal(options: Readonly<RaceWithSignalOptions>): {
   }
   let settled = false;
   let detachAbort: () => void = _noop;
-  const finish = (apply: () => void): void => {
+  const finish = (apply: () => void) => {
     if (!settled) {
       settled = true;
       detachAbort();
@@ -667,7 +695,7 @@ function _raceQueuedWithSignal(options: Readonly<RaceWithSignalOptions>): {
     }
   };
   const promise = new Promise<SessionCheckOutcome>((resolve, reject) => {
-    const onAbort = (): void => {
+    const onAbort = () => {
       finish(() => {
         _settleFromAbort({ ...options, resolve, reject });
       });
@@ -694,14 +722,27 @@ function _raceQueuedWithSignal(options: Readonly<RaceWithSignalOptions>): {
 
 /** Appends a task to the serialized promise tail, starting now if idle. */
 function _scheduleOnTail<TResult>(
-  runtime: SessionRuntime,
-  task: () => Promise<TResult>,
+  options: Readonly<{ runtime: SessionRuntime; task: () => Promise<TResult> }>,
 ): Promise<TResult> {
+  const { runtime, task } = options;
   const wasIdle = runtime.pendingOperations === 0;
   runtime.pendingOperations += 1;
   const queuedPromise = wasIdle ? task() : runtime.tail.then(task);
   runtime.tail = queuedPromise.then(_noop, _noop);
   return queuedPromise;
+}
+
+/** Runs one queued phase check and releases tail bookkeeping in `finally`. */
+async function _runSerializedTask(
+  options: Readonly<ExecutePhaseCheckOptions & { onFinally: () => void }>,
+): Promise<SessionCheckOutcome> {
+  try {
+    return await _executePhaseCheck(options);
+  } finally {
+    options.onFinally();
+    options.runtime.pendingOperations -= 1;
+    _syncIdleTimer(options.runtime);
+  }
 }
 
 /** Enqueues a caller-driven verification operation on the serialized tail. */
@@ -713,7 +754,7 @@ function _enqueueSerializedOperation(
     sessionSignal: runtime.controller.signal,
     callerSignal,
   });
-  const abortOptions = {
+  const abortOptions: AbortedOutcomeOptions = {
     runtime,
     callerSignal,
     combinedSignal,
@@ -724,24 +765,18 @@ function _enqueueSerializedOperation(
   }
   let raceStopped = false;
   let detachRace: () => void = _noop;
-  const queuedPromise = _scheduleOnTail(runtime, async () => {
-    try {
-      return await _executePhaseCheck({
-        runtime,
-        phase: options.phase,
-        callerSignal,
+  const queuedPromise = _scheduleOnTail({
+    runtime,
+    task: () => {
+      return _runSerializedTask({
+        ...options,
         combinedSignal,
         stopRacing: () => {
           raceStopped = true;
           detachRace();
         },
-        onSuccess: options.onSuccess,
       });
-    } finally {
-      options.onFinally();
-      runtime.pendingOperations -= 1;
-      _syncIdleTimer(runtime);
-    }
+    },
   });
   if (raceStopped) {
     return queuedPromise;
@@ -785,9 +820,12 @@ function _acquireWaiter(runtime: SessionRuntime): {
 
 /** Runs child-only `start` verification and arms the idle timer on success. */
 function _runStart(
-  runtime: SessionRuntime,
-  signal: AbortSignal | undefined,
+  options: Readonly<{
+    runtime: SessionRuntime;
+    signal: AbortSignal | undefined;
+  }>,
 ): Promise<SessionCheckOutcome> {
+  const { runtime, signal } = options;
   const preGate = _tryPreGate({ runtime, callerSignal: signal });
   if (preGate.kind === "rejected") {
     return Promise.reject(preGate.error);
@@ -825,16 +863,18 @@ function _needsFreshGenerationToken(
 ): boolean {
   return (
     runtime.generationToken === undefined ||
-    (runtime.completingGenerationToken !== undefined &&
-      runtime.generationToken === runtime.completingGenerationToken)
+    (runtime.completingCall !== undefined &&
+      runtime.completingCall.generationToken === runtime.generationToken)
   );
 }
 
 /** Returns an early settled Promise when a non-start call is pre-blocked. */
-function _resolveReadyPreGate(options: {
-  runtime: Readonly<SessionRuntime>;
-  callerSignal: AbortSignal | undefined;
-}): Promise<SessionCheckOutcome> | undefined {
+function _resolveReadyPreGate(
+  options: Readonly<{
+    runtime: Readonly<SessionRuntime>;
+    callerSignal: AbortSignal | undefined;
+  }>,
+): Promise<SessionCheckOutcome> | undefined {
   const preGate = _tryPreGate(options);
   if (preGate.kind === "rejected") {
     return Promise.reject(preGate.error);
@@ -853,9 +893,12 @@ function _resolveReadyPreGate(options: {
 
 /** Reserves generation synchronously, awaits prior work, and checks request. */
 function _runBeforeAttempt(
-  runtime: SessionRuntime,
-  signal: AbortSignal | undefined,
+  options: Readonly<{
+    runtime: SessionRuntime;
+    signal: AbortSignal | undefined;
+  }>,
 ): Promise<SessionCheckOutcome> {
+  const { runtime, signal } = options;
   const blocked = _resolveReadyPreGate({ runtime, callerSignal: signal });
   if (blocked !== undefined) {
     return blocked;
@@ -890,12 +933,9 @@ function _runBeforeAttempt(
 }
 
 /** Commits verified resident, accepted input count, and reservation release. */
-function _applyCompletedAttempt(options: {
-  runtime: SessionRuntime;
-  resident: VerifiedResidentSnapshot;
-  verifiedInput: number | undefined;
-  completingToken: object | undefined;
-}): void {
+function _applyCompletedAttempt(
+  options: Readonly<ApplyCompletedAttemptOptions>,
+): void {
   const { runtime, resident, verifiedInput, completingToken } = options;
   runtime.lastResident = resident;
   if (
@@ -913,23 +953,32 @@ function _applyCompletedAttempt(options: {
 
 /** Runs mandatory post-chat check/renewal and accepts verified input. */
 function _runComplete(
-  runtime: SessionRuntime,
-  options: Readonly<CompleteAttemptOptions> | undefined,
+  options: Readonly<{
+    runtime: SessionRuntime;
+    completeOptions: Readonly<CompleteAttemptOptions> | undefined;
+  }>,
 ): Promise<SessionCheckOutcome> {
-  const callerSignal = options?.signal;
+  const { runtime, completeOptions } = options;
+  const callerSignal = completeOptions?.signal;
   const blocked = _resolveReadyPreGate({ runtime, callerSignal });
   if (blocked !== undefined) {
     return blocked;
   }
+  const callToken = {};
   const completingToken = runtime.generationToken;
-  runtime.completingGenerationToken = completingToken;
-  const verifiedInput = options?.verifiedInput;
+  runtime.completingCall = { callToken, generationToken: completingToken };
+  const clearCompletingCall = () => {
+    if (runtime.completingCall?.callToken === callToken) {
+      runtime.completingCall = undefined;
+    }
+  };
+  const verifiedInput = completeOptions?.verifiedInput;
   _clearIdleTimer(runtime);
   return _enqueueSerializedOperation({
     runtime,
     phase: "complete",
     callerSignal,
-    onEarlyAbort: _noop,
+    onEarlyAbort: clearCompletingCall,
     onSuccess: (resident) => {
       _applyCompletedAttempt({
         runtime,
@@ -938,11 +987,7 @@ function _runComplete(
         completingToken,
       });
     },
-    onFinally: () => {
-      if (runtime.completingGenerationToken === completingToken) {
-        runtime.completingGenerationToken = undefined;
-      }
-    },
+    onFinally: clearCompletingCall,
   });
 }
 
@@ -965,7 +1010,7 @@ function _cancelAttempt(runtime: SessionRuntime): void {
   }
   const hadReservation = runtime.generationToken !== undefined;
   runtime.generationToken = undefined;
-  runtime.completingGenerationToken = undefined;
+  runtime.completingCall = undefined;
   if (hadReservation && runtime.owner.getFailure() === undefined) {
     _publishCurrentStatus(runtime);
   }
@@ -975,7 +1020,7 @@ function _cancelAttempt(runtime: SessionRuntime): void {
 /** Disposes `runtime`, releasing ownership before aborting and clearing UI. */
 function _disposeRuntime(runtime: SessionRuntime): Promise<void> {
   const wasCurrent = runtime.owner.release(runtime.identity);
-  _teardownLocalState(runtime, "Magpie session disposed.");
+  _teardownLocalState({ runtime, reason: "Magpie session disposed." });
   if (wasCurrent && runtime.owner.getCurrent() === undefined) {
     runtime.publish(undefined);
   }
@@ -1072,8 +1117,8 @@ export function createReadinessCheck(
   };
 }
 
-/** Builds a mutable point-in-time state snapshot for `session.getSnapshot`. */
-function _buildStateSnapshot(
+/** Creates a mutable point-in-time state snapshot for `session.getSnapshot`. */
+function _createStateSnapshot(
   runtime: Readonly<SessionRuntime>,
 ): SessionStateSnapshot {
   const failure = runtime.owner.getFailure();
@@ -1121,7 +1166,7 @@ function _createSessionQueries(
       return runtime.owner.getFailure();
     },
     getSnapshot: () => {
-      return _buildStateSnapshot(runtime);
+      return _createStateSnapshot(runtime);
     },
     getStatus: () => {
       return _formatCurrentStatus(runtime);
@@ -1134,22 +1179,22 @@ function _createSessionFacade(runtime: SessionRuntime): ChildSession {
   return {
     ..._createSessionQueries(runtime),
     start: (signal) => {
-      return _runStart(runtime, signal);
+      return _runStart({ runtime, signal });
     },
     reserveAttempt: () => {
       return _reserveAttempt(runtime);
     },
     beforeAttempt: (signal) => {
-      return _runBeforeAttempt(runtime, signal);
+      return _runBeforeAttempt({ runtime, signal });
     },
-    complete: (options) => {
-      return _runComplete(runtime, options);
+    complete: (completeOptions) => {
+      return _runComplete({ runtime, completeOptions });
     },
     cancelAttempt: () => {
       _cancelAttempt(runtime);
     },
     fail: (failure) => {
-      return _latchFailure(runtime, failure);
+      return _latchFailure({ runtime, failure });
     },
     dispose: () => {
       return _disposeRuntime(runtime);
@@ -1179,7 +1224,7 @@ export function createSession(
     lastResident: undefined,
     lastVerifiedInput: undefined,
     generationToken: undefined,
-    completingGenerationToken: undefined,
+    completingCall: undefined,
     pendingAttempts: new Set(),
     isReadyState: false,
     isDisposed: false,
@@ -1191,7 +1236,7 @@ export function createSession(
   runtime.owner.claim({
     identity: runtime.identity,
     onSuperseded: () => {
-      _teardownLocalState(runtime, "Magpie session replaced.");
+      _teardownLocalState({ runtime, reason: "Magpie session replaced." });
       void _runDisposeHookOnce(runtime).catch(_noop);
     },
   });
