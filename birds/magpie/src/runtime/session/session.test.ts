@@ -1893,4 +1893,53 @@ describe("createSession", () => {
 
     await session.dispose();
   });
+
+  it("keeps Turn 2 reserveAttempt intact when a queued complete aborts behind an active complete", async () => {
+    const owner = createSessionOwner();
+    const complete1Deferred = _createDeferred<ReadinessResult>();
+    const phases: ChildReadinessPhase[] = [];
+
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        phases.push(request.phase);
+        if (request.phase === "complete") {
+          return complete1Deferred.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    await session.start();
+    await session.beforeAttempt();
+
+    // 1. Active complete #1 is in flight for Turn 1.
+    const complete1 = session.complete({ verifiedInput: 4096 });
+
+    // 2. Queued complete #2 aborts before complete #1 settles.
+    const abort2 = new AbortController();
+    const abortErr2 = new Error("aborted queued complete #2");
+    const complete2 = session.complete({ signal: abort2.signal });
+    abort2.abort(abortErr2);
+    await expect(complete2).rejects.toBe(abortErr2);
+
+    // 3. Turn 2 reserves while complete #1 is still in flight.
+    expect(session.reserveAttempt()).toBe(true);
+
+    // 4. Active complete #1 finishes; Turn 2 must stay reserved with 0 timers.
+    complete1Deferred.resolve(_healthyResult());
+    expect((await complete1).ok).toBe(true);
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(360_000);
+    expect(
+      phases.filter((phase) => {
+        return phase === "idle";
+      }),
+    ).toHaveLength(0);
+
+    await session.dispose();
+  });
 });

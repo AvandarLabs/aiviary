@@ -153,7 +153,6 @@ export type ChildSession = {
 };
 
 type CompletingCall = {
-  callToken: object;
   generationToken: object | undefined;
 };
 
@@ -171,7 +170,7 @@ type SessionRuntime = {
   lastResident: VerifiedResidentSnapshot | undefined;
   lastVerifiedInput: number | undefined;
   generationToken: object | undefined;
-  completingCall: CompletingCall | undefined;
+  pendingCompletes: Set<CompletingCall>;
   pendingAttempts: Set<object>;
   isReadyState: boolean;
   isDisposed: boolean;
@@ -435,7 +434,7 @@ function _latchFailure(
   }
   runtime.isReadyState = false;
   runtime.generationToken = undefined;
-  runtime.completingCall = undefined;
+  runtime.pendingCompletes.clear();
   runtime.pendingAttempts.clear();
   runtime.lastResident = undefined;
   runtime.lastVerifiedInput = undefined;
@@ -468,7 +467,7 @@ function _teardownLocalState(
   runtime.isDisposed = true;
   runtime.isReadyState = false;
   runtime.generationToken = undefined;
-  runtime.completingCall = undefined;
+  runtime.pendingCompletes.clear();
   runtime.pendingAttempts.clear();
   runtime.lastResident = undefined;
   runtime.lastVerifiedInput = undefined;
@@ -863,8 +862,9 @@ function _needsFreshGenerationToken(
 ): boolean {
   return (
     runtime.generationToken === undefined ||
-    (runtime.completingCall !== undefined &&
-      runtime.completingCall.generationToken === runtime.generationToken)
+    [...runtime.pendingCompletes].some((entry) => {
+      return entry.generationToken === runtime.generationToken;
+    })
   );
 }
 
@@ -964,13 +964,11 @@ function _runComplete(
   if (blocked !== undefined) {
     return blocked;
   }
-  const callToken = {};
   const completingToken = runtime.generationToken;
-  runtime.completingCall = { callToken, generationToken: completingToken };
+  const completingCall: CompletingCall = { generationToken: completingToken };
+  runtime.pendingCompletes.add(completingCall);
   const clearCompletingCall = () => {
-    if (runtime.completingCall?.callToken === callToken) {
-      runtime.completingCall = undefined;
-    }
+    runtime.pendingCompletes.delete(completingCall);
   };
   const verifiedInput = completeOptions?.verifiedInput;
   _clearIdleTimer(runtime);
@@ -978,7 +976,10 @@ function _runComplete(
     runtime,
     phase: "complete",
     callerSignal,
-    onEarlyAbort: clearCompletingCall,
+    onEarlyAbort: () => {
+      clearCompletingCall();
+      _syncIdleTimer(runtime);
+    },
     onSuccess: (resident) => {
       _applyCompletedAttempt({
         runtime,
@@ -1010,7 +1011,7 @@ function _cancelAttempt(runtime: SessionRuntime): void {
   }
   const hadReservation = runtime.generationToken !== undefined;
   runtime.generationToken = undefined;
-  runtime.completingCall = undefined;
+  runtime.pendingCompletes.clear();
   if (hadReservation && runtime.owner.getFailure() === undefined) {
     _publishCurrentStatus(runtime);
   }
@@ -1224,7 +1225,7 @@ export function createSession(
     lastResident: undefined,
     lastVerifiedInput: undefined,
     generationToken: undefined,
-    completingCall: undefined,
+    pendingCompletes: new Set(),
     pendingAttempts: new Set(),
     isReadyState: false,
     isDisposed: false,
