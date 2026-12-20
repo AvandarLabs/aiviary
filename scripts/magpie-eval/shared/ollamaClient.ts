@@ -35,7 +35,7 @@ export type OllamaModelRecord = {
 export type OllamaResidencyClient = {
   listTags: () => Promise<OllamaModelRecord[]>;
   listRunning: () => Promise<OllamaModelRecord[]>;
-  warmModel: () => Promise<void>;
+  warmModel: (signal?: AbortSignal) => Promise<void>;
 };
 
 /** Observed pinned Ollama model digest and loaded active context length. */
@@ -140,7 +140,12 @@ export async function createPinnedOllamaClient(
     listRunning: () => {
       return _fetchPinnedOllamaList(baseUrl, "/api/ps");
     },
-    warmModel: async () => {
+    warmModel: async (signal?: AbortSignal) => {
+      const timeoutSignal = AbortSignal.timeout(60_000);
+      const requestSignal =
+        signal === undefined
+          ? timeoutSignal
+          : AbortSignal.any([timeoutSignal, signal]);
       const response = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         redirect: "error",
@@ -151,7 +156,7 @@ export async function createPinnedOllamaClient(
           max_tokens: 1,
           messages: [{ role: "user", content: "Reply OK." }],
         }),
-        signal: AbortSignal.timeout(60_000),
+        signal: requestSignal,
       });
       await response.body?.cancel().catch(() => {});
       if (!response.ok) {

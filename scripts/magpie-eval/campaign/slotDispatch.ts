@@ -290,7 +290,7 @@ function _buildSharedSlotContext(
     repoRoot: state.repoRoot,
     campaignLock: state.lock,
     upstream: state.upstream,
-    ollamaClient: state.ollamaClient,
+    ollamaClient: _createAbortCheckedOllamaClient(state),
     previouslyWarm: state.previouslyWarm,
     dockerHost: state.dockerHost,
     uvPythonInstallDir: state.uvPythonInstallDir,
@@ -312,26 +312,28 @@ async function _runWhileLockHeld<T>(
   state: ExecutionState,
   operation: () => Promise<T>,
 ): Promise<T> {
-  const pending = operation();
+  let resolveBarrier!: () => void;
+  const settledBarrier = new Promise<void>((resolve) => {
+    resolveBarrier = resolve;
+  });
   const waitForSettle: ActiveSlotTeardown = () => {
-    return pending.then(
-      () => {},
-      () => {},
-    );
+    return settledBarrier;
   };
   state.activeTeardowns.add(waitForSettle);
   try {
-    return await pending;
+    return await operation();
   } finally {
+    resolveBarrier();
     if (!state.signalHandlingStarted) {
       state.activeTeardowns.delete(waitForSettle);
     }
   }
 }
 
-/** Wraps `ollamaClient` so later residency steps stop after cancellation. */
+/** Wraps `ollamaClient` so cancellation stops lookups and drains warm-ups. */
 function _createAbortCheckedOllamaClient(
-  state: Readonly<ExecutionState>,
+  state: ExecutionState,
+  onWarmupAdmitted?: (pending: Promise<void>) => void,
 ): OllamaResidencyClient {
   const runUnlessInterrupted = <T>(fn: () => Promise<T>): Promise<T> => {
     if (isExecutionInterrupted(state)) {
@@ -352,53 +354,124 @@ function _createAbortCheckedOllamaClient(
         return state.ollamaClient.listRunning();
       });
     },
-    warmModel: () => {
+    warmModel: (signal?: AbortSignal) => {
       return runUnlessInterrupted(() => {
-        return state.ollamaClient.warmModel();
+        const effectiveSignal =
+          signal === undefined || signal === state.abortController.signal
+            ? state.abortController.signal
+            : AbortSignal.any([state.abortController.signal, signal]);
+        const pending = _runWhileLockHeld(state, () => {
+          return state.ollamaClient.warmModel(effectiveSignal);
+        });
+        onWarmupAdmitted?.(pending);
+        return pending;
       });
     },
   };
 }
 
-/** Runs model residency lookup, stopping wait immediately if interrupted. */
+/** Creates a cancelable promise that resolves when `signal` aborts. */
+function _createAbortWaiter(signal: AbortSignal): {
+  promise: Promise<undefined>;
+  cleanup: () => void;
+} {
+  let onAbort: (() => void) | undefined;
+  const promise = new Promise<undefined>((resolveAbort) => {
+    if (signal.aborted) {
+      resolveAbort(undefined);
+      return;
+    }
+    onAbort = () => {
+      resolveAbort(undefined);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return {
+    promise,
+    cleanup: () => {
+      if (onAbort !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    },
+  };
+}
+
+/** Runs model residency lookup, draining any admitted warm-up on abort. */
 async function _awaitResidencyOrAbort(
-  state: Readonly<ExecutionState>,
+  state: ExecutionState,
 ): Promise<ModelResidencyResult | undefined> {
   if (isExecutionInterrupted(state)) {
     return undefined;
   }
-  const signal = state.abortController.signal;
+  let activeWarmup: Promise<void> | undefined;
   const residencyPromise = ensureModelResidency({
-    client: _createAbortCheckedOllamaClient(state),
+    client: _createAbortCheckedOllamaClient(state, (pending) => {
+      activeWarmup = pending;
+    }),
     previouslyWarm: state.previouslyWarm,
     expectedModelDigest: state.campaign.digests.model,
     expectedActiveContext: state.campaign.configuredContext,
   });
   residencyPromise.catch(() => {});
-  let onAbort: (() => void) | undefined;
-  const abortPromise = new Promise<undefined>((resolveAbort) => {
-    onAbort = () => {
-      resolveAbort(undefined);
-    };
-    if (signal.aborted) {
-      resolveAbort(undefined);
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+  const abortWaiter = _createAbortWaiter(state.abortController.signal);
   try {
-    const result = await Promise.race([residencyPromise, abortPromise]);
-    return isExecutionInterrupted(state) ? undefined : result;
+    const result = await Promise.race([residencyPromise, abortWaiter.promise]);
+    if (isExecutionInterrupted(state)) {
+      await activeWarmup?.catch(() => {});
+      return undefined;
+    }
+    return result;
   } catch (error: unknown) {
     if (isExecutionInterrupted(state)) {
+      await activeWarmup?.catch(() => {});
       return undefined;
     }
     throw error;
   } finally {
-    if (onAbort !== undefined) {
-      signal.removeEventListener("abort", onAbort);
-    }
+    abortWaiter.cleanup();
   }
+}
+
+/** Creates scratch subdirs and clones uv cache, draining all on failure. */
+async function _prepareScratchSubdirsAndCache(options: {
+  state: ExecutionState;
+  scratchDir: string;
+  subdirs: readonly string[];
+  cacheName: "smevals-cache" | "harbor-cache";
+}): Promise<string> {
+  return _runWhileLockHeld(options.state, async () => {
+    const dirOperations = options.subdirs.map(async (subdir) => {
+      await mkdir(subdir, { mode: 0o700 });
+    });
+    const cacheOperation = (async () => {
+      return cloneVerifiedUvCacheToScratch({
+        stagedCacheDir: options.state.stagedCacheDir,
+        cacheName: options.cacheName,
+        scratchDir: options.scratchDir,
+      });
+    })();
+    const [dirResults, cacheResult] = await Promise.all([
+      Promise.allSettled(dirOperations),
+      cacheOperation.then(
+        (value) => {
+          return { status: "fulfilled" as const, value };
+        },
+        (reason: unknown) => {
+          return { status: "rejected" as const, reason };
+        },
+      ),
+    ]);
+    const firstDirFailure = dirResults.find((entry) => {
+      return entry.status === "rejected";
+    });
+    if (firstDirFailure !== undefined) {
+      throw firstDirFailure.reason;
+    }
+    if (cacheResult.status === "rejected") {
+      throw cacheResult.reason;
+    }
+    return cacheResult.value;
+  });
 }
 
 /** Prepares inner scratch subdirs and smevals uv cache under the lock. */
@@ -408,16 +481,11 @@ async function _prepareInnerScratchDirs(
 ): Promise<{ runsDir: string; containerWorkRoot: string; uvCacheDir: string }> {
   const runsDir = join(scratchDir, "runs");
   const containerWorkRoot = join(scratchDir, "container");
-  const [, , uvCacheDir] = await _runWhileLockHeld(state, () => {
-    return Promise.all([
-      mkdir(runsDir, { mode: 0o700 }),
-      mkdir(containerWorkRoot, { mode: 0o700 }),
-      cloneVerifiedUvCacheToScratch({
-        stagedCacheDir: state.stagedCacheDir,
-        cacheName: "smevals-cache",
-        scratchDir,
-      }),
-    ]);
+  const uvCacheDir = await _prepareScratchSubdirsAndCache({
+    state,
+    scratchDir,
+    subdirs: [runsDir, containerWorkRoot],
+    cacheName: "smevals-cache",
   });
   return { runsDir, containerWorkRoot, uvCacheDir };
 }
@@ -476,15 +544,11 @@ async function _dispatchTierSlot(
     return _dispatchInnerTierSlot(options, shared);
   }
   const jobsDir = join(scratchDir, "jobs");
-  const [, uvCacheDir] = await _runWhileLockHeld(state, () => {
-    return Promise.all([
-      mkdir(jobsDir, { mode: 0o700 }),
-      cloneVerifiedUvCacheToScratch({
-        stagedCacheDir: state.stagedCacheDir,
-        cacheName: "harbor-cache",
-        scratchDir,
-      }),
-    ]);
+  const uvCacheDir = await _prepareScratchSubdirsAndCache({
+    state,
+    scratchDir,
+    subdirs: [jobsDir],
+    cacheName: "harbor-cache",
   });
   if (isExecutionInterrupted(state)) {
     return undefined;

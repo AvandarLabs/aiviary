@@ -9,15 +9,18 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { basename, dirname, join } from "node:path";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { readEvidence, saveEvidence } from "../../evidence/evidence.ts";
 import { SUMMARY_SCHEMA } from "../../evidence/schemas.ts";
 import { runInner, runNativeSmevalsReport } from "../../inner/inner.ts";
 import { GRADER_CONTAINERS_FILE_ENV } from "../../inner/innerTypes.ts";
 import { spawnNativeProcess } from "../../inner/smevalsCli.ts";
 import type { Summary } from "../../report/report.ts";
+import { indexExtractedTrees } from "../../stage/cacheTreeDigest.ts";
 import { executePairs } from "../campaign.ts";
 import { provisionInnerContainer } from "../innerContainer.ts";
 import {
@@ -25,6 +28,7 @@ import {
   recoverCampaign,
   writePairMarkersAtomic,
 } from "../recovery.ts";
+import type { PairMarkersFile } from "../recovery.ts";
 import {
   buildSyntheticAttempt,
   DIG_B,
@@ -34,6 +38,30 @@ import {
   seedCalibratedCampaign,
   verifyCachedBaseline,
 } from "./campaignTestHelpers.ts";
+
+type MkdirFn = typeof mkdir;
+type MkdirInterceptor = (
+  realMkdir: MkdirFn,
+  ...args: Parameters<MkdirFn>
+) => ReturnType<MkdirFn>;
+
+const mkdirHook = vi.hoisted(() => {
+  return { interceptor: undefined as MkdirInterceptor | undefined };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const wrappedMkdir: MkdirFn = ((...args: Parameters<MkdirFn>) => {
+    if (mkdirHook.interceptor !== undefined) {
+      return mkdirHook.interceptor(actual.mkdir, ...args);
+    }
+    return actual.mkdir(...args);
+  }) as MkdirFn;
+  return {
+    ...actual,
+    mkdir: wrappedMkdir,
+  };
+});
 
 /** Reads `ownershipRecords` from `<runtimeDir>/pair-markers.json`. */
 async function _readOwnershipRecords(
@@ -1551,6 +1579,516 @@ describe("durable ownership records across scratch, Compose, and outer teardowns
       await expect(lstat(lockPath)).rejects.toThrow();
     } finally {
       releaseResidency?.();
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("keeps machine lock held and delays signal exit until an admitted warmModel settles without overlap (R8-1)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-r8-1-")),
+    );
+    const out = join(sandbox, "campaign-r8-1");
+    const lockPath = join(sandbox, "r8-1.lock");
+    let releaseWarm: (() => void) | undefined;
+    try {
+      await seedCalibratedCampaign({ out });
+      const events: string[] = [];
+      let signalExitFired = false;
+      let firstRunResolved = false;
+      let warmSettled = false;
+      let warmSettledAtSignalExit = false;
+      let dispatchCount = 0;
+      let postExitOllamaCalls = 0;
+      let receivedSignal: AbortSignal | undefined;
+      let markWarmEntered!: () => void;
+      const warmEntered = new Promise<void>((resolveEntered) => {
+        markWarmEntered = resolveEntered;
+      });
+      const warmGate = new Promise<void>((resolveRelease) => {
+        releaseWarm = resolveRelease;
+      });
+      let markSignalExit!: () => void;
+      const signalExitDone = new Promise<void>((resolveExit) => {
+        markSignalExit = resolveExit;
+      });
+
+      const firstRunPromise = executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: verifyCachedBaseline,
+        ollamaClient: {
+          listTags: async () => {
+            if (signalExitFired) {
+              postExitOllamaCalls += 1;
+            }
+            return [{ name: "inkling-2-mini-128k:latest", digest: DIG_B }];
+          },
+          listRunning: async () => {
+            if (signalExitFired) {
+              postExitOllamaCalls += 1;
+            }
+            return [];
+          },
+          warmModel: async (signal?: AbortSignal) => {
+            receivedSignal = signal;
+            events.push("warm-start");
+            markWarmEntered();
+            queueMicrotask(() => {
+              events.push("sigint-delivered");
+              process.emit("SIGINT", "SIGINT");
+            });
+            await warmGate;
+            warmSettled = true;
+            events.push("warm-finish");
+          },
+        },
+        onSignalExit: () => {
+          signalExitFired = true;
+          warmSettledAtSignalExit = warmSettled;
+          events.push("signal-exit");
+          markSignalExit();
+        },
+        runInnerSlot: async (context) => {
+          dispatchCount += 1;
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        runOuterSlot: async (context) => {
+          dispatchCount += 1;
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+      });
+      void firstRunPromise.then(
+        () => {
+          firstRunResolved = true;
+        },
+        () => {
+          firstRunResolved = true;
+        },
+      );
+
+      await warmEntered;
+      await new Promise((resolveWait) => {
+        setTimeout(resolveWait, 60);
+      });
+      const signalExitWhileWarmHeld = signalExitFired;
+      const firstRunResolvedWhileWarmHeld = firstRunResolved;
+      const receivedSignalAborted = receivedSignal?.aborted === true;
+      const lockHeldWhileWarmHeld = await lstat(lockPath).then(
+        (stat) => {
+          return stat.isFile();
+        },
+        () => {
+          return false;
+        },
+      );
+      await expect(
+        executePairs({
+          out,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: verifyCachedBaseline,
+          ollamaClient: makeFakeOllama([]),
+        }),
+      ).rejects.toThrow(/lock/i);
+
+      releaseWarm?.();
+      await signalExitDone;
+      await expect(lstat(lockPath)).rejects.toThrow();
+
+      const firstSummary = await firstRunPromise;
+      const resumedSummary = await executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: verifyCachedBaseline,
+        ollamaClient: makeFakeOllama([]),
+        runInnerSlot: async (context) => {
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+        runOuterSlot: async (context) => {
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+      });
+
+      const scratchEntries = await readdir(
+        join(makeSiblingRuntimeDirFromOut(out), "scratch"),
+      ).catch(() => {
+        return [] as string[];
+      });
+      expect(signalExitWhileWarmHeld).toBe(false);
+      expect(firstRunResolvedWhileWarmHeld).toBe(false);
+      expect(lockHeldWhileWarmHeld).toBe(true);
+      expect(receivedSignalAborted).toBe(true);
+      expect(warmSettled).toBe(true);
+      expect(warmSettledAtSignalExit).toBe(true);
+      expect(events).toEqual([
+        "warm-start",
+        "sigint-delivered",
+        "warm-finish",
+        "signal-exit",
+      ]);
+      expect(dispatchCount).toBe(0);
+      expect(postExitOllamaCalls).toBe(0);
+      expect(firstSummary.completedPairs).toBe(0);
+      expect(resumedSummary.completedPairs).toBe(2);
+      expect(scratchEntries).toEqual([]);
+      expect((await readEvidence(out)).campaign.gates.L3).toBe("passed");
+      await expect(lstat(lockPath)).rejects.toThrow();
+    } finally {
+      releaseWarm?.();
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("aborts an in-flight default Ollama HTTP warm-up request on SIGINT (R8-1)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-r8-1-http-")),
+    );
+    const out = join(sandbox, "campaign-r8-1-http");
+    const lockPath = join(sandbox, "r8-1-http.lock");
+    let warmRequestReceived = false;
+    let warmRequestAbortedOnServer = false;
+    let safetyTimer: ReturnType<typeof setTimeout> | undefined;
+    const server = createServer((req, res) => {
+      if (req.url === "/api/tags") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            models: [{ name: "inkling-2-mini-128k:latest", digest: DIG_B }],
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/ps") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ models: [] }));
+        return;
+      }
+      if (req.url === "/v1/chat/completions") {
+        warmRequestReceived = true;
+        req.on("close", () => {
+          if (!res.writableEnded) {
+            warmRequestAbortedOnServer = true;
+          }
+        });
+        queueMicrotask(() => {
+          process.emit("SIGINT", "SIGINT");
+        });
+        safetyTimer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: "fallback" }));
+          }
+        }, 600);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      await new Promise<void>((resolveListen) => {
+        server.listen(0, "127.0.0.1", () => {
+          resolveListen();
+        });
+      });
+      const address = server.address() as AddressInfo;
+      await seedCalibratedCampaign({ out });
+      let signalExitFired = false;
+      let markSignalExit!: () => void;
+      const signalExitDone = new Promise<void>((resolveExit) => {
+        markSignalExit = resolveExit;
+      });
+      const runPromise = executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        upstream: new URL(`http://127.0.0.1:${address.port}`),
+        verifyRepoBaseline: verifyCachedBaseline,
+        onSignalExit: () => {
+          signalExitFired = true;
+          markSignalExit();
+        },
+        runInnerSlot: async (context) => {
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+      });
+      await signalExitDone;
+      const summary = await runPromise;
+      await new Promise((resolveWait) => {
+        setTimeout(resolveWait, 30);
+      });
+      expect(signalExitFired).toBe(true);
+      expect(warmRequestReceived).toBe(true);
+      expect(warmRequestAbortedOnServer).toBe(true);
+      expect(summary.completedPairs).toBe(0);
+      await expect(lstat(lockPath)).rejects.toThrow();
+    } finally {
+      if (safetyTimer !== undefined) {
+        clearTimeout(safetyTimer);
+      }
+      server.closeAllConnections?.();
+      await new Promise<void>((resolveClose) => {
+        server.close(() => {
+          resolveClose();
+        });
+      });
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("drains a pending cache clone when concurrent scratch subdir mkdir fails under SIGINT, leaving zero orphan scratch (R8-2)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-r8-2-")),
+    );
+    const out = join(sandbox, "campaign-r8-2");
+    const lockPath = join(sandbox, "r8-2.lock");
+    let releaseClone: (() => void) | undefined;
+    try {
+      const seeded = await seedCalibratedCampaign({ out });
+      const runtimeDir = makeSiblingRuntimeDirFromOut(await realpath(out));
+      const stagedDir = join(runtimeDir, "staged");
+      const stagedCacheDir = join(stagedDir, "uv-tools", "smevals-cache");
+      await mkdir(stagedCacheDir, { recursive: true, mode: 0o700 });
+      await writeFile(join(stagedCacheDir, "fixture.txt"), "cached-bytes\n", {
+        mode: 0o600,
+      });
+      const extractedTrees = await indexExtractedTrees(stagedDir);
+      await writeFile(
+        join(stagedDir, "cache-manifest.json"),
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            runId: seeded.campaign.runId,
+            entries: {},
+            extractedTrees,
+          },
+          undefined,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+
+      let signalExitFired = false;
+      let cloneMkdirRan = false;
+      let capturedScratchDir = "";
+      let markCloneEntered!: () => void;
+      const cloneEntered = new Promise<void>((resolveEntered) => {
+        markCloneEntered = resolveEntered;
+      });
+      const cloneGate = new Promise<void>((resolveRelease) => {
+        releaseClone = resolveRelease;
+      });
+      let markSignalExit!: () => void;
+      const signalExitDone = new Promise<void>((resolveExit) => {
+        markSignalExit = resolveExit;
+      });
+      const scratchRoot = join(runtimeDir, "scratch");
+      mkdirHook.interceptor = (async (realMkdir, targetPath, opts) => {
+        const pathText = String(targetPath);
+        if (pathText.startsWith(`${scratchRoot}/`)) {
+          if (basename(pathText) === "uv-tools") {
+            capturedScratchDir = dirname(pathText);
+            markCloneEntered();
+            await cloneGate;
+            cloneMkdirRan = true;
+            return realMkdir(targetPath, opts);
+          }
+          if (basename(pathText) === "runs") {
+            await cloneEntered;
+            process.emit("SIGINT", "SIGINT");
+            await new Promise((resolveWait) => {
+              setTimeout(resolveWait, 15);
+            });
+            throw new Error("EIO: injected runs mkdir failure");
+          }
+        }
+        return realMkdir(targetPath, opts);
+      }) as MkdirInterceptor;
+
+      const runPromise = executePairs({
+        out,
+        phase: "smoke",
+        repoRoot: REPO_ROOT,
+        lockPath,
+        verifyRepoBaseline: verifyCachedBaseline,
+        ollamaClient: makeFakeOllama([]),
+        onSignalExit: () => {
+          signalExitFired = true;
+          markSignalExit();
+        },
+        runInnerSlot: async (context) => {
+          return buildSyntheticAttempt({
+            campaignId: context.campaignId,
+            slot: context.slot,
+            configId: context.configId,
+            attemptGroup: context.attemptGroup,
+            actualOrder: context.actualOrder,
+            mode: "pass",
+          });
+        },
+        runInnerReport: async () => {
+          return { graded: 1, failed: 0, ungraded: 0, stale: 0 };
+        },
+      });
+
+      const runOutcome = runPromise.then(
+        (value) => {
+          return { status: "fulfilled" as const, value };
+        },
+        (reason: unknown) => {
+          return { status: "rejected" as const, reason };
+        },
+      );
+
+      await cloneEntered;
+      await new Promise((resolveWait) => {
+        setTimeout(resolveWait, 80);
+      });
+      const signalExitWhileCloneHeld = signalExitFired;
+      const lockHeldWhileCloneHeld = await lstat(lockPath).then(
+        (stat) => {
+          return stat.isFile();
+        },
+        () => {
+          return false;
+        },
+      );
+      const scratchExistsWhileCloneHeld = await lstat(capturedScratchDir).then(
+        (stat) => {
+          return stat.isDirectory();
+        },
+        () => {
+          return false;
+        },
+      );
+
+      releaseClone?.();
+      await signalExitDone;
+      const settledOutcome = await runOutcome;
+      expect(settledOutcome.status).toBe("rejected");
+      if (settledOutcome.status === "rejected") {
+        expect(String(settledOutcome.reason)).toContain(
+          "EIO: injected runs mkdir failure",
+        );
+      }
+      await new Promise((resolveWait) => {
+        setTimeout(resolveWait, 30);
+      });
+
+      const scratchEntries = await readdir(scratchRoot).catch(() => {
+        return [] as string[];
+      });
+      expect(cloneMkdirRan).toBe(true);
+      expect(signalExitWhileCloneHeld).toBe(false);
+      expect(lockHeldWhileCloneHeld).toBe(true);
+      expect(scratchExistsWhileCloneHeld).toBe(true);
+      expect(signalExitFired).toBe(true);
+      expect(scratchEntries).toEqual([]);
+      expect(await _readOwnershipRecords(out)).toEqual([]);
+      await expect(lstat(lockPath)).rejects.toThrow();
+    } finally {
+      mkdirHook.interceptor = undefined;
+      releaseClone?.();
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("persists pair-markers.json once during ordinary fault settlement before publishing partial summary (R8-3)", async () => {
+    const sandbox = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-camp-own-r8-3-")),
+    );
+    const out = join(sandbox, "campaign-r8-3");
+    const lockPath = join(sandbox, "r8-3.lock");
+    try {
+      await seedCalibratedCampaign({ out });
+      const writtenSnapshots: PairMarkersFile[] = [];
+      await expect(
+        executePairs({
+          out,
+          phase: "smoke",
+          repoRoot: REPO_ROOT,
+          lockPath,
+          verifyRepoBaseline: verifyCachedBaseline,
+          ollamaClient: makeFakeOllama([]),
+          writePairMarkers: async (runtimeDir, markers) => {
+            writtenSnapshots.push(structuredClone(markers));
+            await writePairMarkersAtomic(runtimeDir, markers);
+          },
+          runInnerSlot: async () => {
+            throw new Error("injected ordinary dispatch failure");
+          },
+        }),
+      ).rejects.toThrow("injected ordinary dispatch failure");
+
+      const faultSettlementWrites = writtenSnapshots.filter((snapshot) => {
+        const reservation = snapshot.slotReservations?.[0];
+        const invalidGroups =
+          reservation === undefined
+            ? []
+            : (snapshot.invalidGroups[reservation.pairId] ?? []);
+        const hasScratchOwnership =
+          snapshot.ownershipRecords?.some((record) => {
+            return record.kind === "scratch_dir";
+          }) === true;
+        return (
+          reservation?.status === "faulted" &&
+          invalidGroups.includes(reservation.attemptGroup) &&
+          hasScratchOwnership
+        );
+      });
+      expect(faultSettlementWrites).toHaveLength(1);
+      expect(await _readOwnershipRecords(out)).toEqual([]);
+      await expect(lstat(lockPath)).rejects.toThrow();
+    } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
   }, 30_000);

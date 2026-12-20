@@ -193,6 +193,25 @@ async function _persistEvidenceRecord(options: {
   return saveOrdinaryEvidence(state, record, onSaved);
 }
 
+/** Builds and persists the partial summary for a halted campaign. */
+async function _publishPartialFaultSummary(
+  state: ExecutionState,
+  allowDuringSignal: boolean,
+): Promise<Summary> {
+  const partial = buildReport({
+    campaign: state.campaign,
+    resources: state.resources,
+    attempts: state.attempts,
+    root: state.repoRoot,
+  });
+  await _persistEvidenceRecord({
+    state,
+    record: { out: state.canonicalOut, kind: "summary", value: partial },
+    allowDuringSignal,
+  });
+  return partial;
+}
+
 /** Records an invalidated attempt group, markers, and partial summary. */
 export async function recordFaultAndHalt(
   state: ExecutionState,
@@ -203,18 +222,7 @@ export async function recordFaultAndHalt(
   state.halted = true;
   _recordInvalidGroup(state, pairId, attemptGroup);
   await persistPairMarkers(state);
-  const partial = buildReport({
-    campaign: state.campaign,
-    resources: state.resources,
-    attempts: state.attempts,
-    root: state.repoRoot,
-  });
-  await _persistEvidenceRecord({
-    state,
-    record: { out: state.canonicalOut, kind: "summary", value: partial },
-    allowDuringSignal: options.allowDuringSignal === true,
-  });
-  return partial;
+  return _publishPartialFaultSummary(state, options.allowDuringSignal === true);
 }
 
 /** Builds one durable `SlotReservation` payload before dispatch. */
@@ -424,15 +432,8 @@ export async function settleInFlightAsFault(
   if (!saved) {
     return undefined;
   }
-  if (markerPersist !== undefined) {
-    await markerPersist;
-  }
-  return recordFaultAndHalt(
-    state,
-    active.reservation.pairId,
-    active.reservation.attemptGroup,
-    options,
-  );
+  await (markerPersist ?? persistPairMarkers(state));
+  return _publishPartialFaultSummary(state, allowDuringSignal);
 }
 
 /** Records active scratch ownership in memory and returns its record ID. */
