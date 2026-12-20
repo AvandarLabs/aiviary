@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   FIXED_NOW_MS,
@@ -121,6 +124,7 @@ function _createVerifiedSnapshot(
     foreignIdentities: [],
     acquired: false,
     hasLongerLease: false,
+    needsRenewal: false,
     warnings: [],
     runner: "mlx",
     ...overrides,
@@ -2045,14 +2049,31 @@ describe("createSession", () => {
     };
   }
 
+  type ControlledPolicyState = {
+    nowMs: number;
+    expiresAtMs: number;
+    residentPresent: boolean;
+    foreignIdentities: Array<{ name: string; digest: string }>;
+    failAcquire: boolean;
+  };
+
+  function _resolveControlledAcquire(state: ControlledPolicyState) {
+    if (state.failAcquire) {
+      return {
+        ok: false as const,
+        failure: {
+          available: false as const,
+          message: "Simulated renewal failure.",
+          fix: "Check `ollama ps` and relaunch Magpie.",
+        },
+      };
+    }
+    state.expiresAtMs = state.nowMs + 600_000;
+    return { ok: true as const, value: createAcquireObservation() };
+  }
+
   function _createControlledPolicyOllama(
-    state: {
-      nowMs: number;
-      expiresAtMs: number;
-      residentPresent: boolean;
-      foreignIdentities: Array<{ name: string; digest: string }>;
-      failAcquire: boolean;
-    },
+    state: ControlledPolicyState,
     ops: string[],
   ) {
     return {
@@ -2080,18 +2101,31 @@ describe("createSession", () => {
       },
       acquire: async () => {
         ops.push("acquire");
-        if (state.failAcquire) {
-          return {
-            ok: false as const,
-            failure: {
-              available: false as const,
-              message: "Simulated renewal failure.",
-              fix: "Check `ollama ps` and relaunch Magpie.",
-            },
-          };
-        }
-        state.expiresAtMs = state.nowMs + 600_000;
-        return { ok: true as const, value: createAcquireObservation() };
+        return _resolveControlledAcquire(state);
+      },
+    };
+  }
+
+  function _createControlledPolicyMutators(state: ControlledPolicyState) {
+    return {
+      dropResident: () => {
+        state.residentPresent = false;
+      },
+      setForeignIdentities: (
+        identities: ReadonlyArray<Readonly<{ name: string; digest: string }>>,
+      ) => {
+        state.foreignIdentities = identities.map((entry) => {
+          return { name: entry.name, digest: entry.digest };
+        });
+      },
+      setFailAcquire: (shouldFail: boolean) => {
+        state.failAcquire = shouldFail;
+      },
+      setRemainingMs: (remainingMs: number) => {
+        state.expiresAtMs = state.nowMs + remainingMs;
+      },
+      advanceNow: (deltaMs: number) => {
+        state.nowMs += deltaMs;
       },
     };
   }
@@ -2099,14 +2133,14 @@ describe("createSession", () => {
   function _createControlledPolicySession(
     options: Readonly<{ initialLeaseMs?: number; isIndefinite?: boolean }> = {},
   ) {
-    const state = {
+    const state: ControlledPolicyState = {
       nowMs: FIXED_NOW_MS,
       expiresAtMs:
         options.isIndefinite === true
           ? READINESS_THRESHOLDS.indefiniteExpiresAtMs
           : FIXED_NOW_MS + (options.initialLeaseMs ?? 20 * 60_000),
       residentPresent: true,
-      foreignIdentities: [] as Array<{ name: string; digest: string }>,
+      foreignIdentities: [],
       failAcquire: false,
     };
     const ops: string[] = [];
@@ -2130,25 +2164,7 @@ describe("createSession", () => {
       session,
       ops,
       warnings,
-      dropResident: () => {
-        state.residentPresent = false;
-      },
-      setForeignIdentities: (
-        identities: ReadonlyArray<Readonly<{ name: string; digest: string }>>,
-      ) => {
-        state.foreignIdentities = identities.map((entry) => {
-          return { name: entry.name, digest: entry.digest };
-        });
-      },
-      setFailAcquire: (shouldFail: boolean) => {
-        state.failAcquire = shouldFail;
-      },
-      setRemainingMs: (remainingMs: number) => {
-        state.expiresAtMs = state.nowMs + remainingMs;
-      },
-      advanceNow: (deltaMs: number) => {
-        state.nowMs += deltaMs;
-      },
+      ..._createControlledPolicyMutators(state),
     };
   }
 
@@ -2497,5 +2513,310 @@ describe("createSession", () => {
   it("omits unused wall-clock now() from the default session timer clock", () => {
     const clock = createDefaultSessionClock();
     expect("now" in clock).toBe(false);
+  });
+
+  type DriftStep = Readonly<{
+    remainingMs: number;
+    foreignIdentities?: ReadonlyArray<
+      Readonly<{ name: string; digest: string }>
+    >;
+  }>;
+
+  function _resolveDriftAcquire(failAcquire: boolean | undefined) {
+    if (failAcquire) {
+      return {
+        ok: false as const,
+        failure: {
+          available: false as const,
+          message: "Simulated renewal failure.",
+          fix: "Check `ollama ps`, then relaunch Magpie.",
+        },
+      };
+    }
+    return { ok: true as const, value: createAcquireObservation() };
+  }
+
+  function _createScriptedDriftOllama(
+    options: Readonly<{
+      residentsSteps: readonly DriftStep[];
+      failAcquire?: boolean;
+      ops: string[];
+    }>,
+  ) {
+    let stepIndex = 0;
+    return {
+      installed: async () => {
+        options.ops.push("installed");
+        return { ok: true as const, value: createInstalledObservation() };
+      },
+      configuration: async () => {
+        options.ops.push("configuration");
+        return { ok: true as const, value: createConfigurationObservation() };
+      },
+      residents: async () => {
+        options.ops.push("residents");
+        const step =
+          options.residentsSteps[
+            Math.min(stepIndex, options.residentsSteps.length - 1)
+          ]!;
+        stepIndex += 1;
+        return {
+          ok: true as const,
+          value: createResidentsObservation({
+            target: _buildControlledResidentTarget({
+              residentPresent: true,
+              expiresAtMs: FIXED_NOW_MS + step.remainingMs,
+            }),
+            foreignIdentities: step.foreignIdentities ?? [],
+          }),
+        };
+      },
+      acquire: async () => {
+        options.ops.push("acquire");
+        return _resolveDriftAcquire(options.failAcquire);
+      },
+    };
+  }
+
+  async function _parkPrimaryAndRunDriftedAux(
+    options: Readonly<{
+      finalSteps: readonly DriftStep[];
+      failAcquire?: boolean;
+    }>,
+  ) {
+    const warm = { remainingMs: 20 * 60_000 };
+    const fiveMin = { remainingMs: 5 * 60_000 };
+    const ops: string[] = [];
+    const owner = createSessionOwner();
+    const ollama = _createScriptedDriftOllama({
+      residentsSteps: [
+        ...Array.from({ length: 6 }, () => {
+          return warm;
+        }),
+        fiveMin,
+        fiveMin,
+        ...options.finalSteps,
+      ],
+      failAcquire: options.failAcquire,
+      ops,
+    });
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: createReadinessCheck({
+        ollama,
+        now: () => {
+          return FIXED_NOW_MS;
+        },
+      }),
+    });
+    const auxToken = {};
+    await session.start();
+    await session.beforeAttempt();
+    await session.beforeAttempt({ reservationToken: auxToken });
+    const firstPending = session.complete({ verifiedInput: 321 });
+    await _flushMicrotasks();
+    expect(session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    const opsBeforeFinal = ops.length;
+    const lastOutcome = await session.complete({ reservationToken: auxToken });
+    const firstOutcome = await firstPending;
+    return {
+      owner,
+      session,
+      finalOps: ops.slice(opsBeforeFinal),
+      firstOutcome,
+      lastOutcome,
+    };
+  }
+
+  it("renews solo lease before releasing waiters when final check PS drifts 20m to 5m at fixed clock", async () => {
+    const result = await _parkPrimaryAndRunDriftedAux({
+      finalSteps: [
+        { remainingMs: 20 * 60_000 },
+        { remainingMs: 5 * 60_000 },
+        { remainingMs: 10 * 60_000 },
+      ],
+    });
+    expect(result.finalOps).toContain("acquire");
+    expect(result.lastOutcome.ok && result.lastOutcome.resident.acquired).toBe(
+      true,
+    );
+    expect(
+      result.firstOutcome.ok && result.firstOutcome.resident.remainingMs,
+    ).toBe(600_000);
+    expect(result.session.getSnapshot().lastVerifiedInput).toBe(321);
+    await result.session.dispose();
+  });
+
+  it("latches and rejects waiting completions when 20m-to-5m final renewal fails or misses 9m proof", async () => {
+    const failedAcquire = await _parkPrimaryAndRunDriftedAux({
+      finalSteps: [{ remainingMs: 20 * 60_000 }, { remainingMs: 5 * 60_000 }],
+      failAcquire: true,
+    });
+    expect(failedAcquire.finalOps).toContain("acquire");
+    expect(failedAcquire.lastOutcome.ok).toBe(false);
+    expect(failedAcquire.firstOutcome.ok).toBe(false);
+    expect(
+      failedAcquire.session.getSnapshot().lastVerifiedInput,
+    ).toBeUndefined();
+    await failedAcquire.session.dispose();
+
+    const shortPostAcquire = await _parkPrimaryAndRunDriftedAux({
+      finalSteps: [
+        { remainingMs: 20 * 60_000 },
+        { remainingMs: 5 * 60_000 },
+        { remainingMs: 539_999 },
+      ],
+    });
+    expect(shortPostAcquire.finalOps).toContain("acquire");
+    expect(shortPostAcquire.lastOutcome.ok).toBe(false);
+    expect(shortPostAcquire.firstOutcome.ok).toBe(false);
+    expect(shortPostAcquire.owner.getFailure()?.code).toBe(
+      "post-acquire-proof-failed",
+    );
+    expect(
+      shortPostAcquire.session.getSnapshot().lastVerifiedInput,
+    ).toBeUndefined();
+    await shortPostAcquire.session.dispose();
+  });
+
+  it("latches unsafe-mixed-renewal without acquire when 20m-to-5m final PS has foreign resident", async () => {
+    const foreign = [{ name: "alpha:latest", digest: FOREIGN_DIGEST_ALPHA }];
+    const result = await _parkPrimaryAndRunDriftedAux({
+      finalSteps: [
+        { remainingMs: 20 * 60_000, foreignIdentities: foreign },
+        { remainingMs: 5 * 60_000, foreignIdentities: foreign },
+      ],
+    });
+    expect(result.finalOps).not.toContain("acquire");
+    expect(result.lastOutcome.ok).toBe(false);
+    expect(result.firstOutcome.ok).toBe(false);
+    expect(result.owner.getFailure()?.code).toBe("unsafe-mixed-renewal");
+    expect(result.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    await result.session.dispose();
+  });
+
+  it("relies on authoritative needsRenewal without repeating expiry predicate on 9m post-acquire", async () => {
+    const owner = createSessionOwner();
+    const auxToken = {};
+    let completeCount = 0;
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        if (request.phase !== "complete") {
+          return Promise.resolve(_healthyResult());
+        }
+        completeCount += 1;
+        return Promise.resolve(
+          completeCount === 1
+            ? _healthyResult({
+                expiresAtMs: FIXED_NOW_MS + 300_000,
+                needsRenewal: true,
+              })
+            : _healthyResult({
+                expiresAtMs: FIXED_NOW_MS + 540_000,
+                acquired: true,
+                needsRenewal: false,
+              }),
+        );
+      },
+    });
+    await session.start();
+    await session.beforeAttempt();
+    await session.beforeAttempt({ reservationToken: auxToken });
+    const waiting = session.complete({ verifiedInput: 412 });
+    await _flushMicrotasks();
+    expect(session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    expect((await session.complete({ reservationToken: auxToken })).ok).toBe(
+      true,
+    );
+    expect((await waiting).ok).toBe(true);
+    expect(session.getSnapshot().lastVerifiedInput).toBe(412);
+    await session.dispose();
+  });
+
+  it("fails closed if a renewing complete check still reports needsRenewal true", async () => {
+    const owner = createSessionOwner();
+    const auxToken = {};
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        if (request.phase !== "complete") {
+          return Promise.resolve(_healthyResult());
+        }
+        return Promise.resolve(
+          _healthyResult({
+            expiresAtMs: FIXED_NOW_MS + 300_000,
+            needsRenewal: true,
+          }),
+        );
+      },
+    });
+    await session.start();
+    await session.beforeAttempt();
+    await session.beforeAttempt({ reservationToken: auxToken });
+    const waiting = session.complete({ verifiedInput: 412 });
+    await _flushMicrotasks();
+    const finalOutcome = await session.complete({ reservationToken: auxToken });
+    const waitedOutcome = await waiting;
+    expect(finalOutcome.ok).toBe(false);
+    expect(waitedOutcome.ok).toBe(false);
+    expect(session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    await session.dispose();
+  });
+
+  function _buildWaiterHandoverProbeScript(
+    options: Readonly<{ sessionUrl: string; obsUrl: string }>,
+  ): string {
+    return [
+      `import { createReadinessCheck, createSession, createSessionOwner } from ${JSON.stringify(options.sessionUrl)};`,
+      `import { FIXED_NOW_MS, OBSERVED_CONTEXT_LENGTH, OBSERVED_MODEL_ID, OBSERVED_PINNED_DIGEST, SYNTHETIC_LOADED_SIZE, createAcquireObservation, createConfigurationObservation, createInstalledObservation, createResidentsObservation } from ${JSON.stringify(options.obsUrl)};`,
+      `const unhandled = [];`,
+      `process.on("unhandledRejection", (err) => { unhandled.push(err instanceof Error ? err.message : String(err)); });`,
+      `const target = (ms) => ({ name: OBSERVED_MODEL_ID + ":latest", digest: OBSERVED_PINNED_DIGEST, size: SYNTHETIC_LOADED_SIZE, sizeVram: SYNTHETIC_LOADED_SIZE, contextLength: OBSERVED_CONTEXT_LENGTH, expiresAtMs: FIXED_NOW_MS + ms, isIndefiniteLease: false, runner: "mlx" });`,
+      `for (const mode of ["abort", "dispose", "replace"]) {`,
+      `  for (let tick = 0; tick <= 16; tick += 1) {`,
+      `    let psReads = 0; let trigger;`,
+      `    const owner = createSessionOwner();`,
+      `    const check = createReadinessCheck({ now: () => FIXED_NOW_MS, ollama: {`,
+      `      installed: async () => ({ ok: true, value: createInstalledObservation() }),`,
+      `      configuration: async () => ({ ok: true, value: createConfigurationObservation() }),`,
+      `      acquire: async () => ({ ok: true, value: createAcquireObservation() }),`,
+      `      residents: async () => { psReads += 1; const ms = psReads <= 6 ? 1200000 : 300000; if (psReads === 8) { let c = Promise.resolve(); for (let i = 0; i < tick; i += 1) { c = c.then(() => {}); } c.then(() => trigger()); } return { ok: true, value: createResidentsObservation({ target: target(ms) }) }; },`,
+      `    }});`,
+      `    const session = createSession({ owner, publish: () => {}, check });`,
+      `    const aux = {}; await session.start(); await session.beforeAttempt(); await session.beforeAttempt({ reservationToken: aux });`,
+      `    const ac = new AbortController();`,
+      `    trigger = () => { if (mode === "abort") ac.abort(new Error("handover cancel")); else if (mode === "dispose") void session.dispose(); else createSession({ owner, publish: () => {}, check }); };`,
+      `    let caught = false;`,
+      `    try { await session.complete({ verifiedInput: 321, signal: ac.signal }); } catch { caught = true; }`,
+      `    if (!caught) { throw new Error("Expected rejection for " + mode + " tick " + tick); }`,
+      `    await new Promise((r) => setTimeout(r, 15));`,
+      `    await session.dispose();`,
+      `  }`,
+      `}`,
+      `if (unhandled.length > 0) { console.error("UNHANDLED:" + JSON.stringify(unhandled)); process.exit(2); }`,
+      `console.log("HANDOVER_OK");`,
+    ].join("\n");
+  }
+
+  it("produces zero unhandled rejections on caller abort, dispose, or replacement during parked waiter handover", async () => {
+    const execFileAsync = promisify(execFile);
+    const sessionUrl = pathToFileURL(
+      new URL("./session.ts", import.meta.url).pathname,
+    ).href;
+    const obsUrl = pathToFileURL(
+      new URL("../__tests__/observations.ts", import.meta.url).pathname,
+    ).href;
+    const script = _buildWaiterHandoverProbeScript({ sessionUrl, obsUrl });
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { timeout: 15_000 },
+    );
+    expect(stderr).toBe("");
+    expect(stdout.trim()).toBe("HANDOVER_OK");
   });
 });

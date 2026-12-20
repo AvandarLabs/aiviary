@@ -238,8 +238,17 @@ a fresh `now()` read after I/O:
   finite values such as `0001-01-01T00:00:00.0005Z` fail as expired; never
   missing or invalid dates) skip `POST /api/generate` so Magpie never shortens
   another client's lease. Magpie verifies a fresh `GET /api/ps` snapshot and
-  requires at least `120000 ms` (2 minutes) remaining (or indefinite), full GPU
-  residency, matching identity, and unchanged foreign inventory.
+  requires unchanged foreign inventory, full GPU residency, and matching
+  identity. When the absolute expiry is unchanged (ordinary elapsed wall time),
+  at least `120000 ms` (2 minutes) remaining (or indefinite) passes without
+  acquiring (`needsRenewal: false` when renewal was permitted). When the second
+  reading observes a changed absolute expiry that is now finite and below
+  `600000 ms`, Magpie applies the full renewal decision to that changed
+  observation: mixed residents fail closed (`unsafe-mixed-renewal`) with zero
+  acquisitions, solo checks with `allowRenew: false` require the `120000 ms`
+  floor and set `needsRenewal: true`, and solo checks with `allowRenew: true`
+  run `acquire` and require the `540000 ms` (9-minute) post-acquire proof
+  before succeeding (`needsRenewal: false`).
 - **Mixed-resident policy:** Foreign residents are compared exclusively through
   Task 2's sorted `foreignIdentities` `(name, digest)` list, ignoring normal
   foreign expiry countdowns and list order. Healthy mixed inspection without
@@ -253,10 +262,13 @@ a fresh `now()` read after I/O:
   physical stream is actively generating), Magpie never sends `acquire`: mixed
   residents still fail `unsafe-mixed-renewal`, while solo healthy residents
   must pass a fresh `GET /api/ps` warm proof (`>= 120000 ms` remaining and
-  unchanged empty foreign inventory) and mark `renewalDeferred: true` on the
-  snapshot whenever renewal remains due (`< 600000 ms` and finite) so the
-  session coordinator keeps completion pending until physical generation drains
-  and a serialized renewal succeeds. When `allowRenew` is `true`, Magpie
+  unchanged empty foreign inventory) and report the authoritative
+  `needsRenewal: true` indicator on `VerifiedResidentSnapshot` whenever renewal
+  remains due (`< 600000 ms`, finite, and not renewed; `needsRenewal: false`
+  after a valid `>= 540000 ms` post-acquire proof or an unchanged-expiry
+  skip-renewal proof) so the session coordinator keeps completion pending until
+  physical generation drains and a serialized renewal succeeds. When
+  `allowRenew` is `true`, Magpie
   rechecks `GET /api/ps` first. If the target disappeared, drifted, expired, or
   a foreign model appeared, Magpie fails without mutating Ollama; if another
   client already extended the lease to `>= 600000 ms` or indefinite, Magpie
@@ -494,13 +506,17 @@ or unload requests.
   success from an old resident snapshot): if residency was lost while another
   stream was active or pending, the first completing stream fails and latches
   immediately. When an overlapping `complete()` runs with `allowRenew: false`
-  and proof reports that renewal is due (`renewalDeferred: true` or finite
-  `< 600000 ms` remaining), Magpie releases only that stream's physical token
-  and keeps acceptance pending in `pendingRenewalWaiters` without publishing
+  and proof reports `needsRenewal: true`, Magpie releases only that stream's
+  physical token and keeps acceptance pending in `pendingRenewalWaiters` (with
+  an internal rejection observer on the parked waiter promise so cancellation,
+  disposal, or replacement during the handover between parking and the outer
+  abort race never produces an unhandled rejection) without publishing
   `lastVerifiedInput` until physical generation drains and a serialized
-  `allowRenew: true` renewal succeeds (running immediately if siblings already
-  drained during proof, or settling waiters in order when the final stream
-  completes or when `cancelAttempt()` triggers deferred renewal). A failed
+  `allowRenew: true` renewal succeeds (`needsRenewal: false`, running
+  immediately if siblings already drained during proof, or settling waiters in
+  order when the final stream completes or when `cancelAttempt()` triggers
+  deferred renewal; any renewing `complete` result still reporting
+  `needsRenewal: true` fails closed). A failed
   final renewal latches and rejects all waiting completions without publishing
   `lastVerifiedInput`; aborting a waiting completion via its `AbortSignal`
   removes the waiter, releases its reservation cleanly, and leaves sibling
@@ -623,9 +639,18 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   pinned pi's shared `agent.streamFunction`, `before_provider_headers` injects
   a fresh private `x-magpie-turn-correlation` nonce that `chatTransport` strips
   at admission before forwarding on the wire (preserving exact wire headers).
-  `beginPreparedTurn()` binds a single unambiguous pending nonce to the
-  prepared primary turn (moving any concurrent pre-prep or post-prep Magpie
-  nonces into a bounded FIFO `auxiliaryHeaderTokens` set). `correlateAttempt`
+  Standalone idle header hooks (`ctx.isIdle() === true`) record their nonces
+  directly into the bounded FIFO `auxiliaryHeaderTokens` set, and
+  `session_compact`, `session_compact_failed`, `session_tree`, idle `input`,
+  `before_agent_start`, `agent_start`, and `turn_start` retire any unused
+  pending nonces into `auxiliaryHeaderTokens` so filtered or abandoned
+  standalone operations (such as branch or bug-report summaries) never
+  contaminate or demote a subsequent primary turn. Unbound headerless auxiliary
+  fetches mark earlier pending nonces stale so a subsequent primary header
+  retires them cleanly; if multiple pending nonces still overlap before
+  `beginPreparedTurn()`, they remain candidate nonces resolved by
+  prepared-payload hash rather than demoting both or misattributing a
+  concurrent summary as primary. `correlateAttempt`
   correlates the primary turn and its internal SDK retries (after HTTP `503`,
   including payloads transformed by later `before_provider_request` extensions)
   to that bound nonce, re-running `accounting.begin()` only when the physical

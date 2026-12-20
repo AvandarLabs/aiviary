@@ -557,24 +557,20 @@ function _clearIdleTimer(runtime: SessionRuntime): void {
   runtime.clock.clearTimeout(timer);
 }
 
-/** Returns true when a non-renewing proof still requires a lease renewal. */
-function _needsDeferredRenewal(
-  options: Readonly<{
-    resident: Readonly<VerifiedResidentSnapshot>;
-    allowRenew: boolean;
-  }>,
-): boolean {
-  if (options.allowRenew) {
-    return false;
-  }
-  if (options.resident.renewalDeferred === true) {
-    return true;
-  }
-  return (
-    !options.resident.isIndefiniteLease &&
-    options.resident.remainingMs !== undefined &&
-    options.resident.remainingMs < READINESS_THRESHOLDS.skipRenewMs
-  );
+/** Builds a readiness failure when a renewing check still needs renewal. */
+function _createUnrenewedLeaseFailure(): Extract<
+  ReadinessResult,
+  { ok: false }
+> {
+  return {
+    ok: false,
+    code: "final-proof-failed",
+    failure: {
+      available: false,
+      message: `Resident ${MAGPIE_MODEL.id} still requires lease renewal after final completion check.`,
+      fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+    },
+  };
 }
 
 /** Clears `runtime.logicalHoldToken` only if it matches `expectedToken`. */
@@ -775,6 +771,39 @@ function _canRunBackgroundCheck(
   );
 }
 
+/** Applies a background check result after post-await guards pass. */
+function _applyBackgroundCheckResult(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    phase: "idle" | "complete";
+    result: ReadinessResult;
+  }>,
+): void {
+  const { runtime, phase, result } = options;
+  if (!result.ok) {
+    _latchFailure({
+      runtime,
+      failure: _readinessFailureToSessionFailure(result),
+    });
+    return;
+  }
+  if (phase === "complete" && result.value.needsRenewal) {
+    _latchFailure({
+      runtime,
+      failure: _readinessFailureToSessionFailure(
+        _createUnrenewedLeaseFailure(),
+      ),
+    });
+    return;
+  }
+  runtime.pendingLongerLeaseBaseline = undefined;
+  runtime.lastResident = result.value;
+  if (phase === "complete") {
+    _settleRenewalWaitersSuccess({ runtime, resident: result.value });
+  }
+  _publishCurrentStatus(runtime);
+}
+
 /** Runs a queued background `"idle"` or deferred `"complete"` lease check. */
 async function _runBackgroundCheck(
   options: Readonly<{ runtime: SessionRuntime; phase: "idle" | "complete" }>,
@@ -796,19 +825,7 @@ async function _runBackgroundCheck(
     if (!_canApplyBackgroundCheck(runtime)) {
       return;
     }
-    if (!result.ok) {
-      _latchFailure({
-        runtime,
-        failure: _readinessFailureToSessionFailure(result),
-      });
-      return;
-    }
-    runtime.pendingLongerLeaseBaseline = undefined;
-    runtime.lastResident = result.value;
-    if (phase === "complete") {
-      _settleRenewalWaitersSuccess({ runtime, resident: result.value });
-    }
-    _publishCurrentStatus(runtime);
+    _applyBackgroundCheckResult({ runtime, phase, result });
   } catch (error: unknown) {
     if (_canApplyBackgroundCheck(runtime)) {
       _latchFailure({
@@ -1460,9 +1477,11 @@ function _parkRenewalWaiter(
   if (callerSignal?.aborted) {
     _clearMatchingLogicalHold({ runtime, expectedToken: logicalHoldToClear });
     _syncIdleTimer(runtime);
-    return Promise.reject(_toAbortError(callerSignal.reason));
+    const rejected = Promise.reject(_toAbortError(callerSignal.reason));
+    void rejected.catch(_noop);
+    return rejected;
   }
-  return new Promise<SessionCheckOutcome>((resolve, reject) => {
+  const waiterPromise = new Promise<SessionCheckOutcome>((resolve, reject) => {
     const waiter: RenewalWaiter = {
       verifiedInput,
       logicalHoldToClear,
@@ -1487,6 +1506,8 @@ function _parkRenewalWaiter(
     }
     runtime.pendingRenewalWaiters.add(waiter);
   });
+  void waiterPromise.catch(_noop);
+  return waiterPromise;
 }
 
 type CompleteWithDeferredRenewalOptions = {
@@ -1522,6 +1543,13 @@ async function _runImmediateFinalRenewal(
     return _resolveFailedCheck({
       runtime,
       result: renewed,
+      stopRacing: options.stopRacing,
+    });
+  }
+  if (renewed.value.needsRenewal) {
+    return _resolveFailedCheck({
+      runtime,
+      result: _createUnrenewedLeaseFailure(),
       stopRacing: options.stopRacing,
     });
   }
@@ -1611,12 +1639,14 @@ function _handleCompleteProofSuccess(
     CompleteWithDeferredRenewalOptions & { allowRenew: boolean }
   >,
 ): Promise<PhaseCheckResolution> | PhaseCheckResolution | undefined {
-  if (
-    _needsDeferredRenewal({
-      resident: options.resident,
-      allowRenew: options.allowRenew,
-    })
-  ) {
+  if (options.resident.needsRenewal) {
+    if (options.allowRenew) {
+      return _resolveFailedCheck({
+        runtime: options.runtime,
+        result: _createUnrenewedLeaseFailure(),
+        stopRacing: options.stopRacing,
+      });
+    }
     return _completeAfterDeferredRenewal(options);
   }
   _applyCompletedAttempt(options);

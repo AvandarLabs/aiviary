@@ -205,6 +205,7 @@ type BoundRuntime = {
   lastMode: ExtensionContext["mode"] | undefined;
   disposeMode: "quit" | "replacement" | undefined;
   isRestoring: boolean;
+  isAgentRunActive: boolean;
   activeRunSignal: AbortSignal | undefined;
   lastOrdinaryOutcome: OrdinaryTerminalOutcome | undefined;
   hasTerminalLengthStop: boolean;
@@ -986,6 +987,26 @@ async function _onModelSelect(
   await _ensureLockedModel({ runtime, ctx, currentModel: event.model });
 }
 
+/** Retires unused pending header nonces when no primary turn is prepared. */
+function _retireUnpreparedPendingHeader(runtime: BoundRuntime): void {
+  if (!runtime.correlator.isPrepared()) {
+    runtime.correlator.clearPendingHeader();
+  }
+}
+
+/** Safely reads `ctx.isIdle()`, returning `false` when absent or throwing. */
+function _isContextIdle(ctx: ExtensionContext): boolean {
+  const candidate = ctx as { isIdle?: unknown };
+  if (typeof candidate.isIdle !== "function") {
+    return false;
+  }
+  try {
+    return (candidate.isIdle as () => unknown)() === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Blocks user input until startup verification succeeds and lock holds. */
 async function _onInput(
   options: Readonly<{ runtime: BoundRuntime; ctx: ExtensionContext }>,
@@ -995,6 +1016,9 @@ async function _onInput(
     return { action: "handled" };
   }
   _setCurrentContext({ runtime, ctx });
+  if (!runtime.isAgentRunActive) {
+    _retireUnpreparedPendingHeader(runtime);
+  }
   if (runtime.session.getFailure() !== undefined) {
     _markOneShotExitIfNeeded({ runtime, ctx });
     return { action: "handled" };
@@ -1031,6 +1055,7 @@ function _onAgentRun(
     return;
   }
   _setCurrentContext({ runtime, ctx });
+  _retireUnpreparedPendingHeader(runtime);
   const failure = runtime.session.getFailure();
   if (failure !== undefined) {
     _markOneShotExitIfNeeded({ runtime, ctx });
@@ -1045,7 +1070,22 @@ function _onAgentRun(
   if (runtime.session.isBlocked()) {
     _abortContextSafely(ctx);
     _notifySafely({ ctx, message: UNAVAILABLE_MODEL_MESSAGE });
+    return;
   }
+  runtime.isAgentRunActive = true;
+}
+
+/** Retires stale standalone header nonces when a new agent turn begins. */
+function _onTurnStart(
+  options: Readonly<{ runtime: BoundRuntime; ctx: ExtensionContext }>,
+): void {
+  const { runtime, ctx } = options;
+  if (!runtime.session.isCurrent()) {
+    return;
+  }
+  _setCurrentContext({ runtime, ctx });
+  runtime.isAgentRunActive = true;
+  _retireUnpreparedPendingHeader(runtime);
 }
 
 /** Injects a private per-request token later stripped by `chatTransport`. */
@@ -1066,6 +1106,10 @@ function _onBeforeProviderHeaders(
   }
   const token = randomUUID();
   event.headers[MAGPIE_TURN_CORRELATION_HEADER] = token;
+  if (_isContextIdle(ctx)) {
+    runtime.correlator.recordAuxiliaryHeaderToken(token);
+    return;
+  }
   runtime.correlator.recordHeaderToken(token);
 }
 
@@ -1491,8 +1535,16 @@ function _onSessionCompact(runtime: BoundRuntime): void {
   if (!runtime.session.isCurrent()) {
     return;
   }
-  runtime.correlator.clearPendingHeader();
+  _retireUnpreparedPendingHeader(runtime);
   runtime.accounting.clear();
+}
+
+/** Retires unused standalone header nonces after tree navigation completes. */
+function _onSessionTree(runtime: BoundRuntime): void {
+  if (!runtime.session.isCurrent()) {
+    return;
+  }
+  _retireUnpreparedPendingHeader(runtime);
 }
 
 /** Releases dangling reservations and marks failed one-shot runs nonzero. */
@@ -1508,6 +1560,7 @@ function _onAgentSettled(
     return;
   }
   _setCurrentContext({ runtime, ctx });
+  runtime.isAgentRunActive = false;
   runtime.accounting.clear();
   if (runtime.correlator.isPrepared()) {
     _clearPreparedTurnState(runtime);
@@ -1561,6 +1614,7 @@ function _onFirstFailure(
   }>,
 ): void {
   const { runtime, failure } = options;
+  runtime.isAgentRunActive = false;
   _clearPreparedTurnState(runtime);
   runtime.lastOrdinaryOutcome = undefined;
   runtime.hasTerminalLengthStop = false;
@@ -1599,6 +1653,7 @@ function _closeDispatcherSafely(dispatcher: Dispatcher): Promise<void> {
 function _disposeBoundResources(runtime: BoundRuntime): Promise<void> {
   const keepGate = runtime.disposeMode !== "quit";
   runtime.currentCtx = undefined;
+  runtime.isAgentRunActive = false;
   _clearPreparedTurnState(runtime);
   runtime.lastOrdinaryOutcome = undefined;
   runtime.hasTerminalLengthStop = false;
@@ -1614,8 +1669,8 @@ function _disposeBoundResources(runtime: BoundRuntime): Promise<void> {
   return runtime.closeDispatcherPromise;
 }
 
-/** Records a pi event unsubscribe callback when returned as a function. */
-function _trackUnsubscribe(
+/** Registers one handler on `pi` and tracks its unsubscribe immediately. */
+function _registerOn(
   options: Readonly<{
     runtime: BoundRuntime;
     unsubscribe: (() => void) | undefined;
@@ -1629,111 +1684,110 @@ function _trackUnsubscribe(
 /** Registers session lifecycle and model-selection handlers on `pi`. */
 function _registerLifecycleHandlers(runtime: BoundRuntime): void {
   const { pi } = runtime;
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("session_before_switch", (event, ctx) => {
+  const track = (unsubscribe: (() => void) | undefined) => {
+    _registerOn({ runtime, unsubscribe });
+  };
+  track(
+    pi.on("session_before_switch", (event, ctx) => {
       return _onSessionBeforeSwitch({ runtime, event, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("session_start", (_event, ctx) => {
+  );
+  track(
+    pi.on("session_start", (_event, ctx) => {
       return _onSessionStart({ runtime, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("model_select", (event, ctx) => {
+  );
+  track(
+    pi.on("model_select", (event, ctx) => {
       return _onModelSelect({ runtime, event, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("session_compact", () => {
+  );
+  track(
+    pi.on("session_compact", () => {
       _onSessionCompact(runtime);
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("session_compact_failed", () => {
+  );
+  track(
+    pi.on("session_compact_failed", () => {
       _onSessionCompact(runtime);
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("session_shutdown", (event, ctx) => {
+  );
+  track(
+    pi.on("session_tree", () => {
+      _onSessionTree(runtime);
+    }),
+  );
+  track(
+    pi.on("session_shutdown", (event, ctx) => {
       return _onSessionShutdown({ runtime, event, ctx });
     }),
-  });
+  );
 }
 
 /** Registers provider request, response, and stream observation handlers. */
 function _registerProviderHandlers(runtime: BoundRuntime): void {
   const { pi } = runtime;
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("before_provider_headers", (event, ctx) => {
+  const track = (unsubscribe: (() => void) | undefined) => {
+    _registerOn({ runtime, unsubscribe });
+  };
+  track(
+    pi.on("before_provider_headers", (event, ctx) => {
       _onBeforeProviderHeaders({ runtime, event, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("before_provider_request", (event, ctx) => {
+  );
+  track(
+    pi.on("before_provider_request", (event, ctx) => {
       return _onBeforeProviderRequest({ runtime, event, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("after_provider_response", (_event, ctx) => {
+  );
+  track(
+    pi.on("after_provider_response", (_event, ctx) => {
       _onAfterProviderResponse({ runtime, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("provider_stream_event", (event, ctx) => {
+  );
+  track(
+    pi.on("provider_stream_event", (event, ctx) => {
       _onProviderStreamEvent({ runtime, event, ctx });
     }),
-  });
+  );
 }
 
 /** Registers input, agent, message, settlement, and tool guard handlers. */
 function _registerGuardHandlers(runtime: BoundRuntime): void {
   const { pi } = runtime;
+  const track = (unsubscribe: (() => void) | undefined) => {
+    _registerOn({ runtime, unsubscribe });
+  };
   const onAgentRun = (_event: unknown, ctx: ExtensionContext): void => {
     _onAgentRun({ runtime, ctx });
   };
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("input", (_event, ctx) => {
+  track(
+    pi.on("input", (_event, ctx) => {
       return _onInput({ runtime, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("before_agent_start", onAgentRun),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("agent_start", onAgentRun),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("message_end", (event, ctx) => {
+  );
+  track(pi.on("before_agent_start", onAgentRun));
+  track(pi.on("agent_start", onAgentRun));
+  track(
+    pi.on("turn_start", (_event, ctx) => {
+      _onTurnStart({ runtime, ctx });
+    }),
+  );
+  track(
+    pi.on("message_end", (event, ctx) => {
       return _onMessageEnd({ runtime, event, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("tool_call", (_event, ctx) => {
+  );
+  track(
+    pi.on("tool_call", (_event, ctx) => {
       return _onToolCall({ runtime, ctx });
     }),
-  });
-  _trackUnsubscribe({
-    runtime,
-    unsubscribe: pi.on("agent_settled", (event, ctx) => {
+  );
+  track(
+    pi.on("agent_settled", (event, ctx) => {
       _onAgentSettled({ runtime, event, ctx });
     }),
-  });
+  );
 }
 
 /** Creates the mutable bound runtime record for one extension instance. */
@@ -1760,6 +1814,7 @@ function _createBoundRuntime(
     lastMode: undefined,
     disposeMode: undefined,
     isRestoring: false,
+    isAgentRunActive: false,
     activeRunSignal: undefined,
     lastOrdinaryOutcome: undefined,
     hasTerminalLengthStop: false,

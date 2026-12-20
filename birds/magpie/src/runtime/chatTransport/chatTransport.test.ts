@@ -302,6 +302,7 @@ function _createHealthySnapshot(
     foreignIdentities: [],
     acquired: false,
     hasLongerLease: false,
+    needsRenewal: false,
     warnings: [],
     runner: "mlx",
     ...overrides,
@@ -3462,5 +3463,112 @@ describe("installChatTransport", () => {
     expect(correlator.hasConfirmedPrimaryResponse()).toBe(true);
     session.cancelAttempt();
     dispose();
+  });
+
+  it("prevents a header-filtered standalone auxiliary fetch from demoting the next tagged primary turn", () => {
+    const correlator = createTurnCorrelator();
+    const summaryHash = hashChatPayload({
+      messages: [{ role: "user", content: "branch summary" }],
+    });
+    const preparedPrimary = [{ role: "user", content: "primary prompt" }];
+    const transformedPrimary = [
+      { role: "user", content: "transformed primary prompt" },
+    ];
+
+    correlator.recordHeaderToken("summary-filtered");
+    expect(
+      correlator.correlate({
+        correlationToken: undefined,
+        payloadHash: summaryHash,
+      }),
+    ).toEqual({ kind: "auxiliary" });
+
+    correlator.recordHeaderToken("primary-1");
+    correlator.beginPreparedTurn({ messages: preparedPrimary });
+    const primaryResult = correlator.correlate({
+      correlationToken: "primary-1",
+      payloadHash: hashChatPayload({ messages: transformedPrimary }),
+    });
+    expect(primaryResult.kind).toBe("primary");
+    if (primaryResult.kind === "primary") {
+      expect(primaryResult.shouldRecomputeEstimate).toBe(true);
+      primaryResult.onAttemptSettled(true);
+    }
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(true);
+  });
+
+  it("prevents an abandoned standalone auxiliary header hook from demoting a subsequent tagged primary", () => {
+    const correlator = createTurnCorrelator();
+    const primaryMessages = [{ role: "user", content: "healthy primary" }];
+    const primaryHash = hashChatPayload({ messages: primaryMessages });
+    const summaryHash = hashChatPayload({
+      messages: [{ role: "user", content: "delayed summary" }],
+    });
+
+    correlator.recordHeaderToken("abandoned-summary");
+    correlator.recordHeaderToken("primary-2");
+    correlator.beginPreparedTurn({ messages: primaryMessages });
+
+    const primaryResult = correlator.correlate({
+      correlationToken: "primary-2",
+      payloadHash: primaryHash,
+    });
+    expect(primaryResult.kind).toBe("primary");
+    if (primaryResult.kind === "primary") {
+      primaryResult.onAttemptSettled(true);
+    }
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(true);
+    expect(
+      correlator.correlate({
+        correlationToken: "abandoned-summary",
+        payloadHash: summaryHash,
+      }),
+    ).toEqual({ kind: "auxiliary" });
+  });
+
+  it("isolates an interleaved summary header issued before primary preparation without misattributing it", () => {
+    const correlator = createTurnCorrelator();
+    const primaryMessages = [{ role: "user", content: "primary request" }];
+    const summaryMessages = [{ role: "user", content: "concurrent summary" }];
+
+    correlator.recordHeaderToken("primary-3");
+    correlator.recordHeaderToken("summary-3");
+    correlator.beginPreparedTurn({ messages: primaryMessages });
+
+    expect(
+      correlator.correlate({
+        correlationToken: "summary-3",
+        payloadHash: hashChatPayload({ messages: summaryMessages }),
+      }),
+    ).toEqual({ kind: "auxiliary" });
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
+
+    const primaryResult = correlator.correlate({
+      correlationToken: "primary-3",
+      payloadHash: hashChatPayload({ messages: primaryMessages }),
+    });
+    expect(primaryResult.kind).toBe("primary");
+    if (primaryResult.kind === "primary") {
+      primaryResult.onAttemptSettled(true);
+    }
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(true);
+  });
+
+  it("still leaves a header-filtered primary unconfirmed after a filtered or abandoned standalone summary", () => {
+    const correlator = createTurnCorrelator();
+    const primaryMessages = [{ role: "user", content: "unconfirmed primary" }];
+    const primaryHash = hashChatPayload({ messages: primaryMessages });
+
+    correlator.recordHeaderToken("summary-abandoned");
+    correlator.recordHeaderToken("primary-filtered");
+    correlator.beginPreparedTurn({ messages: primaryMessages });
+
+    expect(
+      correlator.correlate({
+        correlationToken: undefined,
+        payloadHash: primaryHash,
+      }),
+    ).toEqual({ kind: "auxiliary" });
+    expect(correlator.hasConfirmedPrimaryResponse()).toBe(false);
   });
 });

@@ -319,6 +319,7 @@ describe("ensureReady cold-load admission", () => {
         foreignIdentities: [],
         acquired: true,
         hasLongerLease: false,
+        needsRenewal: false,
         warnings: [],
         runner: "mlx",
       },
@@ -2625,7 +2626,7 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
     expect(!result.ok && result.code).toBe("unsafe-mixed-renewal");
   });
 
-  it("marks renewalDeferred when allowRenew is false on a healthy 5m solo resident", async () => {
+  it("marks needsRenewal when allowRenew is false on a healthy 5m solo resident", async () => {
     const shortTarget = createResidentTargetObservation({
       expiresAtMs: FIXED_NOW_MS + 300_000,
     });
@@ -2652,7 +2653,7 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
     expect(result.ok).toBe(true);
     expect(harness.calls).not.toContain("acquire");
     if (result.ok) {
-      expect(result.value.renewalDeferred).toBe(true);
+      expect(result.value.needsRenewal).toBe(true);
       expect(result.value.remainingMs).toBe(300_000);
     }
   });
@@ -2741,5 +2742,256 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
     expect(result.ok).toBe(true);
     expect(overlapHarness.calls).not.toContain("acquire");
     expect(overlapHarness.warningMessages).toEqual([]);
+  });
+
+  function _buildDriftResidentStep(
+    options: Readonly<{
+      expiresAtMs: number;
+      foreignIdentities: ReadonlyArray<
+        Readonly<{ name: string; digest: string }>
+      >;
+    }>,
+  ): ScriptStep<ResidentsObservation> {
+    return {
+      ok: true,
+      value: createResidentsObservation({
+        target: createResidentTargetObservation({
+          expiresAtMs: options.expiresAtMs,
+        }),
+        foreignIdentities: options.foreignIdentities,
+      }),
+    };
+  }
+
+  function _createExpiryDriftHarness(
+    options: Readonly<{
+      initialExpiryMs: number;
+      driftedExpiryMs: number;
+      postAcquireExpiryMs?: number;
+      foreignIdentities?: ReadonlyArray<
+        Readonly<{ name: string; digest: string }>
+      >;
+      failAcquire?: boolean;
+    }>,
+  ) {
+    const foreignIdentities = options.foreignIdentities ?? [];
+    const expiries = [
+      options.initialExpiryMs,
+      options.driftedExpiryMs,
+      ...(options.postAcquireExpiryMs === undefined
+        ? []
+        : [options.postAcquireExpiryMs]),
+    ];
+    const residents = expiries.map((expiresAtMs) => {
+      return _buildDriftResidentStep({ expiresAtMs, foreignIdentities });
+    });
+    const acquire: Array<ScriptStep<AcquireObservation>> | undefined =
+      options.failAcquire
+        ? [
+            {
+              ok: false,
+              failure: {
+                available: false,
+                message: "Simulated acquire failure.",
+                fix: "Check `ollama ps`, then relaunch Magpie.",
+              },
+            },
+          ]
+        : undefined;
+    return _createReadinessHarness({ residents, acquire, throwOnMemory: true });
+  }
+
+  it("renews a solo target when skip-renewal final PS shows expiry drifted from 20m to 5m at fixed clock", async () => {
+    const harness = _createExpiryDriftHarness({
+      initialExpiryMs: FIXED_NOW_MS + 1_200_000,
+      driftedExpiryMs: FIXED_NOW_MS + 300_000,
+      postAcquireExpiryMs: FIXED_NOW_MS + 600_000,
+    });
+    const result = await ensureReady({
+      phase: "complete",
+      dependencies: harness.dependencies,
+    });
+    expect(harness.calls).toEqual([
+      "installed",
+      "configuration",
+      "residents",
+      "residents",
+      "acquire",
+      "residents",
+    ]);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.acquired).toBe(true);
+      expect(result.value.remainingMs).toBe(600_000);
+      expect(result.value.needsRenewal).toBe(false);
+    }
+  });
+
+  it("enforces the 9m post-acquire proof rule when skip-renewal drift triggers solo renewal", async () => {
+    const harness = _createExpiryDriftHarness({
+      initialExpiryMs: FIXED_NOW_MS + 1_200_000,
+      driftedExpiryMs: FIXED_NOW_MS + 300_000,
+      postAcquireExpiryMs: FIXED_NOW_MS + 539_999,
+    });
+    const result = await ensureReady({
+      phase: "complete",
+      dependencies: harness.dependencies,
+    });
+    expect(harness.calls).toContain("acquire");
+    expect(!result.ok && result.code).toBe("post-acquire-proof-failed");
+  });
+
+  it("fails when skip-renewal drift triggers solo renewal and acquire fails", async () => {
+    const harness = _createExpiryDriftHarness({
+      initialExpiryMs: FIXED_NOW_MS + 1_200_000,
+      driftedExpiryMs: FIXED_NOW_MS + 300_000,
+      failAcquire: true,
+    });
+    const result = await ensureReady({
+      phase: "complete",
+      dependencies: harness.dependencies,
+    });
+    expect(harness.calls).toContain("acquire");
+    expect(!result.ok && result.code).toBe("ollama-error");
+  });
+
+  it.each([true, false])(
+    "fails unsafe-mixed-renewal without acquire when skip-renewal PS drifts 20m to 5m with unchanged foreign model (allowRenew=%s)",
+    async (allowRenew) => {
+      const harness = _createExpiryDriftHarness({
+        initialExpiryMs: FIXED_NOW_MS + 1_200_000,
+        driftedExpiryMs: FIXED_NOW_MS + 300_000,
+        foreignIdentities: [
+          { name: "alpha:latest", digest: FOREIGN_DIGEST_ALPHA },
+        ],
+      });
+      const result = await ensureReady({
+        phase: "complete",
+        allowRenew,
+        dependencies: harness.dependencies,
+      });
+      expect(harness.calls).not.toContain("acquire");
+      expect(!result.ok && result.code).toBe("unsafe-mixed-renewal");
+    },
+  );
+
+  it("renews and warns once when skip-renewal PS shortens an indefinite lease to 5m on complete", async () => {
+    const preObs = createResidentsObservation({
+      target: createResidentTargetObservation({
+        expiresAtMs: READINESS_THRESHOLDS.indefiniteExpiresAtMs,
+      }),
+    });
+    const pre = await ensureReady({
+      phase: "request",
+      dependencies: _createReadinessHarness({
+        residents: [
+          { ok: true, value: preObs },
+          { ok: true, value: preObs },
+        ],
+        throwOnMemory: true,
+      }).dependencies,
+    });
+    expect(pre.ok).toBe(true);
+    const harness = _createExpiryDriftHarness({
+      initialExpiryMs: READINESS_THRESHOLDS.indefiniteExpiresAtMs,
+      driftedExpiryMs: FIXED_NOW_MS + 300_000,
+      postAcquireExpiryMs: FIXED_NOW_MS + 600_000,
+    });
+    const result = await ensureReady({
+      phase: "complete",
+      previous: pre.ok ? pre.value : undefined,
+      dependencies: harness.dependencies,
+    });
+    expect(result.ok).toBe(true);
+    expect(harness.calls).toContain("acquire");
+    expect(harness.warningMessages).toHaveLength(1);
+    expect(harness.warningMessages[0]).toContain("indefinite");
+    if (result.ok) {
+      expect(result.value.acquired).toBe(true);
+      expect(result.value.needsRenewal).toBe(false);
+    }
+  });
+
+  it("marks needsRenewal on 20m-to-5m drift with allowRenew false and rejects below 2m", async () => {
+    const deferredHarness = _createExpiryDriftHarness({
+      initialExpiryMs: FIXED_NOW_MS + 1_200_000,
+      driftedExpiryMs: FIXED_NOW_MS + 300_000,
+    });
+    const deferred = await ensureReady({
+      phase: "complete",
+      allowRenew: false,
+      dependencies: deferredHarness.dependencies,
+    });
+    expect(deferredHarness.calls).not.toContain("acquire");
+    expect(deferred.ok).toBe(true);
+    if (deferred.ok) {
+      expect(deferred.value.acquired).toBe(false);
+      expect(deferred.value.needsRenewal).toBe(true);
+    }
+
+    const tooShortHarness = _createExpiryDriftHarness({
+      initialExpiryMs: FIXED_NOW_MS + 1_200_000,
+      driftedExpiryMs: FIXED_NOW_MS + 90_000,
+    });
+    const tooShort = await ensureReady({
+      phase: "complete",
+      allowRenew: false,
+      dependencies: tooShortHarness.dependencies,
+    });
+    expect(tooShortHarness.calls).not.toContain("acquire");
+    expect(!tooShort.ok && tooShort.code).toBe("final-proof-failed");
+  });
+
+  it("exposes authoritative needsRenewal false for 9m post-acquire and unchanged-expiry elapsed time", async () => {
+    const shortTarget = createResidentTargetObservation({
+      expiresAtMs: FIXED_NOW_MS + 300_000,
+    });
+    const acquiredHarness = _createReadinessHarness({
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({ target: shortTarget }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({ target: shortTarget }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({
+            target: createResidentTargetObservation({
+              expiresAtMs: FIXED_NOW_MS + 540_000,
+            }),
+          }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+    const acquired = await ensureReady({
+      phase: "complete",
+      dependencies: acquiredHarness.dependencies,
+    });
+    expect(acquired.ok && acquired.value.acquired).toBe(true);
+    expect(acquired.ok && acquired.value.needsRenewal).toBe(false);
+
+    const unchangedRes = createResidentsObservation({
+      target: createResidentTargetObservation({
+        expiresAtMs: FIXED_NOW_MS + 600_000,
+      }),
+    });
+    const elapsedHarness = _createReadinessHarness({
+      residents: [
+        { ok: true, value: unchangedRes },
+        { ok: true, value: unchangedRes },
+      ],
+      nowSequence: [FIXED_NOW_MS, FIXED_NOW_MS + 480_000],
+      throwOnMemory: true,
+    });
+    const elapsed = await ensureReady({
+      phase: "complete",
+      dependencies: elapsedHarness.dependencies,
+    });
+    expect(elapsed.ok && elapsed.value.acquired).toBe(false);
+    expect(elapsed.ok && elapsed.value.needsRenewal).toBe(false);
   });
 });

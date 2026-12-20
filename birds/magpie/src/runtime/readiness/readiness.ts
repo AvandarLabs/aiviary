@@ -90,7 +90,7 @@ export type VerifiedResidentSnapshot = {
   foreignIdentities: ForeignResidentIdentity[];
   acquired: boolean;
   hasLongerLease: boolean;
-  renewalDeferred?: boolean;
+  needsRenewal: boolean;
   warnings: string[];
   runner?: string;
 };
@@ -141,7 +141,7 @@ type SnapshotBuildOptions = {
   checkedAtMs: number;
   residents: Readonly<ResidentsObservation>;
   acquired: boolean;
-  renewalDeferred?: boolean;
+  allowRenew: boolean;
   previous: Readonly<VerifiedResidentSnapshot> | undefined;
   warnings: readonly string[];
 };
@@ -152,7 +152,6 @@ type FinalizeSnapshotOptions = {
   checkedAtMs: number;
   residents: Readonly<ResidentsObservation>;
   acquired: boolean;
-  renewalDeferred?: boolean;
 };
 
 type TargetValidationOptions = {
@@ -190,7 +189,6 @@ type ProveResidentsOptions = {
   minRemainingMs: number;
   allowIndefinite: boolean;
   acquired: boolean;
-  renewalDeferred?: boolean;
   failureCode: ReadinessFailureCode;
   contextLabel: string;
 };
@@ -624,6 +622,12 @@ function _createVerifiedSnapshot(
   const { target, checkedAtMs } = options;
   const indefinite = target.isIndefiniteLease;
   const remainingMs = indefinite ? undefined : target.expiresAtMs - checkedAtMs;
+  const needsRenewal =
+    !options.acquired &&
+    !options.allowRenew &&
+    !indefinite &&
+    remainingMs !== undefined &&
+    remainingMs < READINESS_THRESHOLDS.skipRenewMs;
   const snapshot: VerifiedResidentSnapshot = {
     name: target.name,
     digest: target.digest,
@@ -647,11 +651,9 @@ function _createVerifiedSnapshot(
       acquired: options.acquired,
       previous: options.previous,
     }),
+    needsRenewal,
     warnings: [...options.warnings],
   };
-  if (options.renewalDeferred === true) {
-    snapshot.renewalDeferred = true;
-  }
   if (target.runner !== undefined) {
     snapshot.runner = target.runner;
   }
@@ -671,7 +673,7 @@ function _finalizeVerifiedSnapshot(
       checkedAtMs: options.checkedAtMs,
       residents: options.residents,
       acquired: options.acquired,
-      renewalDeferred: options.renewalDeferred,
+      allowRenew: options.context.allowRenew,
       previous: options.context.previous,
       warnings: options.context.warnings,
     }),
@@ -832,7 +834,12 @@ function _validateResidentTarget(
 
 /** Verifies foreign inventory stability and target presence for final proof. */
 function _validateFinalProofEnvelope(
-  options: Readonly<ProveResidentsOptions>,
+  options: Readonly<
+    Pick<
+      ProveResidentsOptions,
+      "finalResidents" | "expectedForeign" | "failureCode" | "contextLabel"
+    >
+  >,
 ): { ok: true; target: ResidentTargetObservation } | ReadinessFailureResult {
   const { finalResidents, expectedForeign, failureCode, contextLabel } =
     options;
@@ -883,17 +890,12 @@ function _proveResidentsSnapshot(
   if (!validated.ok) {
     return validated;
   }
-  const renewalDeferred =
-    options.renewalDeferred === true &&
-    !validated.isIndefinite &&
-    validated.remainingMs < READINESS_THRESHOLDS.skipRenewMs;
   return _finalizeVerifiedSnapshot({
     context: options.context,
     target: envelope.target,
     checkedAtMs: options.nowMs,
     residents: options.finalResidents,
     acquired: options.acquired,
-    renewalDeferred,
   });
 }
 
@@ -1027,21 +1029,139 @@ async function _handleAbsentTarget(
   return await _admitColdLoad(options.context);
 }
 
+/** Returns true when `finalTarget` changed absolute expiry from `initial`. */
+function _didAbsoluteExpiryChange(
+  options: Readonly<{
+    initialTarget: Readonly<ResidentTargetObservation>;
+    finalTarget: Readonly<ResidentTargetObservation>;
+  }>,
+): boolean {
+  return (
+    options.finalTarget.isIndefiniteLease !==
+      options.initialTarget.isIndefiniteLease ||
+    options.finalTarget.expiresAtMs !== options.initialTarget.expiresAtMs
+  );
+}
+
+/** Applies the renewal decision to a changed skip-renewal final proof read. */
+async function _applyChangedLeaseRenewalDecision(
+  options: Readonly<{
+    context: ReadinessContext;
+    initialResidents: Readonly<ResidentsObservation>;
+    finalState: Readonly<{ residents: ResidentsObservation; nowMs: number }>;
+    target: Readonly<ResidentTargetObservation>;
+    lease: Extract<ValidatedLease, { ok: true }>;
+  }>,
+): Promise<ReadinessResult> {
+  const { context, initialResidents, finalState, target, lease } = options;
+  if (
+    lease.isIndefinite ||
+    lease.remainingMs >= READINESS_THRESHOLDS.skipRenewMs
+  ) {
+    return _finalizeVerifiedSnapshot({
+      context,
+      target,
+      checkedAtMs: finalState.nowMs,
+      residents: finalState.residents,
+      acquired: false,
+    });
+  }
+  if (finalState.residents.foreignCount > 0) {
+    return _buildUnsafeMixedRenewalFailure({
+      foreignCount: finalState.residents.foreignCount,
+      initialRemainingMs: lease.remainingMs,
+    });
+  }
+  if (!context.allowRenew) {
+    return _proveResidentsSnapshot({
+      context,
+      finalResidents: finalState.residents,
+      expectedForeign: initialResidents.foreignIdentities,
+      nowMs: finalState.nowMs,
+      minRemainingMs: READINESS_THRESHOLDS.finalProofMinRemainingMs,
+      allowIndefinite: false,
+      acquired: false,
+      failureCode: "final-proof-failed",
+      contextLabel: "warm final proof",
+    });
+  }
+  return await _acquireAndProve({ context, expectedForeign: [] });
+}
+
+/** Validates and resolves a skip-renewal read whose absolute expiry changed. */
+async function _verifyChangedWarmLease(
+  options: Readonly<{
+    context: ReadinessContext;
+    initialResidents: Readonly<ResidentsObservation>;
+    finalState: Readonly<{ residents: ResidentsObservation; nowMs: number }>;
+  }>,
+): Promise<ReadinessResult> {
+  const { context, initialResidents, finalState } = options;
+  if (finalState.residents.target !== undefined) {
+    _recordShortenedLeaseIfObserved({
+      context,
+      target: finalState.residents.target,
+    });
+  }
+  const envelope = _validateFinalProofEnvelope({
+    finalResidents: finalState.residents,
+    expectedForeign: initialResidents.foreignIdentities,
+    failureCode: "final-proof-failed",
+    contextLabel: "warm final proof",
+  });
+  if (!envelope.ok) {
+    return envelope;
+  }
+  const lease = _validateResidentTarget({
+    target: envelope.target,
+    nowMs: finalState.nowMs,
+    minRemainingMs: 1,
+    allowIndefinite: true,
+    healthCode: "final-proof-failed",
+    leaseCode: "final-proof-failed",
+    contextLabel: "warm final proof",
+  });
+  if (!lease.ok) {
+    return lease;
+  }
+  return await _applyChangedLeaseRenewalDecision({
+    context,
+    initialResidents,
+    finalState,
+    target: envelope.target,
+    lease,
+  });
+}
+
 /** Verifies fresh PS without acquiring for a long-lived or indefinite lease. */
 async function _verifyWarmWithoutAcquire(
   options: Readonly<{
     context: ReadinessContext;
     initialResidents: Readonly<ResidentsObservation>;
-    renewalDeferred?: boolean;
+    initialTarget?: Readonly<ResidentTargetObservation>;
   }>,
 ): Promise<ReadinessResult> {
-  const { context, initialResidents } = options;
+  const { context, initialResidents, initialTarget } = options;
   const finalState = await _readResidentsWithClock({
     dependencies: context.dependencies,
     signal: context.signal,
   });
   if (!finalState.ok) {
     return finalState;
+  }
+  if (
+    initialTarget !== undefined &&
+    finalState.residents.target !== undefined &&
+    _didAbsoluteExpiryChange({
+      initialTarget,
+      finalTarget: finalState.residents.target,
+    })
+  ) {
+    return await _verifyChangedWarmLease({
+      context,
+      initialResidents,
+      finalState,
+    });
   }
   return _proveResidentsSnapshot({
     context,
@@ -1051,7 +1171,6 @@ async function _verifyWarmWithoutAcquire(
     minRemainingMs: READINESS_THRESHOLDS.finalProofMinRemainingMs,
     allowIndefinite: true,
     acquired: false,
-    renewalDeferred: options.renewalDeferred,
     failureCode: "final-proof-failed",
     contextLabel: "warm final proof",
   });
@@ -1180,15 +1299,20 @@ async function _verifyOrRenewPresentTarget(
   options: Readonly<{
     context: ReadinessContext;
     initialResidents: Readonly<ResidentsObservation>;
+    initialTarget: Readonly<ResidentTargetObservation>;
     initialLease: Extract<ValidatedLease, { ok: true }>;
   }>,
 ): Promise<ReadinessResult> {
-  const { context, initialResidents, initialLease } = options;
+  const { context, initialResidents, initialTarget, initialLease } = options;
   if (
     initialLease.isIndefinite ||
     initialLease.remainingMs >= READINESS_THRESHOLDS.skipRenewMs
   ) {
-    return await _verifyWarmWithoutAcquire({ context, initialResidents });
+    return await _verifyWarmWithoutAcquire({
+      context,
+      initialResidents,
+      initialTarget,
+    });
   }
   if (!context.allowRenew) {
     if (initialResidents.foreignCount > 0) {
@@ -1200,7 +1324,6 @@ async function _verifyOrRenewPresentTarget(
     return await _verifyWarmWithoutAcquire({
       context,
       initialResidents,
-      renewalDeferred: true,
     });
   }
   return await _renewWarmTarget({
@@ -1239,6 +1362,7 @@ async function _handlePresentTarget(
   return await _verifyOrRenewPresentTarget({
     context,
     initialResidents,
+    initialTarget: target,
     initialLease,
   });
 }

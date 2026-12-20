@@ -279,6 +279,16 @@ async function _triggerBrokenReload(
   });
 }
 
+async function _readRpcSessionFile(
+  options: Readonly<{ rpc: Readonly<RpcSessionDriver>; id: string }>,
+): Promise<string | undefined> {
+  const state = await options.rpc.sendCommand({
+    id: options.id,
+    type: "get_state",
+  });
+  return (state["data"] as { sessionFile?: string } | undefined)?.sessionFile;
+}
+
 async function _assertFailedReloadBlocksForeignSwitch(
   options: Readonly<{
     rpc: Readonly<RpcSessionDriver>;
@@ -290,13 +300,10 @@ async function _assertFailedReloadBlocksForeignSwitch(
 ): Promise<void> {
   const { rpc, markerPath, sessionDir, foreignFile, expectedStderrFragment } =
     options;
-  const beforeState = await rpc.sendCommand({
+  const originalSession = await _readRpcSessionFile({
+    rpc,
     id: "state-before",
-    type: "get_state",
   });
-  const originalSession = (
-    beforeState["data"] as { sessionFile?: string } | undefined
-  )?.sessionFile;
   const beforeInventory = (await readdir(sessionDir)).sort();
   await _triggerBrokenReload({ rpc, markerPath });
 
@@ -311,13 +318,7 @@ async function _assertFailedReloadBlocksForeignSwitch(
   expect(
     foreignSwitch["success"] === false || foreignData?.cancelled === true,
   ).toBe(true);
-  const afterState = await rpc.sendCommand({
-    id: "state-after",
-    type: "get_state",
-  });
-  const currentSession = (
-    afterState["data"] as { sessionFile?: string } | undefined
-  )?.sessionFile;
+  const currentSession = await _readRpcSessionFile({ rpc, id: "state-after" });
   expect(currentSession).not.toBe(foreignFile);
   expect(currentSession).toBe(originalSession);
   expect((await readdir(sessionDir)).sort()).toEqual(beforeInventory);
@@ -909,6 +910,30 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
     }
   }
 
+  function _createImportRuntime(
+    options: Readonly<{
+      manager: SessionManager;
+      sessionFile: string | undefined;
+      project: string;
+    }>,
+  ): AgentSessionRuntime {
+    return new AgentSessionRuntime(
+      {
+        sessionManager: options.manager,
+        sessionFile: options.sessionFile,
+        extensionRunner: {
+          hasHandlers: () => {
+            return false;
+          },
+        },
+      } as never,
+      { cwd: options.project, agentDir: options.project } as never,
+      async () => {
+        throw new Error("createRuntime should not run");
+      },
+    );
+  }
+
   async function _runDetachedImportCheck(
     options: Readonly<{
       sessionDir: string;
@@ -936,21 +961,11 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
         { type: "session_shutdown", reason: "reload" },
         ctx,
       );
-      const runtime = new AgentSessionRuntime(
-        {
-          sessionManager: manager,
-          sessionFile: originalFile,
-          extensionRunner: {
-            hasHandlers: () => {
-              return false;
-            },
-          },
-        } as never,
-        { cwd: options.project, agentDir: options.project } as never,
-        async () => {
-          throw new Error("createRuntime should not run");
-        },
-      );
+      const runtime = _createImportRuntime({
+        manager,
+        sessionFile: originalFile,
+        project: options.project,
+      });
       await expect(
         runtime.importFromJsonl(options.foreignFile),
       ).rejects.toThrow(/replacement|relaunch Magpie/i);

@@ -134,6 +134,7 @@ function _createResidentSnapshot(
     foreignIdentities: [],
     acquired: false,
     hasLongerLease: false,
+    needsRenewal: false,
     warnings: [],
     runner: "mlx",
     ...overrides,
@@ -3351,5 +3352,145 @@ describe("bindSession", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  async function _runStandaloneSummary(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctx: Record<string, unknown>;
+      mode: "filtered" | "abandoned";
+      emitTree?: boolean;
+    }>,
+  ): Promise<void> {
+    const summaryHeaders: Record<string, string> = {};
+    await options.ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers: summaryHeaders },
+      options.ctx,
+    );
+    if (options.mode === "filtered") {
+      await _postChatPayload({
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "branch summary" }],
+        },
+      });
+    }
+    if (options.emitTree === true) {
+      await options.ext.emit(
+        "session_tree",
+        { type: "session_tree", newLeafId: "leaf-1", oldLeafId: "leaf-0" },
+        options.ctx,
+      );
+    }
+  }
+
+  it.each([
+    {
+      label: "filtered without session_tree",
+      mode: "filtered" as const,
+      emitTree: false,
+    },
+    {
+      label: "filtered with session_tree",
+      mode: "filtered" as const,
+      emitTree: true,
+    },
+    {
+      label: "abandoned without session_tree",
+      mode: "abandoned" as const,
+      emitTree: false,
+    },
+  ])(
+    "accepts a healthy tagged primary turn after a $label standalone summary",
+    async ({ mode, emitTree }) => {
+      const { owner, ext, ctxHandle, handle } =
+        await _createStartedBindHarness();
+      await _runStandaloneSummary({ ext, ctx: ctxHandle.ctx, mode, emitTree });
+      expect(
+        await ext.emit(
+          "input",
+          { type: "input", text: "next prompt" },
+          ctxHandle.ctx,
+        ),
+      ).toEqual({ action: "continue" });
+      await ext.emit("agent_start", { type: "agent_start" }, ctxHandle.ctx);
+      const accepted = await _emitVerifiedTurn({
+        ext,
+        ctx: ctxHandle.ctx,
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "primary after summary" }],
+        },
+        outgoingPayload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "transformed primary" }],
+        },
+        promptTokens: 100,
+      });
+      expect(accepted).toBeUndefined();
+      expect(owner.getFailure()).toBeUndefined();
+      expect(handle.session.getSnapshot().lastVerifiedInput).toBe(100);
+    },
+  );
+
+  it("scopes idle standalone summary headers as auxiliary even without input or session_tree hooks", async () => {
+    const { owner, ext, ctxHandle, handle } = await _createStartedBindHarness();
+    let idle = true;
+    ctxHandle.ctx["isIdle"] = () => {
+      return idle;
+    };
+    await _runStandaloneSummary({
+      ext,
+      ctx: ctxHandle.ctx,
+      mode: "abandoned",
+      emitTree: false,
+    });
+    idle = false;
+    const accepted = await _emitVerifiedTurn({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: {
+        model: MAGPIE_MODEL.id,
+        messages: [{ role: "user", content: "short primary" }],
+      },
+      outgoingPayload: {
+        model: MAGPIE_MODEL.id,
+        messages: [{ role: "user", content: "expanded primary payload" }],
+      },
+      promptTokens: 100,
+    });
+    expect(accepted).toBeUndefined();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(handle.session.getSnapshot().lastVerifiedInput).toBe(100);
+  });
+
+  it("still latches input-unverified when a primary turn's own header is filtered after a standalone summary", async () => {
+    const { owner, ext, ctxHandle, reportError } =
+      await _createStartedBindHarness({ mode: "json" });
+    await _runStandaloneSummary({
+      ext,
+      ctx: ctxHandle.ctx,
+      mode: "filtered",
+      emitTree: true,
+    });
+    await ext.emit("input", { type: "input", text: "next" }, ctxHandle.ctx);
+    await ext.emit("agent_start", { type: "agent_start" }, ctxHandle.ctx);
+    const blocked = await _emitVerifiedTurn({
+      ext,
+      ctx: ctxHandle.ctx,
+      stripHeader: true,
+      promptTokens: 100,
+    });
+    expect(blocked).toMatchObject({
+      message: {
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()?.code).toBe("input-unverified");
+    expect(reportError).toHaveBeenCalledTimes(1);
   });
 });
