@@ -1,16 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isTargetName, MAGPIE_MODEL } from "../prescription/prescription.ts";
 
-/** Magpie's prescribed local model and its Ollama-compatible API settings. */
-export const MAGPIE_MODEL = {
-  provider: "ollama",
-  id: "inkling-2-mini-128k",
-  baseUrl: "http://localhost:11434/v1",
-  api: "openai-completions",
-  apiKey: "ollama",
-  contextWindow: 131072,
-  maxTokens: 32768,
-} as const;
+export { MAGPIE_MODEL };
 
 const OLLAMA_TAGS_URL = "http://localhost:11434/api/tags";
 
@@ -109,10 +101,10 @@ export async function writeMagpieModelsConfig(agentDir: string): Promise<void> {
           {
             id: MAGPIE_MODEL.id,
             name: MAGPIE_MODEL.id,
-            input: ["text"],
+            input: [MAGPIE_MODEL.input],
             contextWindow: MAGPIE_MODEL.contextWindow,
             maxTokens: MAGPIE_MODEL.maxTokens,
-            compat: { maxTokensField: "max_tokens" },
+            compat: { maxTokensField: MAGPIE_MODEL.maxTokensField },
           },
         ],
       },
@@ -149,7 +141,7 @@ export async function checkMagpieModel(
   }
 
   const hasMagpieModel = modelNames.some((name) => {
-    return name === MAGPIE_MODEL.id || name.startsWith(`${MAGPIE_MODEL.id}:`);
+    return isTargetName(name);
   });
   return hasMagpieModel
     ? { available: true }

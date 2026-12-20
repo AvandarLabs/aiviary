@@ -176,15 +176,23 @@ internal helpers in `packages/core/src/`:
   explicitly trusted local extensions.
 
 Magpie opts into both `BirdDefinition.lockedModel` and
-`BirdDefinition.isolation`. Instead of reading or merging persistent
-`~/.magpie/agent/models.json` or `settings.json`, `writeMagpieModelsConfig()`
-writes an exclusive fresh Ollama-only `models.json` inside each launch's private
-agent directory for `inkling-2-mini-128k` (131072-token context window, 32768
-max tokens, `input: ["text"]`, `compat.maxTokensField: "max_tokens"`).
-`checkMagpieModel()` verifies `http://localhost:11434/api/tags` reports that
-model within 3000 ms with HTTP redirects denied before a session starts. Magpie
-keeps the base model prescribed through M9; M10 re-evaluates the adapter after
-the harness is built out. `--model`, `--provider`, and `--models` are refused,
+`BirdDefinition.isolation`. One frozen prescription (`MAGPIE_MODEL` in
+`birds/magpie/src/model/prescription/prescription.ts`) drives `lockedModel` in
+`birds/magpie/src/main.ts`, strict bare/`:latest` and SHA-256 digest matching,
+and private registry generation; see [`docs/magpie-runtime.md`](magpie-runtime.md)
+for the model contract, lock ownership, and deliberate digest replacement
+policy. Instead of reading or merging persistent `~/.magpie/agent/models.json`
+or `settings.json`, `writeMagpieModelsConfig()` projects only the provider and
+model fields pi expects into an exclusive (`wx`, `0600`) Ollama-only
+`models.json` inside each launch's `0700` private agent directory, targeting
+loopback `http://127.0.0.1:11434/v1` for `inkling-2-mini-128k` (131072-token
+context window, 32768 max tokens, `input: ["text"]`,
+`compat.maxTokensField: "max_tokens"`), keeping runtime-only fields such as the
+pinned digest and thinking default private. `checkMagpieModel()` verifies
+`http://localhost:11434/api/tags` reports the exact bare or `:latest` model
+within 3000 ms with HTTP redirects denied before a session starts. Magpie keeps
+the base model prescribed through M9; M10 re-evaluates the adapter after the
+harness is built out. `--model`, `--provider`, and `--models` are refused,
 and Magpie's `magpieModelLock.ts` extension guards `session_before_switch` with
 `assertBirdSession()` (using `ctx.sessionManager.getSessionDir()` and
 `PI_PACKAGE_DIR`) before opening the target session, reasserts the lock on

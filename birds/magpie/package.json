@@ -21,6 +21,8 @@
   "dependencies": {
     "@avandar/aiviary-core": "workspace:*",
     "@earendil-works/pi-coding-agent": "1.8.0",
-    "@sting8k/pi-vcc": "0.13.1"
+    "@sting8k/pi-vcc": "0.13.1",
+    "undici": "8.12.4",
+    "zod": "catalog:"
   }
 }

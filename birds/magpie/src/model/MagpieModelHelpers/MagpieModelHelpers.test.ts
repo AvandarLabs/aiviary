@@ -1,11 +1,13 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   checkMagpieModel,
+  MAGPIE_MODEL,
   writeMagpieModelsConfig,
 } from "./MagpieModelHelpers.ts";
+import { MAGPIE_MODEL as PRESCRIBED_MODEL } from "../prescription/prescription.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -24,18 +26,28 @@ afterEach(async () => {
 });
 
 describe("writeMagpieModelsConfig", () => {
-  it("writes the fixed Ollama model contract into the agent home", async () => {
-    const agentDir = await _buildTemporaryDirectory();
+  it("writes the fixed loopback Ollama model contract with 0600 permissions", async () => {
+    const parentDir = await _buildTemporaryDirectory();
+    const agentDir = join(parentDir, "agent");
 
     await writeMagpieModelsConfig(agentDir);
 
-    const config: unknown = JSON.parse(
-      await readFile(join(agentDir, "models.json"), "utf8"),
-    );
+    const registryPath = join(agentDir, "models.json");
+    const agentInfo = await stat(agentDir);
+    const registryInfo = await stat(registryPath);
+    expect(agentInfo.mode & 0o777).toBe(0o700);
+    expect(registryInfo.mode & 0o777).toBe(0o600);
+
+    const config = JSON.parse(await readFile(registryPath, "utf8")) as {
+      providers: Record<
+        string,
+        Record<string, unknown> & { models: Array<Record<string, unknown>> }
+      >;
+    };
     expect(config).toEqual({
       providers: {
         ollama: {
-          baseUrl: "http://localhost:11434/v1",
+          baseUrl: "http://127.0.0.1:11434/v1",
           api: "openai-completions",
           apiKey: "ollama",
           models: [
@@ -51,6 +63,19 @@ describe("writeMagpieModelsConfig", () => {
         },
       },
     });
+    const provider = config.providers["ollama"];
+    const model = provider?.models[0];
+    expect(provider).toBeDefined();
+    expect(model).toBeDefined();
+    expect(provider).not.toHaveProperty("digest");
+    expect(provider).not.toHaveProperty("thinking");
+    expect(provider).not.toHaveProperty("origin");
+    expect(model).not.toHaveProperty("digest");
+    expect(model).not.toHaveProperty("thinking");
+    expect(model).not.toHaveProperty("origin");
+    expect(model?.["id"]).toBe(MAGPIE_MODEL.id);
+    expect(model?.["name"]).toBe(MAGPIE_MODEL.id);
+    expect(MAGPIE_MODEL).toBe(PRESCRIBED_MODEL);
   });
 
   it("fails exclusively when models.json already exists without overwriting it", async () => {
@@ -85,6 +110,16 @@ describe("writeMagpieModelsConfig", () => {
 });
 
 describe("checkMagpieModel", () => {
+  it("accepts the required local model when Ollama reports the bare ID", async () => {
+    const result = await checkMagpieModel(async () => {
+      return Response.json({
+        models: [{ name: "inkling-2-mini-128k" }],
+      });
+    });
+
+    expect(result).toEqual({ available: true });
+  });
+
   it("accepts the required local model when Ollama reports the latest tag", async () => {
     const result = await checkMagpieModel(async () => {
       return Response.json({
@@ -93,6 +128,23 @@ describe("checkMagpieModel", () => {
     });
 
     expect(result).toEqual({ available: true });
+  });
+
+  it.each([
+    "inkling-2-mini-128k:dev",
+    "inkling-2-mini-128k:latest:latest",
+    " inkling-2-mini-128k",
+    "inkling-2-mini-128k ",
+    "inkling-2-mini-128k:latest ",
+  ])("rejects non-prescribed tag or whitespace variant %j", async (name) => {
+    const result = await checkMagpieModel(async () => {
+      return Response.json({ models: [{ name }] });
+    });
+
+    expect(result).toMatchObject({
+      available: false,
+      message: expect.stringContaining("inkling-2-mini-128k"),
+    });
   });
 
   it("names the server fix when Ollama is unavailable", async () => {

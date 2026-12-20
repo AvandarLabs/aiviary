@@ -6,9 +6,9 @@ import { runBird } from "@avandar/aiviary-core";
 import { MAGPIE_BRAND } from "./brand.ts";
 import {
   checkMagpieModel,
-  MAGPIE_MODEL,
   writeMagpieModelsConfig,
 } from "./model/MagpieModelHelpers/MagpieModelHelpers.ts";
+import { MAGPIE_MODEL } from "./model/prescription/prescription.ts";
 
 /**
  * `magpie`: Magpie, an isolated local-model pi harness.
