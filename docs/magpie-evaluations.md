@@ -987,14 +987,15 @@ pnpm magpie-eval stage --inputs "$inputs" --out "$campaign"
 - **Automated check results vs live gates:** `pnpm check` (format, lint, type
   check, workspace tests, and script tests) plus
   `uv run --offline --no-project --with harbor==0.30.0 python -B -m unittest discover -s evals/magpie/outer -p test_magpie_harbor.py`
-  verify all automated contracts with zero live model or network traffic. Live
-  gates `L1` through `L5` passed on clean scored revision
-  `f3f6a86dff80821136203cecc6b9d4df842f0ca1` (`run-3f0c96ddac13`, Campaign v3);
-  the safe sanitized outcomes are recorded separately below alongside D17
-  quarantine notes for historical campaigns (`campaign-v1` and `campaign-v2`)
-  while raw campaign evidence remains private outside Git.
+  verify all automated contracts with zero live model or network traffic. Final
+  live gates `L1` through `L5` passed on clean scored revision
+  `050c51f61c1f4691581c0c4d7687f2be58fe4de6` (`run-0d62c900adbb`, Campaign v4);
+  the safe sanitized outcomes are recorded separately below alongside D17/D18
+  quarantine and supersession notes for historical campaigns (`campaign-v1`,
+  `campaign-v2`, `campaign-v3`, and `campaign-integration-97ee011`) while raw
+  campaign evidence remains private outside Git.
 
-### Verified live campaign outcomes (Campaign v3, `run-3f0c96ddac13`)
+### Verified live campaign outcomes (Campaign v4, `run-0d62c900adbb`)
 
 Recorded separately from the clean scored revision per the M2 evaluation plan.
 Results below are descriptive only for this small local subset
@@ -1002,8 +1003,8 @@ Results below are descriptive only for this small local subset
 retain zero raw prompts, responses, host paths, or private campaign archives.
 
 - **Scored revision and campaign pins:**
-  - Scored clean commit: `f3f6a86dff80821136203cecc6b9d4df842f0ca1`
-  - Run ID: `run-3f0c96ddac13`
+  - Scored clean commit: `050c51f61c1f4691581c0c4d7687f2be58fe4de6`
+  - Run ID: `run-0d62c900adbb`
   - Contract ID (`commonId`): `e4e0b8d8105cfc3fdf25e75fab3056dd0fa7097ce3e36c9c428522f4e761abba`
   - Schedule ID: `e5836c21f04c913984b43bdbadac03529bbbcbe6c9848af5c3a1a258c710802c`
   - Calibration ID: `ad8d079a31a8c5a85bd9554cf8c82f56e291252b0b78a649ad42f0e4f2b55ac3`
@@ -1013,19 +1014,22 @@ retain zero raw prompts, responses, host paths, or private campaign archives.
     (`sha256:fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0`),
     `131072` configured and active context, `32768` output limit, MLX / NVFP4,
     Apple Silicon `arm64`, Docker `29.5.2` (`linux/arm64` on Colima), Ollama
-    server `0.40.21` / client `0.40.23`
-  - Replay `summarySha256`: `b821086740f036a6755a8fadfedcdd89c1a958a6692bb23e526c1abd899fc520`
-    (retained `summary.json` SHA-256: `a50e3e15a7e6e5588d54023b620a92a3e8668c05bb5cfbb4f33fca87ae2b5d78`)
+    server `0.40.21` / client `0.40.25`, Node `24.19.0` (eval Linux Node
+    `26.15.0`)
+  - Replay `summarySha256`: `0128d2bd9dd0dcc9933bc8381823366f56765f7970de674fefd11aa60015cb32`
+    (retained `summary.json` SHA-256: `6a2bfb3f640f6ce4db7661972b2d6d00885466d5644a1f44c9950bebe5219014`,
+    byte-identical across L4 output, in-place L5 replay, and sterile
+    empty-destination offline replay with zero model/grader calls)
 
 #### Gate status (L1-L5)
 
-| Gate             | Status   | Verified evidence summary                                                                                                                                                                                                                                                                                                                  |
-| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| L1 (`stage`)     | `passed` | Offline caches, platform/image/layer digests, Task 9 baseline hashes, 3 outer task digests, Group A controls (UID `10001:10001` `/app` writability and positive solutions, grader invisibility, sterile env, relay denial), 11/11 Harbor tests, cgroup v2 timeout                                                                          |
-| L2 (`calibrate`) | `passed` | Exact model digest, `131072` active context, local-only routes, 8 steps matching unmodified `magpie-legacy` (`2495` tokens), edit/tool calls, on-disk `vcc_recall`                                                                                                                                                                         |
-| L3 (`smoke`)     | `passed` | 4 valid rows, 2 valid pairs (`inclusive-date-filter` AB validated before `constraints-scheduling` AB with scored worker execution under UID `10001:10001` and writable `/app` followed by native Harbor verifier execution under the container's default user; both jointly solved), zero faults                                           |
-| L4 (`run`)       | `passed` | 11/11 valid pairs (16 inner + 6 outer = 22 valid graded rows + 1 retained invalidated `process_error` fault row on `inner-r1-04-cli-exit-status` `attemptGroup: 1` with unobserved execution telemetry, recovered in `attemptGroup: 2`, chronological order 1..23), 0 missing slots, `relay_and_pi` coverage complete on all 22 valid rows |
-| L5 (`report`)    | `passed` | Offline replay on clean `f3f6a86dff80821136203cecc6b9d4df842f0ca1`: manifest/calibration/config IDs, 23-row chronology, planned commands, fresh empty-dest scheduling, zero model/grader calls, byte-identical summary                                                                                                                     |
+| Gate             | Status   | Verified evidence summary                                                                                                                                                                                                                                                                                           |
+| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| L1 (`stage`)     | `passed` | Offline caches, platform/image/layer digests, Task 9 baseline hashes, 3 outer task digests, Group A controls (UID `10001:10001` `/app` writability and positive solutions, grader invisibility, sterile env, relay denial), 11/11 Harbor tests, cgroup v2 timeout                                                   |
+| L2 (`calibrate`) | `passed` | Exact model digest, `131072` active context, local-only routes, 8 steps matching unmodified `magpie-legacy` (`2495` tokens), edit/tool calls, on-disk `vcc_recall`                                                                                                                                                  |
+| L3 (`smoke`)     | `passed` | 4 valid rows, 2 valid pairs (`inclusive-date-filter` AB validated before `constraints-scheduling` AB with scored worker execution under UID `10001:10001` and writable `/app` followed by native Harbor verifier execution under the container's default user; both jointly solved), zero faults                    |
+| L4 (`run`)       | `passed` | 11/11 valid pairs (16 inner + 6 outer = 22 valid graded rows, zero faults, zero `accounting_incomplete`, zero retries, contiguous chronological order 1..22), 0 missing slots, `relay_and_pi` coverage complete on all 22 rows                                                                                      |
+| L5 (`report`)    | `passed` | Offline replay on clean `050c51f61c1f4691581c0c4d7687f2be58fe4de6`: manifest/calibration/source/config IDs, 22-row chronology, planned commands, fresh empty-dest sterile replay of `campaign.json`, `resources.json`, `attempts.jsonl`, zero model/grader calls, byte-identical `summary.json` (`6a2bfb3f640f...`) |
 
 #### L2 ordered initial prompt and tool overhead
 
@@ -1065,36 +1069,36 @@ retain zero raw prompts, responses, host paths, or private campaign archives.
 
 | Tier  | Joint solves (tasks) | Metric          | `bare-pi` mean | `magpie-legacy` mean | Mean delta (`B - A`) | Magnitude | Relative change vs A |
 | ----- | -------------------- | --------------- | -------------: | -------------------: | -------------------: | --------: | -------------------: |
-| inner | 8 (4 tasks)          | Wall time (ms)  |      82275.875 |            55738.625 |            -26537.25 |  26537.25 |              -32.25% |
-| inner | 8 (4 tasks)          | Requested calls |          5.125 |                5.375 |               +0.250 |     0.250 |               +4.88% |
-| inner | 8 (4 tasks)          | Output tokens   |       3005.000 |             1808.250 |            -1196.750 |  1196.750 |              -39.83% |
-| outer | 3 (3 tasks)          | Wall time (ms)  |      170385.00 |            146816.00 |            -23569.00 |  23569.00 |              -13.83% |
-| outer | 3 (3 tasks)          | Requested calls |          7.000 |                6.000 |               -1.000 |     1.000 |              -14.29% |
-| outer | 3 (3 tasks)          | Output tokens   |       7015.333 |             6037.667 |             -977.667 |   977.667 |              -13.94% |
+| inner | 8 (4 tasks)          | Wall time (ms)  |      55215.875 |            42559.375 |            -12656.50 |  12656.50 |              -22.92% |
+| inner | 8 (4 tasks)          | Requested calls |          4.125 |                4.000 |               -0.125 |     0.125 |               -3.03% |
+| inner | 8 (4 tasks)          | Output tokens   |       2151.625 |             1578.000 |             -573.625 |   573.625 |              -26.66% |
+| outer | 3 (3 tasks)          | Wall time (ms)  |      134492.00 |            143295.33 |             +8803.33 |   8803.33 |               +6.55% |
+| outer | 3 (3 tasks)          | Requested calls |          7.667 |                6.333 |               -1.333 |     1.333 |              -17.39% |
+| outer | 3 (3 tasks)          | Output tokens   |       5353.333 |             5963.000 |             +609.667 |   609.667 |              +11.39% |
 
 #### Clustered bootstrap 95% intervals (`xorshift32` seed `20261218`, `10000` draws)
 
 | Tier  | Metric                      | Contributing tasks | Usable draws | 95% CI lower | 95% CI upper | Status   |
 | ----- | --------------------------- | -----------------: | -----------: | -----------: | -----------: | -------- |
 | inner | `passRateDeltaPp`           |                  4 |        10000 |            0 |            0 | reported |
-| inner | `wallMsDelta`               |                  4 |        10000 |    -76308.50 |      3380.50 | reported |
-| inner | `wallMsRelativePct`         |                  4 |        10000 |      -48.53% |        8.55% | reported |
-| inner | `requestedCallsDelta`       |                  4 |        10000 |           -1 |         1.25 | reported |
-| inner | `requestedCallsRelativePct` |                  4 |        10000 |      -13.56% |       26.32% | reported |
-| inner | `outputTokensDelta`         |                  4 |        10000 |        -4102 |       472.25 | reported |
-| inner | `outputTokensRelativePct`   |                  4 |        10000 |      -59.06% |       38.18% | reported |
+| inner | `wallMsDelta`               |                  4 |        10000 |    -23010.50 |     -5181.75 | reported |
+| inner | `wallMsRelativePct`         |                  4 |        10000 |      -24.82% |      -16.56% | reported |
+| inner | `requestedCallsDelta`       |                  4 |        10000 |       -0.375 |            0 | reported |
+| inner | `requestedCallsRelativePct` |                  4 |        10000 |       -8.57% |           0% | reported |
+| inner | `outputTokensDelta`         |                  4 |        10000 |     -1159.50 |     -155.875 | reported |
+| inner | `outputTokensRelativePct`   |                  4 |        10000 |      -29.16% |      -18.39% | reported |
 | outer | `passRateDeltaPp`           |                  3 |        10000 |            0 |            0 | reported |
-| outer | `wallMsDelta`               |                  3 |        10000 |       -61400 |         7417 | reported |
-| outer | `wallMsRelativePct`         |                  3 |        10000 |      -24.72% |        4.09% | reported |
-| outer | `requestedCallsDelta`       |                  3 |        10000 |           -2 |            0 | reported |
-| outer | `requestedCallsRelativePct` |                  3 |        10000 |      -28.57% |           0% | reported |
-| outer | `outputTokensDelta`         |                  3 |        10000 |        -1768 |           48 | reported |
-| outer | `outputTokensRelativePct`   |                  3 |        10000 |      -36.31% |        0.64% | reported |
+| outer | `wallMsDelta`               |                  3 |        10000 |       -23841 |        27143 | reported |
+| outer | `wallMsRelativePct`         |                  3 |        10000 |      -26.73% |       16.26% | reported |
+| outer | `requestedCallsDelta`       |                  3 |        10000 |           -3 |            1 | reported |
+| outer | `requestedCallsRelativePct` |                  3 |        10000 |      -33.33% |       16.67% | reported |
+| outer | `outputTokensDelta`         |                  3 |        10000 |         -266 |         1575 | reported |
+| outer | `outputTokensRelativePct`   |                  3 |        10000 |       -8.85% |       25.96% | reported |
 
-### Quarantined historical campaigns (D17)
+### Quarantined and superseded historical campaigns (D17, D18)
 
-Prior live campaigns are retained untouched outside Git purely as historical
-infrastructure-fault evidence and are superseded by Campaign v3 above:
+Prior live campaigns are retained untouched outside Git as historical evidence
+and are superseded by Campaign v4 above:
 
 - **Campaign v1 (`run-d59c2a5a92e4` on `a9e5def1aec551968bb20d5444302b888f28851b`) - quarantined historical infrastructure-fault evidence (D17):**
   All 6 outer rows (`0/3` per arm) were invalidated by Group A C1, where
@@ -1102,12 +1106,12 @@ infrastructure-fault evidence and are superseded by Campaign v3 above:
   (`0755`) and unwriteable by worker UID `10001:10001`. Consequently,
   `campaign-v1` does not represent outer task performance (by contrast, once
   `/app` writability under UID `10001:10001` was provisioned and verified in L1,
-  Campaign v3 passed `3/3` outer pairs on both arms). Historical `campaign-v1`
-  pins (`calibrationId: e0e794561f722146c7d956c79566813ec078faf2298be2e7bccbdf11ea4a78ef`,
+  Campaign v3 and Campaign v4 passed `3/3` outer pairs on both arms). Historical
+  `campaign-v1` pins (`calibrationId: e0e794561f722146c7d956c79566813ec078faf2298be2e7bccbdf11ea4a78ef`,
   L2 `+2895` bytes / `+951` tokens, inner `8/8` per arm, replay `summarySha256`
   `37633106c28eea4daffa038e290b1299a79351113cf59b175dec8cfbbc299db2`) remain
   archived outside Git without modification.
-- **Campaign v2 (`run-42e201b58450` on `f61272b41b5f6f220a3f3afeba13fcd5afee4d72`) - quarantined partial historical campaign:**
+- **Campaign v2 (`run-42e201b58450` on `f61272b41b5f6f220a3f3afeba13fcd5afee4d72`) - quarantined partial historical campaign (D17):**
   Passed L1, L2 (`calibrationId: ad8d079a31a8c5a85bd9554cf8c82f56e291252b0b78a649ad42f0e4f2b55ac3`,
   `+2895` bytes / `+951` tokens), L3 smoke (`both: 1` inner and `both: 1` outer
   on `constraints-scheduling` confirming the C1 `/app` fix), and pair 3
@@ -1116,9 +1120,26 @@ infrastructure-fault evidence and are superseded by Campaign v3 above:
   `successAfterTimeout: true`) uncovered a live `meter.ts` timeout-drain
   reconciliation bug (post-cut `pi` `0/0` error `message_end` emitted before
   cgroup freeze colliding with cleanly drained upstream usage and flagging
-  `accounting_incomplete`). Superseded by Campaign v3 after fixing `meter.ts`
-  via red/green TDD in `f3f6a86dff80821136203cecc6b9d4df842f0ca1`; `campaign-v2`
-  remains archived untouched outside Git.
+  `accounting_incomplete`). Superseded after fixing `meter.ts` via red/green
+  TDD in `f3f6a86dff80821136203cecc6b9d4df842f0ca1`; `campaign-v2` remains
+  archived untouched outside Git.
+- **Campaign v3 (`run-3f0c96ddac13` on `f3f6a86dff80821136203cecc6b9d4df842f0ca1`) - superseded prior complete live campaign:**
+  Passed L1 through L5 (`11/11` valid pairs, inner `8/8` and outer `3/3` per
+  arm, `calibrationId: ad8d079a31a8c5a85bd9554cf8c82f56e291252b0b78a649ad42f0e4f2b55ac3`,
+  replay `summarySha256: b821086740f036a6755a8fadfedcdd89c1a958a6692bb23e526c1abd899fc520`,
+  retained `summary.json` SHA-256 `a50e3e15a7e6e5588d54023b620a92a3e8668c05bb5cfbb4f33fca87ae2b5d78`)
+  before subsequent hardening and D18 fixes. Superseded by Campaign v4 on
+  `050c51f61c1f4691581c0c4d7687f2be58fe4de6`; `campaign-v3` remains archived
+  untouched outside Git.
+- **Integration campaign (`campaign-integration-97ee011`, `run-8b3b0d0a75ca` on `97ee01155df8a991b2d5e9b86f780cfff98c12a3`) - quarantined partial integration campaign (D18):**
+  Passed L1, L2 (`calibrationId: 8329b57d16a5f3fd00706af9552483b1157465bfb67088736ef5d5a311673e3f`),
+  L3 smoke (`2/11` pairs), and `9/11` valid pairs, then halted cleanly during
+  L4 at row 20 (`outer-r1-02-log-summary-date-ranges`, `bare-pi`,
+  `attemptGroup: 1`, `actualOrder: 20`, coverage `partial`, invalidated with
+  `accounting_incomplete` / `pair_incomplete`) due to the post-`[DONE]` relay
+  EOF/409 race fixed across `208b97b`..`050c51f` (D18). Superseded by Campaign
+  v4 on `050c51f61c1f4691581c0c4d7687f2be58fe4de6`;
+  `campaign-integration-97ee011` remains archived untouched outside Git.
 
 ### Failure taxonomy and per-gate stop rules
 
