@@ -35,8 +35,16 @@ import type {
   SessionClock,
   SessionTimerHandle,
 } from "../session/session.ts";
-import { CHAT_COMPLETIONS_URL, installChatTransport } from "./chatTransport.ts";
-import type { ChatModelCheckResult } from "./chatTransport.ts";
+import {
+  CHAT_COMPLETIONS_URL,
+  MAGPIE_TURN_CORRELATION_HEADER,
+  createTurnCorrelator,
+  installChatTransport,
+} from "./chatTransport.ts";
+import type {
+  ChatModelCheckResult,
+  ChatTransportCleanup,
+} from "./chatTransport.ts";
 
 const NATIVE_FETCH = globalThis.fetch;
 
@@ -1946,67 +1954,71 @@ describe("installChatTransport", () => {
     dispose();
   });
 
+  function _createSseResponseWithInitialChunk(): Response {
+    const body = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  function _buildJsonPostInit(
+    payload: Readonly<Record<string, unknown>>,
+    extraHeaders?: Readonly<Record<string, string>>,
+  ): RequestInit {
+    return {
+      method: "POST",
+      headers: { "content-type": "application/json", ...extraHeaders },
+      body: JSON.stringify(payload),
+    };
+  }
+
   it("classifies overlapping auxiliary calls during beforeAttempt without mutating normal accounting", async () => {
     const harness = await _createTestHarness();
     const { session, setCheckHandler } = await _createReadySession();
     const { accounting, getBeginCalls, getResetCalls } =
       _createTrackedAccounting();
-    const dispatcher = _createManagedDispatcher();
-    const { capturingFetch } = _createCapturingFetch({
+    globalThis.fetch = _createCapturingFetch({
       providerPort: harness.providerServer.port,
-    });
-    globalThis.fetch = capturingFetch;
-
+    }).capturingFetch;
     const dispose = installChatTransport({
       session,
       accounting,
-      dispatcher,
+      dispatcher: _createManagedDispatcher(),
       checkModel: () => {
         return true;
       },
+      correlateAttempt: createTurnCorrelator().correlate,
     });
     cleanupTasks.push(dispose);
 
-    const firstBeforeAttemptGate = _createDeferred<ReadinessResult>();
+    const firstGate = _createDeferred<ReadinessResult>();
     let requestChecks = 0;
     setCheckHandler((request) => {
-      if (request.phase === "request") {
-        requestChecks += 1;
-        if (requestChecks === 1) {
-          return firstBeforeAttemptGate.promise;
-        }
+      if (request.phase === "request" && (requestChecks += 1) === 1) {
+        return firstGate.promise;
       }
       return _healthyReadiness();
     });
-
-    const auxBody = JSON.stringify(
+    const init = _buildJsonPostInit(
       _buildChatPayload({
         messages: [{ role: "user", content: "Overlapping compaction call." }],
       }),
     );
-
-    const firstCall = globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: auxBody,
-    });
-
-    // Launch second auxiliary call while first is still awaiting beforeAttempt.
-    const secondCall = globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: auxBody,
-    });
-
-    firstBeforeAttemptGate.resolve(_healthyReadiness());
+    const [firstCall, secondCall] = [
+      globalThis.fetch(CHAT_COMPLETIONS_URL, init),
+      globalThis.fetch(CHAT_COMPLETIONS_URL, init),
+    ];
+    firstGate.resolve(_healthyReadiness());
     const [firstResp, secondResp] = await Promise.all([firstCall, secondCall]);
-    await firstResp.text();
-    await secondResp.text();
-
+    await Promise.all([firstResp.text(), secondResp.text()]);
     expect(getBeginCalls()).toBe(0);
     expect(getResetCalls()).toBe(0);
     expect(session.getSnapshot().isGenerating).toBe(false);
-
     dispose();
   });
 
@@ -2081,80 +2093,66 @@ describe("installChatTransport", () => {
     dispose();
   });
 
-  it("preserves normal-turn and overlapping auxiliary reservations when an auxiliary stream cancels", async () => {
-    const harness = await _createTestHarness();
-    const { session } = await _createReadySession();
-    const { accounting } = _createTrackedAccounting();
-    const dispatcher = _createManagedDispatcher();
-    const { capturingFetch } = _createCapturingFetch({
-      providerPort: harness.providerServer.port,
-      overrideProviderCall: () => {
-        const body = new ReadableStream<Uint8Array>({
-          start: (controller) => {
-            controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
-          },
-        });
-        return new Response(body, {
-          status: 200,
-          headers: { "content-type": "text/event-stream" },
-        });
-      },
-    });
-    globalThis.fetch = capturingFetch;
-
-    let isPreparedNormalTurn = false;
+  function _installCorrelatedMockTransport(
+    options: Readonly<{
+      providerPort: number;
+      session: ChildSession;
+      correlator: ReturnType<typeof createTurnCorrelator>;
+      overrideProviderCall?: () => Response;
+    }>,
+  ): ChatTransportCleanup {
+    globalThis.fetch = _createCapturingFetch({
+      providerPort: options.providerPort,
+      overrideProviderCall: options.overrideProviderCall,
+    }).capturingFetch;
     const dispose = installChatTransport({
-      session,
-      accounting,
-      dispatcher,
+      session: options.session,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
       checkModel: () => {
         return true;
       },
-      isPreparedTurn: () => {
-        return isPreparedNormalTurn;
-      },
+      correlateAttempt: options.correlator.correlate,
     });
     cleanupTasks.push(dispose);
+    return dispose;
+  }
 
-    const payload = JSON.stringify(_buildChatPayload());
+  it("preserves normal-turn and overlapping auxiliary reservations when an auxiliary stream cancels", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const correlator = createTurnCorrelator();
+    const dispose = _installCorrelatedMockTransport({
+      providerPort: harness.providerServer.port,
+      session,
+      correlator,
+      overrideProviderCall: _createSseResponseWithInitialChunk,
+    });
 
-    // Overlapping auxiliary streams A and B: cancelling B keeps A reserved.
-    const streamA = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: payload,
-    });
-    const streamB = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: payload,
-    });
-    expect(session.getSnapshot().isGenerating).toBe(true);
+    const payloadObj = _buildChatPayload();
+    const init = _buildJsonPostInit(payloadObj);
+    const streamA = await globalThis.fetch(CHAT_COMPLETIONS_URL, init);
+    const streamB = await globalThis.fetch(CHAT_COMPLETIONS_URL, init);
     await streamB.body?.cancel("cancel-b");
     expect(session.getSnapshot().isGenerating).toBe(true);
     await streamA.body?.cancel("cancel-a");
     expect(session.getSnapshot().isGenerating).toBe(false);
 
-    // Prior auxiliary cancel must NOT wipe out an active normal turn.
-    const priorAux = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: payload,
+    const priorAux = await globalThis.fetch(CHAT_COMPLETIONS_URL, init);
+    correlator.recordHeaderToken("turn-1");
+    correlator.beginPreparedTurn({
+      messages: payloadObj["messages"] as readonly unknown[],
     });
-    isPreparedNormalTurn = true;
     expect(session.reserveAttempt()).toBe(true);
-    const normalResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: payload,
+    const normalInit = _buildJsonPostInit(payloadObj, {
+      [MAGPIE_TURN_CORRELATION_HEADER]: "turn-1",
     });
-    expect(session.getSnapshot().isGenerating).toBe(true);
+    const normalResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, normalInit);
     await priorAux.body?.cancel("late-aux-cancel");
     expect(session.getSnapshot().isGenerating).toBe(true);
     await normalResp.body?.cancel("finish-normal-test");
     session.cancelAttempt();
     expect(session.getSnapshot().isGenerating).toBe(false);
-
     dispose();
   });
 
@@ -2762,17 +2760,17 @@ describe("installChatTransport", () => {
     ["first-then-second", "first"],
     ["second-then-first", "second"],
   ] as const)(
-    "preserves reservation, timer, and lease trace between overlapping stream completions (%s)",
+    "preserves reservation, timer, and fresh post-chat proof between overlapping auxiliary streams (%s)",
     async (_label, order) => {
       const harness = await _createTestHarness();
       const fakeClock = _createManualTimerClock();
-      const phases: string[] = [];
+      const checks: Array<{ phase: string; allowRenew?: boolean }> = [];
       const session = createSession({
         owner: createSessionOwner(),
         clock: fakeClock.clock,
         publish: () => {},
         check: (request) => {
-          phases.push(request.phase);
+          checks.push({ phase: request.phase, allowRenew: request.allowRenew });
           return Promise.resolve(_healthyReadiness());
         },
       });
@@ -2800,14 +2798,14 @@ describe("installChatTransport", () => {
         checkModel: () => {
           return true;
         },
+        correlateAttempt: createTurnCorrelator().correlate,
       });
       cleanupTasks.push(dispose);
 
-      const body = JSON.stringify(_buildChatPayload());
       const init = {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body,
+        body: JSON.stringify(_buildChatPayload()),
       };
       const [respA, respB] = [
         await globalThis.fetch(CHAT_COMPLETIONS_URL, init),
@@ -2827,24 +2825,18 @@ describe("installChatTransport", () => {
       await ordered[0]!.resp.text();
       expect(session.getSnapshot().isGenerating).toBe(true);
       expect(fakeClock.timerCount()).toBe(0);
-      expect(phases).toEqual(["start", "request", "request"]);
+      expect(checks.at(-1)).toEqual({ phase: "complete", allowRenew: false });
 
       ordered[1]!.done();
       await ordered[1]!.resp.text();
       expect(session.getSnapshot().isGenerating).toBe(false);
       expect(fakeClock.timerCount()).toBe(1);
-      expect(phases).toEqual(["start", "request", "request", "complete"]);
+      expect(checks.at(-1)).toEqual({ phase: "complete", allowRenew: true });
       expect(fakeClock.fireNextTimer()).toBe(true);
       await new Promise((resolve) => {
         setTimeout(resolve, 10);
       });
-      expect(phases).toEqual([
-        "start",
-        "request",
-        "request",
-        "complete",
-        "idle",
-      ]);
+      expect(checks.at(-1)).toEqual({ phase: "idle", allowRenew: true });
       await session.dispose();
     },
   );
@@ -3076,6 +3068,66 @@ describe("installChatTransport", () => {
     dispose();
   });
 
+  it("inherits a valid Request POST body when init.body is null and rejects genuinely missing bodies", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+    const dispose = installChatTransport({
+      session,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const payloadJson = JSON.stringify(_buildChatPayload());
+    const requestWithBody = new Request(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payloadJson,
+    });
+    const inherited = await globalThis.fetch(requestWithBody, { body: null });
+    expect(inherited.status).toBe(200);
+    await inherited.text();
+    expect(providerCalls[0]?.bodyText).toBe(payloadJson);
+    expect(session.getFailure()).toBeUndefined();
+
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, { method: "POST", body: null }),
+    ).rejects.toThrow(/missing or unsupported body/i);
+    expect(session.getFailure()?.code).toBe("chat-invalid-payload");
+    dispose();
+  });
+
+  it("rejects a bodyless Request with init.body === null as chat-invalid-payload", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    globalThis.fetch = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    }).capturingFetch;
+    const dispose = installChatTransport({
+      session,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const emptyRequest = new Request(CHAT_COMPLETIONS_URL, { method: "POST" });
+    await expect(
+      globalThis.fetch(emptyRequest, { body: null }),
+    ).rejects.toThrow(/missing or unsupported body/i);
+    expect(session.getFailure()?.code).toBe("chat-invalid-payload");
+    dispose();
+  });
+
   it("settles stalled cloned Request body read on session disposal", async () => {
     const harness = await _createTestHarness();
     const { capturingFetch, providerCalls } = _createCapturingFetch({
@@ -3219,71 +3271,83 @@ describe("installChatTransport", () => {
     expect(globalThis.fetch).toBe(capturingFetch);
   });
 
-  it("rejects overlapping uncorrelated fetch during in-flight primary attempt before mutating counts", async () => {
-    const harness = await _createTestHarness();
-    const { session, setCheckHandler } = await _createReadySession();
-    const { accounting, getBeginCalls } = _createTrackedAccounting();
+  function _installGatedCorrelatedTransport(
+    options: Readonly<{
+      providerPort: number;
+      session: ChildSession;
+      accounting: InputAccounting;
+      correlator: ReturnType<typeof createTurnCorrelator>;
+      setCheckHandler: (
+        handler: (
+          request: Readonly<SessionCheckRequest>,
+        ) => Promise<ReadinessResult> | ReadinessResult,
+      ) => void;
+    }>,
+  ) {
     const { capturingFetch, providerCalls } = _createCapturingFetch({
-      providerPort: harness.providerServer.port,
+      providerPort: options.providerPort,
     });
     globalThis.fetch = capturingFetch;
-
     const firstGate = _createDeferred<ReadinessResult>();
     let requestChecks = 0;
-    setCheckHandler((request) => {
-      if (request.phase === "request") {
-        requestChecks += 1;
-        if (requestChecks === 1) {
-          return firstGate.promise;
-        }
-      }
-      return _healthyReadiness();
+    options.setCheckHandler((request) => {
+      return request.phase === "request" && (requestChecks += 1) === 1
+        ? firstGate.promise
+        : _healthyReadiness();
     });
-
     const dispose = installChatTransport({
-      session,
-      accounting,
+      session: options.session,
+      accounting: options.accounting,
       dispatcher: _createManagedDispatcher(),
       checkModel: () => {
         return true;
       },
-      isPreparedTurn: () => {
-        return true;
-      },
+      correlateAttempt: options.correlator.correlate,
     });
     cleanupTasks.push(dispose);
+    return { firstGate, providerCalls, dispose };
+  }
 
-    expect(session.reserveAttempt()).toBe(true);
-    const primaryPending = globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(
-        _buildChatPayload({
-          messages: [{ role: "user", content: "x".repeat(40_000) }],
-        }),
-      ),
+  it("rejects duplicate primary correlation during in-flight primary attempt before mutating counts", async () => {
+    const harness = await _createTestHarness();
+    const { session, setCheckHandler } = await _createReadySession();
+    const { accounting, getBeginCalls } = _createTrackedAccounting();
+    const correlator = createTurnCorrelator();
+    const { firstGate, providerCalls, dispose } =
+      _installGatedCorrelatedTransport({
+        providerPort: harness.providerServer.port,
+        session,
+        accounting,
+        correlator,
+        setCheckHandler,
+      });
+
+    correlator.recordHeaderToken("dup-token");
+    correlator.beginPreparedTurn({
+      messages: _buildChatPayload()["messages"] as readonly unknown[],
     });
+    expect(session.reserveAttempt()).toBe(true);
+    const hdr = { [MAGPIE_TURN_CORRELATION_HEADER]: "dup-token" };
+    const large = _buildChatPayload({
+      messages: [{ role: "user", content: "x".repeat(40_000) }],
+    });
+    const primaryPending = globalThis.fetch(
+      CHAT_COMPLETIONS_URL,
+      _buildJsonPostInit(large, hdr),
+    );
     await new Promise((resolve) => {
       setTimeout(resolve, 10);
     });
     expect(getBeginCalls()).toBe(1);
-
+    const dup = _buildChatPayload({
+      messages: [{ role: "user", content: "tiny overlapping call" }],
+    });
     await expect(
-      globalThis.fetch(CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(
-          _buildChatPayload({
-            messages: [{ role: "user", content: "tiny overlapping call" }],
-          }),
-        ),
-      }),
-    ).rejects.toThrow(/ambiguous|overlap/i);
-
+      globalThis.fetch(CHAT_COMPLETIONS_URL, _buildJsonPostInit(dup, hdr)),
+    ).rejects.toThrow(/ambiguous|duplicate/i);
     expect(getBeginCalls()).toBe(1);
     firstGate.resolve(_healthyReadiness());
-    const primaryResponse = await primaryPending;
-    await primaryResponse.text();
+    await (await primaryPending).text();
     expect(providerCalls).toHaveLength(1);
     dispose();
   });

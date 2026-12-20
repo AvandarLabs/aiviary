@@ -248,6 +248,67 @@ async function _assertFailedReloadBlocksPrompt(
   _assertValidJsonlOutput(rpc);
 }
 
+async function _triggerBrokenReload(
+  options: Readonly<{ rpc: Readonly<RpcSessionDriver>; markerPath: string }>,
+): Promise<void> {
+  await writeFile(options.markerPath, "1", "utf8");
+  const statusCursor = options.rpc.getStatusHistory().length;
+  await options.rpc.sendCommand({
+    id: "reload-broken",
+    type: "prompt",
+    message: "/probe-reload",
+  });
+  await options.rpc.waitForStatus({
+    predicate: (text) => {
+      return text === undefined;
+    },
+    fromIndex: statusCursor,
+  });
+}
+
+async function _assertFailedReloadBlocksForeignSwitch(
+  options: Readonly<{
+    rpc: Readonly<RpcSessionDriver>;
+    markerPath: string;
+    foreignFile: string;
+    expectedStderrFragment: string;
+  }>,
+): Promise<void> {
+  const { rpc, markerPath, foreignFile, expectedStderrFragment } = options;
+  const beforeState = await rpc.sendCommand({
+    id: "state-before",
+    type: "get_state",
+  });
+  const originalSession = (
+    beforeState["data"] as { sessionFile?: string } | undefined
+  )?.sessionFile;
+  await _triggerBrokenReload({ rpc, markerPath });
+
+  const foreignSwitch = await rpc.sendCommand({
+    id: "foreign-after-broken-reload",
+    type: "switch_session",
+    sessionPath: foreignFile,
+  });
+  const foreignData = foreignSwitch["data"] as
+    | { cancelled?: boolean }
+    | undefined;
+  expect(
+    foreignSwitch["success"] === false || foreignData?.cancelled === true,
+  ).toBe(true);
+  const afterState = await rpc.sendCommand({
+    id: "state-after",
+    type: "get_state",
+  });
+  const currentSession = (
+    afterState["data"] as { sessionFile?: string } | undefined
+  )?.sessionFile;
+  expect(currentSession).not.toBe(foreignFile);
+  expect(currentSession).toBe(originalSession);
+  expect(rpc.getStderr()).toContain(expectedStderrFragment);
+  expect(rpc.isAlive()).toBe(true);
+  _assertValidJsonlOutput(rpc);
+}
+
 async function _assertSwitchAndModelRestore(
   options: Readonly<{
     rpc: Readonly<RpcSessionDriver>;
@@ -691,5 +752,63 @@ describe("Magpie real-CLI child lock, transport, and lease lifecycle", () => {
       },
     });
     expect(chatPaths).toHaveLength(0);
+  }, 45_000);
+
+  it("blocks opening a foreign bird session after magpieModelLock fails to reload from a healthy session", async () => {
+    const fixture = await _buildFixture();
+    const { foreignFile, reloadExt } = await _seedSessionSwitchFiles(fixture);
+    const markerPath = join(fixture.root, "fail-magpie-reload-confinement");
+
+    await _withRpcSession({
+      fixture,
+      extraArgs: ["--extension", reloadExt],
+      failMagpieReloadMarkerPath: markerPath,
+      run: async (rpc) => {
+        await rpc.waitForStatus({ predicate: _isReadyStatus });
+        await _assertFailedReloadBlocksForeignSwitch({
+          rpc,
+          markerPath,
+          foreignFile,
+          expectedStderrFragment: "session replacement",
+        });
+      },
+    });
+  }, 45_000);
+
+  it("blocks opening a foreign bird session after magpieModelLock fails to reload from a latched session", async () => {
+    let dropResident = false;
+    const fixture = await _buildFixture({
+      handlers: {
+        ps: () => {
+          return dropResident
+            ? { status: 200, body: createSyntheticPsPayload([]) }
+            : undefined;
+        },
+      },
+    });
+    const { foreignFile, reloadExt } = await _seedSessionSwitchFiles(fixture);
+    const markerPath = join(fixture.root, "fail-magpie-reload-latched-switch");
+
+    await _withRpcSession({
+      fixture,
+      extraArgs: ["--extension", reloadExt],
+      failMagpieReloadMarkerPath: markerPath,
+      run: async (rpc) => {
+        await rpc.waitForStatus({ predicate: _isReadyStatus });
+        await _triggerReloadLatch({
+          rpc,
+          onDrop: () => {
+            dropResident = true;
+          },
+        });
+        dropResident = false;
+        await _assertFailedReloadBlocksForeignSwitch({
+          rpc,
+          markerPath,
+          foreignFile,
+          expectedStderrFragment: "ollama ps",
+        });
+      },
+    });
   }, 45_000);
 });

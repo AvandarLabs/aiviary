@@ -1,5 +1,5 @@
 import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
-import { ensureReady } from "../readiness/readiness.ts";
+import { READINESS_THRESHOLDS, ensureReady } from "../readiness/readiness.ts";
 import type {
   ReadinessOllamaAdapter,
   ReadinessPhase,
@@ -43,6 +43,8 @@ export type SessionCheckRequest = {
   phase: ChildReadinessPhase;
   signal: AbortSignal;
   previous: Readonly<VerifiedResidentSnapshot> | undefined;
+  /** Whether solo warm renewal via `acquire` is permitted for this check. */
+  allowRenew?: boolean;
 };
 
 /** Async readiness checker bound to a child session. */
@@ -182,6 +184,7 @@ type SessionRuntime = {
   tail: Promise<void>;
   idleTimer: SessionTimerHandle | undefined;
   lastResident: VerifiedResidentSnapshot | undefined;
+  pendingLongerLeaseBaseline: VerifiedResidentSnapshot | undefined;
   lastVerifiedInput: number | undefined;
   defaultGenerationToken: SessionReservationToken | undefined;
   activeReservations: Set<SessionReservationToken>;
@@ -199,9 +202,9 @@ type SerializedOperationOptions = {
   runtime: SessionRuntime;
   phase: ChildReadinessPhase;
   callerSignal: AbortSignal | undefined;
-  beforeCheck?: () => SessionCheckOutcome | undefined;
+  getAllowRenew?: () => boolean;
   onEarlyAbort: () => void;
-  onSuccess: (resident: VerifiedResidentSnapshot) => void;
+  onSuccess: (resident: VerifiedResidentSnapshot, allowRenew: boolean) => void;
   onFinally: () => void;
 };
 
@@ -210,9 +213,9 @@ type ExecutePhaseCheckOptions = {
   phase: ChildReadinessPhase;
   callerSignal: AbortSignal | undefined;
   combinedSignal: AbortSignal;
-  beforeCheck?: () => SessionCheckOutcome | undefined;
+  getAllowRenew?: () => boolean;
   stopRacing: () => void;
-  onSuccess: (resident: VerifiedResidentSnapshot) => void;
+  onSuccess: (resident: VerifiedResidentSnapshot, allowRenew: boolean) => void;
 };
 
 type CheckRejectionOptions = {
@@ -243,6 +246,7 @@ type ApplyCompletedAttemptOptions = {
   resident: VerifiedResidentSnapshot;
   verifiedInput: number | undefined;
   completingToken: object | undefined;
+  allowRenew: boolean;
 };
 
 type PreGateResult =
@@ -368,17 +372,14 @@ function _isGenerationReserved(runtime: Readonly<SessionRuntime>): boolean {
   );
 }
 
-/** Returns true when another active or pending generation exists. */
-function _hasOtherLiveGeneration(
+/** Returns true when another active physical generation stream is open. */
+function _hasOtherActiveStream(
   options: Readonly<{
     runtime: Readonly<SessionRuntime>;
     excludingToken: SessionReservationToken | undefined;
   }>,
 ): boolean {
   const { runtime, excludingToken } = options;
-  if (runtime.pendingAttempts.size > 0) {
-    return true;
-  }
   if (
     excludingToken !== undefined &&
     runtime.activeReservations.has(excludingToken)
@@ -386,6 +387,66 @@ function _hasOtherLiveGeneration(
     return runtime.activeReservations.size > 1;
   }
   return runtime.activeReservations.size > 0;
+}
+
+/** Returns true when `snapshot` represents a >10m or indefinite lease. */
+function _hadLongerLeaseSnapshot(
+  snapshot: Readonly<VerifiedResidentSnapshot>,
+): boolean {
+  if (snapshot.isIndefiniteLease || snapshot.hasLongerLease) {
+    return true;
+  }
+  return (
+    Number.isSafeInteger(snapshot.expiresAtMs) &&
+    Number.isSafeInteger(snapshot.checkedAtMs) &&
+    snapshot.expiresAtMs - snapshot.checkedAtMs >
+      READINESS_THRESHOLDS.skipRenewMs
+  );
+}
+
+/** Returns true when `observed` has a strictly shorter lease than baseline. */
+function _isObservedShorterThanBaseline(
+  options: Readonly<{
+    baseline: Readonly<VerifiedResidentSnapshot>;
+    observed: Readonly<VerifiedResidentSnapshot>;
+  }>,
+): boolean {
+  if (options.baseline.isIndefiniteLease) {
+    return !options.observed.isIndefiniteLease;
+  }
+  return (
+    !options.observed.isIndefiniteLease &&
+    options.observed.expiresAtMs < options.baseline.expiresAtMs
+  );
+}
+
+/** Updates `lastResident` on `request` while preserving unreported baseline. */
+function _recordRequestResident(
+  options: Readonly<{
+    runtime: SessionRuntime;
+    resident: VerifiedResidentSnapshot;
+  }>,
+): void {
+  const priorBaseline =
+    options.runtime.pendingLongerLeaseBaseline ?? options.runtime.lastResident;
+  const shouldPreserveBaseline =
+    priorBaseline !== undefined &&
+    _hadLongerLeaseSnapshot(priorBaseline) &&
+    _isObservedShorterThanBaseline({
+      baseline: priorBaseline,
+      observed: options.resident,
+    });
+  options.runtime.pendingLongerLeaseBaseline = shouldPreserveBaseline
+    ? priorBaseline
+    : undefined;
+  options.runtime.lastResident = options.resident;
+}
+
+/** Returns the previous resident baseline passed to readiness verification. */
+function _getPreviousResidentForCheck(
+  runtime: Readonly<SessionRuntime>,
+): VerifiedResidentSnapshot | undefined {
+  return runtime.pendingLongerLeaseBaseline ?? runtime.lastResident;
 }
 
 /** Returns true when `token` is currently referenced by an open complete. */
@@ -512,6 +573,7 @@ function _latchFailure(
   runtime.pendingCompletes.clear();
   runtime.pendingAttempts.clear();
   runtime.lastResident = undefined;
+  runtime.pendingLongerLeaseBaseline = undefined;
   runtime.lastVerifiedInput = undefined;
   _clearIdleTimer(runtime);
   _publishCurrentStatus(runtime);
@@ -547,6 +609,7 @@ function _teardownLocalState(
   runtime.pendingCompletes.clear();
   runtime.pendingAttempts.clear();
   runtime.lastResident = undefined;
+  runtime.pendingLongerLeaseBaseline = undefined;
   runtime.lastVerifiedInput = undefined;
   runtime.activeWaiters = 0;
   _clearIdleTimer(runtime);
@@ -579,7 +642,8 @@ async function _runBackgroundCheck(
     const result = await runtime.check({
       phase,
       signal: runtime.controller.signal,
-      previous: runtime.lastResident,
+      previous: _getPreviousResidentForCheck(runtime),
+      allowRenew: true,
     });
     if (!_canApplyBackgroundCheck(runtime)) {
       return;
@@ -591,6 +655,7 @@ async function _runBackgroundCheck(
       });
       return;
     }
+    runtime.pendingLongerLeaseBaseline = undefined;
     runtime.lastResident = result.value;
     _publishCurrentStatus(runtime);
   } catch (error: unknown) {
@@ -713,15 +778,13 @@ async function _executePhaseCheck(
   if (options.phase !== "start" && !options.runtime.isReadyState) {
     return { ok: false, failure: _cloneFailure(NOT_READY_FAILURE) };
   }
-  const shortCircuit = options.beforeCheck?.();
-  if (shortCircuit !== undefined) {
-    return shortCircuit;
-  }
+  const allowRenew = options.getAllowRenew?.() ?? true;
   try {
     const result = await options.runtime.check({
       phase: options.phase,
       signal: options.combinedSignal,
-      previous: options.runtime.lastResident,
+      previous: _getPreviousResidentForCheck(options.runtime),
+      allowRenew,
     });
     const postGate = _checkOperationGate(options);
     if (postGate.kind === "latched") {
@@ -736,7 +799,7 @@ async function _executePhaseCheck(
           _latchFailure({ runtime: options.runtime, failure }) ?? failure,
       };
     }
-    options.onSuccess(result.value);
+    options.onSuccess(result.value, allowRenew);
     return { ok: true, resident: _cloneResident(result.value) };
   } catch (error: unknown) {
     options.stopRacing();
@@ -948,6 +1011,7 @@ function _runStart(
       _syncIdleTimer(runtime);
     },
     onSuccess: (resident) => {
+      runtime.pendingLongerLeaseBaseline = undefined;
       runtime.lastResident = resident;
       runtime.isReadyState = true;
       waiter.release();
@@ -1027,6 +1091,50 @@ function _resolveReadyPreGate(
   return undefined;
 }
 
+type EnqueueBeforeAttemptOptions = {
+  runtime: SessionRuntime;
+  signal: AbortSignal | undefined;
+  attemptToken: SessionReservationToken;
+  isExplicitToken: boolean;
+};
+
+/** Enqueues one serialized `"request"` readiness check for an attempt. */
+function _enqueueBeforeAttempt(
+  options: Readonly<EnqueueBeforeAttemptOptions>,
+): Promise<SessionCheckOutcome> {
+  const { runtime, signal, attemptToken, isExplicitToken } = options;
+  runtime.pendingAttempts.add(attemptToken);
+  _clearIdleTimer(runtime);
+  const waiter = _acquireWaiter(runtime);
+  const releasePending = () => {
+    runtime.pendingAttempts.delete(attemptToken);
+    waiter.release();
+    waiter.publishOnce({ skipIfLatched: true });
+  };
+  return _enqueueSerializedOperation({
+    runtime,
+    phase: "request",
+    callerSignal: signal,
+    getAllowRenew: () => {
+      const excludingToken = isExplicitToken
+        ? attemptToken
+        : runtime.defaultGenerationToken;
+      return !_hasOtherActiveStream({ runtime, excludingToken });
+    },
+    onEarlyAbort: () => {
+      releasePending();
+      _syncIdleTimer(runtime);
+    },
+    onSuccess: (resident) => {
+      _recordRequestResident({ runtime, resident });
+      _commitAttemptReservation({ runtime, attemptToken, isExplicitToken });
+      waiter.release();
+      waiter.publishOnce();
+    },
+    onFinally: releasePending,
+  });
+}
+
 /** Reserves generation synchronously, awaits prior work, and checks request. */
 function _runBeforeAttempt(
   options: Readonly<{
@@ -1042,32 +1150,11 @@ function _runBeforeAttempt(
   if (blocked !== undefined) {
     return blocked;
   }
-  const attemptToken = reservationToken ?? {};
-  const isExplicitToken = reservationToken !== undefined;
-  runtime.pendingAttempts.add(attemptToken);
-  _clearIdleTimer(runtime);
-  const waiter = _acquireWaiter(runtime);
-  return _enqueueSerializedOperation({
+  return _enqueueBeforeAttempt({
     runtime,
-    phase: "request",
-    callerSignal: signal,
-    onEarlyAbort: () => {
-      runtime.pendingAttempts.delete(attemptToken);
-      waiter.release();
-      waiter.publishOnce({ skipIfLatched: true });
-      _syncIdleTimer(runtime);
-    },
-    onSuccess: (resident) => {
-      runtime.lastResident = resident;
-      _commitAttemptReservation({ runtime, attemptToken, isExplicitToken });
-      waiter.release();
-      waiter.publishOnce();
-    },
-    onFinally: () => {
-      runtime.pendingAttempts.delete(attemptToken);
-      waiter.release();
-      waiter.publishOnce({ skipIfLatched: true });
-    },
+    signal,
+    attemptToken: reservationToken ?? {},
+    isExplicitToken: reservationToken !== undefined,
   });
 }
 
@@ -1092,43 +1179,14 @@ function _applyVerifiedInput(
 function _applyCompletedAttempt(
   options: Readonly<ApplyCompletedAttemptOptions>,
 ): void {
-  const { runtime, resident, verifiedInput, completingToken } = options;
+  const { runtime, resident, verifiedInput, completingToken, allowRenew } =
+    options;
+  runtime.pendingLongerLeaseBaseline = undefined;
   runtime.lastResident = resident;
+  runtime.needsDeferredComplete = !allowRenew;
   _applyVerifiedInput({ runtime, verifiedInput });
   _settleReservationToken({ runtime, token: completingToken });
   _publishCurrentStatus(runtime);
-}
-
-/** Handles exact-once settlement or deferred renewal when other streams run. */
-function _tryShortCircuitComplete(
-  options: Readonly<{
-    runtime: SessionRuntime;
-    explicitToken: SessionReservationToken | undefined;
-    completingToken: SessionReservationToken | undefined;
-    verifiedInput: number | undefined;
-  }>,
-): SessionCheckOutcome | undefined {
-  const { runtime, explicitToken, completingToken, verifiedInput } = options;
-  if (
-    explicitToken !== undefined &&
-    !runtime.activeReservations.has(explicitToken)
-  ) {
-    return runtime.lastResident === undefined
-      ? undefined
-      : { ok: true, resident: _cloneResident(runtime.lastResident) };
-  }
-  if (
-    _hasOtherLiveGeneration({ runtime, excludingToken: completingToken }) &&
-    runtime.lastResident !== undefined
-  ) {
-    _settleReservationToken({ runtime, token: completingToken });
-    runtime.needsDeferredComplete = true;
-    _applyVerifiedInput({ runtime, verifiedInput });
-    _publishCurrentStatus(runtime);
-    return { ok: true, resident: _cloneResident(runtime.lastResident) };
-  }
-  runtime.needsDeferredComplete = false;
-  return undefined;
 }
 
 /** Tracks an open `complete` call and returns an idempotent cleanup handle. */
@@ -1148,7 +1206,6 @@ function _trackCompletingCall(
 type EnqueueCompleteOptions = {
   runtime: SessionRuntime;
   callerSignal: AbortSignal | undefined;
-  explicitToken: SessionReservationToken | undefined;
   completingToken: SessionReservationToken | undefined;
   verifiedInput: number | undefined;
 };
@@ -1157,37 +1214,30 @@ type EnqueueCompleteOptions = {
 function _enqueueCompleteCheck(
   options: Readonly<EnqueueCompleteOptions>,
 ): Promise<SessionCheckOutcome> {
-  const {
-    runtime,
-    callerSignal,
-    explicitToken,
-    completingToken,
-    verifiedInput,
-  } = options;
+  const { runtime, callerSignal, completingToken, verifiedInput } = options;
   const clearCall = _trackCompletingCall({ runtime, token: completingToken });
   _clearIdleTimer(runtime);
   return _enqueueSerializedOperation({
     runtime,
     phase: "complete",
     callerSignal,
-    beforeCheck: () => {
-      return _tryShortCircuitComplete({
+    getAllowRenew: () => {
+      return !_hasOtherActiveStream({
         runtime,
-        explicitToken,
-        completingToken,
-        verifiedInput,
+        excludingToken: completingToken,
       });
     },
     onEarlyAbort: () => {
       clearCall();
       _syncIdleTimer(runtime);
     },
-    onSuccess: (resident) => {
+    onSuccess: (resident, allowRenew) => {
       _applyCompletedAttempt({
         runtime,
         resident,
         verifiedInput,
         completingToken,
+        allowRenew,
       });
     },
     onFinally: clearCall,
@@ -1211,7 +1261,6 @@ function _runComplete(
   return _enqueueCompleteCheck({
     runtime,
     callerSignal,
-    explicitToken,
     completingToken: explicitToken ?? runtime.defaultGenerationToken,
     verifiedInput: completeOptions?.verifiedInput,
   });
@@ -1351,6 +1400,7 @@ export function createReadinessCheck(
       phase: request.phase,
       signal: request.signal,
       previous: request.previous,
+      allowRenew: request.allowRenew,
       dependencies: {
         ollama: options.ollama,
         now: options.now,
@@ -1465,6 +1515,7 @@ export function createSession(
     tail: Promise.resolve(),
     idleTimer: undefined,
     lastResident: undefined,
+    pendingLongerLeaseBaseline: undefined,
     lastVerifiedInput: undefined,
     defaultGenerationToken: undefined,
     activeReservations: new Set(),

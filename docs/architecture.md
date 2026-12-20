@@ -213,15 +213,19 @@ target session without treating cancelled foreign switches as disposal,
 verifies the full prescribed model contract via `isLockedModel()` and
 `restoreMagpieModel()` before independently checking local residency on
 `session_start`, reasserts the lock on `model_select` (aborting mid-generation
-drift and never clearing a latched failure), wraps direct chat attempts with
-`installChatTransport()` and retains a detached process-lifetime admission gate
-across extension replacement (`reload`, `new`, `resume`, `fork`, or failed
-rebind rollback via `retainProcessAdmissionGate()`) while retiring it only on
-final `quit` so failed reloads never leave the child without Magpie
-enforcement, correlates normal primary turns and retries via a wire-stripped
-`before_provider_headers` token so overlapping auxiliary calls cannot overwrite
-primary accounting or skip auxiliary completion, coordinates per-request
-estimation, stream usage and bare/`:latest` wire-model (`chunk.model`,
+drift and never clearing a latched failure), wraps direct chat attempts with `installChatTransport()` and retains both a
+detached process-lifetime fetch admission gate and a detached `SessionManager`
+confinement gate across extension replacement (`reload`, `new`, `resume`,
+`fork`, or failed `bindSession()` rollback via `retainProcessAdmissionGate()`
+with single per-owner diagnostic reporting) while retiring both gates only on
+final `quit` so failed reloads never leave the child without provider or
+session-confinement enforcement, correlates normal primary turns and retries via
+`createTurnCorrelator()` and a wire-stripped `before_provider_headers` token
+(binding assistant acceptance to a confirmed physical `2xx` primary response
+with an estimate of its actual payload so header-filtered transformed requests
+fail closed as unverified and overlapping auxiliary calls stay isolated),
+coordinates non-renewing overlapping admissions and fresh post-chat residency
+proofs across concurrent streams, coordinates per-request estimation, stream usage and bare/`:latest` wire-model (`chunk.model`,
 `message.responseModel`) observation, run-signal-aware post-chat verification
 (`ctx.signal` into `session.complete()`, preserving ordinary cancellation
 without latching), and compaction/settlement cleanup across

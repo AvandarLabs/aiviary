@@ -3,7 +3,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   bindSession,
   getProcessSessionOwner,
-  retainProcessAdmissionGate,
 } from "../src/runtime/session/bindSession.ts";
 
 /** Reads `PI_PACKAGE_DIR` at the child extension entry boundary. */
@@ -25,24 +24,13 @@ function _markOneShotExit(): void {
  * attempts, coordinate the child lease and footer, and latch runtime failures.
  */
 export default function magpieModelLock(pi: ExtensionAPI): void {
-  const owner = getProcessSessionOwner();
-  try {
-    bindSession({
-      pi,
-      owner,
-      assertSession: assertBirdSession,
-      getPackageDir: _readPackageDir,
-      reportError: Output.error,
-      reportWarning: Output.warning,
-      onOneShotFailure: _markOneShotExit,
-    });
-  } catch (error: unknown) {
-    retainProcessAdmissionGate({
-      owner,
-      reportError: Output.error,
-      onOneShotFailure: _markOneShotExit,
-      cause: error,
-    });
-    throw error;
-  }
+  bindSession({
+    pi,
+    owner: getProcessSessionOwner(),
+    assertSession: assertBirdSession,
+    getPackageDir: _readPackageDir,
+    reportError: Output.error,
+    reportWarning: Output.warning,
+    onOneShotFailure: _markOneShotExit,
+  });
 }

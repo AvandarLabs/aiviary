@@ -95,6 +95,31 @@ export type AttemptCorrelationResult =
   | { kind: "auxiliary" }
   | { kind: "reject-ambiguous"; message: string };
 
+/** Single production turn correlator tracking prepared and physical turns. */
+export type TurnCorrelator = {
+  /** Records the private header nonce issued by `before_provider_headers`. */
+  recordHeaderToken: (token: string) => void;
+  /** Begins tracking one prepared primary turn from its hook payload. */
+  beginPreparedTurn: (
+    payload: Readonly<{
+      messages: readonly unknown[];
+      tools?: readonly unknown[];
+    }>,
+  ) => void;
+  /** Classifies a physical fetch as primary, auxiliary, or ambiguous. */
+  correlate: (
+    input: Readonly<CorrelateAttemptInput>,
+  ) => AttemptCorrelationResult;
+  /** Returns true only after a correlated physical primary got HTTP 2xx. */
+  hasConfirmedPrimaryResponse: () => boolean;
+  /** Returns true while a primary turn has been prepared and not cleared. */
+  isPrepared: () => boolean;
+  /** Clears any unused pending header nonce (e.g. after compaction). */
+  clearPendingHeader: () => void;
+  /** Clears all prepared turn and pending header state. */
+  clear: () => void;
+};
+
 /** Dependencies for installing Magpie's guarded provider chat transport. */
 export type InstallChatTransportOptions = {
   /** Active child session coordinator gating physical provider sends. */
@@ -105,8 +130,6 @@ export type InstallChatTransportOptions = {
   dispatcher: Dispatcher;
   /** Verifies the locked model and provider endpoint before each send. */
   checkModel: () => ChatModelCheckResult;
-  /** Optional predicate identifying normal hook-prepared assistant turns. */
-  isPreparedTurn?: () => boolean;
   /** Optional per-request correlator distinguishing primary and auxiliary. */
   correlateAttempt?: (
     input: Readonly<CorrelateAttemptInput>,
@@ -144,8 +167,6 @@ type TransportState = {
   baseFetch: typeof fetch;
   isDisposed: boolean;
   disposeController: AbortController;
-  activeAuxiliaryTokens: Set<SessionReservationToken>;
-  inFlightPrimaryCount: number;
 };
 
 type AuxiliaryReservationHandle = {
@@ -643,10 +664,7 @@ function _captureBodySource(
   options: Readonly<{ input: FetchInput; init: RequestInit | undefined }>,
 ): CapturedBodySource {
   const body = options.init?.body;
-  if (body !== undefined) {
-    if (body === null) {
-      return { kind: "invalid" };
-    }
+  if (body !== undefined && body !== null) {
     if (typeof body === "string") {
       return { kind: "bytes", bytes: new TextEncoder().encode(body) };
     }
@@ -996,21 +1014,200 @@ export function hashChatPayload(
   return createHash("sha256").update(compactJson).digest("hex");
 }
 
-/** Returns true when the current fetch belongs to a hook-prepared turn. */
-function _isNormalPreparedTurn(state: Readonly<TransportState>): boolean {
-  if (state.options.isPreparedTurn !== undefined) {
-    return state.options.isPreparedTurn();
+type PreparedTurnRecord = {
+  headerToken: string | undefined;
+  preparedPayloadHash: string;
+  estimatedPayloadHash: string;
+  admittedPayloadHash: string | undefined;
+  inFlightPrimaryCount: number;
+  hasAdmittedPrimary: boolean;
+  hasCompletedPrimaryResponse: boolean;
+};
+
+/** Claims the primary slot on `turn` and returns its single-settle hook. */
+function _claimCorrelatedPrimary(
+  options: Readonly<{
+    turn: PreparedTurnRecord;
+    payloadHash: string;
+    shouldRecomputeEstimate: boolean;
+  }>,
+): AttemptCorrelationResult {
+  const { turn, payloadHash, shouldRecomputeEstimate } = options;
+  turn.inFlightPrimaryCount += 1;
+  turn.hasAdmittedPrimary = true;
+  turn.admittedPayloadHash = payloadHash;
+  if (shouldRecomputeEstimate) {
+    turn.estimatedPayloadHash = payloadHash;
   }
-  return (
-    state.options.session.getSnapshot().isGenerating &&
-    state.activeAuxiliaryTokens.size === 0
-  );
+  let settled = false;
+  return {
+    kind: "primary",
+    shouldRecomputeEstimate,
+    onAttemptSettled: (succeeded2xx) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      turn.inFlightPrimaryCount = Math.max(0, turn.inFlightPrimaryCount - 1);
+      if (succeeded2xx) {
+        turn.hasCompletedPrimaryResponse = true;
+      }
+    },
+  };
+}
+
+/** Correlates a physical attempt carrying an explicit header nonce. */
+function _correlateTaggedAttempt(
+  options: Readonly<{
+    turn: PreparedTurnRecord;
+    input: Readonly<CorrelateAttemptInput>;
+  }>,
+): AttemptCorrelationResult {
+  const { turn, input } = options;
+  if (
+    turn.headerToken === undefined ||
+    input.correlationToken !== turn.headerToken
+  ) {
+    return {
+      kind: "reject-ambiguous",
+      message:
+        "Magpie blocked a provider request with an unexpected turn correlation token.",
+    };
+  }
+  if (turn.inFlightPrimaryCount > 0 || turn.hasCompletedPrimaryResponse) {
+    return {
+      kind: "reject-ambiguous",
+      message:
+        "Magpie blocked an ambiguous duplicate primary provider request.",
+    };
+  }
+  if (
+    turn.hasAdmittedPrimary &&
+    turn.admittedPayloadHash !== input.payloadHash
+  ) {
+    return {
+      kind: "reject-ambiguous",
+      message:
+        "Magpie blocked a retried primary provider request whose payload changed unexpectedly.",
+    };
+  }
+  return _claimCorrelatedPrimary({
+    turn,
+    payloadHash: input.payloadHash,
+    shouldRecomputeEstimate: input.payloadHash !== turn.estimatedPayloadHash,
+  });
+}
+
+/** Correlates a physical attempt that arrived without a correlation header. */
+function _correlateHeaderlessAttempt(
+  options: Readonly<{
+    turn: PreparedTurnRecord;
+    input: Readonly<CorrelateAttemptInput>;
+  }>,
+): AttemptCorrelationResult {
+  const { turn, input } = options;
+  if (turn.inFlightPrimaryCount > 0 || turn.hasCompletedPrimaryResponse) {
+    return { kind: "auxiliary" };
+  }
+  if (!turn.hasAdmittedPrimary) {
+    if (input.payloadHash === turn.preparedPayloadHash) {
+      return _claimCorrelatedPrimary({
+        turn,
+        payloadHash: input.payloadHash,
+        shouldRecomputeEstimate: false,
+      });
+    }
+    if (turn.headerToken === undefined) {
+      return {
+        kind: "reject-ambiguous",
+        message:
+          "Magpie blocked an ambiguous overlapping provider request without turn correlation.",
+      };
+    }
+    return { kind: "auxiliary" };
+  }
+  if (input.payloadHash === turn.admittedPayloadHash) {
+    return _claimCorrelatedPrimary({
+      turn,
+      payloadHash: input.payloadHash,
+      shouldRecomputeEstimate: false,
+    });
+  }
+  return { kind: "auxiliary" };
+}
+
+/** Initializes a prepared-turn record from its payload hash and nonce. */
+function _createPreparedTurnRecord(
+  options: Readonly<{
+    headerToken: string | undefined;
+    payloadHash: string;
+  }>,
+): PreparedTurnRecord {
+  return {
+    headerToken: options.headerToken,
+    preparedPayloadHash: options.payloadHash,
+    estimatedPayloadHash: options.payloadHash,
+    admittedPayloadHash: undefined,
+    inFlightPrimaryCount: 0,
+    hasAdmittedPrimary: false,
+    hasCompletedPrimaryResponse: false,
+  };
+}
+
+/**
+ * Creates the single production turn correlator used by `bindSession` and
+ * correlation tests to distinguish primary turns, retries, and auxiliary calls.
+ */
+export function createTurnCorrelator(): TurnCorrelator {
+  let pendingHeaderToken: string | undefined;
+  let preparedTurn: PreparedTurnRecord | undefined;
+
+  return {
+    recordHeaderToken: (token) => {
+      pendingHeaderToken = token;
+    },
+    beginPreparedTurn: (payload) => {
+      const headerToken = pendingHeaderToken;
+      pendingHeaderToken = undefined;
+      preparedTurn = _createPreparedTurnRecord({
+        headerToken,
+        payloadHash: hashChatPayload(payload),
+      });
+    },
+    correlate: (input) => {
+      if (
+        input.correlationToken !== undefined &&
+        pendingHeaderToken === input.correlationToken
+      ) {
+        pendingHeaderToken = undefined;
+      }
+      if (preparedTurn === undefined) {
+        return { kind: "auxiliary" };
+      }
+      return input.correlationToken !== undefined
+        ? _correlateTaggedAttempt({ turn: preparedTurn, input })
+        : _correlateHeaderlessAttempt({ turn: preparedTurn, input });
+    },
+    hasConfirmedPrimaryResponse: () => {
+      return preparedTurn?.hasCompletedPrimaryResponse === true;
+    },
+    isPrepared: () => {
+      return preparedTurn !== undefined;
+    },
+    clearPendingHeader: () => {
+      pendingHeaderToken = undefined;
+    },
+    clear: () => {
+      preparedTurn = undefined;
+      pendingHeaderToken = undefined;
+    },
+  };
 }
 
 /** Classifies a physical provider fetch as primary, auxiliary, or ambiguous. */
 function _correlatePhysicalAttempt(
   options: Readonly<{
-    state: TransportState;
+    state: Readonly<TransportState>;
     snapshot: Readonly<RequestSnapshot>;
     payload: Readonly<ParsedChatPayload>;
   }>,
@@ -1022,30 +1219,13 @@ function _correlatePhysicalAttempt(
       payloadHash: hashChatPayload(payload),
     });
   }
-  if (!_isNormalPreparedTurn(state)) {
+  if (!state.options.session.getSnapshot().isGenerating) {
     return { kind: "auxiliary" };
   }
-  if (state.inFlightPrimaryCount > 0) {
-    return {
-      kind: "reject-ambiguous",
-      message:
-        "Magpie blocked an ambiguous overlapping provider request while a primary attempt is in flight.",
-    };
-  }
-  state.inFlightPrimaryCount += 1;
-  let settled = false;
   return {
     kind: "primary",
     shouldRecomputeEstimate: true,
-    onAttemptSettled: () => {
-      if (!settled) {
-        settled = true;
-        state.inFlightPrimaryCount = Math.max(
-          0,
-          state.inFlightPrimaryCount - 1,
-        );
-      }
-    },
+    onAttemptSettled: () => {},
   };
 }
 
@@ -1068,23 +1248,19 @@ function _prepareAccounting(
 
 /** Drops an auxiliary reservation handle without calling `cancelAttempt`. */
 function _dropAuxiliaryReservation(
-  options: Readonly<{
-    state: TransportState;
-    reservation: AuxiliaryReservationHandle | undefined;
-  }>,
+  reservation: AuxiliaryReservationHandle | undefined,
 ): void {
-  if (options.reservation === undefined) {
+  if (reservation === undefined) {
     return;
   }
-  options.reservation.isSettled = true;
-  options.reservation.isReserved = false;
-  options.state.activeAuxiliaryTokens.delete(options.reservation.token);
+  reservation.isSettled = true;
+  reservation.isReserved = false;
 }
 
 /** Settles an auxiliary stream's exact reservation via cancel at most once. */
 function _cancelAuxiliaryReservation(
   options: Readonly<{
-    state: TransportState;
+    state: Readonly<TransportState>;
     reservation: AuxiliaryReservationHandle | undefined;
   }>,
 ): void {
@@ -1093,7 +1269,6 @@ function _cancelAuxiliaryReservation(
     return;
   }
   reservation.isSettled = true;
-  state.activeAuxiliaryTokens.delete(reservation.token);
   if (!reservation.isReserved) {
     return;
   }
@@ -1109,7 +1284,7 @@ function _cancelAuxiliaryReservation(
 /** Completes an auxiliary stream's exact reservation token at most once. */
 async function _completeAuxiliaryReservation(
   options: Readonly<{
-    state: TransportState;
+    state: Readonly<TransportState>;
     reservation: AuxiliaryReservationHandle;
     callerSignal: AbortSignal | undefined;
   }>,
@@ -1120,7 +1295,7 @@ async function _completeAuxiliaryReservation(
       signal: callerSignal,
       reservationToken: reservation.token,
     });
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     return outcome;
   } catch (error: unknown) {
     _cancelAuxiliaryReservation({ state, reservation });
@@ -1159,7 +1334,7 @@ async function _finalizeNullBodyAuxiliaryResponse(
 ): Promise<Response> {
   const { state, response, reservation, callerSignal } = options;
   if (!_isTransportActive(state)) {
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     throw new Error(
       "Magpie chat transport is no longer active for the current session.",
     );
@@ -1288,7 +1463,6 @@ function _feedSseChunk(
 
 type AuxiliaryPassthroughOptions = {
   state: TransportState;
-  response: Response;
   reader: ReadableStreamDefaultReader<Uint8Array>;
   reservation: AuxiliaryReservationHandle;
   isStreamed: boolean;
@@ -1298,7 +1472,6 @@ type AuxiliaryPassthroughOptions = {
 
 type AuxiliaryStreamRuntime = {
   state: TransportState;
-  response: Response;
   reader: ReadableStreamDefaultReader<Uint8Array>;
   reservation: AuxiliaryReservationHandle;
   callerSignal: AbortSignal | undefined;
@@ -1345,10 +1518,7 @@ function _failInactiveAuxiliaryStream(
   const { runtime, controller } = options;
   runtime.isSettled = true;
   runtime.detachAbort();
-  _dropAuxiliaryReservation({
-    state: runtime.state,
-    reservation: runtime.reservation,
-  });
+  _dropAuxiliaryReservation(runtime.reservation);
   void runtime.reader.cancel("transport-inactive").catch(() => {});
   controller.error(
     new Error(
@@ -1549,15 +1719,11 @@ function _createAuxiliaryRuntime(
 ): AuxiliaryStreamRuntime {
   const runtime: AuxiliaryStreamRuntime = {
     state: options.state,
-    response: options.response,
     reader: options.reader,
     reservation: options.reservation,
     callerSignal: options.callerSignal,
     combinedSignal: options.combinedSignal,
-    sseTracker:
-      options.isStreamed && options.response.ok
-        ? _createSseDoneTracker()
-        : undefined,
+    sseTracker: options.isStreamed ? _createSseDoneTracker() : undefined,
     hasCompleted: false,
     isSettled: false,
     controller: undefined,
@@ -1614,7 +1780,6 @@ async function _wrapAuxiliaryResponse(
   }
   const passthrough = _createAuxiliaryPassthroughStream({
     state,
-    response,
     reader: response.body.getReader(),
     reservation,
     isStreamed,
@@ -1637,7 +1802,7 @@ function _handleForwardError(options: Readonly<ForwardErrorOptions>): never {
   }
   const latched = state.options.session.getFailure();
   if (latched !== undefined) {
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     throw new Error(latched.message);
   }
   if (!_isTransportActive(state) || state.options.session.signal.aborted) {
@@ -1645,7 +1810,7 @@ function _handleForwardError(options: Readonly<ForwardErrorOptions>): never {
     throw _toAbortError(state.options.session.signal.reason);
   }
   if (_isRedirectError(error)) {
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     _latchAndThrow({
       state,
       code: "chat-redirect-denied",
@@ -1678,7 +1843,7 @@ async function _rejectIfResponseBlocked(
   }
   if (_isRedirectResponse(response)) {
     await _cancelResponseBody(response);
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     _latchAndThrow({
       state,
       code: "chat-redirect-denied",
@@ -1688,7 +1853,7 @@ async function _rejectIfResponseBlocked(
   }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
     await _cancelResponseBody(response);
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     _latchAndThrow({
       state,
       code: "chat-model-lock-drift",
@@ -1731,7 +1896,7 @@ function _recheckImmediatelyBeforeSend(
     throw error;
   }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     _latchAndThrow({
       state,
       code: "chat-model-lock-drift",
@@ -1753,9 +1918,6 @@ async function _acquireAttemptReservation(
   const reservation: AuxiliaryReservationHandle | undefined = isNormalTurn
     ? undefined
     : { token: {}, isReserved: false, isSettled: false };
-  if (reservation !== undefined) {
-    state.activeAuxiliaryTokens.add(reservation.token);
-  }
   let attemptOutcome: SessionCheckOutcome;
   try {
     attemptOutcome = await state.options.session.beforeAttempt(
@@ -1764,11 +1926,11 @@ async function _acquireAttemptReservation(
         : { signal: callerSignal, reservationToken: reservation.token },
     );
   } catch (error: unknown) {
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     throw error;
   }
   if (!attemptOutcome.ok) {
-    _dropAuxiliaryReservation({ state, reservation });
+    _dropAuxiliaryReservation(reservation);
     throw new Error(attemptOutcome.failure.message);
   }
   if (reservation !== undefined) {
@@ -1899,10 +2061,9 @@ type DetachedGateState = {
   onBlocked: () => Error;
 };
 
-/** Marks `state` disposed, aborts pending body reads, and clears tokens. */
+/** Marks `state` disposed and aborts pending body reads. */
 function _deactivateTransportState(state: TransportState): void {
   state.isDisposed = true;
-  state.activeAuxiliaryTokens.clear();
   if (!state.disposeController.signal.aborted) {
     state.disposeController.abort(
       new Error(
@@ -2037,8 +2198,6 @@ export function installChatTransport(
     baseFetch,
     isDisposed: false,
     disposeController: new AbortController(),
-    activeAuxiliaryTokens: new Set(),
-    inFlightPrimaryCount: 0,
   };
 
   const wrappedFetch: TaggedFetch = (input, init) => {

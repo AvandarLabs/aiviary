@@ -2543,4 +2543,85 @@ describe("ensureReady aborts, adapter failures, and createOllama integration", (
       expect(result.failure.message).toContain("expired lease");
     }
   });
+
+  it("skips acquire when allowRenew is false for a healthy 5m solo resident", async () => {
+    const shortTarget = createResidentTargetObservation({
+      expiresAtMs: FIXED_NOW_MS + 300_000,
+    });
+    const harness = _createReadinessHarness({
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({ target: shortTarget }),
+        },
+        {
+          ok: true,
+          value: createResidentsObservation({ target: shortTarget }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+
+    const result = await ensureReady({
+      phase: "request",
+      allowRenew: false,
+      dependencies: harness.dependencies,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(harness.calls).not.toContain("acquire");
+    if (result.ok) {
+      expect(result.value.acquired).toBe(false);
+      expect(result.value.remainingMs).toBe(300_000);
+    }
+  });
+
+  it("fails closed without acquire when allowRenew is false and lease is under 2m", async () => {
+    const nearExpiry = createResidentTargetObservation({
+      expiresAtMs: FIXED_NOW_MS + 90_000,
+    });
+    const harness = _createReadinessHarness({
+      residents: [
+        { ok: true, value: createResidentsObservation({ target: nearExpiry }) },
+        { ok: true, value: createResidentsObservation({ target: nearExpiry }) },
+      ],
+      throwOnMemory: true,
+    });
+    const result = await ensureReady({
+      phase: "request",
+      allowRenew: false,
+      dependencies: harness.dependencies,
+    });
+    expect(result.ok).toBe(false);
+    expect(harness.calls).not.toContain("acquire");
+    expect(!result.ok && result.code).toBe("final-proof-failed");
+  });
+
+  it("fails closed without acquire when allowRenew is false and foreign models coexist under 10m", async () => {
+    const mixedTarget = createResidentTargetObservation({
+      expiresAtMs: FIXED_NOW_MS + 300_000,
+    });
+    const harness = _createReadinessHarness({
+      residents: [
+        {
+          ok: true,
+          value: createResidentsObservation({
+            target: mixedTarget,
+            foreignIdentities: [
+              { name: "alpha:latest", digest: FOREIGN_DIGEST_ALPHA },
+            ],
+          }),
+        },
+      ],
+      throwOnMemory: true,
+    });
+    const result = await ensureReady({
+      phase: "request",
+      allowRenew: false,
+      dependencies: harness.dependencies,
+    });
+    expect(result.ok).toBe(false);
+    expect(harness.calls).not.toContain("acquire");
+    expect(!result.ok && result.code).toBe("unsafe-mixed-renewal");
+  });
 });

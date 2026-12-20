@@ -28,15 +28,14 @@ import {
 import type { LockedModelCandidate } from "../../model/restoreMagpieModel/restoreMagpieModel.ts";
 import {
   MAGPIE_TURN_CORRELATION_HEADER,
-  hashChatPayload,
+  createTurnCorrelator,
   installChatTransport,
   installDetachedAdmissionGate,
 } from "../chatTransport/chatTransport.ts";
 import type {
-  AttemptCorrelationResult,
   ChatModelCheckResult,
   ChatTransportCleanup,
-  CorrelateAttemptInput,
+  TurnCorrelator,
 } from "../chatTransport/chatTransport.ts";
 import { createAccounting } from "../inputIntegrity/inputIntegrity.ts";
 import type {
@@ -68,6 +67,18 @@ import { MAGPIE_RUNTIME_STATUS_KEY } from "./status.ts";
 export const MAGPIE_RUNTIME_OWNER_SYMBOL = Symbol.for(
   "avandar.magpie.runtime.v1",
 );
+
+const SESSION_MANAGER_GATE_SYMBOL = Symbol.for(
+  "avandar.magpie.sessionManagerGate.v1",
+);
+const SESSION_MANAGER_STATIC_METHODS = [
+  "open",
+  "create",
+  "continueRecent",
+  "forkFrom",
+  "inMemory",
+] as const;
+const REPORTED_FAILURE_OWNERS = new WeakSet<SessionOwner>();
 
 /** Non-retryable replacement error message for blocked assistant responses. */
 export const BLOCKED_ASSISTANT_ERROR_MESSAGE =
@@ -144,13 +155,25 @@ type BuildIntegrityFailureOptions = {
   activeWindow: number | undefined;
 };
 
-type PreparedTurnState = {
-  headerToken: string | undefined;
-  preparedPayloadHash: string;
-  admittedPayloadHash: string | undefined;
-  inFlightPrimaryCount: number;
-  hasCompletedPrimaryResponse: boolean;
-  hasAdmittedPrimary: boolean;
+type SessionManagerStaticKey = (typeof SESSION_MANAGER_STATIC_METHODS)[number];
+type AnyMethod = (...args: unknown[]) => unknown;
+
+type SessionManagerGateRecord = {
+  owner: SessionOwner;
+  activeToken: object;
+  onBlocked: () => Error;
+  originals: Partial<Record<SessionManagerStaticKey, AnyMethod>>;
+  originalSetSessionFile: AnyMethod | undefined;
+};
+
+type SessionManagerConstructor = {
+  open?: AnyMethod;
+  create?: AnyMethod;
+  continueRecent?: AnyMethod;
+  forkFrom?: AnyMethod;
+  inMemory?: AnyMethod;
+  prototype?: { setSessionFile?: AnyMethod };
+  [SESSION_MANAGER_GATE_SYMBOL]?: SessionManagerGateRecord;
 };
 
 type CompleteVerificationResult =
@@ -160,6 +183,7 @@ type CompleteVerificationResult =
 
 type BoundRuntime = {
   pi: ExtensionAPI;
+  owner: SessionOwner;
   accounting: InputAccounting;
   dispatcher: Dispatcher;
   assertSession: AssertSessionFn;
@@ -167,16 +191,17 @@ type BoundRuntime = {
   reportError: ReportRuntimeError;
   onOneShotFailure: (() => void) | undefined;
   session: ChildSession;
+  correlator: TurnCorrelator;
   currentCtx: ExtensionContext | undefined;
   lastMode: ExtensionContext["mode"] | undefined;
   disposeMode: "quit" | "replacement" | undefined;
   isRestoring: boolean;
-  pendingHeaderToken: string | undefined;
-  preparedTurn: PreparedTurnState | undefined;
   activeRunSignal: AbortSignal | undefined;
   lastOrdinaryOutcome: OrdinaryTerminalOutcome | undefined;
   hasTerminalLengthStop: boolean;
   restoreTransport: ChatTransportCleanup;
+  restoreSessionGate: ChatTransportCleanup;
+  guardedSessionCtor: SessionManagerConstructor | undefined;
   unsubscribes: Array<() => void>;
   closeDispatcherPromise: Promise<void> | undefined;
 };
@@ -251,7 +276,161 @@ function _readContextMode(
   }
 }
 
-/** Updates `runtime.currentCtx` and remembers the last valid session mode. */
+/** Emits `reportError` at most once per process `SessionOwner`. */
+function _reportFailureOnce(
+  options: Readonly<{
+    owner: SessionOwner;
+    reportError: ReportRuntimeError;
+    failure: Readonly<SessionFailure>;
+  }>,
+): void {
+  if (REPORTED_FAILURE_OWNERS.has(options.owner)) {
+    return;
+  }
+  REPORTED_FAILURE_OWNERS.add(options.owner);
+  options.reportError({
+    command: "magpie",
+    message: options.failure.message,
+    fix: options.failure.fix,
+  });
+}
+
+/** Extracts a live `SessionManager`-like class constructor from `ctx`. */
+function _readSessionManagerConstructor(
+  ctx: ExtensionContext,
+): SessionManagerConstructor | undefined {
+  let manager: unknown;
+  try {
+    manager = ctx.sessionManager;
+  } catch {
+    return undefined;
+  }
+  if (typeof manager !== "object" || manager === null) {
+    return undefined;
+  }
+  const ctor = (manager as { constructor?: unknown }).constructor;
+  if (typeof ctor !== "function" || ctor === Object) {
+    return undefined;
+  }
+  const candidate = ctor as SessionManagerConstructor;
+  return typeof candidate.open === "function" ? candidate : undefined;
+}
+
+/** Restores wrapped `SessionManager` methods when quitting cleanly. */
+function _restoreSessionManagerGate(
+  options: Readonly<{
+    ctor: SessionManagerConstructor;
+    activeToken: object;
+    keepGate: boolean;
+  }>,
+): void {
+  if (options.keepGate) {
+    return;
+  }
+  const record = options.ctor[SESSION_MANAGER_GATE_SYMBOL];
+  if (record === undefined || record.activeToken !== options.activeToken) {
+    return;
+  }
+  SESSION_MANAGER_STATIC_METHODS.forEach((methodKey) => {
+    const original = record.originals[methodKey];
+    if (original !== undefined) {
+      options.ctor[methodKey] = original;
+    }
+  });
+  if (
+    record.originalSetSessionFile !== undefined &&
+    options.ctor.prototype !== undefined
+  ) {
+    options.ctor.prototype.setSessionFile = record.originalSetSessionFile;
+  }
+  Reflect.deleteProperty(options.ctor, SESSION_MANAGER_GATE_SYMBOL);
+}
+
+/** Installs non-stacking wrappers on `SessionManager` to preserve confinement. */
+function _installSessionManagerWrappers(
+  options: Readonly<{
+    ctor: SessionManagerConstructor;
+    record: SessionManagerGateRecord;
+  }>,
+): void {
+  const { ctor, record } = options;
+  SESSION_MANAGER_STATIC_METHODS.forEach((methodKey) => {
+    const original = ctor[methodKey];
+    if (typeof original !== "function") {
+      return;
+    }
+    record.originals[methodKey] = original;
+    ctor[methodKey] = function guardedSessionMethod(...args: unknown[]) {
+      if (record.owner.getCurrent() === undefined) {
+        throw record.onBlocked();
+      }
+      return original.apply(this, args);
+    };
+  });
+  const protoSet = ctor.prototype?.setSessionFile;
+  if (typeof protoSet === "function" && ctor.prototype !== undefined) {
+    record.originalSetSessionFile = protoSet;
+    ctor.prototype.setSessionFile = function guardedSetSessionFile(
+      ...args: unknown[]
+    ) {
+      if (record.owner.getCurrent() === undefined) {
+        throw record.onBlocked();
+      }
+      return protoSet.apply(this, args);
+    };
+  }
+  Object.defineProperty(ctor, SESSION_MANAGER_GATE_SYMBOL, {
+    value: record,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
+/** Binds a detached confinement gate onto `ctx.sessionManager.constructor`. */
+function _attachSessionManagerGate(
+  options: Readonly<{ runtime: BoundRuntime; ctx: ExtensionContext }>,
+): void {
+  const ctor = _readSessionManagerConstructor(options.ctx);
+  if (ctor === undefined || options.runtime.guardedSessionCtor === ctor) {
+    return;
+  }
+  const activeToken = {};
+  const onBlocked = _createDetachedGateBlocker({
+    owner: options.runtime.owner,
+    reportError: options.runtime.reportError,
+    onOneShotFailure: options.runtime.onOneShotFailure,
+    getLastMode: () => {
+      return options.runtime.lastMode;
+    },
+  });
+  const existing = ctor[SESSION_MANAGER_GATE_SYMBOL];
+  if (existing !== undefined) {
+    existing.owner = options.runtime.owner;
+    existing.activeToken = activeToken;
+    existing.onBlocked = onBlocked;
+  } else {
+    _installSessionManagerWrappers({
+      ctor,
+      record: {
+        owner: options.runtime.owner,
+        activeToken,
+        onBlocked,
+        originals: {},
+        originalSetSessionFile: undefined,
+      },
+    });
+  }
+  options.runtime.guardedSessionCtor = ctor;
+  options.runtime.restoreSessionGate = (disposeOptions) => {
+    _restoreSessionManagerGate({
+      ctor,
+      activeToken,
+      keepGate: disposeOptions?.keepGate === true,
+    });
+  };
+}
+
+/** Updates `runtime.currentCtx`, remembers mode, and binds session gate. */
 function _setCurrentContext(
   options: Readonly<{ runtime: BoundRuntime; ctx: ExtensionContext }>,
 ): void {
@@ -260,6 +439,7 @@ function _setCurrentContext(
   if (mode !== undefined) {
     options.runtime.lastMode = mode;
   }
+  _attachSessionManagerGate(options);
 }
 
 /** Safely reads `ctx.signal`, returning `undefined` when absent or stale. */
@@ -308,8 +488,7 @@ function _reportOneShotOutputTruncation(
 
 /** Clears per-turn correlation state without touching latched failures. */
 function _clearPreparedTurnState(runtime: BoundRuntime): void {
-  runtime.preparedTurn = undefined;
-  runtime.pendingHeaderToken = undefined;
+  runtime.correlator.clear();
   runtime.activeRunSignal = undefined;
 }
 
@@ -687,7 +866,7 @@ async function _onModelSelect(
     return;
   }
   if (
-    runtime.preparedTurn !== undefined ||
+    runtime.correlator.isPrepared() ||
     runtime.session.getSnapshot().isGenerating
   ) {
     _latchModelLockFailure({
@@ -719,7 +898,7 @@ async function _onInput(
   }
   if (!isLockedModel(ctx.model)) {
     if (
-      runtime.preparedTurn !== undefined ||
+      runtime.correlator.isPrepared() ||
       runtime.session.getSnapshot().isGenerating
     ) {
       _latchModelLockFailure({
@@ -781,16 +960,18 @@ function _onBeforeProviderHeaders(
   }
   const token = randomUUID();
   event.headers[MAGPIE_TURN_CORRELATION_HEADER] = token;
-  runtime.pendingHeaderToken = token;
+  runtime.correlator.recordHeaderToken(token);
 }
 
-/** Computes canonical `{ messages, tools }` hash after `begin()` validation. */
-function _hashPreparedPayload(payload: unknown): string {
-  const record = payload as {
+/** Begins prepared-turn correlation from a validated hook payload. */
+function _beginPreparedTurnCorrelation(
+  options: Readonly<{ runtime: BoundRuntime; payload: unknown }>,
+): void {
+  const record = options.payload as {
     messages: readonly unknown[];
     tools?: readonly unknown[];
   };
-  return hashChatPayload({
+  options.runtime.correlator.beginPreparedTurn({
     messages: record.messages,
     tools: record.tools,
   });
@@ -856,17 +1037,8 @@ function _prepareProviderRequest(
     _abortContextSafely(ctx);
     return;
   }
-  const headerToken = runtime.pendingHeaderToken;
-  runtime.pendingHeaderToken = undefined;
   runtime.activeRunSignal = _readRunSignal(ctx);
-  runtime.preparedTurn = {
-    headerToken,
-    preparedPayloadHash: _hashPreparedPayload(event.payload),
-    admittedPayloadHash: undefined,
-    inFlightPrimaryCount: 0,
-    hasCompletedPrimaryResponse: false,
-    hasAdmittedPrimary: false,
-  };
+  _beginPreparedTurnCorrelation({ runtime, payload: event.payload });
 }
 
 /** Begins accounting and reserves the session attempt before provider send. */
@@ -1005,6 +1177,53 @@ function _finalizeVerifiedAssistantOutcome(
   return undefined;
 }
 
+/** Builds an input-unverified failure when no physical primary confirmed. */
+function _buildUnconfirmedPrimaryVerdict(
+  verdict: Readonly<InputIntegrityResult>,
+): FailedIntegrityVerdict {
+  return {
+    kind: "input unverified",
+    estimate: verdict.estimate,
+    raw: verdict.raw,
+    reported: verdict.reported,
+    shortfall: undefined,
+    threshold: undefined,
+    reason:
+      "No correlated physical primary provider response was confirmed for this turn.",
+  };
+}
+
+/** Reconciles primary correlation and accounting before post-chat proof. */
+function _reconcileAssistantIntegrity(
+  options: Readonly<{
+    runtime: BoundRuntime;
+    message: Readonly<AssistantRoleMessage>;
+    ctx: ExtensionContext;
+  }>,
+):
+  | { ok: true; reported: number }
+  | { ok: false; result: MessageEndEventResult } {
+  const { runtime, message, ctx } = options;
+  const activeWindow = runtime.session.getSnapshot().resident?.contextLength;
+  const verdict = _finishTurnAccounting({ runtime, message });
+  if (!runtime.correlator.hasConfirmedPrimaryResponse()) {
+    runtime.session.fail(
+      _buildIntegrityFailure({
+        verdict: _buildUnconfirmedPrimaryVerdict(verdict),
+        activeWindow,
+      }),
+    );
+    _abortContextSafely(ctx);
+    return { ok: false, result: _buildBlockedMessageReplacement(message) };
+  }
+  if (verdict.kind !== "verified") {
+    runtime.session.fail(_buildIntegrityFailure({ verdict, activeWindow }));
+    _abortContextSafely(ctx);
+    return { ok: false, result: _buildBlockedMessageReplacement(message) };
+  }
+  return { ok: true, reported: verdict.reported };
+}
+
 /** Reconciles accounting, verifies residency, and accepts or blocks reply. */
 async function _verifyAndCompleteAssistantMessage(
   options: Readonly<{
@@ -1022,12 +1241,9 @@ async function _verifyAndCompleteAssistantMessage(
     _latchWireModelMismatch({ runtime, ctx });
     return _buildBlockedMessageReplacement(message);
   }
-  const activeWindow = runtime.session.getSnapshot().resident?.contextLength;
-  const verdict = _finishTurnAccounting({ runtime, message });
-  if (verdict.kind !== "verified") {
-    runtime.session.fail(_buildIntegrityFailure({ verdict, activeWindow }));
-    _abortContextSafely(ctx);
-    return _buildBlockedMessageReplacement(message);
+  const integrity = _reconcileAssistantIntegrity({ runtime, message, ctx });
+  if (!integrity.ok) {
+    return integrity.result;
   }
   const runSignal = _readRunSignal(ctx) ?? runtime.activeRunSignal;
   if (
@@ -1039,7 +1255,7 @@ async function _verifyAndCompleteAssistantMessage(
   }
   const completion = await _completeSessionVerification({
     runtime,
-    verifiedInput: verdict.reported,
+    verifiedInput: integrity.reported,
     runSignal,
   });
   return _finalizeVerifiedAssistantOutcome({
@@ -1169,7 +1385,7 @@ function _onSessionCompact(runtime: BoundRuntime): void {
   if (!runtime.session.isCurrent()) {
     return;
   }
-  runtime.pendingHeaderToken = undefined;
+  runtime.correlator.clearPendingHeader();
   runtime.accounting.clear();
 }
 
@@ -1187,7 +1403,7 @@ function _onAgentSettled(
   }
   _setCurrentContext({ runtime, ctx });
   runtime.accounting.clear();
-  if (runtime.preparedTurn !== undefined) {
+  if (runtime.correlator.isPrepared()) {
     _clearPreparedTurnState(runtime);
     runtime.session.cancelAttempt();
   } else {
@@ -1242,10 +1458,10 @@ function _onFirstFailure(
   runtime.lastOrdinaryOutcome = undefined;
   runtime.hasTerminalLengthStop = false;
   runtime.accounting.clear();
-  runtime.reportError({
-    command: "magpie",
-    message: failure.message,
-    fix: failure.fix,
+  _reportFailureOnce({
+    owner: runtime.owner,
+    reportError: runtime.reportError,
+    failure,
   });
   const ctx = runtime.currentCtx;
   if (ctx !== undefined) {
@@ -1282,6 +1498,9 @@ function _disposeBoundResources(runtime: BoundRuntime): Promise<void> {
   runtime.accounting.clear();
   _runCleanupSafely(() => {
     runtime.restoreTransport({ keepGate });
+  });
+  _runCleanupSafely(() => {
+    runtime.restoreSessionGate({ keepGate });
   });
   runtime.unsubscribes.splice(0).forEach(_runCleanupSafely);
   runtime.closeDispatcherPromise ??= _closeDispatcherSafely(runtime.dispatcher);
@@ -1417,6 +1636,7 @@ function _createBoundRuntime(
   const { options } = params;
   return {
     pi: options.pi,
+    owner: options.owner,
     accounting: params.accounting,
     dispatcher: params.dispatcher,
     assertSession: options.assertSession ?? assertBirdSession,
@@ -1428,16 +1648,17 @@ function _createBoundRuntime(
     reportError: options.reportError ?? Output.error,
     onOneShotFailure: options.onOneShotFailure,
     session: params.session,
+    correlator: createTurnCorrelator(),
     currentCtx: undefined,
     lastMode: undefined,
     disposeMode: undefined,
     isRestoring: false,
-    pendingHeaderToken: undefined,
-    preparedTurn: undefined,
     activeRunSignal: undefined,
     lastOrdinaryOutcome: undefined,
     hasTerminalLengthStop: false,
     restoreTransport: _noop,
+    restoreSessionGate: _noop,
+    guardedSessionCtor: undefined,
     unsubscribes: [],
     closeDispatcherPromise: undefined,
   };
@@ -1471,7 +1692,6 @@ type CreateDetachedBlockerOptions = {
   reportError: ReportRuntimeError;
   onOneShotFailure: (() => void) | undefined;
   getLastMode: () => ExtensionContext["mode"] | undefined;
-  alreadyReported?: boolean;
   cause?: unknown;
 };
 
@@ -1479,7 +1699,6 @@ type CreateDetachedBlockerOptions = {
 function _createDetachedGateBlocker(
   options: Readonly<CreateDetachedBlockerOptions>,
 ): () => Error {
-  let hasReported = options.alreadyReported === true;
   return () => {
     const existing = options.owner.getFailure();
     const failure =
@@ -1491,14 +1710,11 @@ function _createDetachedGateBlocker(
         fix: REPLACEMENT_FAILED_FIX,
         cause: options.cause,
       }).failure;
-    if (!hasReported) {
-      hasReported = true;
-      options.reportError({
-        command: "magpie",
-        message: failure.message,
-        fix: failure.fix,
-      });
-    }
+    _reportFailureOnce({
+      owner: options.owner,
+      reportError: options.reportError,
+      failure,
+    });
     const mode = options.getLastMode();
     if (mode === "json" || mode === "print") {
       options.onOneShotFailure?.();
@@ -1522,13 +1738,11 @@ export function retainProcessAdmissionGate(
     fix: REPLACEMENT_FAILED_FIX,
     cause: options.cause,
   });
-  if (latched.latchedNow) {
-    reportError({
-      command: "magpie",
-      message: latched.failure.message,
-      fix: latched.failure.fix,
-    });
-  }
+  _reportFailureOnce({
+    owner: options.owner,
+    reportError,
+    failure: latched.failure,
+  });
   if (options.lastMode === "json" || options.lastMode === "print") {
     options.onOneShotFailure?.();
   }
@@ -1540,133 +1754,9 @@ export function retainProcessAdmissionGate(
       getLastMode: () => {
         return options.lastMode;
       },
-      alreadyReported: latched.latchedNow,
       cause: options.cause,
     }),
   });
-}
-
-/** Claims the primary attempt slot on `turn` and returns its settle hook. */
-function _claimPrimaryAttempt(
-  options: Readonly<{
-    turn: PreparedTurnState;
-    payloadHash: string;
-    shouldRecomputeEstimate: boolean;
-  }>,
-): AttemptCorrelationResult {
-  const { turn, payloadHash, shouldRecomputeEstimate } = options;
-  turn.inFlightPrimaryCount += 1;
-  turn.hasAdmittedPrimary = true;
-  turn.admittedPayloadHash = payloadHash;
-  let settled = false;
-  return {
-    kind: "primary",
-    shouldRecomputeEstimate,
-    onAttemptSettled: (succeeded2xx) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      turn.inFlightPrimaryCount = Math.max(0, turn.inFlightPrimaryCount - 1);
-      if (succeeded2xx) {
-        turn.hasCompletedPrimaryResponse = true;
-      }
-    },
-  };
-}
-
-/** Correlates a physical attempt when `turn.headerToken` is available. */
-function _correlateWithHeaderToken(
-  options: Readonly<{
-    turn: PreparedTurnState;
-    input: Readonly<CorrelateAttemptInput>;
-  }>,
-): AttemptCorrelationResult {
-  const { turn, input } = options;
-  if (input.correlationToken !== turn.headerToken) {
-    return { kind: "auxiliary" };
-  }
-  if (turn.inFlightPrimaryCount > 0 || turn.hasCompletedPrimaryResponse) {
-    return {
-      kind: "reject-ambiguous",
-      message:
-        "Magpie blocked an ambiguous duplicate primary provider request.",
-    };
-  }
-  if (
-    turn.hasAdmittedPrimary &&
-    turn.admittedPayloadHash !== input.payloadHash
-  ) {
-    return {
-      kind: "reject-ambiguous",
-      message:
-        "Magpie blocked a retried primary provider request whose payload changed unexpectedly.",
-    };
-  }
-  return _claimPrimaryAttempt({
-    turn,
-    payloadHash: input.payloadHash,
-    shouldRecomputeEstimate: input.payloadHash !== turn.preparedPayloadHash,
-  });
-}
-
-/** Correlates a physical attempt when `turn.headerToken` is unavailable. */
-function _correlateWithoutHeaderToken(
-  options: Readonly<{
-    turn: PreparedTurnState;
-    input: Readonly<CorrelateAttemptInput>;
-  }>,
-): AttemptCorrelationResult {
-  const { turn, input } = options;
-  if (turn.inFlightPrimaryCount > 0 || turn.hasCompletedPrimaryResponse) {
-    return { kind: "auxiliary" };
-  }
-  if (!turn.hasAdmittedPrimary) {
-    if (input.payloadHash !== turn.preparedPayloadHash) {
-      return {
-        kind: "reject-ambiguous",
-        message:
-          "Magpie blocked an ambiguous overlapping provider request without turn correlation.",
-      };
-    }
-    return _claimPrimaryAttempt({
-      turn,
-      payloadHash: input.payloadHash,
-      shouldRecomputeEstimate: false,
-    });
-  }
-  if (turn.admittedPayloadHash !== input.payloadHash) {
-    return { kind: "auxiliary" };
-  }
-  return _claimPrimaryAttempt({
-    turn,
-    payloadHash: input.payloadHash,
-    shouldRecomputeEstimate: false,
-  });
-}
-
-/** Correlates a physical attempt against the active prepared turn context. */
-function _correlateTransportAttempt(
-  options: Readonly<{
-    runtime: BoundRuntime;
-    input: Readonly<CorrelateAttemptInput>;
-  }>,
-): AttemptCorrelationResult {
-  const { runtime, input } = options;
-  const turn = runtime.preparedTurn;
-  if (
-    input.correlationToken !== undefined &&
-    runtime.pendingHeaderToken === input.correlationToken
-  ) {
-    runtime.pendingHeaderToken = undefined;
-  }
-  if (turn === undefined) {
-    return { kind: "auxiliary" };
-  }
-  if (turn.headerToken !== undefined) {
-    return _correlateWithHeaderToken({ turn, input });
-  }
-  return _correlateWithoutHeaderToken({ turn, input });
 }
 
 /** Installs the guarded provider chat transport for `runtime`. */
@@ -1681,11 +1771,8 @@ function _installBoundTransport(
     checkModel: () => {
       return _checkTransportModel(runtime);
     },
-    isPreparedTurn: () => {
-      return runtime.preparedTurn !== undefined;
-    },
     correlateAttempt: (input) => {
-      return _correlateTransportAttempt({ runtime, input });
+      return runtime.correlator.correlate(input);
     },
     onGateBlocked: _createDetachedGateBlocker({
       owner,

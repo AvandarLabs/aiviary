@@ -99,6 +99,8 @@ export type EnsureReadyOptions = {
   phase: ReadinessPhase;
   signal?: AbortSignal;
   previous?: Readonly<VerifiedResidentSnapshot>;
+  /** Whether solo warm renewal via `acquire` is permitted (defaults to true). */
+  allowRenew?: boolean;
   dependencies: Readonly<ReadinessDependencies>;
 };
 
@@ -125,6 +127,7 @@ type ReadinessContext = {
   phase: ReadinessPhase;
   signal: AbortSignal | undefined;
   previous: Readonly<VerifiedResidentSnapshot> | undefined;
+  allowRenew: boolean;
   dependencies: Readonly<ReadinessDependencies>;
   installedBytes: number;
   warnings: string[];
@@ -550,10 +553,12 @@ function _isObservedLeaseShortened(
 }
 
 /** Records and emits the shortened-lease warning once on first observation. */
-function _recordShortenedLeaseIfObserved(options: {
-  context: ReadinessContext;
-  target: Readonly<ResidentTargetObservation>;
-}): void {
+function _recordShortenedLeaseIfObserved(
+  options: Readonly<{
+    context: ReadinessContext;
+    target: Readonly<ResidentTargetObservation>;
+  }>,
+): void {
   const { context, target } = options;
   if (
     context.warnings.length > 0 ||
@@ -1082,16 +1087,29 @@ async function _continueWarmRenewal(
   });
 }
 
+/** Builds a policy failure when renewal is unsafe alongside foreign models. */
+function _buildUnsafeMixedRenewalFailure(
+  options: Readonly<{
+    foreignCount: number;
+    initialRemainingMs: number;
+  }>,
+): ReadinessFailureResult {
+  return _buildPolicyFailure({
+    code: "unsafe-mixed-renewal",
+    message: `Cannot safely renew ${MAGPIE_MODEL.id} (observed ${options.initialRemainingMs} ms remaining, required at least ${READINESS_THRESHOLDS.skipRenewMs} ms to skip renewal) while ${options.foreignCount} other model(s) are loaded.`,
+    fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+  });
+}
+
 /** Validates pre-renewal PS recheck and executes renewal when safe. */
 async function _renewWarmTarget(
   options: Readonly<RenewWarmTargetOptions>,
 ): Promise<ReadinessResult> {
   const { context, initialResidents, initialRemainingMs } = options;
   if (initialResidents.foreignCount > 0) {
-    return _buildPolicyFailure({
-      code: "unsafe-mixed-renewal",
-      message: `Cannot safely renew ${MAGPIE_MODEL.id} (observed ${initialRemainingMs} ms remaining, required at least ${READINESS_THRESHOLDS.skipRenewMs} ms to skip renewal) while ${initialResidents.foreignCount} other model(s) are loaded.`,
-      fix: "Check `ollama ps`, wait for other work to finish, then relaunch Magpie.",
+    return _buildUnsafeMixedRenewalFailure({
+      foreignCount: initialResidents.foreignCount,
+      initialRemainingMs,
     });
   }
   const recheckState = await _readResidentsWithClock({
@@ -1105,6 +1123,37 @@ async function _renewWarmTarget(
     context,
     recheckResidents: recheckState.residents,
     recheckNowMs: recheckState.nowMs,
+  });
+}
+
+/** Verifies or renews a validated warm resident according to `allowRenew`. */
+async function _verifyOrRenewPresentTarget(
+  options: Readonly<{
+    context: ReadinessContext;
+    initialResidents: Readonly<ResidentsObservation>;
+    initialLease: Extract<ValidatedLease, { ok: true }>;
+  }>,
+): Promise<ReadinessResult> {
+  const { context, initialResidents, initialLease } = options;
+  if (
+    initialLease.isIndefinite ||
+    initialLease.remainingMs >= READINESS_THRESHOLDS.skipRenewMs
+  ) {
+    return await _verifyWarmWithoutAcquire({ context, initialResidents });
+  }
+  if (!context.allowRenew) {
+    if (initialResidents.foreignCount > 0) {
+      return _buildUnsafeMixedRenewalFailure({
+        foreignCount: initialResidents.foreignCount,
+        initialRemainingMs: initialLease.remainingMs,
+      });
+    }
+    return await _verifyWarmWithoutAcquire({ context, initialResidents });
+  }
+  return await _renewWarmTarget({
+    context,
+    initialResidents,
+    initialRemainingMs: initialLease.remainingMs,
   });
 }
 
@@ -1134,19 +1183,10 @@ async function _handlePresentTarget(
   if (!initialLease.ok) {
     return initialLease;
   }
-  if (
-    initialLease.isIndefinite ||
-    initialLease.remainingMs >= READINESS_THRESHOLDS.skipRenewMs
-  ) {
-    return await _verifyWarmWithoutAcquire({
-      context,
-      initialResidents,
-    });
-  }
-  return await _renewWarmTarget({
+  return await _verifyOrRenewPresentTarget({
     context,
     initialResidents,
-    initialRemainingMs: initialLease.remainingMs,
+    initialLease,
   });
 }
 
@@ -1213,6 +1253,7 @@ export async function ensureReady(
     phase: options.phase,
     signal: options.signal,
     previous: options.previous,
+    allowRenew: options.allowRenew ?? true,
     dependencies: options.dependencies,
     installedBytes: baseline.installedBytes,
     warnings: [],

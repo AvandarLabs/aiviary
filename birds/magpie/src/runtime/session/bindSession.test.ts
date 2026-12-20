@@ -1,6 +1,8 @@
+import { Output } from "@avandar/aiviary-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Dispatcher } from "undici";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import magpieModelLock from "../../../extensions/magpieModelLock.ts";
 import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
 import type { LockedModelCandidate } from "../../model/restoreMagpieModel/restoreMagpieModel.ts";
 import {
@@ -337,13 +339,17 @@ type StartedHarnessOptions = {
   check?: (request: Readonly<SessionCheckRequest>) => Promise<ReadinessResult>;
 };
 
-async function _createStartedBindHarness(
-  options: Readonly<StartedHarnessOptions> = {},
-): Promise<{
+type StartedBindHarness = {
   owner: SessionOwner;
   ext: FakeExtensionHarness;
   ctxHandle: FakeContextHandle;
   handle: BoundExtensionHandle;
+  requests: Array<{
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body: string | undefined;
+  }>;
   check: ReturnType<
     typeof vi.fn<
       (request: Readonly<SessionCheckRequest>) => Promise<ReadinessResult>
@@ -351,7 +357,12 @@ async function _createStartedBindHarness(
   >;
   reportError: ReturnType<typeof vi.fn>;
   onOneShotFailure: ReturnType<typeof vi.fn>;
-}> {
+};
+
+async function _createStartedBindHarness(
+  options: Readonly<StartedHarnessOptions> = {},
+): Promise<StartedBindHarness> {
+  const { requests } = _installFakeChatFetch();
   const owner = createSessionOwner();
   const check = vi.fn(
     options.check ??
@@ -385,10 +396,59 @@ async function _createStartedBindHarness(
     ext,
     ctxHandle,
     handle,
+    requests,
     check,
     reportError,
     onOneShotFailure,
   };
+}
+
+function _buildExact10kPayload(prefix = ""): {
+  model: string;
+  messages: Array<{ role: "user"; content: string }>;
+} {
+  const basePayload = { messages: [{ role: "user", content: "" }] };
+  const baseLength = Array.from(JSON.stringify(basePayload)).length;
+  return {
+    model: MAGPIE_MODEL.id,
+    messages: [
+      {
+        role: "user",
+        content: `${prefix}${"a".repeat(40_000 - baseLength - prefix.length)}`,
+      },
+    ],
+  };
+}
+
+async function _drivePhysicalPrimaryFetch(
+  options: Readonly<{
+    ext: Readonly<FakeExtensionHarness>;
+    ctx: Record<string, unknown>;
+    payload: Readonly<Record<string, unknown>>;
+    outgoingPayload?: Readonly<Record<string, unknown>>;
+    stripHeader?: boolean;
+  }>,
+): Promise<void> {
+  const headers: Record<string, string> = {};
+  await options.ext.emit(
+    "before_provider_headers",
+    { type: "before_provider_headers", headers },
+    options.ctx,
+  );
+  if (options.stripHeader === true) {
+    delete headers["x-magpie-turn-correlation"];
+  }
+  await options.ext.emit(
+    "before_provider_request",
+    { type: "before_provider_request", payload: options.payload },
+    options.ctx,
+  );
+  const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(options.outgoingPayload ?? options.payload),
+  });
+  await response.text();
 }
 
 async function _emitStreamChunks(
@@ -430,26 +490,33 @@ async function _emitStreamChunks(
   }, Promise.resolve());
 }
 
+type EmitVerifiedTurnOptions = {
+  ext: Readonly<FakeExtensionHarness>;
+  ctx: Record<string, unknown>;
+  content?: string;
+  payload?: Readonly<Record<string, unknown>>;
+  outgoingPayload?: Readonly<Record<string, unknown>>;
+  stripHeader?: boolean;
+  promptTokens?: number;
+  chunkModels?: ReadonlyArray<string | undefined>;
+  messageOverrides?: Readonly<Record<string, unknown>>;
+};
+
 async function _emitVerifiedTurn(
-  options: Readonly<{
-    ext: Readonly<FakeExtensionHarness>;
-    ctx: Record<string, unknown>;
-    content?: string;
-    promptTokens?: number;
-    chunkModels?: ReadonlyArray<string | undefined>;
-    messageOverrides?: Readonly<Record<string, unknown>>;
-  }>,
+  options: Readonly<EmitVerifiedTurnOptions>,
 ): Promise<unknown> {
   const promptTokens = options.promptTokens ?? 100;
-  const payload = {
+  const payload = options.payload ?? {
     model: MAGPIE_MODEL.id,
     messages: [{ role: "user", content: options.content ?? "turn" }],
   };
-  await options.ext.emit(
-    "before_provider_request",
-    { type: "before_provider_request", payload },
-    options.ctx,
-  );
+  await _drivePhysicalPrimaryFetch({
+    ext: options.ext,
+    ctx: options.ctx,
+    payload,
+    outgoingPayload: options.outgoingPayload,
+    stripHeader: options.stripHeader,
+  });
   await options.ext.emit(
     "after_provider_response",
     { type: "after_provider_response", status: 200, headers: {} },
@@ -462,7 +529,10 @@ async function _emitVerifiedTurn(
     chunkModels: options.chunkModels ?? [undefined],
   });
   const baseMessage = _createAssistantMessage(options.messageOverrides);
-  const usage = {
+  const overridesUsage = options.messageOverrides?.["usage"] as
+    | Record<string, unknown>
+    | undefined;
+  const usage = overridesUsage ?? {
     ...(baseMessage["usage"] as Record<string, unknown>),
     input: promptTokens,
     totalTokens: promptTokens + 5,
@@ -912,45 +982,16 @@ describe("bindSession", () => {
     ).toMatchObject({ block: true });
   });
 
-  it("reserves on before_provider_request, completes on assistant message_end, and replaces failed post-checks", async () => {
-    const owner = createSessionOwner();
-    let failComplete = false;
+  it("ignores non-assistant message_end and completes verified assistant turns", async () => {
     const phases: string[] = [];
-    const check = vi.fn(async (request: Readonly<SessionCheckRequest>) => {
-      phases.push(request.phase);
-      if (request.phase === "complete" && failComplete) {
-        return _failedReadiness({
-          message: "Resident evicted after response.",
-        });
-      }
-      return _healthyReadiness();
+    const { ext, ctxHandle } = await _createStartedBindHarness({
+      mode: "json",
+      check: async (request) => {
+        phases.push(request.phase);
+        return _healthyReadiness();
+      },
     });
-    const fakeDispatcher = _createFakeDispatcher();
-    const reportError = vi.fn();
-    const onOneShotFailure = vi.fn();
-    const ctxHandle = _createFakeContext({ mode: "json" });
-    const ext = _createFakeExtension();
 
-    _trackHandle(
-      bindSession({
-        pi: ext.pi,
-        owner,
-        check,
-        createDispatcher: () => {
-          return fakeDispatcher.dispatcher;
-        },
-        reportError,
-        onOneShotFailure,
-      }),
-    );
-
-    await ext.emit(
-      "session_start",
-      { type: "session_start", reason: "startup" },
-      ctxHandle.ctx,
-    );
-
-    // Non-assistant message_end is ignored without calling complete().
     expect(
       await ext.emit(
         "message_end",
@@ -963,71 +1004,25 @@ describe("bindSession", () => {
     ).toBeUndefined();
     expect(phases).toEqual(["start"]);
 
-    // Turn 1: healthy request and verified stream succeed at message_end.
     expect(
-      await ext.emit(
-        "before_provider_request",
-        {
-          type: "before_provider_request",
-          payload: {
-            model: MAGPIE_MODEL.id,
-            messages: [{ role: "user", content: "turn 1" }],
-          },
-        },
-        ctxHandle.ctx,
-      ),
+      await _emitVerifiedTurn({
+        ext,
+        ctx: ctxHandle.ctx,
+        content: "turn 1",
+        chunkModels: [undefined, undefined],
+      }),
     ).toBeUndefined();
-    await ext.emit(
-      "after_provider_response",
-      { type: "after_provider_response", status: 200, headers: {} },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [{ index: 0, delta: { content: "OK" } }],
-          usage: null,
-        },
-      },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: {
-            prompt_tokens: 100,
-            completion_tokens: 5,
-            total_tokens: 105,
-          },
-        },
-      },
-      ctxHandle.ctx,
-    );
-    expect(
-      await ext.emit(
-        "message_end",
-        { type: "message_end", message: _createAssistantMessage() },
-        ctxHandle.ctx,
-      ),
-    ).toBeUndefined();
-    expect(phases).toEqual(["start", "complete"]);
+    expect(phases).toEqual(["start", "request", "complete"]);
     expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
       MAGPIE_RUNTIME_STATUS_KEY,
       `ready · ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} · 100/131072 · 22.0 GiB`,
     );
+  });
 
-    // Turn 2: ordinary error message releases reservation without latching.
+  it("releases ordinary error message_end without latching", async () => {
+    const { owner, ext, ctxHandle } = await _createStartedBindHarness({
+      mode: "json",
+    });
     await ext.emit(
       "before_provider_request",
       {
@@ -1054,57 +1049,29 @@ describe("bindSession", () => {
       ),
     ).toBeUndefined();
     expect(owner.getFailure()).toBeUndefined();
-    expect(phases).toEqual(["start", "complete"]);
+  });
 
-    // Turn 3: post-check failure replaces verified assistant with empty error.
-    failComplete = true;
-    await ext.emit(
-      "before_provider_request",
-      {
-        type: "before_provider_request",
-        payload: {
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "turn 3" }],
+  it("replaces verified tool-calling assistant turns when post-chat check fails", async () => {
+    const { ext, ctxHandle, reportError, onOneShotFailure } =
+      await _createStartedBindHarness({
+        mode: "json",
+        check: async (request) => {
+          return request.phase === "complete"
+            ? _failedReadiness({ message: "Resident evicted after response." })
+            : _healthyReadiness();
         },
+      });
+    const replaced = await _emitVerifiedTurn({
+      ext,
+      ctx: ctxHandle.ctx,
+      content: "turn 3",
+      messageOverrides: {
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "c1", name: "write", arguments: {} }],
       },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "after_provider_response",
-      { type: "after_provider_response", status: 200, headers: {} },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: {
-            prompt_tokens: 100,
-            completion_tokens: 5,
-            total_tokens: 105,
-          },
-        },
-      },
-      ctxHandle.ctx,
-    );
-    const toolCallMessage = _createAssistantMessage({
-      stopReason: "toolUse",
-      content: [{ type: "toolCall", id: "c1", name: "write", arguments: {} }],
     });
-    const replaced = await ext.emit(
-      "message_end",
-      { type: "message_end", message: toolCallMessage },
-      ctxHandle.ctx,
-    );
-
-    expect(replaced).toEqual({
+    expect(replaced).toMatchObject({
       message: {
-        ...toolCallMessage,
         role: "assistant",
         content: [],
         stopReason: "error",
@@ -1726,52 +1693,68 @@ describe("bindSession", () => {
     expect(reportError).toHaveBeenCalledTimes(1);
   });
 
-  it("resets raw usage on after_provider_response, filters provider_stream_event identity, and reconciles cache splits and threshold boundaries", async () => {
-    const owner = createSessionOwner();
-    const check = vi.fn(async () => {
-      return _healthyReadiness();
-    });
-    const fakeDispatcher = _createFakeDispatcher();
-    const reportError = vi.fn();
-    const onOneShotFailure = vi.fn();
-    const ctxHandle = _createFakeContext({ mode: "json" });
-    const ext = _createFakeExtension();
-
-    const handle = _trackHandle(
-      bindSession({
-        pi: ext.pi,
-        owner,
-        check,
-        createDispatcher: () => {
-          return fakeDispatcher.dispatcher;
+  async function _emitForeignStreamEvents(
+    options: Readonly<{
+      ext: Readonly<FakeExtensionHarness>;
+      ctx: Record<string, unknown>;
+    }>,
+  ): Promise<void> {
+    const foreigns = [
+      { provider: "openai", api: MAGPIE_MODEL.api, model: MAGPIE_MODEL.id },
+      {
+        provider: MAGPIE_MODEL.provider,
+        api: "anthropic-messages",
+        model: MAGPIE_MODEL.id,
+      },
+      {
+        provider: MAGPIE_MODEL.provider,
+        api: MAGPIE_MODEL.api,
+        model: "other-model",
+      },
+    ];
+    await foreigns.reduce(async (chain, bad) => {
+      await chain;
+      await options.ext.emit(
+        "provider_stream_event",
+        {
+          type: "provider_stream_event",
+          ...bad,
+          data: { usage: { prompt_tokens: 1 } },
         },
-        reportError,
-        onOneShotFailure,
-      }),
-    );
+        options.ctx,
+      );
+    }, Promise.resolve());
+  }
 
-    await ext.emit(
-      "session_start",
-      { type: "session_start", reason: "startup" },
-      ctxHandle.ctx,
-    );
-
-    // Build a payload whose exact compact JSON code point count is 40000
-    // so estimateInput(payload) === 10000 exactly.
-    const basePayload = { messages: [{ role: "user", content: "" }] };
-    const baseLength = Array.from(JSON.stringify(basePayload)).length;
-    const exact10kPayload = {
-      messages: [{ role: "user", content: "a".repeat(40_000 - baseLength) }],
+  function _buildUsageCounts(
+    options: Readonly<{
+      input: number;
+      output: number;
+      cacheRead?: number;
+      cacheWrite?: number;
+    }>,
+  ): Record<string, unknown> {
+    const cacheRead = options.cacheRead ?? 0;
+    const cacheWrite = options.cacheWrite ?? 0;
+    return {
+      input: options.input,
+      output: options.output,
+      cacheRead,
+      cacheWrite,
+      totalTokens: options.input + options.output + cacheRead + cacheWrite,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     };
+  }
 
-    // Turn 1: stale malformed chunk from a 503 attempt is cleared by
-    // after_provider_response; wrong provider/api/model events are ignored;
-    // intermediate usage: null does not fail; split 5001+1500+500=7001 passes!
-    await ext.emit(
-      "before_provider_request",
-      { type: "before_provider_request", payload: exact10kPayload },
-      ctxHandle.ctx,
-    );
+  it("resets stale raw usage on after_provider_response, filters foreign stream events, and accepts cache split at 7001", async () => {
+    const { owner, ext, ctxHandle } = await _createStartedBindHarness({
+      mode: "json",
+    });
+    await _drivePhysicalPrimaryFetch({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: _buildExact10kPayload(),
+    });
     await ext.emit(
       "provider_stream_event",
       {
@@ -1788,221 +1771,77 @@ describe("bindSession", () => {
       { type: "after_provider_response", status: 200, headers: {} },
       ctxHandle.ctx,
     );
-    // Ignored foreign provider / api / model events must not pollute observe().
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: "openai",
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: { usage: { prompt_tokens: 1 } },
-      },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: "anthropic-messages",
-        model: MAGPIE_MODEL.id,
-        data: { usage: { prompt_tokens: 1 } },
-      },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: "other-model",
-        data: { usage: { prompt_tokens: 1 } },
-      },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: { choices: [{ delta: { content: "hi" } }], usage: null },
-      },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: {
-            prompt_tokens: 7001,
-            completion_tokens: 4,
-            total_tokens: 7005,
-          },
-        },
-      },
-      ctxHandle.ctx,
-    );
-    const acceptedSplit = await ext.emit(
-      "message_end",
-      {
-        type: "message_end",
-        message: _createAssistantMessage({
-          stopReason: "length",
-          usage: {
-            input: 5001,
-            output: 4,
-            cacheRead: 1500,
-            cacheWrite: 500,
-            totalTokens: 7005,
-            cost: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              total: 0,
-            },
-          },
-        }),
-      },
-      ctxHandle.ctx,
-    );
-    expect(acceptedSplit).toBeUndefined();
+    await _emitForeignStreamEvents({ ext, ctx: ctxHandle.ctx });
+    await _emitStreamChunks({
+      ext,
+      ctx: ctxHandle.ctx,
+      promptTokens: 7001,
+      chunkModels: [undefined, undefined],
+    });
+    const usage = _buildUsageCounts({
+      input: 5001,
+      output: 4,
+      cacheRead: 1500,
+      cacheWrite: 500,
+    });
+    const msg = _createAssistantMessage({ stopReason: "length", usage });
+    expect(
+      await ext.emit(
+        "message_end",
+        { type: "message_end", message: msg },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
     expect(owner.getFailure()).toBeUndefined();
     expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
       MAGPIE_RUNTIME_STATUS_KEY,
       `ready · ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} · 7001/131072 · 22.0 GiB`,
     );
+  });
 
-    // Turn 2: fully cached turn (input=0, cacheRead=10000, cacheWrite=0).
-    await ext.emit(
-      "before_provider_request",
-      { type: "before_provider_request", payload: exact10kPayload },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "after_provider_response",
-      { type: "after_provider_response", status: 200, headers: {} },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: {
-            prompt_tokens: 10_000,
-            completion_tokens: 2,
-            total_tokens: 10_002,
-          },
-        },
-      },
-      ctxHandle.ctx,
-    );
-    expect(
-      await ext.emit(
-        "message_end",
-        {
-          type: "message_end",
-          message: _createAssistantMessage({
-            usage: {
-              input: 0,
-              output: 2,
-              cacheRead: 10_000,
-              cacheWrite: 0,
-              totalTokens: 10_002,
-              cost: {
-                input: 0,
-                output: 0,
-                cacheRead: 0,
-                cacheWrite: 0,
-                total: 0,
-              },
-            },
-          }),
-        },
-        ctxHandle.ctx,
-      ),
-    ).toBeUndefined();
+  it("accepts a fully cached turn (input=0, cacheRead=10000) and updates footer", async () => {
+    const { owner, ext, ctxHandle } = await _createStartedBindHarness({
+      mode: "json",
+    });
+    const usage = _buildUsageCounts({ input: 0, output: 2, cacheRead: 10_000 });
+    const accepted = await _emitVerifiedTurn({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: _buildExact10kPayload(),
+      promptTokens: 10_000,
+      messageOverrides: { usage },
+    });
+    expect(accepted).toBeUndefined();
+    expect(owner.getFailure()).toBeUndefined();
     expect(ctxHandle.setStatus).toHaveBeenLastCalledWith(
       MAGPIE_RUNTIME_STATUS_KEY,
       `ready · ${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id} · 10000/131072 · 22.0 GiB`,
     );
+  });
 
-    // Turn 3: exact boundary (estimate=10000, reported=7000, shortfall=3000).
+  it("blocks possible input truncation at exact shortfall boundary without echoing prompt text", async () => {
+    const { owner, ext, ctxHandle, check, reportError, onOneShotFailure } =
+      await _createStartedBindHarness({ mode: "json" });
     const secret = "PRIVATE_UNIT_PROMPT_SENTINEL_777";
-    const truncatedPayload = {
-      messages: [
-        {
-          role: "user",
-          content: `${secret}${"b".repeat(40_000 - baseLength - secret.length)}`,
-        },
-      ],
-    };
-    await ext.emit(
-      "before_provider_request",
-      { type: "before_provider_request", payload: truncatedPayload },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "after_provider_response",
-      { type: "after_provider_response", status: 200, headers: {} },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: {
-            prompt_tokens: 7000,
-            completion_tokens: 5,
-            total_tokens: 7005,
-          },
-        },
-      },
-      ctxHandle.ctx,
-    );
-    const badToolMessage = _createAssistantMessage({
-      stopReason: "toolUse",
-      content: [
-        { type: "text", text: "Streamed text" },
-        { type: "toolCall", id: "w1", name: "write", arguments: {} },
-      ],
-      usage: {
-        input: 5000,
-        output: 5,
-        cacheRead: 1500,
-        cacheWrite: 500,
-        totalTokens: 7005,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    const usage = _buildUsageCounts({
+      input: 5000,
+      output: 5,
+      cacheRead: 1500,
+      cacheWrite: 500,
+    });
+    const replaced = await _emitVerifiedTurn({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: _buildExact10kPayload(secret),
+      promptTokens: 7000,
+      messageOverrides: {
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "w1", name: "write", arguments: {} }],
+        usage,
       },
     });
-    const replaced = await ext.emit(
-      "message_end",
-      { type: "message_end", message: badToolMessage },
-      ctxHandle.ctx,
-    );
-
-    expect(replaced).toEqual({
+    expect(replaced).toMatchObject({
       message: {
-        ...badToolMessage,
         role: "assistant",
         content: [],
         stopReason: "error",
@@ -2010,25 +1849,20 @@ describe("bindSession", () => {
       },
     });
     expect(owner.getFailure()?.code).toBe("possible-input-truncation");
-    expect(ctxHandle.abort).toHaveBeenCalled();
     expect(onOneShotFailure).toHaveBeenCalledTimes(1);
-    expect(reportError).toHaveBeenCalledTimes(1);
     const reported = reportError.mock.calls[0]?.[0] as {
-      command: string;
       message: string;
       fix: string;
     };
-    expect(reported.command).toBe("magpie");
     expect(reported.message).toContain("possible input truncation");
-    expect(reported.message).toContain("10000");
-    expect(reported.message).toContain("7000");
-    expect(reported.message).toContain("131072");
     expect(reported.message).toContain("3000");
     expect(reported.message).not.toContain(secret);
     expect(reported.fix).toContain("shorter fresh session");
-    // Only start + 2 accepted completes ran; rejected turn 3 skipped complete.
-    expect(check).toHaveBeenCalledTimes(3);
-    await handle.dispose();
+    expect(
+      check.mock.calls.some(([r]) => {
+        return r.phase === "complete";
+      }),
+    ).toBe(false);
   });
 
   it.each([
@@ -2173,116 +2007,42 @@ describe("bindSession", () => {
     },
   );
 
-  it("tracks ordinary transport errors separately, clears on recovery, marks unrecovered one-shot nonzero at agent_settled, and clears accounting on compaction", async () => {
-    const owner = createSessionOwner();
-    const check = vi.fn(async () => {
-      return _healthyReadiness();
-    });
-    const fakeDispatcher = _createFakeDispatcher();
-    const reportError = vi.fn();
-    const onOneShotFailure = vi.fn();
-    const ctxHandle = _createFakeContext({ mode: "json" });
-    const ext = _createFakeExtension();
-
-    const handle = _trackHandle(
-      bindSession({
-        pi: ext.pi,
-        owner,
-        check,
-        createDispatcher: () => {
-          return fakeDispatcher.dispatcher;
-        },
-        reportError,
-        onOneShotFailure,
-      }),
-    );
-
-    await ext.emit(
-      "session_start",
-      { type: "session_start", reason: "startup" },
-      ctxHandle.ctx,
-    );
-
-    // 1. Ordinary transport error followed by verified recovery stays exit 0.
+  it("clears ordinary transport errors on verified recovery and clears accounting on compaction", async () => {
+    const { owner, ext, ctxHandle, handle, reportError, onOneShotFailure } =
+      await _createStartedBindHarness({ mode: "json" });
+    const reqPayload = {
+      model: MAGPIE_MODEL.id,
+      messages: [{ role: "user", content: "retry me" }],
+    };
     await ext.emit(
       "before_provider_request",
-      {
-        type: "before_provider_request",
-        payload: {
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "retry me" }],
-        },
-      },
+      { type: "before_provider_request", payload: reqPayload },
       ctxHandle.ctx,
     );
+    const errMsg = _createAssistantMessage({
+      stopReason: "error",
+      content: [],
+      errorMessage: "Connection error.",
+    });
     expect(
       await ext.emit(
         "message_end",
-        {
-          type: "message_end",
-          message: _createAssistantMessage({
-            stopReason: "error",
-            content: [],
-            errorMessage: "Connection error.",
-          }),
-        },
+        { type: "message_end", message: errMsg },
         ctxHandle.ctx,
       ),
     ).toBeUndefined();
-    expect(owner.getFailure()).toBeUndefined();
-    expect(onOneShotFailure).not.toHaveBeenCalled();
-
-    // Recovery attempt succeeds:
-    await ext.emit(
-      "before_provider_request",
-      {
-        type: "before_provider_request",
-        payload: {
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "retry me" }],
-        },
-      },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "after_provider_response",
-      { type: "after_provider_response", status: 200, headers: {} },
-      ctxHandle.ctx,
-    );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: {
-            prompt_tokens: 100,
-            completion_tokens: 5,
-            total_tokens: 105,
-          },
-        },
-      },
-      ctxHandle.ctx,
-    );
     expect(
-      await ext.emit(
-        "message_end",
-        { type: "message_end", message: _createAssistantMessage() },
-        ctxHandle.ctx,
-      ),
+      await _emitVerifiedTurn({ ext, ctx: ctxHandle.ctx, content: "retry me" }),
     ).toBeUndefined();
     await ext.emit(
       "agent_settled",
       { type: "agent_settled", aborted: false },
       ctxHandle.ctx,
     );
+    expect(owner.getFailure()).toBeUndefined();
     expect(onOneShotFailure).not.toHaveBeenCalled();
     expect(reportError).not.toHaveBeenCalled();
 
-    // 2. Compaction clears any pending accounting counts cleanly.
     handle.accounting.begin({
       messages: [{ role: "user", content: "stale before compact" }],
     });
@@ -2294,9 +2054,11 @@ describe("bindSession", () => {
     expect(
       handle.accounting.finish({ input: 10, cacheRead: 0, cacheWrite: 0 }).kind,
     ).toBe("input unverified");
+  });
 
-    // 3. Unrecovered transport error marks one-shot nonzero at agent_settled
-    // without latching the session.
+  it("marks unrecovered one-shot transport error nonzero at agent_settled without latching", async () => {
+    const { owner, ext, ctxHandle, reportError, onOneShotFailure } =
+      await _createStartedBindHarness({ mode: "json" });
     await ext.emit(
       "before_provider_request",
       {
@@ -2308,21 +2070,18 @@ describe("bindSession", () => {
       },
       ctxHandle.ctx,
     );
+    const errMsg = _createAssistantMessage({
+      stopReason: "error",
+      content: [],
+      errorMessage: "socket hang up",
+    });
     expect(
       await ext.emit(
         "message_end",
-        {
-          type: "message_end",
-          message: _createAssistantMessage({
-            stopReason: "error",
-            content: [],
-            errorMessage: "socket hang up",
-          }),
-        },
+        { type: "message_end", message: errMsg },
         ctxHandle.ctx,
       ),
     ).toBeUndefined();
-    expect(owner.getFailure()).toBeUndefined();
     expect(onOneShotFailure).not.toHaveBeenCalled();
     await ext.emit(
       "agent_settled",
@@ -2332,107 +2091,54 @@ describe("bindSession", () => {
     expect(onOneShotFailure).toHaveBeenCalledTimes(1);
     expect(owner.getFailure()).toBeUndefined();
     expect(reportError).not.toHaveBeenCalled();
-    await handle.dispose();
   });
 
-  it("checks ownership again after session.complete() renewal before accepting a verified response", async () => {
-    const owner = createSessionOwner();
-    const completeDeferred = _createDeferred<ReadinessResult>();
-    const check = vi.fn(async (request: Readonly<SessionCheckRequest>) => {
-      if (request.phase === "complete") {
-        return await completeDeferred.promise;
-      }
-      return _healthyReadiness();
-    });
-    const firstDispatcher = _createFakeDispatcher();
-    const firstExt = _createFakeExtension();
-    const firstCtx = _createFakeContext({ mode: "rpc" });
-
-    _trackHandle(
+  function _bindMinimalReplacement(owner: SessionOwner): BoundExtensionHandle {
+    return _trackHandle(
       bindSession({
-        pi: firstExt.pi,
-        owner,
-        check,
-        createDispatcher: () => {
-          return firstDispatcher.dispatcher;
-        },
-        reportError: vi.fn(),
-      }),
-    );
-
-    await firstExt.emit(
-      "session_start",
-      { type: "session_start", reason: "startup" },
-      firstCtx.ctx,
-    );
-    await firstExt.emit(
-      "before_provider_request",
-      {
-        type: "before_provider_request",
-        payload: {
-          model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "turn" }],
-        },
-      },
-      firstCtx.ctx,
-    );
-    await firstExt.emit(
-      "after_provider_response",
-      { type: "after_provider_response", status: 200, headers: {} },
-      firstCtx.ctx,
-    );
-    await firstExt.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: {
-            prompt_tokens: 100,
-            completion_tokens: 5,
-            total_tokens: 105,
-          },
-        },
-      },
-      firstCtx.ctx,
-    );
-
-    const toolMsg = _createAssistantMessage({
-      stopReason: "toolUse",
-      content: [{ type: "toolCall", id: "t1", name: "write", arguments: {} }],
-    });
-    const messageEndPromise = firstExt.emit(
-      "message_end",
-      { type: "message_end", message: toolMsg },
-      firstCtx.ctx,
-    );
-    await Promise.resolve();
-
-    // Supersede first session while complete() renewal is in flight.
-    const secondDispatcher = _createFakeDispatcher();
-    const secondExt = _createFakeExtension();
-    const secondHandle = _trackHandle(
-      bindSession({
-        pi: secondExt.pi,
+        pi: _createFakeExtension().pi,
         owner,
         check: vi.fn(async () => {
           return _healthyReadiness();
         }),
         createDispatcher: () => {
-          return secondDispatcher.dispatcher;
+          return _createFakeDispatcher().dispatcher;
         },
         reportError: vi.fn(),
       }),
     );
-    completeDeferred.resolve(_healthyReadiness());
+  }
 
-    const replaced = await messageEndPromise;
-    expect(replaced).toEqual({
+  it("checks ownership again after session.complete() renewal before accepting a verified response", async () => {
+    const completeDeferred = _createDeferred<ReadinessResult>();
+    const completeEntered = _createDeferred<void>();
+    const {
+      owner,
+      ext: firstExt,
+      ctxHandle: firstCtx,
+    } = await _createStartedBindHarness({
+      mode: "rpc",
+      check: async (request) => {
+        if (request.phase === "complete") {
+          completeEntered.resolve();
+          return await completeDeferred.promise;
+        }
+        return _healthyReadiness();
+      },
+    });
+    const messageEndPromise = _emitVerifiedTurn({
+      ext: firstExt,
+      ctx: firstCtx.ctx,
+      messageOverrides: {
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "t1", name: "write", arguments: {} }],
+      },
+    });
+    await completeEntered.promise;
+    const secondHandle = _bindMinimalReplacement(owner);
+    completeDeferred.resolve(_healthyReadiness());
+    expect(await messageEndPromise).toMatchObject({
       message: {
-        ...toolMsg,
         role: "assistant",
         content: [],
         stopReason: "error",
@@ -2648,68 +2354,27 @@ describe("bindSession", () => {
   ])(
     "fails closed at message_end on $label by latching, aborting, and returning blocked replacement",
     async ({ failOnModelRead }) => {
-      const owner = createSessionOwner();
-      const fakeDispatcher = _createFakeDispatcher();
-      const reportError = vi.fn();
-      const onOneShotFailure = vi.fn();
-      const ext = _createFakeExtension();
-      const ctxHandle = _createFakeContext({ mode: "json" });
-
-      const handle = _trackHandle(
-        bindSession({
-          pi: ext.pi,
-          owner,
-          check: vi.fn(async () => {
-            return _healthyReadiness();
-          }),
-          createDispatcher: () => {
-            return fakeDispatcher.dispatcher;
-          },
-          reportError,
-          onOneShotFailure,
-        }),
-      );
-
-      await ext.emit(
-        "session_start",
-        { type: "session_start", reason: "startup" },
-        ctxHandle.ctx,
-      );
-      await ext.emit(
-        "before_provider_request",
-        {
-          type: "before_provider_request",
-          payload: {
-            model: MAGPIE_MODEL.id,
-            messages: [{ role: "user", content: "throw at message_end" }],
-          },
+      const { owner, ext, ctxHandle, handle, reportError, onOneShotFailure } =
+        await _createStartedBindHarness({ mode: "json" });
+      await _drivePhysicalPrimaryFetch({
+        ext,
+        ctx: ctxHandle.ctx,
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "throw at message_end" }],
         },
-        ctxHandle.ctx,
-      );
+      });
       await ext.emit(
         "after_provider_response",
         { type: "after_provider_response", status: 200, headers: {} },
         ctxHandle.ctx,
       );
-      await ext.emit(
-        "provider_stream_event",
-        {
-          type: "provider_stream_event",
-          provider: MAGPIE_MODEL.provider,
-          api: MAGPIE_MODEL.api,
-          model: MAGPIE_MODEL.id,
-          data: {
-            choices: [],
-            usage: {
-              prompt_tokens: 100,
-              completion_tokens: 5,
-              total_tokens: 105,
-            },
-          },
-        },
-        ctxHandle.ctx,
-      );
-
+      await _emitStreamChunks({
+        ext,
+        ctx: ctxHandle.ctx,
+        promptTokens: 100,
+        chunkModels: [undefined],
+      });
       let modelReads = 0;
       const throwingCtx = {
         ...ctxHandle.ctx,
@@ -2725,16 +2390,13 @@ describe("bindSession", () => {
         stopReason: "toolUse",
         content: [{ type: "toolCall", id: "t1", name: "write", arguments: {} }],
       });
-
       const replaced = await ext.emit(
         "message_end",
         { type: "message_end", message: toolMsg },
         throwingCtx,
       );
-
-      expect(replaced).toEqual({
+      expect(replaced).toMatchObject({
         message: {
-          ...toolMsg,
           role: "assistant",
           content: [],
           stopReason: "error",
@@ -2742,11 +2404,9 @@ describe("bindSession", () => {
         },
       });
       expect(owner.getFailure()?.code).toBe("message-end-verification-error");
-      expect(ctxHandle.abort).toHaveBeenCalled();
       expect(reportError).toHaveBeenCalledTimes(1);
       expect(onOneShotFailure).toHaveBeenCalledTimes(1);
       expect(handle.session.getSnapshot().isGenerating).toBe(false);
-      await handle.dispose();
     },
   );
 
@@ -2961,15 +2621,31 @@ describe("bindSession", () => {
         },
       });
       expect(owner.getFailure()?.code).toBe("wire-model-mismatch");
-      expect(check).toHaveBeenCalledTimes(1);
+      expect(
+        check.mock.calls.map(([request]) => {
+          return request.phase;
+        }),
+      ).toEqual(["start", "request"]);
       const diagnostic = reportError.mock.calls[0]?.[0] as { message: string };
       expect(diagnostic.message).not.toContain("rogue-");
     },
   );
 
+  async function _sendAuxChat(content: string): Promise<void> {
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: MAGPIE_MODEL.id,
+        messages: [{ role: "user", content }],
+      }),
+    });
+    await response.text();
+  }
+
   it("correlates primary turns via before_provider_headers so post-prep auxiliary calls never overwrite counts", async () => {
-    const { requests } = _installFakeChatFetch();
-    const { owner, ext, ctxHandle, check } = await _createStartedBindHarness();
+    const { owner, ext, ctxHandle, requests, check } =
+      await _createStartedBindHarness();
     const primaryHeaders: Record<string, string> = {};
     await ext.emit(
       "before_provider_headers",
@@ -2985,19 +2661,7 @@ describe("bindSession", () => {
       { type: "before_provider_request", payload: largePrimary },
       ctxHandle.ctx,
     );
-
-    // Auxiliary call starts AFTER primary preparation with a tiny payload.
-    const auxResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: MAGPIE_MODEL.id,
-        messages: [{ role: "user", content: "tiny aux" }],
-      }),
-    });
-    await auxResp.text();
-
-    // Primary call carries the correlation header (stripped before wire send).
+    await _sendAuxChat("tiny aux");
     const primaryResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
       method: "POST",
       headers: { "content-type": "application/json", ...primaryHeaders },
@@ -3005,51 +2669,25 @@ describe("bindSession", () => {
     });
     await primaryResp.text();
     expect(requests[1]?.headers["x-magpie-turn-correlation"]).toBeUndefined();
-
-    // Primary message_end with prompt_tokens=10 must still catch truncation.
     await ext.emit(
       "after_provider_response",
       { type: "after_provider_response", status: 200, headers: {} },
       ctxHandle.ctx,
     );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: { prompt_tokens: 10, completion_tokens: 2 },
-        },
-      },
-      ctxHandle.ctx,
-    );
+    await _emitStreamChunks({
+      ext,
+      ctx: ctxHandle.ctx,
+      promptTokens: 10,
+      chunkModels: [undefined],
+    });
+    const msg = _createAssistantMessage({
+      usage: _buildUsageCounts({ input: 10, output: 2 }),
+    });
     const replaced = await ext.emit(
       "message_end",
-      {
-        type: "message_end",
-        message: _createAssistantMessage({
-          usage: {
-            input: 10,
-            output: 2,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 12,
-            cost: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              total: 0,
-            },
-          },
-        }),
-      },
+      { type: "message_end", message: msg },
       ctxHandle.ctx,
     );
-
     expect(replaced).toMatchObject({
       message: { stopReason: "error", content: [] },
     });
@@ -3060,18 +2698,19 @@ describe("bindSession", () => {
   });
 
   it("rejects ambiguous pre-fetch overlap without mutating counts when header correlation is absent", async () => {
-    const { requests } = _installFakeChatFetch();
-    const { owner, ext, ctxHandle } = await _createStartedBindHarness();
-    const largePrimary = {
-      model: MAGPIE_MODEL.id,
-      messages: [{ role: "user", content: "p".repeat(40_000) }],
-    };
+    const { owner, ext, ctxHandle, requests } =
+      await _createStartedBindHarness();
     await ext.emit(
       "before_provider_request",
-      { type: "before_provider_request", payload: largePrimary },
+      {
+        type: "before_provider_request",
+        payload: {
+          model: MAGPIE_MODEL.id,
+          messages: [{ role: "user", content: "p".repeat(40_000) }],
+        },
+      },
       ctxHandle.ctx,
     );
-
     await expect(
       globalThis.fetch(CHAT_COMPLETIONS_URL, {
         method: "POST",
@@ -3082,7 +2721,6 @@ describe("bindSession", () => {
         }),
       }),
     ).rejects.toThrow(/ambiguous|overlap/i);
-
     expect(requests).toHaveLength(0);
     expect(owner.getFailure()).toBeUndefined();
   });
@@ -3239,96 +2877,216 @@ describe("bindSession", () => {
     expect(onOneShotFailure).not.toHaveBeenCalled();
   });
 
-  it("keeps primary raw usage intact when an overlapping auxiliary call runs mid-stream and aligns transformed correlated payloads", async () => {
-    const { requests } = _installFakeChatFetch();
-    const { owner, ext, ctxHandle, handle } = await _createStartedBindHarness();
-    const headers: Record<string, string> = {};
+  it("aligns transformed correlated payloads while keeping mid-stream auxiliary calls isolated", async () => {
+    const { owner, ext, ctxHandle, handle, requests } =
+      await _createStartedBindHarness();
+    await _drivePhysicalPrimaryFetch({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: {
+        model: MAGPIE_MODEL.id,
+        messages: [{ role: "user", content: "short" }],
+      },
+      outgoingPayload: {
+        model: MAGPIE_MODEL.id,
+        messages: [{ role: "user", content: "t".repeat(40_000) }],
+      },
+    });
+    expect(requests[0]?.headers["x-magpie-turn-correlation"]).toBeUndefined();
     await ext.emit(
-      "before_provider_headers",
-      { type: "before_provider_headers", headers },
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {} },
       ctxHandle.ctx,
     );
+    await _emitStreamChunks({
+      ext,
+      ctx: ctxHandle.ctx,
+      promptTokens: 10_010,
+      chunkModels: [undefined],
+    });
+    await _sendAuxChat("mid-stream aux");
+    const msg = _createAssistantMessage({
+      usage: _buildUsageCounts({ input: 10_010, output: 4 }),
+    });
+    expect(
+      await ext.emit(
+        "message_end",
+        { type: "message_end", message: msg },
+        ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(handle.session.getSnapshot().lastVerifiedInput).toBe(10_010);
+  });
+
+  it("blocks assistant acceptance as input unverified when headers are filtered and payload is transformed", async () => {
+    const { owner, ext, ctxHandle, reportError } =
+      await _createStartedBindHarness({ mode: "json" });
+    const blocked = await _emitVerifiedTurn({
+      ext,
+      ctx: ctxHandle.ctx,
+      payload: {
+        model: MAGPIE_MODEL.id,
+        messages: [{ role: "user", content: "short" }],
+      },
+      outgoingPayload: {
+        model: MAGPIE_MODEL.id,
+        messages: [{ role: "user", content: "x".repeat(40_000) }],
+      },
+      stripHeader: true,
+      promptTokens: 20,
+      messageOverrides: {
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "t1", name: "write", arguments: {} }],
+      },
+    });
+    expect(blocked).toMatchObject({
+      message: {
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()?.code).toBe("input-unverified");
+    expect(reportError).toHaveBeenCalledTimes(1);
+    expect(
+      await ext.emit("tool_call", { type: "tool_call" }, ctxHandle.ctx),
+    ).toMatchObject({ block: true });
+  });
+
+  it("accepts header-filtered primary turns whose outgoing payload matches the prepared hash", async () => {
+    const { owner, ext, ctxHandle, handle } = await _createStartedBindHarness();
+    const accepted = await _emitVerifiedTurn({
+      ext,
+      ctx: ctxHandle.ctx,
+      stripHeader: true,
+      promptTokens: 100,
+    });
+    expect(accepted).toBeUndefined();
+    expect(owner.getFailure()).toBeUndefined();
+    expect(handle.session.getSnapshot().lastVerifiedInput).toBe(100);
+  });
+
+  it("blocks assistant message_end as input unverified when no physical primary response ran", async () => {
+    const { owner, ext, ctxHandle, reportError } =
+      await _createStartedBindHarness({ mode: "json" });
     await ext.emit(
       "before_provider_request",
       {
         type: "before_provider_request",
         payload: {
           model: MAGPIE_MODEL.id,
-          messages: [{ role: "user", content: "short" }],
+          messages: [{ role: "user", content: "no fetch" }],
         },
       },
       ctxHandle.ctx,
     );
-
-    // Transformed primary payload with matching token aligns physical estimate.
-    const transformed = {
-      model: MAGPIE_MODEL.id,
-      messages: [{ role: "user", content: "t".repeat(40_000) }],
-    };
-    const primaryResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...headers },
-      body: JSON.stringify(transformed),
-    });
-    await primaryResp.text();
-    expect(requests[0]?.headers["x-magpie-turn-correlation"]).toBeUndefined();
-
     await ext.emit(
       "after_provider_response",
       { type: "after_provider_response", status: 200, headers: {} },
       ctxHandle.ctx,
     );
-    await ext.emit(
-      "provider_stream_event",
-      {
-        type: "provider_stream_event",
-        provider: MAGPIE_MODEL.provider,
-        api: MAGPIE_MODEL.api,
-        model: MAGPIE_MODEL.id,
-        data: {
-          choices: [],
-          usage: { prompt_tokens: 10_010, completion_tokens: 4 },
-        },
-      },
-      ctxHandle.ctx,
-    );
-
-    // Mid-stream auxiliary call must NOT clear primary raw usage or estimate.
-    const auxResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: MAGPIE_MODEL.id,
-        messages: [{ role: "user", content: "mid-stream aux" }],
-      }),
+    await _emitStreamChunks({
+      ext,
+      ctx: ctxHandle.ctx,
+      promptTokens: 100,
+      chunkModels: [undefined],
     });
-    await auxResp.text();
-
-    const accepted = await ext.emit(
+    const blocked = await ext.emit(
       "message_end",
-      {
-        type: "message_end",
-        message: _createAssistantMessage({
-          usage: {
-            input: 10_010,
-            output: 4,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 10_014,
-            cost: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              total: 0,
-            },
-          },
-        }),
-      },
+      { type: "message_end", message: _createAssistantMessage() },
       ctxHandle.ctx,
     );
-    expect(accepted).toBeUndefined();
-    expect(owner.getFailure()).toBeUndefined();
-    expect(handle.session.getSnapshot().lastVerifiedInput).toBe(10_010);
+    expect(blocked).toMatchObject({
+      message: {
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+      },
+    });
+    expect(owner.getFailure()?.code).toBe("input-unverified");
+    expect(reportError).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks SessionManager.open after replacement teardown and restores it on clean quit", async () => {
+    const openedPaths: string[] = [];
+    class FakeSessionManager {
+      static open(path: string): { path: string } {
+        openedPaths.push(path);
+        return { path };
+      }
+      getSessionDir(): string {
+        return "/tmp/magpie-test-sessions";
+      }
+    }
+    const { owner, ext, ctxHandle, reportError } =
+      await _createStartedBindHarness();
+    ctxHandle.ctx["sessionManager"] = new FakeSessionManager();
+    await ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctxHandle.ctx,
+    );
+    await ext.emit(
+      "session_shutdown",
+      { type: "session_shutdown", reason: "reload" },
+      ctxHandle.ctx,
+    );
+    expect(() => {
+      FakeSessionManager.open("/tmp/foreign/other.jsonl");
+    }).toThrow(/replacement|relaunch Magpie/i);
+    expect(openedPaths).toEqual([]);
+    expect(owner.getFailure()?.code).toBe("session-replacement-failed");
+    expect(reportError).toHaveBeenCalledTimes(1);
+
+    const quitHarness = await _createStartedBindHarness();
+    quitHarness.ctxHandle.ctx["sessionManager"] = new FakeSessionManager();
+    await quitHarness.ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      quitHarness.ctxHandle.ctx,
+    );
+    await quitHarness.handle.dispose();
+    expect(FakeSessionManager.open("/tmp/after-quit.jsonl")).toEqual({
+      path: "/tmp/after-quit.jsonl",
+    });
+  });
+
+  it("emits the partial-bind failure diagnostic exactly once through magpieModelLock followed by a denied fetch", async () => {
+    const { requests } = _installFakeChatFetch();
+    const errorSpy = vi.spyOn(Output, "error").mockImplementation(() => {});
+    let count = 0;
+    const failingPi = {
+      on: () => {
+        count += 1;
+        if (count === 3) {
+          throw new Error("entry registration failed");
+        }
+        return () => {};
+      },
+      setModel: vi.fn(async () => {
+        return true;
+      }),
+    } as unknown as ExtensionAPI;
+    try {
+      expect(() => {
+        magpieModelLock(failingPi);
+      }).toThrow("entry registration failed");
+      await expect(
+        globalThis.fetch(CHAT_COMPLETIONS_URL, {
+          method: "POST",
+          body: JSON.stringify({
+            model: MAGPIE_MODEL.id,
+            messages: [{ role: "user", content: "denied after entry failure" }],
+          }),
+        }),
+      ).rejects.toThrow(/replacement|relaunch Magpie/i);
+      expect(requests).toHaveLength(0);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

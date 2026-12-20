@@ -90,11 +90,11 @@ function _createDeferred<TValue>(): Deferred<TValue> {
 }
 
 /** Flushes queued microtasks deterministically under fake timers. */
-async function _flushMicrotasks(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+async function _flushMicrotasks(turns = 12): Promise<void> {
+  await Array.from({ length: turns }).reduce<Promise<void>>(async (chain) => {
+    await chain;
+    await Promise.resolve();
+  }, Promise.resolve());
 }
 
 /** Builds a valid verified resident snapshot for isolated session tests. */
@@ -1942,14 +1942,17 @@ describe("createSession", () => {
     ["first-then-second", "first"],
     ["second-then-first", "second"],
   ] as const)(
-    "defers renewal and idle timer between overlapping stream completions (%s)",
+    "runs fresh non-renewing complete proof while keeping renewal and idle timer deferred (%s)",
     async (_label, firstToComplete) => {
-      const phases: ChildReadinessPhase[] = [];
+      const checks: Array<{
+        phase: ChildReadinessPhase;
+        allowRenew?: boolean;
+      }> = [];
       const session = createSession({
         owner: createSessionOwner(),
         publish: _noop,
         check: (request) => {
-          phases.push(request.phase);
+          checks.push({ phase: request.phase, allowRenew: request.allowRenew });
           return Promise.resolve(_healthyResult());
         },
       });
@@ -1958,7 +1961,11 @@ describe("createSession", () => {
       await session.start();
       await session.beforeAttempt({ reservationToken: tokenA });
       await session.beforeAttempt({ reservationToken: tokenB });
-      expect(phases).toEqual(["start", "request", "request"]);
+      expect(checks).toEqual([
+        { phase: "start", allowRenew: true },
+        { phase: "request", allowRenew: true },
+        { phase: "request", allowRenew: false },
+      ]);
       expect(vi.getTimerCount()).toBe(0);
 
       const first = firstToComplete === "first" ? tokenA : tokenB;
@@ -1968,37 +1975,31 @@ describe("createSession", () => {
       );
       await vi.advanceTimersByTimeAsync(360_000);
       session.cancelAttempt(first);
-      await session.complete({ reservationToken: first });
       expect(session.getSnapshot().isGenerating).toBe(true);
       expect(vi.getTimerCount()).toBe(0);
-      expect(phases).toEqual(["start", "request", "request"]);
+      expect(checks.at(-1)).toEqual({ phase: "complete", allowRenew: false });
 
       expect((await session.complete({ reservationToken: second })).ok).toBe(
         true,
       );
       expect(session.getSnapshot().isGenerating).toBe(false);
       expect(vi.getTimerCount()).toBe(1);
-      expect(phases).toEqual(["start", "request", "request", "complete"]);
+      expect(checks.at(-1)).toEqual({ phase: "complete", allowRenew: true });
       await vi.advanceTimersByTimeAsync(SESSION_IDLE_HEARTBEAT_MS);
-      expect(phases).toEqual([
-        "start",
-        "request",
-        "request",
-        "complete",
-        "idle",
-      ]);
+      expect(checks.at(-1)).toEqual({ phase: "idle", allowRenew: true });
       await session.dispose();
     },
   );
 
-  it("runs deferred complete check when the last overlapping stream cancels after another completed", async () => {
+  it("runs deferred renewing complete check when the last overlapping stream cancels after another completed", async () => {
     const owner = createSessionOwner();
-    const phases: ChildReadinessPhase[] = [];
+    const checks: Array<{ phase: ChildReadinessPhase; allowRenew?: boolean }> =
+      [];
     const session = createSession({
       owner,
       publish: _noop,
       check: (request) => {
-        phases.push(request.phase);
+        checks.push({ phase: request.phase, allowRenew: request.allowRenew });
         return Promise.resolve(_healthyResult());
       },
     });
@@ -2009,14 +2010,266 @@ describe("createSession", () => {
     await session.beforeAttempt({ reservationToken: tokenA });
     await session.beforeAttempt({ reservationToken: tokenB });
     await session.complete({ reservationToken: tokenA });
-    expect(phases).toEqual(["start", "request", "request"]);
+    expect(checks).toEqual([
+      { phase: "start", allowRenew: true },
+      { phase: "request", allowRenew: true },
+      { phase: "request", allowRenew: false },
+      { phase: "complete", allowRenew: false },
+    ]);
     expect(vi.getTimerCount()).toBe(0);
 
     session.cancelAttempt(tokenB);
     await _flushMicrotasks();
     expect(session.getSnapshot().isGenerating).toBe(false);
     expect(vi.getTimerCount()).toBe(1);
-    expect(phases).toEqual(["start", "request", "request", "complete"]);
+    expect(checks.at(-1)).toEqual({ phase: "complete", allowRenew: true });
+    await session.dispose();
+  });
+
+  function _buildControlledResidentTarget(
+    options: Readonly<{ residentPresent: boolean; expiresAtMs: number }>,
+  ) {
+    if (!options.residentPresent) {
+      return undefined;
+    }
+    return {
+      name: `${OBSERVED_MODEL_ID}:latest`,
+      digest: OBSERVED_PINNED_DIGEST,
+      size: SYNTHETIC_LOADED_SIZE,
+      sizeVram: SYNTHETIC_LOADED_SIZE,
+      contextLength: OBSERVED_CONTEXT_LENGTH,
+      expiresAtMs: options.expiresAtMs,
+      isIndefiniteLease:
+        options.expiresAtMs === READINESS_THRESHOLDS.indefiniteExpiresAtMs,
+      runner: "mlx",
+    };
+  }
+
+  function _createControlledPolicyOllama(
+    state: {
+      nowMs: number;
+      expiresAtMs: number;
+      residentPresent: boolean;
+    },
+    ops: string[],
+  ) {
+    return {
+      installed: async () => {
+        ops.push("installed");
+        return { ok: true as const, value: createInstalledObservation() };
+      },
+      configuration: async () => {
+        ops.push("configuration");
+        return { ok: true as const, value: createConfigurationObservation() };
+      },
+      residents: async () => {
+        ops.push("residents");
+        const target = _buildControlledResidentTarget({
+          residentPresent: state.residentPresent,
+          expiresAtMs: state.expiresAtMs,
+        });
+        return {
+          ok: true as const,
+          value: createResidentsObservation({ target }),
+        };
+      },
+      acquire: async () => {
+        ops.push("acquire");
+        state.expiresAtMs = state.nowMs + 600_000;
+        return { ok: true as const, value: createAcquireObservation() };
+      },
+    };
+  }
+
+  function _createControlledPolicySession(
+    options: Readonly<{ initialLeaseMs?: number; isIndefinite?: boolean }> = {},
+  ) {
+    const state = {
+      nowMs: FIXED_NOW_MS,
+      expiresAtMs:
+        options.isIndefinite === true
+          ? READINESS_THRESHOLDS.indefiniteExpiresAtMs
+          : FIXED_NOW_MS + (options.initialLeaseMs ?? 20 * 60_000),
+      residentPresent: true,
+    };
+    const ops: string[] = [];
+    const warnings: string[] = [];
+    const owner = createSessionOwner();
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: createReadinessCheck({
+        ollama: _createControlledPolicyOllama(state, ops),
+        now: () => {
+          return state.nowMs;
+        },
+        onWarning: (warning) => {
+          warnings.push(warning);
+        },
+      }),
+    });
+    return {
+      owner,
+      session,
+      ops,
+      warnings,
+      dropResident: () => {
+        state.residentPresent = false;
+      },
+      setRemainingMs: (remainingMs: number) => {
+        state.expiresAtMs = state.nowMs + remainingMs;
+      },
+      advanceNow: (deltaMs: number) => {
+        state.nowMs += deltaMs;
+      },
+    };
+  }
+
+  it.each([
+    ["primary-then-aux", "primary"],
+    ["aux-then-primary", "aux"],
+  ] as const)(
+    "fails the first overlapping completion immediately on resident loss without publishing verified input (%s)",
+    async (_label, firstRole) => {
+      const harness = _createControlledPolicySession();
+      const auxToken = {};
+      await harness.session.start();
+      await harness.session.beforeAttempt();
+      await harness.session.beforeAttempt({ reservationToken: auxToken });
+      harness.dropResident();
+
+      const firstOpts =
+        firstRole === "primary"
+          ? { verifiedInput: 123 }
+          : { reservationToken: auxToken, verifiedInput: 123 };
+      const outcome = await harness.session.complete(firstOpts);
+
+      expect(outcome.ok).toBe(false);
+      expect(harness.session.isBlocked()).toBe(true);
+      expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+      expect(harness.owner.getFailure()?.code).toBe("absent-during-session");
+      await harness.session.dispose();
+    },
+  );
+
+  it("verifies fresh residency when completing while a second admission is pending", async () => {
+    const harness = _createControlledPolicySession();
+    const pendingToken = {};
+    await harness.session.start();
+    await harness.session.beforeAttempt();
+
+    const pendingAdmission = harness.session.beforeAttempt({
+      reservationToken: pendingToken,
+    });
+    const completion = harness.session.complete({ verifiedInput: 123 });
+    await pendingAdmission;
+    harness.dropResident();
+
+    const firstOutcome = await completion;
+    expect(firstOutcome.ok).toBe(false);
+    expect(harness.session.isBlocked()).toBe(true);
+    expect(harness.session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    await harness.session.dispose();
+  });
+
+  it("coordinates overlapping request renewals without acquiring or erasing the 20m baseline warning", async () => {
+    const harness = _createControlledPolicySession({
+      initialLeaseMs: 20 * 60_000,
+    });
+    const auxToken = {};
+    await harness.session.start();
+    await harness.session.beforeAttempt();
+    harness.setRemainingMs(5 * 60_000);
+    const opsBeforeSecond = harness.ops.length;
+
+    const secondAdmission = await harness.session.beforeAttempt({
+      reservationToken: auxToken,
+    });
+    expect(secondAdmission.ok).toBe(true);
+    expect(harness.ops.slice(opsBeforeSecond)).not.toContain("acquire");
+    expect(harness.warnings).toEqual([]);
+
+    const opsBeforeFirstComplete = harness.ops.length;
+    const firstDone = await harness.session.complete({ verifiedInput: 321 });
+    expect(firstDone.ok).toBe(true);
+    expect(harness.ops.slice(opsBeforeFirstComplete)).not.toContain("acquire");
+    expect(harness.warnings).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const opsBeforeLastComplete = harness.ops.length;
+    const lastDone = await harness.session.complete({
+      reservationToken: auxToken,
+    });
+    expect(lastDone.ok).toBe(true);
+    expect(harness.ops.slice(opsBeforeLastComplete)).toContain("acquire");
+    expect(harness.warnings).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(1);
+    await harness.session.dispose();
+  });
+
+  it("preserves an indefinite baseline warning across overlapping admission and renews when second stream cancels", async () => {
+    const harness = _createControlledPolicySession({ isIndefinite: true });
+    const auxToken = {};
+    await harness.session.start();
+    await harness.session.beforeAttempt();
+    harness.setRemainingMs(5 * 60_000);
+
+    const second = await harness.session.beforeAttempt({
+      reservationToken: auxToken,
+    });
+    expect(second.ok).toBe(true);
+    expect(harness.ops).not.toContain("acquire");
+
+    const first = await harness.session.complete({ verifiedInput: 222 });
+    expect(first.ok).toBe(true);
+    expect(harness.ops).not.toContain("acquire");
+    expect(harness.warnings).toHaveLength(1);
+    expect(harness.warnings[0]).toContain("indefinite");
+    expect(vi.getTimerCount()).toBe(0);
+
+    harness.session.cancelAttempt(auxToken);
+    await _flushMicrotasks();
+    expect(harness.ops).toContain("acquire");
+    expect(harness.warnings).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(1);
+    await harness.session.dispose();
+  });
+
+  it("rejects caller-aborted overlapping completion without publishing input or releasing sibling stream", async () => {
+    const gate = _createDeferred<ReadinessResult>();
+    const session = createSession({
+      owner: createSessionOwner(),
+      publish: _noop,
+      check: (request) => {
+        return request.phase === "complete"
+          ? gate.promise
+          : Promise.resolve(_healthyResult());
+      },
+    });
+    const tokenA = {};
+    const tokenB = {};
+    await session.start();
+    await session.beforeAttempt({ reservationToken: tokenA });
+    await session.beforeAttempt({ reservationToken: tokenB });
+
+    const abortController = new AbortController();
+    const pending = session.complete({
+      reservationToken: tokenA,
+      verifiedInput: 456,
+      signal: abortController.signal,
+    });
+    abortController.abort(new Error("cancelled stream A"));
+    await expect(pending).rejects.toThrow("cancelled stream A");
+    session.cancelAttempt(tokenA);
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(session.getSnapshot().lastVerifiedInput).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+
+    gate.resolve(_healthyResult());
+    expect((await session.complete({ reservationToken: tokenB })).ok).toBe(
+      true,
+    );
+    expect(vi.getTimerCount()).toBe(1);
     await session.dispose();
   });
 

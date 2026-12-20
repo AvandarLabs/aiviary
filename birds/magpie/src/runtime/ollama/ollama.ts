@@ -283,10 +283,12 @@ async function _cancelBody(response: Response): Promise<void> {
 }
 
 /** Returns true when `content-length` already exceeds `maxBytes`. */
-function _hasOversizedContentLength(options: {
-  response: Response;
-  maxBytes: number;
-}): boolean {
+function _hasOversizedContentLength(
+  options: Readonly<{
+    response: Response;
+    maxBytes: number;
+  }>,
+): boolean {
   const rawHeader = options.response.headers?.get("content-length");
   if (rawHeader === null || rawHeader === undefined) {
     return false;
@@ -302,11 +304,13 @@ function _hasOversizedContentLength(options: {
 }
 
 /** Reads text via `response.text()` while guarding abort and byte limits. */
-async function _readFallbackBodyText(options: {
-  response: Response;
-  signal: AbortSignal;
-  maxBytes: number;
-}): Promise<string> {
+async function _readFallbackBodyText(
+  options: Readonly<{
+    response: Response;
+    signal: AbortSignal;
+    maxBytes: number;
+  }>,
+): Promise<string> {
   const { response, signal, maxBytes } = options;
   const text = await new Promise<string>((resolve, reject) => {
     const onAbort = (): void => {
@@ -335,11 +339,13 @@ async function _readFallbackBodyText(options: {
 }
 
 /** Reads a bounded UTF-8 body via `pipeTo` with native cancellation. */
-async function _readBodyText(options: {
-  response: Response;
-  signal: AbortSignal;
-  maxBytes: number;
-}): Promise<string> {
+async function _readBodyText(
+  options: Readonly<{
+    response: Response;
+    signal: AbortSignal;
+    maxBytes: number;
+  }>,
+): Promise<string> {
   const { response, signal, maxBytes } = options;
   if (signal.aborted) {
     await _cancelBody(response);
@@ -371,10 +377,12 @@ async function _readBodyText(options: {
 }
 
 /** Builds a redirect-denied failure without echoing server redirect targets. */
-function _buildRedirectFailure(options: {
-  label: string;
-  cause?: unknown;
-}): OllamaFailureResult {
+function _buildRedirectFailure(
+  options: Readonly<{
+    label: string;
+    cause?: unknown;
+  }>,
+): OllamaFailureResult {
   const failure = {
     available: false as const,
     message: `Ollama returned a redirect during ${options.label} at ${MAGPIE_MODEL.origin}; redirects are denied.`,
@@ -386,10 +394,12 @@ function _buildRedirectFailure(options: {
 }
 
 /** Builds a non-2xx HTTP status failure without echoing any response body. */
-function _buildStatusFailure(options: {
-  label: string;
-  status: number;
-}): OllamaFailureResult {
+function _buildStatusFailure(
+  options: Readonly<{
+    label: string;
+    status: number;
+  }>,
+): OllamaFailureResult {
   return {
     ok: false,
     failure: {
@@ -401,11 +411,13 @@ function _buildStatusFailure(options: {
 }
 
 /** Builds an oversized-body failure without echoing any response bytes. */
-function _buildResponseTooLargeFailure(options: {
-  label: string;
-  maxBytes: number;
-  cause?: unknown;
-}): OllamaFailureResult {
+function _buildResponseTooLargeFailure(
+  options: Readonly<{
+    label: string;
+    maxBytes: number;
+    cause?: unknown;
+  }>,
+): OllamaFailureResult {
   const failure = {
     available: false as const,
     message: `Ollama response exceeded ${options.maxBytes} bytes during ${options.label} at ${MAGPIE_MODEL.origin}.`,
@@ -449,10 +461,12 @@ function _buildTransportFailure(
 }
 
 /** Parses JSON response text without leaking raw bodies in failure copy. */
-function _parseJsonPayload(options: {
-  rawText: string;
-  label: string;
-}): OllamaResult<unknown> {
+function _parseJsonPayload(
+  options: Readonly<{
+    rawText: string;
+    label: string;
+  }>,
+): OllamaResult<unknown> {
   try {
     return { ok: true, value: JSON.parse(options.rawText) as unknown };
   } catch (error: unknown) {
@@ -469,11 +483,13 @@ function _parseJsonPayload(options: {
 }
 
 /** Rejects redirects, non-2xx status, and oversized content-length headers. */
-async function _inspectResponseHeaders(options: {
-  response: Response;
-  label: string;
-  maxBytes: number;
-}): Promise<OllamaFailureResult | undefined> {
+async function _inspectResponseHeaders(
+  options: Readonly<{
+    response: Response;
+    label: string;
+    maxBytes: number;
+  }>,
+): Promise<OllamaFailureResult | undefined> {
   const { response, label, maxBytes } = options;
   if (
     response.redirected ||
@@ -495,11 +511,13 @@ async function _inspectResponseHeaders(options: {
 }
 
 /** Builds the strict fetch init object for one fixed Ollama operation. */
-function _buildFetchInit(options: {
-  spec: Readonly<OllamaOperationSpec>;
-  dispatcher: Dispatcher;
-  signal: AbortSignal;
-}): OllamaRequestInit {
+function _buildFetchInit(
+  options: Readonly<{
+    spec: Readonly<OllamaOperationSpec>;
+    dispatcher: Dispatcher;
+    signal: AbortSignal;
+  }>,
+): OllamaRequestInit {
   const { spec, dispatcher, signal } = options;
   if (spec.body === undefined) {
     return { method: spec.method, redirect: "error", dispatcher, signal };
@@ -655,11 +673,13 @@ function _resolveFetcher(
 }
 
 /** Binds one fixed Ollama operation key and decoder to a request context. */
-function _bindOperation<TValue>(options: {
-  operationKey: OllamaOperationKey;
-  context: Readonly<OllamaRequestContext>;
-  decode: (payload: unknown) => OllamaResult<TValue>;
-}): (signal?: AbortSignal) => Promise<OllamaResult<TValue>> {
+function _bindOperation<TValue>(
+  options: Readonly<{
+    operationKey: OllamaOperationKey;
+    context: Readonly<OllamaRequestContext>;
+    decode: (payload: unknown) => OllamaResult<TValue>;
+  }>,
+): (signal?: AbortSignal) => Promise<OllamaResult<TValue>> {
   return (signal) => {
     return _requestOperation({
       operationKey: options.operationKey,
