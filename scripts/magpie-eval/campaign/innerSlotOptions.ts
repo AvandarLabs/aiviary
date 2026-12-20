@@ -28,7 +28,7 @@ export function isAddrInUseError(error: unknown, depth = 0): boolean {
 function _buildDefaultInnerSlotOptions(
   context: Readonly<InnerSlotExecContext>,
   provisioned: Readonly<ProvisionedInnerContainer>,
-  onTeardown: (teardown: ActiveSlotTeardown) => void,
+  onRelayTeardown: (teardown: ActiveSlotTeardown) => void,
 ): NonNullable<RunInnerOptions["slotOptions"]> {
   return {
     campaignLock: context.campaignLock,
@@ -44,7 +44,7 @@ function _buildDefaultInnerSlotOptions(
     relayAuthToken: provisioned.relayAuthToken,
     isolationProfile: "inner",
     onRelayReady: (relay) => {
-      onTeardown(() => {
+      onRelayTeardown(() => {
         return relay.close();
       });
     },
@@ -55,8 +55,14 @@ function _buildDefaultInnerSlotOptions(
 export function buildDefaultRunInnerOptions(
   context: Readonly<InnerSlotExecContext>,
   provisioned: Readonly<ProvisionedInnerContainer>,
-  onTeardown: (teardown: ActiveSlotTeardown) => void,
+  onNativeTeardown: (teardown: ActiveSlotTeardown) => void | Promise<void>,
+  onRelayTeardown?: (teardown: ActiveSlotTeardown) => void,
 ): RunInnerOptions {
+  const relayRegister =
+    onRelayTeardown ??
+    ((teardown: ActiveSlotTeardown) => {
+      void onNativeTeardown(teardown);
+    });
   return {
     slot: context.slot,
     runs: context.runsDir,
@@ -75,11 +81,11 @@ export function buildDefaultRunInnerOptions(
     containerWorkDir: provisioned.containerWorkDir,
     syncFixtureToContainer: provisioned.syncFixtureToContainer,
     signal: context.signal,
-    onTeardownRegistered: onTeardown,
+    onTeardownRegistered: onNativeTeardown,
     slotOptions: _buildDefaultInnerSlotOptions(
       context,
       provisioned,
-      onTeardown,
+      relayRegister,
     ),
     autoRecoverMissingGrade: true,
   };

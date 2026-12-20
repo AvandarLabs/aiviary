@@ -1,9 +1,18 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadFixture } from "../../fixtures/fixtures.ts";
 import { runInner, runInnerRunner } from "../inner.ts";
+import { GRADER_CONTAINERS_FILE_ENV } from "../innerTypes.ts";
+import { runTrackedNativeProcess, spawnNativeProcess } from "../smevalsCli.ts";
 import {
   CONFIG_ID,
   createSmevalsRunDir,
@@ -218,6 +227,54 @@ describe("inner resilience against partial stops, corrupt YAML, and races", () =
           },
         }),
       ).rejects.toThrow(/UV_PYTHON_INSTALL_DIR/);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates container-removal failure to registered native teardown (R2)", async () => {
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-inner-teardown-r2-")),
+    );
+    const fakeBinDir = join(tempRoot, "bin");
+    const fakeDocker = join(fakeBinDir, "docker");
+    const containersFile = join(tempRoot, "grader-containers.txt");
+    await mkdir(fakeBinDir, { mode: 0o700 });
+    await writeFile(
+      fakeDocker,
+      [
+        `#!${process.execPath}`,
+        'process.stderr.write("Error response from daemon: busy\\n");',
+        "process.exit(1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    await chmod(fakeDocker, 0o755);
+    await writeFile(containersFile, "magpie-grade-deadbeef01234567\n", {
+      mode: 0o600,
+    });
+    let registeredTeardown: (() => Promise<void>) | undefined;
+    try {
+      await expect(
+        runTrackedNativeProcess({
+          runner: spawnNativeProcess,
+          abortLabel: "Inner smevals run",
+          onTeardownRegistered: (teardown) => {
+            registeredTeardown = teardown;
+          },
+          invocation: {
+            command: process.execPath,
+            argv: ["-e", "process.exit(0);"],
+            cwd: tempRoot,
+            env: {
+              PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+              [GRADER_CONTAINERS_FILE_ENV]: containersFile,
+            },
+          },
+        }),
+      ).rejects.toThrow(/container removal/i);
+      expect(registeredTeardown).toBeTypeOf("function");
+      await expect(registeredTeardown!()).rejects.toThrow(/container removal/i);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

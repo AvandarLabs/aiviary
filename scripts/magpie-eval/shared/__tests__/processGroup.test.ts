@@ -8,10 +8,21 @@ import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { spawnArmControlChild } from "../../calibration/l2ControlProcess.ts";
 import { spawnNativeProcess } from "../../inner/smevalsCli.ts";
+import { getErrorCode } from "../fsNoFollow.ts";
 import {
   ensureProcessGroupExited,
   isProcessGroupAlive,
 } from "../processGroup.ts";
+
+/** Probes a specific PID directly with POSIX signal 0 (not `-pid`). */
+function _isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return getErrorCode(error) !== "ESRCH";
+  }
+}
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -21,42 +32,83 @@ const PROCESS_GROUP_HREF = pathToFileURL(
 const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..", "..");
 
 describe("processGroup termination, timer liveness, and failure propagation", () => {
-  it("keeps cleanup poll timer referenced across top-level await until KILL confirms exit (I6)", async () => {
+  it("keeps cleanup poll timer referenced across top-level await until KILL confirms exit (I6, N3)", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "pg-tla-"));
     const childPidFile = join(tempRoot, "grandchild.pid");
+    const sigtermFile = join(tempRoot, "grandchild.sigterm");
+    const grandchildScript = join(tempRoot, "grandchild.mjs");
+    const leaderScript = join(tempRoot, "leader.mjs");
     const driverScript = join(tempRoot, "standalone-checker.mjs");
+    await writeFile(
+      grandchildScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        `const pidFile = ${JSON.stringify(childPidFile)};`,
+        `const sigtermFile = ${JSON.stringify(sigtermFile)};`,
+        'process.on("SIGTERM", () => {',
+        '  writeFileSync(sigtermFile, "caught\\n");',
+        "});",
+        "writeFileSync(pidFile, String(process.pid));",
+        'process.stdout.write("READY\\n");',
+        "setTimeout(() => { process.exit(0); }, 10000);",
+        "setInterval(() => {}, 1000);",
+      ].join("\n"),
+    );
+    await writeFile(
+      leaderScript,
+      [
+        'import { spawn } from "node:child_process";',
+        `const grandchild = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], {`,
+        '  stdio: ["ignore", "pipe", "ignore"],',
+        "});",
+        'let readyBuf = "";',
+        'grandchild.stdout.on("data", (chunk) => {',
+        '  readyBuf += chunk.toString("utf8");',
+        '  if (readyBuf.includes("READY\\n")) {',
+        "    process.exit(0);",
+        "  }",
+        "});",
+      ].join("\n"),
+    );
     await writeFile(
       driverScript,
       [
         'import { spawn } from "node:child_process";',
-        'import { writeFileSync } from "node:fs";',
         `import { ensureProcessGroupExited } from ${JSON.stringify(PROCESS_GROUP_HREF)};`,
-        `const pidFile = ${JSON.stringify(childPidFile)};`,
-        'const leader = spawn(process.execPath, ["-e", `',
-        '  const { spawn } = require("node:child_process");',
-        '  const { writeFileSync } = require("node:fs");',
-        '  const grandchild = spawn(process.execPath, ["-e", "process.on(\\\'SIGTERM\\\', () => {}); setTimeout(() => process.exit(0), 10000); setInterval(() => {}, 1000);"], { stdio: "ignore" });',
-        "  writeFileSync(${JSON.stringify(pidFile)}, String(grandchild.pid));",
-        "  process.exit(0);",
-        '`], { stdio: ["ignore", "pipe", "pipe"], detached: true });',
+        `const leader = spawn(process.execPath, [${JSON.stringify(leaderScript)}], {`,
+        '  stdio: ["ignore", "pipe", "pipe"],',
+        "  detached: true,",
+        "});",
         'await new Promise((resolveClose) => { leader.once("close", resolveClose); });',
         "const exited = await ensureProcessGroupExited(leader, { graceMs: 80, killConfirmMs: 500 });",
-        'process.stdout.write(JSON.stringify({ exited }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ exited, leaderPid: leader.pid }) + "\\n");',
       ].join("\n"),
     );
+    let grandchildPid: number | undefined;
     try {
       const { stdout } = await execFileAsync(process.execPath, [driverScript], {
         encoding: "utf8",
         timeout: 10_000,
       });
-      expect(JSON.parse(stdout.trim())).toEqual({ exited: true });
-      const grandchildPid = Number.parseInt(
-        await readFile(childPidFile, "utf8"),
-        10,
-      );
+      const parsed = JSON.parse(stdout.trim()) as {
+        exited: boolean;
+        leaderPid: number;
+      };
+      expect(parsed.exited).toBe(true);
+      expect((await readFile(sigtermFile, "utf8")).trim()).toBe("caught");
+      grandchildPid = Number.parseInt(await readFile(childPidFile, "utf8"), 10);
       expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
-      expect(isProcessGroupAlive(grandchildPid)).toBe(false);
+      expect(grandchildPid).not.toBe(parsed.leaderPid);
+      expect(_isPidAlive(grandchildPid)).toBe(false);
+      expect(isProcessGroupAlive(parsed.leaderPid)).toBe(false);
     } finally {
+      if (grandchildPid !== undefined && _isPidAlive(grandchildPid)) {
+        try {
+          process.kill(grandchildPid, "SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }
       await rm(tempRoot, { recursive: true, force: true });
     }
   }, 15_000);

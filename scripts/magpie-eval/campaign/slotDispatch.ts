@@ -7,9 +7,9 @@ import type { Slot } from "../schedule/schedule.ts";
 import { cloneVerifiedUvCacheToScratch } from "../stage/stagedCache.ts";
 import { ensureModelResidency } from "../supervisor/supervisor.ts";
 import {
+  buildPairMarkersFromState,
   cleanupScratchConfirmingOwnership,
   memoizeTeardown,
-  releaseTeardownUnregisters,
   reserveSlotDurably,
   setInFlightPhase,
   settleInFlightAsFault,
@@ -31,7 +31,10 @@ import type {
 } from "./campaignTypes.ts";
 import { defaultRunInnerSlot } from "./innerSlot.ts";
 import { defaultRunOuterSlot } from "./outerSlot.ts";
-import { assertMachineLockClearOrOwned } from "./recovery.ts";
+import {
+  assertMachineLockClearOrOwned,
+  writePairMarkersAtomic,
+} from "./recovery.ts";
 import type { SlotReservation } from "./recovery.ts";
 
 /** Marks an inner attempt faulted when native `smevals report` fails. */
@@ -80,12 +83,58 @@ function _defaultRunInnerReport(
   });
 }
 
+/** Settles report teardowns independently, retaining failed ones. */
+async function _settleInnerReportTeardowns(
+  state: ExecutionState,
+  registered: ReadonlyArray<{
+    teardown: ActiveSlotTeardown;
+    unregister: () => void;
+  }>,
+  slot: Readonly<Slot>,
+): Promise<void> {
+  const settled = await Promise.allSettled(
+    registered.map(async (entry) => {
+      await entry.teardown();
+      entry.unregister();
+    }),
+  );
+  if (
+    !settled.some((entry) => {
+      return entry.status === "rejected";
+    })
+  ) {
+    return;
+  }
+  state.teardownFailed = true;
+  state.halted = true;
+  const reservation = state.inFlightReservation?.reservation;
+  const ownerId = `inner-report-g${reservation?.attemptGroup ?? 1}-o${reservation?.actualOrder ?? 1}`;
+  state.ownershipRecords.set(ownerId, {
+    id: ownerId,
+    kind: "native_process",
+    pairId: slot.pairId,
+    arm: slot.arm,
+    attemptGroup: reservation?.attemptGroup ?? 1,
+    actualOrder: reservation?.actualOrder ?? 1,
+    status: "cleanup_failed",
+    faultCode: "stop_unconfirmed",
+    teardownUncertain: true,
+  });
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    buildPairMarkersFromState(state),
+  ).catch(() => {});
+}
+
 /** Runs native inner smevals report before scratch cleanup. */
 async function _runInnerNativeReport(
   options: Readonly<RunInnerNativeReportOptions>,
 ): Promise<Attempt> {
   const { state, uvCacheDir } = options;
-  const unregisters: Array<() => void> = [];
+  const registered: Array<{
+    teardown: ActiveSlotTeardown;
+    unregister: () => void;
+  }> = [];
   const registerTeardown = (teardown: ActiveSlotTeardown): (() => void) => {
     const memoized = memoizeTeardown(teardown);
     state.activeTeardowns.add(memoized);
@@ -94,7 +143,7 @@ async function _runInnerNativeReport(
         state.activeTeardowns.delete(memoized);
       }
     };
-    unregisters.push(unregister);
+    registered.push({ teardown: memoized, unregister });
     return unregister;
   };
   const reportFn = options.execOptions.runInnerReport ?? _defaultRunInnerReport;
@@ -114,7 +163,7 @@ async function _runInnerNativeReport(
   } catch {
     return _markInnerReportFault(options.attempt);
   } finally {
-    releaseTeardownUnregisters(unregisters);
+    await _settleInnerReportTeardowns(state, registered, options.slot);
   }
 }
 

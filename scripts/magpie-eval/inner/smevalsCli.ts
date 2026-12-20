@@ -1,7 +1,10 @@
 import { spawn } from "node:child_process";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { INNER_EVAL_NAME } from "../fixtures/fixtures.ts";
-import { ensureRecordedGradingContainersRemoved } from "../innerGrade/dockerGrader.ts";
+import {
+  ensureRecordedGradingContainersRemoved,
+  ensureRecordedGradingStagingDirsRemoved,
+} from "../innerGrade/dockerGrader.ts";
 import { SNAPSHOT_DIR_NAME } from "../innerGrade/innerGrade.ts";
 import {
   assertCanonicalDirectory,
@@ -24,6 +27,7 @@ import {
   DEFAULT_GRADER_NAME,
   GRADER_CONTAINERS_FILE_ENV,
   GRADER_IMAGE_ENV,
+  GRADER_STAGING_DIRS_FILE_ENV,
   SMEVALS_PIN,
   STAGED_NODE_ENV,
 } from "./innerTypes.ts";
@@ -184,6 +188,7 @@ export function buildSmevalsToolEnv(
     [CONTROL_RUNS_ENV, options.runsDir],
     [GRADER_IMAGE_ENV, options.graderImageDigest],
     [GRADER_CONTAINERS_FILE_ENV, options.graderContainersFile],
+    [GRADER_STAGING_DIRS_FILE_ENV, options.graderStagingDirsFile],
     [STAGED_NODE_ENV, options.stagedNode],
   ];
   optionalPairs.forEach(([key, value]) => {
@@ -221,7 +226,7 @@ function _bindNativeChildTimers(
   };
 }
 
-/** Confirms process-group exit and nested grading container removal. */
+/** Confirms group exit, grading container removal, and staging dir cleanup. */
 async function _confirmNativeCleanup(
   child: ReturnType<typeof spawn>,
   invocation: Readonly<NativeProcessInvocation>,
@@ -240,6 +245,11 @@ async function _confirmNativeCleanup(
           containersFile,
           invocation.env,
         );
+  const stagingDirsFile = invocation.env[GRADER_STAGING_DIRS_FILE_ENV];
+  const stagingDirsRemoved =
+    stagingDirsFile === undefined || !containersRemoved
+      ? containersRemoved
+      : await ensureRecordedGradingStagingDirsRemoved(stagingDirsFile);
   if (!groupExited) {
     throw new Error(
       `Native process group ${child.pid ?? "unknown"} remained alive after SIGKILL cleanup.`,
@@ -248,6 +258,11 @@ async function _confirmNativeCleanup(
   if (!containersRemoved) {
     throw new Error(
       "Nested grading container removal could not be confirmed after native process exit.",
+    );
+  }
+  if (!stagingDirsRemoved) {
+    throw new Error(
+      "Host grading staging directory removal could not be confirmed after grading container exit.",
     );
   }
 }
@@ -336,11 +351,18 @@ export async function runTrackedNativeProcess(options: {
   runner: NativeProcessRunner;
   invocation: Readonly<NativeProcessInvocation>;
   abortLabel: string;
-  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
+  onTeardownRegistered?: (
+    teardown: () => Promise<void>,
+  ) => void | Promise<void>;
 }): Promise<NativeProcessResult> {
+  let teardownError: unknown;
+  let hasTeardownError = false;
   let processSettled: Promise<void> = Promise.resolve();
-  options.onTeardownRegistered?.(async () => {
-    await processSettled.catch(() => {});
+  await options.onTeardownRegistered?.(async () => {
+    await processSettled;
+    if (hasTeardownError) {
+      throw teardownError;
+    }
   });
   if (options.invocation.signal?.aborted === true) {
     throw new Error(`${options.abortLabel} aborted before launch.`);
@@ -348,7 +370,10 @@ export async function runTrackedNativeProcess(options: {
   const runPromise = options.runner(options.invocation);
   processSettled = runPromise.then(
     () => {},
-    () => {},
+    (error: unknown) => {
+      teardownError = error;
+      hasTeardownError = true;
+    },
   );
   return runPromise;
 }

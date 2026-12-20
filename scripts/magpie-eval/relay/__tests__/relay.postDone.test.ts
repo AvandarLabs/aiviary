@@ -917,4 +917,279 @@ describe("Relay post-[DONE] EOF serialization and interruption semantics", () =>
       await splitDoubleCrlf.upstream.close();
     }
   });
+
+  it("waits for pending terminal write completion after upstream EOF before finalizing (R1)", async () => {
+    class HeldCallbackResponse extends EventEmitter {
+      destroyed = false;
+      writableEnded = false;
+      headersSent = false;
+      socket: Socket | null = null;
+      callbacks: Array<(error?: Error | null) => void> = [];
+      writeHead(): this {
+        this.headersSent = true;
+        return this;
+      }
+      write(
+        _chunk: Buffer | string,
+        callback?: (error?: Error | null) => void,
+      ): boolean {
+        if (callback !== undefined) {
+          this.callbacks.push(callback);
+        }
+        return true;
+      }
+      end(): this {
+        this.writableEnded = true;
+        return this;
+      }
+      destroy(): this {
+        this.destroyed = true;
+        return this;
+      }
+    }
+
+    const runHeldScenario = async (options: {
+      drainTimeoutMs?: number;
+      afterEof: (res: HeldCallbackResponse) => void;
+    }): Promise<{
+      endEvents: RelayRequestEndEvent[];
+      res: HeldCallbackResponse;
+    }> => {
+      const staged = await _startPostDoneHoldUpstream([
+        'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\ndata: [DONE]\n\n',
+      ]);
+      const endEvents: RelayRequestEndEvent[] = [];
+      const state: RelayState = {
+        pinned: await getLocalUpstreamFromUrl(staged.upstream.url),
+        options: {
+          upstream: staged.upstream.url,
+          arm: "bare-pi",
+          drainTimeoutMs: options.drainTimeoutMs,
+          begin: () => {},
+          observe: () => {},
+          onRequestEnd: (event) => {
+            endEvents.push(event);
+          },
+        },
+        server: {} as Server,
+        socketPath: undefined,
+        authToken: undefined,
+        clientSockets: new Set<Socket>(),
+        activeChat: undefined,
+        chatClaimed: false,
+        pendingPostDoneWaiter: undefined,
+        completedChatCount: 0,
+        nextRequestOrdinal: 0,
+        deliveryCut: false,
+        closed: false,
+        revokePromise: undefined,
+      };
+      const res = new HeldCallbackResponse();
+      try {
+        const req = Readable.from([
+          Buffer.from(JSON.stringify(fixture.validBareRequest), "utf8"),
+        ]) as unknown as IncomingMessage;
+        await handleChatRequest(state, req, res as unknown as ServerResponse);
+        await staged.firstFlushed;
+        await new Promise((resolveWait) => {
+          setTimeout(resolveWait, 25);
+        });
+        expect(res.callbacks.length).toBeGreaterThanOrEqual(1);
+        const donePromise = state.activeChat!.donePromise;
+        // Upstream reaches EOF while the terminal write callback is still pending.
+        staged.releaseFirstEof();
+        await new Promise((resolveWait) => {
+          setTimeout(resolveWait, 25);
+        });
+        expect(endEvents).toHaveLength(0);
+        options.afterEof(res);
+        await donePromise;
+        return { endEvents, res };
+      } finally {
+        staged.releaseFirstEof();
+        await staged.upstream.close();
+      }
+    };
+
+    // 1. Held write callback fails AFTER upstream EOF -> explicit failure.
+    const failedAfterEof = await runHeldScenario({
+      afterEof: (res) => {
+        res.callbacks.forEach((cb) => {
+          cb(new Error("EPIPE"));
+        });
+      },
+    });
+    expect(failedAfterEof.endEvents).toHaveLength(1);
+    expect(failedAfterEof.endEvents[0]?.statusCode).toBe(200);
+    expect(failedAfterEof.endEvents[0]?.interrupted).toBe(true);
+    expect(failedAfterEof.endEvents[0]?.drained).toBe(true);
+    expect(failedAfterEof.endEvents[0]?.error).toBe(true);
+
+    // 2. Held write callback succeeds AFTER upstream EOF -> clean completion.
+    const okAfterEof = await runHeldScenario({
+      afterEof: (res) => {
+        res.callbacks.forEach((cb) => {
+          cb(null);
+        });
+      },
+    });
+    expect(okAfterEof.endEvents).toHaveLength(1);
+    expect(okAfterEof.endEvents[0]?.interrupted).toBe(false);
+    expect(okAfterEof.endEvents[0]?.drained).toBe(false);
+    expect(okAfterEof.endEvents[0]?.error).toBe(false);
+
+    // 3. Downstream closes AFTER upstream EOF (and response.end()) without completing write.
+    const closedAfterEof = await runHeldScenario({
+      afterEof: (res) => {
+        res.emit("close");
+      },
+    });
+    expect(closedAfterEof.endEvents).toHaveLength(1);
+    expect(closedAfterEof.endEvents[0]?.interrupted).toBe(true);
+    expect(closedAfterEof.endEvents[0]?.drained).toBe(true);
+    expect(closedAfterEof.endEvents[0]?.error).toBe(true);
+
+    // 4. Held write callback never fires -> bounded close destroys response and records failure.
+    const timedOutAfterEof = await runHeldScenario({
+      drainTimeoutMs: 60,
+      afterEof: () => {},
+    });
+    expect(timedOutAfterEof.res.destroyed).toBe(true);
+    expect(timedOutAfterEof.endEvents).toHaveLength(1);
+    expect(timedOutAfterEof.endEvents[0]?.interrupted).toBe(true);
+    expect(timedOutAfterEof.endEvents[0]?.drained).toBe(true);
+    expect(timedOutAfterEof.endEvents[0]?.error).toBe(true);
+  });
+
+  it("recognizes line-initial UTF-8 BOM per line and handles large LF-only chunks (R3, N2)", async () => {
+    // 1. Single BOM on a later SSE line matches OpenAI 7.59.0 LineDecoder.
+    const bomLaterLine = await _startPostDoneHoldUpstream([
+      'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n',
+      ": comment\n\uFEFFdata: [DONE]\n\n",
+    ]);
+    const bomEndEvents: RelayRequestEndEvent[] = [];
+    const bomRelay = await startRelay({
+      upstream: bomLaterLine.upstream.url,
+      arm: "bare-pi",
+      begin: () => {},
+      observe: () => {},
+      onRequestEnd: (event) => {
+        bomEndEvents.push(event);
+      },
+    });
+    try {
+      const res1 = await fetch(`${bomRelay.url!.origin}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(fixture.validBareRequest),
+      });
+      await bomLaterLine.firstFlushed;
+      await _readUntilAndCancel(res1, "[DONE]");
+      const secondPromise = fetch(
+        `${bomRelay.url!.origin}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: _buildFollowUpBody(),
+        },
+      );
+      await new Promise((resolveWait) => {
+        setTimeout(resolveWait, 25);
+      });
+      bomLaterLine.releaseFirstEof();
+      const res2 = await secondPromise;
+      expect(res2.status).toBe(200);
+      expect(bomEndEvents[0]?.interrupted).toBe(false);
+      expect(bomEndEvents[0]?.drained).toBe(false);
+      expect(bomEndEvents[0]?.error).toBe(false);
+    } finally {
+      bomLaterLine.releaseFirstEof();
+      await bomRelay.close();
+      await bomLaterLine.upstream.close();
+    }
+
+    // 2. Double BOM on a later line is NOT stripped twice (still rejects follow-up with 409).
+    const doubleBom = await _startPostDoneHoldUpstream([
+      'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n',
+      ": comment\n\uFEFF\uFEFFdata: [DONE]\n\n",
+    ]);
+    const doubleBomRelay = await startRelay({
+      upstream: doubleBom.upstream.url,
+      arm: "bare-pi",
+      begin: () => {},
+      observe: () => {},
+    });
+    try {
+      const res1 = await fetch(
+        `${doubleBomRelay.url!.origin}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(fixture.validBareRequest),
+        },
+      );
+      await doubleBom.firstFlushed;
+      await _readUntilAndCancel(res1, "[DONE]");
+      const followUp = await fetch(
+        `${doubleBomRelay.url!.origin}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: _buildFollowUpBody(),
+        },
+      );
+      expect(followUp.status).toBe(409);
+      doubleBom.releaseFirstEof();
+      await doubleBomRelay.drain();
+    } finally {
+      doubleBom.releaseFirstEof();
+      await doubleBomRelay.close();
+      await doubleBom.upstream.close();
+    }
+
+    // 3. Large LF-only chunk with thousands of short comment lines before [DONE].
+    const manyLinesChunk = `${": c\n".repeat(5_000)}data: [DONE]\n\n`;
+    const lfStress = await _startPostDoneHoldUpstream([
+      'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n',
+      manyLinesChunk,
+    ]);
+    const lfEvents: RelayRequestEndEvent[] = [];
+    const lfRelay = await startRelay({
+      upstream: lfStress.upstream.url,
+      arm: "bare-pi",
+      begin: () => {},
+      observe: () => {},
+      onRequestEnd: (event) => {
+        lfEvents.push(event);
+      },
+    });
+    try {
+      const res1 = await fetch(`${lfRelay.url!.origin}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(fixture.validBareRequest),
+      });
+      await lfStress.firstFlushed;
+      await _readUntilAndCancel(res1, "[DONE]");
+      const secondPromise = fetch(
+        `${lfRelay.url!.origin}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: _buildFollowUpBody(),
+        },
+      );
+      await new Promise((resolveWait) => {
+        setTimeout(resolveWait, 25);
+      });
+      lfStress.releaseFirstEof();
+      const res2 = await secondPromise;
+      expect(res2.status).toBe(200);
+      expect(lfEvents[0]?.interrupted).toBe(false);
+    } finally {
+      lfStress.releaseFirstEof();
+      await lfRelay.close();
+      await lfStress.upstream.close();
+    }
+  });
 });

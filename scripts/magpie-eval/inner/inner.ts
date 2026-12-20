@@ -166,6 +166,7 @@ async function _readOrRecoverInnerGrade(
     graderImageDigest: context.options.graderImageDigest,
     stagedNode: context.options.stagedNode,
     signal: context.options.signal,
+    onTeardownRegistered: context.options.onTeardownRegistered,
     runProcess: context.options.runProcess,
   });
   return readSmevalsGradeYaml(context.runDir);
@@ -213,6 +214,28 @@ type RunSmevalsCliOptions = {
   control: Readonly<ControlServerHandle>;
 };
 
+/** Builds the sterile environment map for an inner `smevals run` call. */
+function _buildInnerRunToolEnv(
+  context: Readonly<RunSmevalsCliOptions>,
+): Record<string, string> {
+  return buildSmevalsToolEnv({
+    emptyHome: context.emptyHome,
+    uvCacheDir:
+      context.options.uvCacheDir ?? join(context.emptyHome, "uv-cache"),
+    uvPythonInstallDir: context.uvPythonInstallDir,
+    uvToolDir: context.options.uvToolDir,
+    path: context.options.toolPath,
+    dockerHost: context.dockerHost,
+    controlSocket: context.control.socketPath,
+    controlToken: context.control.token,
+    runsDir: context.canonicalRuns,
+    graderImageDigest: context.options.graderImageDigest,
+    graderContainersFile: join(context.emptyHome, "grader-containers.txt"),
+    graderStagingDirsFile: join(context.emptyHome, "grader-staging-dirs.txt"),
+    stagedNode: context.options.stagedNode,
+  });
+}
+
 /** Executes `uvx --offline smevals@0.2.0 run` and requires dispatch. */
 async function _invokeSmevalsAndCollect(
   context: Readonly<RunSmevalsCliOptions>,
@@ -230,21 +253,7 @@ async function _invokeSmevalsAndCollect(
         runsDir: context.canonicalRuns,
       }),
       cwd: context.evalDir,
-      env: buildSmevalsToolEnv({
-        emptyHome: context.emptyHome,
-        uvCacheDir:
-          context.options.uvCacheDir ?? join(context.emptyHome, "uv-cache"),
-        uvPythonInstallDir: context.uvPythonInstallDir,
-        uvToolDir: context.options.uvToolDir,
-        path: context.options.toolPath,
-        dockerHost: context.dockerHost,
-        controlSocket: context.control.socketPath,
-        controlToken: context.control.token,
-        runsDir: context.canonicalRuns,
-        graderImageDigest: context.options.graderImageDigest,
-        graderContainersFile: join(context.emptyHome, "grader-containers.txt"),
-        stagedNode: context.options.stagedNode,
-      }),
+      env: _buildInnerRunToolEnv(context),
       signal: context.options.signal,
     },
   });

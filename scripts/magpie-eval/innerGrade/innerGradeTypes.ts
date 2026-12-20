@@ -23,6 +23,10 @@ export const GRADER_READY_SENTINEL = "__MAGPIE_GRADER_READY__" as const;
 export const GRADER_CONTAINERS_FILE_ENV =
   "MAGPIE_INNER_GRADER_CONTAINERS_FILE" as const;
 
+/** Env var holding the outer-owned file tracking host grading staging dirs. */
+export const GRADER_STAGING_DIRS_FILE_ENV =
+  "MAGPIE_INNER_GRADER_STAGING_DIRS_FILE" as const;
+
 /** Pattern validating Docker container IDs before control calls. */
 export const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
@@ -132,6 +136,7 @@ export type GradeContainerInvocation = {
   nodePathInContainer: string;
   nodeBinDirHost?: string;
   containersFile?: string;
+  stagingDirsFile?: string;
   signal?: AbortSignal;
 };
 
@@ -170,6 +175,7 @@ export type GradeFixtureOptions = {
   nodePathInContainer?: string;
   nodeBinDirHost?: string;
   containersFile?: string;
+  stagingDirsFile?: string;
   signal?: AbortSignal;
   agentTimedOut?: boolean;
   nativeRunId?: string | null;
@@ -205,6 +211,7 @@ export type RunInnerCheckerOptions = {
   imageDigest?: string;
   nodeBinDirHost?: string;
   containersFile?: string;
+  stagingDirsFile?: string;
   signal?: AbortSignal;
   repoRoot?: string;
 };
@@ -214,6 +221,7 @@ export type BoundedStreamBuffer = {
   text: string;
   bytes: number;
   truncated: boolean;
+  pendingBytes?: Uint8Array;
 };
 
 /** Schema for persisted `.magpie-snapshot/snapshot.json` records. */
@@ -260,4 +268,5 @@ export const CHECKER_ENV_SCHEMA = z.strictObject({
   imageDigest: z.string().regex(IMAGE_DIGEST_RE).optional(),
   nodeBinDirHost: z.string().min(1).optional(),
   containersFile: z.string().min(1).optional(),
+  stagingDirsFile: z.string().min(1).optional(),
 });

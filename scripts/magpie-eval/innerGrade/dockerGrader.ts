@@ -1,13 +1,14 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, open, rm, writeFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { chmod, lstat, open, realpath, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { stagePublicFixture } from "../fixtures/fixtures.ts";
+import { INNER_FIXTURE_IDS, stagePublicFixture } from "../fixtures/fixtures.ts";
 import { getErrorCode, readRegularNoFollow } from "../shared/fsNoFollow.ts";
 import {
   createDockerMountTempDir,
+  getDockerMountTempRootFromEnv,
   WORKER_UID_GID,
 } from "../supervisor/docker.ts";
 import {
@@ -107,34 +108,141 @@ export function buildGradingContainerArgv(
   ];
 }
 
+const STAGING_DIR_LEAF_RE = /^magpie-grade-[a-z0-9-]+-[A-Za-z0-9._-]+$/;
+
+/** Returns the expected UTF-8 byte length for a valid leading byte, or 1. */
+function _expectedUtf8SequenceLength(leadByte: number): number {
+  if (leadByte >= 0xc2 && leadByte <= 0xdf) {
+    return 2;
+  }
+  if (leadByte >= 0xe0 && leadByte <= 0xef) {
+    return 3;
+  }
+  if (leadByte >= 0xf0 && leadByte <= 0xf4) {
+    return 4;
+  }
+  return 1;
+}
+
+/** Checks whether `slice` (1-3 bytes) is a valid incomplete UTF-8 prefix. */
+function _isValidIncompleteUtf8Prefix(slice: Uint8Array): boolean {
+  const len = slice.byteLength;
+  if (len === 0 || len > 3) {
+    return false;
+  }
+  const b0 = slice[0]!;
+  if (_expectedUtf8SequenceLength(b0) <= len) {
+    return false;
+  }
+  if (len === 1) {
+    return true;
+  }
+  const b1 = slice[1]!;
+  const validSecond =
+    b0 === 0xe0
+      ? b1 >= 0xa0 && b1 <= 0xbf
+      : b0 === 0xed
+        ? b1 >= 0x80 && b1 <= 0x9f
+        : b0 === 0xf0
+          ? b1 >= 0x90 && b1 <= 0xbf
+          : b0 === 0xf4
+            ? b1 >= 0x80 && b1 <= 0x8f
+            : b1 >= 0x80 && b1 <= 0xbf;
+  if (!validSecond) {
+    return false;
+  }
+  if (len === 2) {
+    return true;
+  }
+  const b2 = slice[2]!;
+  return b2 >= 0x80 && b2 <= 0xbf;
+}
+
+/** Splits any trailing incomplete UTF-8 sequence (0-3 bytes) off `bytes`. */
+function _splitTrailingIncompleteUtf8(bytes: Uint8Array): {
+  complete: Uint8Array;
+  trailing: Uint8Array;
+} {
+  const maxSuffix = Math.min(3, bytes.byteLength);
+  for (let suffixLen = 1; suffixLen <= maxSuffix; suffixLen += 1) {
+    const start = bytes.byteLength - suffixLen;
+    const suffix = bytes.subarray(start);
+    if (_isValidIncompleteUtf8Prefix(suffix)) {
+      return { complete: bytes.subarray(0, start), trailing: suffix };
+    }
+  }
+  return { complete: bytes, trailing: new Uint8Array(0) };
+}
+
+/** Trims `text` on Unicode code-point boundaries so UTF-8 bytes <= `limit`. */
+function _trimTextToUtf8ByteLimit(text: string, limit: number): string {
+  if (Buffer.byteLength(text, "utf8") <= limit) {
+    return text;
+  }
+  let result = "";
+  let usedBytes = 0;
+  for (const codePoint of text) {
+    const charBytes = Buffer.byteLength(codePoint, "utf8");
+    if (usedBytes + charBytes > limit) {
+      break;
+    }
+    result += codePoint;
+    usedBytes += charBytes;
+  }
+  return result;
+}
+
 /**
- * Appends `chunk` into `target` without exceeding `maxBytes`, recording
- * truncation.
+ * Appends `chunk` into `target` on clean UTF-8 character boundaries so the
+ * decoded UTF-8 byte length never exceeds `maxBytes`, recording truncation.
  *
  * @param target Mutable bounded capture buffer.
  * @param chunk Incoming UTF-8 byte chunk from child stdout or stderr.
- * @param maxBytes Hard upper byte limit for retained stream content.
+ * @param maxBytes Hard upper byte limit for retained UTF-8 text.
  */
 export function appendBoundedStreamChunk(
   target: BoundedStreamBuffer,
   chunk: Buffer,
   maxBytes: number = MAX_GRADING_STREAM_BYTES,
 ): void {
+  if (target.truncated) {
+    return;
+  }
   const remaining = maxBytes - target.bytes;
+  const pending = target.pendingBytes;
+  const pendingLen = pending?.byteLength ?? 0;
   if (remaining <= 0) {
-    if (chunk.byteLength > 0) {
+    if (chunk.byteLength > 0 || pendingLen > 0) {
       target.truncated = true;
+      target.pendingBytes = undefined;
     }
     return;
   }
-  if (chunk.byteLength > remaining) {
-    target.text += chunk.subarray(0, remaining).toString("utf8");
-    target.bytes = maxBytes;
+  const totalBytes = pendingLen + chunk.byteLength;
+  const cappedChunk =
+    totalBytes > remaining
+      ? chunk.subarray(0, Math.max(0, remaining - pendingLen))
+      : chunk;
+  const combined =
+    pending !== undefined && pendingLen > 0
+      ? Buffer.concat([pending, cappedChunk])
+      : cappedChunk;
+  const { complete, trailing } = _splitTrailingIncompleteUtf8(combined);
+  const decoded = Buffer.from(
+    complete.buffer,
+    complete.byteOffset,
+    complete.byteLength,
+  ).toString("utf8");
+  const fitted = _trimTextToUtf8ByteLimit(decoded, remaining);
+  target.text += fitted;
+  target.bytes += Buffer.byteLength(fitted, "utf8");
+  if (totalBytes > remaining || fitted.length < decoded.length) {
     target.truncated = true;
+    target.pendingBytes = undefined;
     return;
   }
-  target.text += chunk.toString("utf8");
-  target.bytes += chunk.byteLength;
+  target.pendingBytes =
+    trailing.byteLength > 0 ? Uint8Array.from(trailing) : undefined;
 }
 
 type GradingStreamState = {
@@ -223,8 +331,8 @@ export async function removeAndConfirmDockerContainer(
   return rmAccepted && absent;
 }
 
-/** Validates an outer-owned container-tracking file path without symlinks. */
-function _assertSafeContainersFilePath(filePath: string): void {
+/** Validates an outer-owned tracking file path without traversal. */
+function _assertSafeTrackingFilePath(filePath: string, label: string): void {
   if (
     filePath === "" ||
     filePath.includes("\0") ||
@@ -232,8 +340,39 @@ function _assertSafeContainersFilePath(filePath: string): void {
     filePath.split(/[/\\]/).includes("..")
   ) {
     throw new Error(
-      "Grader containers file path must be an absolute path without traversal.",
+      `${label} path must be an absolute path without traversal.`,
     );
+  }
+}
+
+/** Checks whether `leaf` matches an inner grading staging directory name. */
+function _isValidGradingStagingDirLeaf(leaf: string): boolean {
+  return (
+    STAGING_DIR_LEAF_RE.test(leaf) &&
+    INNER_FIXTURE_IDS.some((id) => {
+      return leaf.startsWith(`magpie-grade-${id}-`);
+    })
+  );
+}
+
+/** Appends one validated line to a private outer-owned tracking file. */
+async function _appendTrackingLine(
+  filePath: string,
+  line: string,
+  label: string,
+): Promise<void> {
+  _assertSafeTrackingFilePath(filePath, label);
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_APPEND |
+    fsConstants.O_CREAT |
+    fsConstants.O_NOFOLLOW;
+  const handle = await open(filePath, flags, 0o600);
+  try {
+    await handle.write(`${line}\n`, undefined, "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
   }
 }
 
@@ -242,26 +381,40 @@ async function _recordGradingContainerName(
   containersFile: string,
   containerName: string,
 ): Promise<void> {
-  _assertSafeContainersFilePath(containersFile);
   if (!CONTAINER_ID_RE.test(containerName)) {
     throw new Error(`Invalid grading container name: ${containerName}`);
   }
-  const flags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_APPEND |
-    fsConstants.O_CREAT |
-    fsConstants.O_NOFOLLOW;
-  const handle = await open(containersFile, flags, 0o600);
-  try {
-    await handle.write(`${containerName}\n`, undefined, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+  await _appendTrackingLine(
+    containersFile,
+    containerName,
+    "Grader containers file",
+  );
 }
 
-/** Parses unique non-empty lines from a recorded container-names buffer. */
-function _parseRecordedContainerNames(rawBytes: Buffer): string[] {
+/** Appends host `stageRoot` to `stagingDirsFile` right after creation. */
+async function _recordGradingStagingDir(
+  stagingDirsFile: string,
+  stageRoot: string,
+): Promise<void> {
+  if (
+    stageRoot === "" ||
+    stageRoot.includes("\0") ||
+    stageRoot.includes("\n") ||
+    !isAbsolute(stageRoot) ||
+    stageRoot.split(/[/\\]/).includes("..") ||
+    !_isValidGradingStagingDirLeaf(basename(stageRoot))
+  ) {
+    throw new Error("Invalid grading staging directory path.");
+  }
+  await _appendTrackingLine(
+    stagingDirsFile,
+    stageRoot,
+    "Grader staging dirs file",
+  );
+}
+
+/** Parses unique non-empty lines from a recorded tracking-file buffer. */
+function _parseRecordedLines(rawBytes: Buffer): string[] {
   return [
     ...new Set(
       rawBytes
@@ -289,7 +442,7 @@ export async function ensureRecordedGradingContainersRemoved(
   containersFile: string,
   env?: Readonly<Record<string, string | undefined>>,
 ): Promise<boolean> {
-  _assertSafeContainersFilePath(containersFile);
+  _assertSafeTrackingFilePath(containersFile, "Grader containers file");
   let rawBytes: Buffer;
   try {
     rawBytes = await readRegularNoFollow(
@@ -299,7 +452,7 @@ export async function ensureRecordedGradingContainersRemoved(
   } catch (error: unknown) {
     return getErrorCode(error) === "ENOENT";
   }
-  const names = _parseRecordedContainerNames(rawBytes);
+  const names = _parseRecordedLines(rawBytes);
   if (names.length === 0) {
     return true;
   }
@@ -316,6 +469,84 @@ export async function ensureRecordedGradingContainersRemoved(
         return true;
       }
       return removeAndConfirmDockerContainer(name, env);
+    }),
+  );
+  return results.every(Boolean);
+}
+
+/** Validates, removes, and confirms absence of one host grading staging dir. */
+async function _removeAndConfirmStagingDir(
+  stageRoot: string,
+  canonicalBase: string | undefined,
+  lexicalBase: string,
+): Promise<boolean> {
+  if (
+    stageRoot === "" ||
+    stageRoot.includes("\0") ||
+    !isAbsolute(stageRoot) ||
+    stageRoot.split(/[/\\]/).includes("..") ||
+    !_isValidGradingStagingDirLeaf(basename(stageRoot))
+  ) {
+    return false;
+  }
+  const expectedParent = canonicalBase ?? lexicalBase;
+  if (dirname(stageRoot) !== expectedParent) {
+    return false;
+  }
+  let stats;
+  try {
+    stats = await lstat(stageRoot);
+  } catch (error: unknown) {
+    return getErrorCode(error) === "ENOENT";
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    return false;
+  }
+  try {
+    await rm(stageRoot, { recursive: true, force: true });
+  } catch {
+    return false;
+  }
+  try {
+    await lstat(stageRoot);
+    return false;
+  } catch (error: unknown) {
+    return getErrorCode(error) === "ENOENT";
+  }
+}
+
+/**
+ * Removes and verifies removal of every host grading staging directory
+ * recorded in `stagingDirsFile`, rejecting paths outside the Docker mount
+ * temp root or any directory whose removal cannot be confirmed.
+ *
+ * @param stagingDirsFile Private outer-owned file containing staging dir paths.
+ * @returns `true` when the file is absent/empty or all staging dirs are gone.
+ */
+export async function ensureRecordedGradingStagingDirsRemoved(
+  stagingDirsFile: string,
+): Promise<boolean> {
+  _assertSafeTrackingFilePath(stagingDirsFile, "Grader staging dirs file");
+  let rawBytes: Buffer;
+  try {
+    rawBytes = await readRegularNoFollow(
+      stagingDirsFile,
+      "grader staging dirs file",
+    );
+  } catch (error: unknown) {
+    return getErrorCode(error) === "ENOENT";
+  }
+  const dirs = _parseRecordedLines(rawBytes);
+  if (dirs.length === 0) {
+    return true;
+  }
+  const lexicalBase = getDockerMountTempRootFromEnv();
+  const canonicalBase = await realpath(lexicalBase).catch((error: unknown) => {
+    return getErrorCode(error) === "ENOENT" ? undefined : Promise.reject(error);
+  });
+  const results = await Promise.all(
+    dirs.map((stageRoot) => {
+      return _removeAndConfirmStagingDir(stageRoot, canonicalBase, lexicalBase);
     }),
   );
   return results.every(Boolean);
@@ -456,28 +687,36 @@ async function _stageFreshGradingWorkDir(
   const stageRoot = await createDockerMountTempDir(
     `magpie-grade-${invocation.fixture.id}-`,
   );
-  const workDir = join(stageRoot, "app");
-  await stagePublicFixture({
-    fixture: invocation.fixture,
-    destination: workDir,
-  });
-  const editableTarget = join(
-    workDir,
-    ...invocation.fixture.allowedPath.split("/"),
-  );
-  await writeFile(editableTarget, invocation.submissionBytes, {
-    mode: invocation.submissionMode,
-  });
-  await chmod(editableTarget, invocation.submissionMode);
-  const hiddenBytes = await readRegularNoFollow(
-    invocation.fixture.hiddenPath,
-    `hidden test ${invocation.fixture.id}`,
-  );
-  await writeFile(join(workDir, "test", "hidden.test.mjs"), hiddenBytes, {
-    mode: 0o644,
-  });
-  await chmod(join(workDir, "test", "hidden.test.mjs"), 0o644);
-  return { stageRoot, workDir };
+  try {
+    if (invocation.stagingDirsFile !== undefined) {
+      await _recordGradingStagingDir(invocation.stagingDirsFile, stageRoot);
+    }
+    const workDir = join(stageRoot, "app");
+    await stagePublicFixture({
+      fixture: invocation.fixture,
+      destination: workDir,
+    });
+    const editableTarget = join(
+      workDir,
+      ...invocation.fixture.allowedPath.split("/"),
+    );
+    await writeFile(editableTarget, invocation.submissionBytes, {
+      mode: invocation.submissionMode,
+    });
+    await chmod(editableTarget, invocation.submissionMode);
+    const hiddenBytes = await readRegularNoFollow(
+      invocation.fixture.hiddenPath,
+      `hidden test ${invocation.fixture.id}`,
+    );
+    await writeFile(join(workDir, "test", "hidden.test.mjs"), hiddenBytes, {
+      mode: 0o644,
+    });
+    await chmod(join(workDir, "test", "hidden.test.mjs"), 0o644);
+    return { stageRoot, workDir };
+  } catch (error: unknown) {
+    await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /** Default Docker offline grading container runner (never runs on host). */

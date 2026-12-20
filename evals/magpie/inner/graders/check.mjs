@@ -19,6 +19,8 @@ try {
       MAGPIE_STAGED_NODE: process.env.MAGPIE_STAGED_NODE,
       MAGPIE_INNER_GRADER_CONTAINERS_FILE:
         process.env.MAGPIE_INNER_GRADER_CONTAINERS_FILE,
+      MAGPIE_INNER_GRADER_STAGING_DIRS_FILE:
+        process.env.MAGPIE_INNER_GRADER_STAGING_DIRS_FILE,
     },
     signal: abortController.signal,
   });

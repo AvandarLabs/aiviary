@@ -138,10 +138,12 @@ constrain all model access to a single supervisor-owned local Ollama route:
   exact original request bytes and streaming response bytes with backpressure.
   When an upstream SSE response has flushed its terminal `data: [DONE]`
   sentinel downstream (matching OpenAI 7.59.0's exact un-trimmed `data:`
-  payload and LF/CR/split-CRLF line endings, confirmed by write callback or
-  `drain`, and never exempting explicit downstream write errors) and the OpenAI
-  SDK closes its response socket before upstream HTTP EOF arrives, the relay
-  does not misclassify that completed turn as `interrupted`/`drained`. A single
+  payload, per-line single UTF-8 BOM stripping, and single-pass linear
+  LF/CR/split-CRLF scanning, confirmed by write callback or `drain`, and
+  awaiting pending downstream write completion with bounded close handling at
+  upstream EOF so explicit downstream write errors are never masked) and the
+  OpenAI SDK closes its response socket before upstream HTTP EOF arrives, the
+  relay does not misclassify that completed turn as `interrupted`/`drained`. A single
   sequential follow-up request arriving during that post-`[DONE]` EOF window
   waits via one removable wake callback (bounded, flushing `503` on
   `cutDelivery()` while active stream sockets are cut immediately) for the
@@ -334,7 +336,9 @@ host:
   `evals/magpie/inner/hidden/<id>.test.mjs` only inside a fresh read-only,
   `--network none`, `--cap-drop ALL`, `no-new-privileges:true`, UID `10001`
   grading container under one `60 s` ceiling (validating canonical, colon-free
-  `nodeBinDirHost` and capping stdout/stderr capture to `1 MiB` per stream).
+  `nodeBinDirHost` and capping stdout/stderr capture to `1 MiB` per stream on
+  complete UTF-8 character boundaries so decoded text never exceeds the byte
+  cap).
   Validates exact `node --test` TAP
   collection and suite counts against each fixture's expected public + hidden
   totals, distinguishing a hanging submission (measured loss: `complete: true`,
@@ -342,11 +346,16 @@ host:
   images, launcher failures, or zero/partial test collection (incomplete:
   `complete: false`, `outcome: "incomplete"`, `reward: null`, unscored).
   The Docker grading client runs inside the caller's process group
-  (`detached: false`), records its container name to an outer-owned
-  `MAGPIE_INNER_GRADER_CONTAINERS_FILE` before launch, and awaits confirmed
+  (`detached: false`), records its host staging directory to an outer-owned
+  `MAGPIE_INNER_GRADER_STAGING_DIRS_FILE` upon creation and its container name
+  to `MAGPIE_INNER_GRADER_CONTAINERS_FILE` before launch, and awaits confirmed
   `docker rm -f` plus `docker inspect` absence on timeout, `SIGTERM`/`SIGINT`,
   or outer `smevals` cancellation (degrading to `incomplete`/`grader_failed` or
-  rejecting if removal cannot be confirmed). Detached local child-spawning
+  rejecting if container removal or post-container host staging directory
+  removal cannot be confirmed). Registered native `smevals` teardown callbacks
+  preserve cleanup rejections and campaign inner slot teardown settles Compose
+  and native ownership independently so failed native cleanup retains durable
+  ownership and the machine lock even when Compose cleanup succeeds. Detached local child-spawning
   helpers across `inner`, `calibration`, `launchProbe`, and `innerGrade` tests
   reap their POSIX process group (`-pid`) via
   `scripts/magpie-eval/shared/processGroup.ts` using referenced poll timers, a

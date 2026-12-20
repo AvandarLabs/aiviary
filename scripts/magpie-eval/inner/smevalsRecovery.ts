@@ -37,6 +37,26 @@ async function _canRecoverMissingGrade(canonicalRun: string): Promise<boolean> {
   return hasRunYaml && hasSnapshot;
 }
 
+/** Builds the sterile environment map for native `smevals grade` recovery. */
+function _buildGradeRecoveryToolEnv(
+  options: Readonly<RecoverMissingGradeOptions>,
+  emptyHome: string,
+  tooling: Readonly<{ dockerHost?: string; uvPythonInstallDir?: string }>,
+): Record<string, string> {
+  return buildSmevalsToolEnv({
+    emptyHome,
+    uvCacheDir: options.uvCacheDir ?? join(emptyHome, "uv-cache"),
+    uvPythonInstallDir: tooling.uvPythonInstallDir,
+    uvToolDir: options.uvToolDir,
+    path: options.toolPath,
+    dockerHost: tooling.dockerHost,
+    graderImageDigest: options.graderImageDigest,
+    graderContainersFile: join(emptyHome, "grader-containers.txt"),
+    graderStagingDirsFile: join(emptyHome, "grader-staging-dirs.txt"),
+    stagedNode: options.stagedNode,
+  });
+}
+
 /**
  * Recovers a missing grade from intact private inputs using native
  * `uvx --offline smevals@0.2.0 grade` (never `--regrade`, never overwrites
@@ -55,32 +75,25 @@ export async function recoverMissingInnerGrade(
   if (!(await _canRecoverMissingGrade(canonicalRun))) {
     return false;
   }
-  const { dockerHost, uvPythonInstallDir } =
-    await getInnerToolingPaths(options);
+  const tooling = await getInnerToolingPaths(options);
   const emptyHome = await realpath(
     await mkdtemp(join(tmpdir(), "magpie-smevals-home-")),
   );
   try {
-    const runner = options.runProcess ?? spawnNativeProcess;
-    await runner({
-      command: "uvx",
-      argv: buildSmevalsGradeArgv({
-        evalDir: options.evalDir,
-        runsDir: options.runsDir,
-      }),
-      cwd: options.evalDir,
-      env: buildSmevalsToolEnv({
-        emptyHome,
-        uvCacheDir: options.uvCacheDir ?? join(emptyHome, "uv-cache"),
-        uvPythonInstallDir,
-        uvToolDir: options.uvToolDir,
-        path: options.toolPath,
-        dockerHost,
-        graderImageDigest: options.graderImageDigest,
-        graderContainersFile: join(emptyHome, "grader-containers.txt"),
-        stagedNode: options.stagedNode,
-      }),
-      signal: options.signal,
+    await runTrackedNativeProcess({
+      runner: options.runProcess ?? spawnNativeProcess,
+      abortLabel: "Inner smevals grade recovery",
+      onTeardownRegistered: options.onTeardownRegistered,
+      invocation: {
+        command: "uvx",
+        argv: buildSmevalsGradeArgv({
+          evalDir: options.evalDir,
+          runsDir: options.runsDir,
+        }),
+        cwd: options.evalDir,
+        env: _buildGradeRecoveryToolEnv(options, emptyHome, tooling),
+        signal: options.signal,
+      },
     });
     return true;
   } finally {

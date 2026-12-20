@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { GRADE_SCHEMA } from "../../evidence/schemas.ts";
 import { loadFixture } from "../../fixtures/fixtures.ts";
@@ -17,6 +17,7 @@ import { spawnNativeProcess } from "../../inner/smevalsCli.ts";
 import { getErrorCode } from "../../shared/fsNoFollow.ts";
 import { runInOfflineDockerGrader } from "../dockerGrader.ts";
 import {
+  appendBoundedStreamChunk,
   DEFAULT_GRADING_CEILING_MS,
   formatCheckerResult,
   gradeFixture,
@@ -250,6 +251,77 @@ describe("innerGrade fault classification", () => {
       expect(result.outputTruncated).toBe(true);
       expect(Buffer.byteLength(result.tapOutput, "utf8")).toBeLessThanOrEqual(
         256,
+      );
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves UTF-8 character boundaries without exceeding the byte cap (R4)", async () => {
+    const single = { text: "", bytes: 0, truncated: false };
+    appendBoundedStreamChunk(single, Buffer.from("A€", "utf8"), 3);
+    expect(single.text).toBe("A");
+    expect(single.bytes).toBe(1);
+    expect(Buffer.byteLength(single.text, "utf8")).toBeLessThanOrEqual(3);
+    expect(single.truncated).toBe(true);
+    // Subsequent chunks after truncation must not append past the dropped character.
+    appendBoundedStreamChunk(single, Buffer.from("B", "utf8"), 3);
+    expect(single.text).toBe("A");
+    expect(single.bytes).toBe(1);
+
+    const splitFits = { text: "", bytes: 0, truncated: false };
+    appendBoundedStreamChunk(splitFits, Buffer.from([0x41, 0xe2]), 4);
+    appendBoundedStreamChunk(splitFits, Buffer.from([0x82, 0xac]), 4);
+    expect(splitFits.text).toBe("A€");
+    expect(splitFits.bytes).toBe(4);
+    expect(splitFits.truncated).toBe(false);
+
+    const splitOver = { text: "", bytes: 0, truncated: false };
+    appendBoundedStreamChunk(splitOver, Buffer.from([0x41, 0xe2]), 3);
+    appendBoundedStreamChunk(splitOver, Buffer.from([0x82, 0xac]), 3);
+    expect(splitOver.text).toBe("A");
+    expect(Buffer.byteLength(splitOver.text, "utf8")).toBeLessThanOrEqual(3);
+    expect(splitOver.truncated).toBe(true);
+
+    const emojiOver = { text: "", bytes: 0, truncated: false };
+    appendBoundedStreamChunk(emojiOver, Buffer.from("A😀", "utf8"), 4);
+    expect(emojiOver.text).toBe("A");
+    expect(Buffer.byteLength(emojiOver.text, "utf8")).toBeLessThanOrEqual(4);
+    expect(emojiOver.truncated).toBe(true);
+
+    const invalidUtf8 = { text: "", bytes: 0, truncated: false };
+    appendBoundedStreamChunk(invalidUtf8, Buffer.from([0xff, 0xff]), 3);
+    expect(Buffer.byteLength(invalidUtf8.text, "utf8")).toBeLessThanOrEqual(3);
+    expect(invalidUtf8.truncated).toBe(true);
+
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "inner-grade-utf8-cap-")),
+    );
+    try {
+      const id = "csv-quoted-fields" as const;
+      const fixture = await loadFixture(id, REPO_ROOT);
+      const utf8Submission = Buffer.from(
+        [
+          "export function parseRecord(line) {",
+          '  process.stdout.write("A\\u20AC");',
+          '  return line.split(",");',
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const runner = createTestContainerRunner({ maxOutputBytes: 3 });
+      const result = await runner({
+        fixture,
+        runDir: tempRoot,
+        submissionBytes: utf8Submission,
+        submissionMode: 0o644,
+        timeoutMs: 10_000,
+        nodePathInContainer: process.execPath,
+      });
+      expect(result.outputTruncated).toBe(true);
+      expect(Buffer.byteLength(result.tapOutput, "utf8")).toBeLessThanOrEqual(
+        3,
       );
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
@@ -512,4 +584,154 @@ describe("innerGrade fault classification", () => {
       await rm(tempRoot, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it("removes and verifies host grading staging directory after outer SIGKILL past TERM grace (N1)", async () => {
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "inner-grade-n1-staging-")),
+    );
+    const fakeBinDir = join(tempRoot, "bin");
+    const dockerStateDir = join(tempRoot, "docker-state");
+    const fakeDockerPath = join(fakeBinDir, "docker");
+    await mkdir(fakeBinDir, { mode: 0o700 });
+    await mkdir(dockerStateDir, { mode: 0o700 });
+    await writeFile(
+      fakeDockerPath,
+      [
+        `#!${process.execPath}`,
+        'const { existsSync, mkdirSync, unlinkSync, writeFileSync } = require("node:fs");',
+        'const { join } = require("node:path");',
+        `const stateDir = ${JSON.stringify(dockerStateDir)};`,
+        "mkdirSync(stateDir, { recursive: true });",
+        "const args = process.argv.slice(2);",
+        'if (args[0] === "run") {',
+        '  const nameIdx = args.indexOf("--name");',
+        '  const name = nameIdx >= 0 ? args[nameIdx + 1] : "unnamed";',
+        '  const workMount = args.find((arg) => arg.endsWith(":/work:ro")) || "";',
+        '  const workDirHost = workMount.slice(0, -":/work:ro".length);',
+        "  const marker = join(stateDir, `${name}.running`);",
+        "  writeFileSync(marker, JSON.stringify({ pid: process.pid, name }));",
+        '  writeFileSync(join(stateDir, "last-run.json"), JSON.stringify({ pid: process.pid, name, workDirHost }));',
+        '  process.stderr.write("__MAGPIE_GRADER_READY__\\n");',
+        "  setInterval(() => {",
+        "    if (!existsSync(marker)) { process.exit(137); }",
+        "  }, 20);",
+        '} else if (args[0] === "rm") {',
+        "  const name = args[args.length - 1];",
+        "  const delayMs = Number(process.env.FAKE_DOCKER_RM_DELAY_MS || 0);",
+        "  setTimeout(() => {",
+        "    const marker = join(stateDir, `${name}.running`);",
+        "    if (existsSync(marker)) { unlinkSync(marker); }",
+        "    process.exit(0);",
+        "  }, delayMs);",
+        '} else if (args[0] === "inspect") {',
+        "  const name = args[args.length - 1];",
+        "  const marker = join(stateDir, `${name}.running`);",
+        "  if (existsSync(marker)) {",
+        '    process.stdout.write("true\\n");',
+        "    process.exit(0);",
+        "  }",
+        "  process.stderr.write(`Error: No such object: ${name}\\n`);",
+        "  process.exit(1);",
+        "} else {",
+        "  process.exit(1);",
+        "}",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    await chmod(fakeDockerPath, 0o755);
+
+    const id = "csv-quoted-fields" as const;
+    const runDir = join(tempRoot, "run");
+    const containerDir = join(tempRoot, "ctr");
+    await mkdir(runDir, { mode: 0o700 });
+    await stageMutableTree(id, containerDir);
+    await snapshotFixture({
+      id,
+      containerId: "ctr",
+      runDir,
+      driver: createDirSnapshotDriver(new Map([["ctr", containerDir]])),
+      repoRoot: REPO_ROOT,
+    });
+    const fakeImage = `node@sha256:${"b".repeat(64)}`;
+    const containersFile = join(tempRoot, "grader-containers.txt");
+    const stagingDirsFile = join(tempRoot, "grader-staging-dirs.txt");
+    let observedStageRoot: string | undefined;
+    try {
+      const abortController = new AbortController();
+      const checkerPromise = spawnNativeProcess({
+        command: process.execPath,
+        argv: [CHECKER_PATH],
+        cwd: tempRoot,
+        env: {
+          PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+          FAKE_DOCKER_RM_DELAY_MS: "2600",
+          SMEVALS_RUN_DIR: runDir,
+          SMEVALS_TASK: id,
+          SMEVALS_TASK_FIXTURE: id,
+          MAGPIE_INNER_GRADER_IMAGE: fakeImage,
+          MAGPIE_INNER_GRADER_CONTAINERS_FILE: containersFile,
+          MAGPIE_INNER_GRADER_STAGING_DIRS_FILE: stagingDirsFile,
+        },
+        signal: abortController.signal,
+      });
+      let runInfo:
+        | { pid: number; name: string; workDirHost: string }
+        | undefined;
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        try {
+          runInfo = JSON.parse(
+            await readFile(join(dockerStateDir, "last-run.json"), "utf8"),
+          ) as { pid: number; name: string; workDirHost: string };
+          break;
+        } catch {
+          await new Promise((resolveWait) => {
+            setTimeout(resolveWait, 25);
+          });
+        }
+      }
+      expect(runInfo).toBeDefined();
+      observedStageRoot = dirname(runInfo!.workDirHost);
+      // Confirm host staging directory and hidden test exist before outer abort.
+      expect(
+        (
+          await lstat(join(runInfo!.workDirHost, "test", "hidden.test.mjs"))
+        ).isFile(),
+      ).toBe(true);
+
+      // Abort triggers TERM, fake docker rm takes 2.6s (> 2s grace) -> KILL skips checker finally.
+      abortController.abort();
+      await checkerPromise;
+
+      expect(_isPidAlive(runInfo!.pid)).toBe(false);
+      await expect(
+        lstat(join(dockerStateDir, `${runInfo!.name}.running`)),
+      ).rejects.toThrow();
+      await expect(
+        lstat(join(runInfo!.workDirHost, "test", "hidden.test.mjs")),
+      ).rejects.toThrow();
+      await expect(lstat(observedStageRoot)).rejects.toThrow();
+
+      // Reject when a recorded staging directory cannot be verified/removed.
+      const invalidStagingFile = join(tempRoot, "bad-staging-dirs.txt");
+      const externalDir = join(tempRoot, "not-a-grader-stage");
+      await mkdir(externalDir, { mode: 0o700 });
+      await writeFile(invalidStagingFile, `${externalDir}\n`, { mode: 0o600 });
+      await expect(
+        spawnNativeProcess({
+          command: process.execPath,
+          argv: ["-e", "process.exit(0);"],
+          cwd: tempRoot,
+          env: {
+            PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+            MAGPIE_INNER_GRADER_STAGING_DIRS_FILE: invalidStagingFile,
+          },
+        }),
+      ).rejects.toThrow(/staging directory/i);
+    } finally {
+      if (observedStageRoot !== undefined) {
+        await rm(observedStageRoot, { recursive: true, force: true });
+      }
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  }, 25_000);
 });

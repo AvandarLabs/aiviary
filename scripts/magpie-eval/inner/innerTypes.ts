@@ -44,6 +44,10 @@ export const GRADER_IMAGE_ENV = "MAGPIE_INNER_GRADER_IMAGE" as const;
 export const GRADER_CONTAINERS_FILE_ENV =
   "MAGPIE_INNER_GRADER_CONTAINERS_FILE" as const;
 
+/** Environment variable holding the outer-owned grader staging dirs file. */
+export const GRADER_STAGING_DIRS_FILE_ENV =
+  "MAGPIE_INNER_GRADER_STAGING_DIRS_FILE" as const;
+
 /** Environment variable holding the staged Node binary directory. */
 export const STAGED_NODE_ENV = "MAGPIE_STAGED_NODE" as const;
 
@@ -105,6 +109,7 @@ export type BuildSmevalsToolEnvOptions = {
   runsDir?: string;
   graderImageDigest?: string;
   graderContainersFile?: string;
+  graderStagingDirsFile?: string;
   stagedNode?: string;
 };
 
@@ -147,7 +152,9 @@ export type RunInnerOptions = {
   ) => Promise<RunSlotResult>;
   runProcess?: NativeProcessRunner;
   signal?: AbortSignal;
-  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
+  onTeardownRegistered?: (
+    teardown: () => Promise<void>,
+  ) => void | Promise<void>;
   autoRecoverMissingGrade?: boolean;
 };
 
@@ -164,6 +171,9 @@ export type RecoverMissingGradeOptions = {
   graderImageDigest?: string;
   stagedNode?: string;
   signal?: AbortSignal;
+  onTeardownRegistered?: (
+    teardown: () => Promise<void>,
+  ) => void | Promise<void>;
   runProcess?: NativeProcessRunner;
 };
 
@@ -177,7 +187,9 @@ export type RunNativeSmevalsReportOptions = {
   toolPath?: string;
   dockerHost?: string;
   signal?: AbortSignal;
-  onTeardownRegistered?: (teardown: () => Promise<void>) => void;
+  onTeardownRegistered?: (
+    teardown: () => Promise<void>,
+  ) => void | Promise<void>;
   runProcess?: NativeProcessRunner;
 };
 

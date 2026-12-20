@@ -9,6 +9,7 @@ import {
   CHECKER_ENV_SCHEMA,
   DEFAULT_GRADING_CEILING_MS,
   GRADER_CONTAINERS_FILE_ENV,
+  GRADER_STAGING_DIRS_FILE_ENV,
 } from "./innerGradeTypes.ts";
 import type {
   CheckerExecutionResult,
@@ -106,6 +107,7 @@ export async function gradeFixture(
     nodePathInContainer: options.nodePathInContainer ?? EVAL_NODE_PATH,
     nodeBinDirHost: validatedNodeBinDir,
     containersFile: options.containersFile,
+    stagingDirsFile: options.stagingDirsFile,
     signal: options.signal,
   });
   return classifyContainerResult({
@@ -194,6 +196,8 @@ export async function runInnerChecker(
     nodeBinDirHost: options.nodeBinDirHost ?? options.env.MAGPIE_STAGED_NODE,
     containersFile:
       options.containersFile ?? options.env[GRADER_CONTAINERS_FILE_ENV],
+    stagingDirsFile:
+      options.stagingDirsFile ?? options.env[GRADER_STAGING_DIRS_FILE_ENV],
   });
   if (
     !parsedEnv.success ||
@@ -211,6 +215,7 @@ export async function runInnerChecker(
       imageDigest: parsedEnv.data.imageDigest,
       nodeBinDirHost: parsedEnv.data.nodeBinDirHost,
       containersFile: parsedEnv.data.containersFile,
+      stagingDirsFile: parsedEnv.data.stagingDirsFile,
       signal: options.signal,
       repoRoot: options.repoRoot,
     });

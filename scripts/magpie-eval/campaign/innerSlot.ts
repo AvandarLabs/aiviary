@@ -6,7 +6,6 @@ import { createBoundaryFaultError } from "../supervisor/cgroup.ts";
 import {
   buildPairMarkersFromState,
   memoizeTeardown,
-  releaseTeardownUnregisters,
   setInFlightPhase,
 } from "./campaignState.ts";
 import type {
@@ -227,39 +226,199 @@ async function _provisionTrackedInnerStack(
   };
 }
 
-/** Runs inner Compose teardown, removing ownership only after confirmation. */
+type RegisteredInnerTeardown = {
+  teardown: ActiveSlotTeardown;
+  unregister: () => void;
+};
+
+/** Records active inner native process ownership in `ownershipRecords`. */
+function _recordActiveInnerNativeOwnership(options: {
+  state: ExecutionState;
+  nativeOwnerId: string;
+  context: Readonly<InnerSlotExecContext>;
+  scratchName: string;
+}): void {
+  options.state.ownershipRecords.set(options.nativeOwnerId, {
+    id: options.nativeOwnerId,
+    kind: "native_process",
+    pairId: options.context.slot.pairId,
+    arm: options.context.slot.arm,
+    attemptGroup: options.context.attemptGroup,
+    actualOrder: options.context.actualOrder,
+    status: "active",
+    scratchName: options.scratchName,
+    teardownUncertain: true,
+  });
+}
+
+/** Marks an inner native process ownership record failed and halts. */
+async function _markInnerNativeOwnershipFailed(options: {
+  state: ExecutionState;
+  nativeOwnerId: string;
+  context: Readonly<InnerSlotExecContext>;
+  scratchName: string;
+}): Promise<void> {
+  const { state, nativeOwnerId, context, scratchName } = options;
+  state.teardownFailed = true;
+  state.halted = true;
+  const existing = state.ownershipRecords.get(nativeOwnerId);
+  state.ownershipRecords.set(nativeOwnerId, {
+    id: nativeOwnerId,
+    kind: "native_process",
+    pairId: context.slot.pairId,
+    arm: context.slot.arm,
+    attemptGroup: context.attemptGroup,
+    actualOrder: context.actualOrder,
+    status: "cleanup_failed",
+    faultCode: "stop_unconfirmed",
+    scratchName: existing?.scratchName ?? scratchName,
+    teardownUncertain: true,
+  });
+  await writePairMarkersAtomic(
+    state.runtimeDir,
+    buildPairMarkersFromState(state),
+  ).catch(() => {});
+}
+
+/** Confirms inner native/relay teardowns independently before unregistering. */
+async function _settleInnerNativeTeardowns(options: {
+  state: ExecutionState;
+  context: Readonly<InnerSlotExecContext>;
+  nativeOwnerId: string;
+  scratchName: string;
+  innerTeardowns: readonly RegisteredInnerTeardown[];
+}): Promise<boolean> {
+  const settled = await Promise.allSettled(
+    options.innerTeardowns.map(async (entry) => {
+      await entry.teardown();
+      entry.unregister();
+    }),
+  );
+  const failed = settled.some((entry) => {
+    return entry.status === "rejected";
+  });
+  if (failed) {
+    await _markInnerNativeOwnershipFailed(options);
+    return false;
+  }
+  if (options.state.ownershipRecords.delete(options.nativeOwnerId)) {
+    await writePairMarkersAtomic(
+      options.state.runtimeDir,
+      buildPairMarkersFromState(options.state),
+    ).catch(() => {});
+  }
+  return true;
+}
+
+/** Confirms Compose and inner teardowns independently, keeping failed ones. */
 async function _finalizeTrackedInnerStack(options: {
   state: ExecutionState;
+  context: Readonly<InnerSlotExecContext>;
   tracked: Readonly<TrackedInnerStack>;
-  innerUnregisters: ReadonlyArray<() => void>;
+  nativeOwnerId: string;
+  scratchName: string;
+  innerTeardowns: readonly RegisteredInnerTeardown[];
   hasPrimaryError: boolean;
   primaryError: unknown;
 }): Promise<void> {
-  const { state, tracked, innerUnregisters, hasPrimaryError, primaryError } =
-    options;
+  const { state, tracked, hasPrimaryError, primaryError } = options;
+  let composeFailed = false;
   try {
     await tracked.cleanupOnce();
     tracked.unregisterStack();
-    releaseTeardownUnregisters(innerUnregisters);
     state.ownershipRecords.delete(tracked.composeOwnerId);
     await writePairMarkersAtomic(
       state.runtimeDir,
       buildPairMarkersFromState(state),
     ).catch(() => {});
   } catch {
+    composeFailed = true;
     await _markComposeOwnershipFailed(state, tracked.composeOwnerId);
-    if (hasPrimaryError) {
-      throw primaryError;
-    }
-    throw createBoundaryFaultError({
-      faultCode: "stop_unconfirmed",
-      resourceId: "inner-compose:down",
-      retryHint:
-        "Confirm Compose container teardown and clear the machine lock before retrying.",
-    });
   }
+  const innerConfirmed = await _settleInnerNativeTeardowns({
+    state,
+    context: options.context,
+    nativeOwnerId: options.nativeOwnerId,
+    scratchName: options.scratchName,
+    innerTeardowns: options.innerTeardowns,
+  });
   if (hasPrimaryError) {
     throw primaryError;
+  }
+  if (composeFailed || !innerConfirmed) {
+    throw createBoundaryFaultError({
+      faultCode: "stop_unconfirmed",
+      resourceId: composeFailed ? "inner-compose:down" : "inner-native:cleanup",
+      retryHint:
+        "Confirm inner container and native cleanup and clear the machine lock before retrying.",
+    });
+  }
+}
+
+/** Creates native + relay teardown registration callbacks for an inner slot. */
+function _createInnerTeardownRegistrars(options: {
+  state: ExecutionState;
+  context: Readonly<InnerSlotExecContext>;
+  nativeOwnerId: string;
+  scratchName: string;
+  innerTeardowns: RegisteredInnerTeardown[];
+}): {
+  onNativeTeardown: (teardown: ActiveSlotTeardown) => Promise<void>;
+  onRelayTeardown: (teardown: ActiveSlotTeardown) => void;
+} {
+  const { state, context, nativeOwnerId, scratchName, innerTeardowns } =
+    options;
+  const onRelayTeardown = (teardown: ActiveSlotTeardown): void => {
+    const memoized = memoizeTeardown(teardown);
+    innerTeardowns.push({
+      teardown: memoized,
+      unregister: context.registerTeardown(memoized),
+    });
+  };
+  const onNativeTeardown = async (
+    teardown: ActiveSlotTeardown,
+  ): Promise<void> => {
+    onRelayTeardown(teardown);
+    if (state.ownershipRecords.has(nativeOwnerId)) {
+      return;
+    }
+    _recordActiveInnerNativeOwnership({
+      state,
+      nativeOwnerId,
+      context,
+      scratchName,
+    });
+    await writePairMarkersAtomic(
+      state.runtimeDir,
+      buildPairMarkersFromState(state),
+    );
+  };
+  return { onNativeTeardown, onRelayTeardown };
+}
+
+/** Invokes `runInner` and captures any primary rejection without throwing. */
+async function _invokeInnerCapturingPrimary(options: {
+  context: Readonly<InnerSlotExecContext>;
+  execOptions: Readonly<ExecutePairsOptions>;
+  provisioned: Readonly<ProvisionedInnerContainer>;
+  onNativeTeardown: (teardown: ActiveSlotTeardown) => Promise<void>;
+  onRelayTeardown: (teardown: ActiveSlotTeardown) => void;
+}): Promise<{
+  result?: Attempt;
+  hasPrimaryError: boolean;
+  primaryError?: unknown;
+}> {
+  const invokeInner = options.execOptions.invokeRunInner ?? runInner;
+  const runOpts = buildDefaultRunInnerOptions(
+    options.context,
+    options.provisioned,
+    options.onNativeTeardown,
+    options.onRelayTeardown,
+  );
+  try {
+    return { result: await invokeInner(runOpts), hasPrimaryError: false };
+  } catch (error: unknown) {
+    return { hasPrimaryError: true, primaryError: error };
   }
 }
 
@@ -270,38 +429,41 @@ async function _runProvisionedInnerAttempt(
   execOptions: Readonly<ExecutePairsOptions>,
   workRoot: string,
 ): Promise<Attempt> {
-  const invokeInner = execOptions.invokeRunInner ?? runInner;
   const tracked = await _provisionTrackedInnerStack(
     state,
     context,
     execOptions,
     workRoot,
   );
-  const innerUnregisters: Array<() => void> = [];
-  let primaryError: unknown;
-  let hasPrimaryError = false;
-  let result: Attempt | undefined;
+  const scratchName = basename(dirname(context.containerWorkRoot));
+  const nativeOwnerId = `inner-native-g${context.attemptGroup}-o${context.actualOrder}`;
+  const innerTeardowns: RegisteredInnerTeardown[] = [];
+  const registrars = _createInnerTeardownRegistrars({
+    state,
+    context,
+    nativeOwnerId,
+    scratchName,
+    innerTeardowns,
+  });
   setInFlightPhase(state, "dispatching");
-  try {
-    result = await invokeInner(
-      buildDefaultRunInnerOptions(context, tracked.provisioned, (teardown) => {
-        innerUnregisters.push(
-          context.registerTeardown(memoizeTeardown(teardown)),
-        );
-      }),
-    );
-  } catch (error: unknown) {
-    primaryError = error;
-    hasPrimaryError = true;
-  }
+  const outcome = await _invokeInnerCapturingPrimary({
+    context,
+    execOptions,
+    provisioned: tracked.provisioned,
+    onNativeTeardown: registrars.onNativeTeardown,
+    onRelayTeardown: registrars.onRelayTeardown,
+  });
   await _finalizeTrackedInnerStack({
     state,
+    context,
     tracked,
-    innerUnregisters,
-    hasPrimaryError,
-    primaryError,
+    nativeOwnerId,
+    scratchName,
+    innerTeardowns,
+    hasPrimaryError: outcome.hasPrimaryError,
+    primaryError: outcome.primaryError,
   });
-  return result!;
+  return outcome.result!;
 }
 
 /** Default inner slot executor: provisions stack, retries `EADDRINUSE`. */
