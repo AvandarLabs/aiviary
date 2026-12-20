@@ -116,6 +116,28 @@ type ProviderForwardOptions = {
   providerCalls: RecordedProviderCall[];
 };
 
+type BuildRecordedCallOptions = {
+  input: Parameters<typeof fetch>[0];
+  rawUrl: string;
+  effectiveInit: RequestInit & { dispatcher?: unknown };
+  bodyText: string;
+};
+
+type StartHttpServerOptions = {
+  onRequest: (request: IncomingMessage, response: ServerResponse) => void;
+  onConnect?: (
+    request: IncomingMessage,
+    clientSocket: Socket,
+    head: Buffer,
+  ) => void;
+};
+
+type WriteSseOptions = {
+  response: ServerResponse;
+  content?: string;
+  promptTokens?: number;
+};
+
 const cleanupTasks: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -204,16 +226,11 @@ function _driftFailureReadiness(): ReadinessResult {
 
 /** Creates and starts an HTTP server on an ephemeral loopback port. */
 async function _startHttpServer(
-  onRequest: (request: IncomingMessage, response: ServerResponse) => void,
-  onConnect?: (
-    request: IncomingMessage,
-    clientSocket: Socket,
-    head: Buffer,
-  ) => void,
+  options: Readonly<StartHttpServerOptions>,
 ): Promise<StartedServer> {
-  const server = createServer(onRequest);
-  if (onConnect !== undefined) {
-    server.on("connect", onConnect);
+  const server = createServer(options.onRequest);
+  if (options.onConnect !== undefined) {
+    server.on("connect", options.onConnect);
   }
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", () => {
@@ -282,20 +299,17 @@ function _buildSseBody(
   return `data: ${deltaChunk}\n\ndata: ${usageChunk}\n\ndata: [DONE]\n\n`;
 }
 
-/** Writes an SSE 200 OK response to `response`. */
-function _writeSseResponse(
-  response: ServerResponse,
-  options: Readonly<{ content?: string; promptTokens?: number }> = {},
-): void {
+/** Writes an SSE 200 OK response to `options.response`. */
+function _writeSseResponse(options: Readonly<WriteSseOptions>): void {
   const body = _buildSseBody({
     content: options.content ?? "OK",
     promptTokens: options.promptTokens ?? 42,
   });
-  response.writeHead(200, {
+  options.response.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
     "cache-control": "no-cache",
   });
-  response.end(body);
+  options.response.end(body);
 }
 
 /** Builds a valid serialized chat completions JSON payload for tests. */
@@ -318,17 +332,21 @@ function _startRecordingServer(
     getResponder: () => ProviderResponder;
   }>,
 ): Promise<StartedServer> {
-  return _startHttpServer((request, response) => {
-    void _readIncomingBody(request).then(async (bodyText) => {
-      const hit: RecordedHttpHit = {
-        method: request.method ?? "GET",
-        url: request.url ?? "/",
-        headers: request.headers,
-        bodyText,
-      };
-      options.hits.push(hit);
-      await options.getResponder()(hit, response);
-    });
+  return _startHttpServer({
+    onRequest: (request, response) => {
+      void _readIncomingBody(request)
+        .then(async (bodyText) => {
+          const hit: RecordedHttpHit = {
+            method: request.method ?? "GET",
+            url: request.url ?? "/",
+            headers: request.headers,
+            bodyText,
+          };
+          options.hits.push(hit);
+          await options.getResponder()(hit, response);
+        })
+        .catch(() => {});
+    },
   });
 }
 
@@ -336,20 +354,22 @@ function _startRecordingServer(
 function _startProxyServer(
   proxyRequests: RecordedHttpHit[],
 ): Promise<StartedServer> {
-  return _startHttpServer(
-    (request, response) => {
-      void _readIncomingBody(request).then((bodyText) => {
-        proxyRequests.push({
-          method: request.method ?? "GET",
-          url: request.url ?? "/",
-          headers: request.headers,
-          bodyText,
-        });
-        response.writeHead(200, { "content-type": "text/plain" });
-        response.end("PROXY_HTTP_HIT");
-      });
+  return _startHttpServer({
+    onRequest: (request, response) => {
+      void _readIncomingBody(request)
+        .then((bodyText) => {
+          proxyRequests.push({
+            method: request.method ?? "GET",
+            url: request.url ?? "/",
+            headers: request.headers,
+            bodyText,
+          });
+          response.writeHead(200, { "content-type": "text/plain" });
+          response.end("PROXY_HTTP_HIT");
+        })
+        .catch(() => {});
     },
-    (request, clientSocket) => {
+    onConnect: (request, clientSocket) => {
       proxyRequests.push({
         method: request.method ?? "CONNECT",
         url: request.url ?? "",
@@ -359,7 +379,7 @@ function _startProxyServer(
       clientSocket.write("HTTP/1.1 502 Proxy Intercepted\r\n\r\n");
       clientSocket.end();
     },
-  );
+  });
 }
 
 /** Builds the default SSE and JSON responders for `_createTestHarness`. */
@@ -370,7 +390,7 @@ function _createDefaultResponders(): {
   setUnrelated: (responder: ProviderResponder) => void;
 } {
   let providerResponder: ProviderResponder = (_hit, response) => {
-    _writeSseResponse(response);
+    _writeSseResponse({ response });
   };
   let unrelatedResponder: ProviderResponder = (hit, response) => {
     response.writeHead(200, { "content-type": "application/json" });
@@ -583,12 +603,7 @@ async function _extractCapturedBody(
 
 /** Builds a recorded call snapshot from an intercepted test fetch. */
 function _buildRecordedProviderCall(
-  options: Readonly<{
-    input: Parameters<typeof fetch>[0];
-    rawUrl: string;
-    effectiveInit: RequestInit & { dispatcher?: unknown };
-    bodyText: string;
-  }>,
+  options: Readonly<BuildRecordedCallOptions>,
 ): RecordedProviderCall {
   const { input, rawUrl, effectiveInit, bodyText } = options;
   const isRequest = input instanceof Request;
@@ -1569,7 +1584,7 @@ describe("installChatTransport", () => {
         response.end('{"error":"retry"}');
         return;
       }
-      _writeSseResponse(response, { content: "Recovered", promptTokens: 20 });
+      _writeSseResponse({ response, content: "Recovered", promptTokens: 20 });
     });
     const aux503 = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
       method: "POST",
@@ -1577,6 +1592,7 @@ describe("installChatTransport", () => {
       body: compactionBody,
     });
     expect(aux503.status).toBe(503);
+    expect(session.getSnapshot().isGenerating).toBe(false);
     await aux503.text();
     expect(session.getSnapshot().isGenerating).toBe(false);
     const auxRecovered = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
@@ -1589,7 +1605,7 @@ describe("installChatTransport", () => {
 
     // Next prepared normal turn starts with a fresh estimate.
     harness.setProviderResponder((_hit, response) => {
-      _writeSseResponse(response, { content: "Fresh", promptTokens: 20 });
+      _writeSseResponse({ response, content: "Fresh", promptTokens: 20 });
     });
     const nextPayload = _buildChatPayload({
       messages: [{ role: "user", content: "Fresh turn after compaction." }],
@@ -1683,12 +1699,14 @@ describe("installChatTransport", () => {
       response.write(
         'data: {"choices":[{"delta":{"content":"literal data: [DONE]"}}]}\n\n',
       );
-      void literalDoneDelivered.then(() => {
-        response.write("data: [DO");
-        setTimeout(() => {
-          response.write("NE]\n\n");
-        }, 5);
-      });
+      void literalDoneDelivered
+        .then(() => {
+          response.write("data: [DO");
+          setTimeout(() => {
+            response.write("NE]\n\n");
+          }, 5);
+        })
+        .catch(() => {});
     });
 
     const completesBefore = getCompleteCalls();
@@ -1713,11 +1731,11 @@ describe("installChatTransport", () => {
     releaseContentWithLiteralDone();
     let seenText = "";
     const readUntilDone = async (): Promise<void> => {
-      const next = await reader.read();
-      if (next.done) {
+      const nextChunk = await reader.read();
+      if (nextChunk.done) {
         return;
       }
-      seenText += decoder.decode(next.value, { stream: true });
+      seenText += decoder.decode(nextChunk.value, { stream: true });
       if (seenText.includes("data: [DONE]\n\n")) {
         await reader.cancel("openai-done-sentinel");
         return;
@@ -1734,7 +1752,7 @@ describe("installChatTransport", () => {
 
     // Post-check failure at [DONE] must reject BEFORE delivering [DONE].
     harness.setProviderResponder((_hit, response) => {
-      _writeSseResponse(response, { content: "Drifted summary" });
+      _writeSseResponse({ response, content: "Drifted summary" });
     });
     setCheckHandler((request) => {
       return request.phase === "complete"
@@ -1999,6 +2017,516 @@ describe("installChatTransport", () => {
     expect(readerCancelled).toBe(true);
     expect(session.getSnapshot().isGenerating).toBe(false);
     expect(session.getFailure()).toBeUndefined();
+
+    dispose();
+  });
+
+  it("preserves normal-turn and overlapping auxiliary reservations when an auxiliary stream cancels", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: () => {
+        const body = new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    globalThis.fetch = capturingFetch;
+
+    let isPreparedNormalTurn = false;
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+      isPreparedTurn: () => {
+        return isPreparedNormalTurn;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const payload = JSON.stringify(_buildChatPayload());
+
+    // Overlapping auxiliary streams A and B: cancelling B keeps A reserved.
+    const streamA = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+    });
+    const streamB = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+    });
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    await streamB.body?.cancel("cancel-b");
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    await streamA.body?.cancel("cancel-a");
+    expect(session.getSnapshot().isGenerating).toBe(false);
+
+    // Prior auxiliary cancel must NOT wipe out an active normal turn.
+    const priorAux = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+    });
+    isPreparedNormalTurn = true;
+    expect(session.reserveAttempt()).toBe(true);
+    const normalResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+    });
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    await priorAux.body?.cancel("late-aux-cancel");
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    await normalResp.body?.cancel("finish-normal-test");
+    session.cancelAttempt();
+    expect(session.getSnapshot().isGenerating).toBe(false);
+
+    dispose();
+  });
+
+  it("releases unread non-2xx auxiliary responses immediately without poisoning future normal turns", async () => {
+    const harness = await _createTestHarness();
+    let requestIndex = 0;
+    harness.setProviderResponder((_hit, response) => {
+      requestIndex += 1;
+      if (requestIndex === 1) {
+        response.writeHead(503, { "content-type": "application/json" });
+        response.end('{"error":"busy"}');
+        return;
+      }
+      _writeSseResponse({ response, content: "Normal OK" });
+    });
+
+    const { session } = await _createReadySession();
+    const { accounting, getBeginCalls } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    // Auxiliary 503 is intentionally left unread (no .text() or .cancel()).
+    const unread503 = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    expect(unread503.status).toBe(503);
+    expect(session.getSnapshot().isGenerating).toBe(false);
+
+    // Next normal turn on the same transport classifies as normal and aligns.
+    const smallPayload = _buildChatPayload({
+      messages: [{ role: "user", content: "tiny" }],
+    });
+    accounting.begin(smallPayload);
+    expect(session.reserveAttempt()).toBe(true);
+    const largePayload = _buildChatPayload({
+      messages: [{ role: "user", content: "q".repeat(16_000) }],
+    });
+    const expectedEstimate = estimateInput(largePayload);
+    const beginsBeforeNormal = getBeginCalls();
+    const normalResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(largePayload),
+    });
+    await normalResp.text();
+    expect(getBeginCalls()).toBe(beginsBeforeNormal + 1);
+    accounting.observe({ usage: { prompt_tokens: expectedEstimate } });
+    expect(
+      accounting.finish({
+        input: expectedEstimate,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }).estimate,
+    ).toBe(expectedEstimate);
+
+    await unread503.body?.cancel();
+    dispose();
+  });
+
+  it("handles post-[DONE] aborts without stalling and guards mid-complete() cancellations", async () => {
+    const harness = await _createTestHarness();
+    const { session, getCompleteCalls, setCheckHandler } =
+      await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    let callCount = 0;
+    const cancelReasons: unknown[] = [];
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: () => {
+        callCount += 1;
+        let sent = false;
+        const body = new ReadableStream<Uint8Array>({
+          pull: (controller) => {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+              return;
+            }
+            // Suspend pull indefinitely like an open keep-alive connection.
+            return new Promise<void>(() => {});
+          },
+          cancel: (reason) => {
+            cancelReasons.push(reason);
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    // Case A: Post-[DONE] suspended keep-alive read must reject on abort.
+    const abortA = new AbortController();
+    const respA = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+      signal: abortA.signal,
+    });
+    const readerA = respA.body!.getReader();
+    const firstRead = await readerA.read();
+    expect(firstRead.done).toBe(false);
+    expect(getCompleteCalls()).toBe(1);
+    const postDoneRead = readerA.read();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    abortA.abort(new Error("abort after done"));
+    const postDoneOutcome = await Promise.race([
+      postDoneRead.then(
+        () => {
+          return "resolved";
+        },
+        (error: unknown) => {
+          return error instanceof Error ? error.message : String(error);
+        },
+      ),
+      new Promise<string>((resolve) => {
+        setTimeout(() => {
+          resolve("STALLED");
+        }, 150);
+      }),
+    ]);
+    expect(postDoneOutcome).toMatch(/abort after done/);
+
+    // Case B: Cancel mid-complete() must not throw TypeError into catch.
+    cancelReasons.length = 0;
+    const completeGate = _createDeferred<ReadinessResult>();
+    setCheckHandler((request) => {
+      return request.phase === "complete"
+        ? completeGate.promise
+        : _healthyReadiness();
+    });
+    const respB = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    const readerB = respB.body!.getReader();
+    const pendingRead = readerB.read();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    await readerB.cancel("cancel-during-complete");
+    completeGate.resolve(_healthyReadiness());
+    const readResult = await pendingRead;
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    expect(readResult.done).toBe(true);
+    expect(cancelReasons).toEqual(["cancel-during-complete"]);
+    expect(callCount).toBe(2);
+    expect(session.getSnapshot().isGenerating).toBe(false);
+
+    dispose();
+  });
+
+  it("handles empty chunks across CRLF and bare SSE data lines without false [DONE] completion", async () => {
+    const harness = await _createTestHarness();
+    const { session, getCompleteCalls } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const encoder = new TextEncoder();
+    const chunks = [
+      encoder.encode("data: [DONE]\r"),
+      new Uint8Array(0),
+      encoder.encode("\ndata: extra\r\n\r\n"),
+      encoder.encode("data: [DONE]\ndata\n\n"),
+      encoder.encode("data: [DONE]\n\n"),
+    ];
+    let chunkIndex = 0;
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: () => {
+        const body = new ReadableStream<Uint8Array>({
+          pull: (controller) => {
+            const nextBytes = chunks[chunkIndex];
+            chunkIndex += 1;
+            if (nextBytes === undefined) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(nextBytes);
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    const response = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    const reader = response.body!.getReader();
+    // First 4 chunks are non-[DONE] events (split CRLF+empty and bare `data`).
+    await reader.read();
+    await reader.read();
+    await reader.read();
+    await reader.read();
+    expect(getCompleteCalls()).toBe(0);
+    // Chunk 5 is the real `data: [DONE]\n\n` sentinel.
+    await reader.read();
+    expect(getCompleteCalls()).toBe(1);
+    await reader.cancel();
+    expect(session.getSnapshot().isGenerating).toBe(false);
+
+    dispose();
+  });
+
+  it("preserves Request.signal with undefined init.signal, enforces fatal UTF-8 on Blob/Request, and skips stale complete()", async () => {
+    const harness = await _createTestHarness();
+    const { session, getCompleteCalls } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    // Passing `{ signal: undefined }` must still inherit `Request.signal`.
+    const requestAbort = new AbortController();
+    requestAbort.abort(new Error("request signal preserved"));
+    const abortedRequest = new Request(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+      signal: requestAbort.signal,
+    });
+    await expect(
+      globalThis.fetch(abortedRequest, { signal: undefined }),
+    ).rejects.toThrow(/request signal preserved/);
+    expect(providerCalls).toHaveLength(0);
+    expect(session.getFailure()).toBeUndefined();
+
+    // Disposing transport while an auxiliary stream is open skips complete().
+    let releaseDone!: () => void;
+    const doneGate = new Promise<void>((resolve) => {
+      releaseDone = resolve;
+    });
+    harness.setProviderResponder((_hit, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write('data: {"choices":[{"delta":{"content":"open"}}]}\n\n');
+      void doneGate
+        .then(() => {
+          response.end("data: [DONE]\n\n");
+        })
+        .catch(() => {});
+    });
+    const openAux = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    const openReader = openAux.body!.getReader();
+    await openReader.read();
+    dispose();
+    const completesBeforeDrain = getCompleteCalls();
+    releaseDone();
+    await expect(openReader.read()).rejects.toThrow(/active/i);
+    expect(getCompleteCalls()).toBe(completesBeforeDrain);
+
+    // Invalid UTF-8 bytes in Blob and Request must fail closed and latch.
+    const invalidJsonBytes = new Uint8Array([
+      ...new TextEncoder().encode(
+        `{"model":"${MAGPIE_MODEL.id}","messages":[{"role":"user","content":"`,
+      ),
+      0xff,
+      0xfe,
+      ...new TextEncoder().encode('"}]}'),
+    ]);
+    const { session: blobSession } = await _createReadySession();
+    const disposeBlob = installChatTransport({
+      session: blobSession,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return blobSession.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: new Blob([invalidJsonBytes], { type: "application/json" }),
+      }),
+    ).rejects.toThrow(/body|payload/i);
+    expect(blobSession.getFailure()?.code).toBe("chat-invalid-payload");
+    disposeBlob();
+
+    const { session: reqSession } = await _createReadySession();
+    const disposeReq = installChatTransport({
+      session: reqSession,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return reqSession.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    await expect(
+      globalThis.fetch(
+        new Request(CHAT_COMPLETIONS_URL, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: invalidJsonBytes,
+        }),
+      ),
+    ).rejects.toThrow(/body|payload/i);
+    expect(reqSession.getFailure()?.code).toBe("chat-invalid-payload");
+    disposeReq();
+  });
+
+  it("does not call session.cancelAttempt() before latching on a thrown redirect error", async () => {
+    const harness = await _createTestHarness();
+    const { session } = await _createReadySession();
+    const { accounting } = _createTrackedAccounting();
+    const dispatcher = _createManagedDispatcher();
+    const { capturingFetch } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+      overrideProviderCall: () => {
+        throw new TypeError("unexpected redirect encountered");
+      },
+    });
+    globalThis.fetch = capturingFetch;
+
+    const events: string[] = [];
+    const trackedSession = {
+      ...session,
+      cancelAttempt: () => {
+        events.push("cancelAttempt");
+        session.cancelAttempt();
+      },
+      fail: (failure: Parameters<ChildSession["fail"]>[0]) => {
+        events.push("fail");
+        return session.fail(failure);
+      },
+    };
+
+    const dispose = installChatTransport({
+      session: trackedSession,
+      accounting,
+      dispatcher,
+      isCurrent: () => {
+        return session.isCurrent();
+      },
+      checkModel: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(_buildChatPayload()),
+      }),
+    ).rejects.toThrow(/redirect/i);
+    expect(events).toEqual(["fail"]);
 
     dispose();
   });

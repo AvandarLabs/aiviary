@@ -543,8 +543,11 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   or assistant `message_end` hooks. Auxiliary provider calls are denied
   immediately during a latch and never mutate normal assistant accounting
   (`accounting.begin()` or `accounting.resetAttempt()`). When healthy,
-  `installChatTransport()` tracks pending and active auxiliary tokens before
-  awaiting `session.beforeAttempt()` and wraps responses in a single-pass
+  `installChatTransport()` tracks pending and reserved auxiliary tokens before
+  awaiting `session.beforeAttempt()` (releasing non-`2xx` responses immediately
+  unwrapped so unread error bodies never leak reservations, and cancelling the
+  session reservation only when auxiliary ownership still holds and the last
+  reserved auxiliary stream settles) and wraps `2xx` responses in a single-pass
   `ReadableStream` pass-through (never consuming `response.body` twice or
   reusing normal assistant counts): for `2xx` SSE streams it detects the
   `data: [DONE]` sentinel incrementally and runs post-chat `session.complete()`
@@ -552,8 +555,8 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   `[DONE]` and calls `reader.cancel()` before EOF while suppressing post-`[DONE]`
   cleanup errors, both renews the lease and aborts acceptance on drift), while
   non-SSE `2xx` and null-body responses complete at EOF with full error/abort
-  cleanup and non-`2xx` responses, pre-sentinel cancellations, caller aborts,
-  and stream errors release the reservation via `session.cancelAttempt()`.
+  cleanup and pre-sentinel cancellations, caller aborts, and stream errors
+  release the reservation via `session.cancelAttempt()`.
   `lastVerifiedInput` stays untouched, and the next prepared normal turn starts
   with its own fresh estimate.
 - **Real-CLI redirect proof requirement:** Controlled unit tests in

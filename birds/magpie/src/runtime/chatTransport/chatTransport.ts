@@ -106,8 +106,9 @@ type TransportState = {
   options: Readonly<InstallChatTransportOptions>;
   baseFetch: typeof fetch;
   isDisposed: boolean;
-  activeAuxiliaryTokens: Set<object>;
-  latestReservedAuxiliaryToken: object | undefined;
+  pendingAuxiliaryTokens: Set<object>;
+  reservedAuxiliaryTokens: Set<object>;
+  auxiliaryOwnsReservation: boolean;
 };
 
 type SseDoneTracker = {
@@ -168,28 +169,11 @@ type AuxiliaryStreamOptions = {
   combinedSignal: AbortSignal;
 };
 
-type AuxiliaryCompleteOptions = {
-  state: TransportState;
-  response: Response;
-  token: object;
-  callerSignal: AbortSignal | undefined;
-  controller: ReadableStreamDefaultController<Uint8Array>;
-};
-
-type AuxiliaryPassthroughOptions = {
-  state: TransportState;
-  response: Response;
-  reader: ReadableStreamDefaultReader<Uint8Array>;
-  token: object;
-  callerSignal: AbortSignal | undefined;
-  combinedSignal: AbortSignal;
-};
-
 type ForwardErrorOptions = {
   state: TransportState;
   error: unknown;
   callerSignal: AbortSignal | undefined;
-  auxToken: object | undefined;
+  auxiliaryToken: object | undefined;
 };
 
 type PostResponseOptions = {
@@ -197,7 +181,7 @@ type PostResponseOptions = {
   response: Response;
   callerSignal: AbortSignal | undefined;
   combinedSignal: AbortSignal;
-  auxToken: object | undefined;
+  auxiliaryToken: object | undefined;
 };
 
 /** Returns true when `input` is a Fetch `Request`-like object. */
@@ -245,8 +229,11 @@ function _extractMethod(
 function _extractCallerSignal(
   options: Readonly<{ input: FetchInput; init: RequestInit | undefined }>,
 ): AbortSignal | undefined {
-  if (options.init !== undefined && "signal" in options.init) {
-    return options.init.signal ?? undefined;
+  if (options.init?.signal === null) {
+    return undefined;
+  }
+  if (options.init?.signal !== undefined) {
+    return options.init.signal;
   }
   return _isRequestLike(options.input) ? options.input.signal : undefined;
 }
@@ -526,7 +513,11 @@ async function _readBodyText(
       return _decodeUtf8Bytes(body);
     }
     if (body instanceof Blob) {
-      return await body.text();
+      try {
+        return _decodeUtf8Bytes(await body.arrayBuffer());
+      } catch {
+        return undefined;
+      }
     }
     return undefined;
   }
@@ -535,7 +526,7 @@ async function _readBodyText(
       return undefined;
     }
     try {
-      return await options.input.clone().text();
+      return _decodeUtf8Bytes(await options.input.clone().arrayBuffer());
     } catch {
       return undefined;
     }
@@ -666,7 +657,8 @@ function _isNormalPreparedTurn(state: Readonly<TransportState>): boolean {
   }
   return (
     state.options.session.getSnapshot().isGenerating &&
-    state.activeAuxiliaryTokens.size === 0
+    state.pendingAuxiliaryTokens.size === 0 &&
+    state.reservedAuxiliaryTokens.size === 0
   );
 }
 
@@ -688,33 +680,41 @@ function _prepareAccounting(
   options.state.options.accounting.resetAttempt();
 }
 
-/** Removes an auxiliary token from active and latest-reserved tracking. */
+/** Removes an auxiliary token from pending and reserved tracking sets. */
 function _clearAuxiliaryToken(
   options: Readonly<{ state: TransportState; token: object | undefined }>,
 ): void {
   if (options.token === undefined) {
     return;
   }
-  options.state.activeAuxiliaryTokens.delete(options.token);
-  if (options.state.latestReservedAuxiliaryToken === options.token) {
-    options.state.latestReservedAuxiliaryToken = undefined;
+  options.state.pendingAuxiliaryTokens.delete(options.token);
+  options.state.reservedAuxiliaryTokens.delete(options.token);
+  if (options.state.reservedAuxiliaryTokens.size === 0) {
+    options.state.auxiliaryOwnsReservation = false;
   }
 }
 
-/** Releases an auxiliary stream reservation if still owned and unlatched. */
+/** Releases an auxiliary reservation only when it owns the last active one. */
 function _releaseAuxiliaryReservation(
   options: Readonly<{ state: TransportState; token: object | undefined }>,
 ): void {
   if (options.token === undefined) {
     return;
   }
-  const wasLatestReserved =
-    options.state.latestReservedAuxiliaryToken === options.token;
-  options.state.activeAuxiliaryTokens.delete(options.token);
-  if (!wasLatestReserved) {
+  options.state.pendingAuxiliaryTokens.delete(options.token);
+  const wasReserved = options.state.reservedAuxiliaryTokens.delete(
+    options.token,
+  );
+  if (!wasReserved) {
     return;
   }
-  options.state.latestReservedAuxiliaryToken = undefined;
+  if (
+    options.state.reservedAuxiliaryTokens.size > 0 ||
+    !options.state.auxiliaryOwnsReservation
+  ) {
+    return;
+  }
+  options.state.auxiliaryOwnsReservation = false;
   if (
     _isTransportActive(options.state) &&
     options.state.options.session.getFailure() === undefined
@@ -739,40 +739,16 @@ function _buildForwardInit(
   return baseInit;
 }
 
-/** Runs EOF cleanup for an auxiliary stream without touching normal counts. */
-async function _completeAuxiliaryStream(
-  options: Readonly<AuxiliaryCompleteOptions>,
-): Promise<void> {
-  const { state, response, token, callerSignal, controller } = options;
-  if (!response.ok) {
-    _releaseAuxiliaryReservation({ state, token });
-    controller.close();
-    return;
-  }
-  try {
-    const outcome = await state.options.session.complete({
-      signal: callerSignal,
-    });
-    _clearAuxiliaryToken({ state, token });
-    if (!outcome.ok) {
-      controller.error(new Error(outcome.failure.message));
-      return;
-    }
-    controller.close();
-  } catch (error: unknown) {
-    _releaseAuxiliaryReservation({ state, token });
-    controller.error(error);
-  }
-}
-
-/** Finalizes an auxiliary response that carries no readable body stream. */
+/** Finalizes an auxiliary 2xx response that carries no readable body. */
 async function _finalizeNullBodyAuxiliaryResponse(
   options: Readonly<AuxiliaryStreamOptions>,
 ): Promise<Response> {
   const { state, response, token, callerSignal } = options;
-  if (!response.ok) {
-    _releaseAuxiliaryReservation({ state, token });
-    return response;
+  if (!_isTransportActive(state)) {
+    _clearAuxiliaryToken({ state, token });
+    throw new Error(
+      "Magpie chat transport is no longer active for the current session.",
+    );
   }
   try {
     const outcome = await state.options.session.complete({
@@ -823,6 +799,10 @@ function _applySseLine(
     tracker.eventState = "empty";
     return;
   }
+  if (line === "data") {
+    tracker.eventState = "other";
+    return;
+  }
   if (!line.startsWith("data:")) {
     return;
   }
@@ -833,7 +813,10 @@ function _applySseLine(
 }
 
 /** Appends an incomplete line fragment to `tracker` within bounded memory. */
-function _appendSseTail(tracker: SseDoneTracker, fragment: string): void {
+function _appendSseTail(
+  options: Readonly<{ tracker: SseDoneTracker; fragment: string }>,
+): void {
+  const { tracker, fragment } = options;
   if (tracker.isLineOverflow) {
     return;
   }
@@ -847,22 +830,28 @@ function _appendSseTail(tracker: SseDoneTracker, fragment: string): void {
 }
 
 /** Feeds one `Uint8Array` chunk into `tracker` and returns true on `[DONE]`. */
-function _feedSseChunk(tracker: SseDoneTracker, chunk: Uint8Array): boolean {
+function _feedSseChunk(
+  options: Readonly<{ tracker: SseDoneTracker; chunk: Uint8Array }>,
+): boolean {
+  const { tracker, chunk } = options;
   let text = tracker.decoder.decode(chunk, { stream: true });
+  if (text.length === 0) {
+    return tracker.sawDone;
+  }
   if (tracker.pendingCr) {
     tracker.pendingCr = false;
     if (text.startsWith("\n")) {
       text = text.slice(1);
+      if (text.length === 0) {
+        return tracker.sawDone;
+      }
     }
-  }
-  if (text.length === 0) {
-    return tracker.sawDone;
   }
   tracker.pendingCr = text.endsWith("\r");
   const parts = text.split(SSE_LINE_SPLIT_PATTERN);
   const tail = parts[parts.length - 1] ?? "";
   if (parts.length === 1) {
-    _appendSseTail(tracker, tail);
+    _appendSseTail({ tracker, fragment: tail });
     return tracker.sawDone;
   }
   const firstSegment = parts[0] ?? "";
@@ -899,6 +888,15 @@ function _isOkSseResponse(response: Response): boolean {
   );
 }
 
+type AuxiliaryPassthroughOptions = {
+  state: TransportState;
+  response: Response;
+  reader: ReadableStreamDefaultReader<Uint8Array>;
+  token: object;
+  callerSignal: AbortSignal | undefined;
+  combinedSignal: AbortSignal;
+};
+
 type AuxiliaryStreamRuntime = {
   state: TransportState;
   response: Response;
@@ -910,6 +908,7 @@ type AuxiliaryStreamRuntime = {
   hasCompleted: boolean;
   isSettled: boolean;
   controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  attachAbort: () => void;
   detachAbort: () => void;
 };
 
@@ -937,6 +936,25 @@ function _abortAuxiliaryStream(runtime: AuxiliaryStreamRuntime): void {
   void runtime.reader.cancel(runtime.combinedSignal.reason).catch(() => {});
 }
 
+/** Rejects an auxiliary stream when its transport is no longer active. */
+function _failInactiveAuxiliaryStream(
+  options: Readonly<{
+    runtime: AuxiliaryStreamRuntime;
+    controller: ReadableStreamDefaultController<Uint8Array>;
+  }>,
+): void {
+  const { runtime, controller } = options;
+  runtime.isSettled = true;
+  runtime.detachAbort();
+  _clearAuxiliaryToken({ state: runtime.state, token: runtime.token });
+  void runtime.reader.cancel("transport-inactive").catch(() => {});
+  controller.error(
+    new Error(
+      "Magpie chat transport is no longer active for the current session.",
+    ),
+  );
+}
+
 /** Runs `session.complete()` before enqueuing an SSE `[DONE]` chunk. */
 async function _completeBeforeSseDone(
   options: Readonly<{
@@ -946,12 +964,19 @@ async function _completeBeforeSseDone(
   }>,
 ): Promise<void> {
   const { runtime, controller, chunkValue } = options;
+  if (!_isTransportActive(runtime.state)) {
+    _failInactiveAuxiliaryStream({ runtime, controller });
+    return;
+  }
   runtime.detachAbort();
   try {
     const outcome = await runtime.state.options.session.complete({
       signal: runtime.callerSignal,
     });
     _clearAuxiliaryToken({ state: runtime.state, token: runtime.token });
+    if (runtime.isSettled) {
+      return;
+    }
     if (!outcome.ok) {
       runtime.isSettled = true;
       void runtime.reader.cancel(outcome.failure.message).catch(() => {});
@@ -959,19 +984,27 @@ async function _completeBeforeSseDone(
       return;
     }
     runtime.hasCompleted = true;
+    if (runtime.combinedSignal.aborted) {
+      _abortAuxiliaryStream(runtime);
+      return;
+    }
+    runtime.attachAbort();
     controller.enqueue(chunkValue);
   } catch (error: unknown) {
-    runtime.isSettled = true;
     _releaseAuxiliaryReservation({
       state: runtime.state,
       token: runtime.token,
     });
+    if (runtime.isSettled) {
+      return;
+    }
+    runtime.isSettled = true;
     void runtime.reader.cancel(error).catch(() => {});
     controller.error(error);
   }
 }
 
-/** Handles EOF on an auxiliary pass-through stream cleanly. */
+/** Runs EOF completion on an auxiliary 2xx stream with cancel guards. */
 async function _handleAuxiliaryEof(
   options: Readonly<{
     runtime: AuxiliaryStreamRuntime;
@@ -979,19 +1012,65 @@ async function _handleAuxiliaryEof(
   }>,
 ): Promise<void> {
   const { runtime, controller } = options;
-  runtime.isSettled = true;
   runtime.detachAbort();
   if (runtime.hasCompleted) {
+    runtime.isSettled = true;
     controller.close();
     return;
   }
-  await _completeAuxiliaryStream({
-    state: runtime.state,
-    response: runtime.response,
-    token: runtime.token,
-    callerSignal: runtime.callerSignal,
-    controller,
-  });
+  if (!_isTransportActive(runtime.state)) {
+    _failInactiveAuxiliaryStream({ runtime, controller });
+    return;
+  }
+  try {
+    const outcome = await runtime.state.options.session.complete({
+      signal: runtime.callerSignal,
+    });
+    _clearAuxiliaryToken({ state: runtime.state, token: runtime.token });
+    if (runtime.isSettled) {
+      return;
+    }
+    runtime.isSettled = true;
+    if (!outcome.ok) {
+      controller.error(new Error(outcome.failure.message));
+      return;
+    }
+    runtime.hasCompleted = true;
+    controller.close();
+  } catch (error: unknown) {
+    _releaseAuxiliaryReservation({
+      state: runtime.state,
+      token: runtime.token,
+    });
+    if (runtime.isSettled) {
+      return;
+    }
+    runtime.isSettled = true;
+    controller.error(error);
+  }
+}
+
+/** Handles one read error during `_pullAuxiliaryChunk` without double error. */
+function _handleAuxiliaryPullError(
+  options: Readonly<{
+    runtime: AuxiliaryStreamRuntime;
+    controller: ReadableStreamDefaultController<Uint8Array>;
+    error: unknown;
+  }>,
+): void {
+  const { runtime, controller, error } = options;
+  if (runtime.isSettled) {
+    return;
+  }
+  runtime.isSettled = true;
+  runtime.detachAbort();
+  if (!runtime.hasCompleted) {
+    _releaseAuxiliaryReservation({
+      state: runtime.state,
+      token: runtime.token,
+    });
+  }
+  controller.error(error);
 }
 
 /** Pulls one auxiliary pass-through chunk and handles `[DONE]` or EOF. */
@@ -1025,7 +1104,7 @@ async function _pullAuxiliaryChunk(
     const sawSseDone =
       !runtime.hasCompleted &&
       runtime.sseTracker !== undefined &&
-      _feedSseChunk(runtime.sseTracker, chunk.value);
+      _feedSseChunk({ tracker: runtime.sseTracker, chunk: chunk.value });
     if (sawSseDone) {
       await _completeBeforeSseDone({
         runtime,
@@ -1036,15 +1115,7 @@ async function _pullAuxiliaryChunk(
     }
     controller.enqueue(chunk.value);
   } catch (error: unknown) {
-    runtime.isSettled = true;
-    runtime.detachAbort();
-    if (!runtime.hasCompleted) {
-      _releaseAuxiliaryReservation({
-        state: runtime.state,
-        token: runtime.token,
-      });
-    }
-    controller.error(error);
+    _handleAuxiliaryPullError({ runtime, controller, error });
   }
 }
 
@@ -1068,10 +1139,10 @@ async function _cancelAuxiliaryStream(
   }
 }
 
-/** Creates a single-pass ReadableStream that cleans up an auxiliary stream. */
-function _createAuxiliaryPassthroughStream(
+/** Initializes runtime state for an auxiliary pass-through stream. */
+function _createAuxiliaryRuntime(
   options: Readonly<AuxiliaryPassthroughOptions>,
-): ReadableStream<Uint8Array> {
+): AuxiliaryStreamRuntime {
   const runtime: AuxiliaryStreamRuntime = {
     state: options.state,
     response: options.response,
@@ -1085,17 +1156,29 @@ function _createAuxiliaryPassthroughStream(
     hasCompleted: false,
     isSettled: false,
     controller: undefined,
+    attachAbort: () => {},
     detachAbort: () => {},
   };
-  const onAbort = (): void => {
+  const onAbort = () => {
     _abortAuxiliaryStream(runtime);
   };
-  runtime.detachAbort = (): void => {
+  runtime.attachAbort = () => {
+    if (!runtime.combinedSignal.aborted) {
+      runtime.combinedSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  };
+  runtime.detachAbort = () => {
     runtime.combinedSignal.removeEventListener("abort", onAbort);
   };
-  if (!runtime.combinedSignal.aborted) {
-    runtime.combinedSignal.addEventListener("abort", onAbort, { once: true });
-  }
+  runtime.attachAbort();
+  return runtime;
+}
+
+/** Creates a single-pass ReadableStream that cleans up an auxiliary stream. */
+function _createAuxiliaryPassthroughStream(
+  options: Readonly<AuxiliaryPassthroughOptions>,
+): ReadableStream<Uint8Array> {
+  const runtime = _createAuxiliaryRuntime(options);
   return new ReadableStream<Uint8Array>({
     start: (controller) => {
       runtime.controller = controller;
@@ -1112,19 +1195,23 @@ function _createAuxiliaryPassthroughStream(
   });
 }
 
-/** Wraps an auxiliary response body in a single-pass cleanup stream. */
+/** Releases non-2xx auxiliary responses immediately or wraps 2xx streams. */
 async function _wrapAuxiliaryResponse(
   options: Readonly<AuxiliaryStreamOptions>,
 ): Promise<Response> {
-  const { response } = options;
+  const { state, response, token } = options;
+  if (!response.ok) {
+    _releaseAuxiliaryReservation({ state, token });
+    return response;
+  }
   if (NULL_BODY_STATUSES.has(response.status) || response.body === null) {
     return await _finalizeNullBodyAuxiliaryResponse(options);
   }
   const passthrough = _createAuxiliaryPassthroughStream({
-    state: options.state,
+    state,
     response,
     reader: response.body.getReader(),
-    token: options.token,
+    token,
     callerSignal: options.callerSignal,
     combinedSignal: options.combinedSignal,
   });
@@ -1137,19 +1224,22 @@ async function _wrapAuxiliaryResponse(
 
 /** Classifies a fetch rejection without latching ordinary transport errors. */
 function _handleForwardError(options: Readonly<ForwardErrorOptions>): never {
-  const { state, error, callerSignal, auxToken } = options;
-  _releaseAuxiliaryReservation({ state, token: auxToken });
+  const { state, error, callerSignal, auxiliaryToken } = options;
   if (callerSignal?.aborted) {
+    _releaseAuxiliaryReservation({ state, token: auxiliaryToken });
     throw _toAbortError(callerSignal.reason);
   }
   const latched = state.options.session.getFailure();
   if (latched !== undefined) {
+    _clearAuxiliaryToken({ state, token: auxiliaryToken });
     throw new Error(latched.message);
   }
   if (!_isTransportActive(state) || state.options.session.signal.aborted) {
+    _releaseAuxiliaryReservation({ state, token: auxiliaryToken });
     throw _toAbortError(state.options.session.signal.reason);
   }
   if (_isRedirectError(error)) {
+    _clearAuxiliaryToken({ state, token: auxiliaryToken });
     _latchAndThrow({
       state,
       code: "chat-redirect-denied",
@@ -1157,6 +1247,7 @@ function _handleForwardError(options: Readonly<ForwardErrorOptions>): never {
       fix: `Connect directly to ${MAGPIE_MODEL.origin} without redirects, check \`ollama --version\` and \`ollama show ${MAGPIE_MODEL.id}\`, then relaunch Magpie.`,
     });
   }
+  _releaseAuxiliaryReservation({ state, token: auxiliaryToken });
   throw error;
 }
 
@@ -1164,10 +1255,10 @@ function _handleForwardError(options: Readonly<ForwardErrorOptions>): never {
 async function _rejectIfResponseBlocked(
   options: Readonly<PostResponseOptions>,
 ): Promise<void> {
-  const { state, response, callerSignal, auxToken } = options;
+  const { state, response, callerSignal, auxiliaryToken } = options;
   if (callerSignal?.aborted) {
     await _cancelResponseBody(response);
-    _releaseAuxiliaryReservation({ state, token: auxToken });
+    _releaseAuxiliaryReservation({ state, token: auxiliaryToken });
     throw _toAbortError(callerSignal.reason);
   }
   if (
@@ -1176,12 +1267,12 @@ async function _rejectIfResponseBlocked(
     state.options.session.signal.aborted
   ) {
     await _cancelResponseBody(response);
-    _releaseAuxiliaryReservation({ state, token: auxToken });
+    _releaseAuxiliaryReservation({ state, token: auxiliaryToken });
     _assertActiveAndUnlatched({ state, callerSignal });
   }
   if (_isRedirectResponse(response)) {
     await _cancelResponseBody(response);
-    _clearAuxiliaryToken({ state, token: auxToken });
+    _clearAuxiliaryToken({ state, token: auxiliaryToken });
     _latchAndThrow({
       state,
       code: "chat-redirect-denied",
@@ -1191,7 +1282,7 @@ async function _rejectIfResponseBlocked(
   }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
     await _cancelResponseBody(response);
-    _clearAuxiliaryToken({ state, token: auxToken });
+    _clearAuxiliaryToken({ state, token: auxiliaryToken });
     _latchAndThrow({
       state,
       code: "chat-model-lock-drift",
@@ -1206,12 +1297,12 @@ async function _finalizeProviderResponse(
   options: Readonly<PostResponseOptions>,
 ): Promise<Response> {
   await _rejectIfResponseBlocked(options);
-  return options.auxToken === undefined
+  return options.auxiliaryToken === undefined
     ? options.response
     : await _wrapAuxiliaryResponse({
         state: options.state,
         response: options.response,
-        token: options.auxToken,
+        token: options.auxiliaryToken,
         callerSignal: options.callerSignal,
         combinedSignal: options.combinedSignal,
       });
@@ -1222,18 +1313,18 @@ function _recheckImmediatelyBeforeSend(
   options: Readonly<{
     state: TransportState;
     callerSignal: AbortSignal | undefined;
-    auxToken: object | undefined;
+    auxiliaryToken: object | undefined;
   }>,
 ): void {
-  const { state, callerSignal, auxToken } = options;
+  const { state, callerSignal, auxiliaryToken } = options;
   try {
     _assertActiveAndUnlatched({ state, callerSignal });
   } catch (error: unknown) {
-    _releaseAuxiliaryReservation({ state, token: auxToken });
+    _releaseAuxiliaryReservation({ state, token: auxiliaryToken });
     throw error;
   }
   if (!_evaluateModelLock(state.options.checkModel).ok) {
-    _clearAuxiliaryToken({ state, token: auxToken });
+    _clearAuxiliaryToken({ state, token: auxiliaryToken });
     _latchAndThrow({
       state,
       code: "chat-model-lock-drift",
@@ -1243,7 +1334,7 @@ function _recheckImmediatelyBeforeSend(
   }
 }
 
-/** Runs `beforeAttempt()` while registering any auxiliary token pre-await. */
+/** Runs `beforeAttempt()` while tracking normal vs auxiliary ownership. */
 async function _acquireAttemptReservation(
   options: Readonly<{
     state: TransportState;
@@ -1252,25 +1343,32 @@ async function _acquireAttemptReservation(
   }>,
 ): Promise<object | undefined> {
   const { state, callerSignal, isNormalTurn } = options;
-  const auxToken = isNormalTurn ? undefined : {};
-  if (auxToken !== undefined) {
-    state.activeAuxiliaryTokens.add(auxToken);
+  if (isNormalTurn) {
+    state.auxiliaryOwnsReservation = false;
+  }
+  const auxiliaryToken = isNormalTurn ? undefined : {};
+  if (auxiliaryToken !== undefined) {
+    state.pendingAuxiliaryTokens.add(auxiliaryToken);
   }
   let attemptOutcome: SessionCheckOutcome;
   try {
     attemptOutcome = await state.options.session.beforeAttempt(callerSignal);
   } catch (error: unknown) {
-    _clearAuxiliaryToken({ state, token: auxToken });
+    _clearAuxiliaryToken({ state, token: auxiliaryToken });
     throw error;
   }
   if (!attemptOutcome.ok) {
-    _clearAuxiliaryToken({ state, token: auxToken });
+    _clearAuxiliaryToken({ state, token: auxiliaryToken });
     throw new Error(attemptOutcome.failure.message);
   }
-  if (auxToken !== undefined) {
-    state.latestReservedAuxiliaryToken = auxToken;
+  if (auxiliaryToken !== undefined) {
+    state.pendingAuxiliaryTokens.delete(auxiliaryToken);
+    state.reservedAuxiliaryTokens.add(auxiliaryToken);
+    state.auxiliaryOwnsReservation = true;
+  } else {
+    state.auxiliaryOwnsReservation = false;
   }
-  return auxToken;
+  return auxiliaryToken;
 }
 
 /** Runs pre-attempt check, rechecks gates, sends, and inspects response. */
@@ -1278,12 +1376,12 @@ async function _executeProviderAttempt(
   options: Readonly<SendAttemptOptions>,
 ): Promise<Response> {
   const { state, input, init, callerSignal, isNormalTurn } = options;
-  const auxToken = await _acquireAttemptReservation({
+  const auxiliaryToken = await _acquireAttemptReservation({
     state,
     callerSignal,
     isNormalTurn,
   });
-  _recheckImmediatelyBeforeSend({ state, callerSignal, auxToken });
+  _recheckImmediatelyBeforeSend({ state, callerSignal, auxiliaryToken });
   const combinedSignal =
     callerSignal === undefined
       ? state.options.session.signal
@@ -1299,14 +1397,14 @@ async function _executeProviderAttempt(
       }),
     );
   } catch (error: unknown) {
-    _handleForwardError({ state, error, callerSignal, auxToken });
+    _handleForwardError({ state, error, callerSignal, auxiliaryToken });
   }
   return await _finalizeProviderResponse({
     state,
     response,
     callerSignal,
     combinedSignal,
-    auxToken,
+    auxiliaryToken,
   });
 }
 
@@ -1347,6 +1445,14 @@ async function _handleGuardedFetch(
   });
 }
 
+/** Marks `state` disposed and clears all tracked auxiliary reservations. */
+function _deactivateTransportState(state: TransportState): void {
+  state.isDisposed = true;
+  state.pendingAuxiliaryTokens.clear();
+  state.reservedAuxiliaryTokens.clear();
+  state.auxiliaryOwnsReservation = false;
+}
+
 /**
  * Installs Magpie's narrowly scoped provider chat transport wrapper on
  * `globalThis.fetch` and returns an idempotent cleanup function.
@@ -1369,8 +1475,9 @@ export function installChatTransport(
     options,
     baseFetch,
     isDisposed: false,
-    activeAuxiliaryTokens: new Set(),
-    latestReservedAuxiliaryToken: undefined,
+    pendingAuxiliaryTokens: new Set(),
+    reservedAuxiliaryTokens: new Set(),
+    auxiliaryOwnsReservation: false,
   };
 
   const wrappedFetch: TaggedFetch = (input, init) => {
@@ -1380,9 +1487,7 @@ export function installChatTransport(
     value: {
       baseFetch,
       markSuperseded: () => {
-        state.isDisposed = true;
-        state.activeAuxiliaryTokens.clear();
-        state.latestReservedAuxiliaryToken = undefined;
+        _deactivateTransportState(state);
       },
     } satisfies TransportRecord,
     enumerable: false,
@@ -1392,9 +1497,7 @@ export function installChatTransport(
   globalThis.fetch = wrappedFetch;
 
   return () => {
-    state.isDisposed = true;
-    state.activeAuxiliaryTokens.clear();
-    state.latestReservedAuxiliaryToken = undefined;
+    _deactivateTransportState(state);
     if (globalThis.fetch === wrappedFetch) {
       globalThis.fetch = baseFetch;
     }
