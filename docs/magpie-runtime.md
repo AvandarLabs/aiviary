@@ -627,31 +627,33 @@ together with `isLockedModel()` and `restoreMagpieModel()` in
   At assistant `message_end` (ignoring non-assistant roles), an already-latched
   runtime failure is never erased and always aborts and replaces the response.
   For a completed assistant turn (including `stop`, `toolUse`, and `length`
-  stops), Magpie verifies `ctx.model` and the message's `provider`/`api`/`model`,
+  stops), Magpie verifies `ctx.model` and the message `provider`/`api`/`model`,
   reconciles `accounting.finish(message.usage)` against `raw` and
   `input + cacheRead + cacheWrite`, rejects any `"input unverified"` or
-  `"possible input truncation"` verdict (`shortfall >= max(2048, ceil(0.30 *
-estimate))`) before `session.complete()`, and requires a verified
-  `session.complete({ verifiedInput })` (rechecking ownership and model lock
-  after renewal) before accepting the message and updating the footer with the
-  reconciled input count. On any integrity or post-check failure, Magpie
+  `"possible input truncation"` verdict where
+  `shortfall >= max(2048, ceil(0.30 * estimate))` before `session.complete()`,
+  and requires a verified `session.complete({ verifiedInput })` (rechecking
+  ownership and model lock after renewal) before accepting the message and
+  updating the footer with the reconciled input count. On any integrity,
+  post-check, or unexpected `message_end` verification failure, Magpie
   synchronously latches the process owner, aborts the active run, emits
   sanitized `Output.error` diagnostics naming the verdict, known counts
   (`estimate`, `raw`, `reconstructed`, `active window`, `shortfall`,
   `threshold`), and never printing prompt contents, and returns a same-role
-  replacement (`role: "assistant"`, `content: []`, `stopReason: "error"`,
-  non-retryable `errorMessage: "Magpie blocked this unreliable response.
-Relaunch after correction."`). Pinned pi applies that replacement in place
-  before session persistence and tool execution (never relying on `turn_end`,
-  hook throws, or UI warnings alone), while `tool_call` keeps an independent
-  last-resort `{ block: true, reason }` gate and queued steering/follow-up
-  continuations, fresh prompts, model reselection, forks, switches, and reloads
-  all remain blocked for the lifetime of the child process. Because streaming
-  tokens may already have rendered before `message_end` in JSON, RPC, or TUI
-  output, both the replaced message and stderr diagnostic mark any streamed
-  text unreliable and direct the person to check server usage reporting and
-  active context (`ollama ps` and `ollama show inkling-2-mini-128k`), discard
-  already-streamed text, and relaunch Magpie with a shorter fresh session.
+  replacement (`role: "assistant"`, `content: []`, `stopReason: "error"`, and
+  non-retryable `errorMessage`:
+  `"Magpie blocked this unreliable response. Relaunch after correction."`).
+  Pinned pi applies that replacement in place before session persistence and
+  tool execution (never relying on `turn_end`, hook throws, or UI warnings
+  alone), while `tool_call` keeps an independent last-resort
+  `{ block: true, reason }` gate and queued steering/follow-up continuations,
+  fresh prompts, model reselection, forks, switches, and reloads all remain
+  blocked for the lifetime of the child process. Because streaming tokens may
+  already have rendered before `message_end` in JSON, RPC, or TUI output, both
+  the replaced message and stderr diagnostic mark any streamed text unreliable
+  and direct the person to check server usage reporting and active context
+  (`ollama ps` and `ollama show inkling-2-mini-128k`), discard already-streamed
+  text, and relaunch Magpie with a shorter fresh session.
 - **Ordinary errors, cancellations, compaction, and settlement:** Ordinary
   unlatched `stopReason: "error"` (transport failure) and `"aborted"`
   (cancellation) assistant messages release the attempt reservation via

@@ -1835,155 +1835,152 @@ describe("bindSession", () => {
     expect(reported.message).toContain("3000");
     expect(reported.message).not.toContain(secret);
     expect(reported.fix).toContain("shorter fresh session");
-    expect(check).toHaveBeenCalledTimes(3); // start + 2 accepted completes; NOT called for rejected turn 3!
+    // Only start + 2 accepted completes ran; rejected turn 3 skipped complete.
+    expect(check).toHaveBeenCalledTimes(3);
     await handle.dispose();
   });
 
-  it("rejects missing, malformed, and conflicting usage with input unverified diagnostics", async () => {
-    const scenarios = [
-      {
-        label: "missing final usage after null intermediate",
-        frames: [{ choices: [{ delta: { content: "hi" } }], usage: null }],
-        usage: {
-          input: 0,
-          output: 2,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 2,
-        },
+  it.each([
+    {
+      label: "missing final usage after null intermediate",
+      frames: [{ choices: [{ delta: { content: "hi" } }], usage: null }],
+      usage: {
+        input: 0,
+        output: 2,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
       },
-      {
-        label: "malformed raw usage",
-        frames: [{ choices: [], usage: { prompt_tokens: "bad" } }],
-        usage: {
-          input: 100,
-          output: 2,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 102,
-        },
+    },
+    {
+      label: "malformed raw usage",
+      frames: [{ choices: [], usage: { prompt_tokens: "bad" } }],
+      usage: {
+        input: 100,
+        output: 2,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 102,
       },
-      {
-        label: "conflicting raw vs reconstructed usage",
-        frames: [
+    },
+    {
+      label: "conflicting raw vs reconstructed usage",
+      frames: [
+        {
+          choices: [],
+          usage: { prompt_tokens: 150, completion_tokens: 2 },
+        },
+      ],
+      usage: {
+        input: 100,
+        output: 2,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 102,
+      },
+    },
+  ])(
+    "rejects $label with input unverified diagnostics",
+    async ({ frames, usage }) => {
+      const owner = createSessionOwner();
+      const check = vi.fn(async () => {
+        return _healthyReadiness();
+      });
+      const fakeDispatcher = _createFakeDispatcher();
+      const reportError = vi.fn();
+      const ctxHandle = _createFakeContext({ mode: "json" });
+      const ext = _createFakeExtension();
+
+      const handle = _trackHandle(
+        bindSession({
+          pi: ext.pi,
+          owner,
+          check,
+          createDispatcher: () => {
+            return fakeDispatcher.dispatcher;
+          },
+          reportError,
+          onOneShotFailure: vi.fn(),
+        }),
+      );
+
+      await ext.emit(
+        "session_start",
+        { type: "session_start", reason: "startup" },
+        ctxHandle.ctx,
+      );
+      await ext.emit(
+        "before_provider_request",
+        {
+          type: "before_provider_request",
+          payload: {
+            model: MAGPIE_MODEL.id,
+            messages: [{ role: "user", content: "verify usage" }],
+          },
+        },
+        ctxHandle.ctx,
+      );
+      await ext.emit(
+        "after_provider_response",
+        { type: "after_provider_response", status: 200, headers: {} },
+        ctxHandle.ctx,
+      );
+      await frames.reduce(async (chain, data) => {
+        await chain;
+        await ext.emit(
+          "provider_stream_event",
           {
-            choices: [],
-            usage: { prompt_tokens: 150, completion_tokens: 2 },
+            type: "provider_stream_event",
+            provider: MAGPIE_MODEL.provider,
+            api: MAGPIE_MODEL.api,
+            model: MAGPIE_MODEL.id,
+            data,
           },
-        ],
+          ctxHandle.ctx,
+        );
+      }, Promise.resolve());
+
+      const originalMessage = _createAssistantMessage({
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "c1", name: "write", arguments: {} }],
         usage: {
-          input: 100,
-          output: 2,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 102,
+          ...usage,
+          cost: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            total: 0,
+          },
         },
-      },
-    ];
+      });
+      const replaced = await ext.emit(
+        "message_end",
+        { type: "message_end", message: originalMessage },
+        ctxHandle.ctx,
+      );
 
-    await Promise.all(
-      scenarios.map(async ({ frames, usage }) => {
-        const owner = createSessionOwner();
-        const check = vi.fn(async () => {
-          return _healthyReadiness();
-        });
-        const fakeDispatcher = _createFakeDispatcher();
-        const reportError = vi.fn();
-        const ctxHandle = _createFakeContext({ mode: "json" });
-        const ext = _createFakeExtension();
-
-        const handle = _trackHandle(
-          bindSession({
-            pi: ext.pi,
-            owner,
-            check,
-            createDispatcher: () => {
-              return fakeDispatcher.dispatcher;
-            },
-            reportError,
-            onOneShotFailure: vi.fn(),
-          }),
-        );
-
-        await ext.emit(
-          "session_start",
-          { type: "session_start", reason: "startup" },
-          ctxHandle.ctx,
-        );
-        await ext.emit(
-          "before_provider_request",
-          {
-            type: "before_provider_request",
-            payload: {
-              model: MAGPIE_MODEL.id,
-              messages: [{ role: "user", content: "verify usage" }],
-            },
-          },
-          ctxHandle.ctx,
-        );
-        await ext.emit(
-          "after_provider_response",
-          { type: "after_provider_response", status: 200, headers: {} },
-          ctxHandle.ctx,
-        );
-        await frames.reduce(async (chain, data) => {
-          await chain;
-          await ext.emit(
-            "provider_stream_event",
-            {
-              type: "provider_stream_event",
-              provider: MAGPIE_MODEL.provider,
-              api: MAGPIE_MODEL.api,
-              model: MAGPIE_MODEL.id,
-              data,
-            },
-            ctxHandle.ctx,
-          );
-        }, Promise.resolve());
-
-        const originalMessage = _createAssistantMessage({
-          stopReason: "toolUse",
-          content: [
-            { type: "toolCall", id: "c1", name: "write", arguments: {} },
-          ],
-          usage: {
-            ...usage,
-            cost: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              total: 0,
-            },
-          },
-        });
-        const replaced = await ext.emit(
-          "message_end",
-          { type: "message_end", message: originalMessage },
-          ctxHandle.ctx,
-        );
-
-        expect(replaced).toEqual({
-          message: {
-            ...originalMessage,
-            role: "assistant",
-            content: [],
-            stopReason: "error",
-            errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
-          },
-        });
-        expect(owner.getFailure()?.code).toBe("input-unverified");
-        const reported = reportError.mock.calls[0]?.[0] as {
-          message: string;
-          fix: string;
-        };
-        expect(reported.message).toContain("input unverified");
-        expect(reported.message).toContain("131072");
-        expect(check).toHaveBeenCalledTimes(1); // Only start; complete never ran.
-        await handle.dispose();
-      }),
-    );
-  });
+      expect(replaced).toEqual({
+        message: {
+          ...originalMessage,
+          role: "assistant",
+          content: [],
+          stopReason: "error",
+          errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+        },
+      });
+      expect(owner.getFailure()?.code).toBe("input-unverified");
+      const reported = reportError.mock.calls[0]?.[0] as {
+        message: string;
+        fix: string;
+      };
+      expect(reported.message).toContain("input unverified");
+      expect(reported.message).toContain("131072");
+      // Only start ran; post-chat complete() never executed.
+      expect(check).toHaveBeenCalledTimes(1);
+      await handle.dispose();
+    },
+  );
 
   it("tracks ordinary transport errors separately, clears on recovery, marks unrecovered one-shot nonzero at agent_settled, and clears accounting on compaction", async () => {
     const owner = createSessionOwner();
@@ -2453,4 +2450,112 @@ describe("bindSession", () => {
     expect(onOneShotFailure).toHaveBeenCalledTimes(1);
     await handle.dispose();
   });
+
+  it.each([
+    { label: "pre-check ctx.model throw", failOnModelRead: 1 },
+    { label: "post-complete ctx.model throw", failOnModelRead: 2 },
+  ])(
+    "fails closed at message_end on $label by latching, aborting, and returning blocked replacement",
+    async ({ failOnModelRead }) => {
+      const owner = createSessionOwner();
+      const fakeDispatcher = _createFakeDispatcher();
+      const reportError = vi.fn();
+      const onOneShotFailure = vi.fn();
+      const ext = _createFakeExtension();
+      const ctxHandle = _createFakeContext({ mode: "json" });
+
+      const handle = _trackHandle(
+        bindSession({
+          pi: ext.pi,
+          owner,
+          check: vi.fn(async () => {
+            return _healthyReadiness();
+          }),
+          createDispatcher: () => {
+            return fakeDispatcher.dispatcher;
+          },
+          reportError,
+          onOneShotFailure,
+        }),
+      );
+
+      await ext.emit(
+        "session_start",
+        { type: "session_start", reason: "startup" },
+        ctxHandle.ctx,
+      );
+      await ext.emit(
+        "before_provider_request",
+        {
+          type: "before_provider_request",
+          payload: {
+            model: MAGPIE_MODEL.id,
+            messages: [{ role: "user", content: "throw at message_end" }],
+          },
+        },
+        ctxHandle.ctx,
+      );
+      await ext.emit(
+        "after_provider_response",
+        { type: "after_provider_response", status: 200, headers: {} },
+        ctxHandle.ctx,
+      );
+      await ext.emit(
+        "provider_stream_event",
+        {
+          type: "provider_stream_event",
+          provider: MAGPIE_MODEL.provider,
+          api: MAGPIE_MODEL.api,
+          model: MAGPIE_MODEL.id,
+          data: {
+            choices: [],
+            usage: {
+              prompt_tokens: 100,
+              completion_tokens: 5,
+              total_tokens: 105,
+            },
+          },
+        },
+        ctxHandle.ctx,
+      );
+
+      let modelReads = 0;
+      const throwingCtx = {
+        ...ctxHandle.ctx,
+        get model() {
+          modelReads += 1;
+          if (modelReads >= failOnModelRead) {
+            throw new Error("Extension runner invalidated");
+          }
+          return ctxHandle.getModel();
+        },
+      };
+      const toolMsg = _createAssistantMessage({
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "t1", name: "write", arguments: {} }],
+      });
+
+      const replaced = await ext.emit(
+        "message_end",
+        { type: "message_end", message: toolMsg },
+        throwingCtx,
+      );
+
+      expect(replaced).toEqual({
+        message: {
+          ...toolMsg,
+          role: "assistant",
+          content: [],
+          stopReason: "error",
+          errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+        },
+      });
+      expect(owner.getFailure()?.code).toBe("message-end-verification-error");
+      expect(ctxHandle.abort).toHaveBeenCalled();
+      expect(reportError).toHaveBeenCalledTimes(1);
+      expect(onOneShotFailure).toHaveBeenCalledTimes(1);
+      expect(handle.session.getSnapshot().isGenerating).toBe(false);
+      await handle.dispose();
+    },
+  );
 });

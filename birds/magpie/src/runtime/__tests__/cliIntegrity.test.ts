@@ -31,11 +31,6 @@ import { createSyntheticPsPayload } from "./observations.ts";
 
 const fixtures: CliFixture[] = [];
 
-type Deferred<TValue> = {
-  promise: Promise<TValue>;
-  resolve: (value: TValue) => void;
-};
-
 type RpcDriverEvent = Record<string, unknown>;
 
 type RpcWaiter<TValue> = {
@@ -45,6 +40,7 @@ type RpcWaiter<TValue> = {
 
 type RpcDriverState = {
   child: ChildProcess;
+  isDetached: boolean;
   stdoutLines: string[];
   events: RpcDriverEvent[];
   statusHistory: Array<string | undefined>;
@@ -104,7 +100,10 @@ type WaitFromListOptions<TValue> = {
   getStderr: () => string;
 };
 
-function _createDeferred<TValue>(): Deferred<TValue> {
+function _createDeferred<TValue>(): {
+  promise: Promise<TValue>;
+  resolve: (value: TValue) => void;
+} {
   let resolveDeferred!: (value: TValue) => void;
   const promise = new Promise<TValue>((resolveFn) => {
     resolveDeferred = resolveFn;
@@ -226,13 +225,9 @@ async function _readPersistedSessionRecords(
   });
 }
 
-async function _spawnRpcChild(
-  options: Readonly<{
-    fixture: Readonly<CliFixture>;
-    extraArgs: readonly string[];
-  }>,
-): Promise<ChildProcess> {
-  const { fixture } = options;
+async function _buildRpcPreloadHref(
+  fixture: Readonly<CliFixture>,
+): Promise<string> {
   const preloadHref = pathToFileURL(join(fixture.root, "cli-preload.mjs")).href;
   const logPath = join(fixture.root, `rpc-integrity-${Date.now()}.jsonl`);
   await writeFile(logPath, "", "utf8");
@@ -250,11 +245,23 @@ async function _spawnRpcChild(
     "cfg",
     Buffer.from(JSON.stringify(config), "utf8").toString("base64url"),
   );
-  return spawn(
+  return importUrl.href;
+}
+
+async function _spawnRpcChild(
+  options: Readonly<{
+    fixture: Readonly<CliFixture>;
+    extraArgs: readonly string[];
+  }>,
+): Promise<{ child: ChildProcess; isDetached: boolean }> {
+  const { fixture } = options;
+  const importHref = await _buildRpcPreloadHref(fixture);
+  const isDetached = process.platform !== "win32";
+  const child = spawn(
     process.execPath,
     [
       "--import",
-      importUrl.href,
+      importHref,
       MAGPIE_MAIN_PATH,
       "--mode",
       "rpc",
@@ -262,6 +269,7 @@ async function _spawnRpcChild(
     ],
     {
       cwd: fixture.project,
+      detached: isDetached,
       env: {
         PATH: process.env["PATH"],
         HOME: fixture.home,
@@ -271,6 +279,29 @@ async function _spawnRpcChild(
       stdio: ["pipe", "pipe", "pipe"],
     },
   );
+  child.stdin?.on("error", () => {});
+  return { child, isDetached };
+}
+
+function _signalRpcProcessGroup(
+  options: Readonly<{
+    child: ChildProcess;
+    isDetached: boolean;
+    signal: NodeJS.Signals;
+  }>,
+): void {
+  const { child, isDetached, signal } = options;
+  if (isDetached && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        return;
+      }
+    }
+  }
+  child.kill(signal);
 }
 
 function _notifyWaiters<TValue>(
@@ -296,7 +327,12 @@ function _onRpcStdoutLine(
     return;
   }
   state.stdoutLines.push(line);
-  const parsed = JSON.parse(line) as RpcDriverEvent;
+  let parsed: RpcDriverEvent;
+  try {
+    parsed = JSON.parse(line) as RpcDriverEvent;
+  } catch {
+    return;
+  }
   state.events.push(parsed);
   state.eventWaiters = _notifyWaiters({
     waiters: state.eventWaiters,
@@ -332,8 +368,9 @@ function _waitFromList<TValue>(
   options: Readonly<WaitFromListOptions<TValue>>,
 ): Promise<TValue> {
   const existing = options.items.slice(options.fromIndex);
-  if (existing.some(options.predicate)) {
-    return Promise.resolve(existing.find(options.predicate) as TValue);
+  const matchIndex = existing.findIndex(options.predicate);
+  if (matchIndex !== -1) {
+    return Promise.resolve(existing[matchIndex] as TValue);
   }
   return new Promise((resolveValue, rejectValue) => {
     const entry: RpcWaiter<TValue> = {
@@ -390,7 +427,9 @@ function _sendRpcCommand(
   });
 }
 
-function _createRpcDriverState(child: ChildProcess): RpcDriverState {
+function _createRpcDriverState(
+  options: Readonly<{ child: ChildProcess; isDetached: boolean }>,
+): RpcDriverState {
   let resolveExit!: (result: { code: number | null; stderr: string }) => void;
   const exitPromise = new Promise<{ code: number | null; stderr: string }>(
     (resolveFn) => {
@@ -398,7 +437,8 @@ function _createRpcDriverState(child: ChildProcess): RpcDriverState {
     },
   );
   const state: RpcDriverState = {
-    child,
+    child: options.child,
+    isDetached: options.isDetached,
     stdoutLines: [],
     events: [],
     statusHistory: [],
@@ -411,7 +451,7 @@ function _createRpcDriverState(child: ChildProcess): RpcDriverState {
     exitCode: null,
     exitPromise,
   };
-  child.once("close", (code) => {
+  options.child.once("close", (code) => {
     state.exited = true;
     state.exitCode = code;
     resolveExit({ code, stderr: state.stderr });
@@ -434,22 +474,32 @@ function _attachRpcListeners(state: RpcDriverState): void {
   });
 }
 
-async function _startRpcDriver(
-  options: Readonly<{
-    fixture: Readonly<CliFixture>;
-    extraArgs?: readonly string[];
-  }>,
-): Promise<RpcDriver> {
-  const child = await _spawnRpcChild({
-    fixture: options.fixture,
-    extraArgs: options.extraArgs ?? [],
-  });
-  const state = _createRpcDriverState(child);
-  _attachRpcListeners(state);
+async function _closeRpcDriver(
+  state: Readonly<RpcDriverState>,
+): Promise<{ code: number | null; stderr: string }> {
+  state.child.stdin?.end();
+  const timeout = setTimeout(() => {
+    _signalRpcProcessGroup({
+      child: state.child,
+      isDetached: state.isDetached,
+      signal: "SIGKILL",
+    });
+  }, 10_000);
+  timeout.unref?.();
+  try {
+    return await state.exitPromise;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function _createRpcWaitMethods(
+  state: RpcDriverState,
+): Pick<RpcDriver, "waitForEvent" | "waitForStatus"> {
+  const getStderr = (): string => {
+    return state.stderr;
+  };
   return {
-    sendCommand: (command) => {
-      return _sendRpcCommand({ state, command });
-    },
     waitForEvent: ({ predicate, fromIndex = 0, timeoutMs = 20_000 }) => {
       return _waitFromList({
         items: state.events,
@@ -458,9 +508,7 @@ async function _startRpcDriver(
         fromIndex,
         timeoutMs,
         label: "RPC event",
-        getStderr: () => {
-          return state.stderr;
-        },
+        getStderr,
       });
     },
     waitForStatus: ({ predicate, fromIndex = 0, timeoutMs = 20_000 }) => {
@@ -471,11 +519,18 @@ async function _startRpcDriver(
         fromIndex,
         timeoutMs,
         label: "magpie-runtime status",
-        getStderr: () => {
-          return state.stderr;
-        },
+        getStderr,
       });
     },
+  };
+}
+
+function _buildRpcDriverFacade(state: RpcDriverState): RpcDriver {
+  return {
+    sendCommand: (command) => {
+      return _sendRpcCommand({ state, command });
+    },
+    ..._createRpcWaitMethods(state),
     getEvents: () => {
       return [...state.events];
     },
@@ -491,19 +546,25 @@ async function _startRpcDriver(
     isAlive: () => {
       return !state.exited && state.exitCode === null;
     },
-    close: async () => {
-      state.child.stdin?.end();
-      const timeout = setTimeout(() => {
-        state.child.kill("SIGKILL");
-      }, 10_000);
-      timeout.unref?.();
-      try {
-        return await state.exitPromise;
-      } finally {
-        clearTimeout(timeout);
-      }
+    close: () => {
+      return _closeRpcDriver(state);
     },
   };
+}
+
+async function _startRpcDriver(
+  options: Readonly<{
+    fixture: Readonly<CliFixture>;
+    extraArgs?: readonly string[];
+  }>,
+): Promise<RpcDriver> {
+  const spawned = await _spawnRpcChild({
+    fixture: options.fixture,
+    extraArgs: options.extraArgs ?? [],
+  });
+  const state = _createRpcDriverState(spawned);
+  _attachRpcListeners(state);
+  return _buildRpcDriverFacade(state);
 }
 
 function _writeStreamingSseHeaders(response: ServerResponse): void {
@@ -511,6 +572,87 @@ function _writeStreamingSseHeaders(response: ServerResponse): void {
     "content-type": "text/event-stream",
     "cache-control": "no-cache",
   });
+}
+
+function _waitUntilCloseOrRelease(
+  options: Readonly<{ response: ServerResponse; release: Promise<void> }>,
+): Promise<void> {
+  return new Promise<void>((resolveWait) => {
+    const onClose = (): void => {
+      resolveWait();
+    };
+    options.response.once("close", onClose);
+    void options.release.then(() => {
+      options.response.removeListener("close", onClose);
+      resolveWait();
+    });
+  });
+}
+
+function _createAbortStageResponse(
+  options: Readonly<{
+    tokens: number;
+    onDeltaSent: () => void;
+    release: Promise<void>;
+  }>,
+): CliEndpointResponse {
+  const frames = buildSseChatFrames({
+    text: "PARTIAL_ABORT_STREAM",
+    finishReason: "stop",
+    includeNullIntermediateUsage: true,
+    usage: {
+      prompt_tokens: options.tokens,
+      completion_tokens: 4,
+      total_tokens: options.tokens + 4,
+    },
+  });
+  return {
+    status: 200,
+    stream: async (response) => {
+      _writeStreamingSseHeaders(response);
+      response.write(frames[0]);
+      options.onDeltaSent();
+      await _waitUntilCloseOrRelease({ response, release: options.release });
+      if (!response.destroyed && !response.writableEnded) {
+        response.end();
+      }
+    },
+  };
+}
+
+function _createTruncateStageResponse(
+  options: Readonly<{
+    onDeltaSent: () => void;
+    release: Promise<void>;
+  }>,
+): CliEndpointResponse {
+  const frames = buildSseChatFrames({
+    toolCall: {
+      id: "call_rpc_write_blocked",
+      name: "write",
+      argumentsJson: JSON.stringify({
+        path: "marker.txt",
+        content: "rpc-must-not-write\n",
+      }),
+    },
+    finishReason: "tool_calls",
+    includeNullIntermediateUsage: true,
+    usage: { prompt_tokens: 1, completion_tokens: 12, total_tokens: 13 },
+  });
+  return {
+    status: 200,
+    stream: async (response) => {
+      _writeStreamingSseHeaders(response);
+      response.write(frames[0]);
+      response.write(frames[1]);
+      options.onDeltaSent();
+      await _waitUntilCloseOrRelease({ response, release: options.release });
+      if (!response.destroyed && !response.writableEnded) {
+        response.write(frames[2]);
+        response.end(frames[3]);
+      }
+    },
+  };
 }
 
 afterEach(async () => {
@@ -1226,64 +1368,21 @@ describe("Magpie real-CLI input integrity and safe message blocking", () => {
           const tokens = estimateChatPayloadTokens(request.body);
           observedChatEstimates.push(tokens);
           if (chatStage === "abort") {
-            const frames = buildSseChatFrames({
-              text: "PARTIAL_ABORT_STREAM",
-              finishReason: "stop",
-              includeNullIntermediateUsage: true,
-              usage: {
-                prompt_tokens: tokens,
-                completion_tokens: 4,
-                total_tokens: tokens + 4,
-              },
-            });
-            return {
-              status: 200,
-              stream: async (response) => {
-                _writeStreamingSseHeaders(response);
-                response.write(frames[0]);
+            return _createAbortStageResponse({
+              tokens,
+              onDeltaSent: () => {
                 abortDeltaSent.resolve();
-                await new Promise<void>((resolveWait) => {
-                  response.once("close", resolveWait);
-                  void abortGate.promise.then(resolveWait);
-                });
-                if (!response.destroyed && !response.writableEnded) {
-                  response.end();
-                }
               },
-            };
+              release: abortGate.promise,
+            });
           }
           if (chatStage === "truncate") {
-            const frames = buildSseChatFrames({
-              toolCall: {
-                id: "call_rpc_write_blocked",
-                name: "write",
-                argumentsJson: JSON.stringify({
-                  path: "marker.txt",
-                  content: "rpc-must-not-write\n",
-                }),
-              },
-              finishReason: "tool_calls",
-              includeNullIntermediateUsage: true,
-              usage: {
-                prompt_tokens: 1,
-                completion_tokens: 12,
-                total_tokens: 13,
-              },
-            });
-            return {
-              status: 200,
-              stream: async (response) => {
-                _writeStreamingSseHeaders(response);
-                response.write(frames[0]);
-                response.write(frames[1]);
+            return _createTruncateStageResponse({
+              onDeltaSent: () => {
                 truncDeltaSent.resolve();
-                await truncRelease.promise;
-                if (!response.destroyed && !response.writableEnded) {
-                  response.write(frames[2]);
-                  response.end(frames[3]);
-                }
               },
-            };
+              release: truncRelease.promise,
+            });
           }
           return _createFollowUpTextResponse({
             body: request.body,
@@ -1597,6 +1696,8 @@ describe("Magpie real-CLI input integrity and safe message blocking", () => {
       });
       expect(leakedWriteCall).toBe(false);
     } finally {
+      abortGate.resolve();
+      truncRelease.resolve();
       if (!closed) {
         await rpc.close();
       }

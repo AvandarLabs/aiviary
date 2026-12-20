@@ -1,7 +1,6 @@
 import { Output, assertBirdSession } from "@avandar/aiviary-core";
 import type { AssertBirdSessionOptions } from "@avandar/aiviary-core";
 import type {
-  AfterProviderResponseEvent,
   AgentSettledEvent,
   BeforeProviderRequestEvent,
   ExtensionAPI,
@@ -679,7 +678,6 @@ function _onBeforeProviderRequest(
 function _onAfterProviderResponse(
   options: Readonly<{
     runtime: BoundRuntime;
-    event: AfterProviderResponseEvent;
     ctx: ExtensionContext;
   }>,
 ): void {
@@ -798,6 +796,28 @@ async function _handleAssistantMessageEnd(
   return await _verifyAndCompleteAssistantMessage({ runtime, message, ctx });
 }
 
+/** Latches an unexpected `message_end` error when this session is current. */
+function _latchMessageEndError(
+  options: Readonly<{
+    runtime: BoundRuntime;
+    ctx: ExtensionContext;
+    error: unknown;
+  }>,
+): void {
+  const { runtime, ctx, error } = options;
+  if (!runtime.session.isCurrent()) {
+    return;
+  }
+  runtime.session.fail({
+    available: false,
+    code: "message-end-verification-error",
+    message: `Magpie blocked an unreliable response after an unexpected verification error for ${MAGPIE_MODEL.id}. Any already streamed text is unreliable.`,
+    fix: `Check local Ollama status with \`ollama ps\` and \`ollama show ${MAGPIE_MODEL.id}\`, discard any streamed output, and relaunch Magpie.`,
+    cause: error,
+  });
+  _abortContextSafely(ctx);
+}
+
 /** Runs post-chat checks for assistant messages and clears counts on exit. */
 async function _onMessageEnd(
   options: Readonly<{
@@ -819,6 +839,9 @@ async function _onMessageEnd(
       message: event.message,
       ctx,
     });
+  } catch (error: unknown) {
+    _latchMessageEndError({ runtime, ctx, error });
+    return _buildBlockedMessageReplacement(event.message);
   } finally {
     runtime.isPreparedTurn = false;
     runtime.accounting.clear();
@@ -856,7 +879,7 @@ function _onToolCall(
 }
 
 /** Clears pending accounting counts after compaction completes or fails. */
-function _onSessionCompact(runtime: BoundRuntime): void {
+function _onSessionCompact(runtime: Readonly<BoundRuntime>): void {
   if (!runtime.session.isCurrent()) {
     return;
   }
@@ -876,12 +899,10 @@ function _onAgentSettled(
     return;
   }
   runtime.currentCtx = ctx;
+  runtime.accounting.clear();
   if (runtime.isPreparedTurn) {
     runtime.isPreparedTurn = false;
-    runtime.accounting.clear();
     runtime.session.cancelAttempt();
-  } else {
-    runtime.accounting.clear();
   }
   const terminalOutcome = runtime.lastOrdinaryOutcome;
   runtime.lastOrdinaryOutcome = undefined;
@@ -1023,8 +1044,8 @@ function _registerProviderHandlers(runtime: BoundRuntime): void {
   });
   _trackUnsubscribe({
     runtime,
-    unsubscribe: pi.on("after_provider_response", (event, ctx) => {
-      _onAfterProviderResponse({ runtime, event, ctx });
+    unsubscribe: pi.on("after_provider_response", (_event, ctx) => {
+      _onAfterProviderResponse({ runtime, ctx });
     }),
   });
   _trackUnsubscribe({
