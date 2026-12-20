@@ -3150,4 +3150,141 @@ describe("installChatTransport", () => {
     expect(providerCalls).toHaveLength(0);
     disposeAbort();
   });
+
+  it("retains a detached fail-closed admission gate across replacement until final quit", async () => {
+    const harness = await _createTestHarness();
+    const { session: session1 } = await _createReadySession();
+    const { session: session2 } = await _createReadySession();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const gateBlockReasons: string[] = [];
+    const dispose1 = installChatTransport({
+      session: session1,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+      onGateBlocked: () => {
+        gateBlockReasons.push("blocked");
+        return new Error("Magpie detached admission gate blocked send.");
+      },
+    });
+    const wrapper1 = globalThis.fetch;
+
+    // Replacement teardown keeps a detached gate instead of raw fetch.
+    dispose1({ keepGate: true });
+    expect(globalThis.fetch).not.toBe(capturingFetch);
+    expect(globalThis.fetch).not.toBe(wrapper1);
+
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        body: JSON.stringify(_buildChatPayload()),
+      }),
+    ).rejects.toThrow("Magpie detached admission gate blocked send.");
+    expect(gateBlockReasons).toEqual(["blocked"]);
+    expect(providerCalls).toHaveLength(0);
+
+    // Non-provider requests still pass through the detached gate unchanged.
+    const unrelated = await globalThis.fetch(
+      `${harness.unrelatedServer.url}/ping`,
+    );
+    expect(unrelated.status).toBe(200);
+    await unrelated.text();
+
+    // A replacement install unwraps baseFetch cleanly and restores on quit.
+    const dispose2 = installChatTransport({
+      session: session2,
+      accounting: _createTrackedAccounting().accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+    });
+    expect(session2.reserveAttempt()).toBe(true);
+    const healthyResp = await globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(_buildChatPayload()),
+    });
+    expect(healthyResp.status).toBe(200);
+    await healthyResp.text();
+    expect(providerCalls).toHaveLength(1);
+
+    dispose2();
+    expect(globalThis.fetch).toBe(capturingFetch);
+  });
+
+  it("rejects overlapping uncorrelated fetch during in-flight primary attempt before mutating counts", async () => {
+    const harness = await _createTestHarness();
+    const { session, setCheckHandler } = await _createReadySession();
+    const { accounting, getBeginCalls } = _createTrackedAccounting();
+    const { capturingFetch, providerCalls } = _createCapturingFetch({
+      providerPort: harness.providerServer.port,
+    });
+    globalThis.fetch = capturingFetch;
+
+    const firstGate = _createDeferred<ReadinessResult>();
+    let requestChecks = 0;
+    setCheckHandler((request) => {
+      if (request.phase === "request") {
+        requestChecks += 1;
+        if (requestChecks === 1) {
+          return firstGate.promise;
+        }
+      }
+      return _healthyReadiness();
+    });
+
+    const dispose = installChatTransport({
+      session,
+      accounting,
+      dispatcher: _createManagedDispatcher(),
+      checkModel: () => {
+        return true;
+      },
+      isPreparedTurn: () => {
+        return true;
+      },
+    });
+    cleanupTasks.push(dispose);
+
+    expect(session.reserveAttempt()).toBe(true);
+    const primaryPending = globalThis.fetch(CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(
+        _buildChatPayload({
+          messages: [{ role: "user", content: "x".repeat(40_000) }],
+        }),
+      ),
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    expect(getBeginCalls()).toBe(1);
+
+    await expect(
+      globalThis.fetch(CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(
+          _buildChatPayload({
+            messages: [{ role: "user", content: "tiny overlapping call" }],
+          }),
+        ),
+      }),
+    ).rejects.toThrow(/ambiguous|overlap/i);
+
+    expect(getBeginCalls()).toBe(1);
+    firstGate.resolve(_healthyReadiness());
+    const primaryResponse = await primaryPending;
+    await primaryResponse.text();
+    expect(providerCalls).toHaveLength(1);
+    dispose();
+  });
 });

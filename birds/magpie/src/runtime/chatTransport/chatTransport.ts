@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Dispatcher } from "undici";
 import { z } from "zod";
 import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
@@ -14,6 +15,10 @@ import type {
 /** Exact prescribed local chat completions endpoint for Magpie. */
 export const CHAT_COMPLETIONS_URL =
   `${MAGPIE_MODEL.baseUrl}/chat/completions` as const;
+
+/** Internal request header correlating a normal turn with its physical send. */
+export const MAGPIE_TURN_CORRELATION_HEADER =
+  "x-magpie-turn-correlation" as const;
 
 const TRANSPORT_RECORD_SYMBOL = Symbol.for(
   "avandar.magpie.chatTransport.record.v1",
@@ -61,6 +66,35 @@ export type ChatTransportSession = Pick<
 /** Narrow accounting contract consumed by `installChatTransport`. */
 export type ChatTransportAccounting = Pick<InputAccounting, "begin">;
 
+/** Options controlling whether `dispose` leaves a detached admission gate. */
+export type ChatTransportDisposeOptions = {
+  /** Keep a fail-closed admission gate on `globalThis.fetch` for reload. */
+  keepGate?: boolean;
+};
+
+/** Idempotent cleanup callback returned by `installChatTransport`. */
+export type ChatTransportCleanup = (
+  options?: Readonly<ChatTransportDisposeOptions>,
+) => void;
+
+/** Inputs describing a physical provider request for turn correlation. */
+export type CorrelateAttemptInput = {
+  /** Stripped internal correlation token from `before_provider_headers`. */
+  correlationToken: string | undefined;
+  /** Canonical SHA-256 digest of compact `{ messages, tools }` JSON. */
+  payloadHash: string;
+};
+
+/** Correlation classification for one physical provider chat request. */
+export type AttemptCorrelationResult =
+  | {
+      kind: "primary";
+      shouldRecomputeEstimate: boolean;
+      onAttemptSettled: (succeeded2xx: boolean) => void;
+    }
+  | { kind: "auxiliary" }
+  | { kind: "reject-ambiguous"; message: string };
+
 /** Dependencies for installing Magpie's guarded provider chat transport. */
 export type InstallChatTransportOptions = {
   /** Active child session coordinator gating physical provider sends. */
@@ -73,6 +107,12 @@ export type InstallChatTransportOptions = {
   checkModel: () => ChatModelCheckResult;
   /** Optional predicate identifying normal hook-prepared assistant turns. */
   isPreparedTurn?: () => boolean;
+  /** Optional per-request correlator distinguishing primary and auxiliary. */
+  correlateAttempt?: (
+    input: Readonly<CorrelateAttemptInput>,
+  ) => AttemptCorrelationResult;
+  /** Optional callback invoked when a retained detached gate blocks a send. */
+  onGateBlocked?: () => Error;
 };
 
 /** Re-exported session types referenced by transport callers and tests. */
@@ -105,6 +145,7 @@ type TransportState = {
   isDisposed: boolean;
   disposeController: AbortController;
   activeAuxiliaryTokens: Set<SessionReservationToken>;
+  inFlightPrimaryCount: number;
 };
 
 type AuxiliaryReservationHandle = {
@@ -135,6 +176,7 @@ type CapturedAdmissionHeader = {
   parsedUrl: URL | undefined;
   method: string;
   headers: ReadonlyArray<readonly [string, string]>;
+  correlationToken: string | undefined;
   requestOptions: Readonly<CapturedRequestOptions>;
   callerSignal: AbortSignal | undefined;
   bodySource: CapturedBodySource;
@@ -144,6 +186,7 @@ type RequestSnapshot = {
   url: string;
   method: string;
   headers: ReadonlyArray<readonly [string, string]>;
+  correlationToken: string | undefined;
   bodyBytes: Uint8Array;
   isStreamed: boolean;
   requestOptions: Readonly<CapturedRequestOptions>;
@@ -525,10 +568,13 @@ function _decodeUtf8Bytes(
   }
 }
 
-/** Captures immutable header entries synchronously at admission. */
+/** Captures immutable headers and strips the internal correlation tag. */
 function _captureHeaders(
   options: Readonly<{ input: FetchInput; init: RequestInit | undefined }>,
-): Array<readonly [string, string]> {
+): {
+  headers: Array<readonly [string, string]>;
+  correlationToken: string | undefined;
+} {
   const rawHeaders =
     options.init?.headers !== undefined
       ? options.init.headers
@@ -536,6 +582,9 @@ function _captureHeaders(
         ? options.input.headers
         : undefined;
   const headers = new Headers(rawHeaders);
+  const correlationToken =
+    headers.get(MAGPIE_TURN_CORRELATION_HEADER) ?? undefined;
+  headers.delete(MAGPIE_TURN_CORRELATION_HEADER);
   const initBody = options.init?.body;
   if (
     initBody !== undefined &&
@@ -548,7 +597,7 @@ function _captureHeaders(
       headers.set("content-type", initBody.type);
     }
   }
-  return [...headers.entries()];
+  return { headers: [...headers.entries()], correlationToken };
 }
 
 /** Captures static non-body `RequestInit` metadata synchronously at entry. */
@@ -632,11 +681,16 @@ function _captureAdmissionHeader(
     callerSignal: AbortSignal | undefined;
   }>,
 ): CapturedAdmissionHeader {
+  const capturedHeaders = _captureHeaders({
+    input: options.input,
+    init: options.init,
+  });
   return {
     url: options.rawUrl,
     parsedUrl: options.parsedUrl,
     method: _extractMethod({ input: options.input, init: options.init }),
-    headers: _captureHeaders({ input: options.input, init: options.init }),
+    headers: capturedHeaders.headers,
+    correlationToken: capturedHeaders.correlationToken,
     requestOptions: _captureRequestOptions({
       input: options.input,
       init: options.init,
@@ -908,6 +962,7 @@ async function _materializeAndValidateSnapshot(
       url: admission.url,
       method: admission.method,
       headers: admission.headers,
+      correlationToken: admission.correlationToken,
       bodyBytes,
       isStreamed: parsed.payload.isStreamed,
       requestOptions: admission.requestOptions,
@@ -924,6 +979,23 @@ async function _validateProviderRequest(
   return await _materializeAndValidateSnapshot(options);
 }
 
+/**
+ * Computes a SHA-256 digest of compact `{ messages, tools }` JSON without
+ * retaining prompt text, used to correlate prepared turns and retries.
+ */
+export function hashChatPayload(
+  payload: Readonly<{
+    messages: readonly unknown[];
+    tools?: readonly unknown[];
+  }>,
+): string {
+  const compactJson = JSON.stringify({
+    messages: payload.messages,
+    tools: payload.tools,
+  });
+  return createHash("sha256").update(compactJson).digest("hex");
+}
+
 /** Returns true when the current fetch belongs to a hook-prepared turn. */
 function _isNormalPreparedTurn(state: Readonly<TransportState>): boolean {
   if (state.options.isPreparedTurn !== undefined) {
@@ -935,15 +1007,57 @@ function _isNormalPreparedTurn(state: Readonly<TransportState>): boolean {
   );
 }
 
+/** Classifies a physical provider fetch as primary, auxiliary, or ambiguous. */
+function _correlatePhysicalAttempt(
+  options: Readonly<{
+    state: TransportState;
+    snapshot: Readonly<RequestSnapshot>;
+    payload: Readonly<ParsedChatPayload>;
+  }>,
+): AttemptCorrelationResult {
+  const { state, snapshot, payload } = options;
+  if (state.options.correlateAttempt !== undefined) {
+    return state.options.correlateAttempt({
+      correlationToken: snapshot.correlationToken,
+      payloadHash: hashChatPayload(payload),
+    });
+  }
+  if (!_isNormalPreparedTurn(state)) {
+    return { kind: "auxiliary" };
+  }
+  if (state.inFlightPrimaryCount > 0) {
+    return {
+      kind: "reject-ambiguous",
+      message:
+        "Magpie blocked an ambiguous overlapping provider request while a primary attempt is in flight.",
+    };
+  }
+  state.inFlightPrimaryCount += 1;
+  let settled = false;
+  return {
+    kind: "primary",
+    shouldRecomputeEstimate: true,
+    onAttemptSettled: () => {
+      if (!settled) {
+        settled = true;
+        state.inFlightPrimaryCount = Math.max(
+          0,
+          state.inFlightPrimaryCount - 1,
+        );
+      }
+    },
+  };
+}
+
 /** Aligns hook estimate from the physical payload for normal turns. */
 function _prepareAccounting(
   options: Readonly<{
     state: Readonly<TransportState>;
     payload: Readonly<ParsedChatPayload>;
-    isNormalTurn: boolean;
+    shouldRecomputeEstimate: boolean;
   }>,
 ): void {
-  if (!options.isNormalTurn) {
+  if (!options.shouldRecomputeEstimate) {
     return;
   }
   options.state.options.accounting.begin({
@@ -1702,6 +1816,45 @@ async function _executeProviderAttempt(
   });
 }
 
+/** Executes an admitted physical attempt using its correlation result. */
+async function _executeCorrelatedAttempt(
+  options: Readonly<{
+    state: TransportState;
+    snapshot: Readonly<RequestSnapshot>;
+    payload: Readonly<ParsedChatPayload>;
+    correlation: AttemptCorrelationResult;
+  }>,
+): Promise<Response> {
+  const { state, snapshot, payload, correlation } = options;
+  if (correlation.kind === "reject-ambiguous") {
+    throw new Error(correlation.message);
+  }
+  if (correlation.kind === "auxiliary") {
+    return await _executeProviderAttempt({
+      state,
+      snapshot,
+      isNormalTurn: false,
+    });
+  }
+  let succeeded2xx = false;
+  try {
+    _prepareAccounting({
+      state,
+      payload,
+      shouldRecomputeEstimate: correlation.shouldRecomputeEstimate,
+    });
+    const response = await _executeProviderAttempt({
+      state,
+      snapshot,
+      isNormalTurn: true,
+    });
+    succeeded2xx = response.ok;
+    return response;
+  } finally {
+    correlation.onAttemptSettled(succeeded2xx);
+  }
+}
+
 /** Routes one intercepted `globalThis.fetch` call through Magpie guards. */
 async function _handleGuardedFetch(
   options: Readonly<{
@@ -1731,10 +1884,20 @@ async function _handleGuardedFetch(
     admission,
     precheckedModel: classified.modelCheck,
   });
-  const isNormalTurn = _isNormalPreparedTurn(state);
-  _prepareAccounting({ state, payload, isNormalTurn });
-  return await _executeProviderAttempt({ state, snapshot, isNormalTurn });
+  const correlation = _correlatePhysicalAttempt({ state, snapshot, payload });
+  return await _executeCorrelatedAttempt({
+    state,
+    snapshot,
+    payload,
+    correlation,
+  });
 }
+
+type DetachedGateState = {
+  baseFetch: typeof fetch;
+  isSuperseded: boolean;
+  onBlocked: () => Error;
+};
 
 /** Marks `state` disposed, aborts pending body reads, and clears tokens. */
 function _deactivateTransportState(state: TransportState): void {
@@ -1747,6 +1910,107 @@ function _deactivateTransportState(state: TransportState): void {
       ),
     );
   }
+}
+
+/** Routes a fetch through a detached fail-closed admission gate. */
+async function _handleDetachedGateFetch(
+  options: Readonly<{
+    gateState: Readonly<DetachedGateState>;
+    input: FetchInput;
+    init: RequestInit | undefined;
+  }>,
+): Promise<Response> {
+  const { gateState, input, init } = options;
+  const rawUrl = _extractRawUrl(input);
+  const parsedUrl = _tryParseUrl(rawUrl);
+  if (!_isProviderUrlByPath({ rawUrl, parsedUrl })) {
+    return await gateState.baseFetch(input, init);
+  }
+  if (gateState.isSuperseded) {
+    throw new Error(
+      "Magpie chat transport is no longer active for the current session.",
+    );
+  }
+  throw gateState.onBlocked();
+}
+
+/** Installs a tagged detached admission gate over `baseFetch`. */
+function _installDetachedGateOnFetch(
+  options: Readonly<{
+    baseFetch: typeof fetch;
+    onBlocked: () => Error;
+  }>,
+): () => void {
+  const gateState: DetachedGateState = {
+    baseFetch: options.baseFetch,
+    isSuperseded: false,
+    onBlocked: options.onBlocked,
+  };
+  const gateFetch: TaggedFetch = (input, init) => {
+    return _handleDetachedGateFetch({ gateState, input, init });
+  };
+  Object.defineProperty(gateFetch, TRANSPORT_RECORD_SYMBOL, {
+    value: {
+      baseFetch: options.baseFetch,
+      markSuperseded: () => {
+        gateState.isSuperseded = true;
+      },
+    } satisfies TransportRecord,
+    enumerable: false,
+    configurable: false,
+  });
+  globalThis.fetch = gateFetch;
+  return () => {
+    gateState.isSuperseded = true;
+    if (globalThis.fetch === gateFetch) {
+      globalThis.fetch = options.baseFetch;
+    }
+  };
+}
+
+/**
+ * Installs a fail-closed process-lifetime admission gate on `globalThis.fetch`
+ * without an active session, unwrapping any prior Magpie wrapper cleanly.
+ */
+export function installDetachedAdmissionGate(
+  options: Readonly<{ onBlocked: () => Error }>,
+): () => void {
+  const currentFetch = globalThis.fetch as TaggedFetch;
+  const priorRecord = currentFetch[TRANSPORT_RECORD_SYMBOL];
+  const baseFetch = priorRecord?.baseFetch ?? currentFetch;
+  priorRecord?.markSuperseded();
+  return _installDetachedGateOnFetch({
+    baseFetch,
+    onBlocked: options.onBlocked,
+  });
+}
+
+/** Builds the idempotent cleanup callback for an installed wrapper. */
+function _createTransportCleanup(
+  options: Readonly<{
+    state: TransportState;
+    wrappedFetch: TaggedFetch;
+    baseFetch: typeof fetch;
+    onGateBlocked: (() => Error) | undefined;
+  }>,
+): ChatTransportCleanup {
+  return (disposeOptions) => {
+    _deactivateTransportState(options.state);
+    if (globalThis.fetch !== options.wrappedFetch) {
+      return;
+    }
+    if (
+      disposeOptions?.keepGate === true &&
+      options.onGateBlocked !== undefined
+    ) {
+      _installDetachedGateOnFetch({
+        baseFetch: options.baseFetch,
+        onBlocked: options.onGateBlocked,
+      });
+      return;
+    }
+    globalThis.fetch = options.baseFetch;
+  };
 }
 
 /**
@@ -1762,7 +2026,7 @@ function _deactivateTransportState(state: TransportState): void {
  */
 export function installChatTransport(
   options: Readonly<InstallChatTransportOptions>,
-): () => void {
+): ChatTransportCleanup {
   const currentFetch = globalThis.fetch as TaggedFetch;
   const priorRecord = currentFetch[TRANSPORT_RECORD_SYMBOL];
   const baseFetch = priorRecord?.baseFetch ?? currentFetch;
@@ -1774,6 +2038,7 @@ export function installChatTransport(
     isDisposed: false,
     disposeController: new AbortController(),
     activeAuxiliaryTokens: new Set(),
+    inFlightPrimaryCount: 0,
   };
 
   const wrappedFetch: TaggedFetch = (input, init) => {
@@ -1791,11 +2056,10 @@ export function installChatTransport(
   });
 
   globalThis.fetch = wrappedFetch;
-
-  return () => {
-    _deactivateTransportState(state);
-    if (globalThis.fetch === wrappedFetch) {
-      globalThis.fetch = baseFetch;
-    }
-  };
+  return _createTransportCleanup({
+    state,
+    wrappedFetch,
+    baseFetch,
+    onGateBlocked: options.onGateBlocked,
+  });
 }

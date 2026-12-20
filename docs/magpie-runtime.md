@@ -543,13 +543,21 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   underlying fetch on `Symbol.for("avandar.magpie.chatTransport.record.v1")` so
   overlapping installs (such as reloads or interrupted shutdowns) unwrap and
   supersede the prior Magpie wrapper without stacking.
-- **Safe restoration and stale denial:** The returned cleanup function is
-  idempotent and restores `globalThis.fetch` only when the installed wrapper is
-  still current, never overwriting a newer owner or external override. Any
-  older client holding a stale or superseded wrapper is denied before any
-  provider send. Unrelated trusted extension fetches (and Ollama control paths
-  under `/api/tags`, `/api/show`, `/api/ps`, and `/api/generate`) are delegated
-  unchanged to the captured base fetch.
+- **Safe restoration, detached admission gate, and stale denial:** The returned
+  cleanup function is idempotent and accepts `{ keepGate?: boolean }`. On final
+  quit (`keepGate: false` / default), it restores `globalThis.fetch` only when
+  the installed wrapper is still current, never overwriting a newer owner or
+  external override. On replacement teardown (`reload`, `new`, `resume`,
+  `fork`, interrupted superseding, or failed `bindSession()` rollback via
+  `retainProcessAdmissionGate()`), Magpie keeps a detached fail-closed
+  admission gate on `globalThis.fetch` (preserving `baseFetch` for non-provider
+  fetches and unwrapping cleanly on replacement without stacking) so a failed
+  extension reload after either a healthy session or a latched failure never
+  leaves the running child without Magpie enforcement (zero provider work plus
+  a sanitized diagnostic). Any older client holding a stale or superseded
+  wrapper is denied before any provider send. Unrelated trusted extension
+  fetches (and Ollama control paths under `/api/tags`, `/api/show`, `/api/ps`,
+  and `/api/generate`) are delegated unchanged to the captured base fetch.
 
 ### Physical Send Rules, Retries, and Redirect Denial
 
@@ -569,14 +577,22 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   rejecting drifted `ctx.model.baseUrl` endpoints), and exact payload model
   `inkling-2-mini-128k`. Exact wire bytes, headers, and caller `Request`
   unread state (`bodyUsed === false`) are preserved without rewriting.
-- **Per-attempt checks and estimate alignment:** On each physical attempt
-  (including internal SDK retries after HTTP `503`), the transport aligns
-  normal hook estimates from the actual serialized `{ messages, tools }` via
-  `accounting.begin()` (which already resets raw stream state without a
-  redundant `resetAttempt()` and discards the parsed payload immediately),
-  awaits `session.beforeAttempt()`, and rechecks ownership, lock, latch, and
-  combined caller/session cancellation immediately before forwarding the
-  immutable snapshot through the captured base fetch.
+- **Per-attempt correlation, retries, and estimate alignment:** On normal turns,
+  `before_provider_headers` injects a private per-request
+  `x-magpie-turn-correlation` nonce that `chatTransport` strips at admission
+  before forwarding on the wire (preserving exact wire headers). `correlateAttempt`
+  correlates the primary turn and its internal SDK retries (after HTTP `503`,
+  including payloads transformed by later `before_provider_request` extensions)
+  strictly to that nonce, re-running `accounting.begin()` only when the
+  physical `{ messages, tools }` digest differs from the hook-prepared payload.
+  Overlapping auxiliary calls starting after primary preparation do not match
+  the active turn's nonce and are routed as auxiliary streams with their own
+  reservation and post-chat completion without mutating primary estimates or
+  raw usage; when header correlation is unavailable, ambiguous overlapping
+  fetches are rejected before mutating counts. Each physical attempt awaits
+  `session.beforeAttempt()` and rechecks ownership, lock, latch, and combined
+  caller/session cancellation immediately before forwarding the immutable
+  snapshot through the captured base fetch.
 - **Direct dispatch and manual redirect denial:** Every guarded send attaches
   Magpie's private direct Undici dispatcher (bypassing `HTTP_PROXY` /
   `HTTPS_PROXY` / `ALL_PROXY` and pi's `EnvHttpProxyAgent`) and
@@ -662,30 +678,41 @@ together with `isLockedModel()` and `restoreMagpieModel()` in
 - **Gate-first startup and per-turn hooks:** Every new session starts blocked.
   On `session_start`, Magpie binds the active context, publishes `"blocked"`,
   restores the locked model, and independently verifies the local resident via
-  `session.start()` before opening `input`. `before_provider_request` validates
-  lock and session state, begins per-request accounting
-  (`accounting.begin(event.payload)`), reserves the turn
-  (`session.reserveAttempt()`), returns `undefined` to preserve the payload,
-  and latches/aborts locally on any failure without throwing.
-  `installChatTransport()` enforces physical send rules and retries.
-  `after_provider_response` resets per-attempt raw stream state
-  (`accounting.resetAttempt()`) before raw chunks arrive so retries never carry
-  stale counts, and `provider_stream_event` verifies `event.provider`,
-  `event.api`, and `event.model` against `MAGPIE_MODEL` before passing
-  `event.data` to `accounting.observe()` (ignoring intermediate `usage: null`
-  frames without confusing them with a missing final usage frame).
-- **Pre-tool assistant verification, streaming caveat, and restart remedy:**
+  `session.start()` before opening `input`. `before_provider_headers` attaches
+  a private correlation nonce (stripped before wire send) to distinguish the
+  primary turn and its retries from overlapping auxiliary calls.
+  `before_provider_request` validates lock and session state, begins
+  per-request accounting (`accounting.begin(event.payload)`), captures the
+  active run's `ctx.signal`, reserves the turn (`session.reserveAttempt()`),
+  returns `undefined` to preserve the payload, and latches/aborts locally on
+  any failure without throwing. `installChatTransport()` enforces physical send
+  rules, per-turn correlation, and retries. `after_provider_response` resets
+  per-attempt raw stream state (`accounting.resetAttempt()`) before raw chunks
+  arrive so retries never carry stale counts, and `provider_stream_event`
+  verifies `event.provider`, `event.api`, `event.model`, and every reported
+  wire `chunk.model` (via `isTargetName()`, accepting exact bare or `:latest`
+  and latching `wire-model-mismatch` on contradictions without echoing
+  untrusted strings) before passing `event.data` to `accounting.observe()`
+  (ignoring intermediate `usage: null` frames without confusing them with a
+  missing final usage frame).
+- **Pre-tool assistant verification, run cancellation, streaming caveat, and restart remedy:**
   At assistant `message_end` (ignoring non-assistant roles), an already-latched
   runtime failure is never erased and always aborts and replaces the response.
   For a completed assistant turn (including `stop`, `toolUse`, and `length`
-  stops), Magpie verifies `ctx.model` and the message `provider`/`api`/`model`,
+  stops), Magpie verifies `ctx.model`, the message `provider`/`api`/`model`,
+  and any server `message.responseModel` override (via `isTargetName()`),
   reconciles `accounting.finish(message.usage)` against `raw` and
-  `input + cacheRead + cacheWrite`, rejects any `"input unverified"` or
-  `"possible input truncation"` verdict where
+  `input + cacheRead + cacheWrite`, rejects any wire-model contradiction or
+  `"input unverified"` / `"possible input truncation"` verdict where
   `shortfall >= max(2048, ceil(0.30 * estimate))` before `session.complete()`,
-  and requires a verified `session.complete({ verifiedInput })` (rechecking
-  ownership and model lock after renewal) before accepting the message and
-  updating the footer with the reconciled input count. On any integrity,
+  and runs `session.complete({ verifiedInput, signal: ctx.signal })`
+  (rechecking ownership and model lock after renewal) before accepting the
+  message and updating the footer with the reconciled input count. If the
+  active run aborts (`ctx.signal`) before or during delayed post-chat renewal,
+  Magpie releases the exact attempt via `session.cancelAttempt()`, preserves
+  the unlatched healthy session without publishing canceled input counts, and
+  returns an empty same-role `stopReason: "aborted"` replacement so tools do
+  not execute and follow-up prompts succeed. On any integrity, wire-model,
   post-check, or unexpected `message_end` verification failure, Magpie
   synchronously latches the process owner, aborts the active run, emits
   sanitized `Output.error` diagnostics naming the verdict, known counts
@@ -705,37 +732,53 @@ together with `isLockedModel()` and `restoreMagpieModel()` in
   and direct the person to check server usage reporting and active context
   (`ollama ps` and `ollama show inkling-2-mini-128k`), discard already-streamed
   text, and relaunch Magpie with a shorter fresh session.
-- **Ordinary errors, cancellations, compaction, and settlement:** Ordinary
-  unlatched `stopReason: "error"` (transport failure) and `"aborted"`
+- **Ordinary errors, cancellations, output truncation, compaction, and settlement:**
+  Ordinary unlatched `stopReason: "error"` (transport failure) and `"aborted"`
   (cancellation) assistant messages release the attempt reservation via
   `session.cancelAttempt()`, preserve the original message without latching,
   and record the terminal outcome separately from the process latch so retries
-  and interactive sessions can recover. A subsequent verified accepted turn
-  clears the recorded outcome; `agent_settled` releases any dangling
-  reservation, clears accounting, and marks unrecovered failed one-shot runs
-  nonzero (`json` and `print` modes only) while preserving exit `0` for
-  successful recoveries. Pending counts are cleared on every `message_end`
-  path (`finally`), `session_compact`, `session_compact_failed`,
-  `agent_settled`, retry replacement, and teardown, so post-compaction turns
-  always compute fresh estimates. Real-CLI end-to-end tests in
-  `birds/magpie/src/runtime/__tests__/cliIntegrity.test.ts` prove positive
-  control writes, blocked `write` tool calls leaving `marker.txt` absent across
-  truncation, missing/malformed/conflicting usage, and failed post-chat PS,
-  fully cached and `5001/1500/500 = 7001` cache splits, 503 and mid-stream drop
-  recoveries, nonzero unrecovered JSON transport failures, multi-turn `read`
-  and `write` runs, and RPC abort, compaction, queued steer/follow-up, and
-  post-latch persistence checks.
-- **Session switches and replacement teardown:** `session_before_switch`
-  preserves `assertBirdSession()` confinement (including `PI_PACKAGE_DIR`
-  `configDir` collision checks and the `reason === "new"` exception); a
-  cancelled foreign switch never disposes the active session or clears its
-  footer. On `session_shutdown` (`quit`, `reload`, `resume`, `new`, or `fork`),
-  only that instance cancels its own checks and timer, unsubscribes its
-  handlers, restores `globalThis.fetch` if still current, clears
-  `magpie-runtime` with `undefined`, and closes its private direct dispatcher
-  without resetting any latched process failure. If a prior shutdown was
-  interrupted, creating the replacement claims ownership first and silently
-  cleans up the superseded session without invoking stale UI contexts.
+  and interactive sessions can recover. Terminal `stopReason: "length"` with
+  verified input is tracked independently of input reliability: the session
+  stays unlatched and clears the flag if a later turn completes cleanly, while
+  a final truncated one-shot answer (`json` or `print` mode) emits a sanitized
+  incomplete-output diagnostic on stderr and sets nonzero exit at
+  `agent_settled`. A subsequent verified accepted turn clears the recorded
+  ordinary outcome; `agent_settled` releases any dangling reservation, clears
+  accounting, and marks unrecovered failed one-shot runs nonzero (`json` and
+  `print` modes only) while preserving exit `0` for successful recoveries.
+  Pending counts are cleared on every `message_end` path (`finally`),
+  `session_compact`, `session_compact_failed`, `agent_settled`, retry
+  replacement, and teardown, so post-compaction turns always compute fresh
+  estimates. Real-CLI end-to-end tests in
+  `birds/magpie/src/runtime/__tests__/cliLock.test.ts` and
+  `cliIntegrity.test.ts` share the unified POSIX process-group RPC driver and
+  JSONL/status/session readers in `cliFixture.ts`, proving positive control
+  writes, blocked `write` tool calls leaving `marker.txt` absent across
+  truncation, missing/malformed/conflicting usage, contradictory wire models,
+  and failed post-chat PS, `:latest` wire aliases, fully cached and
+  `5001/1500/500 = 7001` cache splits, 503 and mid-stream drop recoveries,
+  nonzero unrecovered JSON transport failures, text and JSON terminal `length`
+  exit and recovery, multi-turn `read` and `write` runs, failed extension
+  reloads leaving zero provider traffic after both healthy and latched
+  sessions, and independent RPC scenarios for mid-stream abort, delayed
+  post-chat renewal abort, compaction, queued steer/follow-up, and post-latch
+  persistence.
+- **Session switches, replacement teardown, and process admission gate:**
+  `session_before_switch` preserves `assertBirdSession()` confinement
+  (including `PI_PACKAGE_DIR` `configDir` collision checks and the
+  `reason === "new"` exception); a cancelled foreign switch never disposes the
+  active session or clears its footer. On `session_shutdown`, Magpie
+  distinguishes replacement (`reload`, `new`, `resume`, `fork`) from final
+  `quit`: every shutdown cancels only its own checks and timer, unsubscribes
+  its handlers, clears `magpie-runtime` with `undefined`, and closes its
+  private direct dispatcher without resetting any latched process failure,
+  while replacement shutdowns, interrupted superseding, and failed
+  `bindSession()` / `magpieModelLock()` setup (`retainProcessAdmissionGate()`)
+  keep the detached fail-closed admission gate installed on `globalThis.fetch`
+  so provider work remains blocked with zero wire traffic and a clear
+  diagnostic unless a replacement session binds and passes startup
+  verification. Only final `quit` (or explicit full `dispose()`) uninstalls
+  the transport gate when still current.
 - **Mode behavior and exit status:** Footer state is published via
   `ctx.ui.setStatus("magpie-runtime", text)` (forwarded as `setStatus`
   `extension_ui_request` events in RPC mode). On the first runtime fault,
