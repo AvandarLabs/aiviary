@@ -27,6 +27,10 @@ export const GRADER_CONTAINERS_FILE_ENV =
 export const GRADER_STAGING_DIRS_FILE_ENV =
   "MAGPIE_INNER_GRADER_STAGING_DIRS_FILE" as const;
 
+/** Env var holding the canonical parent-resolved host staging mount root. */
+export const GRADER_STAGING_ROOT_ENV =
+  "MAGPIE_INNER_GRADER_STAGING_ROOT" as const;
+
 /** Pattern validating Docker container IDs before control calls. */
 export const CONTAINER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
@@ -137,6 +141,7 @@ export type GradeContainerInvocation = {
   nodeBinDirHost?: string;
   containersFile?: string;
   stagingDirsFile?: string;
+  stagingMountRoot?: string;
   signal?: AbortSignal;
 };
 
@@ -176,6 +181,7 @@ export type GradeFixtureOptions = {
   nodeBinDirHost?: string;
   containersFile?: string;
   stagingDirsFile?: string;
+  stagingMountRoot?: string;
   signal?: AbortSignal;
   agentTimedOut?: boolean;
   nativeRunId?: string | null;
@@ -212,6 +218,7 @@ export type RunInnerCheckerOptions = {
   nodeBinDirHost?: string;
   containersFile?: string;
   stagingDirsFile?: string;
+  stagingMountRoot?: string;
   signal?: AbortSignal;
   repoRoot?: string;
 };
@@ -269,4 +276,5 @@ export const CHECKER_ENV_SCHEMA = z.strictObject({
   nodeBinDirHost: z.string().min(1).optional(),
   containersFile: z.string().min(1).optional(),
   stagingDirsFile: z.string().min(1).optional(),
+  stagingMountRoot: z.string().min(1).optional(),
 });

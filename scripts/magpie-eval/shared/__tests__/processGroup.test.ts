@@ -84,7 +84,6 @@ describe("processGroup termination, timer liveness, and failure propagation", ()
         'process.stdout.write(JSON.stringify({ exited, leaderPid: leader.pid }) + "\\n");',
       ].join("\n"),
     );
-    let grandchildPid: number | undefined;
     try {
       const { stdout } = await execFileAsync(process.execPath, [driverScript], {
         encoding: "utf8",
@@ -96,19 +95,15 @@ describe("processGroup termination, timer liveness, and failure propagation", ()
       };
       expect(parsed.exited).toBe(true);
       expect((await readFile(sigtermFile, "utf8")).trim()).toBe("caught");
-      grandchildPid = Number.parseInt(await readFile(childPidFile, "utf8"), 10);
+      const grandchildPid = Number.parseInt(
+        await readFile(childPidFile, "utf8"),
+        10,
+      );
       expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
       expect(grandchildPid).not.toBe(parsed.leaderPid);
       expect(_isPidAlive(grandchildPid)).toBe(false);
       expect(isProcessGroupAlive(parsed.leaderPid)).toBe(false);
     } finally {
-      if (grandchildPid !== undefined && _isPidAlive(grandchildPid)) {
-        try {
-          process.kill(grandchildPid, "SIGKILL");
-        } catch {
-          // Process already exited.
-        }
-      }
       await rm(tempRoot, { recursive: true, force: true });
     }
   }, 15_000);

@@ -21,6 +21,8 @@ try {
         process.env.MAGPIE_INNER_GRADER_CONTAINERS_FILE,
       MAGPIE_INNER_GRADER_STAGING_DIRS_FILE:
         process.env.MAGPIE_INNER_GRADER_STAGING_DIRS_FILE,
+      MAGPIE_INNER_GRADER_STAGING_ROOT:
+        process.env.MAGPIE_INNER_GRADER_STAGING_ROOT,
     },
     signal: abortController.signal,
   });

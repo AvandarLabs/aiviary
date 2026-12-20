@@ -64,6 +64,7 @@ export {
   getDockerHostFromEnv,
   getDockerMountTempRootFromEnv,
   getUvPythonInstallDirFromEnv,
+  resolveCanonicalDockerMountTempRoot,
 } from "./dockerEnv.ts";
 
 export { startGatedWorkerLifecycle } from "./dockerLifecycle.ts";

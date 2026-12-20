@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import {
   chmod,
   lstat,
@@ -9,9 +10,10 @@ import {
   symlink,
 } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { getErrorCode } from "../shared/fsNoFollow.ts";
 import type {
   ResolveDockerComposePluginPathOptions,
   ResolveDockerHostOptions,
@@ -328,22 +330,71 @@ export function getDockerMountTempRootFromEnv(
   return options.osTmpDir ?? tmpdir();
 }
 
+/** Resolves `targetPath` via `realpathSync`, walking to nearest existing dir. */
+function _canonicalizeExistingOrAncestorSync(
+  targetPath: string,
+  trailingSegments: readonly string[] = [],
+): string {
+  try {
+    const resolved = realpathSync(targetPath);
+    return trailingSegments.length === 0
+      ? resolved
+      : join(resolved, ...trailingSegments);
+  } catch (error: unknown) {
+    if (getErrorCode(error) !== "ENOENT") {
+      throw error;
+    }
+    const parent = dirname(targetPath);
+    if (parent === targetPath) {
+      return trailingSegments.length === 0
+        ? targetPath
+        : join(targetPath, ...trailingSegments);
+    }
+    return _canonicalizeExistingOrAncestorSync(parent, [
+      basename(targetPath),
+      ...trailingSegments,
+    ]);
+  }
+}
+
+/**
+ * Resolves one canonical, non-symlink host temp root for Docker bind mounts
+ * (resolving symlinked parents such as `/tmp` -> `/private/tmp` or overridden
+ * Linux `TMPDIR`) so parent and sterile child processes share the exact same
+ * staging mount root.
+ *
+ * @param options Optional platform/home/tmpdir overrides for testing.
+ * @returns Canonical absolute parent directory path.
+ */
+export function resolveCanonicalDockerMountTempRoot(
+  options: Readonly<ResolveDockerMountTempRootOptions> = {},
+): string {
+  const lexical = getDockerMountTempRootFromEnv(options);
+  const canonical = _canonicalizeExistingOrAncestorSync(lexical);
+  return _validateHostDirPath(
+    canonical,
+    "docker mount temp root",
+    "environment",
+  );
+}
+
 /**
  * Creates a canonical, non-symlink temporary directory (`0o755`) under a
  * Docker-mountable parent directory (`0o700` when created under `~/.cache`
  * on macOS) so container UID 10001 can read mounted trees under Colima.
  *
  * @param prefix Leaf directory prefix passed to `mkdtemp`.
- * @param options Optional explicit `baseDir` override for tests.
+ * @param options Optional explicit `baseDir` and private-base creation flags.
  * @returns Canonical path to the newly created temporary directory.
  */
 export async function createDockerMountTempDir(
   prefix: string,
-  options: Readonly<{ baseDir?: string }> = {},
+  options: Readonly<{ baseDir?: string; ensurePrivateBase?: boolean }> = {},
 ): Promise<string> {
   const baseDir = options.baseDir ?? getDockerMountTempRootFromEnv();
   const usePrivateBase =
-    options.baseDir !== undefined || process.platform === "darwin";
+    options.ensurePrivateBase ??
+    (options.baseDir !== undefined || process.platform === "darwin");
   if (usePrivateBase) {
     await mkdir(dirname(baseDir), { recursive: true });
     await _ensurePrivateNonSymlinkDir(baseDir);

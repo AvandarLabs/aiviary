@@ -9,6 +9,7 @@ import { getErrorCode, readRegularNoFollow } from "../shared/fsNoFollow.ts";
 import {
   createDockerMountTempDir,
   getDockerMountTempRootFromEnv,
+  resolveCanonicalDockerMountTempRoot,
   WORKER_UID_GID,
 } from "../supervisor/docker.ts";
 import {
@@ -245,6 +246,41 @@ export function appendBoundedStreamChunk(
     trailing.byteLength > 0 ? Uint8Array.from(trailing) : undefined;
 }
 
+/**
+ * Finalizes any pending incomplete trailing UTF-8 byte sequence at stream EOF,
+ * emitting U+FFFD replacement bytes when they fit within `maxBytes` or marking
+ * `truncated: true` when discarded so trailing bytes never vanish silently.
+ *
+ * @param target Mutable bounded capture buffer.
+ * @param maxBytes Hard upper byte limit for retained UTF-8 text.
+ */
+export function finalizeBoundedStream(
+  target: BoundedStreamBuffer,
+  maxBytes: number = MAX_GRADING_STREAM_BYTES,
+): void {
+  const pending = target.pendingBytes;
+  if (pending === undefined || pending.byteLength === 0) {
+    target.pendingBytes = undefined;
+    return;
+  }
+  target.pendingBytes = undefined;
+  if (target.truncated) {
+    return;
+  }
+  const remaining = Math.max(0, maxBytes - target.bytes);
+  const decoded = Buffer.from(
+    pending.buffer,
+    pending.byteOffset,
+    pending.byteLength,
+  ).toString("utf8");
+  const fitted = _trimTextToUtf8ByteLimit(decoded, remaining);
+  target.text += fitted;
+  target.bytes += Buffer.byteLength(fitted, "utf8");
+  if (fitted.length < decoded.length) {
+    target.truncated = true;
+  }
+}
+
 type GradingStreamState = {
   timedOut: boolean;
   launcherStarted: boolean;
@@ -474,11 +510,45 @@ export async function ensureRecordedGradingContainersRemoved(
   return results.every(Boolean);
 }
 
+/** Resolves one canonical non-symlink staging mount root for verification. */
+async function _resolveExpectedStagingParent(
+  explicitRoot?: string,
+): Promise<string | undefined> {
+  if (explicitRoot !== undefined) {
+    try {
+      assertSafeDockerBindPath(explicitRoot, "stagingMountRoot");
+    } catch {
+      return undefined;
+    }
+    try {
+      const stats = await lstat(explicitRoot);
+      if (stats.isSymbolicLink() || !stats.isDirectory()) {
+        return undefined;
+      }
+      const canonical = await realpath(explicitRoot);
+      return canonical === explicitRoot ? canonical : undefined;
+    } catch (error: unknown) {
+      if (getErrorCode(error) !== "ENOENT") {
+        return undefined;
+      }
+      const defaultDarwinRoot =
+        process.platform === "darwin"
+          ? resolveCanonicalDockerMountTempRoot()
+          : undefined;
+      return explicitRoot === defaultDarwinRoot ? explicitRoot : undefined;
+    }
+  }
+  const lexicalBase = getDockerMountTempRootFromEnv();
+  const canonicalBase = await realpath(lexicalBase).catch((error: unknown) => {
+    return getErrorCode(error) === "ENOENT" ? undefined : Promise.reject(error);
+  });
+  return canonicalBase ?? lexicalBase;
+}
+
 /** Validates, removes, and confirms absence of one host grading staging dir. */
 async function _removeAndConfirmStagingDir(
   stageRoot: string,
-  canonicalBase: string | undefined,
-  lexicalBase: string,
+  expectedParent: string,
 ): Promise<boolean> {
   if (
     stageRoot === "" ||
@@ -489,7 +559,6 @@ async function _removeAndConfirmStagingDir(
   ) {
     return false;
   }
-  const expectedParent = canonicalBase ?? lexicalBase;
   if (dirname(stageRoot) !== expectedParent) {
     return false;
   }
@@ -517,14 +586,16 @@ async function _removeAndConfirmStagingDir(
 
 /**
  * Removes and verifies removal of every host grading staging directory
- * recorded in `stagingDirsFile`, rejecting paths outside the Docker mount
- * temp root or any directory whose removal cannot be confirmed.
+ * recorded in `stagingDirsFile`, rejecting paths outside the trusted canonical
+ * staging mount root or any directory whose removal cannot be confirmed.
  *
  * @param stagingDirsFile Private outer-owned file containing staging dir paths.
+ * @param options Optional canonical `stagingMountRoot` shared with the child.
  * @returns `true` when the file is absent/empty or all staging dirs are gone.
  */
 export async function ensureRecordedGradingStagingDirsRemoved(
   stagingDirsFile: string,
+  options?: Readonly<{ stagingMountRoot?: string }>,
 ): Promise<boolean> {
   _assertSafeTrackingFilePath(stagingDirsFile, "Grader staging dirs file");
   let rawBytes: Buffer;
@@ -540,13 +611,15 @@ export async function ensureRecordedGradingStagingDirsRemoved(
   if (dirs.length === 0) {
     return true;
   }
-  const lexicalBase = getDockerMountTempRootFromEnv();
-  const canonicalBase = await realpath(lexicalBase).catch((error: unknown) => {
-    return getErrorCode(error) === "ENOENT" ? undefined : Promise.reject(error);
-  });
+  const expectedParent = await _resolveExpectedStagingParent(
+    options?.stagingMountRoot,
+  );
+  if (expectedParent === undefined) {
+    return false;
+  }
   const results = await Promise.all(
     dirs.map((stageRoot) => {
-      return _removeAndConfirmStagingDir(stageRoot, canonicalBase, lexicalBase);
+      return _removeAndConfirmStagingDir(stageRoot, expectedParent);
     }),
   );
   return results.every(Boolean);
@@ -635,6 +708,13 @@ function _bindGradingTermination(
   };
 }
 
+/** Finalizes grading stdout and stderr bounded buffers at child EOF. */
+function _finalizeGradingStreams(state: GradingStreamState): boolean {
+  finalizeBoundedStream(state.stdout, MAX_GRADING_STREAM_BYTES);
+  finalizeBoundedStream(state.stderr, MAX_GRADING_STREAM_BYTES);
+  return state.stdout.truncated || state.stderr.truncated;
+}
+
 /** Spawns the fresh offline Docker grading container inside the caller group. */
 function _spawnGradingDocker(
   options: Readonly<SpawnGradingDockerOptions>,
@@ -658,6 +738,7 @@ function _spawnGradingDocker(
       });
     };
     child.once("error", () => {
+      const outputTruncated = _finalizeGradingStreams(state);
       termination.triggerCleanup();
       settle({
         launcherStarted: false,
@@ -665,27 +746,66 @@ function _spawnGradingDocker(
         exitCode: null,
         tapOutput: "",
         cleanupFailed: true,
-        outputTruncated: state.stdout.truncated || state.stderr.truncated,
+        outputTruncated,
       });
     });
     child.once("close", (code) => {
+      const outputTruncated = _finalizeGradingStreams(state);
       settle({
         launcherStarted: state.launcherStarted,
         timedOut: state.timedOut,
         exitCode: code,
         tapOutput: state.stdout.text,
-        outputTruncated: state.stdout.truncated || state.stderr.truncated,
+        outputTruncated,
       });
     });
   });
+}
+
+/** Creates the per-attempt staging dir under the trusted canonical mount root. */
+async function _createGradingStageRoot(
+  fixtureId: string,
+  stagingMountRoot?: string,
+): Promise<string> {
+  const prefix = `magpie-grade-${fixtureId}-`;
+  if (stagingMountRoot === undefined) {
+    return createDockerMountTempDir(prefix);
+  }
+  assertSafeDockerBindPath(stagingMountRoot, "stagingMountRoot");
+  const exists = await lstat(stagingMountRoot)
+    .then(() => {
+      return true;
+    })
+    .catch((error: unknown) => {
+      return getErrorCode(error) === "ENOENT" ? false : Promise.reject(error);
+    });
+  if (exists) {
+    return createDockerMountTempDir(prefix, {
+      baseDir: stagingMountRoot,
+      ensurePrivateBase: false,
+    });
+  }
+  if (
+    process.platform === "darwin" &&
+    stagingMountRoot === resolveCanonicalDockerMountTempRoot()
+  ) {
+    return createDockerMountTempDir(prefix, {
+      baseDir: stagingMountRoot,
+      ensurePrivateBase: true,
+    });
+  }
+  throw new Error(
+    `Configured grading staging mount root does not exist: ${stagingMountRoot}`,
+  );
 }
 
 /** Stages a fresh grading directory (public + submission + hidden test). */
 async function _stageFreshGradingWorkDir(
   invocation: Readonly<GradeContainerInvocation>,
 ): Promise<{ stageRoot: string; workDir: string }> {
-  const stageRoot = await createDockerMountTempDir(
-    `magpie-grade-${invocation.fixture.id}-`,
+  const stageRoot = await _createGradingStageRoot(
+    invocation.fixture.id,
+    invocation.stagingMountRoot,
   );
   try {
     if (invocation.stagingDirsFile !== undefined) {

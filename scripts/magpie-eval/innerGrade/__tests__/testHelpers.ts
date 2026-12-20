@@ -21,6 +21,7 @@ import {
 } from "../../shared/processGroup.ts";
 import {
   appendBoundedStreamChunk,
+  finalizeBoundedStream,
   inspectLocalDirectoryTree,
   MAX_GRADING_STREAM_BYTES,
 } from "../innerGrade.ts";
@@ -143,6 +144,8 @@ function _executeTapInSandbox(
       launcherStarted: boolean,
       exitCode: number | null,
     ): void => {
+      finalizeBoundedStream(buffers.stdout, options.maxOutputBytes);
+      finalizeBoundedStream(buffers.stderr, options.maxOutputBytes);
       _settleTapSandboxResult({
         child,
         timer,

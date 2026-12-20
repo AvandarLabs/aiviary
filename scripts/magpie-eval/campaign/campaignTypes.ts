@@ -156,7 +156,7 @@ export type ExecutionState = {
 
 /** Options for running native inner `smevals report`. */
 export type RunInnerNativeReportOptions = {
-  state: Readonly<ExecutionState>;
+  state: ExecutionState;
   slot: Readonly<Slot>;
   runsDir: string;
   uvCacheDir: string;

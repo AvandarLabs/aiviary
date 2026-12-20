@@ -279,4 +279,75 @@ describe("inner resilience against partial stops, corrupt YAML, and races", () =
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("resolves registered teardown cleanly on ENOENT spawn error while keeping cleanup rejections fatal (F2)", async () => {
+    const tempRoot = await realpath(
+      await mkdtemp(join(tmpdir(), "magpie-inner-teardown-f2-")),
+    );
+    const missingBin = join(tempRoot, "definitely-missing-uvx");
+    let absentTeardown: (() => Promise<void>) | undefined;
+    try {
+      await expect(
+        runTrackedNativeProcess({
+          runner: spawnNativeProcess,
+          abortLabel: "Inner smevals run",
+          onTeardownRegistered: (teardown) => {
+            absentTeardown = teardown;
+          },
+          invocation: {
+            command: missingBin,
+            argv: ["--version"],
+            cwd: tempRoot,
+            env: { PATH: process.env.PATH ?? "" },
+          },
+        }),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      expect(absentTeardown).toBeTypeOf("function");
+      await expect(absentTeardown!()).resolves.toBeUndefined();
+
+      // Absent command paired with real cleanup failure must STILL reject teardown.
+      const fakeBinDir = join(tempRoot, "bin");
+      const fakeDocker = join(fakeBinDir, "docker");
+      const containersFile = join(tempRoot, "grader-containers.txt");
+      await mkdir(fakeBinDir, { mode: 0o700 });
+      await writeFile(
+        fakeDocker,
+        [
+          `#!${process.execPath}`,
+          'process.stderr.write("Error response from daemon: busy\\n");',
+          "process.exit(1);",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      await chmod(fakeDocker, 0o755);
+      await writeFile(containersFile, "magpie-grade-abcdef0123456789\n", {
+        mode: 0o600,
+      });
+      let cleanupFailTeardown: (() => Promise<void>) | undefined;
+      await expect(
+        runTrackedNativeProcess({
+          runner: spawnNativeProcess,
+          abortLabel: "Inner smevals run",
+          onTeardownRegistered: (teardown) => {
+            cleanupFailTeardown = teardown;
+          },
+          invocation: {
+            command: missingBin,
+            argv: ["--version"],
+            cwd: tempRoot,
+            env: {
+              PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+              [GRADER_CONTAINERS_FILE_ENV]: containersFile,
+            },
+          },
+        }),
+      ).rejects.toThrow(/container removal/i);
+      expect(cleanupFailTeardown).toBeTypeOf("function");
+      await expect(cleanupFailTeardown!()).rejects.toThrow(
+        /container removal/i,
+      );
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -48,6 +48,10 @@ export const GRADER_CONTAINERS_FILE_ENV =
 export const GRADER_STAGING_DIRS_FILE_ENV =
   "MAGPIE_INNER_GRADER_STAGING_DIRS_FILE" as const;
 
+/** Environment variable holding the canonical grader staging mount root. */
+export const GRADER_STAGING_ROOT_ENV =
+  "MAGPIE_INNER_GRADER_STAGING_ROOT" as const;
+
 /** Environment variable holding the staged Node binary directory. */
 export const STAGED_NODE_ENV = "MAGPIE_STAGED_NODE" as const;
 
@@ -110,6 +114,7 @@ export type BuildSmevalsToolEnvOptions = {
   graderImageDigest?: string;
   graderContainersFile?: string;
   graderStagingDirsFile?: string;
+  graderStagingRoot?: string;
   stagedNode?: string;
 };
 

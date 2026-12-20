@@ -10,6 +10,7 @@ import {
   DEFAULT_GRADING_CEILING_MS,
   GRADER_CONTAINERS_FILE_ENV,
   GRADER_STAGING_DIRS_FILE_ENV,
+  GRADER_STAGING_ROOT_ENV,
 } from "./innerGradeTypes.ts";
 import type {
   CheckerExecutionResult,
@@ -27,6 +28,7 @@ import { assertAbsoluteCanonicalDir } from "./treeInspect.ts";
 export {
   appendBoundedStreamChunk,
   buildGradingContainerArgv,
+  finalizeBoundedStream,
 } from "./dockerGrader.ts";
 export {
   DEFAULT_GRADING_CEILING_MS,
@@ -56,15 +58,18 @@ export {
   inspectLocalDirectoryTree,
 } from "./treeInspect.ts";
 
-/** Validates optional host `nodeBinDirHost` against symlinks and colons. */
-async function _validateOptionalNodeBinDir(
-  nodeBinDirHost: string | undefined,
+/** Validates optional host bind paths (`nodeBinDirHost`, `stagingMountRoot`). */
+async function _validateOptionalHostBindPaths(
+  options: Readonly<GradeFixtureOptions>,
 ): Promise<string | undefined> {
-  if (nodeBinDirHost === undefined) {
+  if (options.stagingMountRoot !== undefined) {
+    assertSafeDockerBindPath(options.stagingMountRoot, "stagingMountRoot");
+  }
+  if (options.nodeBinDirHost === undefined) {
     return undefined;
   }
-  assertSafeDockerBindPath(nodeBinDirHost, "nodeBinDirHost");
-  return assertAbsoluteCanonicalDir(nodeBinDirHost, "nodeBinDirHost");
+  assertSafeDockerBindPath(options.nodeBinDirHost, "nodeBinDirHost");
+  return assertAbsoluteCanonicalDir(options.nodeBinDirHost, "nodeBinDirHost");
 }
 
 /**
@@ -80,9 +85,7 @@ export async function gradeFixture(
 ): Promise<Grade> {
   const nativeRunId = options.nativeRunId ?? null;
   const nativeGradeOrTrialId = options.nativeGradeOrTrialId ?? null;
-  const validatedNodeBinDir = await _validateOptionalNodeBinDir(
-    options.nodeBinDirHost,
-  );
+  const validatedNodeBinDir = await _validateOptionalHostBindPaths(options);
   const fixture = await loadFixture(options.id, options.repoRoot);
   const loaded = await readVerifiedSnapshot(options.runDir, fixture);
   if (!loaded.ok) {
@@ -108,6 +111,7 @@ export async function gradeFixture(
     nodeBinDirHost: validatedNodeBinDir,
     containersFile: options.containersFile,
     stagingDirsFile: options.stagingDirsFile,
+    stagingMountRoot: options.stagingMountRoot,
     signal: options.signal,
   });
   return classifyContainerResult({
@@ -198,6 +202,8 @@ export async function runInnerChecker(
       options.containersFile ?? options.env[GRADER_CONTAINERS_FILE_ENV],
     stagingDirsFile:
       options.stagingDirsFile ?? options.env[GRADER_STAGING_DIRS_FILE_ENV],
+    stagingMountRoot:
+      options.stagingMountRoot ?? options.env[GRADER_STAGING_ROOT_ENV],
   });
   if (
     !parsedEnv.success ||
@@ -216,6 +222,7 @@ export async function runInnerChecker(
       nodeBinDirHost: parsedEnv.data.nodeBinDirHost,
       containersFile: parsedEnv.data.containersFile,
       stagingDirsFile: parsedEnv.data.stagingDirsFile,
+      stagingMountRoot: parsedEnv.data.stagingMountRoot,
       signal: options.signal,
       repoRoot: options.repoRoot,
     });

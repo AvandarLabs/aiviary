@@ -18,6 +18,7 @@ import {
   buildDefaultHostToolPath,
   getDockerHostFromEnv,
   getUvPythonInstallDirFromEnv,
+  resolveCanonicalDockerMountTempRoot,
 } from "../supervisor/docker.ts";
 import {
   CONTROL_RUNS_ENV,
@@ -28,6 +29,7 @@ import {
   GRADER_CONTAINERS_FILE_ENV,
   GRADER_IMAGE_ENV,
   GRADER_STAGING_DIRS_FILE_ENV,
+  GRADER_STAGING_ROOT_ENV,
   SMEVALS_PIN,
   STAGED_NODE_ENV,
 } from "./innerTypes.ts";
@@ -179,6 +181,8 @@ export function buildSmevalsToolEnv(
     TERM: "dumb",
     NO_COLOR: "1",
   };
+  const graderStagingRoot =
+    options.graderStagingRoot ?? resolveCanonicalDockerMountTempRoot();
   const optionalPairs: ReadonlyArray<readonly [string, string | undefined]> = [
     ["DOCKER_HOST", options.dockerHost],
     ["UV_PYTHON_INSTALL_DIR", options.uvPythonInstallDir],
@@ -189,6 +193,7 @@ export function buildSmevalsToolEnv(
     [GRADER_IMAGE_ENV, options.graderImageDigest],
     [GRADER_CONTAINERS_FILE_ENV, options.graderContainersFile],
     [GRADER_STAGING_DIRS_FILE_ENV, options.graderStagingDirsFile],
+    [GRADER_STAGING_ROOT_ENV, graderStagingRoot],
     [STAGED_NODE_ENV, options.stagedNode],
   ];
   optionalPairs.forEach(([key, value]) => {
@@ -246,10 +251,13 @@ async function _confirmNativeCleanup(
           invocation.env,
         );
   const stagingDirsFile = invocation.env[GRADER_STAGING_DIRS_FILE_ENV];
+  const stagingMountRoot = invocation.env[GRADER_STAGING_ROOT_ENV];
   const stagingDirsRemoved =
     stagingDirsFile === undefined || !containersRemoved
       ? containersRemoved
-      : await ensureRecordedGradingStagingDirsRemoved(stagingDirsFile);
+      : await ensureRecordedGradingStagingDirsRemoved(stagingDirsFile, {
+          stagingMountRoot,
+        });
   if (!groupExited) {
     throw new Error(
       `Native process group ${child.pid ?? "unknown"} remained alive after SIGKILL cleanup.`,
@@ -305,6 +313,112 @@ function _captureNativeOutput(child: ReturnType<typeof spawn>): {
   };
 }
 
+const CONFIRMED_CLEANUP_PRIMARY_ERRORS = new WeakSet<object>();
+
+/** Marks a primary spawn error whose process/resource cleanup succeeded. */
+function _markConfirmedCleanupPrimaryError(error: unknown): void {
+  if (typeof error === "object" && error !== null) {
+    CONFIRMED_CLEANUP_PRIMARY_ERRORS.add(error);
+  }
+}
+
+/** Returns true iff `error` is a primary spawn error with confirmed cleanup. */
+function _isConfirmedCleanupPrimaryError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    CONFIRMED_CLEANUP_PRIMARY_ERRORS.has(error)
+  );
+}
+
+/** Invokes `runner`, converting any synchronous throw into a rejected promise. */
+function _invokeNativeRunner(
+  runner: NativeProcessRunner,
+  invocation: Readonly<NativeProcessInvocation>,
+): Promise<NativeProcessResult> {
+  try {
+    return runner(invocation);
+  } catch (error: unknown) {
+    return Promise.reject(error);
+  }
+}
+
+/** Confirms cleanup after child error/close and settles the run promise. */
+function _finalizeNativeChildExit(options: {
+  child: ReturnType<typeof spawn>;
+  invocation: Readonly<NativeProcessInvocation>;
+  forceImmediateKill: boolean;
+  onConfirmed: () => void;
+  primaryError?: Error;
+  reject: (reason: unknown) => void;
+}): void {
+  void _confirmNativeCleanup(
+    options.child,
+    options.invocation,
+    options.forceImmediateKill,
+  ).then(
+    () => {
+      options.onConfirmed();
+    },
+    (cleanupError: unknown) => {
+      options.reject(_toNativeCleanupError(cleanupError, options.primaryError));
+    },
+  );
+}
+
+type NativeChildSettlementOptions = {
+  child: ReturnType<typeof spawn>;
+  invocation: Readonly<NativeProcessInvocation>;
+  capture: Readonly<{ getOutput: () => { stdout: string; stderr: string } }>;
+  cleanupTimers: () => void;
+  resolvePromise: (result: NativeProcessResult) => void;
+  reject: (reason: unknown) => void;
+};
+
+/** Wires `error` and `close` cleanup confirmation handlers onto `child`. */
+function _attachNativeChildSettlement(
+  options: Readonly<NativeChildSettlementOptions>,
+): void {
+  let settled = false;
+  const settleOnce = (
+    forceImmediateKill: boolean,
+    onConfirmed: () => void,
+    primaryError?: Error,
+  ): void => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    options.cleanupTimers();
+    _finalizeNativeChildExit({
+      child: options.child,
+      invocation: options.invocation,
+      forceImmediateKill,
+      primaryError,
+      reject: options.reject,
+      onConfirmed,
+    });
+  };
+  options.child.once("error", (error) => {
+    settleOnce(
+      true,
+      () => {
+        _markConfirmedCleanupPrimaryError(error);
+        options.reject(error);
+      },
+      error,
+    );
+  });
+  options.child.once("close", (code) => {
+    settleOnce(false, () => {
+      options.resolvePromise({
+        exitCode: code,
+        ...options.capture.getOutput(),
+      });
+    });
+  });
+}
+
 /** Default native process runner spawning `uvx` directly without a shell. */
 export function spawnNativeProcess(
   invocation: Readonly<NativeProcessInvocation>,
@@ -319,29 +433,13 @@ export function spawnNativeProcess(
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
-    const capture = _captureNativeOutput(child);
-    const cleanup = _bindNativeChildTimers(child, invocation.signal);
-    child.once("error", (error) => {
-      cleanup();
-      void _confirmNativeCleanup(child, invocation, true).then(
-        () => {
-          reject(error);
-        },
-        (cleanupError: unknown) => {
-          reject(_toNativeCleanupError(cleanupError, error));
-        },
-      );
-    });
-    child.once("close", (code) => {
-      cleanup();
-      void _confirmNativeCleanup(child, invocation, false).then(
-        () => {
-          resolvePromise({ exitCode: code, ...capture.getOutput() });
-        },
-        (cleanupError: unknown) => {
-          reject(_toNativeCleanupError(cleanupError));
-        },
-      );
+    _attachNativeChildSettlement({
+      child,
+      invocation,
+      capture: _captureNativeOutput(child),
+      cleanupTimers: _bindNativeChildTimers(child, invocation.signal),
+      resolvePromise,
+      reject,
     });
   });
 }
@@ -355,24 +453,26 @@ export async function runTrackedNativeProcess(options: {
     teardown: () => Promise<void>,
   ) => void | Promise<void>;
 }): Promise<NativeProcessResult> {
-  let teardownError: unknown;
-  let hasTeardownError = false;
+  let cleanupError: unknown;
+  let hasCleanupError = false;
   let processSettled: Promise<void> = Promise.resolve();
   await options.onTeardownRegistered?.(async () => {
     await processSettled;
-    if (hasTeardownError) {
-      throw teardownError;
+    if (hasCleanupError) {
+      throw cleanupError;
     }
   });
   if (options.invocation.signal?.aborted === true) {
     throw new Error(`${options.abortLabel} aborted before launch.`);
   }
-  const runPromise = options.runner(options.invocation);
+  const runPromise = _invokeNativeRunner(options.runner, options.invocation);
   processSettled = runPromise.then(
     () => {},
     (error: unknown) => {
-      teardownError = error;
-      hasTeardownError = true;
+      if (!_isConfirmedCleanupPrimaryError(error)) {
+        cleanupError = error;
+        hasCleanupError = true;
+      }
     },
   );
   return runPromise;
