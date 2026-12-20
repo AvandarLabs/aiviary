@@ -814,7 +814,64 @@ describe("createSession", () => {
     await session.dispose();
   });
 
-  it("preserves longer and indefinite pre-existing leases, reports chat shortening, and refuses unsafe mixed renewal", async () => {
+  it("preserves a finite 30m pre-existing lease until chat shortens it to 5m", async () => {
+    const owner = createSessionOwner();
+    const warnings: string[] = [];
+    const published: Array<string | undefined> = [];
+    const transport = _createFakeOllamaTransport({
+      expiresAtMs: Date.now() + 1_800_000,
+    });
+    const ollama = createOllama({ fetcher: transport.fetcher });
+
+    const session = createSession({
+      owner,
+      publish: (status) => {
+        published.push(status);
+      },
+      check: createReadinessCheck({
+        ollama,
+        now: () => {
+          return Date.now();
+        },
+        onWarning: (warning) => {
+          warnings.push(warning);
+        },
+      }),
+      onDispose: () => {
+        return ollama.close();
+      },
+    });
+
+    // Finite 30m lease passes start, 2m idle tick, and request with 0 acquires.
+    const started = await session.start();
+    expect(started.ok).toBe(true);
+    expect(started.ok && started.resident.hasLongerLease).toBe(true);
+    expect(started.ok && started.resident.isIndefiniteLease).toBe(false);
+    expect(_countGenerateRequests(transport.requests)).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(_countGenerateRequests(transport.requests)).toBe(0);
+
+    expect((await session.beforeAttempt()).ok).toBe(true);
+    expect(_countGenerateRequests(transport.requests)).toBe(0);
+
+    // Chat shortens the 30m lease to 5m: complete warns and renews to 10m.
+    transport.state.expiresAtMs = Date.now() + 300_000;
+    const completed = await session.complete({ verifiedInput: 3072 });
+    expect(completed.ok).toBe(true);
+    expect(completed.ok && completed.resident.acquired).toBe(true);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("shortened");
+    expect(_countGenerateRequests(transport.requests)).toBe(1);
+    expect(published.at(-1)).toBe(
+      "ready · ollama/inkling-2-mini-128k · 3072/131072 · 22.0 GiB",
+    );
+    expect(vi.getTimerCount()).toBe(1);
+
+    await session.dispose();
+  });
+
+  it("preserves indefinite pre-existing leases, reports chat shortening, and refuses unsafe mixed renewal", async () => {
     const owner = createSessionOwner();
     const warnings: string[] = [];
     const failures: SessionFailure[] = [];
@@ -1458,5 +1515,319 @@ describe("createSession", () => {
     await _flushMicrotasks();
     expect(owner.getFailure()).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps generation reserved when overlapping beforeAttempt aborts or cancelAttempt races pending beforeAttempt", async () => {
+    const owner = createSessionOwner();
+    const request1 = _createDeferred<ReadinessResult>();
+    const request2 = _createDeferred<ReadinessResult>();
+    const request3 = _createDeferred<ReadinessResult>();
+    const phases: ChildReadinessPhase[] = [];
+    let requestCalls = 0;
+
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        phases.push(request.phase);
+        if (request.phase === "request") {
+          requestCalls += 1;
+          if (requestCalls === 1) {
+            return _awaitDeferredWithAbort({
+              deferred: request1,
+              signal: request.signal,
+            });
+          }
+          if (requestCalls === 2) {
+            return request2.promise;
+          }
+          return request3.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    await session.start();
+    expect(vi.getTimerCount()).toBe(1);
+
+    // 1. Overlapping beforeAttempt: first aborts while second stays queued.
+    const abort1 = new AbortController();
+    const attempt1 = session.beforeAttempt(abort1.signal);
+    const attempt2 = session.beforeAttempt();
+    const abortErr1 = new Error("first attempt aborted");
+    abort1.abort(abortErr1);
+    await expect(attempt1).rejects.toBe(abortErr1);
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    request2.resolve(_healthyResult());
+    const outcome2 = await attempt2;
+    expect(outcome2.ok).toBe(true);
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(360_000);
+    expect(
+      phases.filter((phase) => {
+        return phase === "idle";
+      }),
+    ).toHaveLength(0);
+
+    // 2. cancelAttempt while a new beforeAttempt is pending must not arm timer.
+    const attempt3 = session.beforeAttempt();
+    session.cancelAttempt();
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    request3.resolve(_healthyResult());
+    const outcome3 = await attempt3;
+    expect(outcome3.ok).toBe(true);
+    expect(session.getSnapshot().isGenerating).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(360_000);
+    expect(
+      phases.filter((phase) => {
+        return phase === "idle";
+      }),
+    ).toHaveLength(0);
+
+    // Completing ends generation and rearms exactly one idle timer.
+    expect((await session.complete()).ok).toBe(true);
+    expect(session.getSnapshot().isGenerating).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+    await session.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 3. When all overlapping attempts abort, reservation releases and rearms.
+    const abortA = new AbortController();
+    const abortB = new AbortController();
+    const neverResolving = _createDeferred<ReadinessResult>();
+    const owner2 = createSessionOwner();
+    const session2 = createSession({
+      owner: owner2,
+      publish: _noop,
+      check: (request) => {
+        if (request.phase === "request") {
+          return _awaitDeferredWithAbort({
+            deferred: neverResolving,
+            signal: request.signal,
+          });
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    await session2.start();
+    const overlapA = session2.beforeAttempt(abortA.signal);
+    const overlapB = session2.beforeAttempt(abortB.signal);
+    const errA = new Error("abort A");
+    const errB = new Error("abort B");
+    abortA.abort(errA);
+    await expect(overlapA).rejects.toBe(errA);
+    expect(session2.getSnapshot().isGenerating).toBe(true);
+    abortB.abort(errB);
+    await expect(overlapB).rejects.toBe(errB);
+    await _flushMicrotasks();
+    expect(session2.getSnapshot().isGenerating).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await session2.dispose();
+  });
+
+  it("returns rejected Promises instead of throwing sync on pre-aborted signals and disposed or replaced sessions", async () => {
+    const owner = createSessionOwner();
+    const checkCalls: ChildReadinessPhase[] = [];
+    const session = createSession({
+      owner,
+      publish: _noop,
+      check: (request) => {
+        checkCalls.push(request.phase);
+        return Promise.resolve(_healthyResult());
+      },
+    });
+
+    const preAborted = new AbortController();
+    const preAbortError = new Error("already aborted");
+    preAborted.abort(preAbortError);
+
+    // Pre-aborted signals must return rejected Promises without sync throw.
+    const startRejected = session.start(preAborted.signal);
+    await expect(startRejected).rejects.toBe(preAbortError);
+    expect(checkCalls).toEqual([]);
+
+    expect((await session.start()).ok).toBe(true);
+    const attemptRejected = session.beforeAttempt(preAborted.signal);
+    await expect(attemptRejected).rejects.toBe(preAbortError);
+    const completeRejected = session.complete({ signal: preAborted.signal });
+    await expect(completeRejected).rejects.toBe(preAbortError);
+    expect(checkCalls).toEqual(["start"]);
+    expect(owner.getFailure()).toBeUndefined();
+
+    // Calls after dispose must return rejected Promises without sync throw.
+    await session.dispose();
+    const disposedStart = session.start();
+    await expect(disposedStart).rejects.toThrow(/disposed/i);
+    const disposedAttempt = session.beforeAttempt();
+    await expect(disposedAttempt).rejects.toThrow(/disposed/i);
+    const disposedComplete = session.complete();
+    await expect(disposedComplete).rejects.toThrow(/disposed/i);
+
+    // Calls after replacement must return rejected Promises without sync throw.
+    const sessionA = createSession({
+      owner,
+      publish: _noop,
+      check: () => {
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    await sessionA.start();
+    const sessionB = createSession({
+      owner,
+      publish: _noop,
+      check: () => {
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    const replacedStart = sessionA.start();
+    await expect(replacedStart).rejects.toThrow(/replaced/i);
+    const replacedAttempt = sessionA.beforeAttempt();
+    await expect(replacedAttempt).rejects.toThrow(/replaced/i);
+    const replacedComplete = sessionA.complete();
+    await expect(replacedComplete).rejects.toThrow(/replaced/i);
+    await sessionB.dispose();
+  });
+
+  it("settles immediately when abort fires synchronously inside check or publish before listener attachment", async () => {
+    // 1. Synchronous caller abort inside check with a never-settling promise.
+    const owner1 = createSessionOwner();
+    const abortInsideCheck = new AbortController();
+    const checkAbortErr = new Error("aborted synchronously inside check");
+    const stuckDeferred = _createDeferred<ReadinessResult>();
+    const session1 = createSession({
+      owner: owner1,
+      publish: _noop,
+      check: (request) => {
+        if (request.phase === "request") {
+          abortInsideCheck.abort(checkAbortErr);
+          return stuckDeferred.promise;
+        }
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    await session1.start();
+    await expect(session1.beforeAttempt(abortInsideCheck.signal)).rejects.toBe(
+      checkAbortErr,
+    );
+    expect(session1.getSnapshot().isGenerating).toBe(false);
+    expect(owner1.getFailure()).toBeUndefined();
+    await session1.dispose();
+
+    // 2. Synchronous dispose inside check settles immediately without hanging.
+    const owner2 = createSessionOwner();
+    const holder2: { session: ReturnType<typeof createSession> | undefined } = {
+      session: undefined,
+    };
+    const stuckStart = _createDeferred<ReadinessResult>();
+    holder2.session = createSession({
+      owner: owner2,
+      publish: _noop,
+      check: () => {
+        void holder2.session?.dispose();
+        return stuckStart.promise;
+      },
+    });
+    await expect(holder2.session.start()).rejects.toThrow(/disposed/i);
+    expect(owner2.getFailure()).toBeUndefined();
+
+    // 3. Synchronous fail inside check resolves with the latched failure.
+    const owner3 = createSessionOwner();
+    const holder3: { session: ReturnType<typeof createSession> | undefined } = {
+      session: undefined,
+    };
+    const syncFailure: SessionFailure = {
+      available: false,
+      code: "sync-fault",
+      message: "Failed synchronously inside check.",
+      fix: "Relaunch Magpie.",
+    };
+    const stuckFail = _createDeferred<ReadinessResult>();
+    holder3.session = createSession({
+      owner: owner3,
+      publish: _noop,
+      check: () => {
+        holder3.session?.fail(syncFailure);
+        return stuckFail.promise;
+      },
+    });
+    const failedOutcome = await holder3.session.start();
+    expect(failedOutcome.ok).toBe(false);
+    expect(!failedOutcome.ok && failedOutcome.failure.code).toBe("sync-fault");
+    await holder3.session.dispose();
+
+    // 4. Synchronous caller abort inside publish skips check without hanging.
+    const owner4 = createSessionOwner();
+    const abortInsidePublish = new AbortController();
+    const publishAbortErr = new Error("aborted synchronously inside publish");
+    let checkCalls4 = 0;
+    let shouldAbortOnWaiting = false;
+    const session4 = createSession({
+      owner: owner4,
+      publish: (status) => {
+        if (shouldAbortOnWaiting && status?.startsWith("waiting")) {
+          abortInsidePublish.abort(publishAbortErr);
+        }
+      },
+      check: () => {
+        checkCalls4 += 1;
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    await session4.start();
+    shouldAbortOnWaiting = true;
+    await expect(
+      session4.beforeAttempt(abortInsidePublish.signal),
+    ).rejects.toBe(publishAbortErr);
+    expect(checkCalls4).toBe(1);
+    expect(session4.getSnapshot().isGenerating).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+    await session4.dispose();
+  });
+
+  it("does not clear a replacement footer if an abort listener claims ownership during dispose", async () => {
+    const owner = createSessionOwner();
+    const sharedFooter: Array<string | undefined> = [];
+    const session1 = createSession({
+      owner,
+      publish: (status) => {
+        sharedFooter.push(status);
+      },
+      check: () => {
+        return Promise.resolve(_healthyResult());
+      },
+    });
+    await session1.start();
+
+    let replacement: ReturnType<typeof createSession> | undefined;
+    session1.signal.addEventListener(
+      "abort",
+      () => {
+        replacement = createSession({
+          owner,
+          publish: (status) => {
+            sharedFooter.push(status);
+          },
+          check: () => {
+            return Promise.resolve(_healthyResult());
+          },
+        });
+      },
+      { once: true },
+    );
+
+    await session1.dispose();
+    expect(replacement).toBeDefined();
+    // Outgoing dispose must not append undefined after replacement published.
+    expect(sharedFooter.at(-1)).toBe(
+      "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    );
+    await replacement?.dispose();
   });
 });
