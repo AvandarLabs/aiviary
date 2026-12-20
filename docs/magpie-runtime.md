@@ -93,8 +93,9 @@ helpers shared by Magpie's model and runtime checks:
   `birds/magpie/extensions/magpieModelLock.ts`), and physical provider chat
   send enforcement lives under `birds/magpie/src/runtime/chatTransport/`.
   Assistant usage-verdict reconciliation inside the bound `message_end`
-  handler is wired and verified against the real pinned CLI; live host
-  calibration and release evidence remain for Task 10.
+  handler is wired and verified against both the real pinned CLI and live
+  local Ollama `0.40.21` (see
+  [Supervised M3 Verification Evidence](#supervised-m3-verification-evidence)).
 
 ## Bounded Direct Ollama Observation Adapter
 
@@ -141,12 +142,12 @@ operations against `http://127.0.0.1:11434`:
   decodes positive safe integer byte/context counts without comparing against a
   wall clock or enforcing residency policy.
 
-### Observed Ollama 0.40.21 Metadata vs Synthetic Fixtures Pending Live Proof
+### Observed Ollama 0.40.21 Metadata and Fixture Comparison
 
 - **Observed on Ollama 0.40.21:** `GET /api/tags` reported `20188097699`
   installed bytes for the pinned SHA-256 digest with empty `details.family` and
-  `details.quantization_level`. `POST /api/show` reported
-  `model_info["general.architecture"] = "inkling2_loop"`,
+  `details.quantization_level` and `details.runner = "mlx"`. `POST /api/show`
+  reported `model_info["general.architecture"] = "inkling2_loop"`,
   `model_info["inkling2_loop.context_length"] = 1048576` (an architecture
   ceiling that never substitutes for `parameters` `num_ctx 131072` or `/api/ps`
   `context_length`), `details.family = "inkling2_loop"`,
@@ -154,15 +155,22 @@ operations against `http://127.0.0.1:11434`:
   `capabilities = ["completion", "vision", "tools", "thinking"]` (extras such
   as `"vision"` are allowed), `thinking.default = "high"`, and a single
   `num_ctx 131072` parameter line.
-- **Synthetic fixtures pending Task 10 live verification:** Because design-time
-  inspection found an empty `/api/ps` resident list, test fixtures in
-  `birds/magpie/src/runtime/__tests__/observations.ts` synthesize `/api/ps`
-  resident rows (equal positive `size` and `size_vram`, active
-  `context_length: 131072`, future ISO-8601 `expires_at`, sorted
-  `foreignIdentities` independent of list order) and `POST /api/generate`
-  completed load responses (`done: true`, `done_reason: "load"`). Live warm
-  `/api/ps` and `/api/generate` payloads on the prescribed host remain to be
-  verified and reconciled in Task 10.
+- **Live warm `/api/ps` and `/api/generate` confirmation against fixtures:**
+  Supervised live verification on Ollama `0.40.21` confirmed the cold
+  `POST /api/generate` load payload matches `createSyntheticAcquirePayload()`
+  in `birds/magpie/src/runtime/__tests__/observations.ts` exactly
+  (`["created_at", "done", "done_reason", "model", "response"]`, with
+  `model: "inkling-2-mini-128k"`, `done: true`, `done_reason: "load"`, and
+  empty `response: ""`). Warm `GET /api/ps` rows report equal positive `size`
+  and `size_vram` (`22117539568` bytes at cold load, growing with KV cache),
+  exact `context_length: 131072`, top-level `runner: "mlx"` (rather than nested
+  under `details.runner`), blank `details.family` and
+  `details.quantization_level`, and Go RFC3339Nano local-offset `expires_at`
+  strings (for example `2026-12-20T13:28:46.537619-05:00`, with trailing
+  fractional zeros trimmed). `birds/magpie/src/runtime/ollama/metadata.ts`
+  validates both top-level `runner` and `details.runner` against `"mlx"`,
+  relies on `POST /api/show` for build metadata, and parses timezone-offset
+  RFC3339Nano timestamps directly.
 
 ## Cold-Load Admission and Warm-Lease Readiness Policy
 
@@ -245,8 +253,10 @@ a fresh `now()` read after I/O:
 Readiness never sends unload, stop, delete, or zero-duration requests and never
 requests an indefinite lease. Any finite `10m` lease acquired or renewed by
 Magpie expires naturally in Ollama if the process exits or crashes. Live warm
-`/api/ps` responses and indefinite-lease encodings on Ollama 0.40.21 remain to
-be confirmed on the prescribed host in Task 10.
+`/api/ps` finite `10m` leases and post-exit non-renewal are confirmed on Ollama
+`0.40.21` below; indefinite-lease (`0001-01-01T00:00:00Z`) and longer-lease
+preservation remain verified by controlled suites because Magpie never requests
+an indefinite lease.
 
 ## Parent Preflight Wiring and Controlled CLI Verification
 
@@ -380,9 +390,11 @@ double counts or unsafe integer sums.
   estimate (`shortfall < 0`) is never treated as truncation. Conversely,
   silent server-side truncation smaller than `max(2048, ceil(estimate * 0.3))`
   cannot be caught by this heuristic alone.
-- **Pending live calibration:** Real-server usage calibration on Ollama 0.40.21
-  across prose, long code, repeated prefixes, cached turns, and tool results
-  remains to be recorded in Task 10.
+- **Live calibration confirmed:** Real-server usage calibration on Ollama
+  `0.40.21` across prose, 800-line code reads, repeated prefixes, live
+  `2,048`-token and `16,384`-token cache reads, and tool continuations is
+  recorded in
+  [Supervised M3 Verification Evidence](#supervised-m3-verification-evidence).
 
 ## Child Session Lease Coordination and Status
 
@@ -697,6 +709,119 @@ together with `isLockedModel()` and `restoreMagpieModel()` in
   (because pinned print mode checks the assistant stop reason only for text and
   never for blocked prompts or JSON mode). Magpie never calls `process.exit()`
   and never shuts down a blocked `rpc` or `tui` session.
+
+## Supervised M3 Verification Evidence
+
+Supervised live checks ran serially against the prescribed local Ollama server
+(`http://127.0.0.1:11434`) on `2026-12-20` between `18:16:29Z` and `18:30:26Z`
+using disposable scratch project and `MAGPIE_HOME` directories outside this
+repository (deleted after all children exited). No foreign models were loaded,
+modified, or unloaded, and no concurrent generations ran.
+
+### Environment and Initial Inspection
+
+- **Tested revision:** `cf3a4b40f4777f5b9a133c72d09aff7adaa41d07` (`feat/magpie-m3`)
+- **Versions:** Node `v24.19.0`, pnpm `10.30.3`, `@avandar/magpie` `0.1.0`,
+  pinned `@earendil-works/pi-coding-agent` `1.8.0`, Ollama `0.40.21`
+- **Pinned tag and digest:** `inkling-2-mini-128k:latest`,
+  `fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0`,
+  `20,188,097,699` installed bytes (~18.80 GiB)
+- **Show metadata:** `inkling2_loop`, `nvfp4`, `mlx`, `thinking.default = "high"`,
+  `capabilities = ["completion", "vision", "tools", "thinking"]`, single
+  `num_ctx 131072` parameter line, architecture ceiling `1048576` ignored for
+  active capacity
+- **Initial inventory and memory:** `GET /api/ps` empty (`[]`),
+  `process.availableMemory()` = `40,885,403,648` bytes (~38.08 GiB) versus
+  required `max(24 GiB, 20,188,097,699) + 8 GiB` = `34,359,738,368` bytes
+  (32.00 GiB)
+
+### CLI Precedence, Cold Load, Idle Lease, and Warm Reuse
+
+- **Network-free CLI precedence (`18:16:43Z`):** `--help` (exit `0`),
+  `--version` (`magpie 0.1.0 (pi 1.8.0)`, exit `0`), `--pi-help` (exit `0`,
+  198 stdout lines), `--model other --print ...` (exit `1`, fixed-model
+  refusal), and `pnpm magpie --version` (exit `0`) left `/api/ps` empty (`[]`).
+- **Cold-load preflight (`18:18:40Z` to `18:18:46Z`):** A temporary parent-only
+  fetch metadata observer confirmed the exact sequence `GET /api/tags` (31 ms)
+  -> `POST /api/show` (12 ms) -> `GET /api/ps` (empty) -> `GET /api/ps`
+  (empty double-check) -> `POST /api/generate` (`5,824` ms, `done: true`,
+  `done_reason: "load"`, `response: ""`) -> `GET /api/ps` (`context_length:
+131072`, `size = size_vram = 22,117,539,568` bytes [20.6 GiB, 100% GPU],
+  top-level `runner: "mlx"`, `expires_at: 2026-12-20T13:28:46.537619-05:00`).
+
+| Stage            | UTC             | Avail Memory (bytes) |       Loaded / VRAM (bytes) | `expires_at`            | Remaining (s) | Foreign | Footer / Exit                                                 |
+| ---------------- | --------------- | -------------------: | --------------------------: | ----------------------- | ------------: | ------: | ------------------------------------------------------------- |
+| `pre_launch`     | `18:18:40.498Z` |     `40,805,335,040` |                      absent | n/a                     |           n/a |     `0` | not started                                                   |
+| `startup`        | `18:18:50.131Z` |     `19,415,498,752` | `22,117,539,568` (100% GPU) | `13:28:48.008183-05:00` |      `597.88` |     `0` | `ready · ollama/inkling-2-mini-128k · ?/131072 · 20.6 GiB`    |
+| `idle_125s`      | `18:20:55.175Z` |     `19,446,284,288` | `22,117,539,568` (100% GPU) | `13:30:48.047116-05:00` |      `592.88` |     `0` | `ready · ollama/inkling-2-mini-128k · ?/131072 · 20.6 GiB`    |
+| `idle_250s`      | `18:23:00.218Z` |     `19,187,761,152` | `22,117,539,568` (100% GPU) | `13:32:48.11905-05:00`  |      `587.91` |     `0` | `ready · ollama/inkling-2-mini-128k · ?/131072 · 20.6 GiB`    |
+| `idle_320s`      | `18:24:10.259Z` |     `19,398,475,776` | `22,117,539,568` (100% GPU) | `13:32:48.11905-05:00`  |      `517.87` |     `0` | `ready · ollama/inkling-2-mini-128k · ?/131072 · 20.6 GiB`    |
+| `post_prompt`    | `18:24:22.000Z` |     `18,110,595,072` | `24,372,648,173` (100% GPU) | `13:34:17.201845-05:00` |      `595.21` |     `0` | `ready · ollama/inkling-2-mini-128k · 2618/131072 · 21.2 GiB` |
+| `post_exit_0s`   | `18:24:22.303Z` |     `19,207,979,008` | `23,186,995,732` (100% GPU) | `13:34:22.12112-05:00`  |      `599.82` |     `0` | exited (`0`)                                                  |
+| `post_exit_130s` | `18:26:32.343Z` |     `19,051,692,032` | `23,186,995,732` (100% GPU) | `13:34:22.12112-05:00`  |      `469.79` |     `0` | exited (`0`)                                                  |
+
+- **Idle and post-idle proof:** The finite `10m` lease refreshed on 2-minute
+  ticks (`>9` minutes remaining after each refresh) across 320 seconds (5m20s)
+  idle with a stable footer (`waiting` -> `ready · ?/131072 · 20.6 GiB`). A
+  post-idle `read` turn returned the scratch canary (`M3-CANARY-71`) without
+  reloading or modifying the file, updated the footer to `2618/131072 ·
+21.2 GiB`, and exited cleanly (`0`). Over 130 seconds after exit, `expires_at`
+  remained unchanged (`13:34:22.12112-05:00`) with remaining time falling by
+  `130.03` seconds, confirming zero post-exit renewals and zero unloads.
+- **Warm reuse (`18:26:53Z` to `18:27:00Z`):** Unmodified
+  `node birds/magpie/src/main.ts --no-session --print ...` (`3,230` ms, exit
+  `0`) and `pnpm magpie --no-session --print ...` (`3,713` ms, exit `0`) both
+  reused the warm resident with no cold load, keeping `context_length: 131072`
+  and `size_vram === size`.
+
+### Live Multi-Turn Usage Calibration and Tool Execution
+
+A separate real-PTY session (`18:27:49Z` to `18:29:48Z`, exit `0`) ran with a
+temporary scratch observation-only extension recording numeric counts across
+short prose, an 800-line TypeScript `read` (`45,380` bytes), context
+arithmetic, a canary `read`, and a repeated long-prefix prompt:
+
+| Turn | Scenario                            | Stop      | Estimate |      Raw | `rawRead` | `rawWrite` |  `input` | `cacheRead` | `cacheWrite` | Reconstructed | Threshold | Shortfall |   Margin |
+| ---: | ----------------------------------- | --------- | -------: | -------: | --------: | ---------- | -------: | ----------: | -----------: | ------------: | --------: | --------: | -------: |
+|    1 | Short prose                         | `stop`    |  `2,092` |  `2,608` |   `2,048` | omitted    |    `560` |     `2,048` |          `0` |       `2,608` |   `2,048` |    `-516` | `+2,564` |
+|    2 | Read `sample.ts` (call 1)           | `toolUse` |  `2,180` |  `2,678` |   `2,048` | omitted    |    `630` |     `2,048` |          `0` |       `2,678` |   `2,048` |    `-498` | `+2,546` |
+|    3 | Read `sample.ts` (call 2)           | `toolUse` |  `2,322` |  `2,850` |   `2,048` | omitted    |    `802` |     `2,048` |          `0` |       `2,850` |   `2,048` |    `-528` | `+2,576` |
+|    4 | Read `sample.ts` (body loaded)      | `toolUse` | `13,945` | `16,515` |   `2,048` | omitted    | `14,467` |     `2,048` |          `0` |      `16,515` |   `4,184` |  `-2,570` | `+6,754` |
+|    5 | Read `sample.ts` (answer)           | `stop`    | `14,380` | `16,988` |  `16,384` | omitted    |    `604` |    `16,384` |          `0` |      `16,988` |   `4,314` |  `-2,608` | `+6,922` |
+|    6 | Context arithmetic (`sample799(1)`) | `stop`    | `14,497` | `17,093` |  `16,384` | omitted    |    `709` |    `16,384` |          `0` |      `17,093` |   `4,350` |  `-2,596` | `+6,946` |
+|    7 | Read `canary.txt` (call)            | `toolUse` | `14,586` | `17,184` |  `16,384` | omitted    |    `800` |    `16,384` |          `0` |      `17,184` |   `4,376` |  `-2,598` | `+6,974` |
+|    8 | Read `canary.txt` (answer)          | `stop`    | `14,673` | `17,253` |  `16,384` | omitted    |    `869` |    `16,384` |          `0` |      `17,253` |   `4,402` |  `-2,580` | `+6,982` |
+|    9 | Repeated prefix (`sample798(2)`)    | `stop`    | `15,927` | `18,435` |  `16,384` | omitted    |  `2,051` |    `16,384` |          `0` |      `18,435` |   `4,779` |  `-2,508` | `+7,287` |
+
+- **Reconciliation and cache proof:** Every turn reconciled `raw === reported`
+  with positive safety margins (`+2,546` to `+7,287` tokens), zero false stops,
+  and accurate answers (`sample799`, `800`, and `M3-CANARY-71`). Turns 1 to 4
+  recorded live `2,048`-token cache hits and Turns 5 to 9 recorded live
+  `16,384`-token cache hits (`input` dropped to `604` on Turn 5 while
+  `604 + 16,384 + 0 = 16,988 === raw`), proving cache-read reconstruction prevents
+  false truncation stops. Ollama `0.40.21` omitted `cache_write_tokens`
+  (`rawWrite` absent, normalized to `cacheWrite = 0` by pi); nonzero
+  `cacheWrite` reconciliation (`5001/1500/500 = 7001`) and the gross-shortfall
+  negative control blocking `write` tool execution remain proven in
+  `birds/magpie/src/runtime/__tests__/cliIntegrity.test.ts`.
+- **Normal-launch live `edit` proof (`18:30:06Z` to `18:30:26Z`):** Without any
+  observer extension, `node birds/magpie/src/main.ts --no-session --print ...`
+  executed a real `edit` tool call on a disposable scratch file (`STATUS=BEFORE`
+  -> `STATUS=AFTER`), kept `canary.txt` unchanged, and exited `0` (`19,611` ms).
+- **Final non-interference status (`18:30:26Z`):** Final `GET /api/ps` showed
+  only `inkling-2-mini-128k:latest` (`context_length: 131072`,
+  `size = size_vram = 30,571,340,084` bytes [~28.47 GiB, 100% GPU], top-level
+  `runner: "mlx"`, `expires_at: 2026-12-20T13:40:26.593673-05:00`), left to
+  expire naturally. All 5 local tags and foreign inventories remained
+  untouched.
+
+| M3 Verification Criterion                                | Status | Pending Items                                                                                                    |
+| -------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------- |
+| 1. Health, identity, and cold/warm admission             | PASS   | None                                                                                                             |
+| 2. Fail-closed CLI precedence and transport rules        | PASS   | None                                                                                                             |
+| 3. Input integrity, cache reconciliation, and live tools | PASS   | None (nonzero `cacheWrite` and gross-shortfall block covered in controlled `cliIntegrity.test.ts`)               |
+| 4. Child lifetime, >5m idle lease, footer, and post-exit | PASS   | None                                                                                                             |
+| 5. Non-interference and natural expiry                   | PASS   | None (indefinite/longer-lease preservation covered in controlled `readiness.test.ts` and `cliPreflight.test.ts`) |
 
 ## Deliberate Digest Replacement Policy
 

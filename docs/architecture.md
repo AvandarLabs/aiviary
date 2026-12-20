@@ -234,7 +234,9 @@ child is unready or latched. Its explicit extension order is core branding,
 `extensions/magpieModelLock.ts`, `vendor/read-dir-redirect.ts`,
 `vendor/repetition-loop-abort.ts` (from `alisorcorp/pi-small-model-addons`
 commit `e251d0bb5b650b30b395b61cd8de901533b3944a`), and the resolved
-`@sting8k/pi-vcc` 0.13.1 entry.
+`@sting8k/pi-vcc` 0.13.1 entry. See [`docs/magpie-runtime.md`](magpie-runtime.md)
+for the complete M3 single-model runtime contract, internal module boundaries,
+and supervised live verification evidence on Ollama `0.40.21`.
 
 ### Ordinary opt-in vs frozen baseline vs evaluation-only paths
 
