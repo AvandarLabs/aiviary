@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { isPathWithin, isProtectedComponent } from "../safety/paths.ts";
 import {
+  decodeStrictUtf8Bytes,
   getErrnoCode,
   inspectGitAdminRoot,
 } from "../safety/pathsGitHelpers.ts";
@@ -18,10 +19,8 @@ const _GIT_MAX_STDERR_BYTES = 64 * 1024;
 const _ALLOWED_ENV_KEYS: readonly string[] = ["PATH", "TZ"];
 const _GIT_ACCESS_WARNING_PATTERN =
   /^warning: (?:could not open directory|unable to access) '(.+)': [^\r\n]+$/;
-const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
-  fatal: true,
-  ignoreBOM: true,
-});
+
+export { decodeStrictUtf8Bytes };
 
 /** Options for executing a bounded NUL-delimited Git listing subprocess. */
 export type BoundedGitCommandOptions = {
@@ -93,18 +92,6 @@ export function buildSanitizedGitEnvironment(): Record<string, string> {
     }
   });
   return environment;
-}
-
-/** Strictly decodes raw UTF-8 path bytes, throwing on invalid sequences. */
-export function decodeStrictUtf8Bytes(rawBytes: Readonly<Uint8Array>): string {
-  try {
-    return _STRICT_UTF8_DECODER.decode(rawBytes);
-  } catch (error: unknown) {
-    throw new Error(
-      "Encountered invalid UTF-8 path encoding during workspace enumeration.",
-      { cause: error },
-    );
-  }
 }
 
 /** Extracts complete NUL-terminated UTF-8 entries strictly from a buffer. */

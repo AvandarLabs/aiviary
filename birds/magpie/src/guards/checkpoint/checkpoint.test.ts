@@ -76,6 +76,18 @@ function _openTestPlainDir(
   ) as Promise<PlainDirectoryHandle>;
 }
 
+async function _initLockedEmptyObjectsBare(bareDir: string): Promise<void> {
+  await mkdir(bareDir, { recursive: true });
+  await runCheckpointGit(bareDir, ["init", "--bare"]);
+  await Promise.all([
+    rm(join(bareDir, "objects", "info"), { recursive: true, force: true }),
+    rm(join(bareDir, "objects", "pack"), { recursive: true, force: true }),
+  ]);
+  const objectsDir = join(bareDir, "objects");
+  await chmod(objectsDir, 0o600);
+  chmodTargets.push({ targetPath: objectsDir, mode: 0o755 });
+}
+
 afterEach(async () => {
   await Promise.all(
     chmodTargets.splice(0).map(async ({ targetPath, mode }) => {
@@ -1525,6 +1537,38 @@ describe("nested bare repos, strict UTF-8 decoding, and incomparable retained fi
     const gitEnumerated = await enumerate(gitWorkspace);
     expect(gitEnumerated.paths).toEqual(["README.md"]);
     expect(gitEnumerated.omissions["nested-repo"]).toBe(1);
+  });
+
+  it("fails closed in plain and Git checkpoint enumeration when a nested bare repo objects dir lacks search permission", async () => {
+    const plainFixture = await _makeFixture();
+    await writeFile(join(plainFixture.cwd, "keep.txt"), "ok\n", "utf8");
+    await _initLockedEmptyObjectsBare(join(plainFixture.cwd, "bare-locked"));
+    const plainWorkspace = await createWorkspace({
+      cwd: plainFixture.cwd,
+      packageDir: plainFixture.packageDir,
+    });
+    await expect(enumerate(plainWorkspace)).rejects.toThrow(
+      /git|inspect|inconclusive/i,
+    );
+    await expect(capture(plainWorkspace)).rejects.toThrow(
+      /git|inspect|inconclusive/i,
+    );
+
+    const gitFixture = await _makeFixture();
+    await initCheckpointGitRepo(gitFixture.cwd);
+    await _initLockedEmptyObjectsBare(
+      join(gitFixture.cwd, "vendor-bare-locked"),
+    );
+    const gitWorkspace = await createWorkspace({
+      cwd: gitFixture.cwd,
+      packageDir: gitFixture.packageDir,
+    });
+    await expect(enumerate(gitWorkspace)).rejects.toThrow(
+      /git|inspect|inconclusive/i,
+    );
+    await expect(capture(gitWorkspace)).rejects.toThrow(
+      /git|inspect|inconclusive/i,
+    );
   });
 
   it("fails capture on invalid UTF-8 bytes in Git listings and plain directory entries", async () => {

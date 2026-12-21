@@ -33,6 +33,21 @@ const _DARWIN_SYSTEM_LINKS: Readonly<Record<string, string>> = {
 };
 
 const _GIT_ALLOWED_ENV_KEYS: readonly string[] = ["PATH", "TZ"];
+const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+
+/** Strictly decodes raw UTF-8 path bytes, throwing on invalid sequences. */
+export function decodeStrictUtf8Bytes(rawBytes: Readonly<Uint8Array>): string {
+  try {
+    return _STRICT_UTF8_DECODER.decode(rawBytes);
+  } catch (error: unknown) {
+    throw new Error("Encountered invalid UTF-8 path encoding.", {
+      cause: error,
+    });
+  }
+}
 
 /** Extracts an errno code from an unknown filesystem or process error. */
 export function getErrnoCode(error: unknown): string | undefined {
@@ -315,9 +330,56 @@ export async function detectCaseInsensitive(dirPath: string): Promise<boolean> {
 function _readStderr(error: unknown): string {
   if (typeof error === "object" && error !== null && "stderr" in error) {
     const stderr = (error as { stderr?: unknown }).stderr;
-    return typeof stderr === "string" ? stderr : "";
+    if (typeof stderr === "string") {
+      return stderr;
+    }
+    if (stderr instanceof Uint8Array) {
+      return Buffer.from(stderr).toString("utf8");
+    }
   }
   return "";
+}
+
+/** Splits exact raw lines from git stdout, preserving pathname whitespace. */
+function _parseExactGitStdoutLines(
+  stdout: string,
+  expectedCount: number,
+): string[] | undefined {
+  if (!stdout.endsWith("\n")) {
+    return undefined;
+  }
+  const withoutFinalNewline = stdout.endsWith("\r\n")
+    ? stdout.slice(0, -2)
+    : stdout.slice(0, -1);
+  const lines = withoutFinalNewline.split(/\r?\n/);
+  const hasEmptyLine = lines.some((line) => {
+    return line.length === 0;
+  });
+  return lines.length === expectedCount && !hasEmptyLine ? lines : undefined;
+}
+
+/** Runs bounded `git rev-parse` in buffer mode and parses exact raw lines. */
+async function _runGitRevParseLines(
+  options: Readonly<{
+    dir: string;
+    args: readonly string[];
+    env: Readonly<Record<string, string>>;
+    expectedLines: number;
+  }>,
+): Promise<string[] | undefined> {
+  const result = await _execFileAsync(
+    "git",
+    ["--no-optional-locks", "rev-parse", ...options.args],
+    {
+      cwd: options.dir,
+      env: options.env,
+      timeout: _GIT_TIMEOUT_MS,
+      maxBuffer: _GIT_MAX_BUFFER_BYTES,
+      encoding: "buffer",
+    },
+  );
+  const stdoutText = decodeStrictUtf8Bytes(result.stdout);
+  return _parseExactGitStdoutLines(stdoutText, options.expectedLines);
 }
 
 /** Discovers Git admin dirs when `dir` sits inside a `.git` or bare repo. */
@@ -326,31 +388,13 @@ async function _discoverBareOrGitDir(
   env: Readonly<Record<string, string>>,
 ): Promise<WorkspaceGitInfo> {
   try {
-    const result = await _execFileAsync(
-      "git",
-      [
-        "--no-optional-locks",
-        "rev-parse",
-        "--is-inside-git-dir",
-        "--git-dir",
-        "--git-common-dir",
-      ],
-      {
-        cwd: dir,
-        env,
-        timeout: _GIT_TIMEOUT_MS,
-        maxBuffer: _GIT_MAX_BUFFER_BYTES,
-      },
-    );
-    const lines = result.stdout
-      .split(/\r?\n/)
-      .map((line) => {
-        return line.trim();
-      })
-      .filter((line) => {
-        return line.length > 0;
-      });
-    if (lines.length < 3 || lines[0] !== "true") {
+    const lines = await _runGitRevParseLines({
+      dir,
+      args: ["--is-inside-git-dir", "--git-dir", "--git-common-dir"],
+      env,
+      expectedLines: 3,
+    });
+    if (lines === undefined || lines[0] !== "true") {
       return { status: "error", reason: "Unexpected git rev-parse output." };
     }
     const gitDir = await realpath(resolve(dir, lines[1] ?? ""));
@@ -361,18 +405,6 @@ async function _discoverBareOrGitDir(
   }
 }
 
-/** Splits trimmed non-empty lines from git command stdout. */
-function _parseStdoutLines(stdout: string): string[] {
-  return stdout
-    .split(/\r?\n/)
-    .map((line) => {
-      return line.trim();
-    })
-    .filter((line) => {
-      return line.length > 0;
-    });
-}
-
 /**
  * Runs bounded read-only Git discovery from `dir`, distinguishing confirmed
  * non-repositories from malformed or failing Git environments.
@@ -380,25 +412,17 @@ function _parseStdoutLines(stdout: string): string[] {
 export async function discoverGitRoots(dir: string): Promise<WorkspaceGitInfo> {
   const env = _buildSanitizedGitEnv();
   try {
-    const result = await _execFileAsync(
-      "git",
-      [
-        "--no-optional-locks",
-        "rev-parse",
-        "--show-toplevel",
-        "--git-dir",
-        "--git-common-dir",
-      ],
-      {
-        cwd: dir,
-        env,
-        timeout: _GIT_TIMEOUT_MS,
-        maxBuffer: _GIT_MAX_BUFFER_BYTES,
-      },
-    );
-    const lines = _parseStdoutLines(result.stdout);
-    if (lines.length < 3) {
-      return { status: "error", reason: "Incomplete git rev-parse output." };
+    const lines = await _runGitRevParseLines({
+      dir,
+      args: ["--show-toplevel", "--git-dir", "--git-common-dir"],
+      env,
+      expectedLines: 3,
+    });
+    if (lines === undefined) {
+      return {
+        status: "error",
+        reason: "Incomplete or ambiguous git rev-parse output.",
+      };
     }
     const [topLevel, gitDir, gitCommonDir] = await Promise.all([
       realpath(resolve(dir, lines[0] ?? "")),
@@ -499,33 +523,20 @@ function _buildBoundedGitAdminEnv(dir: string): Record<string, string> {
   return env;
 }
 
-/** Runs bounded `git rev-parse` to confirm whether `dir` is a Git admin dir. */
+/** Runs bounded `git rev-parse` for a marker-positive Git admin candidate. */
 async function _runGitAdminRevParse(dir: string): Promise<GitAdminDirStatus> {
   try {
-    const result = await _execFileAsync(
-      "git",
-      [
-        "--no-optional-locks",
-        "rev-parse",
-        "--is-inside-git-dir",
-        "--git-dir",
-        "--git-common-dir",
-      ],
-      {
-        cwd: dir,
-        env: _buildBoundedGitAdminEnv(dir),
-        timeout: _GIT_TIMEOUT_MS,
-        maxBuffer: _GIT_MAX_BUFFER_BYTES,
-      },
-    );
-    const lines = _parseStdoutLines(result.stdout);
-    if (lines[0] === "false") {
-      return { status: "outside" };
-    }
-    if (lines.length < 3 || lines[0] !== "true") {
+    const lines = await _runGitRevParseLines({
+      dir,
+      args: ["--is-inside-git-dir", "--git-dir", "--git-common-dir"],
+      env: _buildBoundedGitAdminEnv(dir),
+      expectedLines: 3,
+    });
+    if (lines === undefined || lines[0] !== "true") {
       return {
         status: "indeterminate",
-        reason: "Unexpected git rev-parse output during Git admin check.",
+        reason:
+          "Git administration inspection was inconclusive for marker-positive directory.",
       };
     }
     const [gitDir, gitCommonDir] = await Promise.all([
@@ -533,13 +544,10 @@ async function _runGitAdminRevParse(dir: string): Promise<GitAdminDirStatus> {
       realpath(resolve(dir, lines[2] ?? "")),
     ]);
     return { status: "inside", gitDir, gitCommonDir };
-  } catch (error: unknown) {
-    if (_isConfirmedNotGitRepoError(error)) {
-      return { status: "outside" };
-    }
+  } catch {
     return {
       status: "indeterminate",
-      reason: "Git administration inspection failed.",
+      reason: "Git administration inspection failed or was inconclusive.",
     };
   }
 }
@@ -591,24 +599,13 @@ export async function discoverGitWorktreeRoot(
   dir: string,
 ): Promise<GitWorktreeRootResult> {
   try {
-    const result = await _execFileAsync(
-      "git",
-      [
-        "--no-optional-locks",
-        "rev-parse",
-        "--is-inside-work-tree",
-        "--show-toplevel",
-        "--git-dir",
-      ],
-      {
-        cwd: dir,
-        env: _buildSanitizedGitEnv(),
-        timeout: _GIT_TIMEOUT_MS,
-        maxBuffer: _GIT_MAX_BUFFER_BYTES,
-      },
-    );
-    const lines = _parseStdoutLines(result.stdout);
-    if (lines.length < 3 || lines[0] !== "true") {
+    const lines = await _runGitRevParseLines({
+      dir,
+      args: ["--is-inside-work-tree", "--show-toplevel", "--git-dir"],
+      env: _buildSanitizedGitEnv(),
+      expectedLines: 3,
+    });
+    if (lines === undefined || lines[0] !== "true") {
       return {
         status: "indeterminate",
         reason: "Target directory is not inside a Git worktree.",

@@ -1,3 +1,4 @@
+import type { OpenDirOptions } from "node:fs";
 import {
   access,
   constants,
@@ -10,6 +11,7 @@ import {
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  decodeStrictUtf8Bytes,
   detectCaseInsensitive,
   getErrnoCode,
   inspectGitAdminRoot,
@@ -1055,6 +1057,34 @@ export async function walkPathComponents(
   return _walkSegmentsSequentially({ state, segments: start.segments, ctx });
 }
 
+/** Options accepted by raw-byte `opendir` calls during descendant scans. */
+export type DescendantOpenDirOptions = {
+  encoding?: BufferEncoding | "buffer";
+  bufferSize?: number;
+  recursive?: boolean;
+};
+
+/** Minimal directory entry returned by raw-byte `opendir` handles. */
+export type DescendantDirectoryEntry = {
+  name: Buffer | string;
+  isDirectory: () => boolean;
+  isSymbolicLink: () => boolean;
+};
+
+/** Directory handle returning raw-byte `Dirent` entries for scans. */
+export type DescendantDirectoryHandle = {
+  read: () => Promise<DescendantDirectoryEntry | null>;
+  close: () => Promise<void>;
+};
+
+/** Injectable directory-open primitive for descendant scan tests. */
+export type DescendantScanIo = {
+  opendir: (
+    directoryPath: string,
+    options?: Readonly<DescendantOpenDirOptions>,
+  ) => Promise<DescendantDirectoryHandle>;
+};
+
 /** Result of bounded read-only descendant scan for protected entries. */
 export type ProtectedDescendantResult =
   | { status: "complete" }
@@ -1066,12 +1096,57 @@ type ScanDirectoryEntriesOptions = {
   isCaseInsensitive: boolean;
   queue: string[];
   remainingBudget: number;
+  opendirFunction: DescendantScanIo["opendir"];
 };
 
 type ScanDirectoryEntriesResult =
   | { status: "complete"; scanned: number }
   | { status: "protected"; scanned: number; protectedName: string }
   | { status: "indeterminate"; scanned: number; reason: string };
+
+/** Calls Node's `opendir` while permitting documented `"buffer"` encoding. */
+function _openDescendantDirectory(
+  directoryPath: string,
+  options?: Readonly<DescendantOpenDirOptions>,
+): Promise<DescendantDirectoryHandle> {
+  return opendir(
+    directoryPath,
+    options as OpenDirOptions | undefined,
+  ) as Promise<DescendantDirectoryHandle>;
+}
+
+/** Decodes a raw buffer-mode directory entry name strictly as UTF-8. */
+function _decodeDescendantEntryName(
+  rawName: Buffer | string,
+): { ok: true; value: string } | { ok: false; reason: string } {
+  if (!(rawName instanceof Uint8Array)) {
+    return {
+      ok: false,
+      reason: "Directory entry name must be decoded from raw UTF-8 bytes.",
+    };
+  }
+  try {
+    const decodedName = decodeStrictUtf8Bytes(rawName);
+    if (
+      decodedName === "" ||
+      decodedName === "." ||
+      decodedName === ".." ||
+      decodedName.includes("\0") ||
+      decodedName.includes("/")
+    ) {
+      return {
+        ok: false,
+        reason: "Directory entry name is not representable safely.",
+      };
+    }
+    return { ok: true, value: decodedName };
+  } catch {
+    return {
+      ok: false,
+      reason: "Directory contains an entry name with invalid UTF-8 encoding.",
+    };
+  }
+}
 
 /** Inspects a subdirectory for nested Git admin roots before queuing. */
 async function _enqueueSubdirectoryIfSafe(
@@ -1093,7 +1168,7 @@ async function _enqueueSubdirectoryIfSafe(
 
 /** Reads up to `remainingBudget` entries from an already open directory. */
 async function _readOpenDirectoryWithinBudget(
-  dir: Awaited<ReturnType<typeof opendir>>,
+  dir: DescendantDirectoryHandle,
   options: Readonly<ScanDirectoryEntriesOptions>,
 ): Promise<ScanDirectoryEntriesResult> {
   let scanned = 0;
@@ -1103,13 +1178,17 @@ async function _readOpenDirectoryWithinBudget(
       return { status: "complete", scanned };
     }
     scanned += 1;
-    if (isProtectedComponent(entry.name, options.isCaseInsensitive)) {
-      return { status: "protected", scanned, protectedName: entry.name };
+    const decoded = _decodeDescendantEntryName(entry.name);
+    if (!decoded.ok) {
+      return { status: "indeterminate", scanned, reason: decoded.reason };
+    }
+    if (isProtectedComponent(decoded.value, options.isCaseInsensitive)) {
+      return { status: "protected", scanned, protectedName: decoded.value };
     }
     if (entry.isDirectory() && !entry.isSymbolicLink()) {
       const subdirResult = await _enqueueSubdirectoryIfSafe(
-        join(options.currentDir, entry.name),
-        entry.name,
+        join(options.currentDir, decoded.value),
+        decoded.value,
         scanned,
         options.queue,
       );
@@ -1128,12 +1207,14 @@ async function _readOpenDirectoryWithinBudget(
       };
 }
 
-/** Reads direct entries of `currentDir` without following symlinks. */
+/** Reads direct entries of `currentDir` in raw buffer mode without symlinks. */
 async function _scanDirectoryEntries(
   options: Readonly<ScanDirectoryEntriesOptions>,
 ): Promise<ScanDirectoryEntriesResult> {
   try {
-    const dir = await opendir(options.currentDir);
+    const dir = await options.opendirFunction(options.currentDir, {
+      encoding: "buffer",
+    });
     try {
       return await _readOpenDirectoryWithinBudget(dir, options);
     } finally {
@@ -1153,7 +1234,9 @@ export async function findProtectedDescendant(
   dirPath: string,
   isCaseInsensitive: boolean,
   maxEntries = _MAX_DESCENDANT_SCAN,
+  io?: Readonly<Partial<DescendantScanIo>>,
 ): Promise<ProtectedDescendantResult> {
+  const opendirFunction = io?.opendir ?? _openDescendantDirectory;
   const queue: string[] = [dirPath];
   let visited = 0;
   while (queue.length > 0) {
@@ -1172,6 +1255,7 @@ export async function findProtectedDescendant(
       isCaseInsensitive,
       queue,
       remainingBudget: maxEntries - visited,
+      opendirFunction,
     });
     visited += outcome.scanned;
     if (outcome.status === "protected") {

@@ -495,32 +495,49 @@ function _parseGitPushArgs(args: readonly ShellWord[]): ParsedGitPushArgs {
   return state;
 }
 
+type GitPushOperands = {
+  repository: string;
+  hasEmptyPositionalRepo: boolean;
+  refspecs: readonly ShellWord[];
+};
+
+/** Splits parsed `git push` operands into effective repository and refspecs. */
+function _resolveGitPushOperands(
+  parsed: Readonly<ParsedGitPushArgs>,
+): GitPushOperands {
+  const [positionalRepository, ...refspecs] = parsed.positionals;
+  if (positionalRepository !== undefined) {
+    return {
+      repository: positionalRepository.value,
+      hasEmptyPositionalRepo: positionalRepository.value === "",
+      refspecs,
+    };
+  }
+  return {
+    repository: parsed.explicitRepo ?? "default remote",
+    hasEmptyPositionalRepo: false,
+    refspecs: [],
+  };
+}
+
 /** Builds a concise explicit remote and refspec display string for pushes. */
 function _buildGitPushTargetSummary(
   parsed: Readonly<ParsedGitPushArgs>,
+  operands: Readonly<GitPushOperands>,
 ): string {
-  const positionalValues = parsed.positionals.map((word) => {
-    return word.value;
-  });
-  const baseParts: string[] = [];
-  if (positionalValues.length > 0) {
-    const firstPositional = positionalValues[0] ?? "";
-    if (parsed.explicitRepo !== undefined && firstPositional.startsWith("+")) {
-      baseParts.push(parsed.explicitRepo);
-    }
-    baseParts.push(...positionalValues);
-  } else if (parsed.explicitRepo !== undefined) {
-    baseParts.push(parsed.explicitRepo);
-  } else {
-    baseParts.push("default remote");
-  }
+  const parts = [
+    operands.repository,
+    ...operands.refspecs.map((word) => {
+      return word.value;
+    }),
+  ];
   if (parsed.isAll) {
-    baseParts.push("--all");
+    parts.push("--all");
   }
   if (parsed.isTags) {
-    baseParts.push("--tags");
+    parts.push("--tags");
   }
-  return baseParts.join(" ");
+  return parts.join(" ");
 }
 
 /** Classifies `git push` for force, lease, `--mirror`, and `+` refspecs. */
@@ -529,10 +546,12 @@ function _extractGitPush(
   ctx: Readonly<CommandContext>,
 ): ShellAction[] {
   const parsed = _parseGitPushArgs(args);
-  const hasPlusRefspec = parsed.positionals.some((word) => {
-    return !word.hasExpansion && word.value.startsWith("+");
-  });
-  if (parsed.hasUnresolvedOption || parsed.positionals.some(isDynamicWord)) {
+  const operands = _resolveGitPushOperands(parsed);
+  if (
+    parsed.hasUnresolvedOption ||
+    operands.hasEmptyPositionalRepo ||
+    parsed.positionals.some(isDynamicWord)
+  ) {
     return [
       createUnresolvedAction(
         "git push",
@@ -540,6 +559,9 @@ function _extractGitPush(
       ),
     ];
   }
+  const hasPlusRefspec = operands.refspecs.some((word) => {
+    return !word.hasExpansion && word.value.startsWith("+");
+  });
   if (!parsed.isForce && !parsed.isMirror && !hasPlusRefspec) {
     return [];
   }
@@ -548,7 +570,7 @@ function _extractGitPush(
       {
         kind: "git-force-push",
         label: parsed.isMirror ? "git push --mirror" : "git force push",
-        target: _buildGitPushTargetSummary(parsed),
+        target: _buildGitPushTargetSummary(parsed, operands),
         destructive: true,
         alwaysConfirm: true,
       },
