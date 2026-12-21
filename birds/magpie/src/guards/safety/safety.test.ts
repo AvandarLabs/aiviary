@@ -1,0 +1,1503 @@
+import { link, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { join, parse } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { createWorkspace } from "./paths.ts";
+import { authorize } from "./safety.ts";
+import {
+  createBashEvent,
+  createEditEvent,
+  createFakeSafetyContext,
+  createSafetyTempFixture,
+  createWriteEvent,
+  initTestGitRepo,
+  runTestGit,
+} from "./safetyTestHelpers.ts";
+import type { SafetyTempFixture } from "./safetyTestHelpers.ts";
+import { parseShellActions } from "./shellActions.ts";
+
+const fixtures: SafetyTempFixture[] = [];
+
+async function _makeFixture(
+  options?: Readonly<{ launchName?: string; cwdName?: string }>,
+): Promise<SafetyTempFixture> {
+  const fixture = await createSafetyTempFixture(options);
+  fixtures.push(fixture);
+  return fixture;
+}
+
+async function _runSequentially<TItem>(
+  items: readonly TItem[],
+  fn: (item: TItem) => Promise<void>,
+): Promise<void> {
+  await items.reduce<Promise<void>>(async (previous, item) => {
+    await previous;
+    await fn(item);
+  }, Promise.resolve());
+}
+
+afterEach(async () => {
+  await Promise.all(
+    fixtures.splice(0).map((fixture) => {
+      return fixture.cleanup();
+    }),
+  );
+});
+
+describe("createWorkspace", () => {
+  it("validates launch and launch-<16 hex> layouts and derives sibling dirs", async () => {
+    const plain = await _makeFixture({ launchName: "launch" });
+    const plainWs = await createWorkspace({
+      cwd: plain.cwd,
+      packageDir: plain.packageDir,
+    });
+    expect(plainWs.cwd).toBe(plain.cwd);
+    expect(plainWs.birdHome).toBe(plain.birdHome);
+    expect(plainWs.childHome).toBe(plain.childHome);
+    expect(plainWs.tmpDir).toBe(plain.tmpDir);
+    expect(plainWs.git.status).toBe("none");
+
+    const hex = await _makeFixture({ launchName: "launch-0123456789abcdef" });
+    const hexWs = await createWorkspace({
+      cwd: hex.cwd,
+      packageDir: hex.packageDir,
+    });
+    expect(hexWs.birdHome).toBe(hex.birdHome);
+    expect(hexWs.childHome).toBe(hex.childHome);
+    expect(hexWs.tmpDir).toBe(hex.tmpDir);
+  });
+
+  it("rejects invalid launch names, relative paths, and symlinked packageDir", async () => {
+    const badHex = await _makeFixture({
+      launchName: "launch-0123456789ABCDEF",
+    });
+    await expect(
+      createWorkspace({ cwd: badHex.cwd, packageDir: badHex.packageDir }),
+    ).rejects.toThrow();
+
+    const shortHex = await _makeFixture({ launchName: "launch-0123" });
+    await expect(
+      createWorkspace({ cwd: shortHex.cwd, packageDir: shortHex.packageDir }),
+    ).rejects.toThrow();
+
+    const rel = await _makeFixture();
+    await expect(
+      createWorkspace({ cwd: rel.cwd, packageDir: "launch/package" }),
+    ).rejects.toThrow();
+
+    const linkRoot = join(rel.root, "linked-bird-home");
+    await symlink(rel.birdHome, linkRoot);
+    await expect(
+      createWorkspace({
+        cwd: rel.cwd,
+        packageDir: join(linkRoot, "launch", "package"),
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("discovers repository and linked worktree Git admin roots", async () => {
+    const fixture = await _makeFixture();
+    const mainRepo = join(fixture.root, "main-repo");
+    const worktreeDir = join(fixture.root, "wt-branch");
+    await initTestGitRepo(mainRepo);
+    await runTestGit(mainRepo, [
+      "worktree",
+      "add",
+      "-b",
+      "feature",
+      worktreeDir,
+    ]);
+
+    const workspace = await createWorkspace({
+      cwd: worktreeDir,
+      packageDir: fixture.packageDir,
+    });
+    expect(workspace.git.status).toBe("repo");
+    if (workspace.git.status === "repo") {
+      expect(workspace.git.topLevel).toBe(worktreeDir);
+      expect(workspace.git.gitCommonDir).toBe(join(mainRepo, ".git"));
+      expect(workspace.git.gitDir).toContain(
+        join(mainRepo, ".git", "worktrees"),
+      );
+    }
+  });
+});
+
+describe("parseShellActions", () => {
+  it.each([
+    {
+      name: "inert quoted text and heredoc body",
+      command:
+        "echo 'rm -rf /' && echo \"git push --force\" && printf 'x > .env\\n'",
+      expectedKinds: [],
+    },
+    {
+      name: "benign reads, pipelines, and builds",
+      command:
+        "git status && cat src/app.ts | grep foo | wc -l && command -v rm",
+      expectedKinds: [],
+    },
+    {
+      name: "fd duplication and /dev/null sinks",
+      command: "pnpm test 2>&1 >/dev/null && ls >&2 && echo ok &>/dev/null",
+      expectedKinds: [],
+    },
+    {
+      name: "dry-run git clean and non-hard reset and normal push",
+      command:
+        "git clean -n && git reset --soft HEAD~1 && git push origin main",
+      expectedKinds: [],
+    },
+    {
+      name: "single-quoted heredoc containing destructive text",
+      command: "cat <<'EOF'\nrm -rf /\ngit push --force\nEOF\n",
+      expectedKinds: [],
+    },
+    {
+      name: "sudo and env prefixes with quoted paths and redirect",
+      command:
+        "env -i -u PATH FOO=1 sudo -n -u root -- /bin/rm -rf 'old dir' && printf x > .env.local",
+      expectedKinds: ["delete-recursive", "redirect"],
+    },
+    {
+      name: "newline list and pipeline with tee, touch, and mkdir",
+      command: "echo hi | tee out.txt\ntouch a.txt && mkdir -p sub/dir",
+      expectedKinds: ["write", "write", "write"],
+    },
+    {
+      name: "double-dash treats -r as literal filename, not recursive flag",
+      command: "rm -f -- -r",
+      expectedKinds: ["delete"],
+    },
+    {
+      name: "both sides of mv including -t target directory",
+      command: "mv a.txt b.txt && mv -t dest c.txt d.txt",
+      expectedKinds: [
+        "move-source",
+        "move-dest",
+        "move-source",
+        "move-source",
+        "move-dest",
+      ],
+    },
+    {
+      name: "cp destinations including -t and --parents",
+      command: "cp sub/a.txt . && cp -t dest one.txt two.txt",
+      expectedKinds: ["copy-dest", "copy-dest"],
+    },
+    {
+      name: "git global options with reset --hard, forced clean, and force pushes",
+      command: [
+        "git -C repo -c advice.detachedHead=false --no-pager reset --hard HEAD~1",
+        "git --no-optional-locks clean -dfx",
+        "git push --force-with-lease=refs/heads/main:abc origin main",
+        "git push -uf origin main",
+        "git push origin +HEAD:main",
+        "git push --repo=origin +main",
+      ].join(" && "),
+      expectedKinds: [
+        "git-reset-hard",
+        "git-clean-force",
+        "git-force-push",
+        "git-force-push",
+        "git-force-push",
+        "git-force-push",
+      ],
+    },
+    {
+      name: "embedded command substitution inside double quotes",
+      command: 'echo "$(rm -rf /)"',
+      expectedKinds: ["delete-recursive"],
+    },
+    {
+      name: "bare >& output redirect to filename",
+      command: "echo secret >& .env",
+      expectedKinds: ["redirect"],
+    },
+    {
+      name: "unresolved risky expansion, redirect, xargs, and changed cwd context",
+      command:
+        'rm -rf $TARGET && printf x > "$OUT" && cd "$DIR" && touch f.txt',
+      expectedKinds: ["unresolved", "unresolved", "unresolved"],
+    },
+    {
+      name: "unresolved git flags and push refspec and xargs rm",
+      command:
+        'git reset "$MODE" && git push origin "$REF" && ls | xargs rm -rf',
+      expectedKinds: ["unresolved", "unresolved", "unresolved"],
+    },
+  ])("parses $name", ({ command, expectedKinds }) => {
+    const actions = parseShellActions(command);
+    expect(
+      actions.map((action) => {
+        return action.kind;
+      }),
+    ).toEqual(expectedKinds);
+  });
+});
+
+describe("authorize file target safety and aliases", () => {
+  it("refuses root, workspace root, bird home, Git metadata, and sensitive components", async () => {
+    const fixture = await _makeFixture();
+    await initTestGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+    const fsRoot = parse(fixture.cwd).root;
+
+    const refusedPaths = [
+      fsRoot,
+      ".",
+      fixture.cwd,
+      join(fixture.birdHome, "agent", "settings.json"),
+      "~",
+      "~/secret.txt",
+      ".git/config",
+      ".ssh/authorized_keys",
+      "nested/.gnupg/secring.gpg",
+      "sub/.aws/credentials",
+      ".env",
+      ".env.local",
+      "apps/web/.env.production",
+      "file://evil.example/secret",
+    ];
+
+    await _runSequentially(refusedPaths, async (targetPath) => {
+      const decision = await authorize({
+        workspace,
+        event: createWriteEvent(targetPath),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${targetPath}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("allows routine writes, rewrites, unread edits, non-mutating tools, and dotfile siblings", async () => {
+    const fixture = await _makeFixture();
+    const existing = join(fixture.cwd, "existing.txt");
+    await writeFile(existing, "old\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({ cwd: fixture.cwd });
+
+    const readEvent: ToolCallEvent = {
+      type: "tool_call",
+      toolCallId: "tc-read-1",
+      toolName: "read",
+      input: { path: ".env" },
+    };
+    const readDecision = await authorize({
+      workspace,
+      event: readEvent,
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(readDecision).toEqual({ block: false });
+
+    const existingWrite = await authorize({
+      workspace,
+      event: createWriteEvent("existing.txt"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(existingWrite).toEqual({
+      block: false,
+      target: { path: existing, exists: true },
+    });
+
+    const newChild = await authorize({
+      workspace,
+      event: createWriteEvent("nested/new-file.txt"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(newChild).toEqual({
+      block: false,
+      target: {
+        path: join(fixture.cwd, "nested", "new-file.txt"),
+        exists: false,
+      },
+    });
+
+    const dotSiblings = [".gitignore", ".github/ci.yml", ".envrc", "my.env"];
+    await _runSequentially(dotSiblings, async (allowedPath) => {
+      const decision = await authorize({
+        workspace,
+        event: createEditEvent(allowedPath),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected allow for ${allowedPath}`).toBe(false);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("confirms subdirectory cwd vs enclosing repo and prefix sibling paths", async () => {
+    const fixture = await _makeFixture();
+    const repoDir = join(fixture.root, "repo");
+    const subCwd = join(repoDir, "packages", "app");
+    const siblingPkg = join(repoDir, "packages", "other");
+    const prefixSibling = join(repoDir, "packages", "app-extra");
+    await initTestGitRepo(repoDir);
+    await Promise.all([
+      mkdir(subCwd, { recursive: true }),
+      mkdir(siblingPkg, { recursive: true }),
+      mkdir(prefixSibling, { recursive: true }),
+    ]);
+
+    const workspace = await createWorkspace({
+      cwd: subCwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: subCwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const siblingDecision = await authorize({
+      workspace,
+      event: createWriteEvent(join(siblingPkg, "file.ts")),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(siblingDecision.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    const prefixDecision = await authorize({
+      workspace,
+      event: createWriteEvent(join(prefixSibling, "file.ts")),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(prefixDecision.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(2);
+
+    const repoGitDecision = await authorize({
+      workspace,
+      event: createWriteEvent(join(repoDir, ".git", "HEAD")),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(repoGitDecision.block).toBe(true);
+    expect(confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses protected symlinks in both directions, dangling links, and hard-link aliases", async () => {
+    const fixture = await _makeFixture();
+    const envFile = join(fixture.cwd, ".env");
+    const safeFile = join(fixture.cwd, "safe.txt");
+    await writeFile(envFile, "SECRET=1\n", "utf8");
+    await writeFile(safeFile, "hello\n", "utf8");
+
+    const linkToEnv = join(fixture.cwd, "innocent-link.txt");
+    const envLinkToSafe = join(fixture.cwd, ".env.alias");
+    const danglingLink = join(fixture.cwd, "dangling.txt");
+    const hardLink = join(fixture.cwd, "hardlink.txt");
+    await symlink(envFile, linkToEnv);
+    await symlink(safeFile, envLinkToSafe);
+    await symlink(join(fixture.cwd, "missing-target.txt"), danglingLink);
+    await link(safeFile, hardLink);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    await _runSequentially(
+      [linkToEnv, envLinkToSafe, danglingLink, hardLink, safeFile],
+      async (target) => {
+        const decision = await authorize({
+          workspace,
+          event: createWriteEvent(target),
+          ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        });
+        expect(decision.block, `expected refuse for ${target}`).toBe(true);
+      },
+    );
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("mirrors pi file arguments while preserving shell literal semantics separately", async () => {
+    const fixture = await _makeFixture();
+    const spaceDir = join(fixture.cwd, "dir name");
+    await symlink(fixture.outsideDir, spaceDir);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return false;
+      },
+    });
+
+    const atEnvWrite = await authorize({
+      workspace,
+      event: createWriteEvent("@.env"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(atEnvWrite.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+
+    const atEnvShell = await authorize({
+      workspace,
+      event: createBashEvent("touch @.env"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(atEnvShell.block).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+
+    const quotedTildeShell = await authorize({
+      workspace,
+      event: createBashEvent("touch '~/literal.txt'"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(quotedTildeShell.block).toBe(false);
+
+    const unquotedTildeShell = await authorize({
+      workspace,
+      event: createBashEvent("touch ~/in-child-home.txt"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(unquotedTildeShell.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+
+    const unicodeSpaceWrite = await authorize({
+      workspace,
+      event: createWriteEvent("dir\u00A0name/escaped.txt"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(unicodeSpaceWrite.block).toBe(true);
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    const unicodeSpaceShell = await authorize({
+      workspace,
+      event: createBashEvent("touch 'dir\u00A0name/local.txt'"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(unicodeSpaceShell.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    const fileUrlOutside = pathToFileURL(
+      join(fixture.outsideDir, "via-url.txt"),
+    ).href;
+    const urlDecision = await authorize({
+      workspace,
+      event: createWriteEvent(`@${fileUrlOutside}`),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(urlDecision.block).toBe(true);
+    expect(confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("respects host filesystem case aliases", async () => {
+    const fixture = await _makeFixture({ cwdName: "MixedCaseWorkspace" });
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    if (workspace.isCaseInsensitive) {
+      const upperEnv = await authorize({
+        workspace,
+        event: createWriteEvent(".ENV.LOCAL"),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(upperEnv.block).toBe(true);
+      expect(confirm).not.toHaveBeenCalled();
+
+      const lowerWsChild = await authorize({
+        workspace,
+        event: createWriteEvent(
+          join(fixture.root, "mixedcaseworkspace", "ok.txt"),
+        ),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(lowerWsChild.block).toBe(false);
+      expect(confirm).not.toHaveBeenCalled();
+    } else {
+      const upperEnv = await authorize({
+        workspace,
+        event: createWriteEvent(".ENV.LOCAL"),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(upperEnv.block).toBe(false);
+    }
+  });
+
+  it("blocks when a target is swapped while waiting for confirmation", async () => {
+    const fixture = await _makeFixture();
+    const externalTarget = join(fixture.outsideDir, "target.txt");
+    const envTarget = join(fixture.cwd, ".env");
+    await writeFile(externalTarget, "before\n", "utf8");
+    await writeFile(envTarget, "SECRET=1\n", "utf8");
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        await rm(externalTarget);
+        await symlink(envTarget, externalTarget);
+        return true;
+      },
+    });
+
+    const decision = await authorize({
+      workspace,
+      event: createWriteEvent(externalTarget),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(decision.block).toBe(true);
+  });
+});
+
+describe("authorize bash safety, compound consent, and UI contracts", () => {
+  it("refuses compound bash before asking for consent when any action is refused", async () => {
+    const fixture = await _makeFixture();
+    await mkdir(join(fixture.cwd, "old dir"), { recursive: true });
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const decision = await authorize({
+      workspace,
+      event: createBashEvent(
+        "sudo /bin/rm -rf 'old dir' && printf x > .env.local",
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(decision.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("refuses destructive ancestors including linked worktree main repo and protected descendants", async () => {
+    const fixture = await _makeFixture();
+    const mainRepo = join(fixture.root, "main-repo");
+    const worktreeDir = join(fixture.root, "wt-branch");
+    await initTestGitRepo(mainRepo);
+    await runTestGit(mainRepo, [
+      "worktree",
+      "add",
+      "-b",
+      "feat-wt",
+      worktreeDir,
+    ]);
+    await mkdir(join(worktreeDir, "app", "nested"), { recursive: true });
+    await writeFile(join(worktreeDir, "app", "nested", ".env.local"), "K=1\n");
+
+    const workspace = await createWorkspace({
+      cwd: worktreeDir,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: worktreeDir,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedCommands = [
+      "rm -rf /",
+      "rm -rf .",
+      "rm -rf ..",
+      `rm -rf '${mainRepo}'`,
+      `rm -rf '${fixture.birdHome}'`,
+      "rm -rf app",
+      "mv app app-moved",
+    ];
+    await _runSequentially(refusedCommands, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("handles cp implicit children and both sides of mv accurately", async () => {
+    const fixture = await _makeFixture();
+    await mkdir(join(fixture.cwd, "sub"), { recursive: true });
+    await mkdir(join(fixture.cwd, "dest"), { recursive: true });
+    await writeFile(join(fixture.cwd, "sub", "ok.txt"), "ok\n", "utf8");
+    await writeFile(join(fixture.cwd, "sub", ".env"), "S=1\n", "utf8");
+    await writeFile(join(fixture.outsideDir, "tmpl.txt"), "t\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const allowCopyToCwd = await authorize({
+      workspace,
+      event: createBashEvent("cp sub/ok.txt ."),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(allowCopyToCwd.block).toBe(false);
+
+    const allowCopyFromOutside = await authorize({
+      workspace,
+      event: createBashEvent(
+        `cp '${join(fixture.outsideDir, "tmpl.txt")}' local.txt`,
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(allowCopyFromOutside.block).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+
+    const refuseImplicitEnv = await authorize({
+      workspace,
+      event: createBashEvent("cp sub/.env dest"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(refuseImplicitEnv.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+
+    const refuseImplicitEnvCwd = await authorize({
+      workspace,
+      event: createBashEvent("cp sub/.env ."),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(refuseImplicitEnvCwd.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+
+    const confirmMoveFromOutside = await authorize({
+      workspace,
+      event: createBashEvent(
+        `mv '${join(fixture.outsideDir, "tmpl.txt")}' local.txt`,
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(confirmMoveFromOutside.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires separate approvals per destructive operation and blocks when second is declined", async () => {
+    const fixture = await _makeFixture();
+    await mkdir(join(fixture.cwd, "dir1"), { recursive: true });
+    await mkdir(join(fixture.cwd, "dir2"), { recursive: true });
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    let calls = 0;
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        calls += 1;
+        return calls === 1;
+      },
+    });
+
+    const decision = await authorize({
+      workspace,
+      event: createBashEvent("rm -rf dir1 && rm -rf dir2"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(decision.block).toBe(true);
+    expect(confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("enforces mode, UI, literal true, bounded timeout, escaping, no caching, and exception safety", async () => {
+    const fixture = await _makeFixture();
+    const externalFile = join(fixture.outsideDir, "out.txt");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const controller = new AbortController();
+
+    const rpc = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      mode: "rpc",
+      hasUI: true,
+      signal: controller.signal,
+      confirm: async () => {
+        return true;
+      },
+    });
+    const first = await authorize({
+      workspace,
+      event: createWriteEvent(externalFile),
+      ctx: rpc.ctx,
+      remainingMs: () => {
+        return 900_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(first.block).toBe(false);
+    expect(rpc.confirm).toHaveBeenCalledWith(
+      expect.stringContaining("write"),
+      expect.stringContaining(externalFile),
+      { signal: controller.signal, timeout: 60_000 },
+    );
+
+    const second = await authorize({
+      workspace,
+      event: createWriteEvent(externalFile),
+      ctx: rpc.ctx,
+      remainingMs: () => {
+        return 12_500;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(second.block).toBe(false);
+    expect(rpc.confirm).toHaveBeenCalledTimes(2);
+    expect(rpc.confirm).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.any(String),
+      { signal: controller.signal, timeout: 12_500 },
+    );
+
+    const printCtx = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      mode: "print",
+      hasUI: true,
+      confirm: async () => {
+        return true;
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(externalFile),
+          ctx: printCtx.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+    expect(printCtx.confirm).not.toHaveBeenCalled();
+
+    const jsonCtx = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      mode: "json",
+      hasUI: true,
+      confirm: async () => {
+        return true;
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(externalFile),
+          ctx: jsonCtx.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+    expect(jsonCtx.confirm).not.toHaveBeenCalled();
+
+    const truthyNonBool = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return "true";
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(externalFile),
+          ctx: truthyNonBool.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+
+    const throwingConfirm = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        throw new Error("dialog crashed");
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(externalFile),
+          ctx: throwingConfirm.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+
+    const staleSession = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+    let current = true;
+    const stale = await authorize({
+      workspace,
+      event: createWriteEvent(externalFile),
+      ctx: {
+        ...staleSession.ctx,
+        ui: {
+          ...staleSession.ctx.ui,
+          confirm: async () => {
+            current = false;
+            return true;
+          },
+        },
+      },
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return current;
+      },
+    });
+    expect(stale.block).toBe(true);
+
+    const escapeCheck = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+    const controlTarget = join(
+      fixture.outsideDir,
+      "bad\x1b[31m\n\u202Ename.txt",
+    );
+    await authorize({
+      workspace,
+      event: createWriteEvent(controlTarget),
+      ctx: escapeCheck.ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    const shownMessage = String(escapeCheck.confirm.mock.calls[0]?.[1] ?? "");
+    expect(shownMessage).not.toContain("\x1b");
+    expect(shownMessage).not.toContain("\u202E");
+    expect(shownMessage).toContain("\\x1b");
+    expect(shownMessage).toContain("\\u202e");
+
+    const hugeTarget = join(fixture.outsideDir, "a".repeat(400));
+    const hugeCtx = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+    const hugeDecision = await authorize({
+      workspace,
+      event: createWriteEvent(hugeTarget),
+      ctx: hugeCtx.ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(hugeDecision.block).toBe(true);
+    expect(hugeCtx.confirm).not.toHaveBeenCalled();
+
+    const throwingCallback = await authorize({
+      workspace,
+      event: createWriteEvent("ok.txt"),
+      ctx: rpc.ctx,
+      remainingMs: () => {
+        throw new Error("clock exploded");
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(throwingCallback.block).toBe(true);
+  });
+
+  it("blocks intermediate protected symlink hops, symlink loops, dangling dirs, and percent-encoded file URLs", async () => {
+    const fixture = await _makeFixture();
+    await mkdir(join(fixture.cwd, ".ssh"), { recursive: true });
+    const safeFile = join(fixture.cwd, "safe.txt");
+    await writeFile(safeFile, "ok\n", "utf8");
+    const hop2 = join(fixture.cwd, ".ssh", "hop2");
+    const hop1 = join(fixture.cwd, "hop1");
+    await symlink(safeFile, hop2);
+    await symlink(hop2, hop1);
+
+    const loopA = join(fixture.cwd, "loop-a");
+    const loopB = join(fixture.cwd, "loop-b");
+    await symlink(loopB, loopA);
+    await symlink(loopA, loopB);
+
+    const danglingDir = join(fixture.cwd, "dangling-dir");
+    await symlink(join(fixture.cwd, "nonexistent-parent"), danglingDir);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedTargets = [
+      hop1,
+      loopA,
+      join(danglingDir, "child.txt"),
+      "file:///%2eenv",
+    ];
+    await _runSequentially(refusedTargets, async (target) => {
+      const decision = await authorize({
+        workspace,
+        event: createWriteEvent(target),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${target}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("confirms outside-to-inside symlinks and shell .. traversal after symlinks", async () => {
+    const fixture = await _makeFixture();
+    const insideFile = join(fixture.cwd, "inside.txt");
+    await writeFile(insideFile, "hi\n", "utf8");
+    const outsideLinkIn = join(fixture.outsideDir, "link-in.txt");
+    await symlink(insideFile, outsideLinkIn);
+
+    const outsideSub = join(fixture.outsideDir, "sub");
+    await mkdir(outsideSub, { recursive: true });
+    const wsLinkOut = join(fixture.cwd, "link-out");
+    await symlink(outsideSub, wsLinkOut);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return false;
+      },
+    });
+
+    const outToIn = await authorize({
+      workspace,
+      event: createWriteEvent(outsideLinkIn),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(outToIn.block).toBe(true);
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    const shellDotDot = await authorize({
+      workspace,
+      event: createBashEvent("touch link-out/../escaped.txt"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(shellDotDot.block).toBe(true);
+    expect(confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks target swaps to another external file, bash swaps, and post-wait abort or exhaustion", async () => {
+    const fixture = await _makeFixture();
+    const extA = join(fixture.outsideDir, "a.txt");
+    const extB = join(fixture.outsideDir, "b.txt");
+    const extDir = join(fixture.outsideDir, "dir-a");
+    const extDirB = join(fixture.outsideDir, "dir-b");
+    await writeFile(extA, "a\n", "utf8");
+    await writeFile(extB, "b\n", "utf8");
+    await mkdir(extDir, { recursive: true });
+    await mkdir(extDirB, { recursive: true });
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+
+    const swapToB = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        await rm(extA);
+        await symlink(extB, extA);
+        return true;
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(extA),
+          ctx: swapToB.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+
+    const swapBash = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        await rm(extDir, { recursive: true });
+        await symlink(extDirB, extDir);
+        return true;
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createBashEvent(`rm -rf '${extDir}'`),
+          ctx: swapBash.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+
+    const abortCtrl = new AbortController();
+    const abortMid = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      signal: abortCtrl.signal,
+      confirm: async () => {
+        abortCtrl.abort();
+        return true;
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(extB),
+          ctx: abortMid.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+
+    let timeLeft = 5_000;
+    const expireMid = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        timeLeft = 0;
+        return true;
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(extB),
+          ctx: expireMid.ctx,
+          remainingMs: () => {
+            return timeLeft;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+
+    const noUi = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      hasUI: false,
+      confirm: async () => {
+        return true;
+      },
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(extB),
+          ctx: noUi.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+    expect(noUi.confirm).not.toHaveBeenCalled();
+
+    const missingConfirm = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      omitConfirm: true,
+    });
+    expect(
+      (
+        await authorize({
+          workspace,
+          event: createWriteEvent(extB),
+          ctx: missingConfirm.ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        })
+      ).block,
+    ).toBe(true);
+  });
+
+  it("handles guarded git commands, malformed git, bare repos, subshell cd, unquoted heredocs, and combined flags", async () => {
+    const fixture = await _makeFixture();
+    await initTestGitRepo(fixture.cwd);
+    await mkdir(join(fixture.cwd, "sub"), { recursive: true });
+    await mkdir(join(fixture.cwd, "dest"), { recursive: true });
+    await writeFile(join(fixture.cwd, "sub", ".env"), "K=1\n", "utf8");
+
+    const bareRepo = join(fixture.outsideDir, "bare-admin");
+    await mkdir(bareRepo, { recursive: true });
+    await runTestGit(bareRepo, ["init", "--bare"]);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const guardedGit = [
+      "git reset --hard",
+      "git clean -fd",
+      "git push --force origin main",
+      "git push --force-with-lease origin main",
+      "git push --force-if-includes origin main",
+      "git push origin +HEAD:main",
+    ];
+    await _runSequentially(guardedGit, async (cmd) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(cmd),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected confirmed allow for ${cmd}`).toBe(false);
+    });
+    expect(confirm).toHaveBeenCalledTimes(guardedGit.length);
+
+    confirm.mockClear();
+    const refusedEdgeCommands = [
+      `git -C '${fixture.birdHome}' reset --hard`,
+      "git clean -fd .env",
+      "cat <<EOF > out.txt\n$(rm -rf /)\nEOF\n",
+      "cd ~/sub && cd child && touch inside-home.txt",
+      "cp -rt dest sub/.env",
+      'touch "prefix"{a,b}.txt',
+      `printf x > '${join(bareRepo, "HEAD")}'`,
+    ];
+    await _runSequentially(refusedEdgeCommands, async (cmd) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(cmd),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${cmd}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const subshellCd = await authorize({
+      workspace,
+      event: createBashEvent(
+        `(cd '${fixture.outsideDir}' && touch ext.txt) && touch local.txt`,
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(subshellCd.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    const brokenGitDir = join(fixture.root, "broken-git");
+    await mkdir(brokenGitDir, { recursive: true });
+    await writeFile(join(brokenGitDir, ".git"), "gitdir: /nonexistent/path\n");
+    const brokenWs = await createWorkspace({
+      cwd: brokenGitDir,
+      packageDir: fixture.packageDir,
+    });
+    expect(brokenWs.git.status).toBe("error");
+  });
+});

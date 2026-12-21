@@ -1,0 +1,160 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+const _CONFIRM_MAX_TIMEOUT_MS = 60_000;
+const _MAX_DISPLAY_ACTION_CHARS = 80;
+const _MAX_DISPLAY_TARGET_CHARS = 320;
+
+/** Escapes control, ANSI, and Unicode bidi characters for safe dialog text. */
+export function escapeForDisplay(rawText: string): string {
+  return [...rawText]
+    .map((character) => {
+      const code = character.codePointAt(0) ?? 0;
+      if (character === "\n") {
+        return "\\n";
+      }
+      if (character === "\r") {
+        return "\\r";
+      }
+      if (character === "\t") {
+        return "\\t";
+      }
+      const isControl = code < 0x20 || (code >= 0x7f && code <= 0x9f);
+      const isLineSep = code === 0x2028 || code === 0x2029;
+      const isBidi =
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069) ||
+        code === 0x200e ||
+        code === 0x200f ||
+        code === 0x061c;
+      if (isControl && code <= 0xff) {
+        return `\\x${code.toString(16).padStart(2, "0")}`;
+      }
+      if (isControl || isLineSep || isBidi) {
+        return `\\u${code.toString(16).padStart(4, "0")}`;
+      }
+      return character;
+    })
+    .join("");
+}
+
+/** Formats escaped, bounded confirmation title and body, or fails if ambiguous. */
+export function formatConfirmPrompt(
+  options: Readonly<{ action: string; target: string }>,
+):
+  | { ok: true; title: string; message: string }
+  | { ok: false; reason: string } {
+  const escapedAction = escapeForDisplay(options.action.trim());
+  const escapedTarget = escapeForDisplay(options.target.trim());
+  if (escapedAction === "" || escapedTarget === "") {
+    return {
+      ok: false,
+      reason: "Blocked: action or target cannot be displayed unambiguously.",
+    };
+  }
+  if (
+    escapedAction.length > _MAX_DISPLAY_ACTION_CHARS ||
+    escapedTarget.length > _MAX_DISPLAY_TARGET_CHARS
+  ) {
+    return {
+      ok: false,
+      reason: "Blocked: action or target exceeds unambiguous display bounds.",
+    };
+  }
+  return {
+    ok: true,
+    title: `Magpie confirm: ${escapedAction}`,
+    message: `Allow ${escapedAction} on:\n${escapedTarget}`,
+  };
+}
+
+/** Checks run currency, cancellation signal, and positive remaining budget. */
+export function checkGuardLiveness(
+  options: Readonly<{
+    ctx: ExtensionContext;
+    remainingMs: () => number;
+    isCurrent: () => boolean;
+  }>,
+): { ok: true; remaining: number } | { ok: false; reason: string } {
+  if (options.isCurrent() !== true) {
+    return { ok: false, reason: "Blocked: session is no longer current." };
+  }
+  if (options.ctx.signal?.aborted === true) {
+    return { ok: false, reason: "Blocked: run was cancelled." };
+  }
+  const remaining = options.remainingMs();
+  if (!Number.isFinite(remaining) || remaining <= 0) {
+    return { ok: false, reason: "Blocked: run time budget exhausted." };
+  }
+  return { ok: true, remaining };
+}
+
+/** Verifies interactive TUI/RPC confirmation UI availability. */
+function _hasInteractiveConfirmUi(ctx: ExtensionContext): boolean {
+  const isInteractiveMode = ctx.mode === "tui" || ctx.mode === "rpc";
+  return (
+    isInteractiveMode &&
+    ctx.hasUI === true &&
+    typeof ctx.ui?.confirm === "function"
+  );
+}
+
+/**
+ * Requests a single fresh user confirmation via TUI/RPC `ctx.ui.confirm`,
+ * requiring literal `true` and rechecking session currency, cancellation, and
+ * remaining time before and after waiting.
+ */
+export async function requestOperationConfirm(
+  options: Readonly<{
+    action: string;
+    target: string;
+    ctx: ExtensionContext;
+    remainingMs: () => number;
+    isCurrent: () => boolean;
+  }>,
+): Promise<{ approved: true } | { approved: false; reason: string }> {
+  const before = checkGuardLiveness(options);
+  if (!before.ok) {
+    return { approved: false, reason: before.reason };
+  }
+  if (!_hasInteractiveConfirmUi(options.ctx)) {
+    return {
+      approved: false,
+      reason: `Blocked ${options.action}: interactive confirmation is unavailable.`,
+    };
+  }
+  const formatted = formatConfirmPrompt({
+    action: options.action,
+    target: options.target,
+  });
+  if (!formatted.ok) {
+    return { approved: false, reason: formatted.reason };
+  }
+  const timeout = Math.min(_CONFIRM_MAX_TIMEOUT_MS, before.remaining);
+  let decision: unknown;
+  try {
+    decision = await options.ctx.ui.confirm(
+      formatted.title,
+      formatted.message,
+      {
+        signal: options.ctx.signal,
+        timeout,
+      },
+    );
+  } catch {
+    return {
+      approved: false,
+      reason: `Blocked ${options.action}: confirmation failed or timed out.`,
+    };
+  }
+  const after = checkGuardLiveness(options);
+  if (!after.ok) {
+    return { approved: false, reason: after.reason };
+  }
+  if (decision !== true) {
+    return {
+      approved: false,
+      reason: `Blocked ${options.action}: confirmation was declined.`,
+    };
+  }
+  return { approved: true };
+}

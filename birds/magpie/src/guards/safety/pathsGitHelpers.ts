@@ -1,0 +1,430 @@
+import { execFile } from "node:child_process";
+import { lstat, opendir, readlink, realpath } from "node:fs/promises";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  normalize,
+  parse,
+  resolve,
+  sep,
+} from "node:path";
+import { promisify } from "node:util";
+import type { FileIdentity, WorkspaceGitInfo } from "./safety.types.ts";
+
+const _execFileAsync = promisify(execFile);
+
+const _GIT_TIMEOUT_MS = 5_000;
+const _GIT_MAX_BUFFER_BYTES = 64 * 1024;
+const _MAX_CASE_PROBE_ENTRIES = 16;
+
+const _DARWIN_SYSTEM_LINKS: Readonly<Record<string, string>> = {
+  "/var": "private/var",
+  "/tmp": "private/tmp",
+  "/etc": "private/etc",
+};
+
+const _GIT_ALLOWED_ENV_KEYS: readonly string[] = [
+  "PATH",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+];
+
+/** Extracts an errno code from an unknown filesystem or process error. */
+export function getErrnoCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+/** Builds a clean read-only environment for bounded Git discovery commands. */
+function _buildSanitizedGitEnv(cwd: string): Record<string, string> {
+  const env: Record<string, string> = {
+    HOME: cwd,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  _GIT_ALLOWED_ENV_KEYS.forEach((key) => {
+    const value = process.env[key];
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  });
+  return env;
+}
+
+/** Returns ancestor prefixes from root down to `normalizedPath`, inclusive. */
+export function buildPrefixesFromRoot(normalizedPath: string): string[] {
+  const { root } = parse(normalizedPath);
+  const remainder = normalizedPath.slice(root.length);
+  const parts = remainder.split(sep).filter((part) => {
+    return part.length > 0;
+  });
+  return parts.reduce<string[]>(
+    (acc, part) => {
+      const previous = acc[acc.length - 1] ?? root;
+      return [...acc, join(previous, part)];
+    },
+    [root],
+  );
+}
+
+/** Checks whether `prefix` is a verified macOS root-owned system symlink. */
+async function _isVerifiedDarwinSystemLink(prefix: string): Promise<boolean> {
+  if (process.platform !== "darwin") {
+    return false;
+  }
+  const expectedTarget = _DARWIN_SYSTEM_LINKS[prefix];
+  if (expectedTarget === undefined) {
+    return false;
+  }
+  try {
+    const [stats, target] = await Promise.all([
+      lstat(prefix),
+      readlink(prefix),
+    ]);
+    return (
+      stats.isSymbolicLink() && stats.uid === 0 && target === expectedTarget
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Maps a verified macOS `/var`, `/tmp`, or `/etc` prefix to `/private/...`. */
+export async function normalizeDarwinAliasPrefix(
+  cleanPath: string,
+): Promise<string> {
+  if (process.platform !== "darwin") {
+    return cleanPath;
+  }
+  const match = Object.keys(_DARWIN_SYSTEM_LINKS).find((prefix) => {
+    return cleanPath === prefix || cleanPath.startsWith(`${prefix}/`);
+  });
+  if (match === undefined || !(await _isVerifiedDarwinSystemLink(match))) {
+    return cleanPath;
+  }
+  const target = _DARWIN_SYSTEM_LINKS[match];
+  return target === undefined
+    ? cleanPath
+    : join("/", target, cleanPath.slice(match.length));
+}
+
+/** Validates an absolute non-root path with no NUL bytes or `..` segments. */
+function _assertCleanAbsolutePath(inputPath: string, label: string): string {
+  if (inputPath === "" || inputPath.includes("\0") || !isAbsolute(inputPath)) {
+    throw new Error(`${label} must be a clean absolute path.`);
+  }
+  if (inputPath.split(/[/\\]/).includes("..")) {
+    throw new Error(`${label} must not contain parent traversal segments.`);
+  }
+  const normalized = normalize(inputPath);
+  const { root } = parse(normalized);
+  if (normalized === root) {
+    throw new Error(`${label} must not be the filesystem root.`);
+  }
+  return normalized.endsWith(sep)
+    ? normalized.slice(0, -sep.length)
+    : normalized;
+}
+
+/** Validates one existing directory segment without traversing user symlinks. */
+async function _validateDirectorySegment(
+  options: Readonly<{
+    prefix: string;
+    parentCanonical: string;
+    label: string;
+  }>,
+): Promise<string> {
+  const { prefix, parentCanonical, label } = options;
+  const stats = await lstat(prefix);
+  if (stats.isSymbolicLink()) {
+    const darwinTarget = _DARWIN_SYSTEM_LINKS[prefix];
+    if (
+      darwinTarget !== undefined &&
+      (await _isVerifiedDarwinSystemLink(prefix))
+    ) {
+      return join("/", darwinTarget);
+    }
+    throw new Error(`${label} must not traverse a symlink: ${prefix}`);
+  }
+  if (!stats.isDirectory()) {
+    throw new Error(`${label} contains a non-directory segment: ${prefix}`);
+  }
+  return join(parentCanonical, basename(prefix));
+}
+
+/**
+ * Validates that every component of an existing directory path is free of
+ * symlinks (except verified macOS root-owned system links) and returns its
+ * canonical path.
+ */
+export async function resolveSafeRealDirectory(
+  options: Readonly<{ path: string; label: string }>,
+): Promise<string> {
+  const normalized = _assertCleanAbsolutePath(options.path, options.label);
+  const { root } = parse(normalized);
+  const prefixes = buildPrefixesFromRoot(normalized);
+  const expectedCanonical = await prefixes
+    .slice(1)
+    .reduce<Promise<string>>(async (previous, prefix) => {
+      const parentCanonical = await previous;
+      return _validateDirectorySegment({
+        prefix,
+        parentCanonical,
+        label: options.label,
+      });
+    }, Promise.resolve(root));
+  const actualCanonical = await realpath(normalized);
+  if (actualCanonical !== expectedCanonical) {
+    throw new Error(`${options.label} canonical path drifted during check.`);
+  }
+  return actualCanonical;
+}
+
+/** Toggles ASCII letter case in a single path component for FS probing. */
+function _toggleAsciiCase(name: string): string {
+  return [...name]
+    .map((character) => {
+      if (character >= "a" && character <= "z") {
+        return character.toUpperCase();
+      }
+      if (character >= "A" && character <= "Z") {
+        return character.toLowerCase();
+      }
+      return character;
+    })
+    .join("");
+}
+
+/** Tests whether toggling ASCII case on `targetPath` hits the same inode. */
+async function _sameInodeWithToggledCase(
+  targetPath: string,
+  expectedIdentity: Readonly<FileIdentity>,
+): Promise<boolean> {
+  const name = basename(targetPath);
+  const toggled = _toggleAsciiCase(name);
+  if (toggled === name) {
+    return false;
+  }
+  try {
+    const toggledStats = await lstat(join(dirname(targetPath), toggled), {
+      bigint: true,
+    });
+    return (
+      toggledStats.dev === expectedIdentity.dev &&
+      toggledStats.ino === expectedIdentity.ino
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Finds an existing entry inside `dirPath` whose name has ASCII letters. */
+async function _findAlphaChildInDir(
+  dirPath: string,
+): Promise<string | undefined> {
+  try {
+    const dir = await opendir(dirPath);
+    let checked = 0;
+    try {
+      while (checked < _MAX_CASE_PROBE_ENTRIES) {
+        const entry = await dir.read();
+        if (entry === null) {
+          return undefined;
+        }
+        checked += 1;
+        if (/[A-Za-z]/.test(entry.name)) {
+          return join(dirPath, entry.name);
+        }
+      }
+    } finally {
+      await dir.close();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Determines whether the filesystem containing existing `dirPath` is
+ * case-insensitive using read-only inode comparison without writing files.
+ */
+export async function detectCaseInsensitive(dirPath: string): Promise<boolean> {
+  const dirStats = await lstat(dirPath, { bigint: true });
+  const targetDev = dirStats.dev;
+  const prefixes = buildPrefixesFromRoot(dirPath).slice(1).reverse();
+
+  const ancestorMatch = await prefixes.reduce<
+    Promise<{ found: boolean; isCaseInsensitive: boolean }>
+  >(
+    async (previous, candidate) => {
+      const state = await previous;
+      if (state.found || !/[A-Za-z]/.test(basename(candidate))) {
+        return state;
+      }
+      try {
+        const stats = await lstat(candidate, { bigint: true });
+        if (stats.dev !== targetDev) {
+          return state;
+        }
+        const insensitive = await _sameInodeWithToggledCase(candidate, {
+          dev: stats.dev,
+          ino: stats.ino,
+        });
+        return { found: true, isCaseInsensitive: insensitive };
+      } catch {
+        return state;
+      }
+    },
+    Promise.resolve({ found: false, isCaseInsensitive: false }),
+  );
+  if (ancestorMatch.found) {
+    return ancestorMatch.isCaseInsensitive;
+  }
+  const childPath = await _findAlphaChildInDir(dirPath);
+  if (childPath === undefined) {
+    return false;
+  }
+  const childStats = await lstat(childPath, { bigint: true });
+  return _sameInodeWithToggledCase(childPath, {
+    dev: childStats.dev,
+    ino: childStats.ino,
+  });
+}
+
+/** Reads stderr text from an `execFile` rejection if available. */
+function _readStderr(error: unknown): string {
+  if (typeof error === "object" && error !== null && "stderr" in error) {
+    const stderr = (error as { stderr?: unknown }).stderr;
+    return typeof stderr === "string" ? stderr : "";
+  }
+  return "";
+}
+
+/** Discovers Git admin dirs when `dir` is itself inside a `.git` or bare dir. */
+async function _discoverBareOrGitDir(
+  dir: string,
+  env: Readonly<Record<string, string>>,
+): Promise<WorkspaceGitInfo> {
+  try {
+    const result = await _execFileAsync(
+      "git",
+      [
+        "--no-optional-locks",
+        "rev-parse",
+        "--is-inside-git-dir",
+        "--git-dir",
+        "--git-common-dir",
+      ],
+      {
+        cwd: dir,
+        env,
+        timeout: _GIT_TIMEOUT_MS,
+        maxBuffer: _GIT_MAX_BUFFER_BYTES,
+      },
+    );
+    const lines = result.stdout
+      .split(/\r?\n/)
+      .map((line) => {
+        return line.trim();
+      })
+      .filter((line) => {
+        return line.length > 0;
+      });
+    if (lines.length < 3 || lines[0] !== "true") {
+      return { status: "error", reason: "Unexpected git rev-parse output." };
+    }
+    const gitDir = await realpath(resolve(dir, lines[1] ?? ""));
+    const gitCommonDir = await realpath(resolve(dir, lines[2] ?? ""));
+    return { status: "repo", topLevel: gitDir, gitDir, gitCommonDir };
+  } catch {
+    return { status: "error", reason: "Git repository inspection failed." };
+  }
+}
+
+/** Splits trimmed non-empty lines from git command stdout. */
+function _parseStdoutLines(stdout: string): string[] {
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => {
+      return line.trim();
+    })
+    .filter((line) => {
+      return line.length > 0;
+    });
+}
+
+/**
+ * Runs bounded read-only Git discovery from `dir`, distinguishing confirmed
+ * non-repositories from malformed or failing Git environments.
+ */
+export async function discoverGitRoots(dir: string): Promise<WorkspaceGitInfo> {
+  const env = _buildSanitizedGitEnv(dir);
+  try {
+    const result = await _execFileAsync(
+      "git",
+      [
+        "--no-optional-locks",
+        "rev-parse",
+        "--show-toplevel",
+        "--git-dir",
+        "--git-common-dir",
+      ],
+      {
+        cwd: dir,
+        env,
+        timeout: _GIT_TIMEOUT_MS,
+        maxBuffer: _GIT_MAX_BUFFER_BYTES,
+      },
+    );
+    const lines = _parseStdoutLines(result.stdout);
+    if (lines.length < 3) {
+      return { status: "error", reason: "Incomplete git rev-parse output." };
+    }
+    const [topLevel, gitDir, gitCommonDir] = await Promise.all([
+      realpath(resolve(dir, lines[0] ?? "")),
+      realpath(resolve(dir, lines[1] ?? "")),
+      realpath(resolve(dir, lines[2] ?? "")),
+    ]);
+    return { status: "repo", topLevel, gitDir, gitCommonDir };
+  } catch (error: unknown) {
+    const stderr = _readStderr(error);
+    if (stderr.includes("not a git repository (or any of the parent")) {
+      return { status: "none" };
+    }
+    if (stderr.includes("must be run in a work tree")) {
+      return _discoverBareOrGitDir(dir, env);
+    }
+    return { status: "error", reason: "Git repository inspection failed." };
+  }
+}
+
+/**
+ * Checks whether an existing external directory sits inside Git metadata
+ * (including bare repositories or non-`.git` worktree admin directories).
+ */
+export async function isDirectoryInsideGitDir(dir: string): Promise<boolean> {
+  const env = _buildSanitizedGitEnv(dir);
+  try {
+    const result = await _execFileAsync(
+      "git",
+      ["--no-optional-locks", "rev-parse", "--is-inside-git-dir"],
+      {
+        cwd: dir,
+        env,
+        timeout: _GIT_TIMEOUT_MS,
+        maxBuffer: _GIT_MAX_BUFFER_BYTES,
+      },
+    );
+    return result.stdout.trim() === "true";
+  } catch {
+    return false;
+  }
+}

@@ -1113,3 +1113,98 @@ serial repeats, but the original stall remains an unresolved intermittent
 finding rather than proof of its cause. The two Stage 4b minor notes remain:
 helper-collection filenames in `metadata.ts` and `observations.ts`, and the
 accepted single-file boundary for the 470-line `fakeOllama.ts`.
+
+## M4 Safety Classification and Consent Helpers (Unbound Until Task 5)
+
+`birds/magpie/src/guards/safety/` implements Magpie's pre-execution mutation
+classification, shell command inspection, and per-operation confirmation policy
+as standalone **unbound helper modules** until Task 5 wires them into
+`extensions/magpieModelLock.ts`. Startup and ordinary prompts do not invoke
+workspace enumeration.
+
+### Workspace Boundaries and Path Resolution
+
+- **Validated launch layout (`paths.ts`):** `createWorkspace({ cwd, packageDir })`
+  canonicalizes `ctx.cwd` (treating `ctx.cwd` as the workspace boundary even
+  when nested inside a larger repository), validates the absolute non-symlink
+  child package view `<home>/launch/package` or
+  `<home>/launch-<16 lowercase hex>/package` (allowing only verified macOS
+  root-owned `/var`, `/tmp`, and `/etc` aliases), derives bird home alongside
+  sibling `home` (`childHome`) and `tmp` (`tmpDir`) without reading `HOME`,
+  probes filesystem case sensitivity through read-only inode checks, and runs
+  bounded read-only Git discovery (`git --no-optional-locks rev-parse`) to
+  record repository and linked worktree admin/common roots while distinguishing
+  confirmed non-repositories from malformed Git state.
+- **Component-aware resolution and aliases:** `resolveWorkspacePath()` mirrors
+  pinned pi file normalization (`@`, Unicode spaces, `~` against `childHome`,
+  and `file://` URLs) for `write`/`edit` (and optional `pi-read` variants)
+  while preserving literal shell semantics separately for `bash`. Both lexical
+  components and live resolved components (including intermediate symlink hops
+  and the nearest existing ancestor of new files) are checked while respecting
+  filesystem case and component boundaries. Dangling symlinks, symlink loops,
+  hard-linked regular files (`nlink > 1`), malformed `file://` URLs, and
+  special filesystem entries are refused as unsafe or ambiguous resolution.
+
+### Mutation Classification and Shell Action Parsing
+
+- **Classification table (`classifyMutationTarget`, `shellActions.ts`, `safety.ts`):**
+  - **Refuse:** Direct mutation of the filesystem root, the workspace root
+    itself, Magpie home (including private launch `home`/`tmp`), Git metadata
+    (including `.git`, linked worktree admin/common dirs, and external bare/Git
+    directories), sensitive components (`.ssh`, `.gnupg`, `.aws`, `.env`, and
+    `.env.*`), destructive operations on their ancestors (including directories
+    containing protected descendants), and recognized risky shell operations
+    whose target, flags, or changed working-directory context are unresolved.
+    Refusal wins across an entire compound command before any dialog appears.
+  - **Confirm:** Outside-workspace mutations (lexically or canonically),
+    recursive deletes, `git reset --hard`, forced `git clean`, and force pushes
+    (including `-f`, `--force`, `--force-with-lease`, `--force-if-includes`,
+    and `+` refspecs).
+  - **Allow:** Other ordinary calls inside the workspace, including routine
+    file rewrites, unread edits, non-protected dotfile siblings (`.gitignore`,
+    `.github`, `.envrc`), fd duplications, `/dev/null` sinks, and inert quoted
+    data.
+- **Shell inspection (`parseShellActions`):** Tokenizes quotes, escapes,
+  heredocs, substitutions, pipelines, lists, newlines, subshells, `env`/`sudo`
+  and wrapper options, Git global options (including `-C` and `--work-tree`),
+  combined/long flags, and `--`, extracting ordered actions for deletes (`rm`,
+  `rmdir`, `unlink`, `find -delete`), both sides of `mv`, `cp` destinations
+  including implicit directory children, `tee`, `touch`, `mkdir`, output
+  redirects, and guarded Git subcommands while blocking unresolved expansions,
+  piped `xargs` deletions, or ambiguous directory-context shifts.
+
+### Per-Operation Consent, Display, and Revalidation
+
+- **Fresh explicit approval (`authorize`):** Only a literal `true` returned by
+  a fresh `ctx.ui.confirm(title, message, { signal: ctx.signal, timeout: Math.min(60_000, remainingMs()) })`
+  in `tui` or `rpc` mode with `ctx.hasUI === true` authorizes an operation.
+  Compound commands prompt separately for each guarded operation and block
+  without executing if any approval fails. Missing UI, `print`/`json` modes,
+  dismissals, timeouts, non-`true` values, exceptions, aborted signals, stale
+  sessions, or exhausted budgets block with a short explicit reason. Consent is
+  never cached or inferred from launch flags.
+- **Escaped bounded display and post-wait revalidation:** Action labels and
+  targets escape control, ANSI, and Unicode bidi characters and deny display
+  that exceeds unambiguous bounds. After confirmation returns `true`,
+  `authorize()` rechecks session currency, cancellation, remaining time, and
+  live target classification and identity (blocking if any target was swapped
+  or drifted while waiting).
+
+### Recognizable Accidents and Boundary Limits
+
+This safety layer prevents recognizable accidents in model-issued `write`,
+`edit`, and `bash` calls. It is not a full OS sandbox:
+
+- **Arbitrary programs and indirect shell effects:** Scripts, compilers,
+  package scripts, or interpreters invoked from `bash` that perform indirect
+  filesystem or network mutations remain outside shell-level inspection.
+- **Concurrent filesystem races:** Post-confirmation revalidation narrows
+  time-of-check/time-of-use windows during dialogs, but concurrent external
+  filesystem mutations racing with tool execution itself remain outside user-space
+  guarantees.
+- **Trusted extensions and user escapes:** Explicitly trusted local extensions
+  and user-entered shell escapes (`!` / `!!`) are outside model tool-call
+  authorization.
+- **Non-recoverability:** User confirmation allows an external write or remote
+  force push to proceed, but confirmation cannot make an outside-workspace
+  mutation or remote Git history rewrite recoverable.
