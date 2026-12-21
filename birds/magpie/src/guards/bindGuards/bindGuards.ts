@@ -304,6 +304,7 @@ function _createGuardController(
     checksLoadPromise: undefined,
     checksBinding: undefined,
     activeRun: undefined,
+    disposalPromise: undefined,
     isDisposed: false,
     onSessionAbort: undefined,
     toolContext: _createGuardToolContext({

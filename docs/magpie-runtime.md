@@ -2134,10 +2134,13 @@ enables explicit omitted-check warnings):
     authorize success on their own: only final `agent_settled` with
     `aborted === false`, live ownership, unexpired budget, matching fresh tree
     scan, and validated persisted `End` evidence produces `verified`.
-  - On replacement or `session_shutdown`, `disposeControllerAsync()` cancels
-    timers and check signals immediately, unsubscribes hooks, closes open
-    ledgers once (leaving interrupted ledgers unfinalized and unusable), and
-    ignores late callbacks.
+  - On replacement or `session_shutdown`, `disposeController()` cancels timers
+    and check signals immediately, unsubscribes hooks, poisons any open ledger,
+    and stores a shared disposal promise that drains `run.waitForInFlight()`
+    and closes any open or late-opened ledger once (leaving interrupted ledgers
+    unfinalized and unusable) while ignoring late callbacks.
+    `disposeControllerAsync()` always awaits that shared disposal promise even
+    when `bindSession`'s `session_shutdown` triggers `session.signal` first.
 - **Precedence, reporting, and exit behavior (`reportChecks`):** M3's first
   refusal, M3's one-shot (`print`/`json`) terminal output-length truncation
   diagnostic, and M4's single `"checks unverified"` stop hand-back suppress

@@ -171,6 +171,8 @@ async function _reportSettledGuardStop(
   if (
     controller.isDisposed ||
     !controller.options.session.isCurrent() ||
+    controller.activeRun !== run ||
+    controller.options.session.isBlocked() ||
     controller.options.session.getFailure() !== undefined
   ) {
     return;
@@ -230,6 +232,8 @@ async function _settleWithEvidenceGate(
   if (
     controller.isDisposed ||
     !controller.options.session.isCurrent() ||
+    controller.activeRun !== run ||
+    controller.options.session.isBlocked() ||
     controller.options.session.getFailure() !== undefined
   ) {
     return;

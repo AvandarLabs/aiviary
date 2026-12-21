@@ -176,6 +176,7 @@ export function reportChecks(options: Readonly<ReportChecksOptions>): void {
     verdict.kind === "suppressed" ||
     controller.isDisposed ||
     !controller.options.session.isCurrent() ||
+    controller.options.session.isBlocked() ||
     controller.options.session.getFailure() !== undefined
   ) {
     return;

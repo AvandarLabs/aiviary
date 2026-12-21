@@ -104,13 +104,14 @@ function _isStillOwnedAtSettlement(
   );
 }
 
-/** Returns true when session ownership or M3 health was lost. */
-function _isSessionUnavailableForReport(controller: GuardController): boolean {
+/** Returns true when run ownership or M3 health was lost before reporting. */
+function _isRunUnavailableForReport(
+  options: Readonly<{ controller: GuardController; run: Run }>,
+): boolean {
   return (
-    controller.isDisposed ||
-    !controller.options.session.isCurrent() ||
-    controller.options.session.isBlocked() ||
-    controller.options.session.getFailure() !== undefined
+    !_isStillOwnedAtSettlement(options) ||
+    options.controller.options.session.isBlocked() ||
+    options.controller.options.session.getFailure() !== undefined
   );
 }
 
@@ -126,7 +127,7 @@ export function isOneShotTerminalLengthStop(
   );
 }
 
-/** Returns true when M3, M4, or disposal suppresses check diagnostics. */
+/** Returns true when M3, M4, ownership loss, or disposal suppresses reports. */
 export function isCheckReportSuppressed(
   options: Readonly<{
     controller: GuardController;
@@ -137,9 +138,7 @@ export function isCheckReportSuppressed(
 ): boolean {
   const { controller, run, event, snapshot } = options;
   return (
-    controller.isDisposed ||
-    !controller.options.session.isCurrent() ||
-    controller.options.session.getFailure() !== undefined ||
+    _isRunUnavailableForReport({ controller, run }) ||
     snapshot.stopReason !== undefined ||
     isOneShotTerminalLengthStop({ run, event })
   );
@@ -538,7 +537,7 @@ async function _persistTerminalEndOrDowngrade(
     selection,
     end: options.end,
   });
-  if (_isSessionUnavailableForReport(controller)) {
+  if (_isRunUnavailableForReport({ controller, run })) {
     return { kind: "suppressed" };
   }
   return persisted
@@ -641,8 +640,7 @@ async function _persistUnverifiedEndIfWritable(
   if (
     ledger === undefined ||
     run.evidence.ledgerEndAttempted ||
-    controller.isDisposed ||
-    !controller.options.session.isCurrent()
+    !_isStillOwnedAtSettlement({ controller, run })
   ) {
     return;
   }

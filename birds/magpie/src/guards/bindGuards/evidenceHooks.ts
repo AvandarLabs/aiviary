@@ -142,19 +142,20 @@ async function _readAndValidateChecks(
       launchCwdError: undefined,
     };
   }
-  let loaded: unknown;
+  let selection: Selection | undefined;
+  let launchCwd = "";
   try {
-    loaded = await readChecks();
+    const loaded: unknown = await readChecks();
+    if (typeof loaded !== "object" || loaded === null) {
+      return _createInvalidLoadedBinding("Declared checks reader failed.");
+    }
+    const rawRecord = loaded as { selection?: unknown; launchCwd?: unknown };
+    selection = _validateReadSelection(rawRecord.selection);
+    launchCwd =
+      typeof rawRecord.launchCwd === "string" ? rawRecord.launchCwd : "";
   } catch {
     return _createInvalidLoadedBinding("Failed to read declared checks.");
   }
-  if (typeof loaded !== "object" || loaded === null) {
-    return _createInvalidLoadedBinding("Declared checks reader failed.");
-  }
-  const rawRecord = loaded as { selection?: unknown; launchCwd?: unknown };
-  const selection = _validateReadSelection(rawRecord.selection);
-  const launchCwd =
-    typeof rawRecord.launchCwd === "string" ? rawRecord.launchCwd : "";
   if (selection === undefined) {
     return _createInvalidLoadedBinding("Declared checks selection is invalid.");
   }
@@ -391,6 +392,59 @@ async function _ensureBaselineWorkspace(
   return workspaceResult.workspace;
 }
 
+/** Synchronously checks baseline liveness, abort state, and wall budget. */
+function _isBaselineRunEligible(
+  options: Readonly<{ controller: GuardController; run: Run }>,
+): boolean {
+  const { controller, run } = options;
+  if (
+    !_isRunOwnedForEvidence({ controller, run }) ||
+    !isSessionActiveAndUnblocked(controller) ||
+    run.getStopReason() !== undefined ||
+    isContextAborted(run.getContext())
+  ) {
+    return false;
+  }
+  if (run.remainingMs() <= 0) {
+    run.stop("wall-time");
+    return false;
+  }
+  return true;
+}
+
+/** Rechecks liveness, budget, and real `ctx.cwd` vs canonical `launchCwd`. */
+async function _recheckBaselineGate(
+  options: Readonly<{
+    controller: GuardController;
+    run: Run;
+    binding: Readonly<LoadedChecksBinding>;
+  }>,
+): Promise<boolean> {
+  const { controller, run, binding } = options;
+  if (!_isBaselineRunEligible({ controller, run })) {
+    return false;
+  }
+  const cwdCheck = await _verifyCurrentCwdMatchesLaunch({
+    controller,
+    ctx: run.getContext(),
+    binding,
+  });
+  if (!_isBaselineRunEligible({ controller, run })) {
+    return false;
+  }
+  if (!cwdCheck.ok) {
+    run.evidence.cwdDriftFailure = cwdCheck.reason;
+    _abortRunForStartupFailure({
+      controller,
+      run,
+      reason: cwdCheck.reason,
+      isInvalidDeclaration: false,
+    });
+    return false;
+  }
+  return true;
+}
+
 /** Captures the shared baseline checkpoint and builds `EvidenceRun`. */
 async function _prepareBaselineEvidenceRun(
   options: Readonly<{
@@ -423,6 +477,9 @@ async function _prepareBaselineEvidenceRun(
       reason: checkpointResult.reason,
       results: [],
     });
+    return undefined;
+  }
+  if (!(await _recheckBaselineGate({ controller, run, binding }))) {
     return undefined;
   }
   return {
@@ -463,7 +520,7 @@ async function _openRunLedger(
     return undefined;
   }
   run.evidence.evidenceRun = evidenceRun;
-  return ledger;
+  return _isBaselineRunEligible({ controller, run }) ? ledger : undefined;
 }
 
 /** Applies the completed or incomplete result of baseline attempt 0. */
@@ -491,12 +548,16 @@ async function _openLedgerAndRunBaseline(
   options: Readonly<{
     controller: GuardController;
     run: Run;
+    binding: Readonly<LoadedChecksBinding>;
     evidenceRun: EvidenceRun;
   }>,
 ): Promise<void> {
-  const { controller, run, evidenceRun } = options;
+  const { controller, run, binding, evidenceRun } = options;
   const ledger = await _openRunLedger({ controller, run, evidenceRun });
   if (ledger === undefined) {
+    return;
+  }
+  if (!(await _recheckBaselineGate({ controller, run, binding }))) {
     return;
   }
   const ctx = run.getContext();
@@ -533,24 +594,7 @@ async function _runDeclaredBaseline(
   }>,
 ): Promise<void> {
   const { controller, run, binding, selection } = options;
-  if (run.getStopReason() !== undefined || isContextAborted(run.getContext())) {
-    return;
-  }
-  const cwdCheck = await _verifyCurrentCwdMatchesLaunch({
-    controller,
-    ctx: run.getContext(),
-    binding,
-  });
-  if (!_isRunOwnedForEvidence({ controller, run })) {
-    return;
-  }
-  if (!cwdCheck.ok) {
-    _abortRunForStartupFailure({
-      controller,
-      run,
-      reason: cwdCheck.reason,
-      isInvalidDeclaration: false,
-    });
+  if (!(await _recheckBaselineGate({ controller, run, binding }))) {
     return;
   }
   const evidenceRun = await _prepareBaselineEvidenceRun({
@@ -560,7 +604,7 @@ async function _runDeclaredBaseline(
     selection,
   });
   if (evidenceRun !== undefined) {
-    await _openLedgerAndRunBaseline({ controller, run, evidenceRun });
+    await _openLedgerAndRunBaseline({ controller, run, binding, evidenceRun });
   }
 }
 

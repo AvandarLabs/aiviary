@@ -31,6 +31,7 @@ export type GuardController = {
   checksLoadPromise: Promise<LoadedChecksBinding> | undefined;
   checksBinding: LoadedChecksBinding | undefined;
   activeRun: Run | undefined;
+  disposalPromise: Promise<void> | undefined;
   isDisposed: boolean;
   onSessionAbort: (() => void) | undefined;
 };
@@ -172,6 +173,13 @@ export function findExhaustedBudget(
   return undefined;
 }
 
+/** Closes any open ledger, drains in-flight work, and re-closes safely. */
+async function _drainAndCloseRun(run: Run): Promise<void> {
+  await run.closeLedgerOnce();
+  await run.waitForInFlight();
+  await run.closeLedgerOnce();
+}
+
 /** Clears timers, drops run references, and unsubscribes all handlers once. */
 export function disposeController(controller: GuardController): void {
   if (controller.isDisposed) {
@@ -185,11 +193,8 @@ export function disposeController(controller: GuardController): void {
     );
     controller.onSessionAbort = undefined;
   }
-  if (controller.activeRun !== undefined) {
-    const activeRun = controller.activeRun;
-    controller.activeRun = undefined;
-    activeRun.dispose();
-  }
+  const activeRun = controller.activeRun;
+  controller.activeRun = undefined;
   controller.unsubscribes.splice(0).forEach((unsubscribe) => {
     try {
       unsubscribe();
@@ -197,15 +202,20 @@ export function disposeController(controller: GuardController): void {
       // Ignore secondary unsubscribe errors during teardown.
     }
   });
+  if (activeRun !== undefined) {
+    activeRun.dispose();
+    controller.disposalPromise = _drainAndCloseRun(activeRun).catch(() => {
+      return undefined;
+    });
+    return;
+  }
+  controller.disposalPromise = Promise.resolve();
 }
 
-/** Disposes `controller` synchronously and awaits idempotent ledger closure. */
+/** Disposes `controller` and awaits full drain and ledger closure. */
 export async function disposeControllerAsync(
   controller: GuardController,
 ): Promise<void> {
-  const activeRun = controller.activeRun;
   disposeController(controller);
-  if (activeRun !== undefined) {
-    await activeRun.closeLedgerOnce();
-  }
+  await (controller.disposalPromise ?? Promise.resolve());
 }
