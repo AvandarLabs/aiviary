@@ -82,8 +82,8 @@ helpers shared by Magpie's model and runtime checks:
   `birds/magpie/src/model/prescription/prescription.ts` to configure
   `lockedModel` (`provider` and `id`).
 - `MagpieModelHelpers.ts` re-exports `MAGPIE_MODEL` for Magpie model-helper
-  consumers and tests (such as `birds/magpie/src/main.test.ts`), while
-  `birds/magpie/extensions/magpieModelLock.ts` delegates to
+  consumers and tests (such as `birds/magpie/src/__tests__/main.cli.test.ts`),
+  while `birds/magpie/extensions/magpieModelLock.ts` delegates to
   `birds/magpie/src/runtime/bindSession/bindSession.ts`, which imports
   `MAGPIE_MODEL` directly from `prescription.ts`.
 - `birds/magpie/package.json` declares `zod` (from the workspace catalog) for
@@ -335,9 +335,9 @@ no background work in the parent process.
   `ollama create inkling-2-mini-128k -f Modelfile` and digest verification for
   missing tags, and observed vs required values with `ollama ps` and relaunch
   guidance for memory, resident, context, or lease failures.
-- **Controlled real-CLI fixture:** `birds/magpie/src/runtime/__tests__/cliFixture.ts`
-  and `cliPreflight.test.ts` execute the real `birds/magpie/src/main.ts` entry
-  against an ephemeral loopback fake Ollama server and an independent redirect
+- **Controlled real-CLI fixture:** `birds/magpie/src/runtime/__tests__/cliFixture/`
+  and `cliPreflight*.integration.test.ts` execute the real
+  `birds/magpie/src/main.ts` entry against an ephemeral loopback fake Ollama server and an independent redirect
   sink server. A temporary preload forwarded into spawned Node children via
   `syncBuiltinESMExports()` remaps only `127.0.0.1:11434` sockets, allows the
   sink address (proved reachable by an independent redirect-following positive
@@ -767,12 +767,12 @@ physical provider send rules at the child `globalThis.fetch` boundary via
   untouched, and the next prepared normal turn starts with its own fresh
   estimate.
 - **Real-CLI redirect proof requirement:** Controlled unit tests in
-  `birds/magpie/src/runtime/chatTransport/chatTransport.test.ts` prove redirect
+  `birds/magpie/src/runtime/chatTransport/__tests__/` prove redirect
   denial across `301`/`302`/`303`/`307`/`308` and proxy bypass against
   independent ephemeral loopback servers (after positive sink and proxy
   controls), and real-CLI tests in
-  `birds/magpie/src/runtime/__tests__/cliLock.test.ts` verify `307`/`308`
-  chat redirect denial with zero sink hits against the pinned
+  `birds/magpie/src/runtime/__tests__/cliLock.integration.test.ts` verify
+  `307`/`308` chat redirect denial with zero sink hits against the pinned
   `dist/bundle/cli.js` bundle.
 
 ## Child Extension Binding, Process Lifetime, and Modes
@@ -893,10 +893,10 @@ together with `isLockedModel()` and `restoreMagpieModel()` in
   `session_compact`, `session_compact_failed`, `agent_settled`, retry
   replacement, and teardown, so post-compaction turns always compute fresh
   estimates. Real-CLI end-to-end tests in
-  `birds/magpie/src/runtime/__tests__/cliLock.test.ts` and
-  `cliIntegrity.test.ts` share the unified POSIX process-group RPC driver and
-  JSONL/status/session readers in `cliFixture.ts`, proving positive control
-  writes, blocked `write` tool calls leaving `marker.txt` absent across
+  `birds/magpie/src/runtime/__tests__/cliLock*.integration.test.ts` and
+  `cliIntegrity*.integration.test.ts` share the unified POSIX process-group RPC
+  driver and JSONL/status/session readers in `cliFixture/`, proving positive
+  control writes, blocked `write` tool calls leaving `marker.txt` absent across
   truncation, missing/malformed/conflicting usage, contradictory wire models,
   and failed post-chat PS, `:latest` wire aliases, fully cached and
   `5001/1500/500 = 7001` cache splits, 503 and mid-stream drop recoveries,
@@ -1057,7 +1057,7 @@ arithmetic, a canary `read`, and a repeated long-prefix prompt:
   `cacheWrite = 0` by pi); nonzero `cacheWrite` reconciliation
   (`5001/1500/500 = 7001`) and the gross-shortfall negative control blocking
   `write` tool execution remain proven in
-  `birds/magpie/src/runtime/__tests__/cliIntegrity.test.ts`.
+  `birds/magpie/src/runtime/__tests__/cliIntegrity*.integration.test.ts`.
 - **Normal-launch live `edit` proof (`00:31:26Z` to `00:31:34Z`):** Without any
   observer extension, `node birds/magpie/src/main.ts --no-session --print ...`
   executed a real `edit` tool call on a disposable scratch file (`STATUS=BEFORE`
@@ -1069,13 +1069,13 @@ arithmetic, a canary `read`, and a repeated long-prefix prompt:
   expire naturally. All 5 local tags and foreign inventories remained
   untouched.
 
-| M3 Verification Criterion                                | Status | Pending Items                                                                                                    |
-| -------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------- |
-| 1. Health, identity, and cold/warm admission             | PASS   | None                                                                                                             |
-| 2. Fail-closed CLI precedence and transport rules        | PASS   | None                                                                                                             |
-| 3. Input integrity, cache reconciliation, and live tools | PASS   | None (nonzero `cacheWrite` and gross-shortfall block covered in controlled `cliIntegrity.test.ts`)               |
-| 4. Child lifetime, >5m idle lease, footer, and post-exit | PASS   | None                                                                                                             |
-| 5. Non-interference and natural expiry                   | PASS   | None (indefinite/longer-lease preservation covered in controlled `readiness.test.ts` and `cliPreflight.test.ts`) |
+| M3 Verification Criterion                                | Status | Pending Items                                                                                                                    |
+| -------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Health, identity, and cold/warm admission             | PASS   | None                                                                                                                             |
+| 2. Fail-closed CLI precedence and transport rules        | PASS   | None                                                                                                                             |
+| 3. Input integrity, cache reconciliation, and live tools | PASS   | None (nonzero `cacheWrite` and gross-shortfall block covered in controlled `cliIntegrity*.integration.test.ts`)                  |
+| 4. Child lifetime, >5m idle lease, footer, and post-exit | PASS   | None                                                                                                                             |
+| 5. Non-interference and natural expiry                   | PASS   | None (indefinite/longer-lease preservation covered in controlled `readiness/__tests__/` and `cliPreflight*.integration.test.ts`) |
 
 ## Deliberate Digest Replacement Policy
 
