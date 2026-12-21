@@ -99,13 +99,22 @@ function installSpawnHooks(emit, isNode, childHref) {
   ["spawn", "spawnSync", "execFile", "execFileSync"].forEach((name) => {
     const orig = childProcess[name];
     if (typeof orig !== "function") { return; }
-    childProcess[name] = function wrappedSpawn(...rawArgs) {
+    const forwardCall = (target, receiver, rawArgs) => {
       const { command, args, options, tail } = normalizeSpawnArgs(rawArgs);
       emit({ kind: "spawn", op: name, command: String(command), args, cwd: options?.cwd ? String(options.cwd) : process.cwd() });
       const already = args.some((item) => item.includes("cli-preload.mjs?cfg="));
       const forwarded = isNode(String(command)) && !already ? ["--import", childHref, ...args] : args;
-      return options !== undefined ? orig.call(this, command, forwarded, options, ...tail) : orig.call(this, command, forwarded, ...tail);
+      return options !== undefined ? target.call(receiver, command, forwarded, options, ...tail) : target.call(receiver, command, forwarded, ...tail);
     };
+    const wrapped = function wrappedSpawn(...rawArgs) {
+      return forwardCall(orig, this, rawArgs);
+    };
+    if (typeof orig[promisify.custom] === "function") {
+      wrapped[promisify.custom] = function wrappedSpawnPromise(...rawArgs) {
+        return forwardCall(orig[promisify.custom], this, rawArgs);
+      };
+    }
+    childProcess[name] = wrapped;
   });
 }`;
 }
@@ -117,11 +126,20 @@ function installExecAndForkHooks(emit, selfExecPath, childHref) {
   ["exec", "execSync"].forEach((name) => {
     const orig = childProcess[name];
     if (typeof orig !== "function") { return; }
-    childProcess[name] = function wrappedExec(command, ...rest) {
+    const forwardExec = (target, receiver, command, rest) => {
       const options = typeof rest[0] === "object" && rest[0] !== null ? rest[0] : undefined;
       emit({ kind: "spawn", op: name, command: String(command), args: [], cwd: options?.cwd ? String(options.cwd) : process.cwd() });
-      return orig.call(this, command, ...rest);
+      return target.call(receiver, command, ...rest);
     };
+    const wrapped = function wrappedExec(command, ...rest) {
+      return forwardExec(orig, this, command, rest);
+    };
+    if (typeof orig[promisify.custom] === "function") {
+      wrapped[promisify.custom] = function wrappedExecPromise(command, ...rest) {
+        return forwardExec(orig[promisify.custom], this, command, rest);
+      };
+    }
+    childProcess[name] = wrapped;
   });
   const origFork = childProcess.fork;
   childProcess.fork = function wrappedFork(modulePath, ...rest) {
@@ -176,6 +194,7 @@ import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { resolve } from "node:path";
 import tls from "node:tls";
+import { promisify } from "node:util";
 ${_buildPreloadConnectHelpers()}
 ${_buildPreloadNetworkHooks()}
 ${_buildPreloadProcessSource()}

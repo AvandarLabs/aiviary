@@ -33,18 +33,71 @@ function _createPrescribedModel(
   };
 }
 
+type MockHandler = (event: unknown, ctx: unknown) => unknown;
+
+function _dispatchMockEvent(
+  event: string,
+  registered: readonly MockHandler[],
+  payload: unknown,
+  ctx: unknown,
+): Promise<unknown> {
+  return registered
+    .reduce<Promise<{ done: boolean; result: unknown }>>(
+      async (previous, currentHandler) => {
+        const state = await previous;
+        if (state.done) {
+          return state;
+        }
+        const outcome = await currentHandler(payload, ctx);
+        if (outcome === undefined) {
+          return state;
+        }
+        const shouldShortCircuit =
+          event === "tool_call" &&
+          typeof outcome === "object" &&
+          outcome !== null &&
+          (outcome as { block?: unknown }).block === true;
+        return { done: shouldShortCircuit, result: outcome };
+      },
+      Promise.resolve({ done: false, result: undefined }),
+    )
+    .then((finalState) => {
+      return finalState.result;
+    });
+}
+
 function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
   pi: ExtensionAPI;
-  handlers: Map<string, (event: unknown, ctx: unknown) => unknown>;
+  handlers: Map<string, MockHandler>;
 } {
-  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  const handlerLists = new Map<string, MockHandler[]>();
+  const handlers = new Map<string, MockHandler>();
+  const syncEvent = (event: string): void => {
+    const list = handlerLists.get(event) ?? [];
+    if (list.length === 0) {
+      handlers.delete(event);
+      return;
+    }
+    handlers.set(event, (payload, ctx) => {
+      return _dispatchMockEvent(event, list.slice(), payload, ctx);
+    });
+  };
   // Third-party ExtensionAPI has dozens of methods unused by these hooks.
   const pi = {
-    on: (event: string, handler: (e: unknown, c: unknown) => unknown) => {
-      handlers.set(event, handler);
+    on: (event: string, handler: MockHandler) => {
+      const list = handlerLists.get(event) ?? [];
+      list.push(handler);
+      handlerLists.set(event, list);
+      syncEvent(event);
       return () => {
-        if (handlers.get(event) === handler) {
-          handlers.delete(event);
+        const current = handlerLists.get(event);
+        if (current === undefined) {
+          return;
+        }
+        const index = current.indexOf(handler);
+        if (index !== -1) {
+          current.splice(index, 1);
+          syncEvent(event);
         }
       };
     },

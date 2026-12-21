@@ -1114,13 +1114,12 @@ finding rather than proof of its cause. The two Stage 4b minor notes remain:
 helper-collection filenames in `metadata.ts` and `observations.ts`, and the
 accepted single-file boundary for the 470-line `fakeOllama.ts`.
 
-## M4 Safety Classification and Consent Helpers (Unbound Until Task 5)
+## M4 Safety Classification and Consent
 
 `birds/magpie/src/guards/safety/` implements Magpie's pre-execution mutation
-classification, shell command inspection, and per-operation confirmation policy
-as standalone **unbound helper modules** until Task 5 wires them into
-`extensions/magpieModelLock.ts`. Startup and ordinary prompts do not invoke
-workspace enumeration.
+classification, shell command inspection, and per-operation confirmation policy,
+bound into `extensions/magpieModelLock.ts` via `bindGuards()`. Startup and
+ordinary prompts do not invoke workspace enumeration.
 
 ### Workspace Boundaries and Path Resolution
 
@@ -1217,13 +1216,12 @@ This safety layer prevents recognizable accidents in model-issued `write`,
   force push to proceed, but confirmation cannot make an outside-workspace
   mutation or remote Git history rewrite recoverable.
 
-## M4 Working-File Checkpoints and Progress Helpers (Unbound Until Task 5)
+## M4 Working-File Checkpoints and Progress
 
 `birds/magpie/src/guards/checkpoint/` implements Magpie's private working-file
-snapshot and workspace progress measurement helpers as standalone **unbound
-helper modules** until Task 5 binds them into `extensions/magpieModelLock.ts`.
-Magpie never stashes, commits, stages, resets, restores, or deletes user work
-automatically.
+snapshot and workspace progress measurement helpers, bound into
+`extensions/magpieModelLock.ts` via `bindGuards()`. Magpie never stashes,
+commits, stages, resets, restores, or deletes user work automatically.
 
 ### Enumeration, Bounds, and Exclusions
 
@@ -1331,12 +1329,11 @@ bytes, inspect and remove finished runs deliberately:
    rm -rf "$run_dir"
    ```
 
-## M4 Repetition Detection and Edit Observations (Unbound Until Task 5)
+## M4 Repetition Detection and Edit Observations
 
 `birds/magpie/src/guards/repetition/` implements Magpie's per-run tool-call loop
 detection, assistant text/thinking stream loop scanning, and log-only edit habit
-observations as standalone **unbound helper modules** until Task 5 wires them
-into `extensions/magpieModelLock.ts`.
+observations, bound into `extensions/magpieModelLock.ts` via `bindGuards()`.
 
 ### Tool-Call Repetition Thresholds (`repetition.ts`)
 
@@ -1357,7 +1354,7 @@ progress-gated stop streak without reading or writing session files:
 | `REPETITION_STOP_AFTER_BLOCKS`    |   `3` | 3rd repetition block since verified progress returns `"stop"`, even after window eviction |
 
 - **Verified progress reset:** Only `progress()` (called after a verified
-  workspace change in Task 5) clears the 12-call window and resets the
+  workspace change at `turn_end`) clears the 12-call window and resets the
   repetition block streak. Safety denials are tracked separately and do not
   increment the repetition stop streak.
 
@@ -1409,14 +1406,13 @@ results, prompts, approvals, or budgets:
 - **Fail-safe isolation:** Any read-path resolution error or `pi.appendEntry`
   exception is swallowed without rejecting, throwing, or altering admission.
 
-## M4 Shell Timeout and Output Spill Retention Helpers (Unbound Until Task 5)
+## M4 Shell Timeout and Output Spill Retention
 
 `birds/magpie/src/guards/shell/` implements Magpie's bash timeout clamping,
-validated raw spill retention, and last-failure tracking as standalone
-**unbound helper modules** until Task 5 wires them into
-`extensions/magpieModelLock.ts`. Stock file paging and the vendor 200-entry
-directory listing remain unchanged, and pi retains process-group cancellation
-and shell execution ownership.
+validated raw spill retention, and last-failure tracking, bound into
+`extensions/magpieModelLock.ts` via `bindGuards()`. Stock file paging and the
+vendor 200-entry directory listing remain unchanged, and pi retains
+process-group cancellation and shell execution ownership.
 
 ### Timeout Bounds (`shell.ts`)
 
@@ -1488,3 +1484,117 @@ directory (`<birdHome>/guards/run-<id>/spills/bash-<32hex>.log`) before exit:
   Magpie never deletes retained run directories automatically; remove finished
   run directories manually (`rm -rf "$HOME/.magpie/guards/run-<id>"`) once
   checkpoint and spill artifacts are no longer needed.
+
+## M4 Run Binding, Budgets, and Settlement Hand-Back
+
+`birds/magpie/src/guards/bindGuards/` (`bindGuards.ts`, `run.ts`,
+`handBack.ts`, `toolCallHelpers.ts`, and `bindGuards.types.ts`) wires Tasks 1
+through 4 into a single per-session binding registered inside
+`birds/magpie/extensions/magpieModelLock.ts` immediately after `bindSession()`.
+`birds/magpie/src/main.ts` removes the standalone
+`vendor/repetition-loop-abort.ts` registration and keeps the explicit order:
+core branding, `extensions/magpieModelLock.ts`, `vendor/read-dir-redirect.ts`,
+and `@sting8k/pi-vcc` 0.13.1. Under Decision D26,
+`scripts/magpie-eval/baseline/__tests__/baseline.wire.test.ts` keeps full
+first-request wire parity (`currentFp` equal to `legacyFp`), sealed manifests,
+goldens, and frozen `birds/magpie-legacy` untouched while asserting that
+`magpie-legacy` still carries its standalone `--extension
+.../vendor/repetition-loop-abort.ts` pair exactly once and current `magpie`
+omits only that pair from its normalized parity argv.
+
+### Run Lifecycle and Session Isolation
+
+- **One run from start through `agent_settled`:** A run begins on
+  `before_agent_start`, falling back to the first `agent_start` if needed, and
+  owns one monotonic clock (`performance.now()`), one unreferenced 60-minute
+  wall-time timer, one lazily memoized workspace and checkpoint capture, one
+  repetition detector, one shell guard, one edit observer, counters, and one
+  idempotent `stop(reason)` until `agent_settled`. Retries, steering, queued
+  follow-ups, compaction, and intermediate `agent_end` events never reset the
+  run.
+- **Session ownership, replacement, and shutdown:** `bindGuards()` subscribes
+  to `session.signal` alongside `session_shutdown` so settlement, shutdown, or
+  session replacement clears timers, drops context references, and unsubscribes
+  handlers immediately. Every post-await check revalidates session currency
+  (`session.isCurrent()`), M3 runtime health (`!session.isBlocked()` and
+  `session.getFailure() === undefined`), run identity, cancellation signal, and
+  remaining wall time, so a late approval, expired timer, or delayed delta from
+  a replaced session cannot affect its successor.
+- **M3 precedence and user cancellation:** M3 handlers run before M4 handlers.
+  M3's first tool block short-circuits `tool_call`, and M3's replaced assistant
+  message (`stopReason: "error"` or `"aborted"`) passes through M4's
+  `message_end` untouched. If M3 latches a permanent runtime failure before or
+  during a run, M4 emits no second report at settlement. User cancellation
+  alone produces no budget diagnosis.
+
+### Fixed Budgets and Tie Precedence
+
+Budgets are checked in strict priority order before further work and after each
+tool batch; on any tie, the first exhausted limit wins:
+
+| Priority | Limit              | Rule                                                                                                                                                     |
+| -------: | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|        1 | 60 minutes         | One monotonic deadline (`3,600,000` ms) including approvals and retries; one armed timer interrupts stalled streams or commands and rechecks on wakeups. |
+|        2 | 100 turns          | Counts permitted `turn_start` events across retries and continuations; turn 100 finishes naturally (clean final answer allowed), stopping before 101.    |
+|        3 | 20 unchanged turns | Counts consecutive tool-bearing `turn_end` batches (including blocked calls) without a verified workspace change; stops after the 20th before turn 21.   |
+
+Only a verified `checkpoint.observe() === "changed"` resets `unchangedTurns` to
+`0` and clears repetition history. Pre-capture read-only tool turns, failed
+edits, identical rewrites, and `"unknown"` observations earn no progress credit.
+
+### Gate Ordering in `tool_call`, Tool Results, and Assistant Scanning
+
+- **Fixed `tool_call` admission order:**
+  1. Runtime ownership, M3 block state, existing stop state, cancellation, and
+     budget gates.
+  2. Synchronous tool-call repetition check (`repetition.attempt(event)`)
+     hashed before any bash timeout mutation; repetition blocks are counted
+     separately from safety denials (`repetition_blocks` vs `safety_blocks`),
+     and the 3rd repetition block since verified progress stops the run and
+     calls `ctx.abort()` once (stopping mixed batches where a lone `terminate`
+     hint would be ignored).
+  3. Safety classification and per-operation confirmation (`authorize`) for
+     `write`, `edit`, and `bash`.
+  4. Shared lazily memoized checkpoint capture (`capture`) awaited by every
+     admitted mutation, including concurrent admissions in a parallel batch;
+     capture failure blocks mutations with no usable baseline.
+  5. Post-wait revalidation of ownership, cancellation, stop state, and time
+     without prompting again.
+  6. Final bash `buildTimeout` validation (refusing invalid values explicitly)
+     and admission observation (`observations.admit`) for `write` and `edit`,
+     followed immediately by setting `event.input.timeout` for `bash` only.
+- **In-flight completions after abort:** `tool_execution_update` and
+  `tool_result` continue forwarding to Task 3 read observations and Task 4
+  shell spill retention while started work finishes after a guard abort, and
+  settlement awaits in-flight result processing before freezing state.
+- **Assistant text and thinking loops:** `message_start`, `message_update`, and
+  `message_end` scan streamed text and thinking via Task 3. A stream match
+  aborts the run once; a final-only match returns an empty same-role aborted
+  replacement (`role: "assistant"`, `content: []`, `stopReason: "aborted"`,
+  `errorMessage: "Request was aborted"`) before persistence and tool execution.
+  Reasoning text is never printed in diagnostics.
+
+### Settlement Hand-Back and Mode Behavior
+
+At `agent_settled`, `buildHandBack(run)` freezes elapsed time, turn, unchanged,
+and guard block counters plus the last observed shell failure, then awaits the
+final `checkpoint.delta()` against the original baseline after started work has
+settled. A guard stop is reported once via sanitized `Output.error`
+(`command: "magpie"`) on stderr and `ctx.ui.notify` when interactive UI is
+available, keeping stdout clean:
+
+- **Included fields:** Stop reason, elapsed time, turns (`<n>/100`), unchanged
+  tool turns (`<n>/20`), guard counts (`repetition_blocks`, `safety_blocks`,
+  and `checkpoint_blocks` when nonzero), escaped checkpoint location and
+  `added`/`changed`/`deleted` delta (or explicit `absent` / `unknown`
+  baseline), last observed shell failure (exit code or timeout and escaped
+  retained output reference when available), manual inspection/recovery steps,
+  and explicit `"checks unverified"`.
+- **Sanitization and omissions:** Paths escape control, ANSI, and bidi
+  characters and all control characters are stripped from `message` and `fix`.
+  Raw commands, credentials, file contents, reasoning, and model claims are
+  never printed.
+- **Mode behavior:** `print` and `json` modes mark `process.exitCode = 1` via
+  `onOneShotFailure` without emitting UI notifications. `rpc` and `tui` modes
+  keep exit code untouched, never call `ctx.shutdown()`, and expire the guard
+  stop at settlement so a fresh prompt starts cleanly with full budgets.

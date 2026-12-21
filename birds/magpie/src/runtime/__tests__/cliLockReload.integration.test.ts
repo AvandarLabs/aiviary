@@ -44,17 +44,44 @@ async function _buildFixture(
   return fixture;
 }
 
+type ImportMockHandler = (event: unknown, ctx: unknown) => unknown;
+
 function _createFakePiForImport(): {
   pi: ExtensionAPI;
-  handlers: Map<string, (ev: unknown, ctx: unknown) => unknown>;
+  handlers: Map<string, ImportMockHandler>;
 } {
-  const handlers = new Map<string, (ev: unknown, ctx: unknown) => unknown>();
+  const handlerLists = new Map<string, ImportMockHandler[]>();
+  const handlers = new Map<string, ImportMockHandler>();
+  const syncEvent = (event: string): void => {
+    const list = handlerLists.get(event) ?? [];
+    if (list.length === 0) {
+      handlers.delete(event);
+      return;
+    }
+    handlers.set(event, (payload, ctx) => {
+      return list.slice().reduce<Promise<unknown>>(async (previous, item) => {
+        await previous;
+        return item(payload, ctx);
+      }, Promise.resolve(undefined));
+    });
+  };
   // Third-party ExtensionAPI has dozens of methods unused by these hooks.
   const pi = {
-    on: (event: string, fn: (ev: unknown, ctx: unknown) => unknown) => {
-      handlers.set(event, fn);
+    on: (event: string, handler: ImportMockHandler) => {
+      const list = handlerLists.get(event) ?? [];
+      list.push(handler);
+      handlerLists.set(event, list);
+      syncEvent(event);
       return () => {
-        handlers.delete(event);
+        const current = handlerLists.get(event);
+        if (current === undefined) {
+          return;
+        }
+        const index = current.indexOf(handler);
+        if (index !== -1) {
+          current.splice(index, 1);
+          syncEvent(event);
+        }
       };
     },
     setModel: vi.fn(async () => {

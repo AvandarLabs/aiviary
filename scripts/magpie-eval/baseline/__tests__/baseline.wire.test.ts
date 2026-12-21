@@ -71,6 +71,40 @@ function _buildSemanticMutations(base: Readonly<ChatRequest>): ChatRequest[] {
   ];
 }
 
+/**
+ * Asserts D26 parity: `magpie-legacy` keeps the standalone vendor loop
+ * extension flag+path pair once, while current `magpie` omits only that pair.
+ */
+function _assertCurrentOmitsOnlyLegacyLoopExtension(
+  options: Readonly<{
+    currentArgv: readonly string[];
+    legacyArgv: readonly string[];
+  }>,
+): void {
+  const vendorLoopPath = join(
+    REPO_ROOT,
+    "birds",
+    "<bird>",
+    "vendor",
+    "repetition-loop-abort.ts",
+  );
+  const legacyLoopIndices = options.legacyArgv.flatMap((argument, index) => {
+    return argument === vendorLoopPath ? [index] : [];
+  });
+  expect(legacyLoopIndices).toHaveLength(1);
+  const loopPathIndex = legacyLoopIndices[0] ?? -1;
+  expect(loopPathIndex).toBeGreaterThan(0);
+  expect(options.legacyArgv[loopPathIndex - 1]).toBe("--extension");
+  expect(options.currentArgv).not.toContain(vendorLoopPath);
+
+  const legacyWithoutLoopPair = options.legacyArgv.filter(
+    (_argument, index) => {
+      return index !== loopPathIndex - 1 && index !== loopPathIndex;
+    },
+  );
+  expect(options.currentArgv).toEqual(legacyWithoutLoopPair);
+}
+
 describe("baseline wire goldens, parity, and sealed artifact hygiene", () => {
   let workspace = "";
   let probeRoot = "";
@@ -193,19 +227,18 @@ describe("baseline wire goldens, parity, and sealed artifact hygiene", () => {
       cwd,
     });
     expect(currentFp).toEqual(legacyFp);
-    expect(
-      normalizeParityArgv({
+    _assertCurrentOmitsOnlyLegacyLoopExtension({
+      currentArgv: normalizeParityArgv({
         argv: currentCapture.childArgv,
         home: join(probeRoot, "home-current-parity"),
         birdName: "magpie",
       }),
-    ).toEqual(
-      normalizeParityArgv({
+      legacyArgv: normalizeParityArgv({
         argv: legacyCapture.childArgv,
         home: join(probeRoot, "home-legacy-parity"),
         birdName: "magpie-legacy",
       }),
-    );
+    });
 
     const frozen = structuredClone(legacyFp);
     await writeFile(

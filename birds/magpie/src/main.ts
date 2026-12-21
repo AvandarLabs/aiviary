@@ -39,7 +39,6 @@ process.exitCode = await runBird(
     extensionPaths: [
       join(packageDir, "extensions", "magpieModelLock.ts"),
       join(packageDir, "vendor", "read-dir-redirect.ts"),
-      join(packageDir, "vendor", "repetition-loop-abort.ts"),
       fileURLToPath(import.meta.resolve("@sting8k/pi-vcc")),
     ],
     lockedModel: {
