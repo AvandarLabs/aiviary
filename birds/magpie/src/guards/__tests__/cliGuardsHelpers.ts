@@ -21,8 +21,8 @@ export { readCheckpointManifest } from "../checkpoint/storageHelpers.ts";
 /** Options for building a tool-call SSE response with valid input usage. */
 export type GuardToolTurnOptions = {
   body: unknown;
-  toolCall?: Readonly<CliSseToolCall>;
-  toolCalls?: readonly CliSseToolCall[];
+  toolCall?: CliSseToolCall;
+  toolCalls?: CliSseToolCall[];
   text?: string;
   thinking?: string;
   finishReason?: "stop" | "tool_calls" | "length";
@@ -49,18 +49,21 @@ export type ScriptedChatStep = (
   request: Readonly<CliHttpRequest>,
 ) => CliEndpointResponse | Promise<CliEndpointResponse>;
 
+/** Type guard checking whether an unknown value is a non-null plain object. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** Creates a disposable fixture and registers it in `tracked` for cleanup. */
 export async function createTrackedFixture(
-  tracked: CliFixture[],
   options: Readonly<{
+    tracked: CliFixture[];
     initialResident?: "warm" | "cold";
-    handlers?: Readonly<CliServerHandlers>;
-  }> = {},
+    handlers?: CliServerHandlers;
+  }>,
 ): Promise<CliFixture> {
-  const fixture = await createCliFixture({
-    initialResident: options.initialResident ?? "warm",
-    handlers: options.handlers,
-  });
+  const { tracked, initialResident = "warm", handlers } = options;
+  const fixture = await createCliFixture({ initialResident, handlers });
   tracked.push(fixture);
   return fixture;
 }
@@ -99,10 +102,7 @@ export function createGuardSseTurn(
 
 /** Wraps a chat handler with a hard call cap so missed stops fail promptly. */
 export function createCappedChatHandler(
-  options: Readonly<{
-    maxCalls: number;
-    handle: CliEndpointHandler;
-  }>,
+  options: Readonly<{ maxCalls: number; handle: CliEndpointHandler }>,
 ): CliEndpointHandler {
   return (request, context) => {
     if (context.callIndex >= options.maxCalls) {
@@ -145,7 +145,7 @@ export function createToolBatchStep(
   toolCalls: readonly CliSseToolCall[],
 ): ScriptedChatStep {
   return (req) => {
-    return createGuardSseTurn({ body: req.body, toolCalls });
+    return createGuardSseTurn({ body: req.body, toolCalls: [...toolCalls] });
   };
 }
 
@@ -157,16 +157,14 @@ export function createTextReplyStep(text: string): ScriptedChatStep {
 }
 
 /** Builds a `read` tool-call descriptor for `path` with optional paging. */
-export function buildReadToolCall(
+export function makeReadToolCallFromOptions(
   options: Readonly<ReadToolCallOptions>,
 ): CliSseToolCall {
-  const args: Record<string, unknown> = { path: options.path };
-  if (options.offset !== undefined) {
-    args["offset"] = options.offset;
-  }
-  if (options.limit !== undefined) {
-    args["limit"] = options.limit;
-  }
+  const args: Record<string, unknown> = {
+    path: options.path,
+    ...(options.offset !== undefined ? { offset: options.offset } : {}),
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
+  };
   return {
     id: options.id,
     name: "read",
@@ -175,7 +173,7 @@ export function buildReadToolCall(
 }
 
 /** Builds a `write` tool-call descriptor for `path` and `content`. */
-export function buildWriteToolCall(
+export function makeWriteToolCallFromOptions(
   options: Readonly<{ id: string; path: string; content: string }>,
 ): CliSseToolCall {
   return {
@@ -189,7 +187,7 @@ export function buildWriteToolCall(
 }
 
 /** Builds a stock `edit` tool-call descriptor using `{ path, edits }`. */
-export function buildEditToolCall(
+export function makeEditToolCallFromOptions(
   options: Readonly<EditToolCallOptions>,
 ): CliSseToolCall {
   return {
@@ -203,13 +201,13 @@ export function buildEditToolCall(
 }
 
 /** Builds a `bash` tool-call descriptor with an optional timeout in seconds. */
-export function buildBashToolCall(
+export function makeBashToolCallFromOptions(
   options: Readonly<{ id: string; command: string; timeout?: unknown }>,
 ): CliSseToolCall {
-  const args: Record<string, unknown> = { command: options.command };
-  if (options.timeout !== undefined) {
-    args["timeout"] = options.timeout;
-  }
+  const args: Record<string, unknown> = {
+    command: options.command,
+    ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+  };
   return {
     id: options.id,
     name: "bash",
@@ -244,13 +242,15 @@ export async function listGuardRunDirectories(
 
 /** Extracts the `tool_execution_end` event matching `toolCallId`. */
 export function findToolExecutionEnd(
-  events: ReadonlyArray<Readonly<Record<string, unknown>>>,
-  toolCallId: string,
+  options: Readonly<{
+    events: ReadonlyArray<Readonly<Record<string, unknown>>>;
+    toolCallId: string;
+  }>,
 ): Record<string, unknown> | undefined {
-  return events.find((event) => {
+  return options.events.find((event) => {
     return (
       event["type"] === "tool_execution_end" &&
-      event["toolCallId"] === toolCallId
+      event["toolCallId"] === options.toolCallId
     );
   });
 }
@@ -259,16 +259,17 @@ export function findToolExecutionEnd(
 export function readToolResultText(
   event: Readonly<Record<string, unknown>> | undefined,
 ): string {
-  const result = event?.["result"] as Record<string, unknown> | undefined;
-  const content = result?.["content"];
+  const result = event?.["result"];
+  const content = isRecord(result) ? result["content"] : undefined;
   if (!Array.isArray(content)) {
     return "";
   }
   return content
     .flatMap((block) => {
-      const record = block as Record<string, unknown>;
-      return record["type"] === "text" && typeof record["text"] === "string"
-        ? [record["text"]]
+      return isRecord(block) &&
+        block["type"] === "text" &&
+        typeof block["text"] === "string"
+        ? [block["text"]]
         : [];
     })
     .join("");
@@ -278,8 +279,11 @@ export function readToolResultText(
 export function measureAddedToolContentContext(
   options: Readonly<{ body: unknown; fragment?: string }>,
 ): { addedBytes: number; addedTokens: number; toolContent: string } {
-  const bodyRecord = options.body as Record<string, unknown>;
-  const messages = bodyRecord["messages"] as Array<Record<string, unknown>>;
+  const bodyRecord = isRecord(options.body) ? options.body : {};
+  const rawMessages = bodyRecord["messages"];
+  const messages = Array.isArray(rawMessages)
+    ? rawMessages.filter(isRecord)
+    : [];
   const lastMessage = messages.at(-1);
   const toolContent =
     typeof lastMessage?.["content"] === "string" ? lastMessage["content"] : "";

@@ -40,7 +40,7 @@ export type BuildSseChatFramesOptions = {
   text?: string;
   thinking?: string;
   toolCall?: Readonly<CliSseToolCall>;
-  toolCalls?: readonly CliSseToolCall[];
+  toolCalls?: CliSseToolCall[];
   finishReason?: "stop" | "tool_calls" | "length";
   includeNullIntermediateUsage?: boolean;
   choiceUsage?: Readonly<Record<string, unknown>>;

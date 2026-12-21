@@ -58,11 +58,12 @@ function _createFakePiForImport(): {
       handlers.delete(event);
       return;
     }
-    handlers.set(event, (payload, ctx) => {
-      return list.slice().reduce<Promise<unknown>>(async (previous, item) => {
-        await previous;
-        return item(payload, ctx);
-      }, Promise.resolve(undefined));
+    handlers.set(event, async (payload, ctx) => {
+      let lastResult: unknown;
+      for (const item of list.slice()) {
+        lastResult = await item(payload, ctx);
+      }
+      return lastResult;
     });
   };
   // Third-party ExtensionAPI has dozens of methods unused by these hooks.

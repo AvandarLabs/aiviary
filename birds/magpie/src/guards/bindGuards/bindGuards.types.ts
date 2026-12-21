@@ -8,18 +8,18 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ReportRuntimeError } from "../../runtime/bindSession/bindSession.ts";
 import type { ChildSession } from "../../runtime/session/session.ts";
-import type { capture } from "../checkpoint/checkpoint.ts";
+import type { capture } from "../checkpoint/capture.ts";
 import type {
   Checkpoint,
   CheckpointDelta,
   CheckpointObservation,
 } from "../checkpoint/checkpoint.types.ts";
-import type { GuardObservations } from "../repetition/observations.ts";
-import type { Repetition } from "../repetition/repetition.ts";
-import type { createWorkspace } from "../safety/paths.ts";
-import type { authorize } from "../safety/safety.ts";
+import type { GuardObservations } from "../repetition/createObservations/createObservations.ts";
+import type { Repetition } from "../repetition/createRepetition.ts";
+import type { authorize } from "../safety/authorize.ts";
 import type { Workspace } from "../safety/safety.types.ts";
-import type { createShell } from "../shell/shell.ts";
+import type { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
+import type { createShell } from "../shell/createShell.ts";
 import type { ShellFailure, ShellGuard } from "../shell/shell.types.ts";
 
 /** Maximum wall-clock duration allowed for one Magpie run (60 minutes). */
@@ -74,7 +74,7 @@ export type CreateRunOptions = {
   createShellFn?: typeof createShell;
 };
 
-/** Result of lazily resolving and memoizing a run's workspace boundaries. */
+/** Result of lazily verifying and memoizing a run's workspace boundaries. */
 export type WorkspaceResolutionResult =
   | { ok: true; workspace: Workspace }
   | { ok: false; reason: string };
@@ -84,7 +84,7 @@ export type CheckpointCaptureResult =
   | { ok: true; checkpoint: Checkpoint }
   | { ok: false; reason: string };
 
-/** Options for lazily resolving a run's workspace once per run. */
+/** Options for lazily verifying a run's workspace once per run. */
 export type EnsureWorkspaceOptions = {
   packageDir: string;
   createWorkspaceFn: typeof createWorkspace;
@@ -92,21 +92,21 @@ export type EnsureWorkspaceOptions = {
 
 /** Options for lazily capturing a run's shared checkpoint once per run. */
 export type EnsureCheckpointOptions = {
-  workspace: Readonly<Workspace>;
+  workspace: Workspace;
   captureFn: typeof capture;
 };
 
 /** Options for arming a run's single wall-time deadline timer. */
 export type ArmRunTimerOptions = {
-  clock: Readonly<GuardClock>;
+  clock: GuardClock;
   onExpired: () => void;
 };
 
-/** Per-run guard owner holding Tasks 1-4 state, budgets, and stop state. */
+/** Per-run guard owner holding repetition, shell, observation, budget, and stop state. */
 export type Run = {
-  readonly repetition: Repetition;
-  readonly shell: ShellGuard;
-  readonly observations: GuardObservations;
+  repetition: Repetition;
+  shell: ShellGuard;
+  observations: GuardObservations;
   getContext: () => ExtensionContext | undefined;
   setContext: (ctx: ExtensionContext) => void;
   getMode: () => ExtensionContext["mode"] | undefined;
@@ -150,7 +150,7 @@ export type HandBackReport = {
   fix: string;
 };
 
-/** Dependencies for binding Magpie's M4 run guards to a pi extension. */
+/** Dependencies for binding Magpie's run guards to a pi extension. */
 export type BindGuardsOptions = {
   pi: ExtensionAPI;
   session: ChildSession;
@@ -158,7 +158,7 @@ export type BindGuardsOptions = {
   reportError?: ReportRuntimeError;
   onOneShotFailure?: () => void;
   now?: () => number;
-  clock?: Readonly<GuardClock>;
+  clock?: GuardClock;
   createWorkspaceFn?: typeof createWorkspace;
   authorizeFn?: typeof authorize;
   captureFn?: typeof capture;
@@ -176,17 +176,17 @@ export type GuardToolContext = {
   isDisposed: () => boolean;
 };
 
-/** Options for evaluating one `tool_call` through all M4 guard gates. */
+/** Options for evaluating one `tool_call` through all run guard gates. */
 export type EvaluateToolCallOptions = {
-  toolContext: Readonly<GuardToolContext>;
+  toolContext: GuardToolContext;
   event: ToolCallEvent;
   ctx: ExtensionContext;
 };
 
 /** Options for forwarding one `tool_result` to observations and shell spill. */
 export type ForwardToolResultOptions = {
-  toolContext: Readonly<GuardToolContext>;
-  event: Readonly<ToolResultEvent>;
+  toolContext: GuardToolContext;
+  event: ToolResultEvent;
 };
 
 /** Result alias matching pi's `tool_call` hook return contract. */

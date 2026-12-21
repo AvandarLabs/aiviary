@@ -1123,7 +1123,7 @@ ordinary prompts do not invoke workspace enumeration.
 
 ### Workspace Boundaries and Path Resolution
 
-- **Validated launch layout (`paths.ts`):** `createWorkspace({ cwd, packageDir })`
+- **Validated launch layout (`workspacePathHelpers/launchLayoutHelpers.ts`):** `createWorkspace({ cwd, packageDir })`
   canonicalizes `ctx.cwd` (treating `ctx.cwd` as the workspace boundary even
   when nested inside a larger repository), validates the absolute non-symlink
   child package view `<home>/launch/package` or
@@ -1135,7 +1135,7 @@ ordinary prompts do not invoke workspace enumeration.
   with `LC_ALL=C`, `LANG=C`, and `GIT_CONFIG_GLOBAL=/dev/null`) to record
   repository and linked worktree admin/common roots while distinguishing
   confirmed non-repositories from malformed Git state.
-- **Component-aware resolution and aliases:** `resolveWorkspacePath()` mirrors
+- **Component-aware resolution and aliases:** `makeWorkspacePathFromInput()` mirrors
   pinned pi file normalization (`@`, Unicode spaces, `~` against `childHome`,
   and `file://` URLs) for `write`/`edit` (and optional `pi-read` variants)
   while preserving literal shell semantics separately for `bash`. Both lexical
@@ -1148,7 +1148,7 @@ ordinary prompts do not invoke workspace enumeration.
 
 ### Mutation Classification and Shell Action Parsing
 
-- **Classification table (`classifyMutationTarget`, `shellActions.ts`, `safety.ts`):**
+- **Classification table (`classifyMutationTarget`, `parseShellActions/parseShellActions.ts`, `authorize.ts`):**
   - **Refuse:** Direct mutation of the filesystem root, the workspace root
     itself, Magpie home (including private launch `home`/`tmp`), Git metadata
     (including `.git`, linked worktree admin/common dirs, and nested or
@@ -1238,7 +1238,7 @@ commits, stages, resets, restores, or deletes user work automatically.
 
 ### Enumeration, Bounds, and Exclusions
 
-- **Git enumeration (`enumerate.ts`):** When `Workspace.git.status === "repo"`,
+- **Git enumeration (`enumerateWorkspaceHelpers/`):** When `Workspace.git.status === "repo"`,
   `enumerate(workspace)` runs bounded read-only
   `git --no-optional-locks ls-files -z --cached --others --exclude-standard -- .`
   and `git --no-optional-locks ls-files -z --cached --stage -- .` at canonical
@@ -1359,7 +1359,7 @@ bytes, inspect and remove finished runs deliberately:
 detection, assistant text/thinking stream loop scanning, and log-only edit habit
 observations, bound into `extensions/magpieModelLock.ts` via `bindGuards()`.
 
-### Tool-Call Repetition Thresholds (`repetition.ts`)
+### Tool-Call Repetition Thresholds (`createRepetition.ts`)
 
 `createRepetition()` owns one run's synchronous call-attempt window and
 progress-gated stop streak without reading or writing session files:
@@ -1382,7 +1382,7 @@ progress-gated stop streak without reading or writing session files:
   repetition block streak. Safety denials are tracked separately and do not
   increment the repetition stop streak.
 
-### Assistant Text and Thinking Stream Scanning (`repetition.ts`)
+### Assistant Text and Thinking Stream Scanning (`createRepetition.ts`)
 
 `createRepetition()` reuses only the pure `__test` helpers (`streamedText`,
 `normalise`, `repeatingSuffix`) from `birds/magpie/vendor/repetition-loop-abort.ts`
@@ -1405,7 +1405,7 @@ strict `noUncheckedIndexedAccess` checking):
   checks the final suffix when `final: true` (catching final-only 192-character
   repeats). Reasoning text is never quoted or returned in diagnostics.
 
-### Log-Only Edit and Rewrite Observations (`observations.ts`)
+### Log-Only Edit and Rewrite Observations (`createObservations/createObservations.ts`)
 
 `createObservations({ pi, cwd })` tracks successful stock regular-file reads and
 emits shadow observation entries for one run without changing execution, tool
@@ -1438,9 +1438,9 @@ validated raw spill retention, and last-failure tracking, bound into
 vendor 200-entry directory listing remain unchanged, and pi retains
 process-group cancellation and shell execution ownership.
 
-### Timeout Bounds (`shell.ts`)
+### Timeout Bounds (`makeTimeoutSecondsFromBudget/makeTimeoutSecondsFromBudget.ts`)
 
-`buildTimeout({ requested, remainingMs })` computes the effective bash timeout
+`makeTimeoutSecondsFromBudget({ requested, remainingMs })` computes the effective bash timeout
 in seconds immediately before admission without mutating caller inputs:
 
 - Defaults to `120` seconds (`DEFAULT_SHELL_TIMEOUT_SECONDS`) when `requested`
@@ -1451,7 +1451,7 @@ in seconds immediately before admission without mutating caller inputs:
 - Returns `undefined` when `requested` or `remainingMs` is zero, negative,
   non-finite, wrong-typed, exhausted, or underflows to zero.
 
-### Validated Spill Retention (`spill.ts`, `shell.ts`)
+### Validated Spill Retention (`retainSpill/retainSpill.ts`, `createShell.ts`)
 
 Because pi writes truncated bash output to the disposable launch temp directory
 (`<birdHome>/launch[-16hex]/tmp/pi-bash-<16 lowercase hex>.log`), those links
@@ -1511,9 +1511,10 @@ directory (`<birdHome>/guards/run-<id>/spills/bash-<32hex>.log`) before exit:
 
 ## M4 Run Binding, Budgets, and Settlement Hand-Back
 
-`birds/magpie/src/guards/bindGuards/` (`bindGuards.ts`, `run.ts`,
-`handBack.ts`, `toolCallHelpers.ts`, and `bindGuards.types.ts`) wires Tasks 1
-through 4 into a single per-session binding registered inside
+`birds/magpie/src/guards/bindGuards/` (`bindGuards.ts`, `createRun/`,
+`makeHandBackFromRun.ts`, `toolCallHelpers/`, `guardContextHelpers.ts`,
+`messageHookHelpers.ts`, `settlementHelpers.ts`, and `bindGuards.types.ts`)
+wires all guard subsystems into a single per-session binding registered inside
 `birds/magpie/extensions/magpieModelLock.ts` immediately after `bindSession()`.
 `birds/magpie/src/main.ts` removes the standalone
 `vendor/repetition-loop-abort.ts` registration and keeps the explicit order:
@@ -1591,7 +1592,7 @@ verified unchanged turns.
      file or shell target drifted or became protected during checkpoint
      capture), followed immediately by rechecking run ownership, M3 runtime
      state, cancellation, stop state, and remaining wall time.
-  6. Final bash `buildTimeout` validation (refusing invalid values explicitly)
+  6. Final bash `makeTimeoutSecondsFromBudget` validation (refusing invalid values explicitly)
      and admission observation (`observations.admit`) for `write` and `edit`,
      followed immediately by setting `event.input.timeout` for `bash` only.
 - **In-flight completions after abort:** `tool_execution_update` and
@@ -1607,7 +1608,7 @@ verified unchanged turns.
 
 ### Settlement Hand-Back and Mode Behavior
 
-At `agent_settled`, `buildHandBack(run)` freezes elapsed time, turn, unchanged,
+At `agent_settled`, `makeHandBackFromRun(run)` freezes elapsed time, turn, unchanged,
 and guard block counters plus the last observed shell failure, then awaits the
 final `checkpoint.delta()` against the original baseline after started work has
 settled. A guard stop is reported once via sanitized `Output.error`
@@ -1692,13 +1693,13 @@ All 25 new real-CLI guard integration tests under
 `birds/magpie/src/guards/__tests__/` passed alongside the focused Magpie guard,
 runtime, and CLI test suites (`19` test files, `231` tests):
 
-| Criterion      | Real-CLI integration suite (`birds/magpie/src/guards/__tests__/`) | Verified behaviors                                                                                                                                                                                                                                                                                                                                                            |
-| -------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1. Loops       | `cliGuardsLoops.integration.test.ts` (6 tests)                    | Mixed batch stopping on 3rd repetition block with no marker or 4th request, failed edits and identical rewrites vs real edit reset, thinking loop without quoted reasoning, short rows (<64 period) allowed, final-only repeat with empty persisted aborted assistant                                                                                                         |
-| 2. Safety      | `cliGuardsSafety.integration.test.ts` (7 tests, incl. Row 5)      | Headless deny and bounded block reasons, RPC protected veto before dialog, RPC confirm `false`/`true` and 60,000 ms expiry, broken-Git failed capture preventing marker, post-exit private `0700`/`0600` Git dirty/untracked and plain checkpoints with unchanged HEAD/index                                                                                                  |
-| 3. Bounds      | `cliGuardsShell.integration.test.ts` (4 tests)                    | Real `timeout: 1` process-group kill preventing a delayed marker write, clamped `900` and blocked `0` timeouts, exact `2,000`/`2,001` line and `51,200`/`51,201` byte edges, multibyte UTF-8 tail with zero `\uFFFD`, post-exit byte-equal timeout and nonzero spills + hand-back, stock `read` paging, sorted 200-of-201 directory listing, missing/inaccessible read errors |
-| 4. Hand-back   | `cliGuardsBudgets.integration.test.ts` (8 tests)                  | 20 unchanged tool turns in JSON and text print (exit 1, clean stdout, single stderr), 100-turn clean answer (exit 0) vs blocked continuation past 100 with `added=1, changed=1, deleted=0` delta, sanitized `baseline delta=unknown`, RPC queued steer/follow-up + fresh prompt, stalled-stream RPC abort with zero guard stderr, M3 precedence with no double report         |
-| 5. Observation | `cliGuardsSafety.integration.test.ts`                             | First-request SHA-256 hashes and ordered tools, persisted metadata-only `magpie-guards` `rewrite` and `unread-edit` entries, suppression after prior stock `read`, unchanged subsequent chat payloads                                                                                                                                                                         |
+| Criterion      | Real-CLI integration suite (`birds/magpie/src/guards/__tests__/`)                                | Verified behaviors                                                                                                                                                                                                                                                                                                                                                            |
+| -------------- | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Loops       | `cliGuardsLoops.integration.test.ts` (6 tests)                                                   | Mixed batch stopping on 3rd repetition block with no marker or 4th request, failed edits and identical rewrites vs real edit reset, thinking loop without quoted reasoning, short rows (<64 period) allowed, final-only repeat with empty persisted aborted assistant                                                                                                         |
+| 2. Safety      | `cliGuardsSafety.integration.test.ts` (4 tests), `cliGuardsCheckpoint.integration.test.ts` (3)   | Headless deny and bounded block reasons, RPC protected veto before dialog, RPC confirm `false`/`true` and 60,000 ms expiry, broken-Git failed capture preventing marker, post-exit private `0700`/`0600` Git dirty/untracked and plain checkpoints with unchanged HEAD/index                                                                                                  |
+| 3. Bounds      | `cliGuardsShell.integration.test.ts` (3 tests), `cliGuardsRead.integration.test.ts` (1 test)     | Real `timeout: 1` process-group kill preventing a delayed marker write, clamped `900` and blocked `0` timeouts, exact `2,000`/`2,001` line and `51,200`/`51,201` byte edges, multibyte UTF-8 tail with zero `\uFFFD`, post-exit byte-equal timeout and nonzero spills + hand-back, stock `read` paging, sorted 200-of-201 directory listing, missing/inaccessible read errors |
+| 4. Hand-back   | `cliGuardsBudgets.integration.test.ts` (5 tests), `cliGuardsRpcRecovery.integration.test.ts` (3) | 20 unchanged tool turns in JSON and text print (exit 1, clean stdout, single stderr), 100-turn clean answer (exit 0) vs blocked continuation past 100 with `added=1, changed=1, deleted=0` delta, sanitized `baseline delta=unknown`, RPC queued steer/follow-up + fresh prompt, stalled-stream RPC abort with zero guard stderr, M3 precedence with no double report         |
+| 5. Observation | `cliGuardsSafety.integration.test.ts`, `cliGuardsCheckpoint.integration.test.ts`                 | First-request SHA-256 hashes and ordered tools, persisted metadata-only `magpie-guards` `rewrite` and `unread-edit` entries, suppression after prior stock `read`, unchanged subsequent chat payloads                                                                                                                                                                         |
 
 ### Supervised Live Check Evidence (`2026-12-21`)
 
@@ -1763,7 +1764,7 @@ before and after, zero foreign residents):
   budget exhaustion are verified through the real pinned CLI against the
   loopback fake server rather than run destructively in live sessions. The
   60-minute wall-time timer expiration is verified with controlled fake clocks
-  in `bindGuards.test.ts`, while the real CLI proves stalled-stream RPC
+  in `bindGuards/__tests__/`, while the real CLI proves stalled-stream RPC
   cancellation and live 60,000 ms RPC confirmation dialog expiry.
 - **Certification deferred:** M4 hand-back explicitly labels checks unverified;
   M5 owns benchmark campaigns and verification certification.

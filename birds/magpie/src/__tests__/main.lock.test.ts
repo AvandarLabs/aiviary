@@ -35,35 +35,30 @@ function _createPrescribedModel(
 
 type MockHandler = (event: unknown, ctx: unknown) => unknown;
 
-function _dispatchMockEvent(
-  event: string,
-  registered: readonly MockHandler[],
-  payload: unknown,
-  ctx: unknown,
-): Promise<unknown> {
-  return registered
-    .reduce<Promise<{ done: boolean; result: unknown }>>(
-      async (previous, currentHandler) => {
-        const state = await previous;
-        if (state.done) {
-          return state;
-        }
-        const outcome = await currentHandler(payload, ctx);
-        if (outcome === undefined) {
-          return state;
-        }
-        const shouldShortCircuit =
-          event === "tool_call" &&
-          typeof outcome === "object" &&
-          outcome !== null &&
-          (outcome as { block?: unknown }).block === true;
-        return { done: shouldShortCircuit, result: outcome };
-      },
-      Promise.resolve({ done: false, result: undefined }),
-    )
-    .then((finalState) => {
-      return finalState.result;
-    });
+async function _dispatchMockEvent(options: {
+  event: string;
+  registered: readonly MockHandler[];
+  payload: unknown;
+  ctx: unknown;
+}): Promise<unknown> {
+  let lastResult: unknown;
+  for (const currentHandler of options.registered) {
+    const outcome = await currentHandler(options.payload, options.ctx);
+    if (outcome === undefined) {
+      continue;
+    }
+    lastResult = outcome;
+    if (
+      options.event === "tool_call" &&
+      typeof outcome === "object" &&
+      outcome !== null &&
+      "block" in outcome &&
+      outcome.block === true
+    ) {
+      return outcome;
+    }
+  }
+  return lastResult;
 }
 
 function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
@@ -79,7 +74,12 @@ function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
       return;
     }
     handlers.set(event, (payload, ctx) => {
-      return _dispatchMockEvent(event, list.slice(), payload, ctx);
+      return _dispatchMockEvent({
+        event,
+        registered: list.slice(),
+        payload,
+        ctx,
+      });
     });
   };
   // Third-party ExtensionAPI has dozens of methods unused by these hooks.

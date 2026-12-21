@@ -1,0 +1,225 @@
+import { posix } from "node:path";
+import type { ShellAction, ShellWord } from "../safety.types.ts";
+
+/** Context inherited across unwrapped wrappers and linear `cd` chains. */
+export type CommandContext = {
+  cwdOverride?: string;
+  cwdOverrideUnquotedTilde?: boolean;
+  hasUnresolvedCwd: boolean;
+  parseNested: (script: string, ctx: Readonly<CommandContext>) => ShellAction[];
+};
+
+const _RISKY_BASENAMES = new Set([
+  "rm",
+  "rmdir",
+  "unlink",
+  "mv",
+  "cp",
+  "tee",
+  "touch",
+  "mkdir",
+  "git",
+  "find",
+  "xargs",
+  "eval",
+  "sudoedit",
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+]);
+
+const _WRAPPER_BASENAMES = new Set([
+  "builtin",
+  "sudo",
+  "env",
+  "command",
+  "exec",
+  "nohup",
+  "nice",
+  "timeout",
+]);
+
+/** Builds an `unresolved` action with a concise block reason. */
+export function makeUnresolvedActionFromReason(
+  options: Readonly<{ label: string; reason: string }>,
+): ShellAction {
+  return {
+    kind: "unresolved",
+    label: options.label,
+    destructive: true,
+    alwaysConfirm: false,
+    reason: options.reason,
+  };
+}
+
+/** Extracts the executable basename from a command word. */
+export function commandBasename(word: Readonly<ShellWord>): string {
+  return posix.basename(word.value);
+}
+
+/** Checks whether a word contains any unresolvable expansion or glob. */
+export function isDynamicWord(word: Readonly<ShellWord>): boolean {
+  return word.hasExpansion || word.hasGlob || word.hasUnresolvedTilde;
+}
+
+/** Checks whether a command word names a recognized risky executable. */
+export function isRiskyCommandName(word: Readonly<ShellWord>): boolean {
+  return _RISKY_BASENAMES.has(commandBasename(word));
+}
+
+/** Checks whether a command word names a recognized prefix wrapper. */
+export function isWrapperCommandName(word: Readonly<ShellWord>): boolean {
+  return _WRAPPER_BASENAMES.has(commandBasename(word));
+}
+
+/** Checks whether `words` contains a recognized risky command or wrapper. */
+export function containsRiskyWord(words: readonly ShellWord[]): boolean {
+  return words.some((word) => {
+    return isRiskyCommandName(word) || isWrapperCommandName(word);
+  });
+}
+
+/** Options for composing two literal shell working-directory overrides. */
+export type JoinCwdOverrideOptions = {
+  parentCwd: string | undefined;
+  parentUnquotedTilde: boolean;
+  nextCwd: string;
+  nextUnquotedTilde: boolean;
+};
+
+/** Composes two literal cwd overrides while preserving leading tilde state. */
+export function joinCwdOverride(options: Readonly<JoinCwdOverrideOptions>): {
+  cwdOverride: string;
+  cwdOverrideUnquotedTilde: boolean;
+} {
+  const { parentCwd, parentUnquotedTilde, nextCwd, nextUnquotedTilde } =
+    options;
+  if (nextUnquotedTilde || nextCwd.startsWith("/")) {
+    return {
+      cwdOverride: nextCwd,
+      cwdOverrideUnquotedTilde: nextUnquotedTilde,
+    };
+  }
+  if (parentCwd === undefined) {
+    return { cwdOverride: nextCwd, cwdOverrideUnquotedTilde: false };
+  }
+  return {
+    cwdOverride: posix.join(parentCwd, nextCwd),
+    cwdOverrideUnquotedTilde: parentUnquotedTilde,
+  };
+}
+
+/** Attaches context `cwdOverride` to a literal action, or fails if unknown. */
+export function attachCommandContext(
+  options: Readonly<{ action: ShellAction; ctx: CommandContext }>,
+): ShellAction {
+  const { action, ctx } = options;
+  if (ctx.hasUnresolvedCwd) {
+    return makeUnresolvedActionFromReason({
+      label: action.label,
+      reason: `Blocked ${action.label}: working directory context changed ambiguously.`,
+    });
+  }
+  if (action.cwdOverride === undefined && ctx.cwdOverride !== undefined) {
+    return {
+      ...action,
+      cwdOverride: ctx.cwdOverride,
+      cwdOverrideUnquotedTilde: ctx.cwdOverrideUnquotedTilde,
+    };
+  }
+  return { ...action };
+}
+
+/** Options for applying a `-C`, `--chdir`, or `-D` directory flag. */
+export type ApplyChdirOptionOptions = {
+  ctx: CommandContext;
+  valueWord: ShellWord | undefined;
+  valueText: string | undefined;
+  preserveTilde: boolean;
+};
+
+/** Applies a `-C`/`--chdir`/`-D` directory option onto `ctx`. */
+export function applyChdirOption(
+  options: Readonly<ApplyChdirOptionOptions>,
+): CommandContext {
+  const { ctx, valueWord, valueText, preserveTilde } = options;
+  if (
+    valueWord === undefined ||
+    isDynamicWord(valueWord) ||
+    valueText === undefined
+  ) {
+    return { ...ctx, hasUnresolvedCwd: true };
+  }
+  const joined = joinCwdOverride({
+    parentCwd: ctx.cwdOverride,
+    parentUnquotedTilde: ctx.cwdOverrideUnquotedTilde ?? false,
+    nextCwd: valueText,
+    nextUnquotedTilde: preserveTilde && valueWord.hasLeadingUnquotedTilde,
+  });
+  return { ...ctx, ...joined };
+}
+
+/** Flags `GIT_DIR=` or `GIT_WORK_TREE=` assignments as ambiguous cwd. */
+export function applyGitEnvAssignment(
+  options: Readonly<{ word: ShellWord; ctx: CommandContext }>,
+): CommandContext {
+  const { word, ctx } = options;
+  if (
+    word.value.startsWith("GIT_DIR=") ||
+    word.value.startsWith("GIT_WORK_TREE=")
+  ) {
+    return { ...ctx, hasUnresolvedCwd: true };
+  }
+  return ctx;
+}
+
+/** Checks whether a wrapper argument sets an environment variable. */
+export function isWrapperAssignment(word: Readonly<ShellWord>): boolean {
+  return word.isAssignment || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word.value);
+}
+
+/** Records an unrecognized wrapper option when risky commands follow. */
+export function recordUnrecognizedWrapperOption(
+  options: Readonly<{
+    wrapper: string;
+    remaining: readonly ShellWord[];
+    extra: ShellAction[];
+  }>,
+): void {
+  if (containsRiskyWord(options.remaining)) {
+    options.extra.push(
+      makeUnresolvedActionFromReason({
+        label: options.wrapper,
+        reason: `Blocked unrecognized ${options.wrapper} option before risky command.`,
+      }),
+    );
+  }
+}
+
+/** Skips trailing `NAME=VALUE` wrapper arguments, flagging Git env vars. */
+export function skipTrailingAssignments(
+  options: Readonly<{
+    args: readonly ShellWord[];
+    startIndex: number;
+    ctx: CommandContext;
+  }>,
+): { rest: ShellWord[]; ctx: CommandContext } {
+  const tail = options.args.slice(options.startIndex);
+  const firstNonAssignment = tail.findIndex((word) => {
+    return !isWrapperAssignment(word);
+  });
+  const leadingAssignments =
+    firstNonAssignment === -1 ? tail : tail.slice(0, firstNonAssignment);
+  const nextCtx = leadingAssignments.reduce<CommandContext>(
+    (currentCtx, word) => {
+      return applyGitEnvAssignment({ word, ctx: currentCtx });
+    },
+    { ...options.ctx },
+  );
+  return {
+    rest: firstNonAssignment === -1 ? [] : tail.slice(firstNonAssignment),
+    ctx: nextCtx,
+  };
+}

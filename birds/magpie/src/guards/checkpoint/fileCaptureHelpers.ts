@@ -10,11 +10,9 @@ import { pipeline } from "node:stream/promises";
 import type { Workspace } from "../safety/safety.types.ts";
 import type {
   CapturedRegularFileResult,
-  CheckpointDelta,
   InspectRegularFileOptions,
-  WorkspaceSnapshot,
 } from "./checkpoint.types.ts";
-import { validateRelativePathSegments } from "./enumerateHelpers.ts";
+import { validateRelativePathSegments } from "./enumerateWorkspaceHelpers/enumeratePathHelpers.ts";
 
 const _STREAM_CHUNK_BYTES = 65_536;
 
@@ -35,7 +33,7 @@ type CreateSinkOptions = {
 };
 
 type VerifyPostReadOptions = {
-  workspace: Readonly<Workspace>;
+  workspace: Workspace;
   segments: readonly string[];
   absolutePath: string;
   openedStats: BigIntStats;
@@ -46,7 +44,7 @@ type VerifyPostReadOptions = {
 };
 
 type ReadOpenHandleOptions = {
-  workspace: Readonly<Workspace>;
+  workspace: Workspace;
   segments: readonly string[];
   absolutePath: string;
   beforeStats: BigIntStats;
@@ -56,17 +54,14 @@ type ReadOpenHandleOptions = {
   lstatFunction: typeof lstat;
 };
 
-/** Formats POSIX permission and special bits as a 4-digit octal string. */
-function _modeToOctalString(mode: bigint): string {
-  return Number(mode & 0o7777n)
-    .toString(8)
-    .padStart(4, "0");
-}
-
-/** Verifies every parent segment of `segments` is a real non-symlink dir. */
+/**
+ * Verifies every parent segment of `segments` is a real non-symlink dir.
+ *
+ * Called by `inspectRegularFileAndHash` and `enumeratePlainWorkspace`.
+ */
 export async function assertSafeParentChain(
   options: Readonly<{
-    workspace: Readonly<Workspace>;
+    workspace: Workspace;
     segments: readonly string[];
     lstatFunction: typeof lstat;
   }>,
@@ -91,10 +86,13 @@ export async function assertSafeParentChain(
 
 /** Verifies two `BigIntStats` snapshots belong to the same unchanged file. */
 function _assertRegularFileStatsMatch(
-  beforeStats: BigIntStats,
-  afterStats: BigIntStats,
-  stageLabel: string,
+  options: Readonly<{
+    beforeStats: BigIntStats;
+    afterStats: BigIntStats;
+    stageLabel: string;
+  }>,
 ): void {
+  const { beforeStats, afterStats, stageLabel } = options;
   if (
     afterStats.isSymbolicLink() ||
     !afterStats.isFile() ||
@@ -146,15 +144,14 @@ async function* _readHandleChunks(
 
 /** Writes all bytes of `chunk` to `destinationHandle`, looping short writes. */
 async function _writeAllBytes(
-  destinationHandle: FileHandle,
-  chunk: Buffer,
+  options: Readonly<{ destinationHandle: FileHandle; chunk: Buffer }>,
 ): Promise<void> {
   let offset = 0;
-  while (offset < chunk.length) {
-    const { bytesWritten } = await destinationHandle.write(
-      chunk,
+  while (offset < options.chunk.length) {
+    const { bytesWritten } = await options.destinationHandle.write(
+      options.chunk,
       offset,
-      chunk.length - offset,
+      options.chunk.length - offset,
     );
     if (bytesWritten <= 0) {
       throw new Error("Short zero-byte write while saving checkpoint blob.");
@@ -186,7 +183,10 @@ function _createCaptureSinkStream(
         callback();
         return;
       }
-      _writeAllBytes(options.destinationHandle, chunk).then(
+      _writeAllBytes({
+        destinationHandle: options.destinationHandle,
+        chunk,
+      }).then(
         () => {
           callback();
         },
@@ -244,16 +244,16 @@ async function _verifyPostReadIntegrity(
     options.sourceHandle.stat({ bigint: true }),
     options.lstatFunction(options.absolutePath, { bigint: true }),
   ]);
-  _assertRegularFileStatsMatch(
-    options.openedStats,
-    afterHandleStats,
-    "handle after read",
-  );
-  _assertRegularFileStatsMatch(
-    options.openedStats,
-    afterPathStats,
-    "path after read",
-  );
+  _assertRegularFileStatsMatch({
+    beforeStats: options.openedStats,
+    afterStats: afterHandleStats,
+    stageLabel: "handle after read",
+  });
+  _assertRegularFileStatsMatch({
+    beforeStats: options.openedStats,
+    afterStats: afterPathStats,
+    stageLabel: "path after read",
+  });
   if (options.destinationHandle !== undefined) {
     const destinationStats = await options.destinationHandle.stat({
       bigint: true,
@@ -272,11 +272,11 @@ async function _readAndVerifyOpenHandle(
   options: Readonly<ReadOpenHandleOptions>,
 ): Promise<CapturedRegularFileResult> {
   const openedStats = await options.sourceHandle.stat({ bigint: true });
-  _assertRegularFileStatsMatch(
-    options.beforeStats,
-    openedStats,
-    "opened handle",
-  );
+  _assertRegularFileStatsMatch({
+    beforeStats: options.beforeStats,
+    afterStats: openedStats,
+    stageLabel: "opened handle",
+  });
   const expectedSize = Number(openedStats.size);
   if (expectedSize > options.remainingBytes) {
     throw new Error("Workspace exceeds checkpoint byte limit.");
@@ -298,16 +298,19 @@ async function _readAndVerifyOpenHandle(
     lstatFunction: options.lstatFunction,
   });
   return {
-    mode: _modeToOctalString(openedStats.mode),
+    mode: Number(openedStats.mode & 0o7777n)
+      .toString(8)
+      .padStart(4, "0"),
     size: streamResult.bytesRead,
     sha256: streamResult.sha256,
   };
 }
 
 /**
- * Safely opens one regular workspace file with `O_NOFOLLOW` and `O_NONBLOCK`,
- * verifies before and after identity, size, mode, and read completeness, and
- * hashes (and optionally copies) its bytes within `remainingBytes`.
+ * Inspects, hashes, and optionally copies one regular workspace file within
+ * `remainingBytes`, returning its verified POSIX mode, byte size, and SHA-256.
+ *
+ * Called by `capture` and `rescanWorkspace`.
  */
 export async function inspectRegularFileAndHash(
   options: Readonly<InspectRegularFileOptions>,
@@ -332,6 +335,7 @@ export async function inspectRegularFileAndHash(
   if (beforeStats.size > BigInt(options.remainingBytes)) {
     throw new Error("Workspace exceeds checkpoint byte limit.");
   }
+  // Open with O_NOFOLLOW and O_NONBLOCK so symlink or FIFO swaps fail fast.
   const sourceHandle = await openFunction(
     absolutePath,
     fsConstants.O_RDONLY |
@@ -352,47 +356,4 @@ export async function inspectRegularFileAndHash(
   } finally {
     await sourceHandle.close();
   }
-}
-
-/**
- * Compares two snapshots by file presence, POSIX mode, size, and SHA-256
- * digest, ignoring timestamps, and returns `"unknown"` if any retained path
- * became incomparable.
- */
-export function compareSnapshots(
-  previousSnapshot: Readonly<WorkspaceSnapshot>,
-  currentSnapshot: Readonly<WorkspaceSnapshot>,
-): CheckpointDelta | "unknown" {
-  if (
-    previousSnapshot.incomparablePaths.size > 0 ||
-    currentSnapshot.incomparablePaths.size > 0
-  ) {
-    return "unknown";
-  }
-  let added = 0;
-  let changed = 0;
-  let deleted = 0;
-
-  currentSnapshot.presentFiles.forEach((currentRecord, relativePath) => {
-    const previousRecord = previousSnapshot.presentFiles.get(relativePath);
-    if (previousRecord === undefined) {
-      added += 1;
-      return;
-    }
-    if (
-      previousRecord.mode !== currentRecord.mode ||
-      previousRecord.size !== currentRecord.size ||
-      previousRecord.sha256 !== currentRecord.sha256
-    ) {
-      changed += 1;
-    }
-  });
-
-  previousSnapshot.presentFiles.forEach((_previousRecord, relativePath) => {
-    if (!currentSnapshot.presentFiles.has(relativePath)) {
-      deleted += 1;
-    }
-  });
-
-  return { added, changed, deleted };
 }

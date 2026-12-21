@@ -7,7 +7,7 @@ import type {
 import type { Workspace } from "../safety/safety.types.ts";
 
 /** Options for computing a bounded bash execution timeout in seconds. */
-export type BuildTimeoutOptions = {
+export type TimeoutBudgetOptions = {
   requested?: unknown;
   remainingMs: number;
 };
@@ -25,9 +25,9 @@ export type RetainSpillIo = {
 /** Options for validating and streaming a pi bash spill to private storage. */
 export type RetainSpillOptions = {
   source: string;
-  workspace: Readonly<Workspace>;
+  workspace: Workspace;
   directory: string;
-  io?: Readonly<RetainSpillIo>;
+  io?: RetainSpillIo;
 };
 
 /** Last observed non-zero exit or timeout failure from a bash tool result. */
@@ -46,15 +46,15 @@ export type ShellFailure =
 
 /** Options for finalizing a tool result and retaining any validated spill. */
 export type FinishShellOptions = {
-  event: Readonly<ToolResultEvent>;
-  workspace: Readonly<Workspace>;
+  event: ToolResultEvent;
+  workspace: Workspace;
   directory: string;
 };
 
-/** Optional dependencies for constructing a per-run shell guard instance. */
-export type CreateShellOptions = {
-  retainSpill?: (options: Readonly<RetainSpillOptions>) => Promise<string>;
-};
+/** Function signature for validating and retaining one bash spill file. */
+export type RetainSpillFunction = (
+  options: Readonly<RetainSpillOptions>,
+) => Promise<string>;
 
 /** Per-run shell result tracker preserving validated spills and failures. */
 export type ShellGuard = {

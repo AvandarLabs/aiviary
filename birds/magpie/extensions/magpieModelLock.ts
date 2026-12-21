@@ -23,7 +23,7 @@ function _markOneShotExit(): void {
  * Called by pi to keep Magpie on its fixed local model, block session switches
  * outside its validated session directory before open, guard direct chat
  * attempts, coordinate the child lease and footer, latch runtime failures, and
- * bind M4 run guards and budgets once per session.
+ * bind run guards and budgets once per session.
  */
 export default function magpieModelLock(pi: ExtensionAPI): void {
   const { session } = bindSession({

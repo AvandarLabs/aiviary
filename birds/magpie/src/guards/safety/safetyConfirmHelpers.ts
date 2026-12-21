@@ -3,8 +3,14 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 const _CONFIRM_MAX_TIMEOUT_MS = 60_000;
 const _MAX_DISPLAY_ACTION_CHARS = 80;
 const _MAX_DISPLAY_TARGET_CHARS = 320;
+const _CONFIRM_ERROR_SENTINEL = Symbol("confirm-error");
 
-/** Escapes backslashes, control, ANSI, and bidi chars for safe dialogs. */
+/**
+ * Escapes backslashes, control, ANSI, and bidi characters for safe display.
+ *
+ * Used wherever untrusted paths or labels appear in user-facing text, for
+ * example confirmation dialogs (`formatConfirmPrompt`) and hand-back reports.
+ */
 export function escapeForDisplay(rawText: string): string {
   return [...rawText]
     .map((character) => {
@@ -52,7 +58,11 @@ function _escapeBoundarySpaces(text: string): string {
   });
 }
 
-/** Formats escaped, bounded confirm title/body, or fails if ambiguous. */
+/**
+ * Formats an escaped, bounded confirm title and body, or fails if ambiguous.
+ *
+ * Called by `requestOperationConfirm` before invoking `ctx.ui.confirm`.
+ */
 export function formatConfirmPrompt(
   options: Readonly<{ action: string; target: string }>,
 ):
@@ -84,7 +94,11 @@ export function formatConfirmPrompt(
   };
 }
 
-/** Checks run currency, cancellation signal, and positive remaining budget. */
+/**
+ * Checks run currency, cancellation signal, and positive remaining budget.
+ *
+ * Called by `authorize` and `requestOperationConfirm` before and after waits.
+ */
 export function checkGuardLiveness(
   options: Readonly<{
     ctx: ExtensionContext;
@@ -126,39 +140,45 @@ export type RequestOperationConfirmOptions = {
 
 /** Prompts the interactive UI and validates post-wait liveness and approval. */
 async function _invokeConfirmDialog(
-  options: Readonly<RequestOperationConfirmOptions>,
-  prompt: Readonly<{ title: string; message: string }>,
-  timeout: number,
+  options: Readonly<{
+    request: RequestOperationConfirmOptions;
+    prompt: { title: string; message: string };
+    timeout: number;
+  }>,
 ): Promise<{ approved: true } | { approved: false; reason: string }> {
-  let decision: unknown;
-  try {
-    decision = await options.ctx.ui.confirm(prompt.title, prompt.message, {
-      signal: options.ctx.signal,
+  const { request, prompt, timeout } = options;
+  const decision: unknown = await request.ctx.ui
+    .confirm(prompt.title, prompt.message, {
+      signal: request.ctx.signal,
       timeout,
+    })
+    .catch(() => {
+      return _CONFIRM_ERROR_SENTINEL;
     });
-  } catch {
+  if (decision === _CONFIRM_ERROR_SENTINEL) {
     return {
       approved: false,
-      reason: `Blocked ${options.action}: confirmation failed or timed out.`,
+      reason: `Blocked ${request.action}: confirmation failed or timed out.`,
     };
   }
-  const after = checkGuardLiveness(options);
+  const after = checkGuardLiveness(request);
   if (!after.ok) {
     return { approved: false, reason: after.reason };
   }
-  if (decision !== true) {
-    return {
-      approved: false,
-      reason: `Blocked ${options.action}: confirmation was declined.`,
-    };
-  }
-  return { approved: true };
+  return decision === true
+    ? { approved: true }
+    : {
+        approved: false,
+        reason: `Blocked ${request.action}: confirmation was declined.`,
+      };
 }
 
 /**
  * Requests a single fresh user confirmation via TUI/RPC `ctx.ui.confirm`,
  * requiring literal `true` and rechecking session currency, cancellation, and
  * remaining time before and after waiting.
+ *
+ * Called by `authorize` and `bashAuthorizeHelpers`.
  */
 export async function requestOperationConfirm(
   options: Readonly<RequestOperationConfirmOptions>,
@@ -181,5 +201,5 @@ export async function requestOperationConfirm(
     return { approved: false, reason: formatted.reason };
   }
   const timeout = Math.min(_CONFIRM_MAX_TIMEOUT_MS, before.remaining);
-  return _invokeConfirmDialog(options, formatted, timeout);
+  return _invokeConfirmDialog({ request: options, prompt: formatted, timeout });
 }

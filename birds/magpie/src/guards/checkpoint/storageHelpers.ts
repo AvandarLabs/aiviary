@@ -11,12 +11,14 @@ import {
 } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { isPathWithin } from "../safety/paths.ts";
 import {
-  getErrnoCode,
-  resolveSafeRealDirectory,
-} from "../safety/pathsGitHelpers.ts";
-import { areIdentitiesEqual } from "../safety/pathsResolverHelpers.ts";
+  getErrnoCodeFromError,
+  getSafeRealDirectoryFromPath,
+} from "../safety/pathsGitHelpers/fsProbeHelpers.ts";
+import {
+  areIdentitiesEqual,
+  isPathWithin,
+} from "../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 import {
   CHECKPOINT_MANIFEST_SCHEMA,
@@ -39,33 +41,36 @@ function _generateHexId(): string {
 }
 
 /** Validates a generated identifier to prevent path traversal or bad names. */
-function _assertValidStorageId(identifier: string, label: string): string {
-  if (!_SAFE_ID_PATTERN.test(identifier)) {
-    throw new Error(`Invalid ${label} identifier.`);
+function _assertValidStorageId(
+  options: Readonly<{ identifier: string; label: string }>,
+): string {
+  if (!_SAFE_ID_PATTERN.test(options.identifier)) {
+    throw new Error(`Invalid ${options.label} identifier.`);
   }
-  return identifier;
+  return options.identifier;
 }
 
 /** Verifies a directory is real, owned, private (0700), and canonical. */
 async function _assertPrivateRealDirectory(
-  directoryPath: string,
-  label: string,
+  options: Readonly<{ directoryPath: string; label: string }>,
 ): Promise<FileIdentity> {
-  const stats = await lstat(directoryPath, { bigint: true });
+  const stats = await lstat(options.directoryPath, { bigint: true });
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
-    throw new Error(`Unsafe ${label}: must be a real directory.`);
+    throw new Error(`Unsafe ${options.label}: must be a real directory.`);
   }
   if (typeof process.getuid === "function") {
     if (stats.uid !== BigInt(process.getuid())) {
-      throw new Error(`Unsafe ${label}: unexpected directory owner.`);
+      throw new Error(`Unsafe ${options.label}: unexpected directory owner.`);
     }
   }
   const modeBits = Number(stats.mode & 0o7777n);
   if ((modeBits & 0o6077) !== 0 || (modeBits & 0o700) !== 0o700) {
-    throw new Error(`Unsafe ${label}: directory permissions must be 0700.`);
+    throw new Error(
+      `Unsafe ${options.label}: directory permissions must be 0700.`,
+    );
   }
-  if ((await realpath(directoryPath)) !== directoryPath) {
-    throw new Error(`Unsafe ${label}: canonical path drifted.`);
+  if ((await realpath(options.directoryPath)) !== options.directoryPath) {
+    throw new Error(`Unsafe ${options.label}: canonical path drifted.`);
   }
   return { dev: stats.dev, ino: stats.ino };
 }
@@ -74,16 +79,16 @@ async function _assertPrivateRealDirectory(
 async function _ensureSafeGuardsDirectory(
   workspace: Readonly<Workspace>,
 ): Promise<string> {
-  const validatedHome = await resolveSafeRealDirectory({
+  const validatedHome = await getSafeRealDirectoryFromPath({
     path: workspace.birdHome,
     label: "birdHome",
   });
   const homeStats = await lstat(validatedHome, { bigint: true });
   if (
-    !areIdentitiesEqual(
-      { dev: homeStats.dev, ino: homeStats.ino },
-      workspace.birdHomeIdentity,
-    )
+    !areIdentitiesEqual({
+      left: { dev: homeStats.dev, ino: homeStats.ino },
+      right: workspace.birdHomeIdentity,
+    })
   ) {
     throw new Error("Unsafe birdHome: directory identity drifted.");
   }
@@ -100,41 +105,46 @@ async function _ensureSafeGuardsDirectory(
   try {
     await mkdir(guardsDirectory, { mode: _PRIVATE_DIR_MODE });
   } catch (error: unknown) {
-    if (getErrnoCode(error) !== "EEXIST") {
+    if (getErrnoCodeFromError(error) !== "EEXIST") {
       throw new Error("Failed to create private guards directory.", {
         cause: error,
       });
     }
   }
-  await _assertPrivateRealDirectory(guardsDirectory, "guards directory");
+  await _assertPrivateRealDirectory({
+    directoryPath: guardsDirectory,
+    label: "guards directory",
+  });
   return guardsDirectory;
 }
 
 /** Attempts one exclusive `<guards>/run-<id>/` and `files/` creation. */
 async function _tryCreateRunDirectoryAttempt(
-  guardsDirectory: string,
-  runId: string,
+  options: Readonly<{ guardsDirectory: string; runId: string }>,
 ): Promise<PrivateRunStorage | undefined> {
-  const runDirectory = join(guardsDirectory, `run-${runId}`);
+  const runDirectory = join(options.guardsDirectory, `run-${options.runId}`);
   try {
     await mkdir(runDirectory, { mode: _PRIVATE_DIR_MODE });
   } catch (error: unknown) {
-    if (getErrnoCode(error) === "EEXIST") {
+    if (getErrnoCodeFromError(error) === "EEXIST") {
       return undefined;
     }
     throw new Error("Failed to create exclusive run directory.", {
       cause: error,
     });
   }
-  const runDirectoryIdentity = await _assertPrivateRealDirectory(
-    runDirectory,
-    "run directory",
-  );
+  const runDirectoryIdentity = await _assertPrivateRealDirectory({
+    directoryPath: runDirectory,
+    label: "run directory",
+  });
   const filesDirectory = join(runDirectory, "files");
   await mkdir(filesDirectory, { mode: _PRIVATE_DIR_MODE });
-  await _assertPrivateRealDirectory(filesDirectory, "files directory");
+  await _assertPrivateRealDirectory({
+    directoryPath: filesDirectory,
+    label: "files directory",
+  });
   return {
-    guardsDirectory,
+    guardsDirectory: options.guardsDirectory,
     runDirectory,
     runDirectoryIdentity,
     filesDirectory,
@@ -144,18 +154,28 @@ async function _tryCreateRunDirectoryAttempt(
 /**
  * Creates a unique private `<birdHome>/guards/run-<id>/` tree outside launch
  * with `0700` permissions and rejects symlinked or unsafe existing storage.
+ *
+ * Called by `capture` and shell/checkpoint test fixtures.
  */
 export async function createPrivateRunStorage(
-  workspace: Readonly<Workspace>,
-  options: Readonly<CreateStorageOptions> = {},
+  options: Readonly<CreateStorageOptions>,
 ): Promise<PrivateRunStorage> {
+  const {
+    workspace,
+    generateId = _generateHexId,
+    maxAttempts = _DEFAULT_COLLISION_ATTEMPTS,
+  } = options;
   const guardsDirectory = await _ensureSafeGuardsDirectory(workspace);
-  const generateId = options.generateId ?? _generateHexId;
-  const maxAttempts = options.maxAttempts ?? _DEFAULT_COLLISION_ATTEMPTS;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const runId = _assertValidStorageId(generateId(), "run");
-    const created = await _tryCreateRunDirectoryAttempt(guardsDirectory, runId);
+    const runId = _assertValidStorageId({
+      identifier: generateId(),
+      label: "run",
+    });
+    const created = await _tryCreateRunDirectoryAttempt({
+      guardsDirectory,
+      runId,
+    });
     if (created !== undefined) {
       return created;
     }
@@ -165,12 +185,11 @@ export async function createPrivateRunStorage(
 
 /** Attempts to open one exclusive `0600` blob under `filesDirectory`. */
 async function _tryOpenBlobAttempt(
-  filesDirectory: string,
-  blobId: string,
+  options: Readonly<{ filesDirectory: string; blobId: string }>,
 ): Promise<
   { blobId: string; blobPath: string; fileHandle: FileHandle } | undefined
 > {
-  const blobPath = join(filesDirectory, blobId);
+  const blobPath = join(options.filesDirectory, options.blobId);
   const openFlags =
     fsConstants.O_WRONLY |
     fsConstants.O_CREAT |
@@ -180,7 +199,7 @@ async function _tryOpenBlobAttempt(
   try {
     fileHandle = await open(blobPath, openFlags, _PRIVATE_FILE_MODE);
   } catch (error: unknown) {
-    if (getErrnoCode(error) === "EEXIST") {
+    if (getErrnoCodeFromError(error) === "EEXIST") {
       return undefined;
     }
     throw new Error("Failed to create exclusive checkpoint blob.", {
@@ -193,7 +212,7 @@ async function _tryOpenBlobAttempt(
     if (!stats.isFile() || (permissionBits & 0o077) !== 0) {
       throw new Error("Unsafe checkpoint blob file permissions.");
     }
-    return { blobId, blobPath, fileHandle };
+    return { blobId: options.blobId, blobPath, fileHandle };
   } catch (error: unknown) {
     await fileHandle.close();
     throw error;
@@ -203,17 +222,24 @@ async function _tryOpenBlobAttempt(
 /**
  * Opens a new exclusive `0600` blob file under `filesDirectory` without
  * following symlinks, retrying on identifier collisions.
+ *
+ * Called by `capture` before copying each captured regular file.
  */
 export async function openExclusivePrivateBlob(
-  filesDirectory: string,
-  options: Readonly<OpenBlobOptions> = {},
+  options: Readonly<OpenBlobOptions>,
 ): Promise<{ blobId: string; blobPath: string; fileHandle: FileHandle }> {
-  const generateId = options.generateId ?? _generateHexId;
-  const maxAttempts = options.maxAttempts ?? _DEFAULT_COLLISION_ATTEMPTS;
+  const {
+    filesDirectory,
+    generateId = _generateHexId,
+    maxAttempts = _DEFAULT_COLLISION_ATTEMPTS,
+  } = options;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const blobId = _assertValidStorageId(generateId(), "blob");
-    const opened = await _tryOpenBlobAttempt(filesDirectory, blobId);
+    const blobId = _assertValidStorageId({
+      identifier: generateId(),
+      label: "blob",
+    });
+    const opened = await _tryOpenBlobAttempt({ filesDirectory, blobId });
     if (opened !== undefined) {
       return opened;
     }
@@ -233,23 +259,22 @@ async function _unlinkQuietly(filePath: string): Promise<void> {
 }
 
 /**
- * Validates and atomically publishes `manifest.json` exclusively at `0600`
- * by writing a temporary private file and linking it into place.
+ * Validates and atomically publishes `manifest.json` exclusively at `0600`.
+ *
+ * Called by `capture` once all captured file blobs have been written cleanly.
  */
 export async function publishManifestAtomically(
   options: Readonly<PublishManifestOptions>,
 ): Promise<void> {
-  const validated = CHECKPOINT_MANIFEST_SCHEMA.parse(options.manifest);
+  const { runDirectory, manifest, generateId = _generateHexId } = options;
+  const validated = CHECKPOINT_MANIFEST_SCHEMA.parse(manifest);
   const payload = Buffer.from(`${JSON.stringify(validated, undefined, 2)}\n`);
-  const temporaryId = _assertValidStorageId(
-    (options.generateId ?? _generateHexId)(),
-    "manifest",
-  );
-  const temporaryPath = join(
-    options.runDirectory,
-    `.manifest-${temporaryId}.tmp`,
-  );
-  const manifestPath = join(options.runDirectory, "manifest.json");
+  const temporaryId = _assertValidStorageId({
+    identifier: generateId(),
+    label: "manifest",
+  });
+  const temporaryPath = join(runDirectory, `.manifest-${temporaryId}.tmp`);
+  const manifestPath = join(runDirectory, "manifest.json");
   const openFlags =
     fsConstants.O_WRONLY |
     fsConstants.O_CREAT |
@@ -258,6 +283,7 @@ export async function publishManifestAtomically(
   let temporaryHandle: FileHandle | undefined;
   let wasTemporaryCreated = false;
   try {
+    // Write to an exclusive temp file and hard-link into place to prevent overwrites.
     temporaryHandle = await open(temporaryPath, openFlags, _PRIVATE_FILE_MODE);
     wasTemporaryCreated = true;
     await temporaryHandle.writeFile(payload);
@@ -280,6 +306,8 @@ export async function publishManifestAtomically(
 /**
  * Reads and Zod-validates `manifest.json` from `runDirectory` without
  * following symlinks.
+ *
+ * Used by checkpoint unit and CLI integration tests to verify stored manifests.
  */
 export async function readCheckpointManifest(
   runDirectory: string,
@@ -302,7 +330,12 @@ export async function readCheckpointManifest(
   }
 }
 
-/** Best-effort cleanup for a newly created run dir whose capture failed. */
+/**
+ * Removes a newly created run directory when `capture` fails before publishing
+ * its manifest.
+ *
+ * Called by `capture` in its error cleanup path.
+ */
 export async function cleanupFailedRunDirectory(
   storage: Readonly<PrivateRunStorage>,
 ): Promise<void> {
@@ -312,7 +345,10 @@ export async function cleanupFailedRunDirectory(
     if (
       stats.isDirectory() &&
       !stats.isSymbolicLink() &&
-      areIdentitiesEqual(liveIdentity, storage.runDirectoryIdentity)
+      areIdentitiesEqual({
+        left: liveIdentity,
+        right: storage.runDirectoryIdentity,
+      })
     ) {
       await rm(storage.runDirectory, { recursive: true, force: true });
     }

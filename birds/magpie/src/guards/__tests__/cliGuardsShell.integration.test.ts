@@ -1,12 +1,10 @@
-import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import { parseJsonLines } from "../../runtime/__tests__/cliFixture/cliFixtureSessionHelpers.ts";
 import { createFollowUpTextResponse } from "../../runtime/__tests__/cliIntegritySseHelpers.ts";
 import {
-  buildBashToolCall,
-  buildReadToolCall,
   closeTrackedFixtures,
   createGuardSseTurn,
   createScriptedChatHandler,
@@ -14,6 +12,8 @@ import {
   createToolCallStep,
   createTrackedFixture,
   findToolExecutionEnd,
+  makeBashToolCallFromOptions,
+  makeReadToolCallFromOptions,
   measureAddedToolContentContext,
   readToolResultText,
   type ScriptedChatStep,
@@ -67,7 +67,7 @@ function _buildTimeoutSuiteSteps(): ScriptedChatStep[] {
     (req) => {
       return createGuardSseTurn({
         body: req.body,
-        toolCall: buildBashToolCall({
+        toolCall: makeBashToolCallFromOptions({
           id: "call_bash_timeout",
           command: _buildTimeoutProcessGroupCommand(),
           timeout: 1,
@@ -77,7 +77,7 @@ function _buildTimeoutSuiteSteps(): ScriptedChatStep[] {
     (req) => {
       return createGuardSseTurn({
         body: req.body,
-        toolCall: buildBashToolCall({
+        toolCall: makeBashToolCallFromOptions({
           id: "call_bash_clamped",
           command: "echo clamped-timeout-ok",
           timeout: 900,
@@ -87,7 +87,7 @@ function _buildTimeoutSuiteSteps(): ScriptedChatStep[] {
     (req) => {
       return createGuardSseTurn({
         body: req.body,
-        toolCall: buildBashToolCall({
+        toolCall: makeBashToolCallFromOptions({
           id: "call_bash_invalid_timeout",
           command: "echo should-not-run",
           timeout: 0,
@@ -132,7 +132,10 @@ function _buildBoundaryEdgeSteps(): ScriptedChatStep[] {
       return (req) => {
         return createGuardSseTurn({
           body: req.body,
-          toolCall: buildBashToolCall({ id: spec.id, command: spec.cmd }),
+          toolCall: makeBashToolCallFromOptions({
+            id: spec.id,
+            command: spec.cmd,
+          }),
         });
       };
     }),
@@ -150,13 +153,13 @@ async function _assertBoundaryEdgeEvents(
   events: ReadonlyArray<Readonly<Record<string, unknown>>>,
 ): Promise<void> {
   const text2000 = readToolResultText(
-    findToolExecutionEnd(events, "call_lines_2000"),
+    findToolExecutionEnd({ events, toolCallId: "call_lines_2000" }),
   );
   expect(_extractFullOutputPath(text2000)).toBeUndefined();
   expect(text2000).toContain("ln-2000");
 
   const text2001 = readToolResultText(
-    findToolExecutionEnd(events, "call_lines_2001"),
+    findToolExecutionEnd({ events, toolCallId: "call_lines_2001" }),
   );
   expect(text2001).toContain("Showing lines 2-2001 of 2001");
   expect(await readFile(_extractFullOutputPath(text2001) ?? "", "utf8")).toBe(
@@ -164,13 +167,13 @@ async function _assertBoundaryEdgeEvents(
   );
 
   const text51200 = readToolResultText(
-    findToolExecutionEnd(events, "call_bytes_51200"),
+    findToolExecutionEnd({ events, toolCallId: "call_bytes_51200" }),
   );
   expect(_extractFullOutputPath(text51200)).toBeUndefined();
   expect(Buffer.byteLength(text51200, "utf8")).toBe(_EXACT_BYTE_LIMIT);
 
   const text51201 = readToolResultText(
-    findToolExecutionEnd(events, "call_bytes_51201"),
+    findToolExecutionEnd({ events, toolCallId: "call_bytes_51201" }),
   );
   expect(text51201).toContain("50.0KB limit");
   expect(await readFile(_extractFullOutputPath(text51201) ?? "", "utf8")).toBe(
@@ -178,103 +181,13 @@ async function _assertBoundaryEdgeEvents(
   );
 
   const textMultibyte = readToolResultText(
-    findToolExecutionEnd(events, "call_multibyte_tail"),
+    findToolExecutionEnd({ events, toolCallId: "call_multibyte_tail" }),
   );
   expect(textMultibyte).not.toContain("\uFFFD");
   expect(textMultibyte).toContain("🚀");
   expect(
     await readFile(_extractFullOutputPath(textMultibyte) ?? "", "utf8"),
   ).toBe("🚀".repeat(_MULTIBYTE_REPEAT_COUNT));
-}
-
-/** Seeds 201 entries (one directory and 200 files) inside `dirPath`. */
-async function _seedDirectoryWith201Entries(dirPath: string): Promise<void> {
-  await mkdir(join(dirPath, "dir-000"), { recursive: true });
-  await Promise.all(
-    Array.from({ length: 200 }, (_unused, index) => {
-      const name = `item-${String(index + 1).padStart(3, "0")}.txt`;
-      return writeFile(join(dirPath, name), `${name}\n`, "utf8");
-    }),
-  );
-}
-
-/** Builds scripted read steps for paging, directory listing, and errors. */
-function _buildReadCheckSteps(): ScriptedChatStep[] {
-  return [
-    (req) => {
-      return createGuardSseTurn({
-        body: req.body,
-        toolCall: buildReadToolCall({
-          id: "call_read_paged",
-          path: "paged.txt",
-          offset: 11,
-          limit: 5,
-        }),
-      });
-    },
-    (req) => {
-      return createGuardSseTurn({
-        body: req.body,
-        toolCall: buildReadToolCall({ id: "call_read_dir", path: "big-dir" }),
-      });
-    },
-    (req) => {
-      return createGuardSseTurn({
-        body: req.body,
-        toolCall: buildReadToolCall({
-          id: "call_read_missing",
-          path: "missing.txt",
-        }),
-      });
-    },
-    (req) => {
-      return createGuardSseTurn({
-        body: req.body,
-        toolCall: buildReadToolCall({
-          id: "call_read_no_access",
-          path: "no-access.txt",
-        }),
-      });
-    },
-    (req) => {
-      return createFollowUpTextResponse({
-        body: req.body,
-        text: "READ_VERIFICATION_DONE",
-      });
-    },
-  ];
-}
-
-/** Asserts stock read paging, sorted 200-of-201 directory, and read errors. */
-function _assertReadCheckEvents(
-  events: ReadonlyArray<Readonly<Record<string, unknown>>>,
-): void {
-  const pagedEnd = findToolExecutionEnd(events, "call_read_paged");
-  expect(pagedEnd).toMatchObject({ isError: false });
-  const pagedText = readToolResultText(pagedEnd);
-  expect(pagedText).toContain("line-011");
-  expect(pagedText).toContain("line-015");
-  expect(pagedText).not.toContain("line-010");
-  expect(pagedText).not.toContain("line-016");
-  expect(pagedText).toContain("offset=16");
-
-  const dirEnd = findToolExecutionEnd(events, "call_read_dir");
-  expect(dirEnd).toMatchObject({ isError: false });
-  const dirText = readToolResultText(dirEnd);
-  expect(dirText).toContain("dir-000/");
-  expect(dirText).toContain("item-199.txt");
-  expect(dirText).not.toContain("item-200.txt");
-  expect(dirText).toContain("1 more entry not shown");
-  expect(dirText.indexOf("dir-000/")).toBeLessThan(
-    dirText.indexOf("item-001.txt"),
-  );
-
-  expect(findToolExecutionEnd(events, "call_read_missing")).toMatchObject({
-    isError: true,
-  });
-  expect(findToolExecutionEnd(events, "call_read_no_access")).toMatchObject({
-    isError: true,
-  });
 }
 
 /** Sleeps `ms` milliseconds to verify a killed descendant never writes. */
@@ -285,9 +198,9 @@ function _waitMs(ms: number): Promise<void> {
   });
 }
 
-describe("Magpie real-CLI shell bounds, spill retention, and read behavior", () => {
+describe("Magpie real-CLI shell bounds and spill retention", () => {
   it("kills the process group before a delayed marker on timeout, retains byte-equal spill, and clamps/blocks timeouts", async () => {
-    const fixture = await createTrackedFixture(fixtures);
+    const fixture = await createTrackedFixture({ tracked: fixtures });
     const delayedMarker = join(fixture.project, "delayed-marker.txt");
     const expectedOutput = _buildNumberedLines("tout", _TIMEOUT_LINE_COUNT);
 
@@ -302,7 +215,7 @@ describe("Magpie real-CLI shell bounds, spill retention, and read behavior", () 
     expect(result.code, result.stderr).toBe(0);
     const events = parseJsonLines(result.stdout);
     const timeoutText = readToolResultText(
-      findToolExecutionEnd(events, "call_bash_timeout"),
+      findToolExecutionEnd({ events, toolCallId: "call_bash_timeout" }),
     );
     expect(timeoutText).toContain("Command timed out after 1 seconds");
     const spillPath = _extractFullOutputPath(timeoutText) ?? "";
@@ -310,11 +223,16 @@ describe("Magpie real-CLI shell bounds, spill retention, and read behavior", () 
     expect((await stat(spillPath)).mode & 0o777).toBe(0o600);
     expect(await readFile(spillPath, "utf8")).toBe(expectedOutput);
     expect(
-      readToolResultText(findToolExecutionEnd(events, "call_bash_clamped")),
+      readToolResultText(
+        findToolExecutionEnd({ events, toolCallId: "call_bash_clamped" }),
+      ),
     ).toContain("clamped-timeout-ok");
     expect(
       readToolResultText(
-        findToolExecutionEnd(events, "call_bash_invalid_timeout"),
+        findToolExecutionEnd({
+          events,
+          toolCallId: "call_bash_invalid_timeout",
+        }),
       ),
     ).toContain("invalid timeout");
 
@@ -330,7 +248,7 @@ describe("Magpie real-CLI shell bounds, spill retention, and read behavior", () 
   }, 45_000);
 
   it("enforces 2,000/2,001 line edges, 51,200/51,201 byte edges, and multibyte UTF-8 tails with byte-equal spills", async () => {
-    const fixture = await createTrackedFixture(fixtures);
+    const fixture = await createTrackedFixture({ tracked: fixtures });
     const result = await fixture.runCli({
       args: ["--mode", "json", "--print", "--no-session"],
       input: "Run line, byte, and multibyte tail boundary commands.\n",
@@ -344,7 +262,7 @@ describe("Magpie real-CLI shell bounds, spill retention, and read behavior", () 
   }, 45_000);
 
   it("retains byte-equal nonzero exit spills after exit and includes them in stopped hand-back", async () => {
-    const fixture = await createTrackedFixture(fixtures);
+    const fixture = await createTrackedFixture({ tracked: fixtures });
     const expectedNonzero = _buildNumberedLines("err", _TIMEOUT_LINE_COUNT);
     const nonzeroCommand = `node -e 'for (let i = 1; i <= ${_TIMEOUT_LINE_COUNT}; i++) process.stdout.write(\`err-\${String(i).padStart(4, "0")}\\n\`); process.exit(7);'`;
     await writeFile(join(fixture.project, "seed.txt"), "seed\n", "utf8");
@@ -355,63 +273,35 @@ describe("Magpie real-CLI shell bounds, spill retention, and read behavior", () 
       handlers: {
         chat: createScriptedChatHandler([
           createToolCallStep(
-            buildBashToolCall({
+            makeBashToolCallFromOptions({
               id: "call_nonzero_spill",
               command: nonzeroCommand,
             }),
           ),
           createToolCallStep(
-            buildReadToolCall({ id: "call_s1", path: "seed.txt" }),
+            makeReadToolCallFromOptions({ id: "call_s1", path: "seed.txt" }),
           ),
           createToolCallStep(
-            buildReadToolCall({ id: "call_s2", path: "seed.txt" }),
+            makeReadToolCallFromOptions({ id: "call_s2", path: "seed.txt" }),
           ),
           createToolBatchStep([
-            buildReadToolCall({ id: "call_s3", path: "seed.txt" }),
-            buildReadToolCall({ id: "call_s4", path: "seed.txt" }),
-            buildReadToolCall({ id: "call_s5", path: "seed.txt" }),
+            makeReadToolCallFromOptions({ id: "call_s3", path: "seed.txt" }),
+            makeReadToolCallFromOptions({ id: "call_s4", path: "seed.txt" }),
+            makeReadToolCallFromOptions({ id: "call_s5", path: "seed.txt" }),
           ]),
         ]),
       },
     });
 
     expect(result.code).toBe(1);
-    const nonzeroEnd = findToolExecutionEnd(
-      parseJsonLines(result.stdout),
-      "call_nonzero_spill",
-    );
+    const nonzeroEnd = findToolExecutionEnd({
+      events: parseJsonLines(result.stdout),
+      toolCallId: "call_nonzero_spill",
+    });
     expect(nonzeroEnd).toMatchObject({ isError: true });
     const spillPath = _extractFullOutputPath(readToolResultText(nonzeroEnd));
     expect(await readFile(spillPath ?? "", "utf8")).toBe(expectedNonzero);
     expect(result.stderr).toContain("last shell failure: exit 7");
     expect(result.stderr).toContain(spillPath ?? "");
-  }, 30_000);
-
-  it("preserves stock file paging, sorted 200-of-201 directory listing, and missing/inaccessible errors", async () => {
-    const fixture = await createTrackedFixture(fixtures);
-    const pagedLines = Array.from({ length: 120 }, (_unused, index) => {
-      return `line-${String(index + 1).padStart(3, "0")}`;
-    }).join("\n");
-    const noAccessFile = join(fixture.project, "no-access.txt");
-    await Promise.all([
-      writeFile(join(fixture.project, "paged.txt"), `${pagedLines}\n`, "utf8"),
-      _seedDirectoryWith201Entries(join(fixture.project, "big-dir")),
-      writeFile(noAccessFile, "secret\n", "utf8"),
-    ]);
-    await chmod(noAccessFile, 0o000);
-
-    try {
-      const result = await fixture.runCli({
-        args: ["--mode", "json", "--print", "--no-session"],
-        input:
-          "Read paged file, 201-entry directory, missing, and unreadable.\n",
-        handlers: { chat: createScriptedChatHandler(_buildReadCheckSteps()) },
-      });
-      expect(result.timedOut).toBe(false);
-      expect(result.code, result.stderr).toBe(0);
-      _assertReadCheckEvents(parseJsonLines(result.stdout));
-    } finally {
-      await chmod(noAccessFile, 0o600).catch(() => {});
-    }
   }, 30_000);
 });

@@ -133,12 +133,14 @@ export type PrivateRunStorage = {
 
 /** Options for creating private run storage under `<birdHome>/guards/`. */
 export type CreateStorageOptions = {
+  workspace: Workspace;
   generateId?: () => string;
   maxAttempts?: number;
 };
 
 /** Options for opening an exclusive private blob file under `files/`. */
 export type OpenBlobOptions = {
+  filesDirectory: string;
   generateId?: () => string;
   maxAttempts?: number;
 };
@@ -146,7 +148,7 @@ export type OpenBlobOptions = {
 /** Options for atomically publishing a validated checkpoint manifest. */
 export type PublishManifestOptions = {
   runDirectory: string;
-  manifest: Readonly<CheckpointManifest>;
+  manifest: CheckpointManifest;
   generateId?: () => string;
 };
 
@@ -166,7 +168,7 @@ export type PlainOpenDirOptions = {
 /** Directory handle returning raw-byte or string `Dirent` entries. */
 export type PlainDirectoryHandle = {
   path: string;
-  read: () => Promise<{ name: Buffer | string } | null>;
+  read: () => Promise<{ name: Buffer | string } | undefined>;
   close: () => Promise<void>;
 };
 
@@ -181,7 +183,7 @@ export type PlainWalkIo = {
 
 /** Options for safely inspecting, hashing, and optionally copying one file. */
 export type InspectRegularFileOptions = {
-  workspace: Readonly<Workspace>;
+  workspace: Workspace;
   relativePath: string;
   remainingBytes: number;
   destinationHandle?: FileHandle;

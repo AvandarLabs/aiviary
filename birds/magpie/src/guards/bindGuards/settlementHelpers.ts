@@ -1,0 +1,217 @@
+import type {
+  ExtensionContext,
+  ToolExecutionUpdateEvent,
+  TurnEndEvent,
+} from "@earendil-works/pi-coding-agent";
+import type { Run } from "./bindGuards.types.ts";
+import {
+  findExhaustedBudget,
+  hasPendingContextMessages,
+  isContextAborted,
+  isSessionActiveAndUnblocked,
+  notifyHandBackSafely,
+  type GuardController,
+} from "./guardContextHelpers.ts";
+import { makeHandBackFromRun } from "./makeHandBackFromRun.ts";
+
+/** Reads `stopReason` safely from an arbitrary turn-end message object. */
+function _readMessageStopReason(message: unknown): unknown {
+  return typeof message === "object" &&
+    message !== null &&
+    "stopReason" in message
+    ? message.stopReason
+    : undefined;
+}
+
+/** Observes workspace progress after a tool-bearing turn if still active. */
+async function _observeToolBearingTurn(
+  options: Readonly<{ controller: GuardController; run: Run }>,
+): Promise<boolean> {
+  const { controller, run } = options;
+  const checkpoint = run.getCheckpoint();
+  if (checkpoint === undefined) {
+    run.recordToolTurnProgress("pre-capture");
+    return true;
+  }
+  const observation = await run.trackInFlight(checkpoint.observe());
+  if (
+    controller.isDisposed ||
+    !controller.options.session.isCurrent() ||
+    controller.activeRun !== run ||
+    run.isSettled()
+  ) {
+    return false;
+  }
+  run.recordToolTurnProgress(observation);
+  return true;
+}
+
+type CheckPostTurnBudgetsOptions = {
+  controller: GuardController;
+  run: Run;
+  event: TurnEndEvent;
+  ctx: ExtensionContext;
+  isToolBearingTurn: boolean;
+};
+
+/** Evaluates post-turn budgets when another turn or continuation is due. */
+function _checkPostTurnBudgets(
+  options: Readonly<CheckPostTurnBudgetsOptions>,
+): void {
+  const { controller, run, event, ctx, isToolBearingTurn } = options;
+  const isCancelled =
+    isContextAborted(ctx) ||
+    _readMessageStopReason(event.message) === "aborted";
+  if (
+    !isSessionActiveAndUnblocked(controller) ||
+    run.getStopReason() !== undefined ||
+    isCancelled
+  ) {
+    return;
+  }
+  const willContinue =
+    isToolBearingTurn ||
+    event.continue === true ||
+    hasPendingContextMessages(ctx);
+  if (!willContinue) {
+    return;
+  }
+  const exhausted = findExhaustedBudget({ run, checkTurnLimit: true });
+  if (exhausted !== undefined) {
+    run.stop(exhausted);
+  }
+}
+
+/**
+ * Observes post-batch workspace changes and checks post-batch budgets.
+ *
+ * Called by `bindGuards` on `turn_end`.
+ */
+export async function onTurnEndHook(
+  options: Readonly<{
+    controller: GuardController;
+    event: TurnEndEvent;
+    ctx: ExtensionContext;
+  }>,
+): Promise<void> {
+  const { controller, event, ctx } = options;
+  const run = controller.activeRun;
+  if (
+    controller.isDisposed ||
+    !controller.options.session.isCurrent() ||
+    run === undefined ||
+    run.isSettled()
+  ) {
+    return;
+  }
+  run.setContext(ctx);
+  const isToolBearingTurn =
+    Array.isArray(event.toolResults) && event.toolResults.length > 0;
+  if (isToolBearingTurn) {
+    const remainedCurrent = await _observeToolBearingTurn({ controller, run });
+    if (!remainedCurrent) {
+      return;
+    }
+  }
+  _checkPostTurnBudgets({
+    controller,
+    run,
+    event,
+    ctx,
+    isToolBearingTurn,
+  });
+}
+
+/**
+ * Forwards live bash execution updates, including after guard aborts.
+ *
+ * Called by `bindGuards` on `tool_execution_update`.
+ */
+export function onToolExecutionUpdateHook(
+  options: Readonly<{
+    controller: GuardController;
+    event: ToolExecutionUpdateEvent;
+  }>,
+): void {
+  const { controller, event } = options;
+  const run = controller.activeRun;
+  if (
+    controller.isDisposed ||
+    !controller.options.session.isCurrent() ||
+    run === undefined ||
+    run.isSettled()
+  ) {
+    return;
+  }
+  run.shell.update(event);
+}
+
+/** Reports one sanitized hand-back for a stopped run if still current. */
+async function _reportSettledGuardStop(
+  options: Readonly<{
+    controller: GuardController;
+    run: Run;
+    ctx: ExtensionContext;
+    mode: ExtensionContext["mode"] | undefined;
+  }>,
+): Promise<void> {
+  const { controller, run, ctx, mode } = options;
+  const report = await makeHandBackFromRun(run);
+  if (
+    controller.isDisposed ||
+    !controller.options.session.isCurrent() ||
+    controller.options.session.getFailure() !== undefined
+  ) {
+    return;
+  }
+  controller.reportError({
+    command: "magpie",
+    message: report.message,
+    fix: report.fix,
+  });
+  notifyHandBackSafely({
+    ctx,
+    mode,
+    text: `${report.message} ${report.fix}`,
+  });
+  if (mode === "print" || mode === "json") {
+    controller.options.onOneShotFailure?.();
+  }
+}
+
+/**
+ * Freezes a settled run, awaits delta, and reports once if stopped.
+ *
+ * Called by `bindGuards` on `agent_settled`.
+ */
+export async function onAgentSettledHook(
+  options: Readonly<{ controller: GuardController; ctx: ExtensionContext }>,
+): Promise<void> {
+  const { controller, ctx } = options;
+  if (controller.isDisposed || !controller.options.session.isCurrent()) {
+    return;
+  }
+  const run = controller.activeRun;
+  if (run === undefined || run.isSettled()) {
+    return;
+  }
+  controller.activeRun = undefined;
+  run.setContext(ctx);
+  run.clearTimer();
+  await run.waitForInFlight();
+  const mode = run.getMode();
+  const snapshot = run.freeze();
+  try {
+    if (
+      controller.isDisposed ||
+      !controller.options.session.isCurrent() ||
+      controller.options.session.getFailure() !== undefined ||
+      snapshot.stopReason === undefined
+    ) {
+      return;
+    }
+    await _reportSettledGuardStop({ controller, run, ctx, mode });
+  } finally {
+    run.dispose();
+  }
+}

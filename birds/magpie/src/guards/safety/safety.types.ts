@@ -62,7 +62,7 @@ export type ResolvedTargetSnapshot = {
   isLexicallyWithinWorkspace: boolean;
 };
 
-/** Result of component-aware path resolution against a `Workspace`. */
+/** Result of component-aware path lookup against a `Workspace`. */
 export type ResolvePathResult =
   | {
       ok: true;
@@ -128,7 +128,7 @@ export type ShellAction = {
   reason?: string;
 };
 
-/** Alias for `ShellAction` used by plan interfaces and callers. */
+/** Alias for `ShellAction` representing one extracted shell action. */
 export type Action = ShellAction;
 
 /** Canonical file target metadata returned for admitted write or edit calls. */
@@ -151,9 +151,10 @@ export type Admission =
 
 /** Options for authorizing a model-issued tool call before execution. */
 export type AuthorizeOptions = {
-  workspace: Readonly<Workspace>;
+  workspace: Workspace;
   event: ToolCallEvent;
   ctx: ExtensionContext;
   remainingMs: () => number;
   isCurrent: () => boolean;
+  gitEnv?: Record<string, string>;
 };
