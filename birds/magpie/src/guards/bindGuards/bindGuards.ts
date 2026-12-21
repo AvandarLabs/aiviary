@@ -92,14 +92,17 @@ function _onRunStartHook(
     return;
   }
   if (controller.activeRun?.isSettling()) {
+    controller.activeRun.evidence.ledger?.invalidatePublication();
     controller.activeRun.abortEvidence();
   }
   controller.settlingRuns.forEach((settlingRun) => {
+    settlingRun.evidence.ledger?.invalidatePublication();
     settlingRun.abortEvidence();
   });
   const run = createRun({
     ctx,
     now: controller.options.now,
+    wallClock: controller.wallClock,
     pi: controller.options.pi,
     createShellFn: controller.options.createShellFn ?? createShell,
   });
@@ -125,6 +128,7 @@ function _onTurnStartHook(
   run.repetition.startMessage();
   run.resetAssistantMessageMatch();
   invalidateCompletionForTurnStart(run.evidence.completion);
+  run.evidence.preSettleCheck = undefined;
   if (run.getStopReason() !== undefined || isContextAborted(ctx)) {
     return;
   }

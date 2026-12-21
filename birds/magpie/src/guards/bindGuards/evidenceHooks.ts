@@ -11,37 +11,42 @@ import {
   type Selection,
 } from "../evidence/declarations.ts";
 import type { EvidenceRun, Ledger } from "../evidence/ledger.ts";
-import type { CheckPhase, CheckResult } from "../evidence/records.ts";
+import {
+  isKnownTreeDigest,
+  type CheckPhase,
+  type CheckResult,
+} from "../evidence/records.ts";
 import type { Pass, PassOptions } from "../evidence/runChecks.ts";
 import type { Workspace } from "../safety/safety.types.ts";
 import type { LoadedChecksBinding, Run, Verdict } from "./bindGuards.types.ts";
+import { abortContextSafely } from "./createRun/runTimerHelpers.ts";
 import {
-  abortContextSafely,
-  readContextCwd,
-} from "./createRun/runTimerHelpers.ts";
+  ALIEN_CWD_REASON,
+  checkLiveRunGate,
+  isRunLiveForEvidence,
+  isRunOwned,
+  isRunOwnedActive,
+  stopIfWallExpired,
+  verifyLiveRunCwd,
+} from "./evidenceEligibilityHelpers.ts";
 import {
   isCheckReportSuppressed,
   settleDeclaredChecksRun,
 } from "./evidenceSettleHelpers.ts";
 import {
-  isContextAborted,
+  hasPendingContextMessages,
   isSessionActiveAndUnblocked,
   type GuardController,
 } from "./guardContextHelpers.ts";
 
 const _INVALID_LOAD_FIX = `Pass a JSON array of 1 to 8 checks, for example: ${MAGPIE_CHECKS_FIX_EXAMPLE}`;
-const _ALIEN_CWD_REASON =
-  "Refused declared checks after switching away from the launch working directory.";
 
 type DeclaredSelection = Extract<Selection, { kind: "declared" }>;
-
-type CwdCheckResult =
-  | { ok: true; canonicalCwd: string }
-  | { ok: false; reason: string };
 
 type BuildPassOptionsInput = {
   controller: GuardController;
   run: Run;
+  binding: Readonly<LoadedChecksBinding>;
   evidenceRun: EvidenceRun;
   ledger: Ledger;
   phase: CheckPhase;
@@ -64,6 +69,13 @@ type AbortBaselineFailureOptions = {
   results: readonly CheckResult[];
 };
 
+type BaselineGateOptions = {
+  controller: GuardController;
+  run: Run;
+  binding: Readonly<LoadedChecksBinding>;
+  expectedWorkspaceCwd?: string;
+};
+
 type DeclaredBaselineStepOptions = {
   controller: GuardController;
   run: Run;
@@ -78,13 +90,44 @@ type OpenLedgerBaselineOptions = {
   evidenceRun: EvidenceRun;
 };
 
-type CheckCompletionCwdOptions = {
+type CaptureBaselineCheckpointOptions = {
   controller: GuardController;
   run: Run;
-  ctx: ExtensionContext;
-  attempt: number;
+  binding: Readonly<LoadedChecksBinding>;
+  workspace: Workspace;
+};
+
+type ApplyBaselinePassResultOptions = {
+  controller: GuardController;
+  run: Run;
   binding: Readonly<LoadedChecksBinding>;
   evidenceRun: EvidenceRun;
+  pass: Pass;
+};
+
+type BlockedCompletionPassOptions = {
+  attempt: number;
+  failureKind: "denied" | "aborted" | "timeout" | "execution-error";
+  reason: string;
+  results?: readonly CheckResult[];
+};
+
+type CheckCompletionGateOptions = {
+  controller: GuardController;
+  run: Run;
+  binding: Readonly<LoadedChecksBinding>;
+  evidenceRun: EvidenceRun;
+  ctx: ExtensionContext;
+  attempt: number;
+  phaseLabel: "before" | "during";
+  results?: readonly CheckResult[];
+};
+
+type RecordPreSettleFailureOptions = {
+  run: Run;
+  target: Readonly<PreSettleVerifyTarget>;
+  reason: string;
+  observedDigest: string;
 };
 
 type RunCompletionPassOptions = {
@@ -92,6 +135,23 @@ type RunCompletionPassOptions = {
   run: Run;
   ctx: ExtensionContext;
   attempt: number;
+};
+
+type PreSettleVerifyTarget = {
+  kind: "verified" | "failed";
+  attempt: number;
+  expectedDigest: string;
+};
+
+type PreSettleVerifyOptions = {
+  controller: GuardController;
+  run: Run;
+  ctx: ExtensionContext;
+  binding: Readonly<LoadedChecksBinding>;
+  selection: DeclaredSelection;
+  evidenceRun: EvidenceRun;
+  ledger: Ledger;
+  target: Readonly<PreSettleVerifyTarget>;
 };
 
 type SettleNonDeclaredOptions = {
@@ -251,21 +311,6 @@ export function ensureChecksLoaded(
   return controller.checksLoadPromise;
 }
 
-/** Checks whether `run` is still owned by `controller` and active. */
-function _isRunOwnedForEvidence(
-  options: Readonly<{ controller: GuardController; run: Run }>,
-): boolean {
-  const { controller, run } = options;
-  return (
-    !controller.isDisposed &&
-    controller.options.session.isCurrent() &&
-    controller.activeRun === run &&
-    !run.isSettled() &&
-    !run.isSettling() &&
-    !run.isDisposed()
-  );
-}
-
 /** Combines session, run-owned, and optional context abort signals. */
 function _buildCheckSignal(
   options: Readonly<{
@@ -288,51 +333,12 @@ function _buildCheckSignal(
   return AbortSignal.any(signals);
 }
 
-/** Compares real current `ctx.cwd` against canonical `launchCwd`. */
-async function _verifyCurrentCwdMatchesLaunch(
-  options: Readonly<{
-    controller: GuardController;
-    ctx: ExtensionContext | undefined;
-    binding: Readonly<LoadedChecksBinding>;
-  }>,
-): Promise<CwdCheckResult> {
-  const { controller, ctx, binding } = options;
-  if (
-    binding.launchCwdError !== undefined ||
-    binding.canonicalLaunchCwd === undefined
-  ) {
-    return {
-      ok: false,
-      reason:
-        binding.launchCwdError ??
-        "Launch working directory could not be verified.",
-    };
-  }
-  const rawCwd = readContextCwd(ctx);
-  if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
-    return {
-      ok: false,
-      reason: "Current working directory is unavailable for declared checks.",
-    };
-  }
-  try {
-    const canonicalCwd = await controller.resolveRealCwdFn(rawCwd);
-    return canonicalCwd === binding.canonicalLaunchCwd
-      ? { ok: true, canonicalCwd }
-      : { ok: false, reason: _ALIEN_CWD_REASON };
-  } catch {
-    return {
-      ok: false,
-      reason: "Current working directory could not be verified for checks.",
-    };
-  }
-}
-
-/** Builds shared `PassOptions` for baseline and completion check runs. */
+/** Builds shared `PassOptions` with consolidated live cwd and liveness. */
 function _buildPassOptions(
   options: Readonly<BuildPassOptionsInput>,
 ): PassOptions {
-  const { controller, run, evidenceRun, ledger, phase, attempt, ctx } = options;
+  const { controller, run, binding, evidenceRun, ledger, phase, attempt, ctx } =
+    options;
   return {
     run: evidenceRun,
     ledger,
@@ -345,13 +351,27 @@ function _buildPassOptions(
       return run.remainingMs();
     },
     isCurrent: () => {
-      return _isRunOwnedForEvidence({ controller, run });
+      return isRunOwnedActive({ controller, run });
     },
     isHealthy: () => {
       return isSessionActiveAndUnblocked(controller);
     },
     isStopped: () => {
       return run.getStopReason() !== undefined;
+    },
+    verifyCwd: async () => {
+      const cwdCheck = await verifyLiveRunCwd({
+        controller,
+        run,
+        binding,
+        expectedWorkspaceCwd: evidenceRun.workspace.cwd,
+      });
+      if (!cwdCheck.ok && isRunOwnedActive({ controller, run })) {
+        run.evidence.cwdDriftFailure = cwdCheck.reason;
+      }
+      return cwdCheck.ok
+        ? { ok: true }
+        : { ok: false, reason: cwdCheck.reason };
     },
     createBashTool: controller.options.createBashToolFn,
     now: controller.options.now,
@@ -364,7 +384,7 @@ function _abortRunForStartupFailure(
   options: Readonly<AbortStartupFailureOptions>,
 ): void {
   const { controller, run, reason, fix, isInvalidDeclaration } = options;
-  if (!_isRunOwnedForEvidence({ controller, run })) {
+  if (!isRunOwnedActive({ controller, run })) {
     return;
   }
   run.evidence.startupFailure = { reason, fix, isInvalidDeclaration };
@@ -376,75 +396,41 @@ function _abortRunForBaselineFailure(
   options: Readonly<AbortBaselineFailureOptions>,
 ): void {
   const { controller, run, reason, results } = options;
-  if (!_isRunOwnedForEvidence({ controller, run })) {
+  if (!isRunOwnedActive({ controller, run })) {
     return;
   }
   run.evidence.baselineFailure = { reason, results: [...results] };
-  if (
-    run.remainingMs() <= 0 &&
-    run.getStopReason() === undefined &&
-    !isContextAborted(run.getContext()) &&
-    isSessionActiveAndUnblocked(controller)
-  ) {
-    run.stop("wall-time");
+  if (stopIfWallExpired({ controller, run })) {
     return;
   }
   abortContextSafely(run.getContext());
 }
 
-/** Synchronously checks baseline liveness, abort state, and wall budget. */
-function _isBaselineRunEligible(
-  options: Readonly<{ controller: GuardController; run: Run }>,
-): boolean {
-  const { controller, run } = options;
-  if (
-    !_isRunOwnedForEvidence({ controller, run }) ||
-    !isSessionActiveAndUnblocked(controller) ||
-    run.getStopReason() !== undefined ||
-    isContextAborted(run.getContext())
-  ) {
-    return false;
-  }
-  if (run.remainingMs() <= 0) {
-    run.stop("wall-time");
-    return false;
-  }
-  return true;
-}
-
-type BaselineGateOptions = {
-  controller: GuardController;
-  run: Run;
-  binding: Readonly<LoadedChecksBinding>;
-};
-
-/** Rechecks liveness, budget, and real `ctx.cwd` vs canonical `launchCwd`. */
+/** Rechecks ownership, liveness, budget, and live canonical `ctx.cwd`. */
 async function _recheckBaselineGate(
   options: Readonly<BaselineGateOptions>,
 ): Promise<boolean> {
-  const { controller, run, binding } = options;
-  if (!_isBaselineRunEligible({ controller, run })) {
-    return false;
-  }
-  const cwdCheck = await _verifyCurrentCwdMatchesLaunch({
+  const { controller, run, binding, expectedWorkspaceCwd } = options;
+  const gate = await checkLiveRunGate({
     controller,
-    ctx: run.getContext(),
+    run,
     binding,
+    expectedWorkspaceCwd,
+    stopOnWallExpiry: true,
   });
-  if (!_isBaselineRunEligible({ controller, run })) {
-    return false;
+  if (gate.ok) {
+    return true;
   }
-  if (!cwdCheck.ok) {
-    run.evidence.cwdDriftFailure = cwdCheck.reason;
+  if (gate.kind === "cwd-drift") {
+    run.evidence.cwdDriftFailure = gate.reason;
     _abortRunForStartupFailure({
       controller,
       run,
-      reason: cwdCheck.reason,
+      reason: gate.reason,
       isInvalidDeclaration: false,
     });
-    return false;
   }
-  return true;
+  return false;
 }
 
 /** Resolves and verifies the run workspace against canonical `launchCwd`. */
@@ -466,7 +452,7 @@ async function _ensureBaselineWorkspace(
     packageDir,
     createWorkspaceFn: controller.toolContext.createWorkspaceFn,
   });
-  if (!_isBaselineRunEligible({ controller, run })) {
+  if (!isRunLiveForEvidence({ controller, run, stopOnWallExpiry: true })) {
     return undefined;
   }
   if (!workspaceResult.ok) {
@@ -479,16 +465,46 @@ async function _ensureBaselineWorkspace(
     return undefined;
   }
   if (workspaceResult.workspace.cwd !== binding.canonicalLaunchCwd) {
-    run.evidence.cwdDriftFailure = _ALIEN_CWD_REASON;
+    run.evidence.cwdDriftFailure = ALIEN_CWD_REASON;
     _abortRunForStartupFailure({
       controller,
       run,
-      reason: _ALIEN_CWD_REASON,
+      reason: ALIEN_CWD_REASON,
       isInvalidDeclaration: false,
     });
     return undefined;
   }
   return workspaceResult.workspace;
+}
+
+/** Captures the baseline checkpoint and verifies live cwd around it. */
+async function _captureBaselineCheckpoint(
+  options: Readonly<CaptureBaselineCheckpointOptions>,
+): Promise<EvidenceRun["checkpoint"] | undefined> {
+  const { controller, run, binding, workspace } = options;
+  const checkpointResult = await run.ensureCheckpoint({
+    workspace,
+    captureFn: controller.toolContext.captureFn,
+  });
+  if (!isRunLiveForEvidence({ controller, run, stopOnWallExpiry: true })) {
+    return undefined;
+  }
+  if (!checkpointResult.ok) {
+    _abortRunForBaselineFailure({
+      controller,
+      run,
+      reason: checkpointResult.reason,
+      results: [],
+    });
+    return undefined;
+  }
+  const gateOk = await _recheckBaselineGate({
+    controller,
+    run,
+    binding,
+    expectedWorkspaceCwd: workspace.cwd,
+  });
+  return gateOk ? checkpointResult.checkpoint : undefined;
 }
 
 /** Captures the shared baseline checkpoint and builds `EvidenceRun`. */
@@ -503,35 +519,29 @@ async function _prepareBaselineEvidenceRun(
   });
   if (
     workspace === undefined ||
-    !(await _recheckBaselineGate({ controller, run, binding }))
+    !(await _recheckBaselineGate({
+      controller,
+      run,
+      binding,
+      expectedWorkspaceCwd: workspace.cwd,
+    }))
   ) {
     return undefined;
   }
-  const checkpointResult = await run.ensureCheckpoint({
+  const checkpoint = await _captureBaselineCheckpoint({
+    controller,
+    run,
+    binding,
     workspace,
-    captureFn: controller.toolContext.captureFn,
   });
-  if (!_isBaselineRunEligible({ controller, run })) {
-    return undefined;
-  }
-  if (!checkpointResult.ok) {
-    _abortRunForBaselineFailure({
-      controller,
-      run,
-      reason: checkpointResult.reason,
-      results: [],
-    });
-    return undefined;
-  }
-  if (!(await _recheckBaselineGate({ controller, run, binding }))) {
-    return undefined;
-  }
-  return {
-    selection,
-    workspace,
-    checkpoint: checkpointResult.checkpoint,
-    startedAt: controller.wallClock().toISOString(),
-  };
+  return checkpoint === undefined
+    ? undefined
+    : {
+        selection,
+        workspace,
+        checkpoint,
+        startedAt: run.getStartedAt(),
+      };
 }
 
 /** Opens the private run ledger and closes it immediately if run died. */
@@ -557,26 +567,36 @@ async function _openRunLedger(
   }
   run.evidence.ledger = ledger;
   if (
-    !_isRunOwnedForEvidence({ controller, run }) ||
+    !isRunOwnedActive({ controller, run }) ||
     !isSessionActiveAndUnblocked(controller)
   ) {
     await run.closeLedgerOnce();
     return undefined;
   }
   run.evidence.evidenceRun = evidenceRun;
-  return _isBaselineRunEligible({ controller, run }) ? ledger : undefined;
+  return isRunLiveForEvidence({ controller, run, stopOnWallExpiry: true })
+    ? ledger
+    : undefined;
 }
 
-/** Applies the completed or incomplete result of baseline attempt 0. */
-function _applyBaselinePassResult(
-  options: Readonly<{ controller: GuardController; run: Run; pass: Pass }>,
-): void {
-  const { controller, run, pass } = options;
-  if (!_isRunOwnedForEvidence({ controller, run })) {
+/** Validates live gate before accepting baseline or recording its failure. */
+async function _applyBaselinePassResult(
+  options: Readonly<ApplyBaselinePassResultOptions>,
+): Promise<void> {
+  const { controller, run, binding, evidenceRun, pass } = options;
+  if (!isRunOwnedActive({ controller, run })) {
     return;
   }
   if (pass.complete) {
-    run.evidence.completion.baselineComplete = true;
+    const gatePassed = await _recheckBaselineGate({
+      controller,
+      run,
+      binding,
+      expectedWorkspaceCwd: evidenceRun.workspace.cwd,
+    });
+    if (gatePassed) {
+      run.evidence.completion.baselineComplete = true;
+    }
     return;
   }
   _abortRunForBaselineFailure({
@@ -595,7 +615,12 @@ async function _openLedgerAndRunBaseline(
   const ledger = await _openRunLedger({ controller, run, evidenceRun });
   if (
     ledger === undefined ||
-    !(await _recheckBaselineGate({ controller, run, binding }))
+    !(await _recheckBaselineGate({
+      controller,
+      run,
+      binding,
+      expectedWorkspaceCwd: evidenceRun.workspace.cwd,
+    }))
   ) {
     return;
   }
@@ -613,6 +638,7 @@ async function _openLedgerAndRunBaseline(
     _buildPassOptions({
       controller,
       run,
+      binding,
       evidenceRun,
       ledger,
       phase: "baseline",
@@ -620,26 +646,13 @@ async function _openLedgerAndRunBaseline(
       ctx,
     }),
   );
-  _applyBaselinePassResult({ controller, run, pass });
-}
-
-/** Verifies cwd and runs workspace, checkpoint, ledger, and baseline pass. */
-async function _runDeclaredBaseline(
-  options: Readonly<DeclaredBaselineStepOptions>,
-): Promise<void> {
-  const { controller, run, binding, selection } = options;
-  if (!(await _recheckBaselineGate({ controller, run, binding }))) {
-    return;
-  }
-  const evidenceRun = await _prepareBaselineEvidenceRun({
+  await _applyBaselinePassResult({
     controller,
     run,
     binding,
-    selection,
+    evidenceRun,
+    pass,
   });
-  if (evidenceRun !== undefined) {
-    await _openLedgerAndRunBaseline({ controller, run, binding, evidenceRun });
-  }
 }
 
 /** Runs the one-time startup validation and baseline pass for `run`. */
@@ -649,7 +662,7 @@ async function _runStartupBaseline(
   const { controller, run } = options;
   const binding = await ensureChecksLoaded(controller);
   if (
-    !_isRunOwnedForEvidence({ controller, run }) ||
+    !isRunOwnedActive({ controller, run }) ||
     !isSessionActiveAndUnblocked(controller)
   ) {
     return;
@@ -669,27 +682,33 @@ async function _runStartupBaseline(
     });
     return;
   }
-  await _runDeclaredBaseline({
+  if (!(await _recheckBaselineGate({ controller, run, binding }))) {
+    return;
+  }
+  const evidenceRun = await _prepareBaselineEvidenceRun({
     controller,
     run,
     binding,
     selection: binding.selection,
   });
+  if (evidenceRun !== undefined) {
+    await _openLedgerAndRunBaseline({ controller, run, binding, evidenceRun });
+  }
 }
 
-/** Rechecks cwd and prior startup/baseline failures on subsequent starts. */
-async function _recheckSubsequentStart(
-  options: Readonly<{ controller: GuardController; run: Run }>,
+/** Rechecks prior failures and live cwd before handing control back to pi. */
+async function _recheckStartAfterBaseline(
+  options: Readonly<{
+    controller: GuardController;
+    run: Run;
+    isInitialStart: boolean;
+  }>,
 ): Promise<void> {
-  const { controller, run } = options;
+  const { controller, run, isInitialStart } = options;
   if (
-    !_isRunOwnedForEvidence({ controller, run }) ||
+    !isRunOwnedActive({ controller, run }) ||
     !isSessionActiveAndUnblocked(controller)
   ) {
-    return;
-  }
-  if (!run.evidence.hasObservedFirstStart) {
-    run.evidence.hasObservedFirstStart = true;
     return;
   }
   if (
@@ -697,33 +716,34 @@ async function _recheckSubsequentStart(
     run.evidence.baselineFailure !== undefined ||
     run.evidence.cwdDriftFailure !== undefined
   ) {
-    abortContextSafely(run.getContext());
+    if (!isInitialStart) {
+      abortContextSafely(run.getContext());
+    }
     return;
   }
   const binding = controller.checksBinding;
   if (binding === undefined || binding.selection.kind !== "declared") {
     return;
   }
-  const cwdCheck = await _verifyCurrentCwdMatchesLaunch({
+  const gate = await checkLiveRunGate({
     controller,
-    ctx: run.getContext(),
+    run,
     binding,
+    expectedWorkspaceCwd: run.evidence.evidenceRun?.workspace.cwd,
+    stopOnWallExpiry: true,
   });
-  if (!_isRunOwnedForEvidence({ controller, run }) || cwdCheck.ok) {
+  if (gate.ok || gate.kind !== "cwd-drift") {
     return;
   }
-  run.evidence.cwdDriftFailure = cwdCheck.reason;
+  run.evidence.cwdDriftFailure = gate.reason;
+  run.evidence.completion.baselineComplete = false;
   run.evidence.completion.candidate = undefined;
   abortContextSafely(run.getContext());
 }
 
 /** Builds an incomplete completion pass without executing checks. */
 function _makeBlockedCompletionPass(
-  options: Readonly<{
-    attempt: number;
-    failureKind: "denied" | "execution-error";
-    reason: string;
-  }>,
+  options: Readonly<BlockedCompletionPassOptions>,
 ): Pass {
   return {
     complete: false,
@@ -731,33 +751,48 @@ function _makeBlockedCompletionPass(
     attempt: options.attempt,
     failureKind: options.failureKind,
     reason: options.reason,
-    results: [],
+    results: [...(options.results ?? [])],
   };
 }
 
-/** Verifies launch cwd and workspace match before a completion attempt. */
-async function _checkCompletionCwdOrBlock(
-  options: Readonly<CheckCompletionCwdOptions>,
+/** Evaluates live gate around completion `runChecks`, blocking on failure. */
+async function _checkCompletionGateOrBlock(
+  options: Readonly<CheckCompletionGateOptions>,
 ): Promise<Pass | undefined> {
-  const { controller, run, ctx, attempt, binding, evidenceRun } = options;
-  const cwdCheck = await _verifyCurrentCwdMatchesLaunch({
+  const { controller, run, binding, evidenceRun, ctx, attempt } = options;
+  const gate = await checkLiveRunGate({
     controller,
-    ctx,
+    run,
     binding,
+    expectedWorkspaceCwd: evidenceRun.workspace.cwd,
+    ctx,
+    stopOnWallExpiry: true,
   });
-  if (cwdCheck.ok && evidenceRun.workspace.cwd === binding.canonicalLaunchCwd) {
+  if (gate.ok) {
     return undefined;
   }
-  const reason = cwdCheck.ok ? _ALIEN_CWD_REASON : cwdCheck.reason;
-  run.evidence.cwdDriftFailure = reason;
-  return _makeBlockedCompletionPass({ attempt, failureKind: "denied", reason });
+  if (gate.kind === "cwd-drift") {
+    run.evidence.cwdDriftFailure = gate.reason;
+    return _makeBlockedCompletionPass({
+      attempt,
+      failureKind: "denied",
+      reason: gate.reason,
+      results: options.results,
+    });
+  }
+  return _makeBlockedCompletionPass({
+    attempt,
+    failureKind: run.remainingMs() <= 0 ? "timeout" : "aborted",
+    reason: `Run became ineligible ${options.phaseLabel} completion checks.`,
+    results: options.results,
+  });
 }
 
-/** Runs one completion pass for `attempt` after re-verifying launch cwd. */
+/** Runs one completion pass for `attempt` with pre- and post-wait cwd gates. */
 async function _runCompletionCheckPass(
   options: Readonly<RunCompletionPassOptions>,
 ): Promise<Pass> {
-  const { controller, run, attempt } = options;
+  const { controller, run, ctx, attempt } = options;
   const binding = controller.checksBinding;
   const { evidenceRun, ledger } = run.evidence;
   if (
@@ -771,26 +806,206 @@ async function _runCompletionCheckPass(
       reason: "Declared check evidence state is unavailable.",
     });
   }
-  const cwdBlock = await _checkCompletionCwdOrBlock({
-    ...options,
-    binding,
-    evidenceRun,
+  const shared = { controller, run, binding, evidenceRun, ctx, attempt };
+  const preBlock = await _checkCompletionGateOrBlock({
+    ...shared,
+    phaseLabel: "before",
   });
-  if (cwdBlock !== undefined) {
-    return cwdBlock;
+  if (preBlock !== undefined) {
+    return preBlock;
   }
   const pass = await controller.runChecksFn(
-    _buildPassOptions({
-      ...options,
-      evidenceRun,
-      ledger,
-      phase: "completion",
-    }),
+    _buildPassOptions({ ...shared, ledger, phase: "completion" }),
   );
   if (pass.results.length > 0) {
     run.evidence.lastRecordedCompletionAttempt = attempt;
   }
-  return pass;
+  if (!pass.complete) {
+    return pass;
+  }
+  return (
+    (await _checkCompletionGateOrBlock({
+      ...shared,
+      phaseLabel: "during",
+      results: pass.results,
+    })) ?? pass
+  );
+}
+
+/** Extracts the provisional green or exhausted-red target after completion. */
+function _getPreSettleVerifyTarget(
+  run: Run,
+): PreSettleVerifyTarget | undefined {
+  const { candidate, terminalFailure } = run.evidence.completion;
+  if (candidate !== undefined) {
+    return {
+      kind: "verified",
+      attempt: candidate.attempt,
+      expectedDigest: candidate.digest,
+    };
+  }
+  if (terminalFailure?.kind === "failed") {
+    return {
+      kind: "failed",
+      attempt: terminalFailure.attempt,
+      expectedDigest: terminalFailure.digest,
+    };
+  }
+  return undefined;
+}
+
+/** Discards provisional boundary state if new work queued mid-verification. */
+function _discardIfPendingWorkQueued(
+  options: Readonly<{ run: Run; ctx: ExtensionContext }>,
+): boolean {
+  if (!hasPendingContextMessages(options.ctx)) {
+    return false;
+  }
+  options.run.evidence.completion.candidate = undefined;
+  options.run.evidence.completion.terminalFailure = undefined;
+  options.run.evidence.preSettleCheck = undefined;
+  return true;
+}
+
+/** Records a failed `preSettleCheck` outcome for `target`. */
+function _recordPreSettleFailure(
+  options: Readonly<RecordPreSettleFailureOptions>,
+): void {
+  options.run.evidence.preSettleCheck = {
+    ok: false,
+    kind: options.target.kind,
+    attempt: options.target.attempt,
+    reason: options.reason,
+    observedDigest: options.observedDigest,
+  };
+}
+
+/** Verifies live run gate during `agent_before_settle`, recording cwd drift. */
+async function _verifyPreSettleGate(
+  options: Readonly<PreSettleVerifyOptions>,
+): Promise<boolean> {
+  const { controller, run, ctx, binding, evidenceRun, target } = options;
+  const gate = await checkLiveRunGate({
+    controller,
+    run,
+    binding,
+    expectedWorkspaceCwd: evidenceRun.workspace.cwd,
+    ctx,
+    stopOnWallExpiry: true,
+  });
+  if (_discardIfPendingWorkQueued({ run, ctx })) {
+    return false;
+  }
+  if (gate.ok) {
+    return true;
+  }
+  if (gate.kind === "cwd-drift") {
+    run.evidence.cwdDriftFailure = gate.reason;
+    _recordPreSettleFailure({
+      run,
+      target,
+      reason: gate.reason,
+      observedDigest: "unknown",
+    });
+  }
+  return false;
+}
+
+/** Performs one safe read-only tree scan for pre-settlement verification. */
+async function _scanPreSettleDigest(
+  options: Readonly<{
+    evidenceRun: EvidenceRun;
+    selection: DeclaredSelection;
+  }>,
+): Promise<string | undefined> {
+  try {
+    const rawDigest = await options.evidenceRun.checkpoint.tree.scan(
+      options.selection.declarationDigest,
+    );
+    return isKnownTreeDigest(rawDigest) ? rawDigest : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Validates accumulated ledger integrity before the pre-settlement scan. */
+async function _verifyPendingLedgerPreSettle(
+  options: Readonly<PreSettleVerifyOptions>,
+): Promise<boolean> {
+  const { controller, run, ctx, ledger, target } = options;
+  try {
+    await ledger.verifyPending();
+    return (
+      isRunLiveForEvidence({ controller, run, ctx, stopOnWallExpiry: true }) &&
+      !_discardIfPendingWorkQueued({ run, ctx })
+    );
+  } catch {
+    if (
+      isRunOwnedActive({ controller, run }) &&
+      !_discardIfPendingWorkQueued({ run, ctx })
+    ) {
+      _recordPreSettleFailure({
+        run,
+        target,
+        reason: "Accumulated check evidence failed integrity validation.",
+        observedDigest: "unknown",
+      });
+    }
+    return false;
+  }
+}
+
+/** Records the classified pre-settlement tree scan outcome on `run`. */
+function _applyPreSettleScanResult(
+  options: Readonly<{
+    run: Run;
+    target: Readonly<PreSettleVerifyTarget>;
+    scannedDigest: string | undefined;
+  }>,
+): void {
+  const { run, target, scannedDigest } = options;
+  if (scannedDigest === undefined) {
+    _recordPreSettleFailure({
+      run,
+      target,
+      reason: "Final workspace tree scan failed at settlement.",
+      observedDigest: "unknown",
+    });
+    return;
+  }
+  if (scannedDigest !== target.expectedDigest) {
+    _recordPreSettleFailure({
+      run,
+      target,
+      reason: "Workspace files changed after completion checks ran.",
+      observedDigest: scannedDigest,
+    });
+    return;
+  }
+  run.evidence.preSettleCheck = {
+    ok: true,
+    kind: target.kind,
+    attempt: target.attempt,
+    digest: scannedDigest,
+  };
+}
+
+/** Runs accumulated ledger validation and final tree scan before settlement. */
+async function _runPreSettleVerification(
+  options: Readonly<PreSettleVerifyOptions>,
+): Promise<void> {
+  const { run, selection, evidenceRun, target } = options;
+  if (!(await _verifyPreSettleGate(options))) {
+    return;
+  }
+  if (!(await _verifyPendingLedgerPreSettle(options))) {
+    return;
+  }
+  const scannedDigest = await _scanPreSettleDigest({ evidenceRun, selection });
+  if (!(await _verifyPreSettleGate(options))) {
+    return;
+  }
+  _applyPreSettleScanResult({ run, target, scannedDigest });
 }
 
 /** Returns true when `run` is ready to evaluate completion checks. */
@@ -800,7 +1015,7 @@ function _isReadyForBeforeSettle(
   const { controller, run } = options;
   return (
     isSessionActiveAndUnblocked(controller) &&
-    _isRunOwnedForEvidence({ controller, run }) &&
+    isRunOwnedActive({ controller, run }) &&
     run.evidence.selection?.kind === "declared" &&
     run.evidence.startupFailure === undefined &&
     run.evidence.baselineFailure === undefined &&
@@ -815,6 +1030,7 @@ function _settleNonDeclaredSelection(
 ): Verdict | undefined {
   const { controller, run, event, selection } = options;
   if (selection.kind === "omitted") {
+    stopIfWallExpired({ controller, run, eventAborted: event.aborted });
     const snapshot = run.freeze();
     return isCheckReportSuppressed({ controller, run, event, snapshot })
       ? { kind: "suppressed" }
@@ -826,6 +1042,7 @@ function _settleNonDeclaredSelection(
   ) {
     return undefined;
   }
+  stopIfWallExpired({ controller, run, eventAborted: event.aborted });
   const snapshot = run.freeze();
   if (isCheckReportSuppressed({ controller, run, event, snapshot })) {
     return { kind: "suppressed" };
@@ -878,21 +1095,24 @@ export async function startChecks(controller: GuardController): Promise<void> {
       return;
     }
     const run = controller.activeRun;
-    if (run === undefined || !_isRunOwnedForEvidence({ controller, run })) {
+    if (run === undefined || !isRunOwnedActive({ controller, run })) {
       return;
     }
-    if (run.evidence.baselinePromise === undefined) {
+    const isInitialStart = run.evidence.baselinePromise === undefined;
+    if (isInitialStart) {
       run.evidence.baselinePromise = run.trackInFlight(
         _runStartupBaseline({ controller, run }),
       );
     }
     await run.evidence.baselinePromise;
-    await run.trackInFlight(_recheckSubsequentStart({ controller, run }));
+    await run.trackInFlight(
+      _recheckStartAfterBaseline({ controller, run, isInitialStart }),
+    );
   } catch {
     const activeRun = controller.activeRun;
     if (
       activeRun !== undefined &&
-      _isRunOwnedForEvidence({ controller, run: activeRun })
+      isRunOwnedActive({ controller, run: activeRun })
     ) {
       _abortRunForBaselineFailure({
         controller,
@@ -904,8 +1124,43 @@ export async function startChecks(controller: GuardController): Promise<void> {
   }
 }
 
+/** Runs tracked pre-settlement verification when a target exists. */
+async function _maybeRunPreSettleVerification(
+  options: Readonly<{
+    controller: GuardController;
+    run: Run;
+    ctx: ExtensionContext;
+  }>,
+): Promise<void> {
+  const { controller, run, ctx } = options;
+  const target = _getPreSettleVerifyTarget(run);
+  const binding = controller.checksBinding;
+  const { evidenceRun, ledger } = run.evidence;
+  if (
+    target === undefined ||
+    binding?.selection.kind !== "declared" ||
+    evidenceRun === undefined ||
+    ledger === undefined
+  ) {
+    return;
+  }
+  await run.trackInFlight(
+    _runPreSettleVerification({
+      controller,
+      run,
+      ctx,
+      binding,
+      selection: binding.selection,
+      evidenceRun,
+      ledger,
+      target,
+    }),
+  );
+}
+
 /**
- * Runs declared completion checks and bounded repair continuation at pi's
+ * Runs declared completion checks, bounded repair continuation, and
+ * cancellable pre-settlement evidence/tree verification at pi's
  * `agent_before_settle` boundary, catching unexpected errors as unverified.
  */
 export async function onBeforeSettleChecks(
@@ -920,14 +1175,15 @@ export async function onBeforeSettleChecks(
   if (run === undefined || !_isReadyForBeforeSettle({ controller, run })) {
     return undefined;
   }
+  run.evidence.preSettleCheck = undefined;
   try {
-    return await onBeforeSettle({
+    const reply = await onBeforeSettle({
       event,
       ctx,
       run,
       state: run.evidence.completion,
       isCurrent: () => {
-        return _isRunOwnedForEvidence({ controller, run });
+        return isRunOwnedActive({ controller, run });
       },
       isHealthy: () => {
         return isSessionActiveAndUnblocked(controller);
@@ -937,8 +1193,14 @@ export async function onBeforeSettleChecks(
         return _runCompletionCheckPass({ controller, run, ctx, attempt });
       },
     });
+    if (reply !== undefined) {
+      return reply;
+    }
+    await _maybeRunPreSettleVerification({ controller, run, ctx });
+    return undefined;
   } catch {
     run.evidence.completion.candidate = undefined;
+    run.evidence.preSettleCheck = undefined;
     run.evidence.completion.terminalFailure = {
       kind: "incomplete",
       attempt: run.evidence.completion.attempts,
@@ -959,19 +1221,12 @@ async function _settleLoadedRunChecks(
   }>,
 ): Promise<Verdict> {
   const { controller, run, event } = options;
-  const isOwned = (): boolean => {
-    return (
-      !controller.isDisposed &&
-      controller.options.session.isCurrent() &&
-      controller.activeRun === run
-    );
-  };
-  if (!isOwned()) {
+  if (!isRunOwned({ controller, run })) {
     return { kind: "suppressed" };
   }
   const binding =
     controller.checksBinding ?? (await ensureChecksLoaded(controller));
-  if (!isOwned()) {
+  if (!isRunOwned({ controller, run })) {
     return { kind: "suppressed" };
   }
   const selection = run.evidence.selection ?? binding.selection;
@@ -990,9 +1245,10 @@ async function _settleLoadedRunChecks(
 }
 
 /**
- * Drains in-flight work, performs the final verification scan while the run
- * and wall-time timer remain owned, freezes M4, persists and validates one
- * terminal End row, closes the ledger once, and returns the run `Verdict`.
+ * Drains in-flight work, keeps ownership and the wall-time timer live through
+ * final verification, persistence, and post-persistence freshness gating,
+ * freezes M4 only after terminal publication, closes the ledger once, and
+ * returns the run `Verdict`.
  *
  * Called by `settlementHelpers` on `agent_settled` when `readChecks` is bound.
  */
@@ -1011,6 +1267,8 @@ export async function settleChecks(
     await run.waitForInFlight();
     return await _settleLoadedRunChecks({ controller, run, event });
   } catch {
+    run.evidence.ledger?.invalidatePublication();
+    stopIfWallExpired({ controller, run, eventAborted: event.aborted });
     const snapshot = run.freeze();
     return isCheckReportSuppressed({ controller, run, event, snapshot })
       ? { kind: "suppressed" }

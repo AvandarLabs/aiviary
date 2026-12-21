@@ -2359,4 +2359,66 @@ describe("evidence ledger validation and freshness", () => {
       ),
     ).toBe(false);
   });
+
+  it("verifyPending validates open dirs, manifest, and spills before finish without writing End", async () => {
+    const fixture = await createCheckpointTempFixture();
+    await writeFile(join(fixture.cwd, "app.txt"), "v1\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+    const selection = _declareChecks([{ id: "unit", command: "pnpm test" }]);
+    const digest = await checkpoint.tree.scan(selection.declarationDigest);
+    const spillsDir = join(checkpoint.directory, "spills");
+    await mkdir(spillsDir, { mode: 0o700 });
+    const spillRel = "spills/bash-11223344556677881122334455667788.log";
+    const spillAbs = join(checkpoint.directory, spillRel);
+    const spillBytes = Buffer.from("pending spill ok\n", "utf8");
+    await writeFile(spillAbs, spillBytes, { mode: 0o600 });
+    await chmod(spillAbs, 0o600);
+    const spillStats = await lstat(spillAbs, { bigint: true });
+
+    const ledger = await openLedger({
+      selection,
+      workspace,
+      checkpoint,
+      startedAt: _RUN_STARTED_AT,
+    });
+    await ledger.append(
+      _makeOrdinaryResult({
+        phase: "baseline",
+        attempt: 0,
+        id: "unit",
+        digest,
+        exitCode: 0,
+        truncated: true,
+        spill: {
+          status: "retained",
+          path: spillRel,
+          identity: {
+            dev: spillStats.dev.toString(10),
+            ino: spillStats.ino.toString(10),
+          },
+          byteLength: spillBytes.byteLength,
+          sha256: createHash("sha256").update(spillBytes).digest("hex"),
+        },
+      }),
+    );
+
+    await expect(ledger.verifyPending()).resolves.toBeUndefined();
+    // Ledger remains open and unfinalized (no End row yet).
+    await expect(readEvidence(ledger.ref)).rejects.toThrow();
+
+    // Tampering retained spill fails verifyPending before End is committed.
+    const tamperHandle = await open(spillAbs, "r+");
+    try {
+      const forged = Buffer.from("TAMPERED spill!!\n", "utf8");
+      await tamperHandle.write(forged, 0, forged.byteLength, 0);
+    } finally {
+      await tamperHandle.close();
+    }
+    await expect(ledger.verifyPending()).rejects.toThrow(/SHA-256|digest/i);
+    await ledger.close();
+  });
 });

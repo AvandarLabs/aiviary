@@ -75,6 +75,7 @@ export type Ledger = {
   path: string;
   ref: EvidenceRef;
   append: (result: Readonly<CheckResult>) => Promise<void>;
+  verifyPending: () => Promise<void>;
   finish: (end: Readonly<End>) => Promise<Evidence>;
   invalidatePublication: () => void;
   close: () => Promise<void>;
@@ -561,6 +562,31 @@ async function _finishLedger(
   return evidence;
 }
 
+/** Verifies dirs, open handle, manifest, and spills before finishing. */
+async function _verifyPendingLedger(state: OpenLedgerState): Promise<void> {
+  if (
+    state.poisoned ||
+    state.finished ||
+    state.fileHandle === undefined ||
+    state.inFlight !== undefined
+  ) {
+    throw new Error("Evidence ledger is closed, finalized, or poisoned.");
+  }
+  await _verifyWriterIntegrity(state);
+  await readAndVerifyManifest({
+    runDirectory: state.ref.checkpoint.directory,
+    workspace: state.ref.workspace,
+    checkpoint: state.ref.checkpoint,
+    io: state.io,
+  });
+  await _verifySpillsAndDirectoryChain({
+    expected: state.ref,
+    results: state.results,
+    expectedGuardsIdentity: state.guardsDirectoryIdentity,
+    io: state.io,
+  });
+}
+
 /** Builds the public `Ledger` handle backed by `state`. */
 function _createLedgerHandle(state: OpenLedgerState): Ledger {
   return {
@@ -573,6 +599,9 @@ function _createLedgerHandle(state: OpenLedgerState): Ledger {
           return _appendResultToLedger({ state, result });
         },
       });
+    },
+    verifyPending: () => {
+      return _verifyPendingLedger(state);
     },
     finish: (end) => {
       return _runExclusiveWrite({

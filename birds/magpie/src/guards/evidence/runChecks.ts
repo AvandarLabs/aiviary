@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import {
   createBashTool,
   type AgentToolResult,
@@ -40,6 +42,9 @@ export type AuthorizeFunction = typeof authorize;
 /** Failure categories describing why a serial check pass did not complete. */
 export type PassIncompleteKind = CheckFailureKind | "drift" | "spill-lost";
 
+/** Result of verifying live working directory alignment before check steps. */
+export type CheckCwdResult = { ok: true } | { ok: false; reason: string };
+
 /** Inputs required to execute one serial pass of all declared checks. */
 export type PassOptions = {
   run: Readonly<EvidenceRun>;
@@ -53,6 +58,7 @@ export type PassOptions = {
   isCurrent: () => boolean;
   isHealthy?: () => boolean;
   isStopped?: () => boolean;
+  verifyCwd?: () => Promise<CheckCwdResult>;
   createBashTool?: CreateBashToolFunction;
   retainSpill?: RetainSpillFunction;
   now?: () => number;
@@ -82,6 +88,14 @@ export type Pass =
 type PassLiveness =
   | { ok: true; remainingMs: number }
   | { ok: false; failureKind: "aborted" | "timeout"; reason: string };
+
+type PassAdmissionCheck =
+  | { ok: true; remainingMs: number }
+  | {
+      ok: false;
+      failureKind: "aborted" | "timeout" | "denied";
+      reason: string;
+    };
 
 type PassRunnerContext = {
   options: Readonly<PassOptions>;
@@ -174,6 +188,65 @@ function _readContextSignal(ctx: ExtensionContext): AbortSignal | undefined {
   }
 }
 
+/** Safely reads `ctx.cwd` without throwing on invalidated contexts. */
+function _readContextCwd(ctx: ExtensionContext): string {
+  try {
+    return typeof ctx.cwd === "string" ? ctx.cwd : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Resolves live `ctx.cwd` against the captured run workspace cwd. */
+async function _verifyDefaultContextCwd(
+  runner: Readonly<PassRunnerContext>,
+): Promise<CheckCwdResult> {
+  const rawCwd = _readContextCwd(runner.options.ctx);
+  if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
+    return {
+      ok: false,
+      reason: "Current working directory is unavailable for declared checks.",
+    };
+  }
+  try {
+    const canonicalCwd = await realpath(resolve(rawCwd));
+    const postRawCwd = _readContextCwd(runner.options.ctx);
+    if (
+      postRawCwd !== rawCwd ||
+      canonicalCwd !== runner.options.run.workspace.cwd
+    ) {
+      return {
+        ok: false,
+        reason:
+          "Refused declared checks after switching away from the launch working directory.",
+      };
+    }
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      reason: "Current working directory could not be verified for checks.",
+    };
+  }
+}
+
+/** Verifies live context cwd using caller override or default realpath. */
+async function _verifyPassCwd(
+  runner: Readonly<PassRunnerContext>,
+): Promise<CheckCwdResult> {
+  if (runner.options.verifyCwd === undefined) {
+    return _verifyDefaultContextCwd(runner);
+  }
+  try {
+    return await runner.options.verifyCwd();
+  } catch {
+    return {
+      ok: false,
+      reason: "Current working directory could not be verified for checks.",
+    };
+  }
+}
+
 /** Combines run/session signal and `ctx.signal` into one effective signal. */
 function _combineAbortSignals(
   options: Readonly<{
@@ -252,6 +325,25 @@ function _checkPassLiveness(runner: Readonly<PassRunnerContext>): PassLiveness {
     };
   }
   return { ok: true, remainingMs };
+}
+
+/** Checks ownership, liveness, budget, and live canonical cwd together. */
+async function _checkLiveAndCwd(
+  runner: Readonly<PassRunnerContext>,
+): Promise<PassAdmissionCheck> {
+  const preLiveness = _checkPassLiveness(runner);
+  if (!preLiveness.ok) {
+    return preLiveness;
+  }
+  const cwdCheck = await _verifyPassCwd(runner);
+  const postLiveness = _checkPassLiveness(runner);
+  if (!postLiveness.ok) {
+    return postLiveness;
+  }
+  if (!cwdCheck.ok) {
+    return { ok: false, failureKind: "denied", reason: cwdCheck.reason };
+  }
+  return postLiveness;
 }
 
 /** Validates phase, attempt, selection, and ledger scope consistency. */
@@ -422,15 +514,15 @@ async function _admitCheckOrRecordFailure(
   step: Readonly<CheckStepContext>,
 ): Promise<(() => Promise<RevalidationResult>) | undefined> {
   const admission = await _authorizeCheckCall(step);
-  const postAuthLiveness = _checkPassLiveness(step.runner);
-  if (!postAuthLiveness.ok) {
+  const postAuth = await _checkLiveAndCwd(step.runner);
+  if (!postAuth.ok) {
     await _recordIncompleteCheck({
       step,
       beforeDigest: "unknown",
       afterDigest: "unknown",
-      failureKind: postAuthLiveness.failureKind,
-      passFailureKind: postAuthLiveness.failureKind,
-      reason: postAuthLiveness.reason,
+      failureKind: postAuth.failureKind,
+      passFailureKind: postAuth.failureKind,
+      reason: postAuth.reason,
     });
     return undefined;
   }
@@ -550,9 +642,16 @@ async function _revalidateAndComputeTimeout(
 ): Promise<number | undefined> {
   const { step, beforeDigest, revalidate } = options;
   const revalidation = await _invokeRevalidationSafely(revalidate);
-  const liveness = _checkPassLiveness(step.runner);
-  if (!liveness.ok) {
-    await _recordLivenessInterruption({ step, liveness, beforeDigest });
+  const preExecute = await _checkLiveAndCwd(step.runner);
+  if (!preExecute.ok) {
+    await _recordIncompleteCheck({
+      step,
+      beforeDigest,
+      afterDigest: "unknown",
+      failureKind: preExecute.failureKind,
+      passFailureKind: preExecute.failureKind,
+      reason: preExecute.reason,
+    });
     return undefined;
   }
   if (!revalidation.ok) {
@@ -567,7 +666,7 @@ async function _revalidateAndComputeTimeout(
     return undefined;
   }
   const timeoutSeconds = makeTimeoutSecondsFromBudget({
-    remainingMs: liveness.remainingMs,
+    remainingMs: preExecute.remainingMs,
   });
   if (timeoutSeconds === undefined) {
     await _recordIncompleteCheck({
@@ -876,11 +975,11 @@ async function _runOneCheck(
   if (state.failure !== undefined) {
     return;
   }
-  const preCheckLiveness = _checkPassLiveness(runner);
-  if (!preCheckLiveness.ok) {
+  const preCheck = await _checkLiveAndCwd(runner);
+  if (!preCheck.ok) {
     state.failure = {
-      failureKind: preCheckLiveness.failureKind,
-      reason: preCheckLiveness.reason,
+      failureKind: preCheck.failureKind,
+      reason: preCheck.reason,
     };
     return;
   }
@@ -944,9 +1043,9 @@ async function _finalizePassOutcome(
       failureKind: "spill-lost",
     });
   }
-  const finalLiveness = _checkPassLiveness(runner);
-  if (!finalLiveness.ok) {
-    return _buildIncompletePass({ runner, state, ...finalLiveness });
+  const finalAdmission = await _checkLiveAndCwd(runner);
+  if (!finalAdmission.ok) {
+    return _buildIncompletePass({ runner, state, ...finalAdmission });
   }
   const expectedCount = runner.options.run.selection.checks.length;
   if (

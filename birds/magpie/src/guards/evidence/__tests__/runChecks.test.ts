@@ -2,6 +2,7 @@ import {
   chmod,
   copyFile,
   lstat,
+  mkdir,
   open,
   readFile,
   rename,
@@ -433,6 +434,11 @@ describe("runChecks serial execution, consent, timeouts, cancellation, and drift
     const noRevalHarness = await _createCheckRunHarness({
       checks: [{ id: "unit", command: "pnpm test" }],
     });
+    const { ctx: noRevalCtx } = createFakeSafetyContext({
+      cwd: noRevalHarness.workspace.cwd,
+      mode: "tui",
+      hasUI: true,
+    });
     const noRevalExecute = vi.fn(async () => {
       return _makeBashToolResult({ exitCode: 0 });
     });
@@ -441,7 +447,7 @@ describe("runChecks serial execution, consent, timeouts, cancellation, and drift
       ledger: noRevalHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: noRevalCtx,
       authorize: async () => {
         return { block: false };
       },
@@ -515,6 +521,11 @@ describe("runChecks serial execution, consent, timeouts, cancellation, and drift
     const exhaustedHarness = await _createCheckRunHarness({
       checks: [{ id: "unit", command: "test -s status.txt" }],
     });
+    const { ctx: exhaustedCtx } = createFakeSafetyContext({
+      cwd: exhaustedHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
     let exhaustedRemaining = 1_000;
     const exhaustedExecute = vi.fn(async () => {
       return _makeBashToolResult({ exitCode: 0 });
@@ -524,7 +535,7 @@ describe("runChecks serial execution, consent, timeouts, cancellation, and drift
       ledger: exhaustedHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: exhaustedCtx,
       authorize: async () => {
         return {
           block: false,
@@ -1115,6 +1126,11 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
     const origErrorHarness = await _createCheckRunHarness({
       checks: [{ id: "unit", command: "pnpm test" }],
     });
+    const { ctx: origCtx } = createFakeSafetyContext({
+      cwd: origErrorHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
     const retainOrig = vi.fn(retainSpill);
     const rawSystemError =
       "ENOSPC: no space left on device, write '/private/secret/tmp/pi-bash-0123456789abcdef.log'";
@@ -1123,7 +1139,7 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
       ledger: origErrorHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: origCtx,
       remainingMs: () => {
         return 60_000;
       },
@@ -1173,6 +1189,11 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
         { id: "second", command: "pnpm lint" },
       ],
     });
+    const { ctx: deletedCtx } = createFakeSafetyContext({
+      cwd: deletedHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
     const spillFile = join(
       deletedHarness.workspace.tmpDir,
       "pi-bash-1122334455667788.log",
@@ -1190,7 +1211,7 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
       ledger: deletedHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: deletedCtx,
       remainingMs: () => {
         return 60_000;
       },
@@ -1286,6 +1307,11 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
             { id: "second", command: "pnpm lint" },
           ],
         });
+        const { ctx: tamperCtx } = createFakeSafetyContext({
+          cwd: tamperHarness.workspace.cwd,
+          mode: "print",
+          hasUI: false,
+        });
         const sourceSpill = join(
           tamperHarness.workspace.tmpDir,
           "pi-bash-2233445566778899.log",
@@ -1303,7 +1329,7 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
           ledger: tamperHarness.ledger,
           phase: "baseline",
           attempt: 0,
-          ctx,
+          ctx: tamperCtx,
           remainingMs: () => {
             return 60_000;
           },
@@ -1756,6 +1782,11 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
     const storageHarness = await _createCheckRunHarness({
       checks: [{ id: "unit", command: "pnpm test" }],
     });
+    const { ctx: storageCtx } = createFakeSafetyContext({
+      cwd: storageHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
     await storageHarness.ledger.close();
 
     const storagePass = await runChecks({
@@ -1763,7 +1794,7 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
       ledger: storageHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: storageCtx,
       remainingMs: () => {
         return 60_000;
       },
@@ -1999,6 +2030,11 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
         { id: "second", command: "pnpm lint" },
       ],
     });
+    const { ctx: missingReqCtx } = createFakeSafetyContext({
+      cwd: missingReqHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
     const missingReqExecute = vi.fn(async () => {
       return {
         content: [{ type: "text", text: "trimmed" }],
@@ -2016,7 +2052,7 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
       ledger: missingReqHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: missingReqCtx,
       remainingMs: () => {
         return 60_000;
       },
@@ -2043,6 +2079,11 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
         { id: "second", command: "pnpm lint" },
       ],
     });
+    const { ctx: nonzeroCtx } = createFakeSafetyContext({
+      cwd: nonzeroLostHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
     const nonzeroExecute = vi.fn(async () => {
       return {
         content: [
@@ -2066,7 +2107,7 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
       ledger: nonzeroLostHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: nonzeroCtx,
       remainingMs: () => {
         return 60_000;
       },
@@ -2090,12 +2131,17 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
     const noExitHarness = await _createCheckRunHarness({
       checks: [{ id: "unit", command: "pnpm test" }],
     });
+    const { ctx: noExitCtx } = createFakeSafetyContext({
+      cwd: noExitHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
     const noExitPass = await runChecks({
       run: noExitHarness.run,
       ledger: noExitHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: noExitCtx,
       remainingMs: () => {
         return 60_000;
       },
@@ -2128,6 +2174,11 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
         { id: "second", command: "pnpm lint" },
       ],
     });
+    const { ctx: postScanCtx } = createFakeSafetyContext({
+      cwd: postScanHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
     let scanCalls = 0;
     const originalScan = postScanHarness.checkpoint.tree.scan;
     const postScanRun = {
@@ -2154,7 +2205,7 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
       ledger: postScanHarness.ledger,
       phase: "baseline",
       attempt: 0,
-      ctx,
+      ctx: postScanCtx,
       remainingMs: () => {
         return 60_000;
       },
@@ -2220,5 +2271,152 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
       expect(signalPass.failureKind).toBe("aborted");
     }
     await signalHarness.ledger.close();
+  });
+
+  it("I5a: refuses execution when live ctx.cwd switches during a held approval", async () => {
+    const harness = await _createCheckRunHarness({
+      initGit: true,
+      checks: [{ id: "reset", command: "git reset --hard" }],
+    });
+    const alienDir = join(harness.fixture.root, "alien-approval-cwd");
+    await mkdir(alienDir, { recursive: true });
+    const confirmEntered = _createDeferred<void>();
+    const confirmRelease = _createDeferred<boolean>();
+    const { ctx } = createFakeSafetyContext({
+      cwd: harness.workspace.cwd,
+      mode: "tui",
+      hasUI: true,
+      confirm: async () => {
+        confirmEntered.resolve();
+        return confirmRelease.promise;
+      },
+    });
+    const execute = vi.fn(async () => {
+      return _makeBashToolResult({ exitCode: 0 });
+    });
+
+    const passPromise = runChecks({
+      run: harness.run,
+      ledger: harness.ledger,
+      phase: "baseline",
+      attempt: 0,
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+      createBashTool: (() => {
+        return { execute };
+      }) as unknown as CreateBashToolFunction,
+    });
+
+    await confirmEntered.promise;
+    (ctx as unknown as { cwd: string }).cwd = alienDir;
+    confirmRelease.resolve(true);
+
+    const pass = await passPromise;
+    expect(execute).not.toHaveBeenCalled();
+    expect(pass.complete).toBe(false);
+    if (!pass.complete) {
+      expect(pass.failureKind).toBe("denied");
+    }
+    await harness.ledger.close();
+  });
+
+  it("I5b: refuses check 2 when live ctx.cwd switches in the interval between checks", async () => {
+    const harness = await _createCheckRunHarness({
+      checks: [
+        { id: "first", command: "test -s status.txt" },
+        { id: "second", command: "grep -qx BEFORE status.txt" },
+      ],
+    });
+    const alienDir = join(harness.fixture.root, "alien-between-cwd");
+    await mkdir(alienDir, { recursive: true });
+    const { ctx } = createFakeSafetyContext({
+      cwd: harness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
+    const authorizeSpy = vi.fn(async () => {
+      return {
+        block: false as const,
+        revalidate: async () => {
+          return { ok: true as const };
+        },
+      };
+    });
+    const execute = vi.fn(async () => {
+      (ctx as unknown as { cwd: string }).cwd = alienDir;
+      return _makeBashToolResult({ exitCode: 0 });
+    });
+
+    const pass = await runChecks({
+      run: harness.run,
+      ledger: harness.ledger,
+      phase: "baseline",
+      attempt: 0,
+      ctx,
+      authorize: authorizeSpy,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+      createBashTool: (() => {
+        return { execute };
+      }) as unknown as CreateBashToolFunction,
+    });
+
+    expect(authorizeSpy).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(pass.complete).toBe(false);
+    if (!pass.complete) {
+      expect(pass.failureKind).toBe("denied");
+    }
+    await harness.ledger.close();
+  });
+
+  it("I5c: rejects pass completion when live ctx.cwd switches during the last check", async () => {
+    const harness = await _createCheckRunHarness({
+      checks: [{ id: "only", command: "test -s status.txt" }],
+    });
+    const alienDir = join(harness.fixture.root, "alien-last-cwd");
+    await mkdir(alienDir, { recursive: true });
+    const { ctx } = createFakeSafetyContext({
+      cwd: harness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
+    const execute = vi.fn(async () => {
+      (ctx as unknown as { cwd: string }).cwd = alienDir;
+      return _makeBashToolResult({ exitCode: 0 });
+    });
+
+    const pass = await runChecks({
+      run: harness.run,
+      ledger: harness.ledger,
+      phase: "baseline",
+      attempt: 0,
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+      createBashTool: (() => {
+        return { execute };
+      }) as unknown as CreateBashToolFunction,
+    });
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(pass.complete).toBe(false);
+    if (!pass.complete) {
+      expect(pass.failureKind).toBe("denied");
+    }
+    await harness.ledger.close();
   });
 });

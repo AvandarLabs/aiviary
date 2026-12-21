@@ -16,6 +16,7 @@ import {
 /** Internal mutable state record owned by one `Run` instance. */
 export type RunMutableState = {
   readonly startedAtMs: number;
+  readonly startedAt: string;
   readonly now: () => number;
   currentCtx: ExtensionContext | undefined;
   lastMode: ExtensionContext["mode"] | undefined;
@@ -154,9 +155,13 @@ export function createRunState(
     now = () => {
       return performance.now();
     },
+    wallClock = () => {
+      return new Date();
+    },
   } = options;
   return {
     startedAtMs: now(),
+    startedAt: wallClock().toISOString(),
     now,
     currentCtx: ctx,
     lastMode: readContextMode(ctx),

@@ -6,6 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { recordAssistantStopReason } from "../evidence/completion.ts";
 import type { Run } from "./bindGuards.types.ts";
+import { isRunReportable } from "./evidenceEligibilityHelpers.ts";
 import { settleChecks } from "./evidenceHooks.ts";
 import {
   findExhaustedBudget,
@@ -178,13 +179,7 @@ async function _reportSettledGuardStop(
 ): Promise<void> {
   const { controller, run, ctx, mode } = options;
   const report = await run.trackInFlight(makeHandBackFromRun(run));
-  if (
-    controller.isDisposed ||
-    !controller.options.session.isCurrent() ||
-    controller.activeRun !== run ||
-    controller.options.session.isBlocked() ||
-    controller.options.session.getFailure() !== undefined
-  ) {
+  if (!isRunReportable({ controller, run })) {
     return;
   }
   controller.reportError({
@@ -228,13 +223,7 @@ async function _settleWithEvidenceGate(
   const { controller, run, event, ctx, mode } = options;
   const verdict = await settleChecks({ controller, run, event });
   const snapshot = run.freeze();
-  if (
-    controller.isDisposed ||
-    !controller.options.session.isCurrent() ||
-    controller.activeRun !== run ||
-    controller.options.session.isBlocked() ||
-    controller.options.session.getFailure() !== undefined
-  ) {
+  if (!isRunReportable({ controller, run })) {
     return;
   }
   if (snapshot.stopReason !== undefined) {

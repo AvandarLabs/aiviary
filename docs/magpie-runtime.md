@@ -1963,7 +1963,8 @@ checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
     (`dev`, `ino`), `sourceMode`, `omissions`, relative `manifest.json`,
     decimal `manifestIdentity` (`dev`, `ino`), `manifestSha256`, ordered
     `checks` with exact commands, recomputed `declarationDigest`, and
-    `startedAt`.
+    wall-clock `startedAt` captured at M4 run creation alongside monotonic
+    `startedAtMs` (including workspace setup and checkpoint capture time).
   - `result`: per-check row recording `phase` (`baseline` attempt `0`,
     `completion` attempts `1..N`), check `id`, `recordedAt`, `durationMs`,
     `beforeDigest` and `afterDigest` (64-hex SHA-256 or `"unknown"`), either an
@@ -1989,10 +1990,13 @@ checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
   length), or replacing a referenced spill fails closed during single-pass
   `finish()` read-back, `readEvidence()`, and `isFresh()`. `ledger.finish(end)`
   validates and returns the verified `Evidence` once so settlement never
-  rereads the ledger, manifest, and spill set twice, and
-  `ledger.invalidatePublication()` immediately marks a run's ledger ineligible
-  for `isFresh()` if publication loses ownership or fails after End bytes were
-  written.
+  rereads the ledger, manifest, and spill set twice. `ledger.verifyPending()`
+  validates the private run directory chain, open ledger handle,
+  `manifest.json`, and all accumulated retained spills before any terminal
+  `End` row is written, and `ledger.invalidatePublication()` immediately marks
+  a run's ledger ineligible for `isFresh()` whenever publication loses
+  ownership, expires, aborts, drifts, or fails (including after `End` bytes
+  were already written).
   Validation enforces consecutive attempts, exact declaration order, complete
   stable baseline and intermediate passes with constant known tree digests, and
   intact private spills verified directly via `verifyRetainedSpills()` against
@@ -2040,16 +2044,20 @@ pass and records every result into the open `ledger.jsonl`, using internal
 output and spill helpers (`checkOutput.ts`, `checkResultHelpers.ts`):
 
 - **Direct pi bash execution with M4 safety and timeouts:** For each check in
-  declaration order, `runChecks()` creates a unique bash call ID, authorizes a
-  local bash `ToolCallEvent` through M4's `authorize()` (requiring fresh
-  per-operation interactive consent where classified and never inferring
+  declaration order, `runChecks()` verifies live ownership, M3 health, M4 stop,
+  combined signal cancellation, wall-time budget, and canonical live `ctx.cwd`
+  (via the run-scoped `verifyCwd` callback or default `realpath` comparison
+  against `workspace.cwd`) at admission to each check, after `authorize()`
+  waits, after `revalidate()` right before execution, and before finalizing
+  the pass. For each admitted check it creates a unique bash call ID,
+  authorizes a local bash `ToolCallEvent` through M4's `authorize()` (requiring
+  fresh per-operation interactive consent where classified and never inferring
   consent from `--magpie-checks`), scans `checkpoint.tree.scan()` after waits
   and verifies it matches the pass's first digest, awaits the admitted
   `revalidate()` callback right before execution (refusing missing revalidation
-  fail-closed), rechecks ownership, M3 health, M4 stop, combined signal
-  cancellation, and deadline around every wait, and computes
-  `makeTimeoutSecondsFromBudget({ remainingMs })` (at most 120 seconds or
-  remaining wall time). Admitted checks invoke pi's exported
+  fail-closed), and computes `makeTimeoutSecondsFromBudget({ remainingMs })`
+  (at most 120 seconds or remaining wall time). Admitted checks invoke pi's
+  exported
   `createBashTool(workspace.cwd).execute(id, { command, timeout }, signal, onUpdate)`
   directly so process-group cancellation comes from pi without emitting model
   tool events, turn counts, or M4 checkpoint progress credit.
@@ -2143,55 +2151,88 @@ rechecking and bounded repair continuation within the existing M4 run:
   multibyte UTF-8 characters. Raw commands, absolute spill paths, and reasoning
   are excluded from repair context.
 
-### Run-Owned Evidence Gate Binding and Settlement (`birds/magpie/src/guards/bindGuards/{evidenceHooks,evidenceSettleHelpers,reportChecks}.ts`)
+### Run-Owned Evidence Gate Binding and Settlement (`birds/magpie/src/guards/bindGuards/{evidenceEligibilityHelpers,evidenceHooks,evidenceSettleHelpers,reportChecks}.ts`)
 
 `bindGuards()` activates M5 gate hooks whenever `readChecks`
 (`() => Promise<{ selection: Selection; launchCwd: string }>`) is supplied,
 which `extensions/magpieModelLock.ts` always provides in production (a reader
-returning `omitted` still enables explicit omitted-check warnings):
+returning `omitted` still enables explicit omitted-check warnings).
+`evidenceEligibilityHelpers.ts` provides the single run-scoped ownership, M3
+health, M4 stop, wall-time expiry, abort, and canonical live `ctx.cwd` gate
+shared across `evidenceHooks.ts`, `evidenceSettleHelpers.ts`,
+`settlementHelpers.ts`, and `runChecks.ts`:
 
 - **Hook ordering and single baseline per run:**
   1. `session_start`: awaits `readChecks` once per controller binding,
      re-validates declared selections, canonicalizes `launchCwd`, and retains
      an invalid selection on failure without throwing through pi.
-  2. `before_agent_start` and first-`agent_start` fallback: preserves M4's
-     original 60-minute monotonic wall-time timer and single `Run` identity
-     across retries, compaction, steering, and queued follow-ups.
+  2. `before_agent_start` and first-`agent_start` fallback: creates the single
+     `Run` capturing both monotonic `startedAtMs` and wall-clock `startedAt`
+     together, preserves M4's original 60-minute monotonic wall-time timer and
+     single `Run` identity across retries, compaction, steering, and queued
+     follow-ups, and invalidates publication eligibility on any superseded
+     settling run.
   3. First awaited `agent_start` (`startChecks`): compares real live `ctx.cwd`
      against canonical `launchCwd` (refusing switches away from `launchCwd`),
      never forces workspace or checkpoint capture for omitted, invalid, or
      alien-cwd selections, and memoizes one baseline pass (`ensureWorkspace`,
-     `ensureCheckpoint`, `openLedger`, and `runChecks` attempt `0`) tracked
-     with `run.trackInFlight()` across concurrent `agent_start` calls before
-     the first provider request. Stable ordinary nonzero baseline exits keep
-     work enabled without spending repairs or aborting, and subsequent
-     mutating tool calls share the same memoized checkpoint. Invalid input,
-     alien cwd, or unavailable/unstable baselines abort the run before work.
+     `ensureCheckpoint`, `openLedger` with the run-creation `startedAt`, and
+     `runChecks` attempt `0` with per-check live `verifyCwd`) tracked with
+     `run.trackInFlight()` across concurrent `agent_start` calls before the
+     first provider request. Magpie rechecks the live run/cwd gate after
+     baseline checks finish before setting `baselineComplete = true` and again
+     before handing control back to pi on every start (including the initial
+     start). Stable ordinary nonzero baseline exits keep work enabled without
+     spending repairs or aborting, and subsequent mutating tool calls share the
+     same memoized checkpoint. Invalid input, alien cwd, or
+     unavailable/unstable baselines abort the run before work.
   4. `turn_start` and `turn_end`: `turn_start` invalidates any provisional
-     candidate and prior assistant stop reason while preserving attempt and
-     repair counts; `turn_end` records the assistant message's `stopReason`.
-  5. `agent_before_settle` (`onBeforeSettleChecks`): re-verifies canonical
-     `launchCwd` before execution and delegates to `onBeforeSettle()`,
-     combining `session.signal`, a run-owned abort signal fired on `run.stop()`
-     or `run.dispose()`, and any available `ctx.signal`.
+     candidate, pre-settlement verification result, and prior assistant stop
+     reason while preserving attempt and repair counts; `turn_end` records the
+     assistant message's `stopReason`.
+  5. `agent_before_settle` (`onBeforeSettleChecks`): verifies the live run and
+     canonical `launchCwd` before and after completion checks (and on every
+     check admission via `verifyCwd`), delegates to `onBeforeSettle()` with the
+     combined session, run-owned, and context abort signals, and whenever a
+     non-continuing boundary yields a provisional green candidate or an
+     exhausted red pass runs cancellable pre-settlement verification
+     (`ledger.verifyPending()` for accumulated dirs/handle/manifest/spills plus
+     a fresh read-only `checkpoint.tree.scan()`) inside pi's still-cancellable
+     `agent_before_settle` boundary (where pi still has `_isAgentRunActive` and
+     `_isBeforeSettle` set so an RPC `abort` sets `_agentRunAbortRequested`
+     and delivers `agent_settled` with `aborted: true`).
   6. `agent_settled` (`onAgentSettledHook` -> `settleChecks` -> `reportChecks`):
      replaces early run detachment and timer clearing with an idempotent
      settling guard (`run.beginSettling()`) while blocking stray `tool_call`
      and ignoring `message_*` events during settlement, aborts in-flight check
-     execution immediately when `event.aborted === true`, drains
-     `run.waitForInFlight()`, and for an eligible provisional candidate executes
-     a fresh `checkpoint.tree.scan()` (tracked via `run.trackInFlight()`) while
-     run ownership and the wall-time timer remain active. Ownership, M3 health,
-     deadline (stopping expired non-aborted runs before freezing), M4 stop
-     state, and tree digest match are all rechecked before `run.freeze()`.
-     `settleChecks()` persists and syncs at most one terminal `End` row where
-     writable (tracked via `run.trackInFlight()`), validates `verified` and
-     `failed` ledgers from the single `Evidence` returned by
-     `ledger.finish(end)` (downgrading any mismatch or I/O failure to
-     `unverified`, invalidating publication eligibility on mismatch, and never
-     appending a second `End`), closes the ledger once, and releases run
-     references.
+     execution immediately when `event.aborted === true`, and drains
+     `run.waitForInFlight()`. For both an eligible provisional green candidate
+     and an eligible exhausted red pass, settlement keeps ownership and the
+     wall-time timer live (without calling `run.freeze()`) through a fresh
+     pre-commit live cwd and `checkpoint.tree.scan()` check, single-pass
+     `ledger.finish(end)` persistence and validation, and a post-persistence
+     live ownership, deadline, M3 health, M4 stop, cwd, and tree freshness
+     re-check. If an exhausted red pass observes cwd drift, tree drift, or a
+     scan error at settlement, Magpie publishes `unverified` with the observed
+     digest (or `"unknown"`), preserving historical nonzero exits and one-shot
+     exit `1`. If ownership is lost, wall time expires, M4 stops the run, M3
+     blocks or fails, validation mismatches, or working files/cwd change after
+     `End` bytes were written, Magpie calls `ledger.invalidatePublication()`
+     (so `isFresh()` permanently returns `false`), never appends a second
+     `End`, honors M4 stop precedence when wall time expired during
+     persistence, and reports at most once. `run.freeze()` executes only after
+     terminal verdict persistence and live publication gating finish, after
+     which Magpie closes the ledger once and releases run references.
 - **Cancellation, Escape timing, and boundary draft semantics:**
+  - In pinned pi `1.8.0`, `agent_settled` runs after pi marks the run inactive
+    and samples `_agentRunAbortRequested`, whereas `agent_before_settle` runs
+    while the run is still active and `abort()` records cancellation for
+    `agent_settled`. Running completion checks, accumulated evidence
+    validation (`verifyPending()`), and pre-settlement tree scanning inside
+    `agent_before_settle` while gating terminal publication on `agent_settled`
+    (`aborted === false`, live ownership, unexpired deadline, M3 health, and
+    pre-/post-persistence freshness checks) ensures an RPC `abort` issued after
+    entering final verification defeats a provisional pass as `unverified`.
   - At `agent_before_settle`, pi's low-level agent loop has already ended so
     `ctx.signal` can be absent. Pressing Escape may therefore wait for bounded
     check work (clamped to 120 seconds or remaining wall time), whereas
@@ -2201,18 +2242,20 @@ returning `omitted` still enables explicit omitted-check warnings):
   - Pi suppresses continuation on abort, yet it can still commit boundary
     entry drafts returned by `agent_before_settle`. Provisional passes never
     authorize success on their own: only final `agent_settled` with
-    `aborted === false`, live ownership, unexpired budget, matching fresh tree
-    scan, and validated persisted `End` evidence produces `verified`.
+    `aborted === false`, live ownership, unexpired budget, matching pre- and
+    post-persistence tree scans, and validated persisted `End` evidence
+    produces `verified`.
   - On replacement or `session_shutdown`, `disposeController()` cancels timers
-    and check signals immediately, unsubscribes hooks, synchronously invokes
-    `ledger.close()` to poison any open ledger, and stores a shared disposal
-    promise that drains `run.waitForInFlight()` (including tracked settlement
-    scans, ledger finishes, and hand-back deltas) across both `activeRun` and
-    any superseded settling runs and closes any open or late-opened ledger once
-    (leaving interrupted ledgers unfinalized and unusable) while ignoring late
-    callbacks. `disposeControllerAsync()` always awaits that shared disposal
-    promise even when `bindSession`'s `session_shutdown` triggers
-    `session.signal` first.
+    and check signals immediately, invalidates publication eligibility on any
+    unsettled run, unsubscribes hooks, synchronously invokes `ledger.close()`
+    to poison any open ledger, and stores a shared disposal promise that drains
+    `run.waitForInFlight()` (including tracked pre-settlement checks,
+    settlement scans, ledger finishes, and hand-back deltas) across both
+    `activeRun` and any superseded settling runs and closes any open or
+    late-opened ledger once (leaving interrupted ledgers unfinalized and
+    unusable) while ignoring late callbacks. `disposeControllerAsync()` always
+    awaits that shared disposal promise even when `bindSession`'s
+    `session_shutdown` triggers `session.signal` first.
 - **Precedence, reporting, and exit behavior (`reportChecks`):** M3's first
   refusal, M3's one-shot (`print`/`json`) terminal output-length truncation
   diagnostic, and M4's single `"checks unverified"` stop hand-back suppress
@@ -2266,7 +2309,7 @@ canary against local Ollama `0.40.21`.
 | Short output (`unit`, exit `1`, 1 stderr line) |                     `177` |                        `+234` |                                `2,124 / 2,065 / +59` |
 | Clipped output (`noisy`, exit `2`, 300 lines)  |                   `4,096` |                      `+4,331` |                             `3,148 / 2,065 / +1,083` |
 
-- **Real-CLI integration suite (`cliEvidence.integration.test.ts`, 17 tests):**
+- **Real-CLI integration suite (`cliEvidence.integration.test.ts`, 18 tests):**
   Proves red baseline flushed before first chat -> false claim -> edit -> green
   repair (`3` chat requests, exits `[1, 0, 1, 0, 0, 0]`, `1` verified `end`,
   exit `0`, exact edited bytes, private `0700`/`0600` retention under
@@ -2280,9 +2323,13 @@ canary against local Ollama `0.40.21`.
   last-value and `--` semantics plus unchanged `--help`/`--pi-help`/`--model`
   precedence, lost `ledger.jsonl` during chat, zero-exit mutating check,
   unrecovered `length` stop, M3 refusal and M4 stop precedence, controlled RPC
-  check cancellation killing its process group without delayed writes followed
-  by a fresh prompt and distinct verified ledger, RPC session replacement cwd
-  refusal with pinned launch cwd, and non-destructive headless/RPC M4 consent.
+  baseline check cancellation killing its process group without delayed writes
+  followed by a fresh prompt and distinct verified ledger, real RPC
+  cancellation issued after entry into the `agent_before_settle`
+  completion/final verification boundary defeating a provisional pass as
+  `unverified` while keeping the session usable for a fresh verified prompt,
+  RPC session replacement cwd refusal with pinned launch cwd, and
+  non-destructive headless/RPC M4 consent.
 - **Supervised D27 live canary (`2026-12-21`, `20:43:15Z` to `20:44:32Z`):**
   Ran against local Ollama `0.40.21` (`5` installed tags unchanged, zero
   foreign residents) in a disposable scratch plain `cwd` and `MAGPIE_HOME`

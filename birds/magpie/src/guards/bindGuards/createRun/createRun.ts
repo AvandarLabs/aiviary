@@ -49,7 +49,7 @@ function _createRunEvidenceState(): RunEvidenceState {
     baselineFailure: undefined,
     cwdDriftFailure: undefined,
     lastRecordedCompletionAttempt: 0,
-    hasObservedFirstStart: false,
+    preSettleCheck: undefined,
   };
 }
 
@@ -101,6 +101,7 @@ function _createRunStatusMethods(
   state: RunMutableState,
 ): Pick<
   Run,
+  | "getStartedAt"
   | "remainingMs"
   | "getTurns"
   | "getUnchangedTurns"
@@ -109,6 +110,9 @@ function _createRunStatusMethods(
   | "isDisposed"
 > {
   return {
+    getStartedAt: () => {
+      return state.startedAt;
+    },
     remainingMs: () => {
       return Math.max(0, WALL_BUDGET_MS - computeElapsedMs(state));
     },
@@ -315,6 +319,7 @@ function _createRunTimerAndStopMethods(
       }
       state.stopReason = reason;
       clearRunTimer(state);
+      evidence.ledger?.invalidatePublication();
       if (!evidence.abortController.signal.aborted) {
         evidence.abortController.abort();
       }

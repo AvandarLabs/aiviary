@@ -413,6 +413,85 @@ type RpcCheckAbortOptions = {
   delayedFile: string;
 };
 
+type RpcFinalVerifyAbortOptions = {
+  rpc: RpcSessionDriver;
+  birdHome: string;
+  completionEnteredFile: string;
+  completionReleaseFile: string;
+};
+
+/** Builds a check command that passes baseline and holds completion. */
+function _buildFinalVerifyCancelCheckCommand(
+  options: Readonly<{
+    baselineDoneFile: string;
+    completionEnteredFile: string;
+    completionReleaseFile: string;
+  }>,
+): string {
+  const baselineJson = JSON.stringify(options.baselineDoneFile);
+  const enteredJson = JSON.stringify(options.completionEnteredFile);
+  const releaseJson = JSON.stringify(options.completionReleaseFile);
+  return [
+    'node -e \'const fs = require("node:fs"); ',
+    'const ok = () => process.exit(fs.readFileSync("status.txt", "utf8") === "AFTER\\n" ? 0 : 1); ',
+    `if (!fs.existsSync(${baselineJson})) { fs.writeFileSync(${baselineJson}, "1"); ok(); } `,
+    `if (fs.existsSync(${releaseJson})) { ok(); } `,
+    `fs.writeFileSync(${enteredJson}, "ENTERED\\n"); `,
+    "const started = Date.now(); ",
+    `const poll = () => { if (fs.existsSync(${releaseJson}) || Date.now() - started > 10000) { ok(); } setTimeout(poll, 25); }; `,
+    "poll();'",
+  ].join("");
+}
+
+/** Drives RPC abort after entering completion/final verification wait. */
+async function _runRpcFinalVerificationAbortAndFreshPrompt(
+  options: Readonly<RpcFinalVerifyAbortOptions>,
+): Promise<void> {
+  const { rpc, birdHome, completionEnteredFile, completionReleaseFile } =
+    options;
+  const cursor = rpc.getEvents().length;
+  const promptPromise = rpc.sendCommand({
+    id: "p-final-verify-abort",
+    type: "prompt",
+    message: "Finish cleanly so final verification runs.",
+  });
+  await _waitForFileExists({ filePath: completionEnteredFile });
+  const abortPromise = rpc.sendCommand({
+    id: "abort-during-final-verify",
+    type: "abort",
+  });
+  // Allow pi's RPC loop to process abort while still in agent_before_settle,
+  // then release the completion check so it exits 0 (provisional pass).
+  await _waitMs(250);
+  await writeFile(completionReleaseFile, "RELEASE\n", "utf8");
+  expect((await abortPromise)["success"]).toBe(true);
+  await promptPromise;
+  await rpc.waitForEvent({ predicate: isAgentSettled, fromIndex: cursor });
+
+  const firstDirs = await listGuardRunDirectories(birdHome);
+  expect(firstDirs).toHaveLength(1);
+  const firstDir = firstDirs[0] ?? "";
+  const firstRows = await readLedgerRows(firstDir);
+  expect(_extractResultExits(firstRows)).toEqual([0, 0]);
+  expect(_findEndRows(firstRows)).toEqual([
+    expect.objectContaining({ type: "end", verdict: "unverified" }),
+  ]);
+  expect(rpc.getStderr()).toContain("Checks unverified:");
+  expect(rpc.getStderr()).not.toContain("Verified 1 declared check");
+
+  await sendSettledPrompt({
+    rpc,
+    id: "p-fresh-after-final-verify-abort",
+    message: "Fresh prompt after final verification abort.",
+  });
+  await _assertDistinctCancelAndFreshLedgers({
+    birdHome,
+    firstDir,
+    firstRows,
+    stderr: rpc.getStderr(),
+  });
+}
+
 type RpcPromptConfirmsOptions = {
   rpc: RpcSessionDriver;
   id: string;
@@ -1218,6 +1297,52 @@ describe("Magpie real-CLI M5 evidence gate and ledger", () => {
           holdFile,
           startedFile,
           delayedFile,
+        });
+      },
+    });
+  }, 60_000);
+
+  it("defeats a provisional pass as unverified when RPC abort arrives after entering final verification in agent_before_settle", async () => {
+    const fixture = await createTrackedFixture({
+      tracked: fixtures,
+      handlers: {
+        chat: createScriptedChatHandler([
+          createTextReplyStep("PROVISIONAL_PASS_BEFORE_ABORT"),
+          createTextReplyStep("FRESH_VERIFIED_AFTER_FINAL_ABORT"),
+        ]),
+      },
+    });
+    await writeFile(join(fixture.project, "status.txt"), "AFTER\n", "utf8");
+    const coordinationDirectory = join(fixture.root, "rpc-final-abort-coord");
+    await mkdir(coordinationDirectory, { recursive: true });
+    const baselineDoneFile = join(coordinationDirectory, "baseline.done");
+    const completionEnteredFile = join(
+      coordinationDirectory,
+      "completion.entered",
+    );
+    const completionReleaseFile = join(
+      coordinationDirectory,
+      "completion.release",
+    );
+    const checks = JSON.stringify([
+      {
+        id: "final-gate",
+        command: _buildFinalVerifyCancelCheckCommand({
+          baselineDoneFile,
+          completionEnteredFile,
+          completionReleaseFile,
+        }),
+      },
+    ]);
+    await withRpcDriver({
+      fixture,
+      extraArgs: [`--magpie-checks=${checks}`],
+      run: (rpc) => {
+        return _runRpcFinalVerificationAbortAndFreshPrompt({
+          rpc,
+          birdHome: fixture.birdHome,
+          completionEnteredFile,
+          completionReleaseFile,
         });
       },
     });

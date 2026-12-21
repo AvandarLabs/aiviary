@@ -242,6 +242,9 @@ export function disposeController(controller: GuardController): void {
     }
   });
   runsToDispose.forEach((run) => {
+    if (!run.isSettled()) {
+      run.evidence.ledger?.invalidatePublication();
+    }
     run.dispose();
   });
   controller.disposalPromise = Promise.all(

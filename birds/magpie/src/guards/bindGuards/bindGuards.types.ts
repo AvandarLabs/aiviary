@@ -78,6 +78,7 @@ export type RunSnapshot = {
 export type CreateRunOptions = {
   ctx: ExtensionContext;
   now?: () => number;
+  wallClock?: () => Date;
   pi?: Pick<ExtensionAPI, "appendEntry">;
   createShellFn?: typeof createShell;
 };
@@ -140,6 +141,22 @@ export type RunEvidenceBaselineFailure = {
   results: CheckResult[];
 };
 
+/** Pre-settlement verification outcome recorded in `agent_before_settle`. */
+export type PreSettleVerification =
+  | {
+      ok: true;
+      kind: "verified" | "failed";
+      attempt: number;
+      digest: string;
+    }
+  | {
+      ok: false;
+      kind: "verified" | "failed";
+      attempt: number;
+      reason: string;
+      observedDigest: string;
+    };
+
 /** Mutable per-run evidence state held beside M4 state on `Run`. */
 export type RunEvidenceState = {
   completion: CompletionState;
@@ -155,7 +172,7 @@ export type RunEvidenceState = {
   baselineFailure: RunEvidenceBaselineFailure | undefined;
   cwdDriftFailure: string | undefined;
   lastRecordedCompletionAttempt: number;
-  hasObservedFirstStart: boolean;
+  preSettleCheck: PreSettleVerification | undefined;
 };
 
 /** Final run-level evidence verdict computed once at `agent_settled`. */
@@ -203,6 +220,7 @@ export type Run = {
   getContext: () => ExtensionContext | undefined;
   setContext: (ctx: ExtensionContext) => void;
   getMode: () => ExtensionContext["mode"] | undefined;
+  getStartedAt: () => string;
   remainingMs: () => number;
   getTurns: () => number;
   getUnchangedTurns: () => number;
