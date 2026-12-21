@@ -11,7 +11,7 @@
 | --- | --------------------------------------------- | ------------- | ---------- | ------------------- | -------- |
 | M1  | Offline MVP                                   | -             | None       | -                   | Complete |
 | M2  | Freeze the baseline and establish evaluations | -             | M1         | -                   | Complete |
-| M3  | Single-model runtime                          | -             | M2         | M4                  | Pending  |
+| M3  | Single-model runtime                          | -             | M2         | M4                  | Complete |
 | M4  | Guards and budgets                            | -             | M2         | M3                  | Pending  |
 | M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Pending  |
 | M6  | Planning workflow                             | -             | M5         | -                   | Pending  |
@@ -86,7 +86,7 @@ M9 -> M10
   - Magpie detects a material gap between locally estimated input and the server-reported input and reports possible truncation.
   - A session keeps its selected model available, and status reports model and context information.
   - Magpie manages only models it names and does not unload models owned by other tools.
-- **Readiness & verification:** M2 provides a frozen baseline; tests can exercise the local model server and controlled failure responses.
+- **Readiness & verification:** M2 provides a frozen baseline. See [M3 integration verification](../magpie-runtime.md#integration-verification-at-80049b4) for fresh checks and the retained earlier live evidence.
 - **Deferred to milestone spec:** Runtime interface, server-specific operations, preflight thresholds, and status presentation.
 
 ## M4: Guards and Budgets

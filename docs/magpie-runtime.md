@@ -1086,3 +1086,30 @@ model build, quantization, or Modelfile requires an intentional update to
 `MAGPIE_MODEL.digest` (and any changed limits) alongside its tests and
 documentation. Magpie never falls back to another tag, downloads models, or
 accepts an unpinned digest at runtime.
+
+## Integration Verification at 80049b4
+
+The local integration checkout fast-forwarded to reviewed milestone tip
+`80049b479f43735a5279c9aa3c664180c0fe1e2a`. Its only change after reviewed
+code revision `01b883f55a40bec9f0429cc2b14382af368427ee` is the M3
+walkthrough. The earlier live evidence above remains associated with its stated
+revision, not this integration run.
+
+Fresh integration checks on Node 24.19.0 passed the full `pnpm check` gate
+(744 workspace and 353 script tests), 11 offline Harbor tests, CLI help and
+version, and rejection of a model override. A real interactive session loaded
+the pinned MLX model with 131072 active context and full GPU residency, read a
+disposable canary, edited a disposable file on a later turn, and displayed
+`3674/131072` in its status. The idle lease expiry advanced by two minutes
+while the session remained open; the model was left to expire naturally.
+
+The first check lacked the new `undici` dependency and failed type-check; a
+frozen install corrected the checkout. A subsequent check with Apple Python
+failed two isolation tests because it wrote bytecode caches under their
+protected temporary homes. With Homebrew Python first on PATH, one run also
+observed an abort-read test return `STALLED` at its 150 ms deadline. The full
+gate then passed and the affected file passed an isolated recheck and ten
+serial repeats, but the original stall remains an unresolved intermittent
+finding rather than proof of its cause. The two Stage 4b minor notes remain:
+helper-collection filenames in `metadata.ts` and `observations.ts`, and the
+accepted single-file boundary for the 470-line `fakeOllama.ts`.
