@@ -72,7 +72,6 @@ type VerifySettlementCwdOptions = {
 };
 
 type FinishValidateEndOptions = {
-  controller: GuardController;
   run: Run;
   ledger: Ledger;
   end: End;
@@ -315,21 +314,20 @@ async function _runFinalSettlementScan(
   });
 }
 
-/** Persists one `End` row and validates saved evidence for verified/failed. */
+/** Persists one `End` row and validates the returned `Evidence` once. */
 async function _finishAndValidateEnd(
   options: Readonly<FinishValidateEndOptions>,
 ): Promise<boolean> {
-  const { controller, run, ledger, end, selection } = options;
+  const { run, ledger, end, selection } = options;
   if (run.evidence.ledgerEndAttempted) {
     return false;
   }
   run.evidence.ledgerEndAttempted = true;
   try {
-    await ledger.finish(end);
+    const evidence = await ledger.finish(end);
     if (end.verdict === "unverified") {
       return true;
     }
-    const evidence = await controller.readEvidenceFn(ledger.ref);
     const lastCompletion =
       evidence.completions[evidence.completions.length - 1];
     const matchesSummary =
@@ -340,12 +338,17 @@ async function _finishAndValidateEnd(
       lastCompletion !== undefined &&
       lastCompletion.length === selection.checks.length;
     if (!matchesSummary) {
+      ledger.invalidatePublication();
       return false;
     }
     const allZero = lastCompletion.every((row) => {
       return row.exitCode === 0;
     });
-    return end.verdict === "verified" ? allZero : !allZero;
+    const isConsistent = end.verdict === "verified" ? allZero : !allZero;
+    if (!isConsistent) {
+      ledger.invalidatePublication();
+    }
+    return isConsistent;
   } catch {
     return false;
   }
@@ -513,7 +516,6 @@ async function _persistTerminalEndOrDowngrade(
   const { controller, run, selection } = options.context;
   const persisted = await run.trackInFlight(
     _finishAndValidateEnd({
-      controller,
       run,
       ledger: options.ledger,
       selection,
@@ -626,7 +628,6 @@ async function _persistUnverifiedEndIfWritable(
   const repairs = Math.min(run.evidence.completion.repairs, finalAttempt);
   await run.trackInFlight(
     _finishAndValidateEnd({
-      controller,
       run,
       ledger,
       selection,

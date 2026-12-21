@@ -8,6 +8,7 @@ import {
   MAX_CHECKPOINT_BYTES,
   MAX_CHECKPOINT_FILES,
   type PrivateRunStorage,
+  type PublishedManifest,
   type TreeIdentity,
   type WorkspaceSnapshot,
 } from "./checkpoint.types.ts";
@@ -36,6 +37,7 @@ export type RetainedPathTracker = {
 export type TreeOptions = {
   workspace: Workspace;
   storage: Pick<PrivateRunStorage, "runDirectory" | "runDirectoryIdentity">;
+  manifest: Readonly<PublishedManifest>;
   sourceMode: "git" | "plain";
   omissions: Record<string, number>;
   baselinePaths: ReadonlySet<string>;
@@ -369,6 +371,22 @@ async function _scanWorkspaceTree(
   });
 }
 
+/** Validates `TreeOptions` scope consistency and manifest SHA-256 format. */
+function _assertValidTreeOptions(options: Readonly<TreeOptions>): void {
+  const { workspace, manifest, sourceMode } = options;
+  if (
+    (sourceMode === "git" && workspace.git.status !== "repo") ||
+    (sourceMode === "plain" && workspace.git.status !== "none")
+  ) {
+    throw new Error("Captured tree scope contradicts workspace Git metadata.");
+  }
+  if (!_SHA256_HEX_PATTERN.test(manifest.sha256)) {
+    throw new Error(
+      "Captured tree identity requires a valid 64-hex manifest SHA-256.",
+    );
+  }
+}
+
 /**
  * Builds a read-only workspace tree identity scanner bound to one captured
  * checkpoint run, without mutating M4 progress snapshots, queues, or deltas.
@@ -378,13 +396,9 @@ async function _scanWorkspaceTree(
 export function createTreeIdentity(
   options: Readonly<TreeOptions>,
 ): TreeIdentity {
-  const { workspace, storage, sourceMode, omissions, baselinePaths } = options;
-  if (
-    (sourceMode === "git" && workspace.git.status !== "repo") ||
-    (sourceMode === "plain" && workspace.git.status !== "none")
-  ) {
-    throw new Error("Captured tree scope contradicts workspace Git metadata.");
-  }
+  _assertValidTreeOptions(options);
+  const { workspace, storage, manifest, sourceMode, omissions, baselinePaths } =
+    options;
   const runId = _extractRunIdFromDirectory(storage.runDirectory);
   const retainedTracker =
     options.retainedTracker ??
@@ -404,6 +418,11 @@ export function createTreeIdentity(
       dev: storage.runDirectoryIdentity.dev,
       ino: storage.runDirectoryIdentity.ino,
     }),
+    manifestIdentity: Object.freeze({
+      dev: manifest.identity.dev,
+      ino: manifest.identity.ino,
+    }),
+    manifestSha256: manifest.sha256,
     sourceMode,
     omissions: Object.freeze({ ...omissions }),
     scan: (declarationDigest) => {

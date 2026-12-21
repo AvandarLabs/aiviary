@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { openLedger, readEvidence } from "../evidence/ledger.ts";
+import type { openLedger } from "../evidence/ledger.ts";
 import type { runChecks } from "../evidence/runChecks.ts";
 import { escapeForDisplay } from "../safety/safetyConfirmHelpers.ts";
 import {
@@ -33,7 +33,6 @@ export type GuardController = {
   readonly wallClock: () => Date;
   readonly openLedgerFn: typeof openLedger;
   readonly runChecksFn: typeof runChecks;
-  readonly readEvidenceFn: typeof readEvidence;
   readonly resolveRealCwdFn: (cwd: string) => Promise<string>;
   readonly toolContext: GuardToolContext;
   readonly unsubscribes: Array<() => void>;

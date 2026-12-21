@@ -833,6 +833,13 @@ describe("Magpie real-CLI M5 evidence gate and ledger", () => {
       raw: JSON.stringify([{ id: "noop_secret", command: "true" }]),
       secret: "noop_secret",
     },
+    {
+      label: "assignment-only command",
+      raw: JSON.stringify([
+        { id: "assign_secret", command: "CHECK_MODE=unit" },
+      ]),
+      secret: "assign_secret",
+    },
   ])(
     "rejects $label --magpie-checks with zero chat, safe fix example, and no checkpoint",
     async ({ raw, secret }) => {

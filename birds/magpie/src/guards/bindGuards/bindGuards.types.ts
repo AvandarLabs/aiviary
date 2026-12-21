@@ -16,12 +16,7 @@ import type {
 } from "../checkpoint/checkpoint.types.ts";
 import type { CompletionState } from "../evidence/completion.ts";
 import type { Selection } from "../evidence/declarations.ts";
-import type {
-  EvidenceRun,
-  Ledger,
-  openLedger,
-  readEvidence,
-} from "../evidence/ledger.ts";
+import type { EvidenceRun, Ledger, openLedger } from "../evidence/ledger.ts";
 import type { CheckResult } from "../evidence/records.ts";
 import type {
   CreateBashToolFunction,
@@ -272,7 +267,6 @@ export type BindGuardsOptions = {
   createShellFn?: typeof createShell;
   openLedgerFn?: typeof openLedger;
   runChecksFn?: typeof runChecks;
-  readEvidenceFn?: typeof readEvidence;
   createBashToolFn?: CreateBashToolFunction;
   resolveRealCwdFn?: (cwd: string) => Promise<string>;
 };

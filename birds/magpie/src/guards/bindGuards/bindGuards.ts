@@ -2,7 +2,7 @@ import { Output } from "@avandar/aiviary-core";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { capture } from "../checkpoint/capture.ts";
 import { invalidateCompletionForTurnStart } from "../evidence/completion.ts";
-import { openLedger, readEvidence } from "../evidence/ledger.ts";
+import { openLedger } from "../evidence/ledger.ts";
 import { runChecks } from "../evidence/runChecks.ts";
 import { authorize } from "../safety/authorize.ts";
 import { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
@@ -319,7 +319,6 @@ function _createGuardController(
       }),
     openLedgerFn: options.openLedgerFn ?? openLedger,
     runChecksFn: options.runChecksFn ?? runChecks,
-    readEvidenceFn: options.readEvidenceFn ?? readEvidence,
     resolveRealCwdFn: options.resolveRealCwdFn ?? resolveDefaultRealCwd,
     unsubscribes: [],
     settlingRuns: new Set(),

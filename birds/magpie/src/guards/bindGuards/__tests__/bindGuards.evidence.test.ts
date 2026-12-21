@@ -158,7 +158,6 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
         readChecks,
         runChecksFn: runChecksSpy,
         openLedgerFn: openLedger,
-        readEvidenceFn: readEvidence,
       },
     });
     suite.trackSession(harness.session);
@@ -580,6 +579,7 @@ async function _setupProvisionalGreenWithHeldScan(
         finishSpy(end);
         return realLedger.finish(end);
       },
+      invalidatePublication: realLedger.invalidatePublication,
       close: async () => {
         closeSpy();
         return realLedger.close();
@@ -632,7 +632,6 @@ async function _setupProvisionalGreenWithHeldScan(
       captureFn: captureWrapped,
       openLedgerFn: openLedgerSpy,
       runChecksFn: runChecksSpy,
-      readEvidenceFn: readEvidence,
       readChecks: async () => {
         return { selection, launchCwd };
       },
@@ -2435,7 +2434,7 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(harness.onOneShotFailure).toHaveBeenCalledTimes(1);
   });
 
-  it("Q1: session_shutdown drains held final scan, held readEvidence, and superseded settling run ledger.finish", async () => {
+  it("Q1: session_shutdown drains held final scan, held single-pass ledger.finish, and superseded settling run ledger.finish", async () => {
     // Part 1: session_shutdown waits for a held final settlement scan.
     const scanCase = await _setupProvisionalGreenWithHeldScan({ mode: "rpc" });
     const settlePromise = scanCase.harness.ext.emit(
@@ -2465,12 +2464,14 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(scanShutdownResolved).toBe(true);
     expect(scanCase.closeSpy).toHaveBeenCalledTimes(1);
 
-    // Part 2: session_shutdown waits for held readEvidence validation.
+    // Part 2: session_shutdown waits for held single-pass ledger.finish.
     const fixture = await createSafetyTempFixture();
     suite.trackCleanup(fixture.cleanup);
     const launchCwd = await realpath(fixture.cwd);
     const readEntered = createDeferred<void>();
     const readRelease = createDeferred<void>();
+    let ledgerReadOpensDuringFinish = 0;
+    let inFinish = false;
     const readHarness = await createGuardTestHarness({
       mode: "rpc",
       cwd: fixture.cwd,
@@ -2478,11 +2479,31 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
         packageDir: fixture.packageDir,
         createWorkspaceFn: createWorkspace,
         captureFn: capture,
-        openLedgerFn: openLedger,
-        readEvidenceFn: async (expected) => {
-          readEntered.resolve();
-          await readRelease.promise;
-          return readEvidence(expected);
+        openLedgerFn: async (runOptions) => {
+          const opened = await openLedger({
+            ...runOptions,
+            io: {
+              open: (async (...args: Parameters<typeof open>) => {
+                if (inFinish && String(args[0]).endsWith("ledger.jsonl")) {
+                  ledgerReadOpensDuringFinish += 1;
+                }
+                return open(...args);
+              }) as typeof open,
+            },
+          });
+          return {
+            ...opened,
+            finish: async (end) => {
+              inFinish = true;
+              readEntered.resolve();
+              await readRelease.promise;
+              try {
+                return await opened.finish(end);
+              } finally {
+                inFinish = false;
+              }
+            },
+          };
         },
         runChecksFn: async (passOptions) => {
           return _recordSyntheticPass({
@@ -2548,6 +2569,7 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     readRelease.resolve();
     await Promise.all([readShutdownPromise, readSettlePromise]);
     expect(readShutdownResolved).toBe(true);
+    expect(ledgerReadOpensDuringFinish).toBeLessThanOrEqual(1);
 
     // Part 3: session_shutdown drains superseded settling Run 1 ledger.finish.
     const finishEntered = createDeferred<void>();

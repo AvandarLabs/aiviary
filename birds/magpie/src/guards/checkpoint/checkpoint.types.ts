@@ -116,10 +116,18 @@ export type CheckpointDelta = {
   deleted: number;
 };
 
+/** Verified identity and SHA-256 of a published private checkpoint manifest. */
+export type PublishedManifest = {
+  identity: FileIdentity;
+  sha256: string;
+};
+
 /** Read-only workspace tree identity scanner bound to one captured run. */
 export type TreeIdentity = Readonly<{
   runId: string;
   runDirectoryIdentity: Readonly<FileIdentity>;
+  manifestIdentity: Readonly<FileIdentity>;
+  manifestSha256: string;
   sourceMode: "git" | "plain";
   omissions: Readonly<Record<string, number>>;
   scan: (declarationDigest: string) => Promise<string>;

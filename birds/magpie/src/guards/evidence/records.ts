@@ -26,13 +26,16 @@ export const LEDGER_FILENAME = "ledger.jsonl";
 /** Relative checkpoint manifest filename referenced in Run records. */
 export const MANIFEST_RELATIVE_PATH = "manifest.json";
 
+/** Relative pathname pattern for retained private check output spills. */
+export const SPILL_RELATIVE_PATH_PATTERN =
+  /^spills\/bash-[0-9a-f]{16,64}\.log$/;
+
 const _MAX_END_REASON_BYTES = 1_024;
 const _RUN_ID_PATTERN = /^[0-9a-f]{16,64}$/;
 const _CHECK_ID_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
 const _SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const _SIGNED_DECIMAL_PATTERN = /^(?:0|-?[1-9][0-9]*)$/;
 const _UNSIGNED_DECIMAL_PATTERN = /^(?:0|[1-9][0-9]*)$/;
-const _SPILL_RELATIVE_PATH_PATTERN = /^spills\/bash-[0-9a-f]{16,64}\.log$/;
 const _ISO_TIMESTAMP_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const _UNPAIRED_SURROGATE_PATTERN =
@@ -59,10 +62,24 @@ export type CheckFailureKind =
   | "scan-error"
   | "storage-error";
 
+/** Decimal string encoding of a POSIX `(dev, ino)` file identity. */
+export type SerializedFileIdentity = {
+  dev: string;
+  ino: string;
+};
+
+/** Integrity metadata persisted for one retained private check output spill. */
+export type RetainedSpillRef = {
+  path: string;
+  identity: SerializedFileIdentity;
+  byteLength: number;
+  sha256: string;
+};
+
 /** Spill retention state recorded alongside one check result. */
 export type CheckSpillStatus =
   | { status: "none" }
-  | { status: "retained"; path: string }
+  | ({ status: "retained" } & RetainedSpillRef)
   | { status: "lost" };
 
 /** Final verdict recorded in the terminal End row of a run ledger. */
@@ -70,12 +87,6 @@ export type EvidenceVerdict = "verified" | "failed" | "unverified";
 
 /** Lowercase 64-hex SHA-256 tree digest or explicit `"unknown"` marker. */
 export type TreeDigestOrUnknown = string;
-
-/** Decimal string encoding of a POSIX `(dev, ino)` file identity. */
-export type SerializedFileIdentity = {
-  dev: string;
-  ino: string;
-};
 
 /** Opening run metadata row persisted first in `ledger.jsonl`. */
 export type RunRecord = {
@@ -87,6 +98,8 @@ export type RunRecord = {
   sourceMode: "git" | "plain";
   omissions: Record<string, number>;
   manifest: "manifest.json";
+  manifestIdentity: SerializedFileIdentity;
+  manifestSha256: string;
   checks: Check[];
   declarationDigest: string;
   startedAt: string;
@@ -231,13 +244,22 @@ const _TREE_DIGEST_OR_UNKNOWN_SCHEMA = z.union([
   z.string().regex(_SHA256_HEX_PATTERN),
 ]);
 
+const _SERIALIZED_FILE_IDENTITY_SCHEMA: z.ZodType<SerializedFileIdentity> =
+  z.strictObject({
+    dev: z.string().regex(_SIGNED_DECIMAL_PATTERN),
+    ino: z.string().regex(_UNSIGNED_DECIMAL_PATTERN),
+  });
+
 const _SPILL_STATUS_SCHEMA: z.ZodType<CheckSpillStatus> = z.discriminatedUnion(
   "status",
   [
     z.strictObject({ status: z.literal("none") }),
     z.strictObject({
       status: z.literal("retained"),
-      path: z.string().regex(_SPILL_RELATIVE_PATH_PATTERN),
+      path: z.string().regex(SPILL_RELATIVE_PATH_PATTERN),
+      identity: _SERIALIZED_FILE_IDENTITY_SCHEMA,
+      byteLength: _NONNEGATIVE_SAFE_INT,
+      sha256: z.string().regex(_SHA256_HEX_PATTERN),
     }),
     z.strictObject({ status: z.literal("lost") }),
   ],
@@ -291,13 +313,12 @@ const _RUN_RECORD_SCHEMA = z
           isAbsolute(cwd) && _isWellFormedUtf16(cwd) && !cwd.includes("\0")
         );
       }),
-    cwdIdentity: z.strictObject({
-      dev: z.string().regex(_SIGNED_DECIMAL_PATTERN),
-      ino: z.string().regex(_UNSIGNED_DECIMAL_PATTERN),
-    }),
+    cwdIdentity: _SERIALIZED_FILE_IDENTITY_SCHEMA,
     sourceMode: z.enum(["git", "plain"]),
     omissions: z.record(z.string().min(1), _NONNEGATIVE_SAFE_INT),
     manifest: z.literal(MANIFEST_RELATIVE_PATH),
+    manifestIdentity: _SERIALIZED_FILE_IDENTITY_SCHEMA,
+    manifestSha256: z.string().regex(_SHA256_HEX_PATTERN),
     checks: z
       .array(z.strictObject({ id: z.string(), command: z.string() }))
       .min(1)

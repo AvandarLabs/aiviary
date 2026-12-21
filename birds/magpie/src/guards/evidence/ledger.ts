@@ -16,6 +16,7 @@ import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 import { parseChecks } from "./declarations.ts";
 import {
   MAX_LEDGER_BYTES,
+  extractRetainedSpills,
   makeEffectiveLedgerIo,
   readAndVerifyManifest,
   readBoundedPrivateFile,
@@ -74,7 +75,8 @@ export type Ledger = {
   path: string;
   ref: EvidenceRef;
   append: (result: Readonly<CheckResult>) => Promise<void>;
-  finish: (end: Readonly<End>) => Promise<void>;
+  finish: (end: Readonly<End>) => Promise<Evidence>;
+  invalidatePublication: () => void;
   close: () => Promise<void>;
 };
 
@@ -97,7 +99,9 @@ type LedgerWrittenTracker = {
   getBytesWritten: () => bigint;
   getSha256: () => string;
   isFinished: () => boolean;
+  isPublished: () => boolean;
   isPoisoned: () => boolean;
+  isPublicationInvalidated: () => boolean;
 };
 
 type ExpectedRunRecordOptions = {
@@ -157,7 +161,9 @@ type OpenLedgerState = {
   hasher: Hash;
   results: ResultRecord[];
   finished: boolean;
+  published: boolean;
   poisoned: boolean;
+  publicationInvalidated: boolean;
 };
 
 const _LEDGER_TRACKERS = new WeakMap<TreeIdentity, LedgerWrittenTracker>();
@@ -193,6 +199,11 @@ function _buildExpectedRunRecord(
     sourceMode: checkpoint.tree.sourceMode,
     omissions: { ...checkpoint.tree.omissions },
     manifest: MANIFEST_RELATIVE_PATH,
+    manifestIdentity: {
+      dev: checkpoint.tree.manifestIdentity.dev.toString(10),
+      ino: checkpoint.tree.manifestIdentity.ino.toString(10),
+    },
+    manifestSha256: checkpoint.tree.manifestSha256,
     checks: selection.checks.map((check) => {
       return { id: check.id, command: check.command };
     }),
@@ -262,12 +273,12 @@ async function _appendEncodedLine(
 }
 
 /** Runs one exclusive writer mutation, poisoning and closing on any failure. */
-async function _runExclusiveWrite(
+async function _runExclusiveWrite<TResult>(
   options: Readonly<{
     state: OpenLedgerState;
-    operation: () => Promise<void>;
+    operation: () => Promise<TResult>;
   }>,
-): Promise<void> {
+): Promise<TResult> {
   const { state, operation } = options;
   if (
     state.poisoned ||
@@ -284,9 +295,9 @@ async function _runExclusiveWrite(
     }
     throw new Error("Evidence ledger is closed, finalized, or poisoned.");
   }
-  const pending = (async () => {
+  const pending = (async (): Promise<TResult> => {
     try {
-      await operation();
+      return await operation();
     } catch (error: unknown) {
       await _poisonAndCloseLedger(state);
       throw error;
@@ -300,7 +311,7 @@ async function _runExclusiveWrite(
       state.inFlight = undefined;
     },
   );
-  await pending;
+  return pending;
 }
 
 /** Opens and verifies a new exclusive `0600` `ledger.jsonl` handle. */
@@ -440,15 +451,13 @@ async function _verifySpillsAndDirectoryChain(
   options: Readonly<VerifySpillsAndDirectoryChainOptions>,
 ): Promise<void> {
   const { expected, results, expectedGuardsIdentity, io } = options;
-  const hasRetainedSpill = results.some((row) => {
-    return row.spill.status === "retained";
-  });
-  if (!hasRetainedSpill) {
+  const spills = extractRetainedSpills(results);
+  if (spills.length === 0) {
     return;
   }
   await verifyRetainedSpills({
     runDirectory: expected.checkpoint.directory,
-    results,
+    spills,
     io,
   });
   await _assertExpectedRunDirectory({
@@ -523,10 +532,10 @@ async function _appendResultToLedger(
   state.results.push(record);
 }
 
-/** Validates, appends, syncs, closes, and re-validates a terminal `End`. */
+/** Validates, appends, syncs, closes, and returns verified `Evidence` once. */
 async function _finishLedger(
   options: Readonly<{ state: OpenLedgerState; end: Readonly<End> }>,
-): Promise<void> {
+): Promise<Evidence> {
   const { state, end } = options;
   const endRecord = END_RECORD_SCHEMA.parse({
     version: LEDGER_RECORD_VERSION,
@@ -544,7 +553,12 @@ async function _finishLedger(
   }
   state.finished = true;
   await _closeLedgerHandleOnce(state);
-  await _readAndValidateEvidence({ expected: state.ref, io: state.io });
+  const evidence = await _readAndValidateEvidence({
+    expected: state.ref,
+    io: state.io,
+  });
+  state.published = !state.publicationInvalidated;
+  return evidence;
 }
 
 /** Builds the public `Ledger` handle backed by `state`. */
@@ -567,6 +581,10 @@ function _createLedgerHandle(state: OpenLedgerState): Ledger {
           return _finishLedger({ state, end });
         },
       });
+    },
+    invalidatePublication: () => {
+      state.publicationInvalidated = true;
+      state.published = false;
     },
     close: async () => {
       if (!state.finished) {
@@ -594,8 +612,14 @@ function _registerLedgerTracker(state: OpenLedgerState): void {
     isFinished: () => {
       return state.finished;
     },
+    isPublished: () => {
+      return state.published;
+    },
     isPoisoned: () => {
       return state.poisoned;
+    },
+    isPublicationInvalidated: () => {
+      return state.publicationInvalidated;
     },
   });
 }
@@ -625,7 +649,9 @@ function _createOpenLedgerState(
     hasher: createHash("sha256"),
     results: [],
     finished: false,
+    published: false,
     poisoned: false,
+    publicationInvalidated: false,
   };
   _registerLedgerTracker(state);
   return state;
@@ -699,23 +725,61 @@ export async function readEvidence(
   });
 }
 
+/** Checks that `tracker` is registered, published, unpoisoned, and valid. */
+function _isTrackerEligibleForFreshness(
+  options: Readonly<{
+    tracker: LedgerWrittenTracker | undefined;
+    expectedIdentity: Readonly<FileIdentity>;
+  }>,
+): boolean {
+  const { tracker, expectedIdentity } = options;
+  if (tracker === undefined) {
+    return false;
+  }
+  return (
+    areIdentitiesEqual({
+      left: expectedIdentity,
+      right: tracker.ledgerIdentity,
+    }) &&
+    !tracker.isPoisoned() &&
+    tracker.isFinished() &&
+    tracker.isPublished() &&
+    !tracker.isPublicationInvalidated()
+  );
+}
+
 /**
- * Returns `true` only when `expected` resolves to an intact verified ledger
- * with a complete baseline, at least one all-zero completion pass, intact
- * private files, and a fresh `checkpoint.tree.scan` matching `finalDigest`.
+ * Returns `true` only when `expected` references the original registered,
+ * published, unpoisoned, non-invalidated `checkpoint.tree` writer tracker,
+ * resolves to an intact verified ledger with a complete baseline and at least
+ * one all-zero completion pass, and matches a fresh `checkpoint.tree.scan`.
  *
- * Returns `false` on any drift, changed declaration, substitution, or error.
+ * Returns `false` on detached trees, invalidated publication, drift, changed
+ * declarations, substitution, or any error.
  */
 export async function isFresh(
   expected: Readonly<EvidenceRef>,
 ): Promise<boolean> {
   try {
+    const tracker = _LEDGER_TRACKERS.get(expected.checkpoint.tree);
+    if (
+      !_isTrackerEligibleForFreshness({
+        tracker,
+        expectedIdentity: expected.ledgerIdentity,
+      })
+    ) {
+      return false;
+    }
     const evidence = await readEvidence(expected);
     if (
       evidence.end.verdict !== "verified" ||
       evidence.baseline.length !== expected.selection.checks.length ||
       evidence.completions.length === 0 ||
-      !isKnownTreeDigest(evidence.end.finalDigest)
+      !isKnownTreeDigest(evidence.end.finalDigest) ||
+      !_isTrackerEligibleForFreshness({
+        tracker,
+        expectedIdentity: expected.ledgerIdentity,
+      })
     ) {
       return false;
     }
@@ -723,6 +787,10 @@ export async function isFresh(
       expected.selection.declarationDigest,
     );
     return (
+      _isTrackerEligibleForFreshness({
+        tracker,
+        expectedIdentity: expected.ledgerIdentity,
+      }) &&
       isKnownTreeDigest(currentDigest) &&
       currentDigest === evidence.end.finalDigest
     );

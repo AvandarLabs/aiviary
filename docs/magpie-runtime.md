@@ -1885,11 +1885,14 @@ or `{ kind: "declared", checks, declarationDigest }`) and
   and zero C0/C1 control characters or Unicode line/paragraph separators
   (`U+2028`, `U+2029`).
 - **Placeholder rejection and byte preservation:** Rejects obvious no-op
-  placeholders (`true`, `:`, `exit 0`, bare `exit`, standalone `echo`, and
-  standalone `printf`, including trimmed, quoted, grouped, commented, and
-  argument-bearing standalone forms) while preserving compound assertions
-  (such as `&&`, `||`, `;`, or pipelines), exact command bytes, leading or
-  internal spaces, and declaration order.
+  placeholders (`true`, `:`, `exit 0`, bare `exit`, standalone `echo`,
+  standalone `printf`, and assignment-only commands such as `CHECK_MODE=unit`
+  that leave an empty command vector after removing leading literal assignments,
+  including trimmed, quoted, grouped, commented, and argument-bearing standalone
+  forms) while keeping dynamic substitutions (such as `OUT=$(...)`) distinct,
+  retaining assignment-prefixed real checks (such as `NODE_ENV=test pnpm test`),
+  and preserving compound assertions (such as `&&`, `||`, `;`, or pipelines),
+  exact command bytes, leading or internal spaces, and declaration order.
 - **Declaration digest:** `buildDeclarationDigest(checks)` hashes UTF-8 JSON
   of ordered `[id, command]` pairs with SHA-256 so reordering entries or
   changing command bytes changes the digest.
@@ -1898,8 +1901,10 @@ or `{ kind: "declared", checks, declarationDigest }`) and
 
 `createTreeIdentity(options)` is exposed on `Checkpoint.tree` by `capture()`,
 providing frozen `runId` (extracted from the validated `run-<hex>` directory
-basename), captured `runDirectoryIdentity`, `sourceMode` (`"git"` or `"plain"`),
-frozen `omissions`, and `scan(declarationDigest)`:
+basename), captured `runDirectoryIdentity`, captured `manifestIdentity`
+(`(dev, ino)`) and `manifestSha256` from `publishManifestAtomically()`,
+`sourceMode` (`"git"` or `"plain"`), frozen `omissions`, and
+`scan(declarationDigest)`:
 
 - **Read-only isolation from M4 progress:** `tree.scan(declarationDigest)`
   performs fresh streaming `rescanWorkspace()` content reads even when file
@@ -1943,8 +1948,9 @@ checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
 - **Exclusive private append-only storage:** Before and after every write and
   read, Magpie validates the canonical owned `birdHome`, private `0700`
   `<birdHome>/guards`, and captured `0700` `run-<id>` directory identities plus
-  an intact `0600` `manifest.json` matching `cwd`, `sourceMode`, and
-  `omissions`. `openLedger()` creates `ledger.jsonl` exclusively with
+  an intact `0600` `manifest.json` matching the captured `manifestIdentity`,
+  `manifestSha256`, `cwd`, `sourceMode`, and `omissions`. `openLedger()`
+  creates `ledger.jsonl` exclusively with
   `O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_RDWR` at mode `0600`, compares
   open-handle and path identity, owner, exact `0600` mode, single hard link
   (`nlink === 1`), and expected byte count, appends and `fsync`s the opening
@@ -1954,7 +1960,8 @@ checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
   both write and read with strict discriminated Zod objects (`version: 1`),
   strict UTF-8 decoding, newline termination, and a 128 KiB line cap:
   - `run`: first row recording `runId`, canonical `cwd`, decimal `cwdIdentity`
-    (`dev`, `ino`), `sourceMode`, `omissions`, relative `manifest.json`, ordered
+    (`dev`, `ino`), `sourceMode`, `omissions`, relative `manifest.json`,
+    decimal `manifestIdentity` (`dev`, `ino`), `manifestSha256`, ordered
     `checks` with exact commands, recomputed `declarationDigest`, and
     `startedAt`.
   - `result`: per-check row recording `phase` (`baseline` attempt `0`,
@@ -1964,27 +1971,42 @@ checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
     `timeout`, `invalid-status`, `execution-error`, `scan-error`,
     `storage-error`), an escaped UTF-8 `tail` up to `4,096` bytes, `truncated`,
     and `spill` status (`none`, `lost`, or `retained` with a validated relative
-    `spills/bash-<hex>.log` path).
+    `spills/bash-<hex>.log` path, decimal `(dev, ino)` `identity`, exact
+    `byteLength`, and streaming `sha256` captured by M4 `retainSpill()`).
   - `end`: single terminal row recording `verdict` (`verified`, `failed`, or
     `unverified`), bounded `reason`, `finalAttempt`, `repairs` (`0` to `2`),
     `finalDigest` (64-hex or `"unknown"`), and `endedAt`.
-- **Identity pinning, read-back validation, and freshness:** `openLedger()` pins
-  the original `ledger.jsonl` `(dev, ino)` identity, `guards` directory
-  identity, written byte count, and running SHA-256 hash per `checkpoint.tree`
-  (rejecting a second ledger on the same checkpoint and enforcing tracking even
-  across value-cloned `EvidenceRef` copies). Replacing `ledger.jsonl` with an
-  identical byte-for-byte copy at a different inode, modifying it in place,
-  adding a hard link, loosening permissions, swapping a parent directory, or
-  deleting a referenced spill fails closed during `finish()` read-back and
-  `readEvidence()`.
+- **Identity pinning, single-pass publication, and freshness provenance:**
+  `openLedger()` pins the original `ledger.jsonl` `(dev, ino)` identity,
+  `guards` directory identity, written byte count, and running SHA-256 hash per
+  `checkpoint.tree` (rejecting a second ledger on the same checkpoint and
+  enforcing tracking across legitimate outer clones of `EvidenceRef` that still
+  reference the original `checkpoint.tree`). Replacing `ledger.jsonl` or
+  `manifest.json` with an identical byte-for-byte copy at a different inode,
+  modifying `ledger.jsonl` or `manifest.json` in place (including valid-schema
+  changes to manifest entries), adding a hard link, loosening permissions,
+  swapping a parent directory, or deleting, modifying (same or different
+  length), or replacing a referenced spill fails closed during single-pass
+  `finish()` read-back, `readEvidence()`, and `isFresh()`. `ledger.finish(end)`
+  validates and returns the verified `Evidence` once so settlement never
+  rereads the ledger, manifest, and spill set twice, and
+  `ledger.invalidatePublication()` immediately marks a run's ledger ineligible
+  for `isFresh()` if publication loses ownership or fails after End bytes were
+  written.
   Validation enforces consecutive attempts, exact declaration order, complete
   stable baseline and intermediate passes with constant known tree digests, and
-  intact private spills; only a complete all-zero final completion matching a
-  `verified` `end` can pass (an incomplete attempt explains `unverified` only).
-  `isFresh(expected)` requires a valid `verified` ledger and a fresh matching
+  intact private spills verified directly via `verifyRetainedSpills()` against
+  exact `(dev, ino)`, `byteLength`, and streaming `sha256`; only a complete
+  all-zero final completion matching a `verified` `end` can pass (an incomplete
+  attempt explains `unverified` only).
+  `readEvidence(expected)` remains usable for detached historical inspection,
+  whereas `isFresh(expected)` requires the original registered, successfully
+  published, unpoisoned, non-invalidated `checkpoint.tree` writer tracker
+  alongside a valid `verified` ledger and a fresh matching
   `checkpoint.tree.scan(declarationDigest)` using the original run's retained
-  path coverage, returning `false` on any drift, declaration change, or error.
-  A detached history file alone cannot authorize reuse.
+  path coverage. Detached or reconstructed tree references return `false` from
+  `isFresh()` without invoking their scanner, and any drift, declaration
+  change, or error returns `false`.
 
 ### Ledger Retention, Sensitive Data, Manual Inspection, and Cleanup
 
@@ -2039,11 +2061,16 @@ output and spill helpers (`checkOutput.ts`, `checkResultHelpers.ts`):
   code, or `execution-error`). Same-call `onUpdate` frames and normalized
   final or thrown results are bridged into a separate per-pass `createShell()`
   tracker so check output never overwrites the model's `run.shell.lastFailure()`
-  and paths quoted only in command text are never opened. Any failed,
-  conflicting, missing required, or pre-publication deleted spill records
-  `spill: { status: "lost" }` (preserving ordinary exit codes alongside spill
-  status) and stops the pass as incomplete: a zero exit with a lost spill can
-  never certify completion.
+  and paths quoted only in command text are never opened. Retained spills
+  propagate exact `(dev, ino)` identity, `byteLength`, and streaming `sha256`
+  from M4 `retainSpill()` through `createShell().takeRetainedSpill()` and are
+  verified directly on disk via `verifyRetainedSpills()` at check completion
+  and pass completion. Any failed, conflicting, missing required, altered
+  (same or different length), replaced, or deleted spill records
+  `spill: { status: "lost" }` (or fails pass completion as `spill-lost`,
+  preserving ordinary exit codes alongside spill status) and stops the pass as
+  incomplete: a zero exit with a lost, altered, or replaced spill can never
+  certify completion.
 - **Tree stability and sanitized 4 KiB output tails (`buildCheckTail`):**
   `runChecks()` scans the workspace immediately after every execution
   (including nonzero exits), records each row before advancing, continues
@@ -2159,9 +2186,11 @@ returning `omitted` still enables explicit omitted-check warnings):
      state, and tree digest match are all rechecked before `run.freeze()`.
      `settleChecks()` persists and syncs at most one terminal `End` row where
      writable (tracked via `run.trackInFlight()`), validates `verified` and
-     `failed` ledgers via `readEvidence()` (downgrading any mismatch or I/O
-     failure to `unverified` without appending a second `End`), closes the
-     ledger once, and releases run references.
+     `failed` ledgers from the single `Evidence` returned by
+     `ledger.finish(end)` (downgrading any mismatch or I/O failure to
+     `unverified`, invalidating publication eligibility on mismatch, and never
+     appending a second `End`), closes the ledger once, and releases run
+     references.
 - **Cancellation, Escape timing, and boundary draft semantics:**
   - At `agent_before_settle`, pi's low-level agent loop has already ended so
     `ctx.signal` can be absent. Pressing Escape may therefore wait for bounded
@@ -2237,7 +2266,7 @@ canary against local Ollama `0.40.21`.
 | Short output (`unit`, exit `1`, 1 stderr line) |                     `177` |                        `+234` |                                `2,124 / 2,065 / +59` |
 | Clipped output (`noisy`, exit `2`, 300 lines)  |                   `4,096` |                      `+4,331` |                             `3,148 / 2,065 / +1,083` |
 
-- **Real-CLI integration suite (`cliEvidence.integration.test.ts`, 16 tests):**
+- **Real-CLI integration suite (`cliEvidence.integration.test.ts`, 17 tests):**
   Proves red baseline flushed before first chat -> false claim -> edit -> green
   repair (`3` chat requests, exits `[1, 0, 1, 0, 0, 0]`, `1` verified `end`,
   exit `0`, exact edited bytes, private `0700`/`0600` retention under
@@ -2245,7 +2274,8 @@ canary against local Ollama `0.40.21`.
   exhaustion with noisy multi-thousand-line ANSI/bidi output (`4` retained
   byte-equal `0600` spills, `1` baseline, `3` completion attempts, `2` bounded
   escaped repair messages, unchanged prior entries, zero 4th chat, exit `1`),
-  empty/malformed/placeholder rejections with zero chat and safe fix copy,
+  empty/malformed/placeholder/assignment-only rejections with zero chat and safe
+  fix copy,
   omitted-check warning with ordinary exit and clean print/JSON stdout, pi
   last-value and `--` semantics plus unchanged `--help`/`--pi-help`/`--model`
   precedence, lost `ledger.jsonl` during chat, zero-exit mutating check,

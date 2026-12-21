@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import {
@@ -27,6 +27,7 @@ import {
   type CreateStorageOptions,
   type OpenBlobOptions,
   type PrivateRunStorage,
+  type PublishedManifest,
   type PublishManifestOptions,
 } from "./checkpoint.types.ts";
 
@@ -458,14 +459,55 @@ async function _unlinkQuietly(filePath: string): Promise<void> {
   }
 }
 
+/** Writes, syncs, and stats an exclusive temporary manifest file. */
+async function _writeExclusiveTempManifest(
+  options: Readonly<{ temporaryPath: string; payload: Buffer }>,
+): Promise<FileIdentity> {
+  const openFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    fsConstants.O_NOFOLLOW;
+  let temporaryHandle: FileHandle | undefined;
+  try {
+    temporaryHandle = await open(
+      options.temporaryPath,
+      openFlags,
+      _PRIVATE_FILE_MODE,
+    );
+    await temporaryHandle.writeFile(options.payload);
+    await temporaryHandle.sync();
+    const tempStats = await temporaryHandle.stat({ bigint: true });
+    return assertPrivateRegularFileStats({
+      stats: tempStats,
+      label: "checkpoint manifest temp file",
+      expectedSize: BigInt(options.payload.byteLength),
+    });
+  } catch (error: unknown) {
+    if (temporaryHandle !== undefined) {
+      await temporaryHandle.close().catch(() => {
+        return undefined;
+      });
+      temporaryHandle = undefined;
+      await _unlinkQuietly(options.temporaryPath);
+    }
+    throw error;
+  } finally {
+    if (temporaryHandle !== undefined) {
+      await temporaryHandle.close();
+    }
+  }
+}
+
 /**
- * Validates and atomically publishes `manifest.json` exclusively at `0600`.
+ * Validates and atomically publishes `manifest.json` exclusively at `0600`,
+ * returning its verified `(dev, ino)` identity and SHA-256 digest.
  *
  * Called by `capture` once all captured file blobs have been written cleanly.
  */
 export async function publishManifestAtomically(
   options: Readonly<PublishManifestOptions>,
-): Promise<void> {
+): Promise<PublishedManifest> {
   const { runDirectory, manifest, generateId = _generateHexId } = options;
   const validated = CHECKPOINT_MANIFEST_SCHEMA.parse(manifest);
   const payload = Buffer.from(`${JSON.stringify(validated, undefined, 2)}\n`);
@@ -475,27 +517,29 @@ export async function publishManifestAtomically(
   });
   const temporaryPath = join(runDirectory, `.manifest-${temporaryId}.tmp`);
   const manifestPath = join(runDirectory, "manifest.json");
-  const openFlags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    fsConstants.O_EXCL |
-    fsConstants.O_NOFOLLOW;
-  let temporaryHandle: FileHandle | undefined;
   let wasTemporaryCreated = false;
   try {
-    // Write to an exclusive temp file and hard-link into place to prevent overwrites.
-    temporaryHandle = await open(temporaryPath, openFlags, _PRIVATE_FILE_MODE);
+    // Write an exclusive temp file and hard-link into place to prevent overwrites.
+    const identity = await _writeExclusiveTempManifest({
+      temporaryPath,
+      payload,
+    });
     wasTemporaryCreated = true;
-    await temporaryHandle.writeFile(payload);
-    await temporaryHandle.close();
-    temporaryHandle = undefined;
     await link(temporaryPath, manifestPath);
     await unlink(temporaryPath);
     wasTemporaryCreated = false;
+    const publishedStats = await lstat(manifestPath, { bigint: true });
+    assertPrivateRegularFileStats({
+      stats: publishedStats,
+      label: "checkpoint manifest",
+      expectedIdentity: identity,
+      expectedSize: BigInt(payload.byteLength),
+    });
+    return {
+      identity,
+      sha256: createHash("sha256").update(payload).digest("hex"),
+    };
   } catch (error: unknown) {
-    if (temporaryHandle !== undefined) {
-      await temporaryHandle.close();
-    }
     if (wasTemporaryCreated) {
       await _unlinkQuietly(temporaryPath);
     }

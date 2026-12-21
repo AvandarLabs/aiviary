@@ -256,6 +256,16 @@ describe("parseChecks declaration validation", () => {
       "printf '%s\\n' pass",
       "/usr/bin/printf ok",
       "# comment only",
+      "CHECK_MODE=unit",
+      "  CHECK_MODE=unit  ",
+      "A=1 B='two' C=\"three\"",
+      "CHECK_MODE=",
+      "(CHECK_MODE=unit)",
+      "{ CHECK_MODE=unit; }",
+      "CHECK_MODE=unit;",
+      "CHECK_MODE=unit # comment",
+      "CHECK_MODE=unit >/dev/null",
+      "command --",
     ];
 
     placeholders.forEach((command) => {
@@ -267,6 +277,15 @@ describe("parseChecks declaration validation", () => {
 
     const validCommands = [
       "pnpm test",
+      "NODE_ENV=test pnpm test",
+      "CI=1 NODE_ENV=test grep -qx AFTER status.txt",
+      "OUT=$(pnpm test)",
+      "OUT=`pnpm test`",
+      'OUT="$(pnpm test)"',
+      "A=1 OUT=$(pnpm test)",
+      "OUT=${REQUIRED:?missing}",
+      "CHECK_MODE=unit && pnpm test",
+      "'CHECK_MODE=unit'",
       "grep -qx AFTER status.txt",
       "test -s status.txt",
       "exit 1",

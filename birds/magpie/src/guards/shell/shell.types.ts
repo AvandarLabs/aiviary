@@ -4,7 +4,7 @@ import type {
   ToolResultEvent,
   ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
-import type { Workspace } from "../safety/safety.types.ts";
+import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 
 /** Options for computing a bounded bash execution timeout in seconds. */
 export type TimeoutBudgetOptions = {
@@ -51,10 +51,18 @@ export type FinishShellOptions = {
   directory: string;
 };
 
+/** Verified identity, byte count, and SHA-256 captured for a retained spill. */
+export type RetainedSpill = {
+  path: string;
+  identity: FileIdentity;
+  byteLength: bigint;
+  sha256: string;
+};
+
 /** Function signature for validating and retaining one bash spill file. */
 export type RetainSpillFunction = (
   options: Readonly<RetainSpillOptions>,
-) => Promise<string>;
+) => Promise<RetainedSpill>;
 
 /** Per-run shell result tracker preserving validated spills and failures. */
 export type ShellGuard = {
@@ -62,5 +70,6 @@ export type ShellGuard = {
   finish: (
     options: Readonly<FinishShellOptions>,
   ) => Promise<ToolResultEventResult | undefined>;
+  takeRetainedSpill: (toolCallId: string) => RetainedSpill | undefined;
   lastFailure: () => ShellFailure | undefined;
 };

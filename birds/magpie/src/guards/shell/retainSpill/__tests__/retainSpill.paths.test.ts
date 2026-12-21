@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmod,
   link,
+  lstat,
   mkdir,
   readdir,
   readFile,
@@ -31,7 +33,7 @@ describe("retainSpill path and storage validation", () => {
     );
     await writeFile(spillPath, "verify basename\n");
 
-    const retainedPath = await retainSpill({
+    const { path: retainedPath } = await retainSpill({
       source: spillPath,
       workspace: fixture.workspace,
       directory: fixture.runDirectory,
@@ -48,13 +50,20 @@ describe("retainSpill path and storage validation", () => {
     );
     await writeFile(sourcePath, Buffer.alloc(0), { mode: 0o600 });
 
-    const retainedPath = await retainSpill({
+    const retained = await retainSpill({
       source: sourcePath,
       workspace: fixture.workspace,
       directory: fixture.runDirectory,
     });
-    const retainedBytes = await readFile(retainedPath);
+    const retainedBytes = await readFile(retained.path);
+    const retainedStats = await lstat(retained.path, { bigint: true });
     expect(retainedBytes.length).toBe(0);
+    expect(retained.byteLength).toBe(0n);
+    expect(retained.identity).toEqual({
+      dev: retainedStats.dev,
+      ino: retainedStats.ino,
+    });
+    expect(retained.sha256).toBe(createHash("sha256").digest("hex"));
   });
 
   it.skipIf(process.platform !== "darwin")(
@@ -76,7 +85,7 @@ describe("retainSpill path and storage validation", () => {
       });
       const aliasedSource = canonicalSource.replace(/^\/private/, "");
 
-      const retainedPath = await retainSpill({
+      const { path: retainedPath } = await retainSpill({
         source: aliasedSource,
         workspace: fixture.workspace,
         directory: fixture.runDirectory,

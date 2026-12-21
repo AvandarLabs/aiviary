@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
@@ -19,6 +20,12 @@ export type OpenedSpillDestination = {
   identity: FileIdentity;
 };
 
+/** Exact byte count and SHA-256 hex captured while streaming one spill. */
+export type StreamedSpillDigest = {
+  byteLength: bigint;
+  sha256: string;
+};
+
 /** Options for bounded streaming from an open spill source to destination. */
 export type StreamSpillBytesOptions = {
   sourceHandle: FileHandle;
@@ -30,7 +37,7 @@ type CreateSpillSinkOptions = {
   destinationHandle: FileHandle;
   expectedSize: bigint;
   onBytesRead: (chunkLength: bigint) => bigint;
-  onBytesWritten: (writtenLength: bigint) => void;
+  onChunkWritten: (chunk: Buffer, writtenLength: bigint) => void;
   onActiveWrite: (pendingWrite: Promise<void>) => void;
 };
 
@@ -38,7 +45,7 @@ type WriteSpillChunkOptions = {
   stream: Writable;
   chunk: Buffer;
   destinationHandle: FileHandle;
-  onBytesWritten: (writtenLength: bigint) => void;
+  onChunkWritten: (chunk: Buffer, writtenLength: bigint) => void;
   callback: (error?: Error | null) => void;
 };
 
@@ -46,6 +53,7 @@ type SpillStreamPair = {
   readStream: Readable;
   sinkStream: Writable;
   getByteCounts: () => { totalBytesRead: bigint; totalBytesWritten: bigint };
+  getSha256: () => string;
   waitForInFlightOperations: () => Promise<void>;
 };
 
@@ -225,7 +233,7 @@ function _writeChunkToSpillSink(
     chunk: options.chunk,
   }).then(
     (writtenBytes) => {
-      options.onBytesWritten(writtenBytes);
+      options.onChunkWritten(options.chunk, writtenBytes);
       if (!options.stream.destroyed) {
         options.callback();
       }
@@ -258,7 +266,7 @@ function _createSpillSinkStream(
           stream: this,
           chunk,
           destinationHandle: options.destinationHandle,
-          onBytesWritten: options.onBytesWritten,
+          onChunkWritten: options.onChunkWritten,
           callback,
         }),
       );
@@ -274,6 +282,7 @@ function _createSpillStreamPair(
   let totalBytesWritten = 0n;
   let activeRead: Promise<void> | undefined;
   let activeWrite: Promise<void> | undefined;
+  const hasher = createHash("sha256");
   const readStream = _createBoundedReadStream({
     sourceHandle: options.sourceHandle,
     onActiveRead: (pendingRead) => {
@@ -287,7 +296,8 @@ function _createSpillStreamPair(
       totalBytesRead += chunkLength;
       return totalBytesRead;
     },
-    onBytesWritten: (writtenLength) => {
+    onChunkWritten: (chunk, writtenLength) => {
+      hasher.update(chunk);
       totalBytesWritten += writtenLength;
     },
     onActiveWrite: (pendingWrite) => {
@@ -300,6 +310,9 @@ function _createSpillStreamPair(
     getByteCounts: () => {
       return { totalBytesRead, totalBytesWritten };
     },
+    getSha256: () => {
+      return hasher.digest("hex");
+    },
     waitForInFlightOperations: async () => {
       await Promise.allSettled([activeRead, activeWrite]);
     },
@@ -307,16 +320,20 @@ function _createSpillStreamPair(
 }
 
 /**
- * Streams raw bytes from source to destination and verifies exact byte counts.
+ * Streams raw bytes from source to destination, verifies exact byte counts,
+ * and returns the streamed byte length and SHA-256 hex digest.
  *
  * Called by `retainSpill` during private spill copying.
  */
 export async function streamSpillBytes(
   options: Readonly<StreamSpillBytesOptions>,
-): Promise<void> {
+): Promise<StreamedSpillDigest> {
   if (options.expectedSize === 0n) {
     await _verifyZeroByteSource(options.sourceHandle);
-    return;
+    return {
+      byteLength: 0n,
+      sha256: createHash("sha256").digest("hex"),
+    };
   }
   const streamPair = _createSpillStreamPair(options);
   try {
@@ -331,4 +348,8 @@ export async function streamSpillBytes(
   ) {
     throw new Error("Incomplete byte copy while retaining shell spill.");
   }
+  return {
+    byteLength: totalBytesWritten,
+    sha256: streamPair.getSha256(),
+  };
 }

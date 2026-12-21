@@ -7,6 +7,7 @@ import {
   type CheckpointObservation,
   type ManifestEntry,
   type PrivateRunStorage,
+  type PublishedManifest,
   type WorkspaceEnumerationDetail,
   type WorkspaceSnapshot,
 } from "./checkpoint.types.ts";
@@ -39,6 +40,7 @@ type CapturePathOptions = {
 type CheckpointHandleOptions = {
   workspace: Workspace;
   storage: PrivateRunStorage;
+  manifest: PublishedManifest;
   sourceMode: "git" | "plain";
   omissions: Record<string, number>;
   baselineSnapshot: WorkspaceSnapshot;
@@ -289,6 +291,7 @@ function _createCheckpointHandle(
   const {
     workspace,
     storage,
+    manifest,
     sourceMode,
     omissions,
     baselineSnapshot,
@@ -301,6 +304,7 @@ function _createCheckpointHandle(
   const tree = createTreeIdentity({
     workspace,
     storage,
+    manifest,
     sourceMode,
     omissions,
     baselinePaths,
@@ -356,7 +360,7 @@ export async function capture(
       omissions: enumeration.omissions,
       entries,
     };
-    await publishManifestAtomically({
+    const publishedManifest = await publishManifestAtomically({
       runDirectory: storage.runDirectory,
       manifest,
     });
@@ -364,6 +368,7 @@ export async function capture(
     return _createCheckpointHandle({
       workspace,
       storage,
+      manifest: publishedManifest,
       sourceMode: enumeration.sourceMode,
       omissions: enumeration.omissions,
       baselineSnapshot,

@@ -60,6 +60,9 @@ function _assertRunMatchesExpected(
     actual.sourceMode !== expected.sourceMode ||
     !areOmissionsEqual({ left: actual.omissions, right: expected.omissions }) ||
     actual.manifest !== expected.manifest ||
+    actual.manifestIdentity.dev !== expected.manifestIdentity.dev ||
+    actual.manifestIdentity.ino !== expected.manifestIdentity.ino ||
+    actual.manifestSha256 !== expected.manifestSha256 ||
     actual.declarationDigest !== expected.declarationDigest ||
     actual.startedAt !== expected.startedAt ||
     !checksMatch

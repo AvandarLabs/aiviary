@@ -3,7 +3,7 @@ import type { FileHandle, lstat } from "node:fs/promises";
 import { z } from "zod";
 import { areIdentitiesEqual } from "../../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
 import type { FileIdentity } from "../../safety/safety.types.ts";
-import type { RetainSpillOptions } from "../shell.types.ts";
+import type { RetainedSpill, RetainSpillOptions } from "../shell.types.ts";
 import {
   assertSourceStatsMatch,
   ensureValidatedSpillsDirectory,
@@ -23,7 +23,11 @@ import {
 import type { OpenedSpillDestination } from "./spillStreamHelpers.ts";
 
 export { SPILL_FILENAME_PATTERN } from "./spillPathHelpers.ts";
-export type { RetainSpillIo, RetainSpillOptions } from "../shell.types.ts";
+export type {
+  RetainedSpill,
+  RetainSpillIo,
+  RetainSpillOptions,
+} from "../shell.types.ts";
 
 const _RETAIN_SPILL_INPUT_SCHEMA = z.object({
   source: z.string().min(1),
@@ -59,11 +63,12 @@ function _assertDestinationStatsValid(
 ): void {
   const { destinationStats, expectedIdentity, expectedSize, stageLabel } =
     options;
-  const destinationModeBits = Number(destinationStats.mode & 0o777n);
+  const destinationModeBits = Number(destinationStats.mode & 0o7777n);
   if (
     destinationStats.isSymbolicLink() ||
     !destinationStats.isFile() ||
-    (destinationModeBits & 0o077) !== 0 ||
+    destinationStats.nlink !== 1n ||
+    destinationModeBits !== 0o600 ||
     !areIdentitiesEqual({
       left: { dev: destinationStats.dev, ino: destinationStats.ino },
       right: expectedIdentity,
@@ -172,17 +177,37 @@ async function _finalizeDestinationFile(
   return options.destination.destinationPath;
 }
 
+/** Closes and unlinks an uncommitted destination spill after a copy error. */
+async function _abortDestinationCopy(
+  options: Readonly<{
+    openDestinationHandle: FileHandle | undefined;
+    destination: OpenedSpillDestination;
+    io: EffectiveSpillIo;
+  }>,
+): Promise<void> {
+  if (options.openDestinationHandle !== undefined) {
+    await options.openDestinationHandle.close().catch(() => {
+      return undefined;
+    });
+  }
+  await _cleanupUncommittedSpill({
+    destinationPath: options.destination.destinationPath,
+    identity: options.destination.identity,
+    io: options.io,
+  });
+}
+
 /** Copies a verified open spill source into an exclusive private file. */
 async function _copyValidatedSourceToDestination(
   options: Readonly<CopyValidatedSpillOptions>,
-): Promise<string> {
+): Promise<RetainedSpill> {
   const destination = await openExclusiveSpillDestination({
     spillsDirectory: options.spillsDirectory,
     io: options.io,
   });
   let openDestinationHandle: FileHandle | undefined = destination.fileHandle;
   try {
-    await streamSpillBytes({
+    const streamed = await streamSpillBytes({
       sourceHandle: options.sourceHandle,
       destinationHandle: destination.fileHandle,
       expectedSize: options.openedStats.size,
@@ -195,20 +220,24 @@ async function _copyValidatedSourceToDestination(
       lstatFunction: options.io.lstat,
     });
     openDestinationHandle = undefined;
-    return await _finalizeDestinationFile({
+    const retainedPath = await _finalizeDestinationFile({
       destination,
       expectedSize: options.openedStats.size,
       lstatFunction: options.io.lstat,
     });
+    return {
+      path: retainedPath,
+      identity: {
+        dev: destination.identity.dev,
+        ino: destination.identity.ino,
+      },
+      byteLength: streamed.byteLength,
+      sha256: streamed.sha256,
+    };
   } catch (error: unknown) {
-    if (openDestinationHandle !== undefined) {
-      await openDestinationHandle.close().catch(() => {
-        return undefined;
-      });
-    }
-    await _cleanupUncommittedSpill({
-      destinationPath: destination.destinationPath,
-      identity: destination.identity,
+    await _abortDestinationCopy({
+      openDestinationHandle,
+      destination,
       io: options.io,
     });
     throw error;
@@ -217,13 +246,14 @@ async function _copyValidatedSourceToDestination(
 
 /**
  * Copies a validated temporary pi bash spill file into durable private run
- * storage and returns the retained file path.
+ * storage and returns its path, `(dev, ino)` identity, byte length, and
+ * streaming SHA-256 digest.
  *
  * Called by `createShell` when finalizing a bash result that spilled output.
  */
 export async function retainSpill(
   options: Readonly<RetainSpillOptions>,
-): Promise<string> {
+): Promise<RetainedSpill> {
   const parsedOptions = _RETAIN_SPILL_INPUT_SCHEMA.safeParse(options);
   if (!parsedOptions.success) {
     throw new Error("Spill retention requires valid source and directory.");

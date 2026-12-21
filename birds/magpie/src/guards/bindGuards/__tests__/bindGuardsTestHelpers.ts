@@ -254,6 +254,8 @@ export type CreateStubCheckpointOptions = {
   scanImpl?: (declarationDigest: string) => Promise<string>;
   runId?: string;
   runDirectoryIdentity?: FileIdentity;
+  manifestIdentity?: FileIdentity;
+  manifestSha256?: string;
   sourceMode?: "git" | "plain";
   omissions?: Record<string, number>;
 };
@@ -286,10 +288,15 @@ function _createStubTree(
   const runDirectoryIdentity = Object.freeze({
     ...(stubOptions.runDirectoryIdentity ?? { dev: 1n, ino: 30n }),
   });
+  const manifestIdentity = Object.freeze({
+    ...(stubOptions.manifestIdentity ?? { dev: 1n, ino: 31n }),
+  });
   return {
     tree: Object.freeze({
       runId: stubOptions.runId ?? _deriveStubRunId(directory),
       runDirectoryIdentity,
+      manifestIdentity,
+      manifestSha256: stubOptions.manifestSha256 ?? "0".repeat(64),
       sourceMode: stubOptions.sourceMode ?? "plain",
       omissions: Object.freeze({ ...(stubOptions.omissions ?? {}) }),
       scan,

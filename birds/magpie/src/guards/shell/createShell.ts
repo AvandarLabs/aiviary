@@ -31,6 +31,7 @@ import {
 import { retainSpill } from "./retainSpill/retainSpill.ts";
 import type {
   FinishShellOptions,
+  RetainedSpill,
   RetainSpillFunction,
   ShellFailure,
   ShellGuard,
@@ -39,6 +40,7 @@ import type {
 export { SPILL_LOSS_MESSAGE } from "./footerHelpers.ts";
 export type {
   FinishShellOptions,
+  RetainedSpill,
   RetainSpillFunction,
   ShellFailure,
   ShellGuard,
@@ -79,13 +81,14 @@ async function _retainDetailsSpill(
     expectedPath: sourcePath,
   });
   try {
-    const retainedPath = await outcomeOptions.retainSpillFunction({
+    const retainedSpill = await outcomeOptions.retainSpillFunction({
       source: sourcePath,
       workspace: outcomeOptions.workspace,
       directory: outcomeOptions.directory,
     });
+    const retainedPath = retainedSpill.path;
     return {
-      retainedPath,
+      retainedSpill,
       result: makeModifiedToolResult({
         event,
         content: rewriteFooterInContent({
@@ -152,13 +155,14 @@ async function _retainThrownSavedSpill(
   const { outcomeOptions, sourcePath, prefixBeforeMessage } = options;
   const { event, analysis } = outcomeOptions;
   try {
-    const retainedPath = await outcomeOptions.retainSpillFunction({
+    const retainedSpill = await outcomeOptions.retainSpillFunction({
       source: sourcePath,
       workspace: outcomeOptions.workspace,
       directory: outcomeOptions.directory,
     });
+    const retainedPath = retainedSpill.path;
     return {
-      retainedPath,
+      retainedSpill,
       result: makeModifiedToolResult({
         event,
         content: rewriteFooterInContent({
@@ -189,7 +193,7 @@ async function _buildThrownSpillOutcome(
 ): Promise<ShellFinishOutcome> {
   const { event, analysis, pendingCall } = options;
   if (pendingCall === undefined || pendingCall.status === "conflicted") {
-    return { result: undefined, retainedPath: undefined };
+    return { result: undefined, retainedSpill: undefined };
   }
   if (pendingCall.status === "saved") {
     const matchedSaved = matchSavedTerminalFooter({
@@ -206,7 +210,7 @@ async function _buildThrownSpillOutcome(
   }
   const matchedFailed = matchFailedTerminalFooter({ body: analysis.body });
   return matchedFailed === undefined
-    ? { result: undefined, retainedPath: undefined }
+    ? { result: undefined, retainedSpill: undefined }
     : makeSanitizedLossOutcome({
         event,
         analysis,
@@ -227,7 +231,7 @@ async function _buildBashFinishOutcome(
   }
   if (analysis.hasStructuredSpillKey) {
     return {
-      retainedPath: undefined,
+      retainedSpill: undefined,
       result: makeModifiedToolResult({
         event,
         content: event.content,
@@ -238,7 +242,7 @@ async function _buildBashFinishOutcome(
       }),
     };
   }
-  return { result: undefined, retainedPath: undefined };
+  return { result: undefined, retainedSpill: undefined };
 }
 
 /** Merges one extracted bash update into per-call pending spill state. */
@@ -308,10 +312,11 @@ async function _finalizeBashResult(
 ): Promise<{
   result: ToolResultEventResult | undefined;
   failure: ShellFailure | undefined;
+  retainedSpill: RetainedSpill | undefined;
 }> {
   const { finishOptions, pendingSpillsByCallId, retainSpillFunction } = options;
   if (!isBashToolResult(finishOptions.event)) {
-    return { result: undefined, failure: undefined };
+    return { result: undefined, failure: undefined, retainedSpill: undefined };
   }
   const bashEvent = finishOptions.event;
   const pendingCall = pendingSpillsByCallId.get(bashEvent.toolCallId);
@@ -327,10 +332,52 @@ async function _finalizeBashResult(
   });
   return {
     result: outcome.result,
+    retainedSpill: outcome.retainedSpill,
     failure: makeFailureFromCandidate({
       candidate: analysis.failureCandidate,
-      retainedPath: outcome.retainedPath,
+      retainedPath: outcome.retainedSpill?.path,
     }),
+  };
+}
+
+/** Stores or clears one call's retained spill metadata after finish. */
+function _storeRetainedSpillForCall(
+  options: Readonly<{
+    retainedSpillsByCallId: Map<string, RetainedSpill>;
+    event: FinishShellOptions["event"];
+    retainedSpill: RetainedSpill | undefined;
+  }>,
+): void {
+  if (!isBashToolResult(options.event)) {
+    return;
+  }
+  if (options.retainedSpill !== undefined) {
+    options.retainedSpillsByCallId.set(
+      options.event.toolCallId,
+      options.retainedSpill,
+    );
+  } else {
+    options.retainedSpillsByCallId.delete(options.event.toolCallId);
+  }
+}
+
+/** Removes and clones one call's retained spill metadata if present. */
+function _takeRetainedSpillForCall(
+  options: Readonly<{
+    retainedSpillsByCallId: Map<string, RetainedSpill>;
+    toolCallId: string;
+  }>,
+): RetainedSpill | undefined {
+  const retained = options.retainedSpillsByCallId.get(options.toolCallId);
+  if (retained === undefined) {
+    return undefined;
+  }
+  options.retainedSpillsByCallId.delete(options.toolCallId);
+  return {
+    path: retained.path,
+    identity: { dev: retained.identity.dev, ino: retained.identity.ino },
+    byteLength: retained.byteLength,
+    sha256: retained.sha256,
   };
 }
 
@@ -345,6 +392,7 @@ export function createShell(
   retainSpillFunction: RetainSpillFunction = retainSpill,
 ): ShellGuard {
   const pendingSpillsByCallId = new Map<string, PendingCallSpill>();
+  const retainedSpillsByCallId = new Map<string, RetainedSpill>();
   let recordedFailure: ShellFailure | undefined;
 
   return {
@@ -359,10 +407,18 @@ export function createShell(
         pendingSpillsByCallId,
         retainSpillFunction,
       });
+      _storeRetainedSpillForCall({
+        retainedSpillsByCallId,
+        event: finishOptions.event,
+        retainedSpill: finalized.retainedSpill,
+      });
       if (finalized.failure !== undefined) {
         recordedFailure = finalized.failure;
       }
       return finalized.result;
+    },
+    takeRetainedSpill: (toolCallId: string): RetainedSpill | undefined => {
+      return _takeRetainedSpillForCall({ retainedSpillsByCallId, toolCallId });
     },
     lastFailure: (): ShellFailure | undefined => {
       return recordedFailure === undefined ? undefined : { ...recordedFailure };

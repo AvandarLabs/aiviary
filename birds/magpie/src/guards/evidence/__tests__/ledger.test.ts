@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   chmod,
   copyFile,
@@ -391,6 +392,11 @@ describe("evidence ledger validation and freshness", () => {
         sourceMode: checkpoint.tree.sourceMode,
         omissions: { ...checkpoint.tree.omissions },
         manifest: "manifest.json",
+        manifestIdentity: {
+          dev: checkpoint.tree.manifestIdentity.dev.toString(10),
+          ino: checkpoint.tree.manifestIdentity.ino.toString(10),
+        },
+        manifestSha256: checkpoint.tree.manifestSha256,
         checks: selection.checks.map((check) => {
           return { id: check.id, command: check.command };
         }),
@@ -990,8 +996,20 @@ describe("evidence ledger validation and freshness", () => {
     await mkdir(spillsDir, { mode: 0o700 });
     const spillRelative = "spills/bash-0123456789abcdef0123456789abcdef.log";
     const spillAbsolute = join(checkpoint.directory, spillRelative);
-    await writeFile(spillAbsolute, "full test log\n", { mode: 0o600 });
+    const spillOriginalBytes = Buffer.from("full test log\n", "utf8");
+    await writeFile(spillAbsolute, spillOriginalBytes, { mode: 0o600 });
     await chmod(spillAbsolute, 0o600);
+    const spillStats = await lstat(spillAbsolute, { bigint: true });
+    const retainedSpill: CheckResult["spill"] = {
+      status: "retained",
+      path: spillRelative,
+      identity: {
+        dev: spillStats.dev.toString(10),
+        ino: spillStats.ino.toString(10),
+      },
+      byteLength: spillOriginalBytes.byteLength,
+      sha256: createHash("sha256").update(spillOriginalBytes).digest("hex"),
+    };
 
     const ledger = await openLedger({
       selection,
@@ -1007,7 +1025,7 @@ describe("evidence ledger validation and freshness", () => {
         digest,
         exitCode: 1,
         truncated: true,
-        spill: { status: "retained", path: spillRelative },
+        spill: retainedSpill,
       }),
     );
     await ledger.append(
@@ -1018,7 +1036,7 @@ describe("evidence ledger validation and freshness", () => {
         digest,
         exitCode: 0,
         truncated: true,
-        spill: { status: "retained", path: spillRelative },
+        spill: retainedSpill,
       }),
     );
     await ledger.finish({
@@ -1036,6 +1054,50 @@ describe("evidence ledger validation and freshness", () => {
     await expect(readEvidence(ledger.ref)).rejects.toThrow();
     await chmod(spillAbsolute, 0o600);
     expect(await isFresh(ledger.ref)).toBe(true);
+
+    // Same-length in-place edit on same inode fails streaming SHA-256 check.
+    const sameLenHandle = await open(spillAbsolute, "r+");
+    try {
+      const forged = Buffer.from("FAKE test log\n", "utf8");
+      await sameLenHandle.write(forged, 0, forged.byteLength, 0);
+    } finally {
+      await sameLenHandle.close();
+    }
+    await expect(readEvidence(ledger.ref)).rejects.toThrow(/SHA-256|digest/i);
+    expect(await isFresh(ledger.ref)).toBe(false);
+
+    // Different-length in-place truncation fails byte-length check.
+    const truncHandle = await open(spillAbsolute, "r+");
+    try {
+      await truncHandle.truncate(4);
+    } finally {
+      await truncHandle.close();
+    }
+    await expect(readEvidence(ledger.ref)).rejects.toThrow(/byte count/i);
+    expect(await isFresh(ledger.ref)).toBe(false);
+
+    // Restore original bytes on the original inode -> fresh again.
+    const restoreSpillHandle = await open(spillAbsolute, "r+");
+    try {
+      await restoreSpillHandle.truncate(0);
+      await restoreSpillHandle.write(
+        spillOriginalBytes,
+        0,
+        spillOriginalBytes.byteLength,
+        0,
+      );
+    } finally {
+      await restoreSpillHandle.close();
+    }
+    expect(await isFresh(ledger.ref)).toBe(true);
+
+    // Same-path replacement with byte-identical copy on a new inode fails.
+    const replacementSpill = join(spillsDir, "replacement.log");
+    await writeFile(replacementSpill, spillOriginalBytes, { mode: 0o600 });
+    await chmod(replacementSpill, 0o600);
+    await rename(replacementSpill, spillAbsolute);
+    await expect(readEvidence(ledger.ref)).rejects.toThrow(/identity/i);
+    expect(await isFresh(ledger.ref)).toBe(false);
 
     // Deleting retained spill invalidates evidence immediately.
     await unlink(spillAbsolute);
@@ -1538,6 +1600,9 @@ describe("evidence ledger validation and freshness", () => {
         spill: {
           status: "retained",
           path: "spills/bash-ffffffffffffffffffffffffffffffff.log",
+          identity: { dev: "1", ino: "999999" },
+          byteLength: 10,
+          sha256: "a".repeat(64),
         },
       }),
     );
@@ -1713,6 +1778,11 @@ describe("evidence ledger validation and freshness", () => {
           sourceMode: poisonOpenCheckpoint.tree.sourceMode,
           omissions: { ...poisonOpenCheckpoint.tree.omissions },
           manifest: "manifest.json",
+          manifestIdentity: {
+            dev: poisonOpenCheckpoint.tree.manifestIdentity.dev.toString(10),
+            ino: poisonOpenCheckpoint.tree.manifestIdentity.ino.toString(10),
+          },
+          manifestSha256: poisonOpenCheckpoint.tree.manifestSha256,
           checks: selection.checks.map((check) => {
             return { id: check.id, command: check.command };
           }),
@@ -1847,5 +1917,446 @@ describe("evidence ledger validation and freshness", () => {
     await expect(firstAppend).rejects.toThrow();
     await expect(secondAppend).rejects.toThrow();
     expect(events).toEqual(["write-done", "close"]);
+  });
+
+  it("pins captured manifest identity and SHA-256 across openLedger, finish, readEvidence, and isFresh", async () => {
+    const selection = _declareChecks([{ id: "unit", command: "pnpm test" }]);
+
+    // 1. Valid-schema edit to manifest entry inventory on the same inode fails
+    // openLedger before opening.
+    const preOpenEditFixture = await createCheckpointTempFixture();
+    await writeFile(join(preOpenEditFixture.cwd, "app.txt"), "v1\n", "utf8");
+    const preOpenEditWorkspace = await createWorkspace({
+      cwd: preOpenEditFixture.cwd,
+      packageDir: preOpenEditFixture.packageDir,
+    });
+    const preOpenEditCheckpoint = await capture(preOpenEditWorkspace);
+    const preOpenManifestPath = join(
+      preOpenEditCheckpoint.directory,
+      "manifest.json",
+    );
+    const parsedPreManifest = JSON.parse(
+      await readFile(preOpenManifestPath, "utf8"),
+    ) as Record<string, unknown>;
+    const emptiedManifestBytes = Buffer.from(
+      `${JSON.stringify({ ...parsedPreManifest, entries: [] }, undefined, 2)}\n`,
+      "utf8",
+    );
+    const preEditHandle = await open(preOpenManifestPath, "r+");
+    try {
+      await preEditHandle.truncate(0);
+      await preEditHandle.write(
+        emptiedManifestBytes,
+        0,
+        emptiedManifestBytes.byteLength,
+        0,
+      );
+    } finally {
+      await preEditHandle.close();
+    }
+    await expect(
+      openLedger({
+        selection,
+        workspace: preOpenEditWorkspace,
+        checkpoint: preOpenEditCheckpoint,
+        startedAt: _RUN_STARTED_AT,
+      }),
+    ).rejects.toThrow(/manifest/i);
+
+    // 2. Same-path manifest replacement with identical bytes fails openLedger.
+    const preOpenSwapFixture = await createCheckpointTempFixture();
+    await writeFile(join(preOpenSwapFixture.cwd, "app.txt"), "v1\n", "utf8");
+    const preOpenSwapWorkspace = await createWorkspace({
+      cwd: preOpenSwapFixture.cwd,
+      packageDir: preOpenSwapFixture.packageDir,
+    });
+    const preOpenSwapCheckpoint = await capture(preOpenSwapWorkspace);
+    const preSwapManifestPath = join(
+      preOpenSwapCheckpoint.directory,
+      "manifest.json",
+    );
+    const preSwapCopyPath = join(
+      preOpenSwapCheckpoint.directory,
+      "manifest-copy.json",
+    );
+    await copyFile(preSwapManifestPath, preSwapCopyPath);
+    await chmod(preSwapCopyPath, 0o600);
+    await rename(preSwapCopyPath, preSwapManifestPath);
+    await expect(
+      openLedger({
+        selection,
+        workspace: preOpenSwapWorkspace,
+        checkpoint: preOpenSwapCheckpoint,
+        startedAt: _RUN_STARTED_AT,
+      }),
+    ).rejects.toThrow(/manifest|identity/i);
+
+    // 3. Post-finish valid-schema manifest inventory edit and same-path
+    // replacement both invalidate readEvidence and isFresh.
+    const postFixture = await createCheckpointTempFixture();
+    await writeFile(join(postFixture.cwd, "app.txt"), "v1\n", "utf8");
+    const postWorkspace = await createWorkspace({
+      cwd: postFixture.cwd,
+      packageDir: postFixture.packageDir,
+    });
+    const postCheckpoint = await capture(postWorkspace);
+    const postDigest = await postCheckpoint.tree.scan(
+      selection.declarationDigest,
+    );
+    const postLedger = await openLedger({
+      selection,
+      workspace: postWorkspace,
+      checkpoint: postCheckpoint,
+      startedAt: _RUN_STARTED_AT,
+    });
+    await postLedger.append(
+      _makeOrdinaryResult({
+        phase: "baseline",
+        attempt: 0,
+        id: "unit",
+        digest: postDigest,
+        exitCode: 0,
+      }),
+    );
+    await postLedger.append(
+      _makeOrdinaryResult({
+        phase: "completion",
+        attempt: 1,
+        id: "unit",
+        digest: postDigest,
+        exitCode: 0,
+      }),
+    );
+    await postLedger.finish({
+      verdict: "verified",
+      reason: "All checks passed.",
+      finalAttempt: 1,
+      repairs: 0,
+      finalDigest: postDigest,
+      endedAt: _RUN_ENDED_AT,
+    });
+    expect(await isFresh(postLedger.ref)).toBe(true);
+
+    const postManifestPath = join(postCheckpoint.directory, "manifest.json");
+    const originalManifestBytes = await readFile(postManifestPath);
+    const parsedPostManifest = JSON.parse(
+      originalManifestBytes.toString("utf8"),
+    ) as { entries: Array<Record<string, unknown>> };
+    const alteredPostManifest = {
+      ...parsedPostManifest,
+      entries: parsedPostManifest.entries.map((entry) => {
+        return { ...entry, sha256: "f".repeat(64) };
+      }),
+    };
+    const alteredBytes = Buffer.from(
+      `${JSON.stringify(alteredPostManifest, undefined, 2)}\n`,
+      "utf8",
+    );
+    const postEditHandle = await open(postManifestPath, "r+");
+    try {
+      await postEditHandle.truncate(0);
+      await postEditHandle.write(alteredBytes, 0, alteredBytes.byteLength, 0);
+    } finally {
+      await postEditHandle.close();
+    }
+    await expect(readEvidence(postLedger.ref)).rejects.toThrow(/manifest/i);
+    expect(await isFresh(postLedger.ref)).toBe(false);
+
+    // Restore original bytes on the same inode -> fresh again.
+    const restoreHandle = await open(postManifestPath, "r+");
+    try {
+      await restoreHandle.truncate(0);
+      await restoreHandle.write(
+        originalManifestBytes,
+        0,
+        originalManifestBytes.byteLength,
+        0,
+      );
+    } finally {
+      await restoreHandle.close();
+    }
+    expect(await isFresh(postLedger.ref)).toBe(true);
+
+    // Replace manifest.json with byte-identical copy on a new inode -> fails.
+    const replacedManifestPath = join(
+      postCheckpoint.directory,
+      "manifest-replaced.json",
+    );
+    await writeFile(replacedManifestPath, originalManifestBytes, {
+      mode: 0o600,
+    });
+    await chmod(replacedManifestPath, 0o600);
+    await rename(replacedManifestPath, postManifestPath);
+    await expect(readEvidence(postLedger.ref)).rejects.toThrow(
+      /manifest|identity/i,
+    );
+    expect(await isFresh(postLedger.ref)).toBe(false);
+  });
+
+  it("requires original tracked checkpoint.tree provenance for isFresh, supports invalidatePublication, and returns verified Evidence once from finish", async () => {
+    const fixture = await createCheckpointTempFixture();
+    await writeFile(join(fixture.cwd, "app.txt"), "v1\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+    const selection = _declareChecks([{ id: "unit", command: "pnpm test" }]);
+    const digest = await checkpoint.tree.scan(selection.declarationDigest);
+    let inFinish = false;
+    let finishLedgerReadOpens = 0;
+    let finishManifestReadOpens = 0;
+    const ledger = await openLedger({
+      selection,
+      workspace,
+      checkpoint,
+      startedAt: _RUN_STARTED_AT,
+      io: {
+        open: async (filePath, flags, mode) => {
+          if (inFinish) {
+            if (String(filePath).endsWith("ledger.jsonl")) {
+              finishLedgerReadOpens += 1;
+            }
+            if (String(filePath).endsWith("manifest.json")) {
+              finishManifestReadOpens += 1;
+            }
+          }
+          return open(filePath, flags, mode);
+        },
+      },
+    });
+    await ledger.append(
+      _makeOrdinaryResult({
+        phase: "baseline",
+        attempt: 0,
+        id: "unit",
+        digest,
+        exitCode: 0,
+      }),
+    );
+    await ledger.append(
+      _makeOrdinaryResult({
+        phase: "completion",
+        attempt: 1,
+        id: "unit",
+        digest,
+        exitCode: 0,
+      }),
+    );
+    inFinish = true;
+    const finishedEvidence = await ledger.finish({
+      verdict: "verified",
+      reason: "All checks passed.",
+      finalAttempt: 1,
+      repairs: 0,
+      finalDigest: digest,
+      endedAt: _RUN_ENDED_AT,
+    });
+    inFinish = false;
+    expect(finishedEvidence.verdict).toBe("verified");
+    expect(finishedEvidence.finalDigest).toBe(digest);
+    expect(finishedEvidence.baseline).toHaveLength(1);
+    expect(finishedEvidence.completions).toHaveLength(1);
+    expect(finishLedgerReadOpens).toBe(1);
+    expect(finishManifestReadOpens).toBe(1);
+
+    // Legitimate clone of the outer EvidenceRef referencing original tree passes.
+    const outerClone: EvidenceRef = Object.freeze({
+      selection: ledger.ref.selection,
+      workspace: { ...ledger.ref.workspace },
+      checkpoint: { ...ledger.ref.checkpoint },
+      startedAt: ledger.ref.startedAt,
+      ledgerIdentity: Object.freeze({
+        dev: ledger.ref.ledgerIdentity.dev,
+        ino: ledger.ref.ledgerIdentity.ino,
+      }),
+    });
+    expect(await isFresh(outerClone)).toBe(true);
+
+    // Detached/reconstructed tree serves historical readEvidence but fails
+    // isFresh without even invoking the unrecognized scanner.
+    const forgedScan = vi.fn(async () => {
+      return digest;
+    });
+    const detachedRef: EvidenceRef = Object.freeze({
+      ...ledger.ref,
+      checkpoint: {
+        ...ledger.ref.checkpoint,
+        tree: Object.freeze({
+          ...ledger.ref.checkpoint.tree,
+          scan: forgedScan,
+        }),
+      },
+    });
+    const detachedEvidence = await readEvidence(detachedRef);
+    expect(detachedEvidence.verdict).toBe("verified");
+    expect(detachedEvidence.finalDigest).toBe(digest);
+    expect(await isFresh(detachedRef)).toBe(false);
+    expect(forgedScan).not.toHaveBeenCalled();
+
+    // Structural clone of checkpoint.tree with original scan also fails isFresh.
+    const clonedTreeRef: EvidenceRef = Object.freeze({
+      ...ledger.ref,
+      checkpoint: {
+        ...ledger.ref.checkpoint,
+        tree: Object.freeze({ ...ledger.ref.checkpoint.tree }),
+      },
+    });
+    expect((await readEvidence(clonedTreeRef)).verdict).toBe("verified");
+    expect(await isFresh(clonedTreeRef)).toBe(false);
+
+    // invalidatePublication marks the published ledger ineligible for isFresh
+    // while keeping readEvidence usable for historical inspection.
+    ledger.invalidatePublication();
+    ledger.invalidatePublication();
+    expect(await isFresh(ledger.ref)).toBe(false);
+    expect(await isFresh(outerClone)).toBe(false);
+    expect((await readEvidence(ledger.ref)).verdict).toBe("verified");
+
+    // Pre-finish invalidatePublication also prevents finish from authorizing isFresh.
+    const preInvFixture = await createCheckpointTempFixture();
+    await writeFile(join(preInvFixture.cwd, "app.txt"), "v1\n", "utf8");
+    const preInvWorkspace = await createWorkspace({
+      cwd: preInvFixture.cwd,
+      packageDir: preInvFixture.packageDir,
+    });
+    const preInvCheckpoint = await capture(preInvWorkspace);
+    const preInvDigest = await preInvCheckpoint.tree.scan(
+      selection.declarationDigest,
+    );
+    const preInvLedger = await openLedger({
+      selection,
+      workspace: preInvWorkspace,
+      checkpoint: preInvCheckpoint,
+      startedAt: _RUN_STARTED_AT,
+    });
+    await preInvLedger.append(
+      _makeOrdinaryResult({
+        phase: "baseline",
+        attempt: 0,
+        id: "unit",
+        digest: preInvDigest,
+        exitCode: 0,
+      }),
+    );
+    await preInvLedger.append(
+      _makeOrdinaryResult({
+        phase: "completion",
+        attempt: 1,
+        id: "unit",
+        digest: preInvDigest,
+        exitCode: 0,
+      }),
+    );
+    preInvLedger.invalidatePublication();
+    const preInvEvidence = await preInvLedger.finish({
+      verdict: "verified",
+      reason: "Completed after ownership loss.",
+      finalAttempt: 1,
+      repairs: 0,
+      finalDigest: preInvDigest,
+      endedAt: _RUN_ENDED_AT,
+    });
+    expect(preInvEvidence.verdict).toBe("verified");
+    expect(await isFresh(preInvLedger.ref)).toBe(false);
+
+    // Tampering manifest or retained spill between openLedger and finish fails
+    // publication and prevents freshness even via a detached reference.
+    const midFixture = await createCheckpointTempFixture();
+    await writeFile(join(midFixture.cwd, "app.txt"), "v1\n", "utf8");
+    const midWorkspace = await createWorkspace({
+      cwd: midFixture.cwd,
+      packageDir: midFixture.packageDir,
+    });
+    const midCheckpoint = await capture(midWorkspace);
+    const midDigest = await midCheckpoint.tree.scan(
+      selection.declarationDigest,
+    );
+    const midSpillsDir = join(midCheckpoint.directory, "spills");
+    await mkdir(midSpillsDir, { mode: 0o700 });
+    const midSpillRel = "spills/bash-abcdef0123456789abcdef0123456789.log";
+    const midSpillAbs = join(midCheckpoint.directory, midSpillRel);
+    const midSpillBytes = Buffer.from("original spill\n", "utf8");
+    await writeFile(midSpillAbs, midSpillBytes, { mode: 0o600 });
+    await chmod(midSpillAbs, 0o600);
+    const midSpillStats = await lstat(midSpillAbs, { bigint: true });
+    const midLedger = await openLedger({
+      selection,
+      workspace: midWorkspace,
+      checkpoint: midCheckpoint,
+      startedAt: _RUN_STARTED_AT,
+    });
+    await midLedger.append(
+      _makeOrdinaryResult({
+        phase: "baseline",
+        attempt: 0,
+        id: "unit",
+        digest: midDigest,
+        exitCode: 0,
+      }),
+    );
+    await midLedger.append(
+      _makeOrdinaryResult({
+        phase: "completion",
+        attempt: 1,
+        id: "unit",
+        digest: midDigest,
+        exitCode: 0,
+        truncated: true,
+        spill: {
+          status: "retained",
+          path: midSpillRel,
+          identity: {
+            dev: midSpillStats.dev.toString(10),
+            ino: midSpillStats.ino.toString(10),
+          },
+          byteLength: midSpillBytes.byteLength,
+          sha256: createHash("sha256").update(midSpillBytes).digest("hex"),
+        },
+      }),
+    );
+    const midEditHandle = await open(midSpillAbs, "r+");
+    try {
+      const forged = Buffer.from("TAMPERED spill\n", "utf8");
+      await midEditHandle.write(forged, 0, forged.byteLength, 0);
+    } finally {
+      await midEditHandle.close();
+    }
+    await expect(
+      midLedger.finish({
+        verdict: "verified",
+        reason: "spill altered before finish",
+        finalAttempt: 1,
+        repairs: 0,
+        finalDigest: midDigest,
+        endedAt: _RUN_ENDED_AT,
+      }),
+    ).rejects.toThrow(/SHA-256|digest/i);
+    expect(await isFresh(midLedger.ref)).toBe(false);
+    // Even if original spill bytes are later restored, a detached clone still
+    // fails isFresh because the failed run was poisoned and unpublished.
+    const midRestoreHandle = await open(midSpillAbs, "r+");
+    try {
+      await midRestoreHandle.write(
+        midSpillBytes,
+        0,
+        midSpillBytes.byteLength,
+        0,
+      );
+    } finally {
+      await midRestoreHandle.close();
+    }
+    expect(await isFresh(midLedger.ref)).toBe(false);
+    expect(
+      await isFresh(
+        Object.freeze({
+          ...midLedger.ref,
+          checkpoint: {
+            ...midLedger.ref.checkpoint,
+            tree: Object.freeze({ ...midLedger.ref.checkpoint.tree }),
+          },
+        }),
+      ),
+    ).toBe(false);
   });
 });

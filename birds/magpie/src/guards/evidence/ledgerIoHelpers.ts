@@ -12,7 +12,12 @@ import {
   assertPrivateRegularFileStats,
 } from "../checkpoint/storageHelpers.ts";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
-import { MANIFEST_RELATIVE_PATH, type ResultRecord } from "./records.ts";
+import {
+  MANIFEST_RELATIVE_PATH,
+  SPILL_RELATIVE_PATH_PATTERN,
+  type CheckSpillStatus,
+  type RetainedSpillRef,
+} from "./records.ts";
 import { areOmissionsEqual } from "./recordValidationHelpers.ts";
 
 /** Maximum byte size accepted when reading a private evidence ledger. */
@@ -20,6 +25,7 @@ export const MAX_LEDGER_BYTES = 16 * 1024 * 1024;
 
 const _MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 const _READ_CHUNK_BYTES = 65_536;
+const _SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 
 const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
   fatal: true,
@@ -93,7 +99,16 @@ type ReadAndVerifyManifestOptions = {
 type VerifyOneRetainedSpillOptions = {
   runDirectory: string;
   spillsDirectory: string;
-  relativePath: string;
+  spill: Readonly<RetainedSpillRef>;
+  io: EffectiveLedgerIo;
+};
+
+type VerifyOpenSpillHandleOptions = {
+  spillHandle: FileHandle;
+  spillPath: string;
+  expectedIdentity: Readonly<FileIdentity>;
+  expectedSize: bigint;
+  expectedSha256: string;
   io: EffectiveLedgerIo;
 };
 
@@ -297,21 +312,31 @@ export async function readBoundedPrivateFile(
 }
 
 /**
- * Validates `manifest.json` inside `runDirectory` and confirms it matches the
- * expected workspace `cwd`, `sourceMode`, and `omissions`.
+ * Validates `manifest.json` inside `runDirectory` and confirms its identity,
+ * SHA-256 digest, `cwd`, `sourceMode`, and `omissions` match capture.
  *
  * Called by `openLedger` and `readEvidence`.
  */
 export async function readAndVerifyManifest(
   options: Readonly<ReadAndVerifyManifestOptions>,
 ): Promise<void> {
+  const { manifestIdentity, manifestSha256 } = options.checkpoint.tree;
+  if (!_SHA256_HEX_PATTERN.test(manifestSha256)) {
+    throw new Error("Checkpoint manifest SHA-256 reference is invalid.");
+  }
   const manifestPath = join(options.runDirectory, MANIFEST_RELATIVE_PATH);
-  const { rawBytes } = await readBoundedPrivateFile({
+  const { rawBytes, sha256 } = await readBoundedPrivateFile({
     filePath: manifestPath,
     label: "checkpoint manifest",
     maxBytes: _MAX_MANIFEST_BYTES,
+    expectedIdentity: manifestIdentity,
     io: options.io,
   });
+  if (sha256 !== manifestSha256) {
+    throw new Error(
+      "Checkpoint manifest digest does not match captured baseline.",
+    );
+  }
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(_STRICT_UTF8_DECODER.decode(rawBytes));
@@ -335,57 +360,192 @@ export async function readAndVerifyManifest(
   }
 }
 
-/** Verifies one referenced `spills/bash-<hex>.log` file is intact and 0600. */
+/** Streams an open spill handle in 64 KiB chunks and computes SHA-256. */
+async function _streamHashSpillHandle(
+  options: Readonly<{ fileHandle: FileHandle; expectedSize: bigint }>,
+): Promise<string> {
+  const chunkBuffer = Buffer.allocUnsafe(_READ_CHUNK_BYTES);
+  const hasher = createHash("sha256");
+  let totalRead = 0n;
+  for (;;) {
+    const { bytesRead } = await options.fileHandle.read(
+      chunkBuffer,
+      0,
+      _READ_CHUNK_BYTES,
+      null,
+    );
+    if (bytesRead === 0) {
+      if (totalRead !== options.expectedSize) {
+        throw new Error(
+          "Retained spill shrank concurrently during verification.",
+        );
+      }
+      return hasher.digest("hex");
+    }
+    totalRead += BigInt(bytesRead);
+    if (totalRead > options.expectedSize) {
+      throw new Error(
+        "Retained spill exceeded expected byte count during verification.",
+      );
+    }
+    hasher.update(chunkBuffer.subarray(0, bytesRead));
+  }
+}
+
+/** Verifies open spill handle stats, streamed SHA-256, and post-read stats. */
+async function _verifyOpenSpillHandle(
+  options: Readonly<VerifyOpenSpillHandleOptions>,
+): Promise<void> {
+  const openedStats = await options.spillHandle.stat({ bigint: true });
+  assertPrivateRegularFileStats({
+    stats: openedStats,
+    label: "retained spill handle",
+    expectedIdentity: options.expectedIdentity,
+    expectedSize: options.expectedSize,
+  });
+  const actualSha256 = await _streamHashSpillHandle({
+    fileHandle: options.spillHandle,
+    expectedSize: options.expectedSize,
+  });
+  if (actualSha256 !== options.expectedSha256) {
+    throw new Error("Retained spill SHA-256 digest does not match record.");
+  }
+  await _verifyHandleAndPathStats({
+    filePath: options.spillPath,
+    fileHandle: options.spillHandle,
+    label: "retained spill",
+    identity: options.expectedIdentity,
+    expectedSize: options.expectedSize,
+    io: options.io,
+  });
+}
+
+/** Validates and resolves one `RetainedSpillRef` into path, inode, size. */
+function _resolveSpillVerificationTarget(
+  options: Readonly<{
+    runDirectory: string;
+    spillsDirectory: string;
+    spill: Readonly<RetainedSpillRef>;
+  }>,
+): { spillPath: string; expectedIdentity: FileIdentity; expectedSize: bigint } {
+  const { runDirectory, spillsDirectory, spill } = options;
+  if (
+    !SPILL_RELATIVE_PATH_PATTERN.test(spill.path) ||
+    !_SHA256_HEX_PATTERN.test(spill.sha256) ||
+    !Number.isSafeInteger(spill.byteLength) ||
+    spill.byteLength < 0
+  ) {
+    throw new Error("Retained spill integrity reference is malformed.");
+  }
+  const spillPath = join(runDirectory, spill.path);
+  if (dirname(spillPath) !== spillsDirectory) {
+    throw new Error("Retained spill path escapes private spills directory.");
+  }
+  return {
+    spillPath,
+    expectedIdentity: {
+      dev: BigInt(spill.identity.dev),
+      ino: BigInt(spill.identity.ino),
+    },
+    expectedSize: BigInt(spill.byteLength),
+  };
+}
+
+/** Verifies one retained spill matches exact inode, mode, size, and SHA-256. */
 async function _verifyOneRetainedSpill(
   options: Readonly<VerifyOneRetainedSpillOptions>,
 ): Promise<void> {
-  const spillPath = join(options.runDirectory, options.relativePath);
-  if (dirname(spillPath) !== options.spillsDirectory) {
-    throw new Error("Retained spill path escapes private spills directory.");
-  }
-  const pathStats = await options.io.lstat(spillPath, { bigint: true });
-  const identity = assertPrivateRegularFileStats({
+  const { spill, io } = options;
+  const { spillPath, expectedIdentity, expectedSize } =
+    _resolveSpillVerificationTarget(options);
+  const pathStats = await io.lstat(spillPath, { bigint: true });
+  assertPrivateRegularFileStats({
     stats: pathStats,
     label: "retained spill",
+    expectedIdentity,
+    expectedSize,
   });
   const openFlags =
     fsConstants.O_RDONLY |
     fsConstants.O_NOFOLLOW |
     (fsConstants.O_NONBLOCK ?? 0);
-  const spillHandle = await options.io.open(spillPath, openFlags);
+  const spillHandle = await io.open(spillPath, openFlags);
   try {
-    const handleStats = await spillHandle.stat({ bigint: true });
-    assertPrivateRegularFileStats({
-      stats: handleStats,
-      label: "retained spill handle",
-      expectedIdentity: identity,
+    await _verifyOpenSpillHandle({
+      spillHandle,
+      spillPath,
+      expectedIdentity,
+      expectedSize,
+      expectedSha256: spill.sha256,
+      io,
     });
   } finally {
     await spillHandle.close();
   }
 }
 
+/** Deduplicates identical spill integrity refs while preserving conflicts. */
+function _deduplicateSpillRefs(
+  spills: readonly RetainedSpillRef[],
+): RetainedSpillRef[] {
+  const uniqueByKey = new Map<string, RetainedSpillRef>();
+  spills.forEach((spill) => {
+    const key = [
+      spill.path,
+      spill.identity.dev,
+      spill.identity.ino,
+      String(spill.byteLength),
+      spill.sha256,
+    ].join("\0");
+    if (!uniqueByKey.has(key)) {
+      uniqueByKey.set(key, spill);
+    }
+  });
+  return Array.from(uniqueByKey.values());
+}
+
 /**
- * Verifies every retained spill file referenced in `results` exists as an
- * intact private `0600` regular file inside a private `0700` `spills/` dir.
+ * Extracts `RetainedSpillRef` entries from check or ledger result rows.
  *
- * Called by `readEvidence` and `ledger.finish` read-back validation.
+ * Shared by pass completion and ledger read-back validation.
+ */
+export function extractRetainedSpills(
+  rows: ReadonlyArray<Readonly<{ spill: CheckSpillStatus }>>,
+): RetainedSpillRef[] {
+  return rows.flatMap((row) => {
+    if (row.spill.status !== "retained") {
+      return [];
+    }
+    return [
+      {
+        path: row.spill.path,
+        identity: {
+          dev: row.spill.identity.dev,
+          ino: row.spill.identity.ino,
+        },
+        byteLength: row.spill.byteLength,
+        sha256: row.spill.sha256,
+      },
+    ];
+  });
+}
+
+/**
+ * Verifies every retained spill reference exists as an intact private `0600`
+ * regular file inside a private `0700` `spills/` dir matching exact `(dev,
+ * ino)`, byte length, and streaming SHA-256 digest.
+ *
+ * Shared directly by pass completion and ledger read-back validation.
  */
 export async function verifyRetainedSpills(
   options: Readonly<{
     runDirectory: string;
-    results: readonly ResultRecord[];
+    spills: readonly RetainedSpillRef[];
     io: EffectiveLedgerIo;
   }>,
 ): Promise<void> {
-  const spillPaths = Array.from(
-    new Set(
-      options.results.flatMap((row) => {
-        return row.spill.status === "retained" ? [row.spill.path] : [];
-      }),
-    ),
-  );
-  if (spillPaths.length === 0) {
+  const uniqueSpills = _deduplicateSpillRefs(options.spills);
+  if (uniqueSpills.length === 0) {
     return;
   }
   const spillsDirectory = join(options.runDirectory, "spills");
@@ -394,12 +554,12 @@ export async function verifyRetainedSpills(
     label: "spills directory",
     io: options.io,
   });
-  await spillPaths.reduce<Promise<void>>((previous, relativePath) => {
+  await uniqueSpills.reduce<Promise<void>>((previous, spill) => {
     return previous.then(() => {
       return _verifyOneRetainedSpill({
         runDirectory: options.runDirectory,
         spillsDirectory,
-        relativePath,
+        spill,
         io: options.io,
       });
     });

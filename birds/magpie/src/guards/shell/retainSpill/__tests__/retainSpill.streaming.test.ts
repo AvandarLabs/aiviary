@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   lstat,
   open,
@@ -56,12 +57,13 @@ describe("retainSpill bounded streaming and inode checks", () => {
       });
     };
 
-    const retainedPath = await retainSpill({
+    const retained = await retainSpill({
       source: sourcePath,
       workspace: fixture.workspace,
       directory: fixture.runDirectory,
       io: { open: trackedOpen },
     });
+    const retainedPath = retained.path;
 
     expect(retainedPath.startsWith(join(fixture.runDirectory, "spills"))).toBe(
       true,
@@ -73,11 +75,19 @@ describe("retainSpill bounded streaming and inode checks", () => {
       await Promise.all([
         readFile(retainedPath),
         lstat(join(fixture.runDirectory, "spills")),
-        lstat(retainedPath),
+        lstat(retainedPath, { bigint: true }),
       ]);
     expect(retainedBytes.equals(payload)).toBe(true);
     expect(spillsDirectoryStats.mode & 0o777).toBe(0o700);
-    expect(retainedStats.mode & 0o777).toBe(0o600);
+    expect(Number(retainedStats.mode & 0o777n)).toBe(0o600);
+    expect(retained.identity).toEqual({
+      dev: retainedStats.dev,
+      ino: retainedStats.ino,
+    });
+    expect(retained.byteLength).toBe(BigInt(payload.byteLength));
+    expect(retained.sha256).toBe(
+      createHash("sha256").update(payload).digest("hex"),
+    );
 
     await unlink(sourcePath);
     const persistedAfterCleanup = await readFile(retainedPath);

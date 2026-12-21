@@ -109,6 +109,17 @@ describe("checkpoint read-only tree identity scans", () => {
       dev: runStats.dev,
       ino: runStats.ino,
     });
+    const manifestPath = join(checkpoint.directory, "manifest.json");
+    const manifestStats = await lstat(manifestPath, { bigint: true });
+    const manifestBytes = await readFile(manifestPath);
+    expect(tree.manifestIdentity).toEqual({
+      dev: manifestStats.dev,
+      ino: manifestStats.ino,
+    });
+    expect(tree.manifestSha256).toBe(
+      createHash("sha256").update(manifestBytes).digest("hex"),
+    );
+    expect(Object.isFrozen(tree.manifestIdentity)).toBe(true);
     expect(tree.sourceMode).toBe("git");
     expect(tree.omissions).toEqual({});
     expect(Object.isFrozen(tree)).toBe(true);
@@ -477,6 +488,10 @@ describe("checkpoint read-only tree identity scans", () => {
       storage: {
         runDirectory: trackerCapture.directory,
         runDirectoryIdentity: { dev: runStats.dev, ino: runStats.ino },
+      },
+      manifest: {
+        identity: trackerCapture.tree.manifestIdentity,
+        sha256: trackerCapture.tree.manifestSha256,
       },
       sourceMode: "plain",
       omissions: {},

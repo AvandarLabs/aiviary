@@ -1,4 +1,14 @@
-import { lstat, readFile, symlink, unlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  lstat,
+  open,
+  readFile,
+  rename,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import type {
   AgentToolResult,
@@ -1171,7 +1181,7 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
     let firstRetainedPath: string | undefined;
     const trackingRetain = vi.fn(async (options) => {
       const retained = await retainSpill(options);
-      firstRetainedPath = retained;
+      firstRetainedPath = retained.path;
       return retained;
     });
     let callCount = 0;
@@ -1226,6 +1236,121 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
     }
     expect(deletedPass.failureKind).toBe("spill-lost");
     await deletedHarness.ledger.close();
+
+    // 4. Same-length edit, different-length truncation, and same-path inode
+    // replacement on a retained spill during check 2 all fail closed as
+    // spill-lost so a zero exit cannot certify.
+    const tamperModes: Array<{
+      label: string;
+      tamper: (spillPath: string) => Promise<void>;
+    }> = [
+      {
+        label: "same-length in-place edit",
+        tamper: async (spillPath) => {
+          const handle = await open(spillPath, "r+");
+          try {
+            const forged = Buffer.from("FAKE bytes\n", "utf8");
+            await handle.write(forged, 0, forged.byteLength, 0);
+          } finally {
+            await handle.close();
+          }
+        },
+      },
+      {
+        label: "different-length truncation",
+        tamper: async (spillPath) => {
+          const handle = await open(spillPath, "r+");
+          try {
+            await handle.truncate(4);
+          } finally {
+            await handle.close();
+          }
+        },
+      },
+      {
+        label: "same-path replacement with identical bytes",
+        tamper: async (spillPath) => {
+          const copyPath = `${spillPath}.replacement`;
+          await copyFile(spillPath, copyPath);
+          await chmod(copyPath, 0o600);
+          await rename(copyPath, spillPath);
+        },
+      },
+    ];
+
+    await tamperModes.reduce<Promise<void>>((previous, mode) => {
+      return previous.then(async () => {
+        const tamperHarness = await _createCheckRunHarness({
+          checks: [
+            { id: "first", command: "pnpm test" },
+            { id: "second", command: "pnpm lint" },
+          ],
+        });
+        const sourceSpill = join(
+          tamperHarness.workspace.tmpDir,
+          "pi-bash-2233445566778899.log",
+        );
+        await writeFile(sourceSpill, "full bytes\n", "utf8");
+        let capturedSpillPath: string | undefined;
+        const tamperRetain = vi.fn(async (retainOptions) => {
+          const retained = await retainSpill(retainOptions);
+          capturedSpillPath = retained.path;
+          return retained;
+        });
+        let execCalls = 0;
+        const tamperPass = await runChecks({
+          run: tamperHarness.run,
+          ledger: tamperHarness.ledger,
+          phase: "baseline",
+          attempt: 0,
+          ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+          retainSpill: tamperRetain,
+          createBashTool: (() => {
+            return {
+              execute: async () => {
+                execCalls += 1;
+                if (execCalls === 1) {
+                  return {
+                    content: [
+                      {
+                        type: "text",
+                        text: `tail1\n\n[Showing lines 1-2000 of 3000. Full output: ${sourceSpill}]`,
+                      },
+                    ],
+                    details: {
+                      truncation: { truncated: true },
+                      fullOutputPath: sourceSpill,
+                    },
+                    structuredContent: {
+                      output: "full bytes\n",
+                      truncated: false,
+                      exit_code: 0,
+                      wall_time_seconds: 0.1,
+                    },
+                  };
+                }
+                if (capturedSpillPath !== undefined) {
+                  await mode.tamper(capturedSpillPath);
+                }
+                return _makeBashToolResult({ exitCode: 0, text: "tail2" });
+              },
+            };
+          }) as unknown as CreateBashToolFunction,
+        });
+        expect(tamperPass.complete, mode.label).toBe(false);
+        if (tamperPass.complete) {
+          throw new Error(`Expected ${mode.label} to fail pass closed.`);
+        }
+        expect(tamperPass.failureKind, mode.label).toBe("spill-lost");
+        await tamperHarness.ledger.close();
+      });
+    }, Promise.resolve());
   });
 
   it("retains same-call spill on thrown timeout and strips footer and status", async () => {

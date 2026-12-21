@@ -13,7 +13,7 @@ import {
   replaceContentTextAt,
   SPILL_LOSS_MESSAGE,
 } from "./footerHelpers.ts";
-import type { ShellFailure } from "./shell.types.ts";
+import type { RetainedSpill, ShellFailure } from "./shell.types.ts";
 
 /** Bash branch of pi's `ToolResultEvent` union. */
 export type BashResultEvent = Extract<ToolResultEvent, { toolName: "bash" }>;
@@ -63,7 +63,7 @@ export type RewriteFooterOptions = {
 /** Internal outcome returned after handling one bash `tool_result`. */
 export type ShellFinishOutcome = {
   result: ToolResultEventResult | undefined;
-  retainedPath: string | undefined;
+  retainedSpill: RetainedSpill | undefined;
 };
 
 type AnalyzeUnstructuredOptions = {
@@ -300,7 +300,7 @@ export function makeSanitizedLossOutcome(
     footerMessage: SPILL_LOSS_MESSAGE,
   });
   return {
-    retainedPath: undefined,
+    retainedSpill: undefined,
     result: makeModifiedToolResult({
       event: options.event,
       content: updatedContent,

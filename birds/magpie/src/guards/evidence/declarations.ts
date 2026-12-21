@@ -224,6 +224,7 @@ function _stripLeadingWrappers(words: readonly ShellWord[]): ShellWord[] {
     if (
       word !== undefined &&
       word.isAssignment &&
+      !word.hasExpansion &&
       word.embeddedCommands.length === 0
     ) {
       index += 1;
@@ -290,7 +291,10 @@ function _isPlaceholderCommand(command: string): boolean {
   }
   const commandWords = _stripLeadingWrappers(standaloneWords);
   const firstWord = commandWords[0];
-  if (firstWord === undefined || firstWord.hasExpansion) {
+  if (firstWord === undefined) {
+    return true;
+  }
+  if (firstWord.hasExpansion) {
     return false;
   }
   if (_ALWAYS_PLACEHOLDER_COMMANDS.has(firstWord.value)) {

@@ -245,6 +245,9 @@ describe("evidence feedback and completion boundary drafts", () => {
         spill: {
           status: "retained",
           path: "spills/bash-0123456789abcdef0123456789abcdef.log",
+          identity: { dev: "1", ino: "101" },
+          byteLength: 1024,
+          sha256: "a".repeat(64),
         },
       }),
       _makeCheckResult({
@@ -255,6 +258,9 @@ describe("evidence feedback and completion boundary drafts", () => {
         spill: {
           status: "retained",
           path: "spills/bash-fedcba9876543210fedcba9876543210.log",
+          identity: { dev: "1", ino: "102" },
+          byteLength: 2048,
+          sha256: "b".repeat(64),
         },
       }),
       _makeCheckResult({

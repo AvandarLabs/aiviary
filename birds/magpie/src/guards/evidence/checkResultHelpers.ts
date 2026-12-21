@@ -15,22 +15,23 @@ import {
   matchFailedTerminalFooter,
   parseTerminalStatus,
 } from "../shell/footerHelpers.ts";
-import type { ShellGuard } from "../shell/shell.types.ts";
+import type { RetainedSpill, ShellGuard } from "../shell/shell.types.ts";
 import { sanitizeCheckPreview } from "./checkOutput.ts";
 import type { EvidenceRun } from "./ledger.ts";
 import {
+  extractRetainedSpills,
   makeEffectiveLedgerIo,
   verifyRetainedSpills,
 } from "./ledgerIoHelpers.ts";
 import {
-  LEDGER_RECORD_VERSION,
+  SPILL_RELATIVE_PATH_PATTERN,
   type CheckFailureKind,
   type CheckResult,
   type CheckSpillStatus,
-  type ResultRecord,
+  type RetainedSpillRef,
 } from "./records.ts";
 
-const _SPILL_RELATIVE_PATTERN = /^spills\/bash-[0-9a-f]{16,64}\.log$/;
+const _SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const _NO_EXIT_CODE_STATUS = "Command terminated without an exit code";
 
 /** Same-call spill and truncation metadata observed from `onUpdate` events. */
@@ -433,7 +434,7 @@ function _toValidatedRelativeSpillPath(
     return undefined;
   }
   const relativePath = relative(options.runDirectory, options.absolutePath);
-  if (!_SPILL_RELATIVE_PATTERN.test(relativePath)) {
+  if (!SPILL_RELATIVE_PATH_PATTERN.test(relativePath)) {
     return undefined;
   }
   return join(options.runDirectory, relativePath) === options.absolutePath
@@ -441,31 +442,57 @@ function _toValidatedRelativeSpillPath(
     : undefined;
 }
 
-/** Verifies every retained spill in `results` exists as private 0600 files. */
+/** Converts a captured `RetainedSpill` into a validated `RetainedSpillRef`. */
+function _toRetainedSpillRef(
+  options: Readonly<{
+    runDirectory: string;
+    retainedAbsolutePath: string;
+    retainedSpill: Readonly<RetainedSpill> | undefined;
+  }>,
+): RetainedSpillRef | undefined {
+  const { runDirectory, retainedAbsolutePath, retainedSpill } = options;
+  if (
+    retainedSpill === undefined ||
+    retainedSpill.path !== retainedAbsolutePath ||
+    retainedSpill.byteLength < 0n ||
+    retainedSpill.byteLength > BigInt(Number.MAX_SAFE_INTEGER) ||
+    !_SHA256_HEX_PATTERN.test(retainedSpill.sha256)
+  ) {
+    return undefined;
+  }
+  const relativePath = _toValidatedRelativeSpillPath({
+    runDirectory,
+    absolutePath: retainedAbsolutePath,
+  });
+  if (relativePath === undefined) {
+    return undefined;
+  }
+  return {
+    path: relativePath,
+    identity: {
+      dev: retainedSpill.identity.dev.toString(10),
+      ino: retainedSpill.identity.ino.toString(10),
+    },
+    byteLength: Number(retainedSpill.byteLength),
+    sha256: retainedSpill.sha256,
+  };
+}
+
+/** Verifies every retained spill in `results` matches identity, size, hash. */
 export async function verifyRetainedSpillPaths(
   options: Readonly<{
     run: Readonly<EvidenceRun>;
     results: readonly CheckResult[];
   }>,
 ): Promise<boolean> {
-  const retainedRows: ResultRecord[] = options.results
-    .filter((row) => {
-      return row.spill.status === "retained";
-    })
-    .map((row) => {
-      return {
-        version: LEDGER_RECORD_VERSION,
-        type: "result",
-        ...row,
-      };
-    });
-  if (retainedRows.length === 0) {
+  const spills = extractRetainedSpills(options.results);
+  if (spills.length === 0) {
     return true;
   }
   try {
     await verifyRetainedSpills({
       runDirectory: options.run.checkpoint.directory,
-      results: retainedRows,
+      spills,
       io: makeEffectiveLedgerIo(options.run.io),
     });
     return true;
@@ -474,43 +501,29 @@ export async function verifyRetainedSpillPaths(
   }
 }
 
-/** Validates one retained path from `checkShell.finish` on disk. */
-async function _verifyOneRetainedSpillPath(
+/** Validates one retained spill from `checkShell.finish` directly on disk. */
+async function _verifyOneRetainedSpill(
   options: Readonly<{
     run: Readonly<EvidenceRun>;
     retainedAbsolutePath: string;
+    retainedSpill: Readonly<RetainedSpill> | undefined;
   }>,
 ): Promise<CheckSpillStatus> {
-  const relativePath = _toValidatedRelativeSpillPath({
+  const spillRef = _toRetainedSpillRef({
     runDirectory: options.run.checkpoint.directory,
-    absolutePath: options.retainedAbsolutePath,
+    retainedAbsolutePath: options.retainedAbsolutePath,
+    retainedSpill: options.retainedSpill,
   });
-  if (relativePath === undefined) {
+  if (spillRef === undefined) {
     return { status: "lost" };
   }
   try {
     await verifyRetainedSpills({
       runDirectory: options.run.checkpoint.directory,
-      results: [
-        {
-          version: LEDGER_RECORD_VERSION,
-          type: "result",
-          phase: "baseline",
-          attempt: 0,
-          id: "spill-verify",
-          recordedAt: options.run.startedAt,
-          durationMs: 0,
-          beforeDigest: "unknown",
-          afterDigest: "unknown",
-          failureKind: "execution-error",
-          tail: "",
-          truncated: true,
-          spill: { status: "retained", path: relativePath },
-        },
-      ],
+      spills: [spillRef],
       io: makeEffectiveLedgerIo(options.run.io),
     });
-    return { status: "retained", path: relativePath };
+    return { status: "retained", ...spillRef };
   } catch {
     return { status: "lost" };
   }
@@ -548,18 +561,20 @@ async function _finishInCheckShell(
   }
 }
 
-/** Computes final `CheckSpillStatus` from a retained path and expectation. */
+/** Computes final `CheckSpillStatus` from retained metadata & expectation. */
 async function _resolveSpillStatus(
   options: Readonly<{
     run: Readonly<EvidenceRun>;
     retainedAbsolutePath: string | undefined;
+    retainedSpill: Readonly<RetainedSpill> | undefined;
     isSpillRequired: boolean;
   }>,
 ): Promise<CheckSpillStatus> {
   if (options.retainedAbsolutePath !== undefined) {
-    return _verifyOneRetainedSpillPath({
+    return _verifyOneRetainedSpill({
       run: options.run,
       retainedAbsolutePath: options.retainedAbsolutePath,
+      retainedSpill: options.retainedSpill,
     });
   }
   return options.isSpillRequired ? { status: "lost" } : { status: "none" };
@@ -588,10 +603,14 @@ export async function processResolvedCheckOutput(
         checkShell,
         bashEvent: validated.bashEvent,
       });
+  const retainedSpill = skipRetention
+    ? undefined
+    : checkShell.takeRetainedSpill(validated.bashEvent.toolCallId);
   const retainedAbsolutePath = _readRetainedPathFromFinish(finishResult);
   const spill = await _resolveSpillStatus({
     run,
     retainedAbsolutePath,
+    retainedSpill,
     isSpillRequired: validated.isSpillRequired,
   });
   const effectiveContent = finishResult?.content ?? validated.bashEvent.content;
@@ -667,6 +686,7 @@ export async function processThrownCheckOutput(
     checkShell,
     bashEvent: thrownEvent,
   });
+  const retainedSpill = checkShell.takeRetainedSpill(toolCallId);
   const retainedAbsolutePath = _readRetainedPathFromFinish(finishResult);
   const hadSpillExpectation =
     updateState.sawSpill ||
@@ -677,6 +697,7 @@ export async function processThrownCheckOutput(
   const spill = await _resolveSpillStatus({
     run,
     retainedAbsolutePath,
+    retainedSpill,
     isSpillRequired: hadSpillExpectation,
   });
   return _sanitizeThrownCheckPreview({
