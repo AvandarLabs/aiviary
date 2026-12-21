@@ -1348,10 +1348,14 @@ bytes, inspect and remove finished runs deliberately:
    For entries recorded with `"status": "absent"`, the file did not exist on
    disk when the checkpoint was captured; review any newly created file before
    removing it manually.
-4. **Manually clean up a verified finished run once you no longer need its checkpoint or spills:**
+4. **Manually clean up a verified finished run once you no longer need its checkpoint, spills, or evidence ledger:**
    ```sh
    rm -rf "$run_dir"
    ```
+   When M5 check evidence is recorded in the same run directory, `ledger.jsonl`
+   sits beside `manifest.json` and `spills/` and is removed by the same manual
+   cleanup (see
+   [Ledger Retention, Sensitive Data, Manual Inspection, and Cleanup](#ledger-retention-sensitive-data-manual-inspection-and-cleanup)).
 
 ## M4 Repetition Detection and Edit Observations
 
@@ -1814,12 +1818,13 @@ before capturing the final response; they are not final-response evidence.
 The earlier cold refusals and controlled-boundary limitations above remain
 historical results. M5 owns certification and benchmark campaigns.
 
-## M5 Evidence Declarations and Workspace Tree Identity (Internal)
+## M5 Evidence Declarations, Tree Identity, and Ledger (Internal)
 
-The M5 declaration parser and read-only checkpoint tree identity helpers below
-are internal building blocks until the remaining M5 tasks wire the evidence
-gate and expose `--magpie-checks` in the lock extension. They do not yet alter
-CLI flags, session hooks, or normal runtime execution.
+The M5 declaration parser, read-only checkpoint tree identity, and private
+evidence ledger helpers below are internal building blocks until the remaining
+M5 tasks wire the evidence gate and expose `--magpie-checks` in the lock
+extension. They do not yet alter CLI flags, session hooks, or normal runtime
+execution.
 
 ### Check Declaration Parsing (`birds/magpie/src/guards/evidence/declarations.ts`)
 
@@ -1884,3 +1889,79 @@ frozen `omissions`, and `scan(declarationDigest)`:
   digest, incomparable retained path (such as a newly hard-linked or symlinked
   retained file), cwd or Git root swap, Git error, partial read, race, or file,
   byte, or retained-union overflow rejects `tree.scan()`.
+
+### Private Evidence Ledger and Validation (`birds/magpie/src/guards/evidence/{records,ledger}.ts`)
+
+`openLedger(options)`, `readEvidence(expected)`, and `isFresh(expected)` persist
+and validate one run's durable check history inside its captured private
+checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
+`0700`/`0600` directory and file identity checks in
+`birds/magpie/src/guards/checkpoint/storageHelpers.ts`:
+
+- **Exclusive private append-only storage:** Before and after every write and
+  read, Magpie validates the canonical owned `birdHome`, private `0700`
+  `<birdHome>/guards`, and captured `0700` `run-<id>` directory identities plus
+  an intact `0600` `manifest.json` matching `cwd`, `sourceMode`, and
+  `omissions`. `openLedger()` creates `ledger.jsonl` exclusively with
+  `O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_RDWR` at mode `0600`, compares
+  open-handle and path identity, owner, exact `0600` mode, single hard link
+  (`nlink === 1`), and expected byte count, appends and `fsync`s the opening
+  `run` row before returning, and poisons and closes the handle on any error
+  without truncating, replacing, or deleting prior history.
+- **Strict version-1 JSONL records (`records.ts`):** Every line is validated on
+  both write and read with strict discriminated Zod objects (`version: 1`),
+  strict UTF-8 decoding, newline termination, and a 128 KiB line cap:
+  - `run`: first row recording `runId`, canonical `cwd`, decimal `cwdIdentity`
+    (`dev`, `ino`), `sourceMode`, `omissions`, relative `manifest.json`, ordered
+    `checks` with exact commands, recomputed `declarationDigest`, and
+    `startedAt`.
+  - `result`: per-check row recording `phase` (`baseline` attempt `0`,
+    `completion` attempts `1..N`), check `id`, `recordedAt`, `durationMs`,
+    `beforeDigest` and `afterDigest` (64-hex SHA-256 or `"unknown"`), either an
+    ordinary `exitCode` or a distinct `failureKind` (`denied`, `aborted`,
+    `timeout`, `invalid-status`, `execution-error`, `scan-error`,
+    `storage-error`), an escaped UTF-8 `tail` up to `4,096` bytes, `truncated`,
+    and `spill` status (`none`, `lost`, or `retained` with a validated relative
+    `spills/bash-<hex>.log` path).
+  - `end`: single terminal row recording `verdict` (`verified`, `failed`, or
+    `unverified`), bounded `reason`, `finalAttempt`, `repairs` (`0` to `2`),
+    `finalDigest` (64-hex or `"unknown"`), and `endedAt`.
+- **Identity pinning, read-back validation, and freshness:** `ledger.ref` pins
+  the original `ledger.jsonl` `(dev, ino)` identity and tracks the written byte
+  count and running SHA-256 hash. Replacing `ledger.jsonl` with an identical
+  byte-for-byte copy at a different inode, modifying it in place, adding a hard
+  link, loosening permissions, swapping a parent directory, or deleting a
+  referenced spill fails closed during `finish()` read-back and `readEvidence()`.
+  Validation enforces consecutive attempts, exact declaration order, complete
+  stable baseline and intermediate passes with constant known tree digests, and
+  intact private spills; only a complete all-zero final completion matching a
+  `verified` `end` can pass (an incomplete attempt explains `unverified` only).
+  `isFresh(expected)` requires a valid `verified` ledger and a fresh matching
+  `checkpoint.tree.scan(declarationDigest)` using the original run's retained
+  path coverage, returning `false` on any drift, declaration change, or error.
+  A detached history file alone cannot authorize reuse.
+
+### Ledger Retention, Sensitive Data, Manual Inspection, and Cleanup
+
+`ledger.jsonl` shares the same private `<birdHome>/guards/run-<id>/` lifetime
+and recovery boundaries as M4 checkpoints and retained shell spills:
+
+- **Retention under `--no-session`:** Because `<birdHome>/guards/` sits outside
+  the disposable launch directory, `ledger.jsonl` (alongside `manifest.json`,
+  `files/`, and `spills/`) remains on disk after exit even when Magpie runs with
+  `--no-session` until manually removed.
+- **Sensitive argv, logs, and disk use:** The `run` row stores exact
+  caller-declared check commands verbatim, `result` rows store up to 4 KiB of
+  escaped check output per check execution, and referenced `spills/` files store
+  complete raw command output. Never place secrets or credentials in
+  `--magpie-checks` command argv or check output, and account for private disk
+  usage when checks emit large logs across repeated attempts.
+- **Manual inspection and cleanup:** Inspect a run's ledger alongside its M4
+  checkpoint manifest and spills, then remove finished run directories manually
+  once no longer needed:
+  ```sh
+  run_dir="$HOME/.magpie/guards/run-<id>"
+  cat "$run_dir/ledger.jsonl"
+  ls -la "$run_dir/spills"
+  rm -rf "$run_dir"
+  ```
