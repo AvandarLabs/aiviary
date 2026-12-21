@@ -444,7 +444,7 @@ async function _resolveDetailsSpillOutcome(
   const { event, analysis } = options;
   const { detailsSpill, structuredSpillPath } = analysis;
   const hasStructuredConflict =
-    structuredSpillPath !== undefined &&
+    analysis.hasStructuredSpillKey &&
     structuredSpillPath !== detailsSpill.pathValue;
   if (
     detailsSpill.hasErrorKey ||

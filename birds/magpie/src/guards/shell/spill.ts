@@ -72,6 +72,28 @@ type CreateSpillSinkOptions = {
   expectedSize: bigint;
   onBytesRead: (chunkLength: bigint) => bigint;
   onBytesWritten: (writtenLength: bigint) => void;
+  onActiveWrite: (pendingWrite: Promise<void>) => void;
+};
+
+type WriteSpillChunkOptions = {
+  stream: Writable;
+  chunk: Buffer;
+  destinationHandle: FileHandle;
+  onBytesWritten: (writtenLength: bigint) => void;
+  callback: (error?: Error | null) => void;
+};
+
+type StreamSpillBytesOptions = {
+  sourceHandle: FileHandle;
+  destinationHandle: FileHandle;
+  expectedSize: bigint;
+};
+
+type SpillStreamPair = {
+  readStream: Readable;
+  sinkStream: Writable;
+  getByteCounts: () => { totalBytesRead: bigint; totalBytesWritten: bigint };
+  waitForInFlightOperations: () => Promise<void>;
 };
 
 type VerifyPostStreamOptions = {
@@ -493,6 +515,29 @@ function _createBoundedReadStream(
   });
 }
 
+/** Writes one chunk to `destinationHandle` and settles `callback`. */
+function _writeChunkToSpillSink(
+  options: Readonly<WriteSpillChunkOptions>,
+): Promise<void> {
+  return _writeAllChunkBytes(options.destinationHandle, options.chunk).then(
+    (writtenBytes) => {
+      options.onBytesWritten(writtenBytes);
+      if (!options.stream.destroyed) {
+        options.callback();
+      }
+    },
+    (writeError: unknown) => {
+      if (!options.stream.destroyed) {
+        options.callback(
+          writeError instanceof Error
+            ? writeError
+            : new Error("Failed writing retained shell spill."),
+        );
+      }
+    },
+  );
+}
+
 /** Builds a bounded Writable sink copying chunks to `destinationHandle`. */
 function _createSpillSinkStream(
   options: Readonly<CreateSpillSinkOptions>,
@@ -504,38 +549,27 @@ function _createSpillSinkStream(
         callback(new Error("Spill source grew concurrently during copy."));
         return;
       }
-      _writeAllChunkBytes(options.destinationHandle, chunk).then(
-        (writtenBytes) => {
-          options.onBytesWritten(writtenBytes);
-          callback();
-        },
-        (writeError: unknown) => {
-          callback(
-            writeError instanceof Error
-              ? writeError
-              : new Error("Failed writing retained shell spill."),
-          );
-        },
+      options.onActiveWrite(
+        _writeChunkToSpillSink({
+          stream: this,
+          chunk,
+          destinationHandle: options.destinationHandle,
+          onBytesWritten: options.onBytesWritten,
+          callback,
+        }),
       );
     },
   });
 }
 
-/** Streams raw bytes from source to destination and verifies byte counts. */
-async function _streamSpillBytes(
-  options: Readonly<{
-    sourceHandle: FileHandle;
-    destinationHandle: FileHandle;
-    expectedSize: bigint;
-  }>,
-): Promise<void> {
-  if (options.expectedSize === 0n) {
-    await _verifyZeroByteSource(options.sourceHandle);
-    return;
-  }
+/** Builds paired bounded read and write streams with in-flight tracking. */
+function _createSpillStreamPair(
+  options: Readonly<StreamSpillBytesOptions>,
+): SpillStreamPair {
   let totalBytesRead = 0n;
   let totalBytesWritten = 0n;
   let activeRead: Promise<void> | undefined;
+  let activeWrite: Promise<void> | undefined;
   const readStream = _createBoundedReadStream(
     options.sourceHandle,
     (pendingRead) => {
@@ -552,14 +586,37 @@ async function _streamSpillBytes(
     onBytesWritten: (writtenLength) => {
       totalBytesWritten += writtenLength;
     },
+    onActiveWrite: (pendingWrite) => {
+      activeWrite = pendingWrite;
+    },
   });
-  try {
-    await pipeline(readStream, sinkStream);
-  } finally {
-    await activeRead?.catch(() => {
-      return undefined;
-    });
+  return {
+    readStream,
+    sinkStream,
+    getByteCounts: () => {
+      return { totalBytesRead, totalBytesWritten };
+    },
+    waitForInFlightOperations: async () => {
+      await Promise.allSettled([activeRead, activeWrite]);
+    },
+  };
+}
+
+/** Streams raw bytes from source to destination and verifies byte counts. */
+async function _streamSpillBytes(
+  options: Readonly<StreamSpillBytesOptions>,
+): Promise<void> {
+  if (options.expectedSize === 0n) {
+    await _verifyZeroByteSource(options.sourceHandle);
+    return;
   }
+  const streamPair = _createSpillStreamPair(options);
+  try {
+    await pipeline(streamPair.readStream, streamPair.sinkStream);
+  } finally {
+    await streamPair.waitForInFlightOperations();
+  }
+  const { totalBytesRead, totalBytesWritten } = streamPair.getByteCounts();
   if (
     totalBytesRead !== options.expectedSize ||
     totalBytesWritten !== options.expectedSize
@@ -757,24 +814,22 @@ export async function retainSpill(
   const { sourceDirectory, fileName } = _validateSourceSyntax(
     parsedOptions.data.source,
   );
-  const [sourceLocation, spillsDirectory] = await Promise.all([
-    _resolveValidatedSourcePath({
-      workspace: options.workspace,
-      sourceDirectory,
-      fileName,
-      lstatFunction: io.lstat,
-    }),
-    _ensureValidatedSpillsDirectory({
-      workspace: options.workspace,
-      runDirectory: parsedOptions.data.directory,
-      io,
-    }),
-  ]);
+  const sourceLocation = await _resolveValidatedSourcePath({
+    workspace: options.workspace,
+    sourceDirectory,
+    fileName,
+    lstatFunction: io.lstat,
+  });
   const { sourceHandle, openedStats } = await _openValidatedSourceFile(
     sourceLocation.canonicalSourcePath,
     io,
   );
   try {
+    const spillsDirectory = await _ensureValidatedSpillsDirectory({
+      workspace: options.workspace,
+      runDirectory: parsedOptions.data.directory,
+      io,
+    });
     return await _copyValidatedSourceToDestination({
       sourceLocation,
       sourceHandle,

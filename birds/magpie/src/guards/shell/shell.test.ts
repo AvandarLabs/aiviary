@@ -810,6 +810,186 @@ describe("retainSpill", () => {
       }),
     ).rejects.toThrow();
   });
+
+  it("drains an in-flight destination write before closing and rejecting on read error", async () => {
+    const fixture = await _createShellFixture();
+    const sourcePath = join(
+      fixture.tempDirectory,
+      "pi-bash-3141592653589793.log",
+    );
+    await writeFile(sourcePath, Buffer.alloc(150_000, 0x62), { mode: 0o600 });
+
+    const events: string[] = [];
+    let resolveWriteStarted = () => {};
+    const writeStarted = new Promise<void>((resolve) => {
+      resolveWriteStarted = resolve;
+    });
+    let resolveWriteGate = () => {};
+    const writeGate = new Promise<void>((resolve) => {
+      resolveWriteGate = resolve;
+    });
+    let resolveReadTwoFailed = () => {};
+    const readTwoFailed = new Promise<void>((resolve) => {
+      resolveReadTwoFailed = resolve;
+    });
+
+    const racingOpen: typeof open = async (filePath, flags, mode) => {
+      const handle = await open(filePath, flags, mode);
+      if (String(filePath) === sourcePath) {
+        let readCount = 0;
+        const realRead = handle.read.bind(handle);
+        return new Proxy(handle, {
+          get(target, property, receiver) {
+            if (property === "read") {
+              return async (
+                buffer: NodeJS.ArrayBufferView,
+                offset: number,
+                length: number,
+                position: number | null,
+              ) => {
+                readCount += 1;
+                if (readCount === 2) {
+                  await writeStarted;
+                  events.push("src.read2:throw");
+                  resolveReadTwoFailed();
+                  const readError = new Error("EIO: read failed");
+                  Object.assign(readError, { code: "EIO" });
+                  throw readError;
+                }
+                return realRead(buffer, offset, length, position);
+              };
+            }
+            const value = Reflect.get(target, property, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }
+      const realWrite = handle.write.bind(handle);
+      const realClose = handle.close.bind(handle);
+      return new Proxy(handle, {
+        get(target, property, receiver) {
+          if (property === "write") {
+            return async (
+              buffer: Uint8Array,
+              offset?: number,
+              length?: number,
+              position?: number | null,
+            ) => {
+              events.push("dest.write:start");
+              resolveWriteStarted();
+              await writeGate;
+              const writeResult = await realWrite(
+                buffer,
+                offset,
+                length,
+                position,
+              );
+              events.push("dest.write:done");
+              return writeResult;
+            };
+          }
+          if (property === "close") {
+            return async () => {
+              events.push("dest.close:start");
+              return realClose();
+            };
+          }
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    };
+
+    let settlementState: "pending" | "resolved" | "rejected" = "pending";
+    let rejectionError: unknown;
+    const observedRetain = retainSpill({
+      source: sourcePath,
+      workspace: fixture.workspace,
+      directory: fixture.runDirectory,
+      io: { open: racingOpen },
+    }).then(
+      () => {
+        settlementState = "resolved";
+      },
+      (error: unknown) => {
+        settlementState = "rejected";
+        rejectionError = error;
+      },
+    );
+
+    try {
+      await readTwoFailed;
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+
+      expect(events).not.toContain("dest.close:start");
+      expect(settlementState).toBe("pending");
+    } finally {
+      resolveWriteGate();
+      await observedRetain;
+    }
+
+    expect(settlementState).toBe("rejected");
+    expect(rejectionError).toBeInstanceOf(Error);
+    expect(events).toEqual([
+      "dest.write:start",
+      "src.read2:throw",
+      "dest.write:done",
+      "dest.close:start",
+    ]);
+    expect(await readdir(join(fixture.runDirectory, "spills"))).toEqual([]);
+  });
+
+  it("does not create spills directory when source validation or open fails", async () => {
+    const fixture = await _createShellFixture();
+    const outsideSource = join(fixture.root, "pi-bash-1020304050607080.log");
+    const missingSource = join(
+      fixture.tempDirectory,
+      "pi-bash-1122334455667799.log",
+    );
+    const symlinkTarget = join(fixture.cwd, "target.txt");
+    const symlinkSource = join(
+      fixture.tempDirectory,
+      "pi-bash-8070605040302010.log",
+    );
+    await Promise.all([
+      writeFile(outsideSource, "outside\n"),
+      writeFile(symlinkTarget, "target\n"),
+    ]);
+    await symlink(symlinkTarget, symlinkSource);
+
+    const mkdirPaths: string[] = [];
+    const trackedMkdir = ((
+      directoryPath: Parameters<typeof mkdir>[0],
+      mkdirOptions?: Parameters<typeof mkdir>[1],
+    ) => {
+      mkdirPaths.push(String(directoryPath));
+      return mkdir(directoryPath, mkdirOptions);
+    }) as typeof mkdir;
+    const rejectedSources = [outsideSource, missingSource, symlinkSource];
+    const rejectionResults = await Promise.allSettled(
+      rejectedSources.map((sourcePath) => {
+        return retainSpill({
+          source: sourcePath,
+          workspace: fixture.workspace,
+          directory: fixture.runDirectory,
+          io: { mkdir: trackedMkdir },
+        });
+      }),
+    );
+
+    expect(
+      rejectionResults.every((outcome) => {
+        return outcome.status === "rejected";
+      }),
+    ).toBe(true);
+    expect(mkdirPaths).toEqual([]);
+    expect(await readdir(fixture.runDirectory)).not.toContain("spills");
+  });
 });
 
 describe("createShell", () => {
@@ -1315,6 +1495,83 @@ describe("createShell", () => {
     );
     expect(result?.details).toEqual({ fullOutputError: SPILL_LOSS_MESSAGE });
     expect(result?.structuredContent).toEqual({
+      output: "bounded",
+      truncated: true,
+      full_output_error: SPILL_LOSS_MESSAGE,
+      exit_code: 0,
+      wall_time_seconds: 0.1,
+    });
+  });
+
+  it("fails closed when structuredContent has non-string path or contradictory error", async () => {
+    const fixture = await _createShellFixture();
+    const validSpill = join(
+      fixture.tempDirectory,
+      "pi-bash-7766554433221100.log",
+    );
+    await writeFile(validSpill, "valid\n");
+
+    const retainSpy = vi.fn(retainSpill);
+    const shell = createShell({ retainSpill: retainSpy });
+
+    const nonStringPathResult = await shell.finish({
+      event: _createBashResult({
+        toolCallId: "conflict-non-string-path",
+        text: `tail\n\n[Showing lines 1-2000 of 3000. Full output: ${validSpill}]`,
+        details: { fullOutputPath: validSpill },
+        structuredContent: {
+          output: "bounded",
+          truncated: true,
+          full_output_path: 123 as unknown as string,
+          exit_code: 0,
+          wall_time_seconds: 0.1,
+        },
+      }),
+      workspace: fixture.workspace,
+      directory: fixture.runDirectory,
+    });
+
+    expect(retainSpy).not.toHaveBeenCalled();
+    expect(_readResultText(nonStringPathResult)).toBe(
+      `tail\n\n[Showing lines 1-2000 of 3000. ${SPILL_LOSS_MESSAGE}]`,
+    );
+    expect(nonStringPathResult?.details).toEqual({
+      fullOutputError: SPILL_LOSS_MESSAGE,
+    });
+    expect(nonStringPathResult?.structuredContent).toEqual({
+      output: "bounded",
+      truncated: true,
+      full_output_error: SPILL_LOSS_MESSAGE,
+      exit_code: 0,
+      wall_time_seconds: 0.1,
+    });
+
+    const rawStructuredError = "ENOSPC: /private/tmp/internal";
+    const contradictoryErrorResult = await shell.finish({
+      event: _createBashResult({
+        toolCallId: "conflict-structured-error",
+        text: `tail\n\n[Showing lines 1-2000 of 3000. Full output: ${validSpill}]`,
+        details: { fullOutputPath: validSpill },
+        structuredContent: {
+          output: "bounded",
+          truncated: true,
+          full_output_error: rawStructuredError,
+          exit_code: 0,
+          wall_time_seconds: 0.1,
+        },
+      }),
+      workspace: fixture.workspace,
+      directory: fixture.runDirectory,
+    });
+
+    expect(retainSpy).not.toHaveBeenCalled();
+    expect(_readResultText(contradictoryErrorResult)).toBe(
+      `tail\n\n[Showing lines 1-2000 of 3000. ${SPILL_LOSS_MESSAGE}]`,
+    );
+    expect(contradictoryErrorResult?.details).toEqual({
+      fullOutputError: SPILL_LOSS_MESSAGE,
+    });
+    expect(contradictoryErrorResult?.structuredContent).toEqual({
       output: "bounded",
       truncated: true,
       full_output_error: SPILL_LOSS_MESSAGE,
