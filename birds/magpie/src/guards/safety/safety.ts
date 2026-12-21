@@ -1,10 +1,14 @@
-import { posix } from "node:path";
+import { parse, posix } from "node:path";
 import { z } from "zod";
 import {
   classifyMutationTarget,
+  discoverGitRoots,
+  isPathWithin,
   isTargetSnapshotUnchanged,
   resolveWorkspacePath,
 } from "./paths.ts";
+import { discoverGitWorktreeRoot } from "./pathsGitHelpers.ts";
+import { areIdentitiesEqual, arePathsEqual } from "./pathsResolverHelpers.ts";
 import type {
   Admission,
   AuthorizeOptions,
@@ -310,6 +314,139 @@ type ClassifyGitActionOptions = {
   workspace: Readonly<Workspace>;
 };
 
+/** Checks that a resolved Git root is neither fs root nor Magpie home. */
+function _isProtectedGitRootTarget(
+  target: Readonly<ResolvedTargetSnapshot>,
+  workspace: Readonly<Workspace>,
+): boolean {
+  const isCaseInsensitive = target.isCaseInsensitive;
+  const canonical = target.canonicalPath;
+  const isFsRoot =
+    arePathsEqual({
+      left: canonical,
+      right: parse(canonical).root,
+      isCaseInsensitive,
+    }) || areIdentitiesEqual(target.identity, workspace.rootIdentity);
+  const isBirdHome =
+    isPathWithin({
+      parent: workspace.birdHome,
+      child: canonical,
+      isCaseInsensitive,
+    }) || areIdentitiesEqual(target.identity, workspace.birdHomeIdentity);
+  return isFsRoot || isBirdHome;
+}
+
+/** Resolves a Git root and verifies it is neither protected nor unsafe. */
+async function _resolveSafeGitRootSnapshot(
+  rootPath: string,
+  workspace: Readonly<Workspace>,
+  blockedLabel: string,
+): Promise<
+  { ok: true; snapshot: ResolvedTargetSnapshot } | { ok: false; reason: string }
+> {
+  const resolvedRoot = await resolveWorkspacePath({
+    workspace,
+    rawPath: rootPath,
+    mode: "shell-literal",
+  });
+  if (
+    !resolvedRoot.ok ||
+    resolvedRoot.protectedReason !== undefined ||
+    !resolvedRoot.target.exists ||
+    !resolvedRoot.target.isDirectory ||
+    _isProtectedGitRootTarget(resolvedRoot.target, workspace)
+  ) {
+    return {
+      ok: false,
+      reason: `Blocked ${blockedLabel}: repository root is protected or unsafe.`,
+    };
+  }
+  return { ok: true, snapshot: resolvedRoot.target };
+}
+
+/** Resolves and validates the worktree root for `git reset --hard`. */
+async function _classifyGitResetHardAction(
+  options: Readonly<ClassifyGitActionOptions>,
+): Promise<BashClassification> {
+  const { action, baseDir, baseSnapshot, workspace } = options;
+  const worktree = await discoverGitWorktreeRoot(baseDir);
+  if (worktree.status !== "worktree") {
+    return {
+      decision: "refuse",
+      reason:
+        "Blocked git reset --hard: effective Git worktree root could not be determined unambiguously.",
+    };
+  }
+  const safeRoot = await _resolveSafeGitRootSnapshot(
+    worktree.topLevel,
+    workspace,
+    "git reset --hard",
+  );
+  if (!safeRoot.ok) {
+    return { decision: "refuse", reason: safeRoot.reason };
+  }
+  const snapshots = [
+    safeRoot.snapshot,
+    ...(baseSnapshot !== undefined ? [baseSnapshot] : []),
+  ];
+  return {
+    decision: "confirm",
+    operations: [
+      {
+        action: action.label,
+        targetDisplay: safeRoot.snapshot.canonicalPath,
+        snapshots,
+      },
+    ],
+  };
+}
+
+/** Resolves explicit remote/ref and repo root for guarded `git push`. */
+async function _classifyGitForcePushAction(
+  options: Readonly<ClassifyGitActionOptions>,
+): Promise<BashClassification> {
+  const { action, baseDir, baseSnapshot, workspace } = options;
+  if (action.target === undefined || action.target.trim() === "") {
+    return {
+      decision: "refuse",
+      reason:
+        "Blocked git push: remote target cannot be displayed unambiguously.",
+    };
+  }
+  const gitInfo = await discoverGitRoots(baseDir);
+  if (gitInfo.status === "error") {
+    return {
+      decision: "refuse",
+      reason:
+        "Blocked git push: repository context could not be determined unambiguously.",
+    };
+  }
+  const snapshots = baseSnapshot !== undefined ? [baseSnapshot] : [];
+  let repoDisplay = baseDir;
+  if (gitInfo.status === "repo") {
+    const safeRoot = await _resolveSafeGitRootSnapshot(
+      gitInfo.topLevel,
+      workspace,
+      "git push",
+    );
+    if (!safeRoot.ok) {
+      return { decision: "refuse", reason: safeRoot.reason };
+    }
+    repoDisplay = safeRoot.snapshot.canonicalPath;
+    snapshots.unshift(safeRoot.snapshot);
+  }
+  return {
+    decision: "confirm",
+    operations: [
+      {
+        action: action.label,
+        targetDisplay: `${action.target} (${repoDisplay})`,
+        snapshots,
+      },
+    ],
+  };
+}
+
 /** Classifies a guarded Git subcommand action (`reset`, `clean`, `push`). */
 async function _classifyGitAction(
   options: Readonly<ClassifyGitActionOptions>,
@@ -328,16 +465,18 @@ async function _classifyGitAction(
       return { decision: "refuse", reason: dirCheck.reason };
     }
   }
-  const targetDisplay =
-    action.kind === "git-force-push" && action.target !== undefined
-      ? `${action.target} (${baseDir})`
-      : baseDir;
+  if (action.kind === "git-reset-hard") {
+    return _classifyGitResetHardAction(options);
+  }
+  if (action.kind === "git-force-push") {
+    return _classifyGitForcePushAction(options);
+  }
   return {
     decision: "confirm",
     operations: [
       {
         action: action.label,
-        targetDisplay,
+        targetDisplay: baseDir,
         snapshots: baseSnapshot !== undefined ? [baseSnapshot] : [],
       },
     ],

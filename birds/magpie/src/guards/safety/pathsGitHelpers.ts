@@ -1,5 +1,12 @@
 import { execFile } from "node:child_process";
-import { lstat, opendir, readlink, realpath } from "node:fs/promises";
+import {
+  access,
+  constants as fsConstants,
+  lstat,
+  opendir,
+  readlink,
+  realpath,
+} from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -411,25 +418,214 @@ export async function discoverGitRoots(dir: string): Promise<WorkspaceGitInfo> {
   }
 }
 
-/**
- * Checks whether an existing external directory sits inside Git metadata
- * (including bare repositories or non-`.git` worktree admin directories).
- */
-export async function isDirectoryInsideGitDir(dir: string): Promise<boolean> {
+/** Result of bounded read-only Git administration root inspection. */
+export type GitAdminDirStatus =
+  | { status: "inside"; gitDir: string; gitCommonDir: string }
+  | { status: "outside" }
+  | { status: "indeterminate"; reason: string };
+
+/** Result of bounded read-only Git worktree root discovery. */
+export type GitWorktreeRootResult =
+  | { status: "worktree"; topLevel: string; gitDir: string }
+  | { status: "none" }
+  | { status: "indeterminate"; reason: string };
+
+/** Reads numeric exit code and killed flag from an `execFile` rejection. */
+function _isConfirmedNotGitRepoError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const code = "code" in error ? (error as { code?: unknown }).code : undefined;
+  const killed =
+    "killed" in error ? (error as { killed?: unknown }).killed : false;
+  const stderr = _readStderr(error);
+  return (
+    code === 128 &&
+    killed !== true &&
+    stderr.includes("not a git repository (or any of the parent")
+  );
+}
+
+/** Checks whether a path entry exists, is missing, or failed inspection. */
+async function _probePathEntryState(
+  entryPath: string,
+): Promise<"present" | "missing" | "error"> {
+  try {
+    await lstat(entryPath);
+    return "present";
+  } catch (error: unknown) {
+    const code = getErrnoCode(error);
+    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "error";
+  }
+}
+
+/** Checks whether `dir` has Git administration markers (`HEAD` + store). */
+async function _checkGitAdminCandidate(
+  dir: string,
+): Promise<"candidate" | "outside" | "indeterminate"> {
+  const headPath = join(dir, "HEAD");
+  const headState = await _probePathEntryState(headPath);
+  if (headState !== "present") {
+    return headState === "missing" ? "outside" : "indeterminate";
+  }
+  const [objectsState, commondirState] = await Promise.all([
+    _probePathEntryState(join(dir, "objects")),
+    _probePathEntryState(join(dir, "commondir")),
+  ]);
+  if (objectsState === "error" || commondirState === "error") {
+    return "indeterminate";
+  }
+  if (objectsState === "missing" && commondirState === "missing") {
+    return "outside";
+  }
+  try {
+    await access(headPath, fsConstants.R_OK);
+  } catch (error: unknown) {
+    const code = getErrnoCode(error);
+    if (code === "EACCES" || code === "EPERM") {
+      return "indeterminate";
+    }
+  }
+  return "candidate";
+}
+
+/** Builds a sanitized Git environment with an optional ceiling directory. */
+function _buildBoundedGitAdminEnv(dir: string): Record<string, string> {
   const env = _buildSanitizedGitEnv();
+  const parent = dirname(dir);
+  if (parent !== dir && !parent.includes(":")) {
+    env["GIT_CEILING_DIRECTORIES"] = parent;
+  }
+  return env;
+}
+
+/** Runs bounded `git rev-parse` to confirm whether `dir` is a Git admin dir. */
+async function _runGitAdminRevParse(dir: string): Promise<GitAdminDirStatus> {
   try {
     const result = await _execFileAsync(
       "git",
-      ["--no-optional-locks", "rev-parse", "--is-inside-git-dir"],
+      [
+        "--no-optional-locks",
+        "rev-parse",
+        "--is-inside-git-dir",
+        "--git-dir",
+        "--git-common-dir",
+      ],
       {
         cwd: dir,
-        env,
+        env: _buildBoundedGitAdminEnv(dir),
         timeout: _GIT_TIMEOUT_MS,
         maxBuffer: _GIT_MAX_BUFFER_BYTES,
       },
     );
-    return result.stdout.trim() === "true";
-  } catch {
-    return false;
+    const lines = _parseStdoutLines(result.stdout);
+    if (lines[0] === "false") {
+      return { status: "outside" };
+    }
+    if (lines.length < 3 || lines[0] !== "true") {
+      return {
+        status: "indeterminate",
+        reason: "Unexpected git rev-parse output during Git admin check.",
+      };
+    }
+    const [gitDir, gitCommonDir] = await Promise.all([
+      realpath(resolve(dir, lines[1] ?? "")),
+      realpath(resolve(dir, lines[2] ?? "")),
+    ]);
+    return { status: "inside", gitDir, gitCommonDir };
+  } catch (error: unknown) {
+    if (_isConfirmedNotGitRepoError(error)) {
+      return { status: "outside" };
+    }
+    return {
+      status: "indeterminate",
+      reason: "Git administration inspection failed.",
+    };
+  }
+}
+
+/**
+ * Determines via bounded read-only markers and `git rev-parse` whether `dir`
+ * itself is a Git administration root (bare repository, `.git` directory,
+ * separate gitdir, or linked worktree admin directory).
+ */
+export async function inspectGitAdminRoot(
+  dir: string,
+): Promise<GitAdminDirStatus> {
+  const candidate = await _checkGitAdminCandidate(dir);
+  if (candidate === "outside") {
+    return { status: "outside" };
+  }
+  if (candidate === "indeterminate") {
+    return {
+      status: "indeterminate",
+      reason: "Failed to inspect directory for Git administration metadata.",
+    };
+  }
+  return _runGitAdminRevParse(dir);
+}
+
+/**
+ * Checks whether an existing directory sits at or inside any Git
+ * administration root (including nested or external bare repositories),
+ * carrying inspection failures as `indeterminate`.
+ */
+export async function inspectDirectoryGitAdminStatus(
+  dir: string,
+): Promise<GitAdminDirStatus> {
+  const candidates = buildPrefixesFromRoot(dir).reverse();
+  for (const candidate of candidates) {
+    const outcome = await inspectGitAdminRoot(candidate);
+    if (outcome.status !== "outside") {
+      return outcome;
+    }
+  }
+  return { status: "outside" };
+}
+
+/**
+ * Discovers the effective Git worktree root for `dir`, distinguishing a real
+ * worktree from a non-repository, bare/git-dir context, or Git error.
+ */
+export async function discoverGitWorktreeRoot(
+  dir: string,
+): Promise<GitWorktreeRootResult> {
+  try {
+    const result = await _execFileAsync(
+      "git",
+      [
+        "--no-optional-locks",
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--git-dir",
+      ],
+      {
+        cwd: dir,
+        env: _buildSanitizedGitEnv(),
+        timeout: _GIT_TIMEOUT_MS,
+        maxBuffer: _GIT_MAX_BUFFER_BYTES,
+      },
+    );
+    const lines = _parseStdoutLines(result.stdout);
+    if (lines.length < 3 || lines[0] !== "true") {
+      return {
+        status: "indeterminate",
+        reason: "Target directory is not inside a Git worktree.",
+      };
+    }
+    const [topLevel, gitDir] = await Promise.all([
+      realpath(resolve(dir, lines[1] ?? "")),
+      realpath(resolve(dir, lines[2] ?? "")),
+    ]);
+    return { status: "worktree", topLevel, gitDir };
+  } catch (error: unknown) {
+    if (_isConfirmedNotGitRepoError(error)) {
+      return { status: "none" };
+    }
+    return {
+      status: "indeterminate",
+      reason: "Git worktree root inspection failed.",
+    };
   }
 }

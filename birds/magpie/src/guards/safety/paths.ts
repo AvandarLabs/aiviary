@@ -5,7 +5,7 @@ import {
   detectCaseInsensitive,
   discoverGitRoots,
   getErrnoCode,
-  isDirectoryInsideGitDir,
+  inspectDirectoryGitAdminStatus,
   resolveSafeRealDirectory,
 } from "./pathsGitHelpers.ts";
 import {
@@ -316,30 +316,37 @@ async function _findDestructiveAncestorReason(
       target.canonicalPath,
       caseInsensitive,
     );
-    if (descendant !== undefined) {
-      return `Refused destructive operation containing protected entry ${descendant}.`;
+    if (descendant.status === "protected") {
+      return `Refused destructive operation containing protected entry ${descendant.protectedName}.`;
+    }
+    if (descendant.status === "indeterminate") {
+      return `Refused destructive operation: ${descendant.reason}`;
     }
   }
   return undefined;
 }
 
-/** Checks whether an external target resides inside an external Git dir. */
-async function _isExternalTargetInsideGitDir(
+/** Checks whether any target resides inside a Git administration directory. */
+async function _findGitAdminRefusalReason(
   target: Readonly<ResolvedTargetSnapshot>,
-): Promise<boolean> {
-  if (target.isWithinWorkspace) {
-    return false;
-  }
+): Promise<string | undefined> {
   const existingDir = target.ancestorPath;
   try {
     const dirStats = await stat(existingDir);
     if (!dirStats.isDirectory()) {
-      return false;
+      return "Refused mutation: target ancestor is not a directory.";
     }
   } catch {
-    return false;
+    return "Refused mutation: unable to verify target Git administration status.";
   }
-  return isDirectoryInsideGitDir(existingDir);
+  const gitAdminStatus = await inspectDirectoryGitAdminStatus(existingDir);
+  if (gitAdminStatus.status === "inside") {
+    return "Refused mutation inside a Git directory.";
+  }
+  if (gitAdminStatus.status === "indeterminate") {
+    return `Refused mutation: ${gitAdminStatus.reason}`;
+  }
+  return undefined;
 }
 
 /** Options for classifying a candidate mutation target. */
@@ -384,11 +391,9 @@ async function _classifyResolvedTarget(
       return { decision: "refuse", reason: ancestor };
     }
   }
-  if (await _isExternalTargetInsideGitDir(resolved)) {
-    return {
-      decision: "refuse",
-      reason: "Refused mutation inside a Git directory.",
-    };
+  const gitAdminReason = await _findGitAdminRefusalReason(resolved);
+  if (gitAdminReason !== undefined) {
+    return { decision: "refuse", reason: gitAdminReason };
   }
   if (!resolved.isWithinWorkspace || !resolved.isLexicallyWithinWorkspace) {
     return {

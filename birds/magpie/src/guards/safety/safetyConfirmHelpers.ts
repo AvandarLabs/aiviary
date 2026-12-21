@@ -4,11 +4,14 @@ const _CONFIRM_MAX_TIMEOUT_MS = 60_000;
 const _MAX_DISPLAY_ACTION_CHARS = 80;
 const _MAX_DISPLAY_TARGET_CHARS = 320;
 
-/** Escapes control, ANSI, and Unicode bidi characters for safe dialog text. */
+/** Escapes backslashes, control, ANSI, and bidi chars for safe dialogs. */
 export function escapeForDisplay(rawText: string): string {
   return [...rawText]
     .map((character) => {
       const code = character.codePointAt(0) ?? 0;
+      if (character === "\\") {
+        return "\\\\";
+      }
       if (character === "\n") {
         return "\\n";
       }

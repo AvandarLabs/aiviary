@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import {
   detectCaseInsensitive,
   getErrnoCode,
+  inspectGitAdminRoot,
   normalizeDarwinAliasPrefix,
 } from "./pathsGitHelpers.ts";
 import type {
@@ -1054,6 +1055,12 @@ export async function walkPathComponents(
   return _walkSegmentsSequentially({ state, segments: start.segments, ctx });
 }
 
+/** Result of bounded read-only descendant scan for protected entries. */
+export type ProtectedDescendantResult =
+  | { status: "complete" }
+  | { status: "protected"; protectedName: string }
+  | { status: "indeterminate"; reason: string };
+
 type ScanDirectoryEntriesOptions = {
   currentDir: string;
   isCaseInsensitive: boolean;
@@ -1061,58 +1068,118 @@ type ScanDirectoryEntriesOptions = {
   remainingBudget: number;
 };
 
+type ScanDirectoryEntriesResult =
+  | { status: "complete"; scanned: number }
+  | { status: "protected"; scanned: number; protectedName: string }
+  | { status: "indeterminate"; scanned: number; reason: string };
+
+/** Inspects a subdirectory for nested Git admin roots before queuing. */
+async function _enqueueSubdirectoryIfSafe(
+  childPath: string,
+  entryName: string,
+  scanned: number,
+  queue: string[],
+): Promise<ScanDirectoryEntriesResult | undefined> {
+  const gitAdmin = await inspectGitAdminRoot(childPath);
+  if (gitAdmin.status === "inside") {
+    return { status: "protected", scanned, protectedName: entryName };
+  }
+  if (gitAdmin.status === "indeterminate") {
+    return { status: "indeterminate", scanned, reason: gitAdmin.reason };
+  }
+  queue.push(childPath);
+  return undefined;
+}
+
+/** Reads up to `remainingBudget` entries from an already open directory. */
+async function _readOpenDirectoryWithinBudget(
+  dir: Awaited<ReturnType<typeof opendir>>,
+  options: Readonly<ScanDirectoryEntriesOptions>,
+): Promise<ScanDirectoryEntriesResult> {
+  let scanned = 0;
+  while (scanned < options.remainingBudget) {
+    const entry = await dir.read();
+    if (entry === null) {
+      return { status: "complete", scanned };
+    }
+    scanned += 1;
+    if (isProtectedComponent(entry.name, options.isCaseInsensitive)) {
+      return { status: "protected", scanned, protectedName: entry.name };
+    }
+    if (entry.isDirectory() && !entry.isSymbolicLink()) {
+      const subdirResult = await _enqueueSubdirectoryIfSafe(
+        join(options.currentDir, entry.name),
+        entry.name,
+        scanned,
+        options.queue,
+      );
+      if (subdirResult !== undefined) {
+        return subdirResult;
+      }
+    }
+  }
+  const extraEntry = await dir.read();
+  return extraEntry === null
+    ? { status: "complete", scanned }
+    : {
+        status: "indeterminate",
+        scanned,
+        reason: "Directory traversal exceeded descendant inspection limit.",
+      };
+}
+
 /** Reads direct entries of `currentDir` without following symlinks. */
 async function _scanDirectoryEntries(
   options: Readonly<ScanDirectoryEntriesOptions>,
-): Promise<{ scanned: number; protectedName: string | undefined }> {
-  let scanned = 0;
+): Promise<ScanDirectoryEntriesResult> {
   try {
     const dir = await opendir(options.currentDir);
     try {
-      while (scanned < options.remainingBudget) {
-        const entry = await dir.read();
-        if (entry === null) {
-          return { scanned, protectedName: undefined };
-        }
-        scanned += 1;
-        if (isProtectedComponent(entry.name, options.isCaseInsensitive)) {
-          return { scanned, protectedName: entry.name };
-        }
-        if (entry.isDirectory() && !entry.isSymbolicLink()) {
-          options.queue.push(join(options.currentDir, entry.name));
-        }
-      }
+      return await _readOpenDirectoryWithinBudget(dir, options);
     } finally {
       await dir.close();
     }
   } catch {
-    return { scanned, protectedName: undefined };
+    return {
+      status: "indeterminate",
+      scanned: 0,
+      reason: "Directory read failed while checking for protected descendants.",
+    };
   }
-  return { scanned, protectedName: undefined };
 }
 
 /** Performs a bounded BFS over `dirPath` to detect protected descendants. */
 export async function findProtectedDescendant(
   dirPath: string,
   isCaseInsensitive: boolean,
-): Promise<string | undefined> {
+  maxEntries = _MAX_DESCENDANT_SCAN,
+): Promise<ProtectedDescendantResult> {
   const queue: string[] = [dirPath];
   let visited = 0;
-  while (queue.length > 0 && visited < _MAX_DESCENDANT_SCAN) {
+  while (queue.length > 0) {
+    if (visited >= maxEntries) {
+      return {
+        status: "indeterminate",
+        reason: "Directory traversal exceeded descendant inspection limit.",
+      };
+    }
     const currentDir = queue.shift();
     if (currentDir === undefined) {
       break;
     }
-    const found = await _scanDirectoryEntries({
+    const outcome = await _scanDirectoryEntries({
       currentDir,
       isCaseInsensitive,
       queue,
-      remainingBudget: _MAX_DESCENDANT_SCAN - visited,
+      remainingBudget: maxEntries - visited,
     });
-    visited += found.scanned;
-    if (found.protectedName !== undefined) {
-      return found.protectedName;
+    visited += outcome.scanned;
+    if (outcome.status === "protected") {
+      return { status: "protected", protectedName: outcome.protectedName };
+    }
+    if (outcome.status === "indeterminate") {
+      return { status: "indeterminate", reason: outcome.reason };
     }
   }
-  return undefined;
+  return { status: "complete" };
 }

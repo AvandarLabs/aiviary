@@ -44,9 +44,9 @@ const _GIT_GLOBAL_VALUE_FLAGS = new Set([
 const _GIT_PUSH_VALUE_FLAGS = new Set([
   "-o",
   "--push-option",
-  "--repo",
   "--receive-pack",
   "--exec",
+  "--recurse-submodules",
 ]);
 
 type ApplyGitGlobalValueOptions = {
@@ -359,6 +359,16 @@ function _extractGitClean(
   ];
 }
 
+type ParsedGitPushArgs = {
+  isForce: boolean;
+  isMirror: boolean;
+  isAll: boolean;
+  isTags: boolean;
+  hasUnresolvedOption: boolean;
+  explicitRepo: string | undefined;
+  positionals: ShellWord[];
+};
+
 /** Checks whether a `git push` flag explicitly enables force or lease push. */
 function _isGitPushForceFlag(flag: string): boolean {
   return (
@@ -370,17 +380,101 @@ function _isGitPushForceFlag(flag: string): boolean {
   );
 }
 
-/** Parses `git push` options and positional arguments. */
-function _parseGitPushArgs(args: readonly ShellWord[]): {
-  isForce: boolean;
-  hasDynamicFlag: boolean;
-  positionals: ShellWord[];
-} {
+/** Checks whether a short `git push` flag cluster ends with value flag `-o`. */
+function _shortPushClusterConsumesNext(flag: string): boolean {
+  if (flag.startsWith("--") || !flag.startsWith("-")) {
+    return false;
+  }
+  const chars = flag.slice(1);
+  const optionIndex = chars.indexOf("o");
+  return optionIndex !== -1 && optionIndex === chars.length - 1;
+}
+
+/** Handles one `--repo` or `--repo=<value>` option on `git push`. */
+function _stepGitPushRepoOption(
+  word: Readonly<ShellWord>,
+  nextWord: Readonly<ShellWord> | undefined,
+  index: number,
+  state: ParsedGitPushArgs,
+): number {
+  if (word.value === "--repo") {
+    if (
+      nextWord === undefined ||
+      nextWord.value === "" ||
+      isDynamicWord(nextWord)
+    ) {
+      state.hasUnresolvedOption = true;
+      return index + (nextWord === undefined ? 1 : 2);
+    }
+    state.explicitRepo = nextWord.value;
+    return index + 2;
+  }
+  const repoValue = word.value.slice("--repo=".length);
+  if (repoValue === "" || isDynamicWord(word)) {
+    state.hasUnresolvedOption = true;
+  } else {
+    state.explicitRepo = repoValue;
+  }
+  return index + 1;
+}
+
+/** Processes one option token during `git push` argument parsing. */
+function _stepGitPushOption(
+  word: Readonly<ShellWord>,
+  nextWord: Readonly<ShellWord> | undefined,
+  index: number,
+  state: ParsedGitPushArgs,
+): number {
+  if (word.value === "--repo" || word.value.startsWith("--repo=")) {
+    return _stepGitPushRepoOption(word, nextWord, index, state);
+  }
+  if (isDynamicWord(word)) {
+    state.hasUnresolvedOption = true;
+    return index + 1;
+  }
+  if (_GIT_PUSH_VALUE_FLAGS.has(word.value)) {
+    if (nextWord === undefined || isDynamicWord(nextWord)) {
+      state.hasUnresolvedOption = true;
+    }
+    return index + (nextWord === undefined ? 1 : 2);
+  }
+  if (word.value === "--mirror") {
+    state.isMirror = true;
+    return index + 1;
+  }
+  if (word.value === "--all") {
+    state.isAll = true;
+    return index + 1;
+  }
+  if (word.value === "--tags") {
+    state.isTags = true;
+    return index + 1;
+  }
+  if (_isGitPushForceFlag(word.value)) {
+    state.isForce = true;
+  }
+  if (_shortPushClusterConsumesNext(word.value)) {
+    if (nextWord === undefined || isDynamicWord(nextWord)) {
+      state.hasUnresolvedOption = true;
+    }
+    return index + (nextWord === undefined ? 1 : 2);
+  }
+  return index + 1;
+}
+
+/** Parses `git push` options, explicit `--repo`, and positional arguments. */
+function _parseGitPushArgs(args: readonly ShellWord[]): ParsedGitPushArgs {
+  const state: ParsedGitPushArgs = {
+    isForce: false,
+    isMirror: false,
+    isAll: false,
+    isTags: false,
+    hasUnresolvedOption: false,
+    explicitRepo: undefined,
+    positionals: [],
+  };
   let index = 0;
   let afterDoubleDash = false;
-  let isForce = false;
-  let hasDynamicFlag = false;
-  const positionals: ShellWord[] = [];
   while (index < args.length) {
     const word = args[index];
     if (word === undefined) {
@@ -392,57 +486,69 @@ function _parseGitPushArgs(args: readonly ShellWord[]): {
       continue;
     }
     if (afterDoubleDash || !word.value.startsWith("-") || word.value === "-") {
-      positionals.push(word);
+      state.positionals.push(word);
       index += 1;
       continue;
     }
-    if (isDynamicWord(word)) {
-      hasDynamicFlag = true;
-    } else if (_GIT_PUSH_VALUE_FLAGS.has(word.value)) {
-      index += 2;
-      continue;
-    } else if (_isGitPushForceFlag(word.value)) {
-      isForce = true;
-    }
-    index += 1;
+    index = _stepGitPushOption(word, args[index + 1], index, state);
   }
-  return { isForce, hasDynamicFlag, positionals };
+  return state;
 }
 
-/** Classifies `git push` for `-f`, `--force`, leases, and `+` refspecs. */
+/** Builds a concise explicit remote and refspec display string for pushes. */
+function _buildGitPushTargetSummary(
+  parsed: Readonly<ParsedGitPushArgs>,
+): string {
+  const positionalValues = parsed.positionals.map((word) => {
+    return word.value;
+  });
+  const baseParts: string[] = [];
+  if (positionalValues.length > 0) {
+    const firstPositional = positionalValues[0] ?? "";
+    if (parsed.explicitRepo !== undefined && firstPositional.startsWith("+")) {
+      baseParts.push(parsed.explicitRepo);
+    }
+    baseParts.push(...positionalValues);
+  } else if (parsed.explicitRepo !== undefined) {
+    baseParts.push(parsed.explicitRepo);
+  } else {
+    baseParts.push("default remote");
+  }
+  if (parsed.isAll) {
+    baseParts.push("--all");
+  }
+  if (parsed.isTags) {
+    baseParts.push("--tags");
+  }
+  return baseParts.join(" ");
+}
+
+/** Classifies `git push` for force, lease, `--mirror`, and `+` refspecs. */
 function _extractGitPush(
   args: readonly ShellWord[],
   ctx: Readonly<CommandContext>,
 ): ShellAction[] {
-  const { isForce, hasDynamicFlag, positionals } = _parseGitPushArgs(args);
-  const hasPlusRefspec = positionals.some((word) => {
+  const parsed = _parseGitPushArgs(args);
+  const hasPlusRefspec = parsed.positionals.some((word) => {
     return !word.hasExpansion && word.value.startsWith("+");
   });
-  if (hasDynamicFlag || positionals.some(isDynamicWord)) {
+  if (parsed.hasUnresolvedOption || parsed.positionals.some(isDynamicWord)) {
     return [
       createUnresolvedAction(
         "git push",
-        "Blocked git push with unresolved flags or refspec.",
+        "Blocked git push with unresolved flags, repository, or refspec.",
       ),
     ];
   }
-  if (!isForce && !hasPlusRefspec) {
+  if (!parsed.isForce && !parsed.isMirror && !hasPlusRefspec) {
     return [];
   }
-  const summary =
-    positionals.length > 0
-      ? positionals
-          .map((word) => {
-            return word.value;
-          })
-          .join(" ")
-      : "default remote";
   return [
     attachCommandContext(
       {
         kind: "git-force-push",
-        label: "git force push",
-        target: summary,
+        label: parsed.isMirror ? "git push --mirror" : "git force push",
+        target: _buildGitPushTargetSummary(parsed),
         destructive: true,
         alwaysConfirm: true,
       },

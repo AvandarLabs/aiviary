@@ -356,12 +356,19 @@ export async function inspectRegularFileAndHash(
 
 /**
  * Compares two snapshots by file presence, POSIX mode, size, and SHA-256
- * digest, ignoring timestamps.
+ * digest, ignoring timestamps, and returns `"unknown"` if any retained path
+ * became incomparable.
  */
 export function compareSnapshots(
   previousSnapshot: Readonly<WorkspaceSnapshot>,
   currentSnapshot: Readonly<WorkspaceSnapshot>,
-): CheckpointDelta {
+): CheckpointDelta | "unknown" {
+  if (
+    previousSnapshot.incomparablePaths.size > 0 ||
+    currentSnapshot.incomparablePaths.size > 0
+  ) {
+    return "unknown";
+  }
   let added = 0;
   let changed = 0;
   let deleted = 0;

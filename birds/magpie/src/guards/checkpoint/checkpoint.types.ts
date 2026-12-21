@@ -1,4 +1,4 @@
-import type { FileHandle, lstat, open, opendir } from "node:fs/promises";
+import type { FileHandle, lstat, open } from "node:fs/promises";
 import { z } from "zod";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 
@@ -43,6 +43,7 @@ export type SnapshotFileRecord = {
 export type WorkspaceSnapshot = {
   presentFiles: Map<string, SnapshotFileRecord>;
   absentPaths: Set<string>;
+  incomparablePaths: Set<string>;
   totalBytes: number;
 };
 
@@ -155,10 +156,27 @@ export type FileCaptureIo = {
   open: typeof open;
 };
 
+/** Options accepted by raw-byte `opendir` calls during plain-folder walks. */
+export type PlainOpenDirOptions = {
+  encoding?: BufferEncoding | "buffer";
+  bufferSize?: number;
+  recursive?: boolean;
+};
+
+/** Directory handle returning raw-byte or string `Dirent` entries. */
+export type PlainDirectoryHandle = {
+  path: string;
+  read: () => Promise<{ name: Buffer | string } | null>;
+  close: () => Promise<void>;
+};
+
 /** Injectable directory-walk primitives for deterministic race tests. */
 export type PlainWalkIo = {
   lstat: typeof lstat;
-  opendir: typeof opendir;
+  opendir: (
+    directoryPath: string,
+    options?: Readonly<PlainOpenDirOptions>,
+  ) => Promise<PlainDirectoryHandle>;
 };
 
 /** Options for safely inspecting, hashing, and optionally copying one file. */

@@ -1,9 +1,10 @@
-import { link, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { createWorkspace } from "./paths.ts";
+import { findProtectedDescendant } from "./pathsResolverHelpers.ts";
 import { authorize } from "./safety.ts";
 import { formatConfirmPrompt } from "./safetyConfirmHelpers.ts";
 import {
@@ -19,6 +20,37 @@ import type { SafetyTempFixture } from "./safetyTestHelpers.ts";
 import { parseShellActions } from "./shellActions.ts";
 
 const fixtures: SafetyTempFixture[] = [];
+const chmodTargets: Array<{ targetPath: string; mode: number }> = [];
+
+async function _populateEmptyFiles(
+  baseDir: string,
+  fileCount: number,
+  bucketSize = 250,
+): Promise<void> {
+  const bucketCount = Math.ceil(fileCount / bucketSize);
+  await Promise.all(
+    Array.from({ length: bucketCount }, (_unused, bucketIndex) => {
+      return mkdir(join(baseDir, `bucket-${bucketIndex}`), {
+        recursive: true,
+      });
+    }),
+  );
+  for (let start = 0; start < fileCount; start += 200) {
+    const end = Math.min(start + 200, fileCount);
+    const writes: Array<Promise<void>> = [];
+    for (let fileIndex = start; fileIndex < end; fileIndex += 1) {
+      const bucketIndex = Math.floor(fileIndex / bucketSize);
+      writes.push(
+        writeFile(
+          join(baseDir, `bucket-${bucketIndex}`, `f-${fileIndex}.txt`),
+          "",
+          "utf8",
+        ),
+      );
+    }
+    await Promise.all(writes);
+  }
+}
 
 async function _makeFixture(
   options?: Readonly<{ launchName?: string; cwdName?: string }>,
@@ -39,6 +71,15 @@ async function _runSequentially<TItem>(
 }
 
 afterEach(async () => {
+  await Promise.all(
+    chmodTargets.splice(0).map(async ({ targetPath, mode }) => {
+      try {
+        await chmod(targetPath, mode);
+      } catch {
+        // Ignore already-deleted paths during cleanup.
+      }
+    }),
+  );
   await Promise.all(
     fixtures.splice(0).map((fixture) => {
       return fixture.cleanup();
@@ -725,6 +766,35 @@ describe("authorize bash safety, compound consent, and UI contracts", () => {
     });
     expect(decision.block).toBe(true);
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("returns distinct complete, protected, and indeterminate outcomes from findProtectedDescendant", async () => {
+    const fixture = await _makeFixture();
+    const exactDir = join(fixture.cwd, "exact");
+    await mkdir(exactDir, { recursive: true });
+    await writeFile(join(exactDir, "a.txt"), "a\n", "utf8");
+    await writeFile(join(exactDir, "b.txt"), "b\n", "utf8");
+    expect(await findProtectedDescendant(exactDir, false, 2)).toEqual({
+      status: "complete",
+    });
+
+    await writeFile(join(exactDir, "c.txt"), "c\n", "utf8");
+    expect(await findProtectedDescendant(exactDir, false, 2)).toMatchObject({
+      status: "indeterminate",
+    });
+
+    const queuedSubDir = join(fixture.cwd, "queued-parent");
+    await mkdir(join(queuedSubDir, "child"), { recursive: true });
+    await writeFile(join(queuedSubDir, "child", ".env"), "S=1\n", "utf8");
+    expect(await findProtectedDescendant(queuedSubDir, false, 1)).toMatchObject(
+      {
+        status: "indeterminate",
+      },
+    );
+    expect(await findProtectedDescendant(queuedSubDir, false, 10)).toEqual({
+      status: "protected",
+      protectedName: ".env",
+    });
   });
 
   it("refuses destructive ancestors including linked worktree main repo and protected descendants", async () => {
@@ -2354,5 +2424,532 @@ describe("authorize bash safety, compound consent, and UI contracts", () => {
     expect(String(confirm.mock.calls[0]?.[0] ?? "")).toContain(
       "git reset --hard",
     );
+  });
+
+  it("refuses destructive rm -rf before consent when a descendant directory is unreadable", async () => {
+    const fixture = await _makeFixture();
+    const lockedDir = join(fixture.cwd, "tree", "sub", "locked");
+    await mkdir(lockedDir, { recursive: true });
+    await writeFile(join(lockedDir, ".env"), "SECRET=1\n", "utf8");
+    await chmod(lockedDir, 0o000);
+    chmodTargets.push({ targetPath: lockedDir, mode: 0o700 });
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const decision = await authorize({
+      workspace,
+      event: createBashEvent("rm -rf tree"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(decision.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("returns distinct complete, protected, and indeterminate outcomes from findProtectedDescendant", async () => {
+    const fixture = await _makeFixture();
+    const exactDir = join(fixture.cwd, "exact");
+    await mkdir(exactDir, { recursive: true });
+    await writeFile(join(exactDir, "a.txt"), "a\n", "utf8");
+    await writeFile(join(exactDir, "b.txt"), "b\n", "utf8");
+    expect(await findProtectedDescendant(exactDir, false, 2)).toEqual({
+      status: "complete",
+    });
+
+    await writeFile(join(exactDir, "c.txt"), "c\n", "utf8");
+    expect(await findProtectedDescendant(exactDir, false, 2)).toMatchObject({
+      status: "indeterminate",
+    });
+
+    const queuedSubDir = join(fixture.cwd, "queued-parent");
+    await mkdir(join(queuedSubDir, "child"), { recursive: true });
+    await writeFile(join(queuedSubDir, "child", ".env"), "S=1\n", "utf8");
+    expect(await findProtectedDescendant(queuedSubDir, false, 1)).toMatchObject(
+      {
+        status: "indeterminate",
+      },
+    );
+    expect(await findProtectedDescendant(queuedSubDir, false, 10)).toEqual({
+      status: "protected",
+      protectedName: ".env",
+    });
+  });
+
+  it("refuses destructive rm -rf before consent when descendant scan exhausts the 10,000-entry budget", async () => {
+    const fixture = await _makeFixture();
+    const hugeDir = join(fixture.cwd, "huge");
+    await _populateEmptyFiles(hugeDir, 10_050);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const decision = await authorize({
+      workspace,
+      event: createBashEvent("rm -rf huge"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(decision.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("refuses mutations inside a nested bare repository under a plain project", async () => {
+    const fixture = await _makeFixture();
+    const nestedBare = join(fixture.cwd, "nested-bare");
+    const wrappedBare = join(fixture.cwd, "wrapper", "inner-bare");
+    await mkdir(nestedBare, { recursive: true });
+    await mkdir(wrappedBare, { recursive: true });
+    await runTestGit(nestedBare, ["init", "--bare"]);
+    await runTestGit(wrappedBare, ["init", "--bare"]);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    expect(workspace.git.status).toBe("none");
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedWrites = [
+      join(nestedBare, "HEAD"),
+      join(nestedBare, "refs", "heads", "main"),
+      join(nestedBare, "newsub", "file.txt"),
+    ];
+    await _runSequentially(refusedWrites, async (targetPath) => {
+      const decision = await authorize({
+        workspace,
+        event: createWriteEvent(targetPath),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${targetPath}`).toBe(true);
+    });
+
+    const refusedShell = ["rm -rf nested-bare", "rm -rf wrapper"];
+    await _runSequentially(refusedShell, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const ordinaryWrite = await authorize({
+      workspace,
+      event: createWriteEvent("ordinary.txt"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(ordinaryWrite.block).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("refuses external bare repository mutations when Git inspection fails", async () => {
+    const fixture = await _makeFixture();
+    const brokenBare = join(fixture.outsideDir, "bare-unreadable-cfg");
+    const healthyBare = join(fixture.outsideDir, "bare-healthy");
+    await mkdir(brokenBare, { recursive: true });
+    await mkdir(healthyBare, { recursive: true });
+    await runTestGit(brokenBare, ["init", "--bare"]);
+    await runTestGit(healthyBare, ["init", "--bare"]);
+    const configPath = join(brokenBare, "config");
+    await chmod(configPath, 0o000);
+    chmodTargets.push({ targetPath: configPath, mode: 0o644 });
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const brokenDecision = await authorize({
+      workspace,
+      event: createWriteEvent(join(brokenBare, "HEAD")),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(brokenDecision.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = "";
+    try {
+      const noGitDecision = await authorize({
+        workspace,
+        event: createWriteEvent(join(healthyBare, "HEAD")),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(noGitDecision.block).toBe(true);
+      expect(confirm).not.toHaveBeenCalled();
+    } finally {
+      process.env["PATH"] = previousPath;
+    }
+  });
+
+  it("classifies git push --mirror as destructive and denies in headless mode", async () => {
+    const parsedWithRemote = parseShellActions("git push --mirror origin");
+    expect(parsedWithRemote).toHaveLength(1);
+    expect(parsedWithRemote[0]).toMatchObject({
+      kind: "git-force-push",
+      destructive: true,
+      alwaysConfirm: true,
+    });
+
+    const parsedDefault = parseShellActions("git push --mirror");
+    expect(parsedDefault).toHaveLength(1);
+    expect(parsedDefault[0]).toMatchObject({
+      kind: "git-force-push",
+      destructive: true,
+      alwaysConfirm: true,
+    });
+
+    const fixture = await _makeFixture();
+    await initTestGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+
+    const headless = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      mode: "print",
+      hasUI: false,
+      confirm: async () => {
+        return true;
+      },
+    });
+    const headlessDecision = await authorize({
+      workspace,
+      event: createBashEvent("git push --mirror origin"),
+      ctx: headless.ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(headlessDecision.block).toBe(true);
+    expect(headless.confirm).not.toHaveBeenCalled();
+
+    const interactive = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      mode: "tui",
+      hasUI: true,
+      confirm: async () => {
+        return true;
+      },
+    });
+    const interactiveDecision = await authorize({
+      workspace,
+      event: createBashEvent("git push --mirror origin"),
+      ctx: interactive.ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(interactiveDecision.block).toBe(false);
+    expect(interactive.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("displays effective worktree root for nested git reset --hard and denies outside worktrees", async () => {
+    const fixture = await _makeFixture();
+    const repoDir = join(fixture.root, "nested-reset-repo");
+    const subCwd = join(repoDir, "packages", "app");
+    await initTestGitRepo(repoDir);
+    await mkdir(subCwd, { recursive: true });
+
+    const nestedWorkspace = await createWorkspace({
+      cwd: subCwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: subCwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const decision = await authorize({
+      workspace: nestedWorkspace,
+      event: createBashEvent("git reset --hard"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(decision.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    const shownMessage = String(confirm.mock.calls[0]?.[1] ?? "");
+    expect(shownMessage).toContain(repoDir);
+    expect(shownMessage).not.toContain(subCwd);
+
+    const plainWorkspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const plainCtx = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+    const plainReset = await authorize({
+      workspace: plainWorkspace,
+      event: createBashEvent("git reset --hard"),
+      ctx: plainCtx.ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(plainReset.block).toBe(true);
+    expect(plainCtx.confirm).not.toHaveBeenCalled();
+  });
+
+  it("carries explicit --repo remote and refspec into git push confirmation and denies ambiguous forms", async () => {
+    const fixture = await _makeFixture();
+    const repoDir = join(fixture.root, "push-repo");
+    const subCwd = join(repoDir, "packages", "app");
+    await initTestGitRepo(repoDir);
+    await mkdir(subCwd, { recursive: true });
+
+    const workspace = await createWorkspace({
+      cwd: subCwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: subCwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const explicitPushCases = [
+      {
+        command: "git push --force --repo=upstream",
+        expected: ["upstream", repoDir],
+      },
+      {
+        command: "git push --force --repo upstream",
+        expected: ["upstream", repoDir],
+      },
+      {
+        command: "git push --repo=upstream +main",
+        expected: ["upstream", "+main", repoDir],
+      },
+      {
+        command: "git push --mirror --repo=upstream",
+        expected: ["upstream", repoDir],
+      },
+    ];
+    await _runSequentially(explicitPushCases, async ({ command, expected }) => {
+      confirm.mockClear();
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected confirm allow for ${command}`).toBe(
+        false,
+      );
+      expect(confirm).toHaveBeenCalledTimes(1);
+      const shownMessage = String(confirm.mock.calls[0]?.[1] ?? "");
+      expected.forEach((snippet) => {
+        expect(shownMessage, `expected ${snippet} for ${command}`).toContain(
+          snippet,
+        );
+      });
+      expect(shownMessage).not.toContain("default remote");
+    });
+
+    confirm.mockClear();
+    const ambiguousPushes = [
+      "git push --force --repo",
+      "git push --force --repo=",
+      'git push --force --repo "$REMOTE"',
+      'git push --force --repo="$REMOTE"',
+    ];
+    await _runSequentially(ambiguousPushes, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("renders distinct confirmation dialogs for literal backslash escapes vs actual control chars", () => {
+    const pairs: Array<[string, string]> = [
+      ["/tmp/outside/file\nname", "/tmp/outside/file\\nname"],
+      ["/tmp/outside/file\x1bname", "/tmp/outside/file\\x1bname"],
+      ["/tmp/outside/file\u202ename", "/tmp/outside/file\\u202ename"],
+      ["/tmp/outside/file ", "/tmp/outside/file\\x20"],
+    ];
+
+    pairs.forEach(([controlTarget, literalTarget]) => {
+      const controlPrompt = formatConfirmPrompt({
+        action: "write outside workspace",
+        target: controlTarget,
+      });
+      const literalPrompt = formatConfirmPrompt({
+        action: "write outside workspace",
+        target: literalTarget,
+      });
+      expect(controlPrompt.ok).toBe(true);
+      expect(literalPrompt.ok).toBe(true);
+      if (controlPrompt.ok && literalPrompt.ok) {
+        expect(literalPrompt.message).not.toBe(controlPrompt.message);
+      }
+    });
+
+    const overBoundBackslashes = formatConfirmPrompt({
+      action: "write outside workspace",
+      target: `/tmp/${"\\".repeat(200)}`,
+    });
+    expect(overBoundBackslashes.ok).toBe(false);
+  });
+
+  it("retains GNU mkdir directory operands after -Z and --context options", async () => {
+    const parserCases = [
+      { command: "mkdir -Z .env", expectedTargets: [".env"] },
+      { command: "mkdir --context .env", expectedTargets: [".env"] },
+      {
+        command: "mkdir --context=system_u:object_r:tmp_t:s0 /outside/dir",
+        expectedTargets: ["/outside/dir"],
+      },
+      { command: "mkdir -pZ /outside/dir", expectedTargets: ["/outside/dir"] },
+      { command: "mkdir -m 0755 sub/dir", expectedTargets: ["sub/dir"] },
+      { command: "mkdir -pm 0755 sub/dir", expectedTargets: ["sub/dir"] },
+      { command: "mkdir -pm0755 sub/dir", expectedTargets: ["sub/dir"] },
+    ];
+
+    parserCases.forEach(({ command, expectedTargets }) => {
+      const actions = parseShellActions(command);
+      expect(
+        actions.map((action) => {
+          return action.target;
+        }),
+        `targets for ${command}`,
+      ).toEqual(expectedTargets);
+    });
+
+    const fixture = await _makeFixture();
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    await _runSequentially(
+      ["mkdir -Z .env", "mkdir --context .env"],
+      async (command) => {
+        const decision = await authorize({
+          workspace,
+          event: createBashEvent(command),
+          ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        });
+        expect(decision.block, `expected refuse for ${command}`).toBe(true);
+      },
+    );
+    expect(confirm).not.toHaveBeenCalled();
   });
 });

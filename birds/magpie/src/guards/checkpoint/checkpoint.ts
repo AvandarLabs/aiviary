@@ -55,6 +55,7 @@ type RescanRetainedPathOptions = {
 
 type RetainedRescanOutcome =
   | { status: "absent" }
+  | { status: "incomparable" }
   | { status: "present"; relativePath: string; record: SnapshotFileRecord };
 
 type CheckpointHandleOptions = {
@@ -150,6 +151,7 @@ async function _captureAllEntries(
   const baselineSnapshot: WorkspaceSnapshot = {
     presentFiles: new Map(),
     absentPaths: new Set(),
+    incomparablePaths: new Set(),
     totalBytes: 0,
   };
   for (const relativePath of enumeration.paths) {
@@ -180,7 +182,7 @@ async function _inspectOneRetainedParent(
   workspace: Readonly<Workspace>,
   parentPath: string,
   nestedRepoChecker: NestedRepoChecker,
-): Promise<"ready" | "absent"> {
+): Promise<"ready" | "absent" | "incomparable"> {
   let parentStats: BigIntStats;
   try {
     parentStats = await lstat(parentPath, { bigint: true });
@@ -207,15 +209,15 @@ async function _inspectOneRetainedParent(
       absolutePath: parentPath,
       identity,
     }) || (await nestedRepoChecker.isNestedRepo(parentPath));
-  return isExcluded ? "absent" : "ready";
+  return isExcluded ? "incomparable" : "ready";
 }
 
-/** Walks parent dirs of a retained path, distinguishing absent from unsafe. */
+/** Walks retained parents, keeping absence distinct from excluded dirs. */
 async function _inspectRetainedPathParents(
   workspace: Readonly<Workspace>,
   segments: readonly string[],
   nestedRepoChecker: NestedRepoChecker,
-): Promise<"ready" | "absent"> {
+): Promise<"ready" | "absent" | "incomparable"> {
   let currentPath = workspace.cwd;
   for (let index = 0; index < segments.length - 1; index += 1) {
     const segment = segments[index];
@@ -228,24 +230,24 @@ async function _inspectRetainedPathParents(
       currentPath,
       nestedRepoChecker,
     );
-    if (parentState === "absent") {
-      return "absent";
+    if (parentState !== "ready") {
+      return parentState;
     }
   }
   return "ready";
 }
 
-/** Checks whether a retained leaf exists as an eligible regular file. */
-async function _isRetainedLeafEligibleRegularFile(
+/** Classifies a retained leaf as eligible, absent, or incomparable. */
+async function _inspectRetainedLeaf(
   workspace: Readonly<Workspace>,
   absolutePath: string,
-): Promise<boolean> {
+): Promise<"eligible" | "absent" | "incomparable"> {
   let leafStats: BigIntStats;
   try {
     leafStats = await lstat(absolutePath, { bigint: true });
   } catch (error: unknown) {
     if (getErrnoCode(error) === "ENOENT") {
-      return false;
+      return "absent";
     }
     throw error;
   }
@@ -256,17 +258,17 @@ async function _isRetainedLeafEligibleRegularFile(
     !leafStats.isFile() ||
     leafStats.nlink > 1n
   ) {
-    return false;
+    return "incomparable";
   }
-  return true;
+  return "eligible";
 }
 
-/** Verifies a retained path is eligible on disk before hashing it. */
-async function _isRetainedPathHashable(
+/** Determines whether a retained path is eligible, absent, or incomparable. */
+async function _inspectRetainedPathState(
   workspace: Readonly<Workspace>,
   relativePath: string,
   nestedRepoChecker: NestedRepoChecker,
-): Promise<boolean> {
+): Promise<"eligible" | "absent" | "incomparable"> {
   const segments = validateRelativePathSegments(relativePath);
   if (
     findLexicalExclusion({
@@ -274,20 +276,17 @@ async function _isRetainedPathHashable(
       isCaseInsensitive: workspace.isCaseInsensitive,
     }) !== undefined
   ) {
-    return false;
+    return "incomparable";
   }
   const parentState = await _inspectRetainedPathParents(
     workspace,
     segments,
     nestedRepoChecker,
   );
-  if (parentState === "absent") {
-    return false;
+  if (parentState !== "ready") {
+    return parentState;
   }
-  return _isRetainedLeafEligibleRegularFile(
-    workspace,
-    join(workspace.cwd, ...segments),
-  );
+  return _inspectRetainedLeaf(workspace, join(workspace.cwd, ...segments));
 }
 
 /** Resolves live on-disk relative casing on case-insensitive filesystems. */
@@ -323,13 +322,16 @@ async function _resolveLiveRetainedRelativePath(
 async function _rescanRetainedOnlyPath(
   options: Readonly<RescanRetainedPathOptions>,
 ): Promise<RetainedRescanOutcome> {
-  const isHashable = await _isRetainedPathHashable(
+  const state = await _inspectRetainedPathState(
     options.workspace,
     options.relativePath,
     options.nestedRepoChecker,
   );
-  if (!isHashable) {
+  if (state === "absent") {
     return { status: "absent" };
+  }
+  if (state === "incomparable") {
+    return { status: "incomparable" };
   }
   const liveRelativePath = await _resolveLiveRetainedRelativePath(
     options.workspace,
@@ -362,6 +364,7 @@ async function _rescanEnumeratedPaths(
   const snapshot: WorkspaceSnapshot = {
     presentFiles: new Map(),
     absentPaths: new Set(),
+    incomparablePaths: new Set(),
     totalBytes: 0,
   };
   const enumeratedKeys = new Set<string>();
@@ -421,6 +424,8 @@ async function _rescanWorkspace(
     });
     if (outcome.status === "absent") {
       snapshot.absentPaths.add(retainedPath);
+    } else if (outcome.status === "incomparable") {
+      snapshot.incomparablePaths.add(retainedPath);
     } else {
       countedFileTotal += 1;
       snapshot.totalBytes += outcome.record.size;
@@ -464,10 +469,16 @@ async function _runObservationStep(
   } catch {
     return { outcome: "unknown", updatedSnapshot: undefined };
   }
+  if (currentSnapshot.incomparablePaths.size > 0) {
+    return { outcome: "unknown", updatedSnapshot: undefined };
+  }
   if (previousSnapshot === undefined) {
     return { outcome: "unknown", updatedSnapshot: currentSnapshot };
   }
   const deltaCounts = compareSnapshots(previousSnapshot, currentSnapshot);
+  if (deltaCounts === "unknown") {
+    return { outcome: "unknown", updatedSnapshot: undefined };
+  }
   const totalChanges =
     deltaCounts.added + deltaCounts.changed + deltaCounts.deleted;
   return {

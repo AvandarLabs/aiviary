@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,6 +74,38 @@ export async function runCheckpointGit(
     maxBuffer: 16 * 1024 * 1024,
   });
   return result.stdout.trim();
+}
+
+/** Runs an isolated Git command with binary stdin bytes for fixture tests. */
+export function runCheckpointGitWithBytes(
+  repositoryDirectory: string,
+  args: readonly string[],
+  stdinBytes: Readonly<Uint8Array>,
+): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn("git", [...args], {
+      cwd: repositoryDirectory,
+      env: _TEST_GIT_ENV,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const stderrChunks: Buffer[] = [];
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+    child.on("error", rejectPromise);
+    child.on("close", (exitCode) => {
+      if (exitCode === 0) {
+        resolvePromise();
+      } else {
+        rejectPromise(
+          new Error(
+            `git ${args.join(" ")} failed (${String(exitCode)}): ${Buffer.concat(stderrChunks).toString("utf8")}`,
+          ),
+        );
+      }
+    });
+    child.stdin.end(Buffer.from(stdinBytes));
+  });
 }
 
 /** Initializes a Git repository with one initial commit in `repoDirectory`. */

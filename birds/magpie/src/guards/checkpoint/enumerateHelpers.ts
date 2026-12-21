@@ -4,7 +4,10 @@ import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { isPathWithin, isProtectedComponent } from "../safety/paths.ts";
-import { getErrnoCode } from "../safety/pathsGitHelpers.ts";
+import {
+  getErrnoCode,
+  inspectGitAdminRoot,
+} from "../safety/pathsGitHelpers.ts";
 import { areIdentitiesEqual } from "../safety/pathsResolverHelpers.ts";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 import type { OmissionKind } from "./checkpoint.types.ts";
@@ -15,6 +18,10 @@ const _GIT_MAX_STDERR_BYTES = 64 * 1024;
 const _ALLOWED_ENV_KEYS: readonly string[] = ["PATH", "TZ"];
 const _GIT_ACCESS_WARNING_PATTERN =
   /^warning: (?:could not open directory|unable to access) '(.+)': [^\r\n]+$/;
+const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
 
 /** Options for executing a bounded NUL-delimited Git listing subprocess. */
 export type BoundedGitCommandOptions = {
@@ -88,8 +95,20 @@ export function buildSanitizedGitEnvironment(): Record<string, string> {
   return environment;
 }
 
-/** Extracts complete NUL-terminated UTF-8 entries from a rolling buffer. */
-function _extractNulEntries(accumulated: Buffer): {
+/** Strictly decodes raw UTF-8 path bytes, throwing on invalid sequences. */
+export function decodeStrictUtf8Bytes(rawBytes: Readonly<Uint8Array>): string {
+  try {
+    return _STRICT_UTF8_DECODER.decode(rawBytes);
+  } catch (error: unknown) {
+    throw new Error(
+      "Encountered invalid UTF-8 path encoding during workspace enumeration.",
+      { cause: error },
+    );
+  }
+}
+
+/** Extracts complete NUL-terminated UTF-8 entries strictly from a buffer. */
+export function extractStrictNulEntries(accumulated: Buffer): {
   extracted: string[];
   remainder: Buffer;
 } {
@@ -97,7 +116,9 @@ function _extractNulEntries(accumulated: Buffer): {
   let offset = 0;
   let nulIndex = accumulated.indexOf(0, offset);
   while (nulIndex !== -1) {
-    extracted.push(accumulated.subarray(offset, nulIndex).toString("utf8"));
+    extracted.push(
+      decodeStrictUtf8Bytes(accumulated.subarray(offset, nulIndex)),
+    );
     offset = nulIndex + 1;
     nulIndex = accumulated.indexOf(0, offset);
   }
@@ -105,19 +126,57 @@ function _extractNulEntries(accumulated: Buffer): {
   return { extracted, remainder };
 }
 
-/** Appends one stdout chunk, extracting NUL entries and returning remainder. */
+/** Appends one stdout chunk, decoding NUL entries strictly without throw. */
 function _appendStdoutNulChunk(
   pendingStdout: Buffer,
   chunk: Buffer,
   entries: string[],
-): Buffer {
+): { ok: true; remainder: Buffer } | { ok: false; error: string } {
   const combined =
     pendingStdout.length === 0 ? chunk : Buffer.concat([pendingStdout, chunk]);
-  const { extracted, remainder } = _extractNulEntries(combined);
-  extracted.forEach((entry) => {
-    entries.push(entry);
-  });
-  return remainder;
+  try {
+    const { extracted, remainder } = extractStrictNulEntries(combined);
+    extracted.forEach((entry) => {
+      entries.push(entry);
+    });
+    return { ok: true, remainder };
+  } catch (error: unknown) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : "Encountered invalid UTF-8 path encoding during Git enumeration.",
+    };
+  }
+}
+
+/** Validates trailing stdout bytes and strictly decodes buffered stderr. */
+function _finalizeGitStreamBuffers(
+  pendingStdout: Buffer,
+  entries: string[],
+  stderrChunks: readonly Buffer[],
+):
+  | { ok: true; result: BoundedGitCommandResult }
+  | { ok: false; error: string } {
+  if (pendingStdout.length > 0) {
+    return {
+      ok: false,
+      error: "Git enumeration produced truncated NUL output.",
+    };
+  }
+  try {
+    const stderr = decodeStrictUtf8Bytes(Buffer.concat(stderrChunks));
+    return { ok: true, result: { entries, stderr } };
+  } catch (error: unknown) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : "Git enumeration emitted invalid UTF-8 stderr encoding.",
+    };
+  }
 }
 
 /** Creates a bounded NUL-delimited stdout/stderr stream collector. */
@@ -134,7 +193,11 @@ function _createGitStreamCollector(maxStdoutBytes: number): GitStreamCollector {
       if (stdoutBytes > maxStdoutBytes) {
         return "Git enumeration output exceeded byte limit.";
       }
-      pendingStdout = _appendStdoutNulChunk(pendingStdout, chunk, entries);
+      const appended = _appendStdoutNulChunk(pendingStdout, chunk, entries);
+      if (!appended.ok) {
+        return appended.error;
+      }
+      pendingStdout = appended.remainder;
       return undefined;
     },
     onStderrChunk: (chunk) => {
@@ -146,14 +209,7 @@ function _createGitStreamCollector(maxStdoutBytes: number): GitStreamCollector {
       return undefined;
     },
     finalizeEntries: () => {
-      if (pendingStdout.length > 0) {
-        return {
-          ok: false,
-          error: "Git enumeration produced truncated NUL output.",
-        };
-      }
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      return { ok: true, result: { entries, stderr } };
+      return _finalizeGitStreamBuffers(pendingStdout, entries, stderrChunks);
     },
   };
 }
@@ -373,7 +429,23 @@ export function isProtectedWorkspacePathOrIdentity(
   });
 }
 
-/** Creates a cached subdirectory `.git` nested-repository marker checker. */
+/** Checks whether `directoryPath` contains a `.git` nested-repo marker. */
+async function _hasDotGitMarker(directoryPath: string): Promise<boolean> {
+  try {
+    await lstat(join(directoryPath, ".git"));
+    return true;
+  } catch (error: unknown) {
+    const code = getErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    throw new Error("Failed to inspect directory for nested Git metadata.", {
+      cause: error,
+    });
+  }
+}
+
+/** Creates a cached nested-repository (`.git` or bare) directory checker. */
 export function createNestedRepoChecker(): NestedRepoChecker {
   const cache = new Map<string, boolean>();
   return {
@@ -382,21 +454,20 @@ export function createNestedRepoChecker(): NestedRepoChecker {
       if (cached !== undefined) {
         return cached;
       }
-      try {
-        await lstat(join(directoryPath, ".git"));
+      if (await _hasDotGitMarker(directoryPath)) {
         cache.set(directoryPath, true);
         return true;
-      } catch (error: unknown) {
-        const code = getErrnoCode(error);
-        if (code === "ENOENT" || code === "ENOTDIR") {
-          cache.set(directoryPath, false);
-          return false;
-        }
-        throw new Error(
-          "Failed to inspect directory for nested Git metadata.",
-          { cause: error },
-        );
       }
+      const adminStatus = await inspectGitAdminRoot(directoryPath);
+      if (adminStatus.status === "inside") {
+        cache.set(directoryPath, true);
+        return true;
+      }
+      if (adminStatus.status === "indeterminate") {
+        throw new Error(adminStatus.reason);
+      }
+      cache.set(directoryPath, false);
+      return false;
     },
   };
 }

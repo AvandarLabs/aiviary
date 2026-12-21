@@ -454,6 +454,45 @@ function _extractTransferActions(
   return [...sourceActions, destAction];
 }
 
+/** Returns token advance count for one `mkdir` flag with explicit arity. */
+function _stepMkdirFlag(flagValue: string): number {
+  if (flagValue === "--mode") {
+    return 2;
+  }
+  if (flagValue.startsWith("--")) {
+    return 1;
+  }
+  const shortChars = flagValue.slice(1);
+  for (let charIndex = 0; charIndex < shortChars.length; charIndex += 1) {
+    if (shortChars[charIndex] === "m") {
+      return charIndex + 1 < shortChars.length ? 1 : 2;
+    }
+  }
+  return 1;
+}
+
+/** Returns token advance count for one flag of `tee`, `touch`, or `mkdir`. */
+function _stepSimpleWriteFlag(
+  name: "tee" | "touch" | "mkdir",
+  flagValue: string,
+): number {
+  if (name === "mkdir") {
+    return _stepMkdirFlag(flagValue);
+  }
+  if (name === "touch") {
+    const takesSeparateArg = [
+      "-d",
+      "--date",
+      "-r",
+      "--reference",
+      "-t",
+      "-A",
+    ].includes(flagValue);
+    return takesSeparateArg ? 2 : 1;
+  }
+  return 1;
+}
+
 /** Parses `tee`, `touch`, or `mkdir` flags and extracts operand targets. */
 function _extractSimpleWriteCmd(
   name: "tee" | "touch" | "mkdir",
@@ -474,15 +513,7 @@ function _extractSimpleWriteCmd(
       continue;
     }
     if (!afterDoubleDash && word.value.startsWith("-") && word.value !== "-") {
-      const flagValue = word.value;
-      const takesArg =
-        (name === "touch" &&
-          ["-d", "--date", "-r", "--reference", "-t", "-A"].includes(
-            flagValue,
-          )) ||
-        (name === "mkdir" &&
-          ["-m", "--mode", "-Z", "--context"].includes(flagValue));
-      index += takesArg ? 2 : 1;
+      index += _stepSimpleWriteFlag(name, word.value);
       continue;
     }
     targets.push(word);

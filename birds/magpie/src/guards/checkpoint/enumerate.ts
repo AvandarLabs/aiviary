@@ -1,4 +1,4 @@
-import type { BigIntStats } from "node:fs";
+import type { BigIntStats, OpenDirOptions } from "node:fs";
 import { lstat, opendir } from "node:fs/promises";
 import { join } from "node:path";
 import { discoverGitRoots, isProtectedComponent } from "../safety/paths.ts";
@@ -9,6 +9,8 @@ import {
   MAX_CHECKPOINT_FILES,
   type EnumerationResult,
   type OmissionKind,
+  type PlainDirectoryHandle,
+  type PlainOpenDirOptions,
   type PlainWalkIo,
   type WorkspaceEnumerationDetail,
 } from "./checkpoint.types.ts";
@@ -17,6 +19,7 @@ import {
   createNestedRepoChecker,
   createOmissionTracker,
   createPathCollisionTracker,
+  decodeStrictUtf8Bytes,
   findLexicalExclusion,
   isProtectedWorkspacePathOrIdentity,
   runBoundedGitNulCommand,
@@ -601,16 +604,38 @@ async function _inspectPlainWalkEntry(
   });
 }
 
+/** Calls Node's `opendir` while permitting documented `"buffer"` encoding. */
+function _openPlainDirectory(
+  directoryPath: string,
+  options?: Readonly<PlainOpenDirOptions>,
+): Promise<PlainDirectoryHandle> {
+  return opendir(
+    directoryPath,
+    options as OpenDirOptions | undefined,
+  ) as Promise<PlainDirectoryHandle>;
+}
+
+/** Decodes a raw buffer-mode directory entry name strictly as UTF-8. */
+function _decodeDirectoryEntryName(rawName: Buffer | string): string {
+  if (!(rawName instanceof Uint8Array)) {
+    throw new Error(
+      "Plain directory entry must be decoded from raw UTF-8 bytes.",
+    );
+  }
+  return decodeStrictUtf8Bytes(rawName);
+}
+
 /** Reads sorted direct entry names of one directory within remaining budget. */
 async function _readSortedDirectoryEntries(
   options: Readonly<{
     absoluteDirectory: string;
     remainingEntryBudget: number;
-    opendirFunction: typeof opendir;
+    opendirFunction: PlainWalkIo["opendir"];
   }>,
 ): Promise<string[]> {
   const directoryHandle = await options.opendirFunction(
     options.absoluteDirectory,
+    { encoding: "buffer" },
   );
   const entryNames: string[] = [];
   try {
@@ -622,7 +647,7 @@ async function _readSortedDirectoryEntries(
       if (entryNames.length >= options.remainingEntryBudget) {
         throw new Error("Plain directory walk exceeded entry scan bound.");
       }
-      entryNames.push(entry.name);
+      entryNames.push(_decodeDirectoryEntryName(entry.name));
     }
   } finally {
     await directoryHandle.close();
@@ -809,7 +834,7 @@ export async function enumerateDetailed(
   }
   return _enumeratePlainWorkspace(workspace, {
     lstat: options.plainWalkIo?.lstat ?? lstat,
-    opendir: options.plainWalkIo?.opendir ?? opendir,
+    opendir: options.plainWalkIo?.opendir ?? _openPlainDirectory,
   });
 }
 

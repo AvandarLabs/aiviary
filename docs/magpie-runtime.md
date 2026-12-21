@@ -1151,21 +1151,29 @@ ordinary prompts do not invoke workspace enumeration.
 - **Classification table (`classifyMutationTarget`, `shellActions.ts`, `safety.ts`):**
   - **Refuse:** Direct mutation of the filesystem root, the workspace root
     itself, Magpie home (including private launch `home`/`tmp`), Git metadata
-    (including `.git`, linked worktree admin/common dirs, and external bare/Git
-    directories checked through the nearest existing directory ancestor),
+    (including `.git`, linked worktree admin/common dirs, and nested or
+    external bare/Git administration directories checked through the shared
+    bounded read-only probe, with inspection failures carried as indeterminate),
     sensitive components (`.ssh`, `.gnupg`, `.aws`, `.env`, and `.env.*`),
     destructive operations on their ancestors (including directories containing
-    protected descendants), and recognized risky shell operations whose target,
+    protected descendants, nested bare repositories, or indeterminate
+    descendant scans that hit read errors or exhaust the 10,000-entry budget
+    with entries remaining), and recognized risky shell operations whose target,
     flags, or changed working-directory context are unresolved. Refusal wins
     across an entire compound command before any dialog appears.
   - **Confirm:** Outside-workspace mutations (lexically or canonically),
-    recursive deletes, `git reset --hard`, forced `git clean`, and force pushes
-    (including `-f`, `--force`, `--force-with-lease`, `--force-if-includes`,
-    and `+` refspecs).
+    recursive deletes, `git reset --hard` (displaying the effective Git
+    worktree root, refusing when unambiguous worktree discovery fails), forced
+    `git clean`, and destructive remote pushes (including `-f`, `--force`,
+    `--force-with-lease`, `--force-if-includes`, `--mirror`, and `+` refspecs,
+    carrying explicit `--repo` / positional remote and ref selections plus the
+    effective repository root into confirmation and denying ambiguous forms).
   - **Allow:** Other ordinary calls inside the workspace, including routine
-    file rewrites, unread edits, `mkdir && cd && touch` chains, non-protected
-    dotfile siblings (`.gitignore`, `.github`, `.envrc`), fd duplications,
-    `/dev/null` sinks, and inert quoted data.
+    file rewrites, unread edits, `mkdir && cd && touch` chains (with explicit
+    GNU `mkdir` option arity so `-Z` and `--context` do not consume following
+    directory operands), non-protected dotfile siblings (`.gitignore`,
+    `.github`, `.envrc`), fd duplications, `/dev/null` sinks, and inert quoted
+    data.
 - **Shell inspection (`parseShellActions`):** Tokenizes quotes, escapes,
   ANSI-C `$'...'` sequences, heredocs, command substitutions (including nested
   substitutions inside `${...}` and balanced `$((...))`), pipelines, lists,
@@ -1190,12 +1198,13 @@ ordinary prompts do not invoke workspace enumeration.
   sessions, or exhausted budgets block with a short explicit reason. Consent is
   never cached or inferred from launch flags.
 - **Escaped bounded display and post-wait revalidation:** Action labels and
-  targets preserve target characters verbatim before escaping control, ANSI,
-  Unicode bidi/zero-width, and boundary space characters, and deny empty or
-  oversized display that exceeds unambiguous bounds. After confirmation returns
-  `true`, `authorize()` rechecks session currency, cancellation, remaining
-  time, and live target classification and identity (blocking if any target was
-  swapped or drifted while waiting).
+  targets preserve target characters verbatim before escaping literal
+  backslashes first alongside control, ANSI, Unicode bidi/zero-width, and
+  boundary space characters (reversible encoding applied before enforcing
+  length bounds), and deny empty or oversized display that exceeds unambiguous
+  bounds. After confirmation returns `true`, `authorize()` rechecks session
+  currency, cancellation, remaining time, and live target classification and
+  identity (blocking if any target was swapped or drifted while waiting).
 
 ### Recognizable Accidents and Boundary Limits
 
@@ -1233,25 +1242,31 @@ commits, stages, resets, restores, or deletes user work automatically.
   repository or linked worktree) with sanitized environment variables
   (`LC_ALL=C`, `LANG=C`, `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`,
   `GIT_CONFIG_GLOBAL=/dev/null`). It leaves `HEAD`, refs, and `.git/index`
-  untouched. Any Git failure (`workspace.git.status === "error"`, missing `git`,
-  corrupt metadata, nonzero exit, truncated NUL output, or unexpected stderr
+  untouched and strictly decodes NUL-delimited path bytes with
+  `TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`. Any Git failure
+  (`workspace.git.status === "error"`, missing `git`, corrupt metadata, nonzero
+  exit, truncated NUL output, invalid UTF-8 path bytes, or unexpected stderr
   access warnings for non-excluded paths) aborts instead of falling back to a
   directory walk.
 - **Plain-folder walk and ignore limits:** Only when `workspace.git.status` is
   `"none"` and a fresh `discoverGitRoots(workspace.cwd)` confirms `"none"` does
-  Magpie walk `cwd` with bounded `opendir`. Plain folders have no Git ignore
-  guarantee: `.gitignore` files inside a non-repository folder are not applied,
-  so non-protected files matching `.gitignore` patterns are still scanned and
-  captured.
+  Magpie walk `cwd` with bounded raw-byte `opendir` (`encoding: "buffer"`),
+  applying the same strict UTF-8 decoding before converting entry names to
+  strings. Plain folders have no Git ignore guarantee: `.gitignore` files
+  inside a non-repository folder are not applied, so non-protected files
+  matching `.gitignore` patterns are still scanned and captured.
 - **Exclusions and omission counts:** Both modes exclude protected trees
   (`.git`, `.ssh`, `.gnupg`, `.aws`, `.env`, `.env.*`, `birdHome`, and Git
   admin/common roots), `node_modules` dependency trees, symbolic links,
   hard-linked files (`nlink > 1`), special filesystem entries (FIFOs, sockets,
   devices, non-regular entries), and nested repositories (untracked nested Git
-  directories, nested `.git` files, and tracked gitlink/submodule entries),
-  recording counts by category in `omissions` (`protected`, `node_modules`,
-  `symlink`, `hardlink`, `special`, `nested-repo`). Unsafe relative names,
-  symlinked parent traversal, and case-insensitive path collisions abort.
+  directories, nested `.git` files, nested bare repositories verified through
+  the shared Git administration root probe, and tracked gitlink/submodule
+  entries), recording counts by category in `omissions` (`protected`,
+  `node_modules`, `symlink`, `hardlink`, `special`, `nested-repo`). Unsafe
+  relative names, invalid UTF-8 names, indeterminate nested-repo inspection
+  failures, symlinked parent traversal, and case-insensitive path collisions
+  abort.
 - **Hard bounds and race checks:** Capture and rescans enforce hard bounds of
   `10,000` files (`MAX_CHECKPOINT_FILES`) and `104,857,600` bytes (100 MiB,
   `MAX_CHECKPOINT_BYTES`). Regular files are streamed through
@@ -1286,15 +1301,20 @@ commits, stages, resets, restores, or deletes user work automatically.
   rules change, so adding a `.gitignore` entry cannot hide a subsequent
   modification or deletion of a captured file. Compares presence, POSIX mode,
   size, and SHA-256 digest against the immediately preceding snapshot, ignoring
-  timestamps and identical rewrites. Scan errors, unreadable entries, unsafe
-  parents, or limit overflows clear the preceding snapshot and return
-  `"unknown"` without crediting progress or inventing deletions; the first
-  clean scan after an unknown gap re-establishes the baseline observation and
-  returns `"unknown"` before subsequent verified edits can return `"changed"`.
+  timestamps and identical rewrites. Confirmed absence is kept distinct from
+  present-but-excluded or uninspectable retained entries (such as a regular
+  file that acquired an extra hard link, became a symlink, or moved under a
+  nested repository): scan errors, unreadable entries, incomparable retained
+  entries, unsafe parents, or limit overflows clear the preceding snapshot and
+  return `"unknown"` without crediting progress or inventing deletions; the
+  first clean scan after an unknown gap re-establishes the baseline observation
+  and returns `"unknown"` before subsequent verified edits can return
+  `"changed"`.
 - **`delta()`:** Always rescans live working files against the immutable
   original baseline without mutating `observe()` state, returning
   `{ added, changed, deleted }` (with zero net delta when a change is reverted
-  to exact original bytes and mode) or `"unknown"` when the rescan fails.
+  to exact original bytes and mode) or `"unknown"` when the rescan fails or
+  encounters an incomparable retained entry.
 
 ### Recovery Scope, Manual Inspection, Selective Restore, and Cleanup
 
