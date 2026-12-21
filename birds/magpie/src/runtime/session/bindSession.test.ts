@@ -3773,6 +3773,7 @@ describe("bindSession", () => {
     headers?: Readonly<Record<string, string>>;
     maxRetries?: number;
     signal?: AbortSignal;
+    onStreamChunk?: (data: unknown) => void;
   };
 
   function _createRealProviderCallbacks(
@@ -3817,10 +3818,33 @@ describe("bindSession", () => {
     };
   }
 
+  function _createRealProviderCallbacksWithChunkHook(
+    options: Readonly<{
+      harness: Readonly<RealProviderHarness>;
+      onStreamChunk: (data: unknown) => void;
+    }>,
+  ) {
+    const base = _createRealProviderCallbacks(options.harness);
+    return {
+      ...base,
+      onProviderStreamEvent: async (
+        data: unknown,
+        currentModel: { provider: string; api: string; id: string },
+      ) => {
+        await base.onProviderStreamEvent(data, currentModel);
+        options.onStreamChunk(data);
+      },
+    };
+  }
+
   async function _runRealProviderAttempt(
     options: Readonly<RealProviderAttemptOptions>,
   ) {
-    const { harness } = options;
+    const { harness, onStreamChunk } = options;
+    const callbacks =
+      onStreamChunk === undefined
+        ? _createRealProviderCallbacks(harness)
+        : _createRealProviderCallbacksWithChunkHook({ harness, onStreamChunk });
     return await harness.modelRuntime.completeSimple(
       harness.model,
       {
@@ -3833,7 +3857,7 @@ describe("bindSession", () => {
         headers: options.headers ? { ...options.headers } : undefined,
         maxRetries: options.maxRetries ?? 1,
         signal: options.signal,
-        ..._createRealProviderCallbacks(harness),
+        ...callbacks,
       },
     );
   }
@@ -4228,37 +4252,27 @@ describe("bindSession", () => {
     },
   );
 
-  function _wrapGuardedFetchWithEntryAbort(
-    controller: AbortController,
-  ): () => number {
-    let guardedAttempts = 0;
-    const installedFetch = globalThis.fetch;
-    globalThis.fetch = ((input, init) => {
-      guardedAttempts += 1;
-      if (guardedAttempts === 1) {
-        controller.abort(new Error("run canceled at fetch entry"));
-      }
-      return installedFetch(input, init);
-    }) as typeof fetch;
-    return () => {
-      return guardedAttempts;
-    };
-  }
+  type ResolvedAssistantOutcome = {
+    stopReason?: string;
+    content?: readonly unknown[];
+    errorMessage?: string;
+  };
 
   async function _emitMessageEndAndResolveFinal(
     options: Readonly<{
       harness: Readonly<RealProviderHarness>;
-      providerMessage: Readonly<{ stopReason?: string }>;
+      providerMessage: Readonly<ResolvedAssistantOutcome>;
+      aborted?: boolean;
     }>,
-  ): Promise<{ stopReason?: string }> {
+  ): Promise<ResolvedAssistantOutcome> {
     const replacement = (await options.harness.ext.emit(
       "message_end",
       { type: "message_end", message: options.providerMessage },
       options.harness.ctxHandle.ctx,
-    )) as { message?: { stopReason?: string } } | undefined;
+    )) as { message?: ResolvedAssistantOutcome } | undefined;
     await options.harness.ext.emit(
       "agent_settled",
-      { type: "agent_settled", aborted: true },
+      { type: "agent_settled", aborted: options.aborted ?? true },
       options.harness.ctxHandle.ctx,
     );
     return replacement?.message ?? options.providerMessage;
@@ -4392,7 +4406,10 @@ describe("bindSession", () => {
           harness.ctxHandle.ctx,
         );
       }
-      const getGuardedAttempts = _wrapGuardedFetchWithEntryAbort(runAbort);
+      const getGuardedAttempts = _wrapGuardedFetchWithMicrotaskAbort({
+        controller: runAbort,
+        offset: 0,
+      });
       const providerMessage = await _runRealProviderAttempt({
         harness,
         prompt: "canceled at fetch entry",
@@ -4491,5 +4508,411 @@ describe("bindSession", () => {
 
     expect(requests).toHaveLength(2);
     expect(owner.getFailure()).toBeUndefined();
+  });
+
+  type GatedSseOptions = {
+    finishChunk: string;
+    usageChunk: string | undefined;
+    releaseUsage: Promise<void>;
+    signal: AbortSignal | undefined;
+    onChunkDelivered: () => void;
+  };
+
+  type EnqueueGatedSseTailOptions = {
+    controller: ReadableStreamDefaultController<Uint8Array>;
+    encoder: TextEncoder;
+    usageChunk: string | undefined;
+    onChunkDelivered: () => void;
+    cleanup: () => void;
+  };
+
+  type StartGatedSseOptions = {
+    streamOptions: Readonly<GatedSseOptions>;
+    controller: ReadableStreamDefaultController<Uint8Array>;
+    isStreamClosed: () => boolean;
+    cleanup: () => void;
+    setOnAbort: (handler: () => void) => void;
+  };
+
+  function _buildFinishSseChunk(
+    options: Readonly<{
+      model?: string;
+      delta: Readonly<Record<string, unknown>>;
+      finishReason: "stop" | "tool_calls";
+    }>,
+  ): string {
+    return `data: ${JSON.stringify({
+      id: "cmpl-gated",
+      object: "chat.completion.chunk",
+      model: options.model ?? MAGPIE_MODEL.id,
+      choices: [
+        {
+          index: 0,
+          delta: options.delta,
+          finish_reason: options.finishReason,
+        },
+      ],
+    })}\n\n`;
+  }
+
+  function _buildUsageSseChunk(promptTokens: number): string {
+    return `data: ${JSON.stringify({
+      id: "cmpl-gated",
+      object: "chat.completion.chunk",
+      model: MAGPIE_MODEL.id,
+      choices: [],
+      usage: {
+        prompt_tokens: promptTokens,
+        completion_tokens: 5,
+        total_tokens: promptTokens + 5,
+      },
+    })}\n\n`;
+  }
+
+  function _enqueueGatedSseTail(
+    options: Readonly<EnqueueGatedSseTailOptions>,
+  ): void {
+    if (options.usageChunk !== undefined) {
+      options.onChunkDelivered();
+      options.controller.enqueue(options.encoder.encode(options.usageChunk));
+    }
+    options.controller.enqueue(options.encoder.encode("data: [DONE]\n\n"));
+    options.cleanup();
+    options.controller.close();
+  }
+
+  function _startGatedSseStream(options: Readonly<StartGatedSseOptions>): void {
+    const encoder = new TextEncoder();
+    const { signal } = options.streamOptions;
+    const onAbort = (): void => {
+      if (!options.isStreamClosed()) {
+        options.cleanup();
+        options.controller.error(signal?.reason);
+      }
+    };
+    options.setOnAbort(onAbort);
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    options.streamOptions.onChunkDelivered();
+    options.controller.enqueue(
+      encoder.encode(options.streamOptions.finishChunk),
+    );
+    void options.streamOptions.releaseUsage.then(() => {
+      if (options.isStreamClosed()) {
+        return;
+      }
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      _enqueueGatedSseTail({
+        controller: options.controller,
+        encoder,
+        usageChunk: options.streamOptions.usageChunk,
+        onChunkDelivered: options.streamOptions.onChunkDelivered,
+        cleanup: options.cleanup,
+      });
+    });
+  }
+
+  function _createGatedSseResponse(
+    options: Readonly<GatedSseOptions>,
+  ): Response {
+    let isClosed = false;
+    let onAbort = (): void => {};
+    const cleanup = (): void => {
+      isClosed = true;
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        _startGatedSseStream({
+          streamOptions: options,
+          controller,
+          isStreamClosed: () => {
+            return isClosed;
+          },
+          cleanup,
+          setOnAbort: (handler) => {
+            onAbort = handler;
+          },
+        });
+      },
+      cancel: cleanup,
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  type GatedFinishHarnessOptions = {
+    finishChunk: string;
+    usageChunk?: string;
+    followUpPromptTokens?: number;
+  };
+
+  async function _createGatedFinishHarness(
+    options: Readonly<GatedFinishHarnessOptions>,
+  ) {
+    const releaseUsage = _createDeferred<void>();
+    let deliveredChunks = 0;
+    let attemptCount = 0;
+    const harness = await _createRealProviderHarness({
+      mode: "rpc",
+      baseFetch: async (_input, init) => {
+        attemptCount += 1;
+        if (attemptCount === 1) {
+          return _createGatedSseResponse({
+            finishChunk: options.finishChunk,
+            usageChunk: options.usageChunk,
+            releaseUsage: releaseUsage.promise,
+            signal: init?.signal ?? undefined,
+            onChunkDelivered: () => {
+              deliveredChunks += 1;
+            },
+          });
+        }
+        return _createSseChatResponse(options.followUpPromptTokens ?? 100);
+      },
+    });
+    return {
+      harness,
+      releaseUsage,
+      getDeliveredChunks: () => {
+        return deliveredChunks;
+      },
+    };
+  }
+
+  async function _issueTaggedPrimaryHeaders(
+    harness: Readonly<RealProviderHarness>,
+  ): Promise<Record<string, string>> {
+    const headers: Record<string, string> = {};
+    await harness.ext.emit(
+      "before_provider_headers",
+      { type: "before_provider_headers", headers },
+      harness.ctxHandle.ctx,
+    );
+    return headers;
+  }
+
+  async function _expectFollowUpTurnSucceeds(
+    harness: Readonly<RealProviderHarness>,
+  ): Promise<void> {
+    expect(
+      await harness.ext.emit(
+        "input",
+        { type: "input", text: "follow up" },
+        harness.ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "continue" });
+    harness.ctxHandle.setSignal(new AbortController().signal);
+    const headers = await _issueTaggedPrimaryHeaders(harness);
+    const followUp = await _runRealProviderAttempt({
+      harness,
+      prompt: "healthy follow up turn",
+      headers,
+      maxRetries: 3,
+    });
+    expect(followUp.stopReason).toBe("stop");
+    expect(
+      await harness.ext.emit(
+        "message_end",
+        { type: "message_end", message: followUp },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    expect(harness.owner.getFailure()).toBeUndefined();
+    expect(harness.handle.session.getSnapshot().lastVerifiedInput).toBe(100);
+  }
+
+  type GatedFinishScenarioOptions = {
+    finishChunk: string;
+    usageChunk?: string;
+    prompt: string;
+    signalMode?: "omitted" | "linked";
+    shouldAbortOnChunk?: boolean;
+    shouldLinkContextAbort?: boolean;
+    aborted?: boolean;
+  };
+
+  async function _runGatedFinishScenario(
+    options: Readonly<GatedFinishScenarioOptions>,
+  ) {
+    const { harness, releaseUsage, getDeliveredChunks } =
+      await _createGatedFinishHarness({
+        finishChunk: options.finishChunk,
+        usageChunk: options.usageChunk,
+      });
+    const runAbort = new AbortController();
+    harness.ctxHandle.setSignal(runAbort.signal);
+    if (options.shouldLinkContextAbort === true) {
+      harness.ctxHandle.abort.mockImplementation(() => {
+        runAbort.abort();
+      });
+    }
+    const headers = await _issueTaggedPrimaryHeaders(harness);
+    const providerMessage = await _runRealProviderAttempt({
+      harness,
+      prompt: options.prompt,
+      headers,
+      maxRetries: 3,
+      signal: options.signalMode === "linked" ? runAbort.signal : undefined,
+      onStreamChunk: () => {
+        if (options.shouldAbortOnChunk === true) {
+          runAbort.abort();
+        }
+        releaseUsage.resolve();
+      },
+    });
+    const finalAssistant = await _emitMessageEndAndResolveFinal({
+      harness,
+      providerMessage,
+      aborted: options.aborted,
+    });
+    return {
+      harness,
+      runAbort,
+      providerMessage,
+      finalAssistant,
+      deliveredChunks: getDeliveredChunks(),
+    };
+  }
+
+  async function _expectBlockedGatedFinishOutcome(
+    options: Readonly<{
+      harness: Readonly<RealProviderHarness>;
+      finalAssistant: Readonly<ResolvedAssistantOutcome>;
+      expectedCode: string;
+    }>,
+  ): Promise<void> {
+    expect(options.finalAssistant).toMatchObject({
+      stopReason: "error",
+      content: [],
+      errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
+    });
+    expect(options.harness.owner.getFailure()?.code).toBe(options.expectedCode);
+    expect(
+      await options.harness.ext.emit(
+        "input",
+        { type: "input", text: "blocked follow up" },
+        options.harness.ctxHandle.ctx,
+      ),
+    ).toEqual({ action: "handled" });
+  }
+
+  it.each(["omitted", "linked"] as const)(
+    "aborts cleanly without latching input-unverified on reason-free abort between finish and usage frames (%s signal)",
+    async (signalMode) => {
+      const result = await _runGatedFinishScenario({
+        finishChunk: _buildFinishSseChunk({
+          delta: { content: "partial reply" },
+          finishReason: "stop",
+        }),
+        usageChunk: _buildUsageSseChunk(100),
+        prompt: "abort between finish and usage",
+        signalMode,
+        shouldAbortOnChunk: true,
+      });
+
+      expect(result.deliveredChunks).toBe(1);
+      expect(result.harness.baseFetchCalls).toHaveLength(1);
+      expect(result.providerMessage.stopReason).toBe(
+        signalMode === "linked" ? "aborted" : "stop",
+      );
+      expect(result.finalAssistant.stopReason).toBe("aborted");
+      if (signalMode === "omitted") {
+        expect(result.finalAssistant.content).toEqual([]);
+      }
+      expect(result.harness.owner.getFailure()).toBeUndefined();
+      expect(result.harness.reportError).not.toHaveBeenCalled();
+      expect(result.harness.handle.session.getSnapshot().isGenerating).toBe(
+        false,
+      );
+      expect(
+        result.harness.handle.session.getSnapshot().lastVerifiedInput,
+      ).toBeUndefined();
+      await _expectFollowUpTurnSucceeds(result.harness);
+    },
+  );
+
+  it("strips executable tool calls when reason-free abort cuts off usage after a tool_calls finish frame", async () => {
+    const result = await _runGatedFinishScenario({
+      finishChunk: _buildFinishSseChunk({
+        delta: {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_abort_1",
+              type: "function",
+              function: { name: "write", arguments: '{"path":"a.txt"}' },
+            },
+          ],
+        },
+        finishReason: "tool_calls",
+      }),
+      usageChunk: _buildUsageSseChunk(100),
+      prompt: "abort tool call before usage",
+      shouldAbortOnChunk: true,
+    });
+
+    expect(result.deliveredChunks).toBe(1);
+    expect(result.harness.baseFetchCalls).toHaveLength(1);
+    expect(result.providerMessage.stopReason).toBe("toolUse");
+    expect(result.finalAssistant.stopReason).toBe("aborted");
+    expect(result.finalAssistant.content).toEqual([]);
+    expect(result.harness.owner.getFailure()).toBeUndefined();
+    expect(
+      result.harness.handle.session.getSnapshot().lastVerifiedInput,
+    ).toBeUndefined();
+    await _expectFollowUpTurnSucceeds(result.harness);
+  });
+
+  it("preserves a previously latched failure even when reason-free abort cuts off usage after a finish frame", async () => {
+    const result = await _runGatedFinishScenario({
+      finishChunk: _buildFinishSseChunk({
+        model: "rogue-model-99",
+        delta: { content: "rogue output" },
+        finishReason: "stop",
+      }),
+      usageChunk: _buildUsageSseChunk(100),
+      prompt: "latched wire mismatch then abort",
+      shouldLinkContextAbort: true,
+    });
+
+    expect(result.deliveredChunks).toBe(1);
+    expect(result.runAbort.signal.aborted).toBe(true);
+    expect(result.providerMessage.stopReason).toBe("stop");
+    await _expectBlockedGatedFinishOutcome({
+      harness: result.harness,
+      finalAssistant: result.finalAssistant,
+      expectedCode: "wire-model-mismatch",
+    });
+  });
+
+  it("still latches input-unverified when an uncanceled stream omits the usage frame", async () => {
+    const result = await _runGatedFinishScenario({
+      finishChunk: _buildFinishSseChunk({
+        delta: { content: "missing usage reply" },
+        finishReason: "stop",
+      }),
+      usageChunk: undefined,
+      prompt: "uncanceled missing usage control",
+      aborted: false,
+    });
+
+    expect(result.deliveredChunks).toBe(1);
+    expect(result.harness.baseFetchCalls).toHaveLength(1);
+    expect(result.providerMessage.stopReason).toBe("stop");
+    expect(result.harness.reportError).toHaveBeenCalledTimes(1);
+    await _expectBlockedGatedFinishOutcome({
+      harness: result.harness,
+      finalAssistant: result.finalAssistant,
+      expectedCode: "input-unverified",
+    });
   });
 });

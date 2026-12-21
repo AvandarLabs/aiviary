@@ -842,12 +842,16 @@ together with `isLockedModel()` and `restoreMagpieModel()` in
   and runs `session.complete({ verifiedInput, signal: ctx.signal })`
   (rechecking ownership and model lock after fresh post-chat verification)
   before accepting the message and updating the footer with the reconciled
-  input count. If the
-  active run aborts (`ctx.signal`) before or during delayed post-chat renewal,
-  Magpie releases the exact attempt via `session.cancelAttempt()`, preserves
-  the unlatched healthy session without publishing canceled input counts, and
+  input count. If the active run aborts (`ctx.signal` or the prepared turn's
+  `activeRunSignal`) with no latched failure (checked after verifying
+  ownership, model lock, and wire model identity, and before input-integrity
+  reconciliation, as well as during delayed post-chat renewal), Magpie
+  releases the exact attempt via `session.cancelAttempt()`, preserves the
+  unlatched healthy session without publishing canceled input counts, and
   returns an empty same-role `stopReason: "aborted"` replacement so tools do
-  not execute and follow-up prompts succeed. On any integrity, wire-model,
+  not execute and follow-up prompts succeed (preventing false
+  `input-unverified` latches when cancellation interrupts an SSE body between
+  a finish frame and its trailing usage frame). On any integrity, wire-model,
   post-check, or unexpected `message_end` verification failure, Magpie
   synchronously latches the process owner, aborts the active run, emits
   sanitized `Output.error` diagnostics naming the verdict, known counts

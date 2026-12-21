@@ -1413,18 +1413,18 @@ async function _verifyAndCompleteAssistantMessage(
     _latchWireModelMismatch({ runtime, ctx });
     return _buildBlockedMessageReplacement(message);
   }
-  const integrity = _reconcileAssistantIntegrity({ runtime, message, ctx });
-  if (!integrity.ok) {
-    return integrity.result;
-  }
-  const runSignal = _readRunSignal(ctx) ?? runtime.activeRunSignal;
   if (
-    runSignal?.aborted === true &&
+    _isActiveRunAborted({ runtime, ctx }) &&
     runtime.session.isCurrent() &&
     runtime.session.getFailure() === undefined
   ) {
     return _abortUnverifiedAssistantTurn({ runtime, message });
   }
+  const integrity = _reconcileAssistantIntegrity({ runtime, message, ctx });
+  if (!integrity.ok) {
+    return integrity.result;
+  }
+  const runSignal = _readRunSignal(ctx) ?? runtime.activeRunSignal;
   const completion = await _completeSessionVerification({
     runtime,
     verifiedInput: integrity.reported,
