@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   ToolCallEvent,
@@ -1396,7 +1396,7 @@ describe("bindGuards lifecycle, budgets, gates, and hand-back", () => {
       expect(frozenBeforeDelay.elapsedMs).toBe(12_500);
       expect(report.message).toContain("elapsed=12.5s");
       expect(report.message).toContain("turns=1/100");
-      expect(report.message).toContain("unchanged=1/20");
+      expect(report.message).toContain("unchanged=1/20 (unknown_scans=1)");
       expect(report.message).toContain("repetition_blocks=0, safety_blocks=1");
       expect(report.message).toContain("baseline delta=unknown");
       expect(report.message).toContain("checks unverified");
@@ -1625,6 +1625,478 @@ describe("bindGuards lifecycle, budgets, gates, and hand-back", () => {
       nowMs = WALL_BUDGET_MS;
       scheduled[1]?.callback();
       expect(harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("post-capture target revalidation", () => {
+    /** Starts a deferred-capture real-safety harness for target-swap tests. */
+    async function _startDeferredCaptureHarness(
+      options: Readonly<{
+        confirm?: () => Promise<boolean>;
+        now?: () => number;
+      }> = {},
+    ) {
+      const fixture = await createSafetyTempFixture();
+      cleanups.push(fixture.cleanup);
+      const captureDeferred =
+        createDeferred<Awaited<ReturnType<typeof capture>>>();
+      const captureSpy = vi.fn(() => {
+        return captureDeferred.promise;
+      });
+      const harness = await createGuardTestHarness({
+        mode: "rpc",
+        cwd: fixture.cwd,
+        hasUI: true,
+        confirm: options.confirm,
+        bindOverrides: {
+          packageDir: fixture.packageDir,
+          now: options.now,
+          createWorkspaceFn: createWorkspace,
+          authorizeFn: authorize,
+          captureFn: captureSpy,
+        },
+      });
+      _trackSession(harness.session);
+      await harness.ext.emit(
+        "before_agent_start",
+        { type: "before_agent_start" },
+        harness.ctxHandle.ctx,
+      );
+      const resolveRealCapture = async (): Promise<void> => {
+        const realWorkspace = await createWorkspace({
+          cwd: fixture.cwd,
+          packageDir: fixture.packageDir,
+        });
+        captureDeferred.resolve(await capture(realWorkspace));
+      };
+      return { fixture, harness, captureSpy, resolveRealCapture };
+    }
+
+    it("blocks an approved external write if its target swaps during checkpoint capture without prompting again", async () => {
+      let nowMs = 0;
+      const { fixture, harness, captureSpy, resolveRealCapture } =
+        await _startDeferredCaptureHarness({
+          confirm: async () => {
+            return true;
+          },
+          now: () => {
+            return nowMs;
+          },
+        });
+      const approvedTarget = join(fixture.outsideDir, "approved.txt");
+      const swappedTarget = join(fixture.outsideDir, "swapped.txt");
+      await writeFile(approvedTarget, "orig\n", "utf8");
+      await writeFile(swappedTarget, "secret\n", "utf8");
+
+      const pendingDecision = harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "w-swap-ext",
+          toolName: "write",
+          input: { path: approvedTarget, content: "overwrite\n" },
+        },
+        harness.ctxHandle.ctx,
+      );
+      await vi.waitFor(() => {
+        expect(captureSpy).toHaveBeenCalledTimes(1);
+      });
+      await rm(approvedTarget);
+      await symlink(swappedTarget, approvedTarget);
+      await resolveRealCapture();
+
+      expect(await pendingDecision).toMatchObject({ block: true });
+      expect(harness.ctxHandle.confirm).toHaveBeenCalledTimes(1);
+      expect(harness.ext.appendEntry).not.toHaveBeenCalled();
+
+      nowMs = WALL_BUDGET_MS;
+      await harness.ext.emit(
+        "turn_start",
+        { type: "turn_start", turnIndex: 1, timestamp: 0 },
+        harness.ctxHandle.ctx,
+      );
+      await harness.ext.emit(
+        "agent_settled",
+        { type: "agent_settled", aborted: true },
+        harness.ctxHandle.ctx,
+      );
+      expect(harness.reportError.mock.calls[0]?.[0].message).toContain(
+        "safety_blocks=1",
+      );
+    });
+
+    it("blocks an allowed inside-workspace write alias repointed outside during checkpoint capture without prompting", async () => {
+      const { fixture, harness, captureSpy, resolveRealCapture } =
+        await _startDeferredCaptureHarness();
+      const safeFile = join(fixture.cwd, "safe.txt");
+      const aliasLink = join(fixture.cwd, "link.txt");
+      const escapedTarget = join(fixture.outsideDir, "escaped.txt");
+      await writeFile(safeFile, "inside\n", "utf8");
+      await writeFile(escapedTarget, "outside\n", "utf8");
+      await symlink(safeFile, aliasLink);
+
+      const pendingDecision = harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "w-swap-alias",
+          toolName: "write",
+          input: { path: "link.txt", content: "updated\n" },
+        },
+        harness.ctxHandle.ctx,
+      );
+      await vi.waitFor(() => {
+        expect(captureSpy).toHaveBeenCalledTimes(1);
+      });
+      await rm(aliasLink);
+      await symlink(escapedTarget, aliasLink);
+      await resolveRealCapture();
+
+      expect(await pendingDecision).toMatchObject({ block: true });
+      expect(harness.ctxHandle.confirm).not.toHaveBeenCalled();
+      expect(harness.ext.appendEntry).not.toHaveBeenCalled();
+    });
+
+    it("blocks an allowed bash redirect if its symlink target repoints outside during checkpoint capture", async () => {
+      const { fixture, harness, captureSpy, resolveRealCapture } =
+        await _startDeferredCaptureHarness();
+      const safeFile = join(fixture.cwd, "safe.txt");
+      const aliasLink = join(fixture.cwd, "out.txt");
+      const escapedTarget = join(fixture.outsideDir, "escaped.txt");
+      await writeFile(safeFile, "inside\n", "utf8");
+      await writeFile(escapedTarget, "outside\n", "utf8");
+      await symlink(safeFile, aliasLink);
+
+      const pendingDecision = harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "b-swap-alias",
+          toolName: "bash",
+          input: { command: "printf hi > out.txt" },
+        },
+        harness.ctxHandle.ctx,
+      );
+      await vi.waitFor(() => {
+        expect(captureSpy).toHaveBeenCalledTimes(1);
+      });
+      await rm(aliasLink);
+      await symlink(escapedTarget, aliasLink);
+      await resolveRealCapture();
+
+      expect(await pendingDecision).toMatchObject({ block: true });
+      expect(harness.ctxHandle.confirm).not.toHaveBeenCalled();
+    });
+
+    it("blocks a confirmed recursive bash delete if a protected file appears during checkpoint capture without prompting again", async () => {
+      const { fixture, harness, captureSpy, resolveRealCapture } =
+        await _startDeferredCaptureHarness({
+          confirm: async () => {
+            return true;
+          },
+        });
+      const targetDir = join(fixture.cwd, "target-dir");
+      await mkdir(targetDir, { recursive: true });
+      await writeFile(join(targetDir, "keep.txt"), "ok\n", "utf8");
+
+      const pendingDecision = harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "b-swap-protected",
+          toolName: "bash",
+          input: { command: "rm -rf target-dir" },
+        },
+        harness.ctxHandle.ctx,
+      );
+      await vi.waitFor(() => {
+        expect(captureSpy).toHaveBeenCalledTimes(1);
+      });
+      await writeFile(join(targetDir, ".env"), "SECRET=1\n", "utf8");
+      await resolveRealCapture();
+
+      const decision = (await pendingDecision) as {
+        block?: boolean;
+        reason?: string;
+      };
+      expect(decision.block).toBe(true);
+      expect(decision.reason).toContain(".env");
+      expect(harness.ctxHandle.confirm).toHaveBeenCalledTimes(1);
+    });
+
+    it("rechecks run ownership and remaining wall time after post-capture target revalidation before admission", async () => {
+      let nowMs = 0;
+      const checkpointStub = createStubCheckpoint();
+      const revalidateSpy = vi.fn(async () => {
+        nowMs = WALL_BUDGET_MS;
+        return { ok: true as const };
+      });
+      const harness = await createGuardTestHarness({
+        mode: "rpc",
+        bindOverrides: {
+          now: () => {
+            return nowMs;
+          },
+          createWorkspaceFn: async () => {
+            return createStubWorkspace();
+          },
+          authorizeFn: async () => {
+            return {
+              block: false,
+              target: { path: "/tmp/a.txt", exists: false },
+              revalidate: revalidateSpy,
+            };
+          },
+          captureFn: async () => {
+            return checkpointStub.checkpoint;
+          },
+        },
+      });
+      _trackSession(harness.session);
+
+      await harness.ext.emit(
+        "before_agent_start",
+        { type: "before_agent_start" },
+        harness.ctxHandle.ctx,
+      );
+      const decision = await harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "w-wall-after-reval",
+          toolName: "write",
+          input: { path: "a.txt", content: "x\n" },
+        },
+        harness.ctxHandle.ctx,
+      );
+
+      expect(revalidateSpy).toHaveBeenCalledTimes(1);
+      expect(decision).toMatchObject({ block: true, terminate: true });
+      expect(harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
+      expect(harness.ext.appendEntry).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("unknown scan tracking in unchanged streak and hand-back", () => {
+    /** Creates a stubbed progress harness replaying `observationsQueue`. */
+    async function _startObservationHarness(
+      observationsQueue: Array<"changed" | "unchanged" | "unknown">,
+      deltaResult: { added: number; changed: number; deleted: number } = {
+        added: 1,
+        changed: 0,
+        deleted: 0,
+      },
+    ) {
+      const checkpointStub = createStubCheckpoint({
+        observeImpl: async () => {
+          return observationsQueue.shift() ?? "unchanged";
+        },
+        deltaImpl: async () => {
+          return deltaResult;
+        },
+      });
+      const harness = await createGuardTestHarness({
+        mode: "rpc",
+        bindOverrides: {
+          createWorkspaceFn: async () => {
+            return createStubWorkspace();
+          },
+          authorizeFn: async () => {
+            return {
+              block: false,
+              target: { path: "/tmp/seed.txt", exists: false },
+            };
+          },
+          captureFn: async () => {
+            return checkpointStub.checkpoint;
+          },
+        },
+      });
+      _trackSession(harness.session);
+      await harness.ext.emit(
+        "before_agent_start",
+        { type: "before_agent_start" },
+        harness.ctxHandle.ctx,
+      );
+      await emitTurnWithTools({
+        ext: harness.ext,
+        ctx: harness.ctxHandle.ctx,
+        turnIndex: 0,
+        toolCalls: [
+          {
+            type: "tool_call",
+            toolCallId: "seed-write",
+            toolName: "write",
+            input: { path: "seed.txt", content: "v1\n" },
+          },
+        ],
+      });
+      return harness;
+    }
+
+    it("counts unknown scans toward the 20-turn limit and reports nonzero unknown_scans even when final delta succeeds", async () => {
+      const queue: Array<"changed" | "unchanged" | "unknown"> = [
+        "changed",
+        ...Array.from({ length: 17 }, (): "unchanged" => {
+          return "unchanged";
+        }),
+        "unknown",
+        "unknown",
+        "unknown",
+      ];
+      const harness = await _startObservationHarness(queue, {
+        added: 1,
+        changed: 0,
+        deleted: 0,
+      });
+
+      for (let index = 1; index <= 19; index += 1) {
+        await emitTurnWithTools({
+          ext: harness.ext,
+          ctx: harness.ctxHandle.ctx,
+          turnIndex: index,
+          toolCalls: [buildReadToolCall(`r-${index}`, `f-${index}.txt`)],
+        });
+      }
+      expect(harness.ctxHandle.abort).not.toHaveBeenCalled();
+
+      await emitTurnWithTools({
+        ext: harness.ext,
+        ctx: harness.ctxHandle.ctx,
+        turnIndex: 20,
+        toolCalls: [buildReadToolCall("r-20", "f-20.txt")],
+      });
+      expect(harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
+
+      await harness.ext.emit(
+        "agent_settled",
+        { type: "agent_settled", aborted: true },
+        harness.ctxHandle.ctx,
+      );
+      const message = harness.reportError.mock.calls[0]?.[0].message ?? "";
+      expect(message).toContain(
+        "unchanged tool-turn budget exhausted (20 turns without verified progress)",
+      );
+      expect(message).toContain("unchanged=20/20 (unknown_scans=3)");
+      expect(message).toContain(
+        "baseline delta: added=1, changed=0, deleted=0",
+      );
+    });
+
+    it("resets unknown scan count on verified progress and omits unknown_scans for verified unchanged streaks", async () => {
+      const queue: Array<"changed" | "unchanged" | "unknown"> = [
+        "changed",
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        "changed",
+        ...Array.from({ length: MAX_UNCHANGED_TURNS }, (): "unchanged" => {
+          return "unchanged";
+        }),
+      ];
+      const harness = await _startObservationHarness(queue);
+
+      for (let index = 1; index <= 5; index += 1) {
+        await emitTurnWithTools({
+          ext: harness.ext,
+          ctx: harness.ctxHandle.ctx,
+          turnIndex: index,
+          toolCalls: [buildReadToolCall(`pre-${index}`, `pre-${index}.txt`)],
+        });
+      }
+      expect(harness.ctxHandle.abort).not.toHaveBeenCalled();
+
+      for (let index = 6; index < 6 + MAX_UNCHANGED_TURNS; index += 1) {
+        await emitTurnWithTools({
+          ext: harness.ext,
+          ctx: harness.ctxHandle.ctx,
+          turnIndex: index,
+          toolCalls: [buildReadToolCall(`post-${index}`, `post-${index}.txt`)],
+        });
+      }
+      expect(harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
+
+      await harness.ext.emit(
+        "agent_settled",
+        { type: "agent_settled", aborted: true },
+        harness.ctxHandle.ctx,
+      );
+      const message = harness.reportError.mock.calls[0]?.[0].message ?? "";
+      expect(message).toContain(
+        "unchanged tool-turn budget exhausted (20 unchanged turns)",
+      );
+      expect(message).toContain("unchanged=20/20");
+      expect(message).not.toContain("unknown_scans");
+    });
+
+    it("resets unknown scan count on verified progress so later streaks count only post-reset unknowns", async () => {
+      const queue: Array<"changed" | "unchanged" | "unknown"> = [
+        "changed",
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        "changed",
+        ...Array.from({ length: 18 }, (): "unchanged" => {
+          return "unchanged";
+        }),
+        "unknown",
+        "unknown",
+      ];
+      const harness = await _startObservationHarness(queue);
+
+      for (let index = 1; index < 6 + MAX_UNCHANGED_TURNS; index += 1) {
+        await emitTurnWithTools({
+          ext: harness.ext,
+          ctx: harness.ctxHandle.ctx,
+          turnIndex: index,
+          toolCalls: [buildReadToolCall(`mix-${index}`, `mix-${index}.txt`)],
+        });
+      }
+      expect(harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
+
+      await harness.ext.emit(
+        "agent_settled",
+        { type: "agent_settled", aborted: true },
+        harness.ctxHandle.ctx,
+      );
+      const message = harness.reportError.mock.calls[0]?.[0].message ?? "";
+      expect(message).toContain(
+        "unchanged tool-turn budget exhausted (20 turns without verified progress)",
+      );
+      expect(message).toContain("unchanged=20/20 (unknown_scans=2)");
+    });
+
+    it("includes nonzero unknown_scans when stopping for another reason and omits it for verified unchanged turns", async () => {
+      const ctxHandle = createGuardTestContext({ mode: "print" });
+      const unknownRun = createRun({
+        ctx: asExtensionContext(ctxHandle.ctx),
+        now: () => {
+          return 1_000;
+        },
+      });
+      unknownRun.recordToolTurnProgress("unchanged");
+      unknownRun.recordToolTurnProgress("unknown");
+      unknownRun.recordToolTurnProgress("unknown");
+      unknownRun.stop("wall-time");
+      const unknownReport = await buildHandBack(unknownRun);
+      expect(unknownReport.message).toContain(
+        "unchanged=3/20 (unknown_scans=2)",
+      );
+
+      const verifiedRun = createRun({
+        ctx: asExtensionContext(ctxHandle.ctx),
+        now: () => {
+          return 1_000;
+        },
+      });
+      verifiedRun.recordToolTurnProgress("unchanged");
+      verifiedRun.recordToolTurnProgress("unchanged");
+      verifiedRun.stop("wall-time");
+      const verifiedReport = await buildHandBack(verifiedRun);
+      expect(verifiedReport.message).toContain("unchanged=2/20");
+      expect(verifiedReport.message).not.toContain("unknown_scans");
     });
   });
 });

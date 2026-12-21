@@ -42,13 +42,13 @@ export type {
 } from "./bindGuards.types.ts";
 
 type RunMutableState = {
-  readonly identity: object;
   readonly startedAtMs: number;
   readonly now: () => number;
   currentCtx: ExtensionContext | undefined;
   lastMode: ExtensionContext["mode"] | undefined;
   turns: number;
   unchangedTurns: number;
+  unknownScanTurns: number;
   repetitionBlocks: number;
   safetyBlocks: number;
   checkpointBlocks: number;
@@ -284,6 +284,7 @@ function _buildSnapshot(
     elapsedMs: _computeElapsedMs(state),
     turns: state.turns,
     unchangedTurns: state.unchangedTurns,
+    unknownScanTurns: state.unknownScanTurns,
     repetitionBlocks: state.repetitionBlocks,
     safetyBlocks: state.safetyBlocks,
     checkpointBlocks: state.checkpointBlocks,
@@ -311,13 +312,13 @@ async function _measureFinalDelta(
 function _createRunState(options: Readonly<CreateRunOptions>): RunMutableState {
   const now = options.now ?? _readMonotonicNow;
   return {
-    identity: {},
     startedAtMs: now(),
     now,
     currentCtx: options.ctx,
     lastMode: _readContextMode(options.ctx),
     turns: 0,
     unchangedTurns: 0,
+    unknownScanTurns: 0,
     repetitionBlocks: 0,
     safetyBlocks: 0,
     checkpointBlocks: 0,
@@ -366,7 +367,6 @@ function _createRunStatusMethods(
   state: RunMutableState,
 ): Pick<
   Run,
-  | "elapsedMs"
   | "remainingMs"
   | "getTurns"
   | "getUnchangedTurns"
@@ -375,9 +375,6 @@ function _createRunStatusMethods(
   | "isDisposed"
 > {
   return {
-    elapsedMs: () => {
-      return _computeElapsedMs(state);
-    },
     remainingMs: () => {
       return Math.max(0, WALL_BUDGET_MS - _computeElapsedMs(state));
     },
@@ -399,6 +396,27 @@ function _createRunStatusMethods(
   };
 }
 
+/** Updates unchanged and unknown scan streaks from one tool-turn outcome. */
+function _recordToolTurnProgress(
+  state: RunMutableState,
+  repetition: ReturnType<typeof createRepetition>,
+  outcome: CheckpointObservation | "pre-capture",
+): void {
+  if (state.settled || state.disposed) {
+    return;
+  }
+  if (outcome === "changed") {
+    state.unchangedTurns = 0;
+    state.unknownScanTurns = 0;
+    repetition.progress();
+    return;
+  }
+  state.unchangedTurns += 1;
+  if (outcome === "unknown") {
+    state.unknownScanTurns += 1;
+  }
+}
+
 /** Builds turn and progress counter mutators for a `Run`. */
 function _createRunProgressMethods(
   state: RunMutableState,
@@ -417,18 +435,8 @@ function _createRunProgressMethods(
         state.turns += 1;
       }
     },
-    recordToolTurnProgress: (
-      outcome: CheckpointObservation | "pre-capture",
-    ) => {
-      if (state.settled || state.disposed) {
-        return;
-      }
-      if (outcome === "changed") {
-        state.unchangedTurns = 0;
-        repetition.progress();
-        return;
-      }
-      state.unchangedTurns += 1;
+    recordToolTurnProgress: (outcome) => {
+      _recordToolTurnProgress(state, repetition, outcome);
     },
     markAssistantMessageMatched: () => {
       state.assistantMessageMatched = true;
@@ -479,7 +487,6 @@ function _createRunResourceMethods(
   | "getWorkspace"
   | "ensureCheckpoint"
   | "getCheckpoint"
-  | "getCheckpointStatus"
   | "trackInFlight"
   | "waitForInFlight"
 > {
@@ -495,9 +502,6 @@ function _createRunResourceMethods(
     },
     getCheckpoint: () => {
       return state.capturedCheckpoint;
-    },
-    getCheckpointStatus: () => {
-      return state.checkpointStatus;
     },
     trackInFlight: (work) => {
       return _trackInFlightWork(state, work);
@@ -536,11 +540,11 @@ function _createRunTimerAndStopMethods(
   };
 }
 
-/** Builds settlement freeze, snapshot, and baseline delta methods. */
+/** Builds settlement freeze and baseline delta methods. */
 function _createRunSettlementMethods(
   state: RunMutableState,
   shell: ReturnType<typeof createShell>,
-): Pick<Run, "freeze" | "getSnapshot" | "measureFinalDelta"> {
+): Pick<Run, "freeze" | "measureFinalDelta"> {
   return {
     freeze: () => {
       _clearRunTimer(state);
@@ -548,9 +552,6 @@ function _createRunSettlementMethods(
       if (state.frozenSnapshot === undefined) {
         state.frozenSnapshot = _buildSnapshot(state, shell);
       }
-      return _buildSnapshot(state, shell);
-    },
-    getSnapshot: () => {
       return _buildSnapshot(state, shell);
     },
     measureFinalDelta: () => {
@@ -574,8 +575,6 @@ export function createRun(options: Readonly<CreateRunOptions>): Run {
   });
 
   return {
-    identity: state.identity,
-    startedAtMs: state.startedAtMs,
     repetition,
     shell,
     observations,

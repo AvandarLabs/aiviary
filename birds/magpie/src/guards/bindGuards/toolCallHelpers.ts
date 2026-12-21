@@ -3,7 +3,11 @@ import type {
   ToolCallEvent,
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import type { AdmittedFileTarget, Workspace } from "../safety/safety.types.ts";
+import type {
+  AdmittedFileTarget,
+  RevalidationResult,
+  Workspace,
+} from "../safety/safety.types.ts";
 import { buildTimeout } from "../shell/shell.ts";
 import {
   MAX_RUN_TURNS,
@@ -30,6 +34,22 @@ type EnsureSharedCheckpointOptions = {
   run: Run;
   workspace: Readonly<Workspace>;
   ctx: ExtensionContext;
+};
+
+type RevalidateTargetAfterCaptureOptions = {
+  toolContext: Readonly<GuardToolContext>;
+  run: Run;
+  ctx: ExtensionContext;
+  revalidate: (() => Promise<RevalidationResult>) | undefined;
+};
+
+type FinalizeAuthorizedMutationOptions = {
+  toolContext: Readonly<GuardToolContext>;
+  run: Run;
+  workspace: Readonly<Workspace>;
+  event: ToolCallEvent;
+  ctx: ExtensionContext;
+  revalidate: (() => Promise<RevalidationResult>) | undefined;
 };
 
 type AdmitMutatingToolOptions = {
@@ -262,7 +282,11 @@ async function _resolveMutatingWorkspace(
 async function _runSafetyAuthorization(
   options: Readonly<RunSafetyAuthOptions>,
 ): Promise<
-  | { ok: true; target?: AdmittedFileTarget }
+  | {
+      ok: true;
+      target?: AdmittedFileTarget;
+      revalidate?: () => Promise<RevalidationResult>;
+    }
   | { ok: false; result: ToolCallEventResult }
 > {
   const { toolContext, run, workspace, event, ctx } = options;
@@ -288,7 +312,11 @@ async function _runSafetyAuthorization(
       result: { block: true, reason: admission.reason },
     };
   }
-  return { ok: true, target: admission.target };
+  return {
+    ok: true,
+    target: admission.target,
+    revalidate: admission.revalidate,
+  };
 }
 
 /** Awaits shared lazily memoized checkpoint capture and revalidates state. */
@@ -307,6 +335,34 @@ async function _ensureSharedCheckpoint(
   if (!captureOutcome.ok) {
     run.incrementCheckpointBlocks();
     return { block: true, reason: captureOutcome.reason };
+  }
+  return undefined;
+}
+
+/** Rechecks authorized targets after capture, then ownership and wall time. */
+async function _revalidateTargetAfterCapture(
+  options: Readonly<RevalidateTargetAfterCaptureOptions>,
+): Promise<ToolCallEventResult | undefined> {
+  const { toolContext, run, ctx, revalidate } = options;
+  if (revalidate === undefined) {
+    return undefined;
+  }
+  let revalidation: RevalidationResult;
+  try {
+    revalidation = await revalidate();
+  } catch {
+    revalidation = {
+      ok: false,
+      reason: "Blocked: target revalidation failed unexpectedly.",
+    };
+  }
+  const afterWait = _revalidateAfterWait(toolContext, run, ctx);
+  if (afterWait !== undefined) {
+    return afterWait;
+  }
+  if (!revalidation.ok) {
+    run.incrementSafetyBlocks();
+    return { block: true, reason: revalidation.reason };
   }
   return undefined;
 }
@@ -344,7 +400,33 @@ function _applyBashTimeoutOrBlock(
   return undefined;
 }
 
-/** Evaluates safety, shared checkpoint, timeout, and admission observation. */
+/** Runs shared checkpoint capture, post-capture target recheck, and timeout. */
+async function _finalizeAuthorizedMutation(
+  options: Readonly<FinalizeAuthorizedMutationOptions>,
+): Promise<ToolCallEventResult | undefined> {
+  const { toolContext, run, workspace, event, ctx, revalidate } = options;
+  const checkpointBlock = await _ensureSharedCheckpoint({
+    toolContext,
+    run,
+    workspace,
+    ctx,
+  });
+  if (checkpointBlock !== undefined) {
+    return checkpointBlock;
+  }
+  const targetBlock = await _revalidateTargetAfterCapture({
+    toolContext,
+    run,
+    ctx,
+    revalidate,
+  });
+  if (targetBlock !== undefined) {
+    return targetBlock;
+  }
+  return _applyBashTimeoutOrBlock(run, event);
+}
+
+/** Evaluates safety, shared checkpoint, revalidation, timeout, and logging. */
 async function _admitMutatingToolCall(
   options: Readonly<AdmitMutatingToolOptions>,
 ): Promise<GuardToolCallOutcome> {
@@ -367,18 +449,16 @@ async function _admitMutatingToolCall(
   if (!safetyResult.ok) {
     return safetyResult.result;
   }
-  const checkpointBlock = await _ensureSharedCheckpoint({
+  const finalBlock = await _finalizeAuthorizedMutation({
     toolContext,
     run,
     workspace: workspaceResult.workspace,
+    event,
     ctx,
+    revalidate: safetyResult.revalidate,
   });
-  if (checkpointBlock !== undefined) {
-    return checkpointBlock;
-  }
-  const timeoutBlock = _applyBashTimeoutOrBlock(run, event);
-  if (timeoutBlock !== undefined) {
-    return timeoutBlock;
+  if (finalBlock !== undefined) {
+    return finalBlock;
   }
   if (event.toolName === "write" || event.toolName === "edit") {
     run.observations.admit({ event, target: safetyResult.target });
@@ -389,7 +469,8 @@ async function _admitMutatingToolCall(
 /**
  * Evaluates a model-issued `tool_call` in fixed gate order: runtime/budgets,
  * synchronous repetition, safety authorization, shared checkpoint capture,
- * post-wait revalidation, bash timeout clamping, and edit/write observation.
+ * post-capture target and liveness revalidation, bash timeout clamping, and
+ * edit/write observation.
  */
 export async function evaluateToolCall(
   options: Readonly<EvaluateToolCallOptions>,

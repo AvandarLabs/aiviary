@@ -137,10 +137,17 @@ export type AdmittedFileTarget = {
   exists: boolean;
 };
 
+/** Result of rechecking authorized targets without prompting again. */
+export type RevalidationResult = { ok: true } | { ok: false; reason: string };
+
 /** Authorization decision returned before tool execution. */
 export type Admission =
   | { block: true; reason: string }
-  | { block: false; target?: AdmittedFileTarget };
+  | {
+      block: false;
+      target?: AdmittedFileTarget;
+      revalidate?: () => Promise<RevalidationResult>;
+    };
 
 /** Options for authorizing a model-issued tool call before execution. */
 export type AuthorizeOptions = {

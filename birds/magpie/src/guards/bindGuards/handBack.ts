@@ -8,12 +8,11 @@ import {
   type HandBackReport,
   type Run,
   type RunSnapshot,
-  type StopReason,
 } from "./bindGuards.types.ts";
 
 export type { HandBackReport } from "./bindGuards.types.ts";
 
-/** Returns true when a Unicode code point is a control, line-sep, or bidi char. */
+/** Returns true for control, line-separator, or bidi Unicode code points. */
 function _isStrippedControlCodePoint(codePoint: number): boolean {
   const isControl =
     codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f);
@@ -47,7 +46,8 @@ function _sanitizePathForReport(rawPath: string): string {
 }
 
 /** Maps a terminal `StopReason` to a concise sanitized diagnostic label. */
-function _formatStopReason(stopReason: StopReason | undefined): string {
+function _formatStopReason(snapshot: Readonly<RunSnapshot>): string {
+  const { stopReason } = snapshot;
   if (stopReason === "wall-time") {
     return "wall-time budget exhausted (60m limit)";
   }
@@ -55,7 +55,9 @@ function _formatStopReason(stopReason: StopReason | undefined): string {
     return "turn budget exhausted (100-turn limit)";
   }
   if (stopReason === "unchanged-turns") {
-    return "unchanged tool-turn budget exhausted (20 unchanged turns)";
+    return snapshot.unknownScanTurns > 0
+      ? "unchanged tool-turn budget exhausted (20 turns without verified progress)"
+      : "unchanged tool-turn budget exhausted (20 unchanged turns)";
   }
   if (stopReason === "tool-repetition") {
     return "repeated tool-call loop detected (3 repetition blocks since progress)";
@@ -64,6 +66,14 @@ function _formatStopReason(stopReason: StopReason | undefined): string {
     return "repeated assistant output detected";
   }
   return "guard stop triggered";
+}
+
+/** Formats unchanged tool-turn streak and any unknown scan count. */
+function _formatUnchangedSummary(snapshot: Readonly<RunSnapshot>): string {
+  const base = `unchanged=${snapshot.unchangedTurns}/${MAX_UNCHANGED_TURNS}`;
+  return snapshot.unknownScanTurns > 0
+    ? `${base} (unknown_scans=${snapshot.unknownScanTurns})`
+    : base;
 }
 
 /** Formats frozen elapsed milliseconds into a concise human-readable span. */
@@ -172,10 +182,10 @@ export async function buildHandBack(
   const delta = await run.measureFinalDelta();
   const shellSummary = _formatShellFailureSummary(snapshot.lastShellFailure);
   const messageSegments = [
-    `Magpie stopped the run: ${_formatStopReason(snapshot.stopReason)}`,
+    `Magpie stopped the run: ${_formatStopReason(snapshot)}`,
     `elapsed=${_formatElapsedMs(snapshot.elapsedMs)}`,
     `turns=${snapshot.turns}/${MAX_RUN_TURNS}`,
-    `unchanged=${snapshot.unchangedTurns}/${MAX_UNCHANGED_TURNS}`,
+    _formatUnchangedSummary(snapshot),
     `guards: ${_formatGuardCounts(snapshot)}`,
     _formatCheckpointSummary(snapshot, delta),
     ...(shellSummary !== undefined ? [shellSummary] : []),

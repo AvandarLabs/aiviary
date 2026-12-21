@@ -369,10 +369,15 @@ describe("authorize file target safety and aliases", () => {
         return true;
       },
     });
-    expect(existingWrite).toEqual({
+    expect(existingWrite).toMatchObject({
       block: false,
       target: { path: existing, exists: true },
     });
+    expect(existingWrite.block).toBe(false);
+    if (!existingWrite.block) {
+      expect(typeof existingWrite.revalidate).toBe("function");
+      expect(await existingWrite.revalidate?.()).toEqual({ ok: true });
+    }
 
     const newChild = await authorize({
       workspace,
@@ -385,13 +390,18 @@ describe("authorize file target safety and aliases", () => {
         return true;
       },
     });
-    expect(newChild).toEqual({
+    expect(newChild).toMatchObject({
       block: false,
       target: {
         path: join(fixture.cwd, "nested", "new-file.txt"),
         exists: false,
       },
     });
+    expect(newChild.block).toBe(false);
+    if (!newChild.block) {
+      expect(typeof newChild.revalidate).toBe("function");
+      expect(await newChild.revalidate?.()).toEqual({ ok: true });
+    }
 
     const dotSiblings = [".gitignore", ".github/ci.yml", ".envrc", "my.env"];
     await _runSequentially(dotSiblings, async (allowedPath) => {

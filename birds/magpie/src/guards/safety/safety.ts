@@ -13,6 +13,7 @@ import type {
   Admission,
   AuthorizeOptions,
   ResolvedTargetSnapshot,
+  RevalidationResult,
   ShellAction,
   ShellSourceOperand,
   Workspace,
@@ -23,7 +24,7 @@ import {
 } from "./safetyConfirmHelpers.ts";
 import { parseShellActions } from "./shellActions.ts";
 
-export type { Admission, AuthorizeOptions };
+export type { Admission, AuthorizeOptions, RevalidationResult };
 
 const _FILE_TOOL_INPUT_SCHEMA = z.looseObject({
   path: z.string(),
@@ -41,8 +42,14 @@ type ConfirmableOperation = {
 
 type BashClassification =
   | { decision: "refuse"; reason: string }
-  | { decision: "allow" }
-  | { decision: "confirm"; operations: ConfirmableOperation[] };
+  | { decision: "allow"; snapshots: ResolvedTargetSnapshot[] }
+  | {
+      decision: "confirm";
+      operations: ConfirmableOperation[];
+      snapshots: ResolvedTargetSnapshot[];
+    };
+
+type AllowedOrConfirmBash = Exclude<BashClassification, { decision: "refuse" }>;
 
 /** Resolves a shell `cwdOverride` from `cd`, `env -C`, `sudo -D`, `git -C`. */
 async function _resolveActionBaseDir(
@@ -110,7 +117,7 @@ async function _classifySingleTargetAction(
     action.alwaysConfirm ||
     options.forceExternalConfirm;
   if (!needsConfirm) {
-    return { decision: "allow" };
+    return { decision: "allow", snapshots: [result.target] };
   }
   const actionLabel =
     result.decision === "confirm" && !action.alwaysConfirm
@@ -125,6 +132,7 @@ async function _classifySingleTargetAction(
         snapshots: [result.target],
       },
     ],
+    snapshots: [result.target],
   };
 }
 
@@ -178,6 +186,7 @@ async function _classifyImplicitChildren(
 ): Promise<BashClassification> {
   const { action, destTarget, workspace } = options;
   const operations: ConfirmableOperation[] = [];
+  const snapshots: ResolvedTargetSnapshot[] = [];
   const sources = action.sources ?? [];
   const forceExternal = !destTarget.isLexicallyWithinWorkspace;
 
@@ -197,14 +206,15 @@ async function _classifyImplicitChildren(
       if (childResult.decision === "refuse") {
         return childResult;
       }
+      snapshots.push(...childResult.snapshots);
       if (childResult.decision === "confirm") {
         operations.push(...childResult.operations);
       }
       return operations.length > 0
-        ? { decision: "confirm", operations }
-        : { decision: "allow" };
+        ? { decision: "confirm", operations, snapshots }
+        : { decision: "allow", snapshots };
     },
-    Promise.resolve({ decision: "allow" }),
+    Promise.resolve({ decision: "allow", snapshots }),
   );
 }
 
@@ -256,11 +266,18 @@ async function _classifyTransferDirDest(
   if (destDirect.decision === "refuse") {
     return { decision: "refuse", reason: destDirect.reason };
   }
-  return _classifyImplicitChildren({
+  const childrenResult = await _classifyImplicitChildren({
     action: options.action,
     destTarget: options.destTarget,
     workspace: options.workspace,
   });
+  if (childrenResult.decision === "refuse") {
+    return childrenResult;
+  }
+  return {
+    ...childrenResult,
+    snapshots: [destDirect.target, ...childrenResult.snapshots],
+  };
 }
 
 /** Resolves implicit child paths for `cp` or `mv` targeting a directory. */
@@ -398,6 +415,7 @@ async function _classifyGitResetHardAction(
         snapshots,
       },
     ],
+    snapshots,
   };
 }
 
@@ -444,6 +462,7 @@ async function _classifyGitForcePushAction(
         snapshots,
       },
     ],
+    snapshots,
   };
 }
 
@@ -471,16 +490,57 @@ async function _classifyGitAction(
   if (action.kind === "git-force-push") {
     return _classifyGitForcePushAction(options);
   }
+  const snapshots = baseSnapshot !== undefined ? [baseSnapshot] : [];
   return {
     decision: "confirm",
     operations: [
       {
         action: action.label,
         targetDisplay: baseDir,
-        snapshots: baseSnapshot !== undefined ? [baseSnapshot] : [],
+        snapshots,
       },
     ],
+    snapshots,
   };
+}
+
+/** Prepends an optional working-directory snapshot to a bash classification. */
+function _prependBaseSnapshot(
+  classification: BashClassification,
+  baseSnapshot: ResolvedTargetSnapshot | undefined,
+): BashClassification {
+  if (classification.decision === "refuse" || baseSnapshot === undefined) {
+    return classification;
+  }
+  return {
+    ...classification,
+    snapshots: [baseSnapshot, ...classification.snapshots],
+  };
+}
+
+/** Classifies a non-Git `ShellAction` once its base directory is resolved. */
+async function _classifyNonGitShellAction(
+  options: Readonly<{
+    action: Readonly<ShellAction>;
+    baseDir: string;
+    workspace: Readonly<Workspace>;
+  }>,
+): Promise<BashClassification> {
+  const { action, baseDir, workspace } = options;
+  if (action.kind === "copy-dest" || action.kind === "move-dest") {
+    return _classifyTransferDestAction({ action, baseDir, workspace });
+  }
+  if (action.target === undefined) {
+    return { decision: "allow", snapshots: [] };
+  }
+  return _classifySingleTargetAction({
+    action,
+    rawPath: action.target,
+    baseDir,
+    expandLeadingTilde: action.targetUnquotedTilde ?? false,
+    workspace,
+    forceExternalConfirm: false,
+  });
 }
 
 /** Classifies a single `ShellAction` returned by `parseShellActions`. */
@@ -510,24 +570,14 @@ async function _classifyShellAction(
       workspace,
     });
   }
-  if (action.kind === "copy-dest" || action.kind === "move-dest") {
-    return _classifyTransferDestAction({
+  return _prependBaseSnapshot(
+    await _classifyNonGitShellAction({
       action,
       baseDir: base.baseDir,
       workspace,
-    });
-  }
-  if (action.target === undefined) {
-    return { decision: "allow" };
-  }
-  return _classifySingleTargetAction({
-    action,
-    rawPath: action.target,
-    baseDir: base.baseDir,
-    expandLeadingTilde: action.targetUnquotedTilde ?? false,
-    workspace,
-    forceExternalConfirm: false,
-  });
+    }),
+    base.snapshot,
+  );
 }
 
 /** Classifies a compound bash command; any refusal wins before prompts. */
@@ -537,6 +587,7 @@ async function _classifyBashCommand(
 ): Promise<BashClassification> {
   const actions = parseShellActions(command);
   const operations: ConfirmableOperation[] = [];
+  const snapshots: ResolvedTargetSnapshot[] = [];
   let firstRefusal: string | undefined;
 
   await actions.reduce<Promise<void>>(async (previous, action) => {
@@ -549,6 +600,7 @@ async function _classifyBashCommand(
       firstRefusal = result.reason;
       return;
     }
+    snapshots.push(...result.snapshots);
     if (result.decision === "confirm") {
       operations.push(...result.operations);
     }
@@ -558,8 +610,25 @@ async function _classifyBashCommand(
     return { decision: "refuse", reason: firstRefusal };
   }
   return operations.length === 0
-    ? { decision: "allow" }
-    : { decision: "confirm", operations };
+    ? { decision: "allow", snapshots }
+    : { decision: "confirm", operations, snapshots };
+}
+
+/** Verifies two ordered target snapshot lists remain identical. */
+function _snapshotsUnchanged(
+  before: readonly ResolvedTargetSnapshot[],
+  after: readonly ResolvedTargetSnapshot[],
+): boolean {
+  if (before.length !== after.length) {
+    return false;
+  }
+  return before.every((snapshot, snapshotIndex) => {
+    const nextSnapshot = after[snapshotIndex];
+    return (
+      nextSnapshot !== undefined &&
+      isTargetSnapshotUnchanged(snapshot, nextSnapshot)
+    );
+  });
 }
 
 /** Verifies two ordered operation lists still refer to identical targets. */
@@ -572,22 +641,61 @@ function _operationsUnchanged(
   }
   return before.every((prevOperation, operationIndex) => {
     const nextOperation = after[operationIndex];
-    if (
-      nextOperation === undefined ||
-      prevOperation.action !== nextOperation.action ||
-      prevOperation.targetDisplay !== nextOperation.targetDisplay ||
-      prevOperation.snapshots.length !== nextOperation.snapshots.length
-    ) {
-      return false;
-    }
-    return prevOperation.snapshots.every((snapshot, snapshotIndex) => {
-      const nextSnapshot = nextOperation.snapshots[snapshotIndex];
-      return (
-        nextSnapshot !== undefined &&
-        isTargetSnapshotUnchanged(snapshot, nextSnapshot)
-      );
-    });
+    return (
+      nextOperation !== undefined &&
+      prevOperation.action === nextOperation.action &&
+      prevOperation.targetDisplay === nextOperation.targetDisplay &&
+      _snapshotsUnchanged(prevOperation.snapshots, nextOperation.snapshots)
+    );
   });
+}
+
+/** Checks that a re-classified bash command matches its prior authorization. */
+function _bashClassificationUnchanged(
+  before: Readonly<AllowedOrConfirmBash>,
+  after: Readonly<AllowedOrConfirmBash>,
+): boolean {
+  if (
+    before.decision !== after.decision ||
+    !_snapshotsUnchanged(before.snapshots, after.snapshots)
+  ) {
+    return false;
+  }
+  if (before.decision === "confirm" && after.decision === "confirm") {
+    return _operationsUnchanged(before.operations, after.operations);
+  }
+  return true;
+}
+
+type RevalidateBashCommandOptions = {
+  command: string;
+  workspace: Readonly<Workspace>;
+  expected: Readonly<AllowedOrConfirmBash>;
+  changedReason: string;
+};
+
+/** Rechecks a bash command against its authorized targets without prompting. */
+async function _revalidateBashCommand(
+  options: Readonly<RevalidateBashCommandOptions>,
+): Promise<RevalidationResult> {
+  try {
+    const rechecked = await _classifyBashCommand(
+      options.command,
+      options.workspace,
+    );
+    if (rechecked.decision === "refuse") {
+      return { ok: false, reason: rechecked.reason };
+    }
+    if (!_bashClassificationUnchanged(options.expected, rechecked)) {
+      return { ok: false, reason: options.changedReason };
+    }
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      reason: "Blocked: shell target revalidation failed unexpectedly.",
+    };
+  }
 }
 
 /** Prompts sequentially for each confirmable operation in order. */
@@ -618,6 +726,22 @@ async function _confirmOperationsSequentially(
   );
 }
 
+/** Builds a prompt-free revalidator for an authorized bash command. */
+function _createBashRevalidator(
+  command: string,
+  workspace: Readonly<Workspace>,
+  expected: Readonly<AllowedOrConfirmBash>,
+): () => Promise<RevalidationResult> {
+  return () => {
+    return _revalidateBashCommand({
+      command,
+      workspace,
+      expected,
+      changedReason: "Blocked: shell target changed before execution.",
+    });
+  };
+}
+
 /** Authorizes a bash tool call: classify, confirm each, then revalidate. */
 async function _authorizeBashTool(
   command: string,
@@ -628,26 +752,66 @@ async function _authorizeBashTool(
     return { block: true, reason: first.reason };
   }
   if (first.decision === "allow") {
-    return { block: false };
+    return {
+      block: false,
+      revalidate: _createBashRevalidator(command, auth.workspace, first),
+    };
   }
   const approval = await _confirmOperationsSequentially(first.operations, auth);
   if (!approval.ok) {
     return { block: true, reason: approval.reason };
   }
-  const rechecked = await _classifyBashCommand(command, auth.workspace);
-  if (rechecked.decision === "refuse") {
-    return { block: true, reason: rechecked.reason };
+  const postConfirm = await _revalidateBashCommand({
+    command,
+    workspace: auth.workspace,
+    expected: first,
+    changedReason:
+      "Blocked: shell target changed while waiting for confirmation.",
+  });
+  if (!postConfirm.ok) {
+    return { block: true, reason: postConfirm.reason };
   }
-  if (
-    rechecked.decision !== "confirm" ||
-    !_operationsUnchanged(first.operations, rechecked.operations)
-  ) {
+  return {
+    block: false,
+    revalidate: _createBashRevalidator(command, auth.workspace, first),
+  };
+}
+
+type RevalidateFileTargetOptions = {
+  workspace: Readonly<Workspace>;
+  rawPath: string;
+  expectedDecision: "allow" | "confirm";
+  expectedTarget: Readonly<ResolvedTargetSnapshot>;
+  changedReason: string;
+};
+
+/** Rechecks a file target against its authorized snapshot without prompting. */
+async function _revalidateFileTarget(
+  options: Readonly<RevalidateFileTargetOptions>,
+): Promise<RevalidationResult> {
+  try {
+    const rechecked = await classifyMutationTarget({
+      workspace: options.workspace,
+      rawPath: options.rawPath,
+      mode: "pi-file",
+      destructive: false,
+    });
+    if (rechecked.decision === "refuse") {
+      return { ok: false, reason: rechecked.reason };
+    }
+    if (
+      rechecked.decision !== options.expectedDecision ||
+      !isTargetSnapshotUnchanged(options.expectedTarget, rechecked.target)
+    ) {
+      return { ok: false, reason: options.changedReason };
+    }
+    return { ok: true };
+  } catch {
     return {
-      block: true,
-      reason: "Blocked: shell target changed while waiting for confirmation.",
+      ok: false,
+      reason: "Blocked: target revalidation failed unexpectedly.",
     };
   }
-  return { block: false };
 }
 
 type ConfirmAndRevalidateFileOptions = {
@@ -673,26 +837,30 @@ async function _confirmAndRevalidateFileTool(
   if (!promptResult.approved) {
     return { block: true, reason: promptResult.reason };
   }
-  const rechecked = await classifyMutationTarget({
+  const postConfirm = await _revalidateFileTarget({
     workspace,
     rawPath,
-    mode: "pi-file",
-    destructive: false,
+    expectedDecision: "confirm",
+    expectedTarget: confirmedTarget,
+    changedReason: "Blocked: target changed while waiting for confirmation.",
   });
-  if (rechecked.decision === "refuse") {
-    return { block: true, reason: rechecked.reason };
-  }
-  if (!isTargetSnapshotUnchanged(confirmedTarget, rechecked.target)) {
-    return {
-      block: true,
-      reason: "Blocked: target changed while waiting for confirmation.",
-    };
+  if (!postConfirm.ok) {
+    return { block: true, reason: postConfirm.reason };
   }
   return {
     block: false,
     target: {
-      path: rechecked.target.canonicalPath,
-      exists: rechecked.target.exists,
+      path: confirmedTarget.canonicalPath,
+      exists: confirmedTarget.exists,
+    },
+    revalidate: () => {
+      return _revalidateFileTarget({
+        workspace,
+        rawPath,
+        expectedDecision: "confirm",
+        expectedTarget: confirmedTarget,
+        changedReason: "Blocked: target changed before execution.",
+      });
     },
   };
 }
@@ -724,6 +892,15 @@ async function _authorizeFileTool(
       target: {
         path: first.target.canonicalPath,
         exists: first.target.exists,
+      },
+      revalidate: () => {
+        return _revalidateFileTarget({
+          workspace,
+          rawPath,
+          expectedDecision: "allow",
+          expectedTarget: first.target,
+          changedReason: "Blocked: target changed before execution.",
+        });
       },
     };
   }

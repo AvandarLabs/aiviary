@@ -57,6 +57,7 @@ export type RunSnapshot = {
   elapsedMs: number;
   turns: number;
   unchangedTurns: number;
+  unknownScanTurns: number;
   repetitionBlocks: number;
   safetyBlocks: number;
   checkpointBlocks: number;
@@ -103,15 +104,12 @@ export type ArmRunTimerOptions = {
 
 /** Per-run guard owner holding Tasks 1-4 state, budgets, and stop state. */
 export type Run = {
-  readonly identity: object;
-  readonly startedAtMs: number;
   readonly repetition: Repetition;
   readonly shell: ShellGuard;
   readonly observations: GuardObservations;
   getContext: () => ExtensionContext | undefined;
   setContext: (ctx: ExtensionContext) => void;
   getMode: () => ExtensionContext["mode"] | undefined;
-  elapsedMs: () => number;
   remainingMs: () => number;
   getTurns: () => number;
   getUnchangedTurns: () => number;
@@ -136,14 +134,12 @@ export type Run = {
     options: Readonly<EnsureCheckpointOptions>,
   ) => Promise<CheckpointCaptureResult>;
   getCheckpoint: () => Checkpoint | undefined;
-  getCheckpointStatus: () => CheckpointStatus;
   trackInFlight: <TResult>(work: Promise<TResult>) => Promise<TResult>;
   waitForInFlight: () => Promise<void>;
   armTimer: (options: Readonly<ArmRunTimerOptions>) => void;
   clearTimer: () => void;
   stop: (reason: StopReason) => void;
   freeze: () => RunSnapshot;
-  getSnapshot: () => RunSnapshot;
   measureFinalDelta: () => Promise<HandBackDelta>;
   dispose: () => void;
 };

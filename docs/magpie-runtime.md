@@ -1205,6 +1205,10 @@ ordinary prompts do not invoke workspace enumeration.
   bounds. After confirmation returns `true`, `authorize()` rechecks session
   currency, cancellation, remaining time, and live target classification and
   identity (blocking if any target was swapped or drifted while waiting).
+  Every admitted `write`, `edit`, and `bash` decision also returns a
+  prompt-free `revalidate()` operation preserving the authorized classification
+  and target snapshots so `bindGuards()` can recheck live targets again after
+  shared checkpoint capture and immediately before admission.
 
 ### Recognizable Accidents and Boundary Limits
 
@@ -1558,9 +1562,13 @@ tool batch; on any tie, the first exhausted limit wins:
 |        2 | 100 turns          | Counts permitted `turn_start` events across retries and continuations; turn 100 finishes naturally (clean final answer allowed), stopping before 101.    |
 |        3 | 20 unchanged turns | Counts consecutive tool-bearing `turn_end` batches (including blocked calls) without a verified workspace change; stops after the 20th before turn 21.   |
 
-Only a verified `checkpoint.observe() === "changed"` resets `unchangedTurns` to
-`0` and clears repetition history. Pre-capture read-only tool turns, failed
-edits, identical rewrites, and `"unknown"` observations earn no progress credit.
+Only a verified `checkpoint.observe() === "changed"` resets `unchangedTurns`
+and `unknownScanTurns` to `0` and clears repetition history. Pre-capture
+read-only tool turns, failed edits, identical rewrites, and `"unknown"`
+observations earn no progress credit and all count toward the 20-turn limit,
+while `"unknown"` observations also increment `unknownScanTurns` in the current
+unchanged streak so settlement hand-back can distinguish unknown scans from
+verified unchanged turns.
 
 ### Gate Ordering in `tool_call`, Tool Results, and Assistant Scanning
 
@@ -1578,8 +1586,11 @@ edits, identical rewrites, and `"unknown"` observations earn no progress credit.
   4. Shared lazily memoized checkpoint capture (`capture`) awaited by every
      admitted mutation, including concurrent admissions in a parallel batch;
      capture failure blocks mutations with no usable baseline.
-  5. Post-wait revalidation of ownership, cancellation, stop state, and time
-     without prompting again.
+  5. Post-capture target revalidation via `authorize()`'s preserved prompt-free
+     `revalidate()` operation (blocking without prompting a second time if any
+     file or shell target drifted or became protected during checkpoint
+     capture), followed immediately by rechecking run ownership, M3 runtime
+     state, cancellation, stop state, and remaining wall time.
   6. Final bash `buildTimeout` validation (refusing invalid values explicitly)
      and admission observation (`observations.admit`) for `write` and `edit`,
      followed immediately by setting `event.input.timeout` for `bash` only.
@@ -1603,13 +1614,15 @@ settled. A guard stop is reported once via sanitized `Output.error`
 (`command: "magpie"`) on stderr and `ctx.ui.notify` when interactive UI is
 available, keeping stdout clean:
 
-- **Included fields:** Stop reason, elapsed time, turns (`<n>/100`), unchanged
-  tool turns (`<n>/20`), guard counts (`repetition_blocks`, `safety_blocks`,
-  and `checkpoint_blocks` when nonzero), escaped checkpoint location and
-  `added`/`changed`/`deleted` delta (or explicit `absent` / `unknown`
-  baseline), last observed shell failure (exit code or timeout and escaped
-  retained output reference when available), manual inspection/recovery steps,
-  and explicit `"checks unverified"`.
+- **Included fields:** Stop reason (distinguishing `20 turns without verified
+progress` when unknown scans contributed to an unchanged-turn stop), elapsed
+  time, turns (`<n>/100`), unchanged tool turns (`<n>/20`, appending
+  `(unknown_scans=<k>)` when nonzero in the current unchanged streak), guard
+  counts (`repetition_blocks`, `safety_blocks`, and `checkpoint_blocks` when
+  nonzero), escaped checkpoint location and `added`/`changed`/`deleted` delta
+  (or explicit `absent` / `unknown` baseline), last observed shell failure
+  (exit code or timeout and escaped retained output reference when available),
+  manual inspection/recovery steps, and explicit `"checks unverified"`.
 - **Sanitization and omissions:** Paths escape control, ANSI, and bidi
   characters and all control characters are stripped from `message` and `fix`.
   Raw commands, credentials, file contents, reasoning, and model claims are

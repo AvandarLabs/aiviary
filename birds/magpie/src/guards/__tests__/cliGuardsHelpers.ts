@@ -1,6 +1,5 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
 import type {
   CliEndpointHandler,
   CliEndpointResponse,
@@ -17,6 +16,8 @@ import {
 import { createCliFixture } from "../../runtime/__tests__/cliFixture/createCliFixture.ts";
 import { createFollowUpTextResponse } from "../../runtime/__tests__/cliIntegritySseHelpers.ts";
 
+export { readCheckpointManifest } from "../checkpoint/storageHelpers.ts";
+
 /** Options for building a tool-call SSE response with valid input usage. */
 export type GuardToolTurnOptions = {
   body: unknown;
@@ -25,25 +26,6 @@ export type GuardToolTurnOptions = {
   text?: string;
   thinking?: string;
   finishReason?: "stop" | "tool_calls" | "length";
-};
-
-/** Parsed guard checkpoint manifest returned by test inspection helpers. */
-export type ParsedCheckpointManifest = {
-  version: number;
-  cwd: string;
-  sourceMode: "git" | "plain";
-  omissions: Record<string, number>;
-  entries: Array<
-    | { path: string; status: "absent" }
-    | {
-        path: string;
-        status: "present";
-        id: string;
-        mode: string;
-        size: number;
-        sha256: string;
-      }
-  >;
 };
 
 /** Options for building a `read` tool-call descriptor. */
@@ -66,29 +48,6 @@ export type EditToolCallOptions = {
 export type ScriptedChatStep = (
   request: Readonly<CliHttpRequest>,
 ) => CliEndpointResponse | Promise<CliEndpointResponse>;
-
-const _MANIFEST_ENTRY_SCHEMA = z.union([
-  z.object({
-    path: z.string(),
-    status: z.literal("absent"),
-  }),
-  z.object({
-    path: z.string(),
-    status: z.literal("present"),
-    id: z.string(),
-    mode: z.string(),
-    size: z.number(),
-    sha256: z.string(),
-  }),
-]);
-
-const _CHECKPOINT_MANIFEST_SCHEMA = z.object({
-  version: z.number(),
-  cwd: z.string(),
-  sourceMode: z.enum(["git", "plain"]),
-  omissions: z.record(z.string(), z.number()),
-  entries: z.array(_MANIFEST_ENTRY_SCHEMA),
-});
 
 /** Creates a disposable fixture and registers it in `tracked` for cleanup. */
 export async function createTrackedFixture(
@@ -281,14 +240,6 @@ export async function listGuardRunDirectories(
     .map((entry) => {
       return join(guardsDir, entry);
     });
-}
-
-/** Reads and validates `manifest.json` inside one guard run directory. */
-export async function readCheckpointManifest(
-  runDirectory: string,
-): Promise<ParsedCheckpointManifest> {
-  const raw = await readFile(join(runDirectory, "manifest.json"), "utf8");
-  return _CHECKPOINT_MANIFEST_SCHEMA.parse(JSON.parse(raw));
 }
 
 /** Extracts the `tool_execution_end` event matching `toolCallId`. */
