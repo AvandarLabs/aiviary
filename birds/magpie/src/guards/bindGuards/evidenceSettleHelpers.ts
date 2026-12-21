@@ -1,7 +1,8 @@
 import type { AgentSettledEvent } from "@earendil-works/pi-coding-agent";
-import type {
-  CompletionCandidate,
-  CompletionFailure,
+import {
+  sanitizeReasonText,
+  type CompletionCandidate,
+  type CompletionFailure,
 } from "../evidence/completion.ts";
 import type { Selection } from "../evidence/declarations.ts";
 import type { EvidenceRun, Ledger } from "../evidence/ledger.ts";
@@ -10,7 +11,6 @@ import {
   type CheckResult,
   type End,
 } from "../evidence/records.ts";
-import { escapeForDisplay } from "../safety/safetyConfirmHelpers.ts";
 import type {
   LoadedChecksBinding,
   Run,
@@ -23,8 +23,6 @@ import {
   isSessionActiveAndUnblocked,
   type GuardController,
 } from "./guardContextHelpers.ts";
-
-const _MAX_END_REASON_BYTES = 1_024;
 
 type DeclaredSelection = Extract<Selection, { kind: "declared" }>;
 type ExhaustedFailure = Extract<CompletionFailure, { kind: "failed" }>;
@@ -58,40 +56,62 @@ type UnverifiedDetails = {
   observedDigest: string;
 };
 
-/** Clips an escaped End reason within `_MAX_END_REASON_BYTES` UTF-8 bytes. */
-function _sanitizeEndReason(
-  options: Readonly<{ rawReason: string; fallback: string }>,
-): string {
-  const trimmed = options.rawReason.trim();
-  const source = trimmed.length > 0 ? trimmed : options.fallback;
-  const units = Array.from(source, (character) => {
-    const code = character.codePointAt(0) ?? 0;
-    return character.length === 1 && code >= 0xd800 && code <= 0xdfff
-      ? `\\u${code.toString(16).padStart(4, "0")}`
-      : escapeForDisplay(character);
-  });
-  const bounded = units.reduce<{
-    parts: string[];
-    bytes: number;
-    done: boolean;
-  }>(
-    (accumulator, unit) => {
-      if (accumulator.done) {
-        return accumulator;
-      }
-      const unitBytes = Buffer.byteLength(unit, "utf8");
-      if (accumulator.bytes + unitBytes > _MAX_END_REASON_BYTES) {
-        return { ...accumulator, done: true };
-      }
-      accumulator.parts.push(unit);
-      accumulator.bytes += unitBytes;
-      return accumulator;
-    },
-    { parts: [], bytes: 0, done: false },
-  );
-  const text = bounded.parts.join("").trim();
-  return text.length > 0 ? text : options.fallback;
-}
+/** Options for checking whether M3, M4, or ownership suppresses reports. */
+export type CheckReportSuppressedOptions = {
+  controller: GuardController;
+  run: Run;
+  event: AgentSettledEvent;
+  snapshot: RunSnapshot;
+};
+
+type VerifySettlementCwdOptions = {
+  controller: GuardController;
+  run: Run;
+  binding: LoadedChecksBinding;
+  evidenceRun: EvidenceRun;
+};
+
+type FinishValidateEndOptions = {
+  controller: GuardController;
+  run: Run;
+  ledger: Ledger;
+  end: End;
+  selection: DeclaredSelection;
+};
+
+type PersistenceFailureVerdictOptions = {
+  reason: string;
+  attempt: number;
+  repairs: number;
+  results: readonly CheckResult[];
+  ledgerPath: string;
+};
+
+type BuildTerminalEndOptions = {
+  controller: GuardController;
+  verdict: "verified" | "failed";
+  rawReason: string;
+  fallback: string;
+  finalAttempt: number;
+  repairs: number;
+  finalDigest: string;
+};
+
+type PersistTerminalEndOptions = {
+  context: SettleDeclaredContext;
+  ledger: Ledger;
+  end: End;
+  successVerdict: Verdict;
+  failureReason: string;
+  failureResults: readonly CheckResult[];
+};
+
+type FinalizeVerifiedOptions = {
+  context: SettleDeclaredContext;
+  candidate: CompletionCandidate;
+  finalDigest: string;
+  ledger: Ledger;
+};
 
 /** Returns true when `controller` still owns `run` during settlement. */
 function _isStillOwnedAtSettlement(
@@ -129,12 +149,7 @@ export function isOneShotTerminalLengthStop(
 
 /** Returns true when M3, M4, ownership loss, or disposal suppresses reports. */
 export function isCheckReportSuppressed(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    event: AgentSettledEvent;
-    snapshot: RunSnapshot;
-  }>,
+  options: Readonly<CheckReportSuppressedOptions>,
 ): boolean {
   const { controller, run, event, snapshot } = options;
   return (
@@ -194,12 +209,7 @@ function _getFinalScanInputs(
 
 /** Verifies launch cwd matches live cwd before scanning at settlement. */
 async function _verifySettlementLaunchCwd(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    binding: LoadedChecksBinding;
-    evidenceRun: EvidenceRun;
-  }>,
+  options: Readonly<VerifySettlementCwdOptions>,
 ): Promise<boolean> {
   const { controller, run, binding, evidenceRun } = options;
   if (
@@ -307,13 +317,7 @@ async function _runFinalSettlementScan(
 
 /** Persists one `End` row and validates saved evidence for verified/failed. */
 async function _finishAndValidateEnd(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    ledger: Ledger;
-    end: End;
-    selection: DeclaredSelection;
-  }>,
+  options: Readonly<FinishValidateEndOptions>,
 ): Promise<boolean> {
   const { controller, run, ledger, end, selection } = options;
   if (run.evidence.ledgerEndAttempted) {
@@ -474,13 +478,7 @@ function _resolveUnverifiedDetails(
 
 /** Builds an `unverified` verdict when End persistence or validation fails. */
 function _buildPersistenceFailureVerdict(
-  options: Readonly<{
-    reason: string;
-    attempt: number;
-    repairs: number;
-    results: readonly CheckResult[];
-    ledgerPath: string;
-  }>,
+  options: Readonly<PersistenceFailureVerdictOptions>,
 ): Verdict {
   return {
     kind: "unverified",
@@ -494,20 +492,10 @@ function _buildPersistenceFailureVerdict(
 }
 
 /** Builds a sanitized terminal `End` record for verified or failed runs. */
-function _buildTerminalEnd(
-  options: Readonly<{
-    controller: GuardController;
-    verdict: "verified" | "failed";
-    rawReason: string;
-    fallback: string;
-    finalAttempt: number;
-    repairs: number;
-    finalDigest: string;
-  }>,
-): End {
+function _buildTerminalEnd(options: Readonly<BuildTerminalEndOptions>): End {
   return {
     verdict: options.verdict,
-    reason: _sanitizeEndReason({
+    reason: sanitizeReasonText({
       rawReason: options.rawReason,
       fallback: options.fallback,
     }),
@@ -520,23 +508,18 @@ function _buildTerminalEnd(
 
 /** Persists one verified or failed terminal End and handles downgrade. */
 async function _persistTerminalEndOrDowngrade(
-  options: Readonly<{
-    context: SettleDeclaredContext;
-    ledger: Ledger;
-    end: End;
-    successVerdict: Verdict;
-    failureReason: string;
-    failureResults: readonly CheckResult[];
-  }>,
+  options: Readonly<PersistTerminalEndOptions>,
 ): Promise<Verdict> {
   const { controller, run, selection } = options.context;
-  const persisted = await _finishAndValidateEnd({
-    controller,
-    run,
-    ledger: options.ledger,
-    selection,
-    end: options.end,
-  });
+  const persisted = await run.trackInFlight(
+    _finishAndValidateEnd({
+      controller,
+      run,
+      ledger: options.ledger,
+      selection,
+      end: options.end,
+    }),
+  );
   if (_isRunUnavailableForReport({ controller, run })) {
     return { kind: "suppressed" };
   }
@@ -553,12 +536,7 @@ async function _persistTerminalEndOrDowngrade(
 
 /** Finalizes a verified candidate after the fresh scan matched. */
 function _finalizeVerifiedVerdict(
-  options: Readonly<{
-    context: SettleDeclaredContext;
-    candidate: CompletionCandidate;
-    finalDigest: string;
-    ledger: Ledger;
-  }>,
+  options: Readonly<FinalizeVerifiedOptions>,
 ): Promise<Verdict> {
   const { context, candidate, finalDigest, ledger } = options;
   const { controller, run, selection } = context;
@@ -646,25 +624,27 @@ async function _persistUnverifiedEndIfWritable(
   }
   const finalAttempt = run.evidence.lastRecordedCompletionAttempt;
   const repairs = Math.min(run.evidence.completion.repairs, finalAttempt);
-  await _finishAndValidateEnd({
-    controller,
-    run,
-    ledger,
-    selection,
-    end: {
-      verdict: "unverified",
-      reason: _sanitizeEndReason({
-        rawReason: options.details.reason,
-        fallback: "Declared checks did not verify completion.",
-      }),
-      finalAttempt,
-      repairs,
-      finalDigest: isKnownTreeDigest(options.details.observedDigest)
-        ? options.details.observedDigest
-        : "unknown",
-      endedAt: controller.wallClock().toISOString(),
-    },
-  });
+  await run.trackInFlight(
+    _finishAndValidateEnd({
+      controller,
+      run,
+      ledger,
+      selection,
+      end: {
+        verdict: "unverified",
+        reason: sanitizeReasonText({
+          rawReason: options.details.reason,
+          fallback: "Declared checks did not verify completion.",
+        }),
+        finalAttempt,
+        repairs,
+        finalDigest: isKnownTreeDigest(options.details.observedDigest)
+          ? options.details.observedDigest
+          : "unknown",
+        endedAt: controller.wallClock().toISOString(),
+      },
+    }),
+  );
 }
 
 /** Persists an unverified End when writable and computes the final verdict. */
@@ -754,7 +734,9 @@ export async function settleDeclaredChecksRun(
   const scanInputs = _getFinalScanInputs(context);
   const scanOutcome =
     scanInputs !== undefined
-      ? await _runFinalSettlementScan({ context, ...scanInputs })
+      ? await run.trackInFlight(
+          _runFinalSettlementScan({ context, ...scanInputs }),
+        )
       : undefined;
   if (
     scanOutcome !== undefined &&

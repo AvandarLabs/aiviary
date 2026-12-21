@@ -62,13 +62,13 @@ function _closeRunLedgerOnce(evidence: RunEvidenceState): Promise<void> {
   if (ledger === undefined) {
     return Promise.resolve();
   }
-  evidence.ledgerClosePromise = Promise.resolve()
-    .then(() => {
-      return ledger.close();
-    })
-    .catch(() => {
+  try {
+    evidence.ledgerClosePromise = Promise.resolve(ledger.close()).catch(() => {
       return undefined;
     });
+  } catch {
+    evidence.ledgerClosePromise = Promise.resolve();
+  }
   return evidence.ledgerClosePromise;
 }
 

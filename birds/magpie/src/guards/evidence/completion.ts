@@ -146,7 +146,7 @@ async function _executeTrackedCheck(
 }
 
 /** Clips an escaped diagnostic reason within `_MAX_REASON_BYTES` UTF-8. */
-function _sanitizeReasonText(
+export function sanitizeReasonText(
   options: Readonly<{ rawReason: string; fallback: string }>,
 ): string {
   const trimmed = options.rawReason.trim();
@@ -190,7 +190,7 @@ function _buildExhaustedFailureReason(
       return `${safeId} (exit ${failure.exitCode ?? "unknown"})`;
     })
     .join(", ");
-  return _sanitizeReasonText({
+  return sanitizeReasonText({
     rawReason: `Declared checks still failed after ${MAX_REPAIR_COUNT} repair attempts: ${details}.`,
     fallback: `Declared checks still failed after ${MAX_REPAIR_COUNT} repair attempts.`,
   });
@@ -280,7 +280,7 @@ function _recordIncompleteFailure(
     kind: "incomplete",
     attempt: options.attempt,
     failureKind: options.failureKind,
-    reason: _sanitizeReasonText({
+    reason: sanitizeReasonText({
       rawReason: options.reason,
       fallback: "Check execution did not complete reliably.",
     }),

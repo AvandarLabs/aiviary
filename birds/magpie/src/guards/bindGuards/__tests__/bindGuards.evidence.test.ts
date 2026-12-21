@@ -31,7 +31,7 @@ import type { Pass, PassOptions } from "../../evidence/runChecks.ts";
 import { createSafetyTempFixture } from "../../safety/__tests__/safetyTestHelpers.ts";
 import { authorize } from "../../safety/authorize.ts";
 import { createWorkspace } from "../../safety/workspacePathHelpers/launchLayoutHelpers.ts";
-import { WALL_BUDGET_MS, type BindGuardsOptions } from "../bindGuards.types.ts";
+import { WALL_BUDGET_MS } from "../bindGuards.types.ts";
 import {
   createGuardSuiteTracker,
   createGuardTestHarness,
@@ -92,8 +92,10 @@ async function _recordSyntheticPass(
   const digest = await passOptions.run.checkpoint.tree.scan(
     passOptions.run.selection.declarationDigest,
   );
-  const results: CheckResult[] = [];
-  for (const [index, check] of passOptions.run.selection.checks.entries()) {
+  const results = await passOptions.run.selection.checks.reduce<
+    Promise<CheckResult[]>
+  >(async (previousPromise, check, index) => {
+    const accumulated = await previousPromise;
     const exitCode = exitCodes[index] ?? 0;
     const row: CheckResult = {
       phase: passOptions.phase,
@@ -109,8 +111,8 @@ async function _recordSyntheticPass(
       spill: { status: "none" },
     };
     await passOptions.ledger.append(row);
-    results.push(row);
-  }
+    return [...accumulated, row];
+  }, Promise.resolve([]));
   return {
     complete: true,
     phase: passOptions.phase,
@@ -157,7 +159,7 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
         runChecksFn: runChecksSpy,
         openLedgerFn: openLedger,
         readEvidenceFn: readEvidence,
-      } as Record<string, unknown>,
+      },
     });
     suite.trackSession(harness.session);
 
@@ -217,7 +219,8 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
     expect(outcomes).toEqual([undefined]);
     expect(captureSpy).toHaveBeenCalledTimes(1);
 
-    // Retry, compaction, steering, and follow-up agent_start never recapture or re-baseline.
+    // Retry, compaction, steering, and follow-up agent_start never recapture or
+    // re-baseline.
     await harness.ext.emit(
       "agent_end",
       { type: "agent_end", messages: [] },
@@ -252,7 +255,7 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
         readChecks: async () => {
           return { selection: parseChecks("[]"), launchCwd: realLaunchCwd };
         },
-      } as Record<string, unknown>,
+      },
     });
     suite.trackSession(invalidHarness.session);
     await invalidHarness.ext.emit(
@@ -280,7 +283,7 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
         packageDir: fixture.packageDir,
         captureFn: rejectedCaptureSpy,
         readChecks: readChecksRejecting,
-      } as Record<string, unknown>,
+      },
     });
     suite.trackSession(rejectedHarness.session);
     await rejectedHarness.ext.emit(
@@ -313,7 +316,7 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
             launchCwd: realLaunchCwd,
           };
         },
-      } as Record<string, unknown>,
+      },
     });
     suite.trackSession(alienHarness.session);
     await alienHarness.ext.emit(
@@ -349,7 +352,7 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
             launchCwd: realLaunchCwd,
           };
         },
-      } as Record<string, unknown>,
+      },
     });
     suite.trackSession(omittedHarness.session);
     await omittedHarness.ext.emit(
@@ -394,7 +397,7 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
             launchCwd: realLaunchCwd,
           };
         },
-      } as Record<string, unknown>,
+      },
     });
     suite.trackSession(unstableHarness.session);
     await unstableHarness.ext.emit(
@@ -443,7 +446,7 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
             launchCwd: realLaunchCwd,
           };
         },
-      } as Record<string, unknown>,
+      },
     });
     suite.trackSession(harness.session);
 
@@ -506,7 +509,8 @@ describe("bindGuards M5 baseline ownership and boundary gating", () => {
     expect(thirdBoundary).toBeUndefined();
     expect(completionCalls).toBe(3);
 
-    // Starting another turn invalidates the previous assistant stop and candidate.
+    // Starting another turn invalidates the previous assistant stop and
+    // candidate.
     await harness.ext.emit(
       "turn_start",
       { type: "turn_start", turnIndex: 3, timestamp: 0 },
@@ -632,7 +636,7 @@ async function _setupProvisionalGreenWithHeldScan(
       readChecks: async () => {
         return { selection, launchCwd };
       },
-    } as Partial<BindGuardsOptions>,
+    },
   });
   suite.trackSession(harness.session);
 
@@ -831,7 +835,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     const driftEvidence = await readEvidence(driftLedgers[0]!.ref);
     expect(driftEvidence.verdict).toBe("unverified");
 
-    // 2. Failing End fsync defeats provisional pass without appending a second End.
+    // 2. Failing End fsync defeats provisional pass without appending a second
+    // End.
     const syncCase = await _setupProvisionalGreenWithHeldScan({
       mode: "print",
       failSyncOnCount: 4,
@@ -922,7 +927,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(skippedHarness.onOneShotFailure).toHaveBeenCalledTimes(1);
     expect(skippedCloseSpy).toHaveBeenCalledTimes(1);
 
-    // 2. Duplicate settlement publishes once, closes once, and keeps fresh RPC prompt usable.
+    // 2. Duplicate settlement publishes once, closes once, and keeps fresh RPC
+    // prompt usable.
     const dupCase = await _setupProvisionalGreenWithHeldScan({ mode: "rpc" });
     const firstSettle = dupCase.harness.ext.emit(
       "agent_settled",
@@ -985,7 +991,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(dupCase.harness.reportSuccess).toHaveBeenCalledTimes(2);
     expect(dupCase.closeSpy).toHaveBeenCalledTimes(2);
 
-    // 3. Shutdown during execution cancels check signal immediately, closes once, leaks no timer.
+    // 3. Shutdown during execution cancels check signal immediately, closes
+    // once, and leaks no timer.
     vi.useFakeTimers();
     const shutdownFixture = await createSafetyTempFixture();
     suite.trackCleanup(shutdownFixture.cleanup);
@@ -1166,11 +1173,12 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
       { type: "agent_start" },
       failedHarness.ctxHandle.ctx,
     );
-    for (let turn = 0; turn < 3; turn += 1) {
+    await [0, 1, 2].reduce<Promise<void>>(async (previousTurn, turnIndex) => {
+      await previousTurn;
       await emitTurnWithTools({
         ext: failedHarness.ext,
         ctx: failedHarness.ctxHandle.ctx,
-        turnIndex: turn,
+        turnIndex,
         toolResultCount: 0,
         messageStopReason: "stop",
       });
@@ -1179,7 +1187,7 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
         _makeBeforeSettleEvent(),
         failedHarness.ctxHandle.ctx,
       );
-    }
+    }, Promise.resolve());
     await failedHarness.ext.emit(
       "agent_settled",
       { type: "agent_settled", aborted: false },
@@ -1187,11 +1195,12 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     );
     expect(failedHarness.reportSuccess).not.toHaveBeenCalled();
     expect(failedHarness.reportError).toHaveBeenCalledTimes(1);
-    const failDiag = failedHarness.reportError.mock.calls[0]?.[0];
-    expect(failDiag?.message).toContain("unit (exit 3)");
-    expect(failDiag?.message).toContain("attempts=3");
-    expect(failDiag?.message).toContain("ledger.jsonl");
-    expect(failDiag?.fix).toContain("ledger.jsonl");
+    const failureDiagnostic = failedHarness.reportError.mock.calls[0]?.[0];
+    expect(failureDiagnostic?.message).toContain("unit (exit 3)");
+    expect(failureDiagnostic?.message).not.toContain(".; ");
+    expect(failureDiagnostic?.message).toContain("attempts=3");
+    expect(failureDiagnostic?.message).toContain("ledger.jsonl");
+    expect(failureDiagnostic?.fix).toContain("ledger.jsonl");
     expect(failedHarness.ctxHandle.notify).not.toHaveBeenCalled();
     expect(failedHarness.onOneShotFailure).toHaveBeenCalledTimes(1);
     expect((await readEvidence(failedLedgers[0]!.ref)).verdict).toBe("failed");
@@ -1259,13 +1268,16 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
       invalidHarness.ctxHandle.ctx,
     );
     expect(invalidHarness.reportError).toHaveBeenCalledTimes(1);
-    const invalidDiag = invalidHarness.reportError.mock.calls[0]?.[0];
-    expect(invalidDiag?.fix).toContain(MAGPIE_CHECKS_FIX_EXAMPLE);
-    expect(invalidDiag?.message).not.toContain("SECRET_RAW_INVALID_PAYLOAD");
-    expect(invalidDiag?.fix).not.toContain("SECRET_RAW_INVALID_PAYLOAD");
+    const invalidDiagnostic = invalidHarness.reportError.mock.calls[0]?.[0];
+    expect(invalidDiagnostic?.fix).toContain(MAGPIE_CHECKS_FIX_EXAMPLE);
+    expect(invalidDiagnostic?.message).not.toContain(
+      "SECRET_RAW_INVALID_PAYLOAD",
+    );
+    expect(invalidDiagnostic?.fix).not.toContain("SECRET_RAW_INVALID_PAYLOAD");
     expect(invalidHarness.onOneShotFailure).toHaveBeenCalledTimes(1);
 
-    // 4. M3 first refusal disposes guard hooks, closes ledger once, leaves interrupted evidence unusable, and suppresses competing diagnostics.
+    // 4. M3 first refusal disposes guard hooks, closes ledger once, leaves
+    // interrupted evidence unusable, and suppresses competing diagnostics.
     const m3Ledgers: Ledger[] = [];
     const m3CloseSpy = vi.fn<() => Promise<void>>();
     const m3Harness = await createGuardTestHarness({
@@ -1328,7 +1340,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(m3CloseSpy).toHaveBeenCalledTimes(1);
     await expect(readEvidence(m3Ledgers[0]!.ref)).rejects.toThrow();
 
-    // 5. One-shot terminal length stop suppresses competing check report while persisting unverified End; RPC reports unverified.
+    // 5. One-shot terminal length stop suppresses competing check report while
+    // persisting unverified End; RPC reports unverified.
     const lengthLedgers: Ledger[] = [];
     const lengthHarness = await createGuardTestHarness({
       mode: "print",
@@ -1449,7 +1462,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     await mkdir(alienDir, { recursive: true });
     let nowMs = 0;
 
-    // 1. Preserves original before_agent_start timer when agent_start arrives later.
+    // 1. Preserves original before_agent_start timer when agent_start arrives
+    // later.
     const timerHarness = await createGuardTestHarness({
       mode: "rpc",
       cwd: fixture.cwd,
@@ -1506,7 +1520,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
 
     vi.useRealTimers();
 
-    // 2. Unexpected throw in runChecks never escapes hook and settles unverified.
+    // 2. Unexpected throw in runChecks never escapes hook and settles
+    // unverified.
     const throwingHarness = await createGuardTestHarness({
       mode: "print",
       cwd: fixture.cwd,
@@ -1550,7 +1565,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(throwingHarness.reportError).toHaveBeenCalledTimes(1);
     expect(throwingHarness.onOneShotFailure).toHaveBeenCalledTimes(1);
 
-    // 3. Mid-run cwd switch before completion refuses execution and settles unverified.
+    // 3. Mid-run cwd switch before completion refuses execution and settles
+    // unverified.
     const midRunRunSpy = vi.fn(async (passOptions: Readonly<PassOptions>) => {
       return _recordSyntheticPass({ passOptions, exitCodes: [0] });
     });
@@ -1785,7 +1801,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     suite.trackCleanup(fixture.cleanup);
     const launchCwd = await realpath(fixture.cwd);
 
-    // Part 1: abort-responsive in-flight completion check drains before shutdown resolves.
+    // Part 1: abort-responsive in-flight completion check drains before
+    // shutdown resolves.
     const checkStarted = createDeferred<void>();
     const checkFinishGate = createDeferred<void>();
     let checkDrained = false;
@@ -1895,7 +1912,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(checkDrained).toBe(true);
     expect(closeSpy).toHaveBeenCalledTimes(1);
 
-    // Part 2: late openLedger during shutdown closes its handle before shutdown resolves.
+    // Part 2: late openLedger during shutdown closes its handle before
+    // shutdown resolves.
     const openEntered = createDeferred<void>();
     const openRelease = createDeferred<void>();
     const lateCloseSpy = vi.fn<() => Promise<void>>();
@@ -1977,7 +1995,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     const alienDir = join(fixture.outsideDir, "baseline-switch-alien");
     await mkdir(alienDir, { recursive: true });
 
-    // Case 1: cwd switches while checkpoint capture is held -> neither openLedger nor runChecks runs.
+    // Case 1: cwd switches while checkpoint capture is held -> neither
+    // openLedger nor runChecks runs.
     const captureEntered = createDeferred<void>();
     const captureRelease = createDeferred<Checkpoint>();
     const openLedgerSpy1 = vi.fn(openLedger);
@@ -2043,7 +2062,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     );
     expect(harness1.onOneShotFailure).toHaveBeenCalledTimes(1);
 
-    // Case 2: cwd switches while openLedger is held -> runChecks never runs and run aborts unverified.
+    // Case 2: cwd switches while openLedger is held -> runChecks never runs
+    // and run aborts unverified.
     const openEntered = createDeferred<void>();
     const openRelease = createDeferred<void>();
     const runChecksSpy2 = vi.fn(async (passOptions: Readonly<PassOptions>) => {
@@ -2105,7 +2125,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(harness2.onOneShotFailure).toHaveBeenCalledTimes(1);
     expect((await readEvidence(ledgers2[0]!.ref)).verdict).toBe("unverified");
 
-    // Case 3: wall-time expiry during held baseline capture skips openLedger and runChecks.
+    // Case 3: wall-time expiry during held baseline capture skips openLedger
+    // and runChecks.
     let nowMs3 = 0;
     const captureEntered3 = createDeferred<void>();
     const captureRelease3 = createDeferred<Checkpoint>();
@@ -2181,12 +2202,12 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
         captureFn: capture,
         openLedgerFn: async (runOptions) => {
           ledgerIndex += 1;
-          const currentIdx = ledgerIndex;
+          const openedLedgerIndex = ledgerIndex;
           const opened = await openLedger(runOptions);
           return {
             ...opened,
             finish: async (end) => {
-              if (currentIdx === 1) {
+              if (openedLedgerIndex === 1) {
                 firstFinishEntered.resolve();
                 await firstFinishRelease.promise;
               }
@@ -2247,7 +2268,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     );
     await firstFinishEntered.promise;
 
-    // Supersede controller.activeRun with Run 2 while Run 1 is awaiting End persistence.
+    // Supersede controller.activeRun with Run 2 while Run 1 is awaiting End
+    // persistence.
     await harness.ext.emit(
       "before_agent_start",
       { type: "before_agent_start" },
@@ -2262,7 +2284,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(harness.ctxHandle.notify).not.toHaveBeenCalled();
     expect(harness.onOneShotFailure).not.toHaveBeenCalled();
 
-    // Run 2 remains intact as activeRun and settles cleanly with its own verified report.
+    // Run 2 remains intact as activeRun and settles cleanly with its own
+    // verified report.
     await harness.ext.emit(
       "agent_start",
       { type: "agent_start" },
@@ -2288,7 +2311,8 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
     expect(harness.reportSuccess).toHaveBeenCalledTimes(1);
     expect(harness.ctxHandle.notify).toHaveBeenCalledTimes(1);
 
-    // Also verify superseding during unverified End persistence suppresses late error reporting.
+    // Also verify superseding during unverified End persistence suppresses
+    // late error reporting.
     const unverifiedFinishEntered = createDeferred<void>();
     const unverifiedFinishRelease = createDeferred<void>();
     let unverifiedLedgerIndex = 0;
@@ -2301,12 +2325,12 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
         captureFn: capture,
         openLedgerFn: async (runOptions) => {
           unverifiedLedgerIndex += 1;
-          const idx = unverifiedLedgerIndex;
+          const openedLedgerIndex = unverifiedLedgerIndex;
           const opened = await openLedger(runOptions);
           return {
             ...opened,
             finish: async (end) => {
-              if (idx === 1) {
+              if (openedLedgerIndex === 1) {
                 unverifiedFinishEntered.resolve();
                 await unverifiedFinishRelease.promise;
               }
@@ -2409,5 +2433,426 @@ describe("bindGuards M5 settlement ownership, Review Focus #5, and reporting", (
       MAGPIE_CHECKS_FIX_EXAMPLE,
     );
     expect(harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it("Q1: session_shutdown drains held final scan, held readEvidence, and superseded settling run ledger.finish", async () => {
+    // Part 1: session_shutdown waits for a held final settlement scan.
+    const scanCase = await _setupProvisionalGreenWithHeldScan({ mode: "rpc" });
+    const settlePromise = scanCase.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      scanCase.harness.ctxHandle.ctx,
+    );
+    await scanCase.finalScanEntered.promise;
+
+    let scanShutdownResolved = false;
+    const scanShutdownPromise = scanCase.harness.ext
+      .emit(
+        "session_shutdown",
+        { type: "session_shutdown", reason: "quit" },
+        scanCase.harness.ctxHandle.ctx,
+      )
+      .then(() => {
+        scanShutdownResolved = true;
+      });
+    await new Promise<void>((resolveTick) => {
+      setTimeout(resolveTick, 25);
+    });
+    expect(scanShutdownResolved).toBe(false);
+
+    scanCase.finalScanDeferred.resolve(scanCase.provisionalDigest);
+    await Promise.all([scanShutdownPromise, settlePromise]);
+    expect(scanShutdownResolved).toBe(true);
+    expect(scanCase.closeSpy).toHaveBeenCalledTimes(1);
+
+    // Part 2: session_shutdown waits for held readEvidence validation.
+    const fixture = await createSafetyTempFixture();
+    suite.trackCleanup(fixture.cleanup);
+    const launchCwd = await realpath(fixture.cwd);
+    const readEntered = createDeferred<void>();
+    const readRelease = createDeferred<void>();
+    const readHarness = await createGuardTestHarness({
+      mode: "rpc",
+      cwd: fixture.cwd,
+      bindOverrides: {
+        packageDir: fixture.packageDir,
+        createWorkspaceFn: createWorkspace,
+        captureFn: capture,
+        openLedgerFn: openLedger,
+        readEvidenceFn: async (expected) => {
+          readEntered.resolve();
+          await readRelease.promise;
+          return readEvidence(expected);
+        },
+        runChecksFn: async (passOptions) => {
+          return _recordSyntheticPass({
+            passOptions,
+            exitCodes: passOptions.phase === "baseline" ? [1] : [0],
+          });
+        },
+        readChecks: async () => {
+          return {
+            selection: _mustDeclareChecks([
+              { id: "unit", command: "pnpm test" },
+            ]),
+            launchCwd,
+          };
+        },
+      },
+    });
+    suite.trackSession(readHarness.session);
+    await readHarness.ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      readHarness.ctxHandle.ctx,
+    );
+    await readHarness.ext.emit(
+      "agent_start",
+      { type: "agent_start" },
+      readHarness.ctxHandle.ctx,
+    );
+    await emitTurnWithTools({
+      ext: readHarness.ext,
+      ctx: readHarness.ctxHandle.ctx,
+      turnIndex: 0,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    await readHarness.ext.emit(
+      "agent_before_settle",
+      _makeBeforeSettleEvent(),
+      readHarness.ctxHandle.ctx,
+    );
+    const readSettlePromise = readHarness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      readHarness.ctxHandle.ctx,
+    );
+    await readEntered.promise;
+
+    let readShutdownResolved = false;
+    const readShutdownPromise = readHarness.ext
+      .emit(
+        "session_shutdown",
+        { type: "session_shutdown", reason: "quit" },
+        readHarness.ctxHandle.ctx,
+      )
+      .then(() => {
+        readShutdownResolved = true;
+      });
+    await new Promise<void>((resolveTick) => {
+      setTimeout(resolveTick, 25);
+    });
+    expect(readShutdownResolved).toBe(false);
+
+    readRelease.resolve();
+    await Promise.all([readShutdownPromise, readSettlePromise]);
+    expect(readShutdownResolved).toBe(true);
+
+    // Part 3: session_shutdown drains superseded settling Run 1 ledger.finish.
+    const finishEntered = createDeferred<void>();
+    const finishRelease = createDeferred<void>();
+    let finishDrained = false;
+    const supersededCloseSpy = vi.fn<() => Promise<void>>();
+    let openedCount = 0;
+    const supersededHarness = await createGuardTestHarness({
+      mode: "rpc",
+      cwd: fixture.cwd,
+      bindOverrides: {
+        packageDir: fixture.packageDir,
+        createWorkspaceFn: createWorkspace,
+        captureFn: capture,
+        openLedgerFn: async (runOptions) => {
+          openedCount += 1;
+          const ledgerNumber = openedCount;
+          const opened = await openLedger(runOptions);
+          return {
+            ...opened,
+            finish: async (end) => {
+              if (ledgerNumber === 1) {
+                finishEntered.resolve();
+                await finishRelease.promise;
+                const result = await opened.finish(end);
+                finishDrained = true;
+                return result;
+              }
+              return opened.finish(end);
+            },
+            close: async () => {
+              if (ledgerNumber === 1) {
+                supersededCloseSpy();
+              }
+              return opened.close();
+            },
+          };
+        },
+        runChecksFn: async (passOptions) => {
+          return _recordSyntheticPass({
+            passOptions,
+            exitCodes: passOptions.phase === "baseline" ? [1] : [0],
+          });
+        },
+        readChecks: async () => {
+          return {
+            selection: _mustDeclareChecks([
+              { id: "unit", command: "pnpm test" },
+            ]),
+            launchCwd,
+          };
+        },
+      },
+    });
+    suite.trackSession(supersededHarness.session);
+    await supersededHarness.ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      supersededHarness.ctxHandle.ctx,
+    );
+    await supersededHarness.ext.emit(
+      "agent_start",
+      { type: "agent_start" },
+      supersededHarness.ctxHandle.ctx,
+    );
+    await emitTurnWithTools({
+      ext: supersededHarness.ext,
+      ctx: supersededHarness.ctxHandle.ctx,
+      turnIndex: 0,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    await supersededHarness.ext.emit(
+      "agent_before_settle",
+      _makeBeforeSettleEvent(),
+      supersededHarness.ctxHandle.ctx,
+    );
+    const run1SettlePromise = supersededHarness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      supersededHarness.ctxHandle.ctx,
+    );
+    await finishEntered.promise;
+
+    // Start Run 2 so Run 1 is superseded while still settling.
+    await supersededHarness.ext.emit(
+      "before_agent_start",
+      { type: "before_agent_start" },
+      supersededHarness.ctxHandle.ctx,
+    );
+    let supersededShutdownResolved = false;
+    const supersededShutdownPromise = supersededHarness.ext
+      .emit(
+        "session_shutdown",
+        { type: "session_shutdown", reason: "quit" },
+        supersededHarness.ctxHandle.ctx,
+      )
+      .then(() => {
+        supersededShutdownResolved = true;
+      });
+    await new Promise<void>((resolveTick) => {
+      setTimeout(resolveTick, 25);
+    });
+    expect(supersededShutdownResolved).toBe(false);
+    expect(finishDrained).toBe(false);
+
+    finishRelease.resolve();
+    await Promise.all([supersededShutdownPromise, run1SettlePromise]);
+    expect(supersededShutdownResolved).toBe(true);
+    expect(supersededCloseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("Q2: cwd switch during held ensureWorkspace prevents checkpoint capture", async () => {
+    const fixture = await createSafetyTempFixture();
+    suite.trackCleanup(fixture.cleanup);
+    const launchCwd = await realpath(fixture.cwd);
+    const alienDir = join(fixture.outsideDir, "workspace-switch-alien");
+    await mkdir(alienDir, { recursive: true });
+    const workspaceEntered = createDeferred<void>();
+    const workspaceRelease = createDeferred<void>();
+    const captureSpy = vi.fn(capture);
+    const runChecksSpy = vi.fn(async (passOptions: Readonly<PassOptions>) => {
+      return _recordSyntheticPass({ passOptions, exitCodes: [0] });
+    });
+
+    const harness = await createGuardTestHarness({
+      mode: "print",
+      cwd: fixture.cwd,
+      bindOverrides: {
+        packageDir: fixture.packageDir,
+        createWorkspaceFn: async (workspaceOptions) => {
+          workspaceEntered.resolve();
+          await workspaceRelease.promise;
+          return createWorkspace(workspaceOptions);
+        },
+        captureFn: captureSpy,
+        runChecksFn: runChecksSpy,
+        readChecks: async () => {
+          return {
+            selection: _mustDeclareChecks([
+              { id: "unit", command: "pnpm test" },
+            ]),
+            launchCwd,
+          };
+        },
+      },
+    });
+    suite.trackSession(harness.session);
+
+    await harness.ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      harness.ctxHandle.ctx,
+    );
+    const startPromise = harness.ext.emit(
+      "agent_start",
+      { type: "agent_start" },
+      harness.ctxHandle.ctx,
+    );
+    await workspaceEntered.promise;
+    harness.ctxHandle.ctx["cwd"] = alienDir;
+    workspaceRelease.resolve();
+    await startPromise;
+
+    expect(captureSpy).not.toHaveBeenCalled();
+    expect(runChecksSpy).not.toHaveBeenCalled();
+    expect(harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
+  });
+
+  it("Q3: empty or NUL launchCwd with valid checks stays declared and unverified without invalid-flag fix", async () => {
+    const fixture = await createSafetyTempFixture();
+    suite.trackCleanup(fixture.cleanup);
+    const captureSpy = vi.fn(capture);
+    const harness = await createGuardTestHarness({
+      mode: "print",
+      cwd: fixture.cwd,
+      bindOverrides: {
+        packageDir: fixture.packageDir,
+        captureFn: captureSpy,
+        readChecks: async () => {
+          return {
+            selection: _mustDeclareChecks([
+              { id: "unit", command: "pnpm test" },
+            ]),
+            launchCwd: "",
+          };
+        },
+      },
+    });
+    suite.trackSession(harness.session);
+
+    await harness.ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      harness.ctxHandle.ctx,
+    );
+    await harness.ext.emit(
+      "agent_start",
+      { type: "agent_start" },
+      harness.ctxHandle.ctx,
+    );
+    expect(captureSpy).not.toHaveBeenCalled();
+    expect(harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
+
+    await harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: true },
+      harness.ctxHandle.ctx,
+    );
+    expect(harness.reportError).toHaveBeenCalledTimes(1);
+    const diagnostic = harness.reportError.mock.calls[0]?.[0];
+    expect(diagnostic?.message).not.toContain("invalid --magpie-checks");
+    expect(diagnostic?.fix).not.toContain(MAGPIE_CHECKS_FIX_EXAMPLE);
+    expect(harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+
+    // NUL-bearing launchCwd is also preserved as declared/unverified.
+    const nulCaptureSpy = vi.fn(capture);
+    const nulHarness = await createGuardTestHarness({
+      mode: "print",
+      cwd: fixture.cwd,
+      bindOverrides: {
+        packageDir: fixture.packageDir,
+        captureFn: nulCaptureSpy,
+        readChecks: async () => {
+          return {
+            selection: _mustDeclareChecks([
+              { id: "unit", command: "pnpm test" },
+            ]),
+            launchCwd: `${fixture.cwd}\0bad`,
+          };
+        },
+      },
+    });
+    suite.trackSession(nulHarness.session);
+    await nulHarness.ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      nulHarness.ctxHandle.ctx,
+    );
+    await nulHarness.ext.emit(
+      "agent_start",
+      { type: "agent_start" },
+      nulHarness.ctxHandle.ctx,
+    );
+    await nulHarness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: true },
+      nulHarness.ctxHandle.ctx,
+    );
+    expect(nulCaptureSpy).not.toHaveBeenCalled();
+    expect(nulHarness.ctxHandle.abort).toHaveBeenCalledTimes(1);
+    const nulDiagnostic = nulHarness.reportError.mock.calls[0]?.[0];
+    expect(nulDiagnostic?.message).not.toContain("invalid --magpie-checks");
+    expect(nulDiagnostic?.fix).not.toContain(MAGPIE_CHECKS_FIX_EXAMPLE);
+    expect(nulHarness.onOneShotFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it("Q4: stray message_* and tool_call hooks are ignored or blocked while final settlement scan is pending", async () => {
+    const scanCase = await _setupProvisionalGreenWithHeldScan({ mode: "rpc" });
+    const settlePromise = scanCase.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      scanCase.harness.ctxHandle.ctx,
+    );
+    await scanCase.finalScanEntered.promise;
+
+    const toolDecision = await scanCase.harness.ext.emit(
+      "tool_call",
+      {
+        type: "tool_call",
+        toolCallId: "late-write-during-settle",
+        toolName: "write",
+        input: { path: "app.txt", content: "mutated\n" },
+      },
+      scanCase.harness.ctxHandle.ctx,
+    );
+    expect(toolDecision).toMatchObject({ block: true });
+
+    const repeatingUnit = `${"X".repeat(63)}Y`;
+    const repeatingMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: repeatingUnit.repeat(3) }],
+      stopReason: "stop",
+    };
+    await scanCase.harness.ext.emit(
+      "message_start",
+      { type: "message_start", message: repeatingMessage },
+      scanCase.harness.ctxHandle.ctx,
+    );
+    await scanCase.harness.ext.emit(
+      "message_update",
+      { type: "message_update", message: repeatingMessage },
+      scanCase.harness.ctxHandle.ctx,
+    );
+    const messageEndResult = await scanCase.harness.ext.emit(
+      "message_end",
+      { type: "message_end", message: repeatingMessage },
+      scanCase.harness.ctxHandle.ctx,
+    );
+    expect(messageEndResult).toBeUndefined();
+
+    scanCase.finalScanDeferred.resolve(scanCase.provisionalDigest);
+    await settlePromise;
+
+    expect(scanCase.harness.reportError).not.toHaveBeenCalled();
+    expect(scanCase.harness.reportSuccess).toHaveBeenCalledTimes(1);
   });
 });

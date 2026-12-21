@@ -1,9 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MAGPIE_CHECKS_FIX_EXAMPLE } from "../evidence/declarations.ts";
 import type { CheckResult } from "../evidence/records.ts";
-import { escapeForDisplay } from "../safety/safetyConfirmHelpers.ts";
 import type { Verdict } from "./bindGuards.types.ts";
-import { notifyUiSafely, type GuardController } from "./guardContextHelpers.ts";
+import {
+  notifyUiSafely,
+  sanitizeDisplayText,
+  stripUnsafeControlCharacters,
+  type GuardController,
+} from "./guardContextHelpers.ts";
 
 /** Options for reporting one settled check verdict to stderr and UI. */
 export type ReportChecksOptions = {
@@ -16,50 +20,36 @@ export type ReportChecksOptions = {
 type FailedVerdict = Extract<Verdict, { kind: "failed" }>;
 type UnverifiedVerdict = Extract<Verdict, { kind: "unverified" }>;
 
-/** Returns true for control, line-sep, zero-width, or bidi code points. */
-function _isUnsafeControlCodePoint(codePoint: number): boolean {
-  const isControl =
-    codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f);
-  const isLineSep = codePoint === 0x2028 || codePoint === 0x2029;
-  const isZeroWidth =
-    codePoint === 0x200b ||
-    codePoint === 0x200c ||
-    codePoint === 0x200d ||
-    codePoint === 0xfeff;
-  const isBidi =
-    (codePoint >= 0x202a && codePoint <= 0x202e) ||
-    (codePoint >= 0x2066 && codePoint <= 0x2069) ||
-    codePoint === 0x200e ||
-    codePoint === 0x200f ||
-    codePoint === 0x061c;
-  return isControl || isLineSep || isZeroWidth || isBidi;
-}
+type ReportFailedVerdictOptions = {
+  ctx: ExtensionContext;
+  mode: ExtensionContext["mode"] | undefined;
+  verdict: FailedVerdict;
+  controller: GuardController;
+};
 
-/** Strips unsafe raw control, line-separator, zero-width, and bidi chars. */
-function _stripUnsafeCharacters(text: string): string {
-  return [...text]
-    .filter((character) => {
-      return !_isUnsafeControlCodePoint(character.codePointAt(0) ?? 0);
-    })
-    .join("");
-}
-
-/** Escapes paths and untrusted strings for stderr and UI diagnostics. */
-function _sanitizeDisplayText(rawText: string): string {
-  return _stripUnsafeCharacters(escapeForDisplay(rawText));
-}
+type ReportUnverifiedVerdictOptions = {
+  ctx: ExtensionContext;
+  mode: ExtensionContext["mode"] | undefined;
+  verdict: UnverifiedVerdict;
+  controller: GuardController;
+};
 
 /** Formats safe check IDs alongside ordinary exits or failure kinds. */
 function _formatSafeResultSummary(results: readonly CheckResult[]): string {
   return results
     .map((row) => {
-      const safeId = _sanitizeDisplayText(row.id);
+      const safeId = sanitizeDisplayText(row.id);
       if (row.exitCode !== undefined) {
         return `${safeId} (exit ${row.exitCode})`;
       }
-      return `${safeId} (${_sanitizeDisplayText(row.failureKind ?? "incomplete")})`;
+      return `${safeId} (${sanitizeDisplayText(row.failureKind ?? "incomplete")})`;
     })
     .join(", ");
+}
+
+/** Trims trailing sentence punctuation before joining `; ` segments. */
+function _formatReasonSegment(rawReason: string): string {
+  return sanitizeDisplayText(rawReason).replace(/\.+$/, "");
 }
 
 /** Marks one-shot exit code nonzero only in `print` and `json` modes. */
@@ -76,29 +66,24 @@ function _markOneShotFailureIfNeeded(
 
 /** Reports an exhausted stable red check pass via `Output.error`. */
 function _reportFailedVerdict(
-  options: Readonly<{
-    ctx: ExtensionContext;
-    mode: ExtensionContext["mode"] | undefined;
-    verdict: FailedVerdict;
-    controller: GuardController;
-  }>,
+  options: Readonly<ReportFailedVerdictOptions>,
 ): void {
   const { ctx, mode, verdict, controller } = options;
   const safeFailures = _formatSafeResultSummary(verdict.failures);
   const safeLedger =
     verdict.ledgerPath !== undefined
-      ? _sanitizeDisplayText(verdict.ledgerPath)
+      ? sanitizeDisplayText(verdict.ledgerPath)
       : undefined;
   const segments = [
-    `Verification failed: ${_sanitizeDisplayText(verdict.reason)}`,
+    `Verification failed: ${_formatReasonSegment(verdict.reason)}`,
     ...(safeFailures !== "" ? [`failed: ${safeFailures}`] : []),
     `attempts=${verdict.attempts}`,
     `repairs=${verdict.repairs}`,
     `tree=${verdict.finalDigest}`,
     ...(safeLedger !== undefined ? [`evidence=${safeLedger}`] : []),
   ];
-  const message = _stripUnsafeCharacters(`${segments.join("; ")}.`);
-  const fix = _stripUnsafeCharacters(
+  const message = stripUnsafeControlCharacters(`${segments.join("; ")}.`);
+  const fix = stripUnsafeControlCharacters(
     safeLedger !== undefined
       ? `Inspect evidence at ${safeLedger} and workspace changes with \`git status\` and \`git diff\`, fix the failing checks, and rerun them manually.`
       : "Inspect workspace changes with `git status` and `git diff`, fix the failing checks, and rerun them manually.",
@@ -115,10 +100,10 @@ function _buildUnverifiedCopy(verdict: Readonly<UnverifiedVerdict>): {
 } {
   if (verdict.isInvalidDeclaration) {
     return {
-      message: _stripUnsafeCharacters(
-        `Checks unverified: invalid --magpie-checks declaration (${_sanitizeDisplayText(verdict.reason)})`,
+      message: stripUnsafeControlCharacters(
+        `Checks unverified: invalid --magpie-checks declaration (${sanitizeDisplayText(verdict.reason)})`,
       ),
-      fix: _stripUnsafeCharacters(
+      fix: stripUnsafeControlCharacters(
         verdict.fix ??
           `Pass a JSON array of 1 to 8 checks, for example: ${MAGPIE_CHECKS_FIX_EXAMPLE}`,
       ),
@@ -126,11 +111,11 @@ function _buildUnverifiedCopy(verdict: Readonly<UnverifiedVerdict>): {
   }
   const safeLedger =
     verdict.ledgerPath !== undefined
-      ? _sanitizeDisplayText(verdict.ledgerPath)
+      ? sanitizeDisplayText(verdict.ledgerPath)
       : undefined;
   const safeResults = _formatSafeResultSummary(verdict.results);
   const segments = [
-    `Checks unverified: ${_sanitizeDisplayText(verdict.reason)}`,
+    `Checks unverified: ${_formatReasonSegment(verdict.reason)}`,
     `attempts=${verdict.attempts}`,
     ...(verdict.repairs > 0 ? [`repairs=${verdict.repairs}`] : []),
     ...(safeResults !== "" ? [`results: ${safeResults}`] : []),
@@ -141,19 +126,14 @@ function _buildUnverifiedCopy(verdict: Readonly<UnverifiedVerdict>): {
       ? `Inspect evidence at ${safeLedger} and workspace state with \`git status\` and \`git diff\`, then rerun and verify checks manually.`
       : "Inspect workspace state with `git status` and `git diff`, then rerun and verify checks manually.";
   return {
-    message: _stripUnsafeCharacters(`${segments.join("; ")}.`),
-    fix: _stripUnsafeCharacters(fix),
+    message: stripUnsafeControlCharacters(`${segments.join("; ")}.`),
+    fix: stripUnsafeControlCharacters(fix),
   };
 }
 
 /** Reports an unverified requested check gate via `Output.error`. */
 function _reportUnverifiedVerdict(
-  options: Readonly<{
-    ctx: ExtensionContext;
-    mode: ExtensionContext["mode"] | undefined;
-    verdict: UnverifiedVerdict;
-    controller: GuardController;
-  }>,
+  options: Readonly<ReportUnverifiedVerdictOptions>,
 ): void {
   const { ctx, mode, verdict, controller } = options;
   const { message, fix } = _buildUnverifiedCopy(verdict);
@@ -190,8 +170,8 @@ export function reportChecks(options: Readonly<ReportChecksOptions>): void {
   }
   if (verdict.kind === "verified") {
     const checkLabel = verdict.checkCount === 1 ? "check" : "checks";
-    const safeLedger = _sanitizeDisplayText(verdict.ledgerPath);
-    const message = _stripUnsafeCharacters(
+    const safeLedger = sanitizeDisplayText(verdict.ledgerPath);
+    const message = stripUnsafeControlCharacters(
       `Verified ${verdict.checkCount} declared ${checkLabel} (attempts=${verdict.attempts}, tree=${verdict.finalDigest}, evidence=${safeLedger}).`,
     );
     controller.reportSuccess(message);

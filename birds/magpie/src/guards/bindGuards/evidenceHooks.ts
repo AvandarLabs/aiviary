@@ -39,6 +39,68 @@ type CwdCheckResult =
   | { ok: true; canonicalCwd: string }
   | { ok: false; reason: string };
 
+type BuildPassOptionsInput = {
+  controller: GuardController;
+  run: Run;
+  evidenceRun: EvidenceRun;
+  ledger: Ledger;
+  phase: CheckPhase;
+  attempt: number;
+  ctx: ExtensionContext;
+};
+
+type AbortStartupFailureOptions = {
+  controller: GuardController;
+  run: Run;
+  reason: string;
+  fix?: string;
+  isInvalidDeclaration: boolean;
+};
+
+type AbortBaselineFailureOptions = {
+  controller: GuardController;
+  run: Run;
+  reason: string;
+  results: readonly CheckResult[];
+};
+
+type DeclaredBaselineStepOptions = {
+  controller: GuardController;
+  run: Run;
+  binding: Readonly<LoadedChecksBinding>;
+  selection: DeclaredSelection;
+};
+
+type OpenLedgerBaselineOptions = {
+  controller: GuardController;
+  run: Run;
+  binding: Readonly<LoadedChecksBinding>;
+  evidenceRun: EvidenceRun;
+};
+
+type CheckCompletionCwdOptions = {
+  controller: GuardController;
+  run: Run;
+  ctx: ExtensionContext;
+  attempt: number;
+  binding: Readonly<LoadedChecksBinding>;
+  evidenceRun: EvidenceRun;
+};
+
+type RunCompletionPassOptions = {
+  controller: GuardController;
+  run: Run;
+  ctx: ExtensionContext;
+  attempt: number;
+};
+
+type SettleNonDeclaredOptions = {
+  controller: GuardController;
+  run: Run;
+  event: AgentSettledEvent;
+  selection: Selection;
+};
+
 /** Builds a frozen invalid `LoadedChecksBinding` without echoing input. */
 function _createInvalidLoadedBinding(reason: string): LoadedChecksBinding {
   return {
@@ -106,9 +168,13 @@ async function _canonicalizeDeclaredBinding(
 ): Promise<LoadedChecksBinding> {
   const { controller, selection, launchCwd } = options;
   if (launchCwd.trim() === "" || launchCwd.includes("\0")) {
-    return _createInvalidLoadedBinding(
-      "Launch working directory is unavailable for declared checks.",
-    );
+    return {
+      selection,
+      launchCwd,
+      canonicalLaunchCwd: undefined,
+      launchCwdError:
+        "Launch working directory is unavailable for declared checks.",
+    };
   }
   try {
     const canonicalLaunchCwd = await controller.resolveRealCwdFn(launchCwd);
@@ -264,15 +330,7 @@ async function _verifyCurrentCwdMatchesLaunch(
 
 /** Builds shared `PassOptions` for baseline and completion check runs. */
 function _buildPassOptions(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    evidenceRun: EvidenceRun;
-    ledger: Ledger;
-    phase: CheckPhase;
-    attempt: number;
-    ctx: ExtensionContext;
-  }>,
+  options: Readonly<BuildPassOptionsInput>,
 ): PassOptions {
   const { controller, run, evidenceRun, ledger, phase, attempt, ctx } = options;
   return {
@@ -303,13 +361,7 @@ function _buildPassOptions(
 
 /** Records a startup failure on `run` and aborts before model work. */
 function _abortRunForStartupFailure(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    reason: string;
-    fix?: string;
-    isInvalidDeclaration: boolean;
-  }>,
+  options: Readonly<AbortStartupFailureOptions>,
 ): void {
   const { controller, run, reason, fix, isInvalidDeclaration } = options;
   if (!_isRunOwnedForEvidence({ controller, run })) {
@@ -321,12 +373,7 @@ function _abortRunForStartupFailure(
 
 /** Records a baseline failure on `run` and aborts before model work. */
 function _abortRunForBaselineFailure(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    reason: string;
-    results: readonly CheckResult[];
-  }>,
+  options: Readonly<AbortBaselineFailureOptions>,
 ): void {
   const { controller, run, reason, results } = options;
   if (!_isRunOwnedForEvidence({ controller, run })) {
@@ -343,53 +390,6 @@ function _abortRunForBaselineFailure(
     return;
   }
   abortContextSafely(run.getContext());
-}
-
-/** Resolves and verifies the run workspace against canonical `launchCwd`. */
-async function _ensureBaselineWorkspace(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    binding: Readonly<LoadedChecksBinding>;
-  }>,
-): Promise<Workspace | undefined> {
-  const { controller, run, binding } = options;
-  const packageDir = controller.toolContext.packageDir;
-  if (packageDir === undefined || packageDir === "") {
-    _abortRunForBaselineFailure({
-      controller,
-      run,
-      reason: "Magpie isolated launch layout is unavailable for checks.",
-      results: [],
-    });
-    return undefined;
-  }
-  const workspaceResult = await run.ensureWorkspace({
-    packageDir,
-    createWorkspaceFn: controller.toolContext.createWorkspaceFn,
-  });
-  if (!_isRunOwnedForEvidence({ controller, run })) {
-    return undefined;
-  }
-  if (!workspaceResult.ok) {
-    _abortRunForBaselineFailure({
-      controller,
-      run,
-      reason: workspaceResult.reason,
-      results: [],
-    });
-    return undefined;
-  }
-  if (workspaceResult.workspace.cwd !== binding.canonicalLaunchCwd) {
-    _abortRunForStartupFailure({
-      controller,
-      run,
-      reason: _ALIEN_CWD_REASON,
-      isInvalidDeclaration: false,
-    });
-    return undefined;
-  }
-  return workspaceResult.workspace;
 }
 
 /** Synchronously checks baseline liveness, abort state, and wall budget. */
@@ -412,13 +412,15 @@ function _isBaselineRunEligible(
   return true;
 }
 
+type BaselineGateOptions = {
+  controller: GuardController;
+  run: Run;
+  binding: Readonly<LoadedChecksBinding>;
+};
+
 /** Rechecks liveness, budget, and real `ctx.cwd` vs canonical `launchCwd`. */
 async function _recheckBaselineGate(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    binding: Readonly<LoadedChecksBinding>;
-  }>,
+  options: Readonly<BaselineGateOptions>,
 ): Promise<boolean> {
   const { controller, run, binding } = options;
   if (!_isBaselineRunEligible({ controller, run })) {
@@ -445,14 +447,53 @@ async function _recheckBaselineGate(
   return true;
 }
 
+/** Resolves and verifies the run workspace against canonical `launchCwd`. */
+async function _ensureBaselineWorkspace(
+  options: Readonly<BaselineGateOptions>,
+): Promise<Workspace | undefined> {
+  const { controller, run, binding } = options;
+  const packageDir = controller.toolContext.packageDir;
+  if (packageDir === undefined || packageDir === "") {
+    _abortRunForBaselineFailure({
+      controller,
+      run,
+      reason: "Magpie isolated launch layout is unavailable for checks.",
+      results: [],
+    });
+    return undefined;
+  }
+  const workspaceResult = await run.ensureWorkspace({
+    packageDir,
+    createWorkspaceFn: controller.toolContext.createWorkspaceFn,
+  });
+  if (!_isBaselineRunEligible({ controller, run })) {
+    return undefined;
+  }
+  if (!workspaceResult.ok) {
+    _abortRunForBaselineFailure({
+      controller,
+      run,
+      reason: workspaceResult.reason,
+      results: [],
+    });
+    return undefined;
+  }
+  if (workspaceResult.workspace.cwd !== binding.canonicalLaunchCwd) {
+    run.evidence.cwdDriftFailure = _ALIEN_CWD_REASON;
+    _abortRunForStartupFailure({
+      controller,
+      run,
+      reason: _ALIEN_CWD_REASON,
+      isInvalidDeclaration: false,
+    });
+    return undefined;
+  }
+  return workspaceResult.workspace;
+}
+
 /** Captures the shared baseline checkpoint and builds `EvidenceRun`. */
 async function _prepareBaselineEvidenceRun(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    binding: Readonly<LoadedChecksBinding>;
-    selection: DeclaredSelection;
-  }>,
+  options: Readonly<DeclaredBaselineStepOptions>,
 ): Promise<EvidenceRun | undefined> {
   const { controller, run, binding, selection } = options;
   const workspace = await _ensureBaselineWorkspace({
@@ -460,14 +501,17 @@ async function _prepareBaselineEvidenceRun(
     run,
     binding,
   });
-  if (workspace === undefined) {
+  if (
+    workspace === undefined ||
+    !(await _recheckBaselineGate({ controller, run, binding }))
+  ) {
     return undefined;
   }
   const checkpointResult = await run.ensureCheckpoint({
     workspace,
     captureFn: controller.toolContext.captureFn,
   });
-  if (!_isRunOwnedForEvidence({ controller, run })) {
+  if (!_isBaselineRunEligible({ controller, run })) {
     return undefined;
   }
   if (!checkpointResult.ok) {
@@ -545,19 +589,14 @@ function _applyBaselinePassResult(
 
 /** Runs baseline attempt 0 on an opened ledger and updates run state. */
 async function _openLedgerAndRunBaseline(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    binding: Readonly<LoadedChecksBinding>;
-    evidenceRun: EvidenceRun;
-  }>,
+  options: Readonly<OpenLedgerBaselineOptions>,
 ): Promise<void> {
   const { controller, run, binding, evidenceRun } = options;
   const ledger = await _openRunLedger({ controller, run, evidenceRun });
-  if (ledger === undefined) {
-    return;
-  }
-  if (!(await _recheckBaselineGate({ controller, run, binding }))) {
+  if (
+    ledger === undefined ||
+    !(await _recheckBaselineGate({ controller, run, binding }))
+  ) {
     return;
   }
   const ctx = run.getContext();
@@ -586,12 +625,7 @@ async function _openLedgerAndRunBaseline(
 
 /** Verifies cwd and runs workspace, checkpoint, ledger, and baseline pass. */
 async function _runDeclaredBaseline(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    binding: Readonly<LoadedChecksBinding>;
-    selection: DeclaredSelection;
-  }>,
+  options: Readonly<DeclaredBaselineStepOptions>,
 ): Promise<void> {
   const { controller, run, binding, selection } = options;
   if (!(await _recheckBaselineGate({ controller, run, binding }))) {
@@ -703,14 +737,7 @@ function _makeBlockedCompletionPass(
 
 /** Verifies launch cwd and workspace match before a completion attempt. */
 async function _checkCompletionCwdOrBlock(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    ctx: ExtensionContext;
-    attempt: number;
-    binding: Readonly<LoadedChecksBinding>;
-    evidenceRun: EvidenceRun;
-  }>,
+  options: Readonly<CheckCompletionCwdOptions>,
 ): Promise<Pass | undefined> {
   const { controller, run, ctx, attempt, binding, evidenceRun } = options;
   const cwdCheck = await _verifyCurrentCwdMatchesLaunch({
@@ -728,12 +755,7 @@ async function _checkCompletionCwdOrBlock(
 
 /** Runs one completion pass for `attempt` after re-verifying launch cwd. */
 async function _runCompletionCheckPass(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    ctx: ExtensionContext;
-    attempt: number;
-  }>,
+  options: Readonly<RunCompletionPassOptions>,
 ): Promise<Pass> {
   const { controller, run, attempt } = options;
   const binding = controller.checksBinding;
@@ -789,12 +811,7 @@ function _isReadyForBeforeSettle(
 
 /** Settles an omitted or invalid check selection after draining work. */
 function _settleNonDeclaredSelection(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    event: AgentSettledEvent;
-    selection: Selection;
-  }>,
+  options: Readonly<SettleNonDeclaredOptions>,
 ): Verdict | undefined {
   const { controller, run, event, selection } = options;
   if (selection.kind === "omitted") {
@@ -870,7 +887,7 @@ export async function startChecks(controller: GuardController): Promise<void> {
       );
     }
     await run.evidence.baselinePromise;
-    await _recheckSubsequentStart({ controller, run });
+    await run.trackInFlight(_recheckSubsequentStart({ controller, run }));
   } catch {
     const activeRun = controller.activeRun;
     if (

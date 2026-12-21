@@ -157,17 +157,27 @@ export function onToolExecutionUpdateHook(
   run.shell.update(event);
 }
 
+type SettledRunContextOptions = {
+  controller: GuardController;
+  run: Run;
+  ctx: ExtensionContext;
+  mode: ExtensionContext["mode"] | undefined;
+};
+
+type SettleWithEvidenceGateOptions = {
+  controller: GuardController;
+  run: Run;
+  event: AgentSettledEvent;
+  ctx: ExtensionContext;
+  mode: ExtensionContext["mode"] | undefined;
+};
+
 /** Reports one sanitized hand-back for a stopped run if still current. */
 async function _reportSettledGuardStop(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    ctx: ExtensionContext;
-    mode: ExtensionContext["mode"] | undefined;
-  }>,
+  options: Readonly<SettledRunContextOptions>,
 ): Promise<void> {
   const { controller, run, ctx, mode } = options;
-  const report = await makeHandBackFromRun(run);
+  const report = await run.trackInFlight(makeHandBackFromRun(run));
   if (
     controller.isDisposed ||
     !controller.options.session.isCurrent() ||
@@ -194,12 +204,7 @@ async function _reportSettledGuardStop(
 
 /** Settles a run when M5 evidence checks are not bound. */
 async function _settleM4OnlyRun(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    ctx: ExtensionContext;
-    mode: ExtensionContext["mode"] | undefined;
-  }>,
+  options: Readonly<SettledRunContextOptions>,
 ): Promise<void> {
   const { controller, run, ctx, mode } = options;
   run.clearTimer();
@@ -218,13 +223,7 @@ async function _settleM4OnlyRun(
 
 /** Settles a run when M5 evidence checks are bound via `readChecks`. */
 async function _settleWithEvidenceGate(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    event: AgentSettledEvent;
-    ctx: ExtensionContext;
-    mode: ExtensionContext["mode"] | undefined;
-  }>,
+  options: Readonly<SettleWithEvidenceGateOptions>,
 ): Promise<void> {
   const { controller, run, event, ctx, mode } = options;
   const verdict = await settleChecks({ controller, run, event });
@@ -266,6 +265,7 @@ export async function onAgentSettledHook(
   if (run === undefined || !run.beginSettling()) {
     return;
   }
+  controller.settlingRuns.add(run);
   run.setContext(ctx);
   const mode = run.getMode();
   try {
@@ -275,6 +275,7 @@ export async function onAgentSettledHook(
     }
     await _settleWithEvidenceGate({ controller, run, event, ctx, mode });
   } finally {
+    controller.settlingRuns.delete(run);
     if (controller.activeRun === run) {
       controller.activeRun = undefined;
     }

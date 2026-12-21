@@ -91,6 +91,12 @@ function _onRunStartHook(
     }
     return;
   }
+  if (controller.activeRun?.isSettling()) {
+    controller.activeRun.abortEvidence();
+  }
+  controller.settlingRuns.forEach((settlingRun) => {
+    settlingRun.abortEvidence();
+  });
   const run = createRun({
     ctx,
     now: controller.options.now,
@@ -211,18 +217,27 @@ function _registerMessageHooks(controller: GuardController): void {
   _trackHook({
     controller,
     unsubscribe: pi.on("message_start", (event, ctx) => {
+      if (controller.activeRun?.isSettling()) {
+        return;
+      }
       onMessageStartHook({ controller, event, ctx });
     }),
   });
   _trackHook({
     controller,
     unsubscribe: pi.on("message_update", (event, ctx) => {
+      if (controller.activeRun?.isSettling()) {
+        return;
+      }
       onMessageUpdateHook({ controller, event, ctx });
     }),
   });
   _trackHook({
     controller,
     unsubscribe: pi.on("message_end", (event, ctx) => {
+      if (controller.activeRun?.isSettling()) {
+        return undefined;
+      }
       return onMessageEndHook({ controller, event, ctx });
     }),
   });
@@ -234,6 +249,12 @@ function _registerToolHooks(controller: GuardController): void {
   _trackHook({
     controller,
     unsubscribe: pi.on("tool_call", (event, ctx) => {
+      if (controller.activeRun?.isSettling()) {
+        return {
+          block: true,
+          reason: "Magpie blocked tool execution while the run is settling.",
+        };
+      }
       return evaluateToolCall({
         toolContext: controller.toolContext,
         event,
@@ -301,6 +322,7 @@ function _createGuardController(
     readEvidenceFn: options.readEvidenceFn ?? readEvidence,
     resolveRealCwdFn: options.resolveRealCwdFn ?? resolveDefaultRealCwd,
     unsubscribes: [],
+    settlingRuns: new Set(),
     checksLoadPromise: undefined,
     checksBinding: undefined,
     activeRun: undefined,

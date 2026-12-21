@@ -2111,16 +2111,18 @@ enables explicit omitted-check warnings):
      or `run.dispose()`, and any available `ctx.signal`.
   6. `agent_settled` (`onAgentSettledHook` -> `settleChecks` -> `reportChecks`):
      replaces early run detachment and timer clearing with an idempotent
-     settling guard (`run.beginSettling()`), aborts in-flight check execution
-     immediately when `event.aborted === true`, drains `run.waitForInFlight()`,
-     and for an eligible provisional candidate executes a fresh
-     `checkpoint.tree.scan()` while run ownership and the wall-time timer
-     remain active. Ownership, M3 health, deadline (stopping expired
-     non-aborted runs before freezing), M4 stop state, and tree digest match
-     are all rechecked before `run.freeze()`. `settleChecks()` persists and
-     syncs at most one terminal `End` row where writable, validates `verified`
-     and `failed` ledgers via `readEvidence()` (downgrading any mismatch or
-     I/O failure to `unverified` without appending a second `End`), closes the
+     settling guard (`run.beginSettling()`) while blocking stray `tool_call`
+     and ignoring `message_*` events during settlement, aborts in-flight check
+     execution immediately when `event.aborted === true`, drains
+     `run.waitForInFlight()`, and for an eligible provisional candidate executes
+     a fresh `checkpoint.tree.scan()` (tracked via `run.trackInFlight()`) while
+     run ownership and the wall-time timer remain active. Ownership, M3 health,
+     deadline (stopping expired non-aborted runs before freezing), M4 stop
+     state, and tree digest match are all rechecked before `run.freeze()`.
+     `settleChecks()` persists and syncs at most one terminal `End` row where
+     writable (tracked via `run.trackInFlight()`), validates `verified` and
+     `failed` ledgers via `readEvidence()` (downgrading any mismatch or I/O
+     failure to `unverified` without appending a second `End`), closes the
      ledger once, and releases run references.
 - **Cancellation, Escape timing, and boundary draft semantics:**
   - At `agent_before_settle`, pi's low-level agent loop has already ended so
@@ -2135,12 +2137,15 @@ enables explicit omitted-check warnings):
     `aborted === false`, live ownership, unexpired budget, matching fresh tree
     scan, and validated persisted `End` evidence produces `verified`.
   - On replacement or `session_shutdown`, `disposeController()` cancels timers
-    and check signals immediately, unsubscribes hooks, poisons any open ledger,
-    and stores a shared disposal promise that drains `run.waitForInFlight()`
-    and closes any open or late-opened ledger once (leaving interrupted ledgers
-    unfinalized and unusable) while ignoring late callbacks.
-    `disposeControllerAsync()` always awaits that shared disposal promise even
-    when `bindSession`'s `session_shutdown` triggers `session.signal` first.
+    and check signals immediately, unsubscribes hooks, synchronously invokes
+    `ledger.close()` to poison any open ledger, and stores a shared disposal
+    promise that drains `run.waitForInFlight()` (including tracked settlement
+    scans, ledger finishes, and hand-back deltas) across both `activeRun` and
+    any superseded settling runs and closes any open or late-opened ledger once
+    (leaving interrupted ledgers unfinalized and unusable) while ignoring late
+    callbacks. `disposeControllerAsync()` always awaits that shared disposal
+    promise even when `bindSession`'s `session_shutdown` triggers
+    `session.signal` first.
 - **Precedence, reporting, and exit behavior (`reportChecks`):** M3's first
   refusal, M3's one-shot (`print`/`json`) terminal output-length truncation
   diagnostic, and M4's single `"checks unverified"` stop hand-back suppress

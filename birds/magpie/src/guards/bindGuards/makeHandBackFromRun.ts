@@ -1,5 +1,4 @@
 import { join } from "node:path";
-import { escapeForDisplay } from "../safety/safetyConfirmHelpers.ts";
 import type { ShellFailure } from "../shell/shell.types.ts";
 import {
   MAX_RUN_TURNS,
@@ -9,39 +8,10 @@ import {
   type Run,
   type RunSnapshot,
 } from "./bindGuards.types.ts";
-
-/** Returns true for control, line-separator, or bidi Unicode code points. */
-function _isStrippedControlCodePoint(codePoint: number): boolean {
-  const isControl =
-    codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f);
-  const isLineSeparator = codePoint === 0x2028 || codePoint === 0x2029;
-  const isZeroWidth =
-    codePoint === 0x200b ||
-    codePoint === 0x200c ||
-    codePoint === 0x200d ||
-    codePoint === 0xfeff;
-  const isBidi =
-    (codePoint >= 0x202a && codePoint <= 0x202e) ||
-    (codePoint >= 0x2066 && codePoint <= 0x2069) ||
-    codePoint === 0x200e ||
-    codePoint === 0x200f ||
-    codePoint === 0x061c;
-  return isControl || isLineSeparator || isZeroWidth || isBidi;
-}
-
-/** Removes raw control, line-separator, and bidi characters from text. */
-function _stripControlCharacters(text: string): string {
-  return [...text]
-    .filter((character) => {
-      return !_isStrippedControlCodePoint(character.codePointAt(0) ?? 0);
-    })
-    .join("");
-}
-
-/** Escapes control, ANSI, and bidi characters in paths and strips controls. */
-function _sanitizePathForReport(rawPath: string): string {
-  return _stripControlCharacters(escapeForDisplay(rawPath));
-}
+import {
+  sanitizeDisplayText,
+  stripUnsafeControlCharacters,
+} from "./guardContextHelpers.ts";
 
 /** Maps a terminal `StopReason` to a concise sanitized diagnostic label. */
 function _formatStopReason(snapshot: Readonly<RunSnapshot>): string {
@@ -90,7 +60,7 @@ function _formatCheckpointSummary(
     snapshot.checkpointStatus === "captured" &&
     snapshot.checkpointDirectory !== undefined
   ) {
-    const safeDirectory = _sanitizePathForReport(snapshot.checkpointDirectory);
+    const safeDirectory = sanitizeDisplayText(snapshot.checkpointDirectory);
     return delta === "unknown" || delta === "absent"
       ? `checkpoint=${safeDirectory}, baseline delta=unknown`
       : `checkpoint=${safeDirectory}, baseline delta: added=${delta.added}, changed=${delta.changed}, deleted=${delta.deleted}`;
@@ -114,7 +84,7 @@ function _formatShellFailureSummary(
         ? `timeout after ${failure.timeoutSeconds}s (exit ${failure.shellExitCode})`
         : `timeout after ${failure.timeoutSeconds}s`;
   return failure.outputPath !== undefined
-    ? `last shell failure: ${statusDetail} (retained output=${_sanitizePathForReport(failure.outputPath)})`
+    ? `last shell failure: ${statusDetail} (retained output=${sanitizeDisplayText(failure.outputPath)})`
     : `last shell failure: ${statusDetail}`;
 }
 
@@ -122,20 +92,20 @@ function _formatShellFailureSummary(
 function _buildRecoveryFix(snapshot: Readonly<RunSnapshot>): string {
   const safeOutputPath =
     snapshot.lastShellFailure?.outputPath !== undefined
-      ? _sanitizePathForReport(snapshot.lastShellFailure.outputPath)
+      ? sanitizeDisplayText(snapshot.lastShellFailure.outputPath)
       : undefined;
   if (
     snapshot.checkpointStatus === "captured" &&
     snapshot.checkpointDirectory !== undefined
   ) {
-    const safeManifest = _sanitizePathForReport(
+    const safeManifest = sanitizeDisplayText(
       join(snapshot.checkpointDirectory, "manifest.json"),
     );
     const outputClause =
       safeOutputPath !== undefined
         ? ` and retained output at ${safeOutputPath}`
         : "";
-    return _stripControlCharacters(
+    return stripUnsafeControlCharacters(
       `Inspect workspace state with \`git status\` and \`git diff\`, review ${safeManifest}${outputClause} to compare or selectively restore files manually, then run and verify checks yourself.`,
     );
   }
@@ -143,7 +113,7 @@ function _buildRecoveryFix(snapshot: Readonly<RunSnapshot>): string {
     safeOutputPath !== undefined
       ? `, review retained output at ${safeOutputPath}`
       : "";
-  return _stripControlCharacters(
+  return stripUnsafeControlCharacters(
     `Inspect workspace state with \`git status\` and \`git diff\`${outputClause}, run and verify checks yourself, then start a fresh prompt or narrow the task.`,
   );
 }
@@ -181,7 +151,7 @@ export async function makeHandBackFromRun(
     "checks unverified",
   ];
   return {
-    message: _stripControlCharacters(`${messageSegments.join("; ")}.`),
+    message: stripUnsafeControlCharacters(`${messageSegments.join("; ")}.`),
     fix: _buildRecoveryFix(snapshot),
   };
 }

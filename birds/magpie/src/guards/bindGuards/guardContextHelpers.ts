@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { openLedger, readEvidence } from "../evidence/ledger.ts";
 import type { runChecks } from "../evidence/runChecks.ts";
+import { escapeForDisplay } from "../safety/safetyConfirmHelpers.ts";
 import {
   MAX_RUN_TURNS,
   MAX_UNCHANGED_TURNS,
@@ -13,6 +14,14 @@ import {
   type Run,
   type StopReason,
 } from "./bindGuards.types.ts";
+
+/** Options for safely emitting one interactive UI notification. */
+export type NotifyUiOptions = {
+  ctx: ExtensionContext | undefined;
+  mode: ExtensionContext["mode"] | undefined;
+  text: string;
+  level: "info" | "warning" | "error";
+};
 
 /** Mutable controller holding hooks and active run state for one session. */
 export type GuardController = {
@@ -28,6 +37,7 @@ export type GuardController = {
   readonly resolveRealCwdFn: (cwd: string) => Promise<string>;
   readonly toolContext: GuardToolContext;
   readonly unsubscribes: Array<() => void>;
+  readonly settlingRuns: Set<Run>;
   checksLoadPromise: Promise<LoadedChecksBinding> | undefined;
   checksBinding: LoadedChecksBinding | undefined;
   activeRun: Run | undefined;
@@ -35,6 +45,39 @@ export type GuardController = {
   isDisposed: boolean;
   onSessionAbort: (() => void) | undefined;
 };
+
+/** Returns true for control, line-sep, zero-width, or bidi code points. */
+function _isUnsafeControlCodePoint(codePoint: number): boolean {
+  const isControl =
+    codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f);
+  const isLineSep = codePoint === 0x2028 || codePoint === 0x2029;
+  const isZeroWidth =
+    codePoint === 0x200b ||
+    codePoint === 0x200c ||
+    codePoint === 0x200d ||
+    codePoint === 0xfeff;
+  const isBidi =
+    (codePoint >= 0x202a && codePoint <= 0x202e) ||
+    (codePoint >= 0x2066 && codePoint <= 0x2069) ||
+    codePoint === 0x200e ||
+    codePoint === 0x200f ||
+    codePoint === 0x061c;
+  return isControl || isLineSep || isZeroWidth || isBidi;
+}
+
+/** Strips raw control, line-separator, zero-width, and bidi characters. */
+export function stripUnsafeControlCharacters(text: string): string {
+  return [...text]
+    .filter((character) => {
+      return !_isUnsafeControlCodePoint(character.codePointAt(0) ?? 0);
+    })
+    .join("");
+}
+
+/** Escapes paths and untrusted text and strips unsafe control characters. */
+export function sanitizeDisplayText(rawText: string): string {
+  return stripUnsafeControlCharacters(escapeForDisplay(rawText));
+}
 
 /** Resolves a lexical cwd to its canonical filesystem path. */
 export function resolveDefaultRealCwd(rawCwd: string): Promise<string> {
@@ -116,14 +159,7 @@ function _canNotifyInteractiveUi(
 }
 
 /** Notifies interactive UI safely without throwing on stale contexts. */
-export function notifyUiSafely(
-  options: Readonly<{
-    ctx: ExtensionContext | undefined;
-    mode: ExtensionContext["mode"] | undefined;
-    text: string;
-    level: "info" | "warning" | "error";
-  }>,
-): void {
+export function notifyUiSafely(options: Readonly<NotifyUiOptions>): void {
   if (!_canNotifyInteractiveUi({ ctx: options.ctx, mode: options.mode })) {
     return;
   }
@@ -193,8 +229,12 @@ export function disposeController(controller: GuardController): void {
     );
     controller.onSessionAbort = undefined;
   }
-  const activeRun = controller.activeRun;
-  controller.activeRun = undefined;
+  const runsToDispose = new Set<Run>(controller.settlingRuns);
+  if (controller.activeRun !== undefined) {
+    runsToDispose.add(controller.activeRun);
+    controller.activeRun = undefined;
+  }
+  controller.settlingRuns.clear();
   controller.unsubscribes.splice(0).forEach((unsubscribe) => {
     try {
       unsubscribe();
@@ -202,14 +242,20 @@ export function disposeController(controller: GuardController): void {
       // Ignore secondary unsubscribe errors during teardown.
     }
   });
-  if (activeRun !== undefined) {
-    activeRun.dispose();
-    controller.disposalPromise = _drainAndCloseRun(activeRun).catch(() => {
+  runsToDispose.forEach((run) => {
+    run.dispose();
+  });
+  controller.disposalPromise = Promise.all(
+    Array.from(runsToDispose, (run) => {
+      return _drainAndCloseRun(run);
+    }),
+  )
+    .then(() => {
+      return undefined;
+    })
+    .catch(() => {
       return undefined;
     });
-    return;
-  }
-  controller.disposalPromise = Promise.resolve();
 }
 
 /** Disposes `controller` and awaits full drain and ledger closure. */
