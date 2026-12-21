@@ -283,7 +283,7 @@ function _createStubTree(
   };
 }
 
-/** Builds a controllable `Checkpoint` stub for progress, delta, and tree tests. */
+/** Builds a controllable `Checkpoint` stub for checkpoint and tree tests. */
 export function createStubCheckpoint(
   options: Readonly<CreateStubCheckpointOptions> = {},
 ): {

@@ -110,7 +110,7 @@ describe("parseChecks declaration validation", () => {
   });
 
   it("enforces exact ID character class and 48 vs 49 character length", () => {
-    const maxId = "aA0_-".repeat(9) + "xyz";
+    const maxId = `${"aA0_-".repeat(9)}xyz`;
     expect(maxId).toHaveLength(48);
     const validMax = parseChecks(
       JSON.stringify([{ id: maxId, command: "pnpm test" }]),

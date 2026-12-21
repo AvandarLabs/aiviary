@@ -21,7 +21,7 @@ const _MAX_RAW_DECLARATION_BYTES = 262_144;
 const _CHECK_ID_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
 const _ZERO_EXIT_PATTERN = /^[+-]?0+$/;
 const _FALLBACK_PLACEHOLDER_PATTERN =
-  /^(?::|true|exit(?:\s+[+]?0+)?|echo|printf)(?:\s|$)/;
+  /^(?:(?::|true|echo|printf)(?:\s|$)|exit(?:\s+[+-]?0+)?$)/;
 
 const _REDIRECT_OPERATORS = new Set([
   ">",
@@ -369,8 +369,9 @@ export function parseChecks(raw: unknown): Selection {
   }
   if (
     typeof raw !== "string" ||
-    !_isWellFormedUtf16(raw) ||
-    Buffer.byteLength(raw, "utf8") > _MAX_RAW_DECLARATION_BYTES
+    raw.length > _MAX_RAW_DECLARATION_BYTES ||
+    Buffer.byteLength(raw, "utf8") > _MAX_RAW_DECLARATION_BYTES ||
+    !_isWellFormedUtf16(raw)
   ) {
     return _createInvalidSelection(
       "Declared checks must be a bounded UTF-8 JSON array string.",

@@ -188,7 +188,7 @@ describe("checkpoint read-only tree identity scans", () => {
 
     const digest = _makeDigestFromCommand("pnpm test");
     const plainInitial = await plainCheckpoint.tree.scan(digest);
-    // UTF-16 code-unit order: "B.txt" (0x42) < "_a.txt" (0x5f) < "a.txt" (0x61).
+    // Code-unit order: "B.txt" (0x42) < "_a.txt" (0x5f) < "a.txt" (0x61).
     expect(plainInitial).toBe(
       _computeExpectedTreeDigest({
         runId: plainCheckpoint.tree.runId,
@@ -528,4 +528,72 @@ describe("checkpoint read-only tree identity scans", () => {
       /retained|limit|overflow/i,
     );
   }, 60_000);
+
+  it("tracks case-aware aliases and bounds in createRetainedPathTracker across platforms", () => {
+    const sampleRecord = {
+      mode: "0644",
+      size: 2,
+      sha256: makeSha256HexFromContent("a\n"),
+    };
+
+    const caseInsensitiveTracker = createRetainedPathTracker({
+      isCaseInsensitive: true,
+      initialPaths: new Set(["Foo.txt"]),
+      maxPaths: 1,
+    });
+    caseInsensitiveTracker.recordSnapshot({
+      presentFiles: new Map([["foo.txt", sampleRecord]]),
+      absentPaths: new Set(),
+      incomparablePaths: new Set(),
+      totalBytes: 2,
+    });
+    expect(caseInsensitiveTracker.hasOverflowed()).toBe(false);
+    expect(caseInsensitiveTracker.snapshotPaths()).toEqual(
+      new Set(["foo.txt"]),
+    );
+
+    caseInsensitiveTracker.recordSnapshot({
+      presentFiles: new Map(),
+      absentPaths: new Set(["Foo.txt"]),
+      incomparablePaths: new Set(),
+      totalBytes: 0,
+    });
+    expect(caseInsensitiveTracker.hasOverflowed()).toBe(false);
+    expect(caseInsensitiveTracker.snapshotPaths()).toEqual(
+      new Set(["foo.txt"]),
+    );
+
+    caseInsensitiveTracker.recordSnapshot({
+      presentFiles: new Map([["ignored-incomparable.txt", sampleRecord]]),
+      absentPaths: new Set(),
+      incomparablePaths: new Set(["foo.txt"]),
+      totalBytes: 2,
+    });
+    expect(caseInsensitiveTracker.hasOverflowed()).toBe(false);
+
+    caseInsensitiveTracker.recordSnapshot({
+      presentFiles: new Map([["bar.txt", sampleRecord]]),
+      absentPaths: new Set(),
+      incomparablePaths: new Set(),
+      totalBytes: 2,
+    });
+    expect(caseInsensitiveTracker.hasOverflowed()).toBe(true);
+    expect(caseInsensitiveTracker.snapshotPaths()).toEqual(
+      new Set(["foo.txt"]),
+    );
+
+    const caseSensitiveTracker = createRetainedPathTracker({
+      isCaseInsensitive: false,
+      initialPaths: new Set(["Foo.txt"]),
+      maxPaths: 1,
+    });
+    caseSensitiveTracker.recordSnapshot({
+      presentFiles: new Map([["foo.txt", sampleRecord]]),
+      absentPaths: new Set(),
+      incomparablePaths: new Set(),
+      totalBytes: 2,
+    });
+    expect(caseSensitiveTracker.hasOverflowed()).toBe(true);
+    expect(caseSensitiveTracker.snapshotPaths()).toEqual(new Set(["Foo.txt"]));
+  });
 });

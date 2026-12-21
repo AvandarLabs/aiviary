@@ -25,7 +25,7 @@ type TreeRow =
   | readonly [string, "absent"]
   | readonly [string, "present", string, number, string];
 
-/** Bounded union of captured, observed, and evidence-scanned workspace paths. */
+/** Bounded union of captured, observed, and scanned workspace paths. */
 export type RetainedPathTracker = {
   recordSnapshot: (snapshot: Readonly<WorkspaceSnapshot>) => void;
   snapshotPaths: () => Set<string>;
@@ -40,7 +40,6 @@ export type TreeOptions = {
   omissions: Record<string, number>;
   baselinePaths: ReadonlySet<string>;
   retainedTracker?: RetainedPathTracker;
-  discoverGitRootsFunction?: typeof discoverGitRoots;
 };
 
 /** Validates `run-<hex>` directory basename and extracts its run ID. */
@@ -105,6 +104,59 @@ function _addRetainedPath(
   return true;
 }
 
+type RetainedPathState = {
+  retainedByKey: Map<string, string>;
+  isCaseInsensitive: boolean;
+  maxPaths: number;
+  overflowed: boolean;
+};
+
+/** Adds one path into `state`, latching `overflowed` when over limit. */
+function _recordOneRetainedPath(
+  options: Readonly<{
+    state: RetainedPathState;
+    relativePath: string;
+    preferLatestSpelling: boolean;
+  }>,
+): void {
+  const { state, relativePath, preferLatestSpelling } = options;
+  if (
+    !state.overflowed &&
+    !_addRetainedPath({
+      retainedByKey: state.retainedByKey,
+      relativePath,
+      isCaseInsensitive: state.isCaseInsensitive,
+      maxPaths: state.maxPaths,
+      preferLatestSpelling,
+    })
+  ) {
+    state.overflowed = true;
+  }
+}
+
+/** Records a clean snapshot's present and absent paths into `state`. */
+function _recordRetainedSnapshot(
+  options: Readonly<{
+    state: RetainedPathState;
+    snapshot: Readonly<WorkspaceSnapshot>;
+  }>,
+): void {
+  const { state, snapshot } = options;
+  if (state.overflowed || snapshot.incomparablePaths.size > 0) {
+    return;
+  }
+  snapshot.presentFiles.forEach((_record, relativePath) => {
+    _recordOneRetainedPath({ state, relativePath, preferLatestSpelling: true });
+  });
+  snapshot.absentPaths.forEach((relativePath) => {
+    _recordOneRetainedPath({
+      state,
+      relativePath,
+      preferLatestSpelling: false,
+    });
+  });
+}
+
 /**
  * Creates a separate bounded monotonic union of workspace paths observed across
  * capture, M4 progress observations, and read-only evidence scans.
@@ -119,44 +171,24 @@ export function createRetainedPathTracker(
     maxPaths?: number;
   }>,
 ): RetainedPathTracker {
-  const { isCaseInsensitive, initialPaths } = options;
-  const maxPaths = options.maxPaths ?? MAX_CHECKPOINT_FILES;
-  const retainedByKey = new Map<string, string>();
-  let overflowed = false;
-  const addOne = (relativePath: string, preferLatestSpelling: boolean) => {
-    if (
-      !overflowed &&
-      !_addRetainedPath({
-        retainedByKey,
-        relativePath,
-        isCaseInsensitive,
-        maxPaths,
-        preferLatestSpelling,
-      })
-    ) {
-      overflowed = true;
-    }
+  const state: RetainedPathState = {
+    retainedByKey: new Map<string, string>(),
+    isCaseInsensitive: options.isCaseInsensitive,
+    maxPaths: options.maxPaths ?? MAX_CHECKPOINT_FILES,
+    overflowed: false,
   };
-  initialPaths.forEach((relativePath) => {
-    addOne(relativePath, true);
+  options.initialPaths.forEach((relativePath) => {
+    _recordOneRetainedPath({ state, relativePath, preferLatestSpelling: true });
   });
   return {
     recordSnapshot: (snapshot) => {
-      if (overflowed || snapshot.incomparablePaths.size > 0) {
-        return;
-      }
-      snapshot.presentFiles.forEach((_record, relativePath) => {
-        addOne(relativePath, true);
-      });
-      snapshot.absentPaths.forEach((relativePath) => {
-        addOne(relativePath, false);
-      });
+      _recordRetainedSnapshot({ state, snapshot });
     },
     snapshotPaths: () => {
-      return new Set(retainedByKey.values());
+      return new Set(state.retainedByKey.values());
     },
     hasOverflowed: () => {
-      return overflowed;
+      return state.overflowed;
     },
   };
 }
@@ -191,18 +223,14 @@ async function _assertGitAdminIdentitiesMatch(
 
 /** Verifies live Git roots and admin directory identities match capture. */
 async function _assertGitRootsMatchCaptured(
-  options: Readonly<{
-    workspace: Workspace;
-    discoverGitRootsFunction: typeof discoverGitRoots;
-  }>,
+  workspace: Readonly<Workspace>,
 ): Promise<void> {
-  const { workspace, discoverGitRootsFunction } = options;
   if (workspace.git.status !== "repo") {
     throw new Error(
       "Captured Git scope requires repository workspace metadata.",
     );
   }
-  const freshGit = await discoverGitRootsFunction(workspace.cwd);
+  const freshGit = await discoverGitRoots(workspace.cwd);
   if (
     freshGit.status !== "repo" ||
     freshGit.topLevel !== workspace.git.topLevel ||
@@ -219,22 +247,18 @@ async function _assertGitRootsMatchCaptured(
 
 /** Verifies canonical cwd identity and live Git/plain scope match capture. */
 async function _assertCapturedScopeIntact(
-  options: Readonly<{
-    workspace: Workspace;
-    sourceMode: "git" | "plain";
-    discoverGitRootsFunction: typeof discoverGitRoots;
-  }>,
+  options: Readonly<{ workspace: Workspace; sourceMode: "git" | "plain" }>,
 ): Promise<void> {
-  const { workspace, sourceMode, discoverGitRootsFunction } = options;
+  const { workspace, sourceMode } = options;
   await assertWorkspaceCwdIntact(workspace);
   if (sourceMode === "git") {
-    await _assertGitRootsMatchCaptured({ workspace, discoverGitRootsFunction });
+    await _assertGitRootsMatchCaptured(workspace);
     return;
   }
   if (workspace.git.status !== "none") {
     throw new Error("Captured plain scope requires non-repository metadata.");
   }
-  const freshGit = await discoverGitRootsFunction(workspace.cwd);
+  const freshGit = await discoverGitRoots(workspace.cwd);
   if (freshGit.status !== "none") {
     throw new Error("Plain workspace scope changed into or under a Git repo.");
   }
@@ -278,7 +302,7 @@ function _buildSortedTreeRows(
   });
 }
 
-/** Computes the version-1 SHA-256 tree identity digest from validated inputs. */
+/** Computes the version-1 SHA-256 tree digest from validated inputs. */
 function _hashTreePayload(
   options: Readonly<{
     runId: string;
@@ -308,7 +332,6 @@ type ScanTreeContext = {
   workspace: Workspace;
   sourceMode: "git" | "plain";
   retainedTracker: RetainedPathTracker;
-  discoverGitRootsFunction: typeof discoverGitRoots;
 };
 
 /** Executes one read-only workspace tree scan and returns its SHA-256 hex. */
@@ -323,7 +346,6 @@ async function _scanWorkspaceTree(
   await _assertCapturedScopeIntact({
     workspace: context.workspace,
     sourceMode: context.sourceMode,
-    discoverGitRootsFunction: context.discoverGitRootsFunction,
   });
   const snapshot = await rescanWorkspace({
     workspace: context.workspace,
@@ -332,7 +354,6 @@ async function _scanWorkspaceTree(
   await _assertCapturedScopeIntact({
     workspace: context.workspace,
     sourceMode: context.sourceMode,
-    discoverGitRootsFunction: context.discoverGitRootsFunction,
   });
   const rows = _buildSortedTreeRows(snapshot);
   context.retainedTracker.recordSnapshot(snapshot);
@@ -352,7 +373,7 @@ async function _scanWorkspaceTree(
  * Builds a read-only workspace tree identity scanner bound to one captured
  * checkpoint run, without mutating M4 progress snapshots, queues, or deltas.
  *
- * Exposed on `Checkpoint.tree` by `capture` for evidence freshness verification.
+ * Exposed on `Checkpoint.tree` by `capture` for freshness verification.
  */
 export function createTreeIdentity(
   options: Readonly<TreeOptions>,
@@ -376,8 +397,6 @@ export function createTreeIdentity(
     workspace,
     sourceMode,
     retainedTracker,
-    discoverGitRootsFunction:
-      options.discoverGitRootsFunction ?? discoverGitRoots,
   };
   return Object.freeze({
     runId,
