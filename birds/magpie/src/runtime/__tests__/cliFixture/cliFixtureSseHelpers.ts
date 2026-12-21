@@ -7,6 +7,32 @@ import type {
   CliEndpointResponse,
 } from "./cliFixture.types.ts";
 
+/** Builds indexed OpenAI SSE `tool_calls` entries preserving single-call default. */
+function _buildSseToolCalls(
+  sse: Readonly<BuildSseChatFramesOptions>,
+): Array<Record<string, unknown>> | undefined {
+  const sourceCalls =
+    sse.toolCalls !== undefined
+      ? sse.toolCalls
+      : sse.toolCall !== undefined
+        ? [sse.toolCall]
+        : [];
+  if (sourceCalls.length === 0) {
+    return undefined;
+  }
+  return sourceCalls.map((toolCall, index) => {
+    return {
+      index,
+      id: toolCall.id,
+      type: "function",
+      function: {
+        name: toolCall.name,
+        arguments: toolCall.argumentsJson,
+      },
+    };
+  });
+}
+
 /** Builds the first assistant delta chunk for an OpenAI SSE chat stream. */
 function _buildSseDeltaFrame(
   options: Readonly<{
@@ -14,22 +40,12 @@ function _buildSseDeltaFrame(
     sse: Readonly<BuildSseChatFramesOptions>;
   }>,
 ): Record<string, unknown> {
-  const toolCalls =
-    options.sse.toolCall === undefined
-      ? undefined
-      : [
-          {
-            index: 0,
-            id: options.sse.toolCall.id,
-            type: "function",
-            function: {
-              name: options.sse.toolCall.name,
-              arguments: options.sse.toolCall.argumentsJson,
-            },
-          },
-        ];
+  const toolCalls = _buildSseToolCalls(options.sse);
   const delta: Record<string, unknown> = {
     role: "assistant",
+    ...(options.sse.thinking !== undefined
+      ? { reasoning_content: options.sse.thinking }
+      : {}),
     ...(options.sse.text !== undefined ? { content: options.sse.text } : {}),
     ...(toolCalls !== undefined ? { tool_calls: toolCalls } : {}),
   };
@@ -50,9 +66,11 @@ function _buildSseFinishFrame(
     usagePlacement: "final-frame" | "inline" | "omit";
   }>,
 ): Record<string, unknown> {
+  const hasToolCalls =
+    (options.sse.toolCalls !== undefined && options.sse.toolCalls.length > 0) ||
+    options.sse.toolCall !== undefined;
   const finishReason =
-    options.sse.finishReason ??
-    (options.sse.toolCall !== undefined ? "tool_calls" : "stop");
+    options.sse.finishReason ?? (hasToolCalls ? "tool_calls" : "stop");
   const choice: Record<string, unknown> = {
     index: 0,
     delta: {},

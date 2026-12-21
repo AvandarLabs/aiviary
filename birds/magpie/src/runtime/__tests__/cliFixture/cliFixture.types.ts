@@ -38,7 +38,9 @@ export type CliSseToolCall = {
 export type BuildSseChatFramesOptions = {
   model?: string;
   text?: string;
+  thinking?: string;
   toolCall?: Readonly<CliSseToolCall>;
+  toolCalls?: readonly CliSseToolCall[];
   finishReason?: "stop" | "tool_calls" | "length";
   includeNullIntermediateUsage?: boolean;
   choiceUsage?: Readonly<Record<string, unknown>>;
@@ -153,6 +155,7 @@ export type RpcSessionDriver = {
   sendCommand: (
     command: Readonly<Record<string, unknown>>,
   ) => Promise<RpcDriverEvent>;
+  respondToConfirm: (id: string, confirmed: boolean) => void;
   waitForEvent: (
     options: Readonly<{
       predicate: (event: Readonly<RpcDriverEvent>) => boolean;

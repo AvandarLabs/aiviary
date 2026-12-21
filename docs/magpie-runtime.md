@@ -1598,3 +1598,139 @@ available, keeping stdout clean:
   `onOneShotFailure` without emitting UI notifications. `rpc` and `tui` modes
   keep exit code untouched, never call `ctx.shutdown()`, and expire the guard
   stop at settlement so a fresh prompt starts cleanly with full budgets.
+
+## M4 Real-CLI Verification and Supervised Live Evidence
+
+Task 6 verified all five M4 acceptance rows through the real pinned
+`birds/magpie/src/main.ts` CLI entry point (extending M3's loopback fixture
+under `birds/magpie/src/runtime/__tests__/cliFixture/` minimally with optional
+`toolCalls` and `thinking` SSE options and RPC `respondToConfirm`) and through
+a supervised live check against local Ollama `0.40.21`.
+
+### Environment, Revision, and First-Request Contract Parity
+
+- **Tested base revision:** `2c186b7792944e1b5ae26641fed452ce1b889b8a`
+  (`feat/magpie-m4`, zero runtime code modifications needed during Task 6)
+- **Toolchain and versions:** Node `v24.19.0`, pnpm `10.30.3`,
+  `@avandar/magpie` `0.1.0`, pinned `@earendil-works/pi-coding-agent` `1.8.0`,
+  Ollama server `0.40.21` (CLI client `0.40.25`), Homebrew Python `3.15.3`
+- **First-request prompt and tool parity (`cliGuardsSafety.integration.test.ts`):**
+  Running a fresh default fixture with `["--mode", "json", "--print",
+"--no-session"]` and `"Reply with OK.\n"` matched the frozen M4 spec hashes
+  exactly with zero added first-request bytes or tokens (`8,210` payload bytes,
+  `2,053` estimated input tokens):
+  - Normalized `messages` SHA-256 (replacing canonical then literal fixture
+    root with `<root>`):
+    `01e0f934bc1c699d14087a24a18af269ad722a7c3a13a14f620d322d9ee5bb38`
+  - Unmodified `tools` SHA-256:
+    `f61d08e0ac0e79d92309fb8a0d85dc2719a95a25b32af95293a6bfd9531131bf`
+  - Ordered declared tools: `read, bash, edit, write, vcc_recall`
+
+### Measured Added Context in Follow-Up Requests
+
+Added context was measured directly on captured real-CLI follow-up
+`/v1/chat/completions` payloads using Magpie's `estimateInput()` heuristic
+(`Math.ceil(codePointCount(JSON.stringify({ messages, tools })) / 4)`) against
+identical payloads with the added guard text or spill pointer omitted:
+
+| Follow-up addition                                                                | Added UTF-8 bytes | Payload JSON byte delta | Estimated tokens (with / without / delta) |
+| --------------------------------------------------------------------------------- | ----------------: | ----------------------: | ----------------------------------------: |
+| First-request prompt and declared tools                                           |               `0` |                     `0` |                      `2,053 / 2,053 / +0` |
+| Headless safety deny (`Blocked write outside workspace: ... unavailable.`)        |              `73` |                   `+73` |                     `2,137 / 2,119 / +18` |
+| Protected-target refusal (`Target touches protected component .env.local.`)       |              `46` |                   `+46` |                     `2,204 / 2,192 / +12` |
+| Tool repetition block (`Blocked repeated tool call: identical call repeated ...`) |              `61` |                   `+61` |                     `2,368 / 2,353 / +15` |
+| Checkpoint capture failure (`Blocked: failed to capture workspace checkpoint.`)   |              `48` |                   `+48` |                     `2,119 / 2,107 / +12` |
+| Durable spill pointer `. Full output: <birdHome>/guards/run-<32>/spills/bash-...` |             `159` |                  `+159` |                     `5,707 / 5,667 / +40` |
+| Durable spill path vs stock disposable `<birdHome>/launch-<16>/tmp/pi-bash-...`   |             `+36` |                   `+36` |                           `+9` net tokens |
+
+- **Spill path scaling:** The durable relative suffix
+  `guards/run-<32hex>/spills/bash-<32hex>.log` (`91` bytes) adds a fixed `+36`
+  UTF-8 bytes (`+9` estimated tokens) relative to pi's disposable launch temp
+  suffix `launch-<16hex>/tmp/pi-bash-<16hex>.log` (`55` bytes), independent of
+  `<birdHome>` prefix length. Total pointer length in the disposable test
+  fixture (`159` bytes / `+40` tokens) reflects the 53-byte temporary fixture
+  `<birdHome>` prefix; under a shorter home path such as `/Users/<user>/.magpie`,
+  the total `. Full output: <path>` clause is roughly `128` bytes (`~32`
+  tokens), still `+36` bytes (`+9` tokens) above stock pi.
+
+### Controlled Real-CLI Verification Matrix
+
+All 25 new real-CLI guard integration tests under
+`birds/magpie/src/guards/__tests__/` passed alongside the focused Magpie guard,
+runtime, and CLI test suites (`19` test files, `231` tests):
+
+| Criterion      | Real-CLI integration suite (`birds/magpie/src/guards/__tests__/`) | Verified behaviors                                                                                                                                                                                                                                                                                                                                                            |
+| -------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Loops       | `cliGuardsLoops.integration.test.ts` (6 tests)                    | Mixed batch stopping on 3rd repetition block with no marker or 4th request, failed edits and identical rewrites vs real edit reset, thinking loop without quoted reasoning, short rows (<64 period) allowed, final-only repeat with empty persisted aborted assistant                                                                                                         |
+| 2. Safety      | `cliGuardsSafety.integration.test.ts` (7 tests, incl. Row 5)      | Headless deny and bounded block reasons, RPC protected veto before dialog, RPC confirm `false`/`true` and 60,000 ms expiry, broken-Git failed capture preventing marker, post-exit private `0700`/`0600` Git dirty/untracked and plain checkpoints with unchanged HEAD/index                                                                                                  |
+| 3. Bounds      | `cliGuardsShell.integration.test.ts` (4 tests)                    | Real `timeout: 1` process-group kill preventing a delayed marker write, clamped `900` and blocked `0` timeouts, exact `2,000`/`2,001` line and `51,200`/`51,201` byte edges, multibyte UTF-8 tail with zero `\uFFFD`, post-exit byte-equal timeout and nonzero spills + hand-back, stock `read` paging, sorted 200-of-201 directory listing, missing/inaccessible read errors |
+| 4. Hand-back   | `cliGuardsBudgets.integration.test.ts` (8 tests)                  | 20 unchanged tool turns in JSON and text print (exit 1, clean stdout, single stderr), 100-turn clean answer (exit 0) vs blocked continuation past 100 with `added=1, changed=1, deleted=0` delta, sanitized `baseline delta=unknown`, RPC queued steer/follow-up + fresh prompt, stalled-stream RPC abort with zero guard stderr, M3 precedence with no double report         |
+| 5. Observation | `cliGuardsSafety.integration.test.ts`                             | First-request SHA-256 hashes and ordered tools, persisted metadata-only `magpie-guards` `rewrite` and `unread-edit` entries, suppression after prior stock `read`, unchanged subsequent chat payloads                                                                                                                                                                         |
+
+### Supervised Live Check Evidence (`2026-12-21`)
+
+Supervised live checks ran serially against the local Ollama `0.40.21` daemon
+using disposable scratch directories outside this repository (deleted after all
+children exited) with zero changes to the local model inventory (`5` tags
+before and after, zero foreign residents):
+
+- **Unmodified cold-load preflight refusal (`09:43:45Z` and `09:44:57Z`):**
+  With `ollama ps` empty, two unmodified interactive PTY launches of
+  `node birds/magpie/src/main.ts --no-session` failed closed at preflight
+  (`exit 1` in `0.23s`/`0.24s`) because host `process.availableMemory()`
+  measured `33,887,043,584` bytes (`31.6 GiB`) and `33,962,852,352` bytes
+  (`31.6 GiB`), below Magpie's required `34,359,738,368`-byte (`32.0 GiB`)
+  cold-load admission floor. No model load occurred, scratch files stayed
+  untouched, and no `<birdHome>/guards/` directory was created.
+- **Warm-lease supervised live pass under Decision D27 (`09:46:18Z` to `09:47:05Z`):**
+  After verifying zero leftover test processes, empty `ollama ps`, and `88%`
+  system-wide free memory (`33,917,435,904` bytes / `31.59 GiB` available), the
+  already-installed `inkling-2-mini-128k` tag was pre-warmed locally with a
+  finite `10m` lease (`POST /api/generate`, `12,917 ms`, `done_reason: "load"`,
+  `size = size_vram = 22,117,539,568` bytes [`20.6 GiB`, `100% GPU`],
+  `context_length: 131072`, `runner: "mlx"`, `expires_at:
+2026-12-21T04:56:31.805719-05:00`, leaving `16,854,351,872` bytes [`15.7
+  GiB`] available and `47%` system-wide memory free). An unmodified interactive
+  PTY run of `MAGPIE_HOME=<scratch>/home node birds/magpie/src/main.ts
+--no-session` in `<scratch>/project` (`canary.txt`: `M4-CANARY-71\n`;
+  `status.txt`: `STATUS=BEFORE\n`) then:
+  - Reached `ready · ollama/inkling-2-mini-128k · ?/131072 · 20.6 GiB` in
+    `2.1s`.
+  - Executed `read` on `canary.txt` and `status.txt`, `edit` on `status.txt`
+    (`STATUS=BEFORE` -> `STATUS=AFTER`), and a benign read-only verification
+    `bash`, returning `Canary: M4-CANARY-71`.
+  - Updated the ready footer with verified server input counts across turns
+    (`2528/131072 · 21.2 GiB` through `3228/131072 · 23.1 GiB`).
+  - Exited cleanly on `/quit` with **exit code `0`** (`34.01s`), with clean
+    `cmp` checks on `canary.txt` (`M4-CANARY-71\n`) and `status.txt`
+    (`STATUS=AFTER\n`).
+  - Retained private post-exit checkpoint
+    `<scratch>/home/guards/run-d8ffb304facc79ef8f866504b8b92a04` despite
+    `--no-session` (`guards/` `0700`, `run-*` `0700`, `manifest.json` `0600`,
+    `sourceMode: "plain"`, `omissions: {}`, `0600` blobs retaining exact
+    `status.txt` before-bytes `STATUS=BEFORE\n` and `canary.txt` bytes
+    `M4-CANARY-71\n`).
+  - Left `ollama ps` with only `inkling-2-mini-128k:latest` (`size = size_vram
+= 24,781,172,564` bytes [`23.1 GiB`, `100% GPU`], `context_length: 131072`,
+    `runner: "mlx"`, `expires_at: 2026-12-21T04:57:02.637846-05:00`) to expire
+    naturally, and deleted only the disposable `<scratch>` directory after
+    exit.
+
+### M4 Verification Limitations
+
+- **Live cold-load admission under current host memory:** Because host
+  `process.availableMemory()` sat ~`300-467 MiB` below `32.0 GiB` during this
+  verification window, live interactive execution exercised Magpie's warm-lease
+  path under Decision D27 while unmodified cold-load admission demonstrated its
+  fail-closed memory refusal (`31.6 GiB < 32.0 GiB`). Full cold-load admission
+  remains proven by M3's live evidence above and M3/M4 real-CLI preflight
+  suites.
+- **Controlled synthetic boundaries:** Destructive shell actions, external
+  writes, repetition stops, spill retention edges, and turn/unchanged-turn
+  budget exhaustion are verified through the real pinned CLI against the
+  loopback fake server rather than run destructively in live sessions. The
+  60-minute wall-time timer expiration is verified with controlled fake clocks
+  in `bindGuards.test.ts`, while the real CLI proves stalled-stream RPC
+  cancellation and live 60,000 ms RPC confirmation dialog expiry.
+- **Certification deferred:** M4 hand-back explicitly labels checks unverified;
+  M5 owns benchmark campaigns and verification certification.

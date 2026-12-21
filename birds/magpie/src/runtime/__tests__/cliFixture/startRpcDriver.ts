@@ -339,6 +339,14 @@ function _buildRpcDriverFacade(state: RpcDriverState): RpcSessionDriver {
     sendCommand: (command) => {
       return _sendRpcCommand({ state, command });
     },
+    respondToConfirm: (id, confirmed) => {
+      const response = {
+        type: "extension_ui_response",
+        id,
+        confirmed,
+      };
+      state.child.stdin?.write(`${JSON.stringify(response)}\n`);
+    },
     ..._createRpcWaitMethods(state),
     getEvents: () => {
       return [...state.events];
