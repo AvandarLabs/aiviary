@@ -102,6 +102,10 @@ function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
       };
     },
     setModel,
+    registerFlag: vi.fn(),
+    getFlag: vi.fn(() => {
+      return undefined;
+    }),
   } as unknown as ExtensionAPI;
   return { pi, handlers };
 }

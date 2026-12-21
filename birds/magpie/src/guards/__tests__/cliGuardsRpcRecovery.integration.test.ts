@@ -165,7 +165,7 @@ async function _runQueuedGuardStopAndFreshPrompt(
   ).toBe(true);
 }
 
-/** Aborts a paused RPC stream and verifies zero guard stderr and recovery. */
+/** Aborts a paused RPC stream and verifies no guard stop and clean recovery. */
 async function _runStalledStreamAbortAndRecover(
   options: Readonly<{
     rpc: RpcSessionDriver;
@@ -174,7 +174,6 @@ async function _runStalledStreamAbortAndRecover(
   }>,
 ): Promise<void> {
   const { rpc } = options;
-  const stderrBefore = rpc.getStderr();
   const cursor = rpc.getEvents().length;
   const promptPromise = rpc.sendCommand({
     id: "p-stalled",
@@ -188,13 +187,27 @@ async function _runStalledStreamAbortAndRecover(
   options.releaseStream();
   await promptPromise;
   await rpc.waitForEvent({ predicate: isAgentSettled, fromIndex: cursor });
-  expect(rpc.getStderr()).toBe(stderrBefore);
+  expect(rpc.getStderr()).not.toContain("Magpie stopped the run:");
+  expect(
+    _countOccurrences(
+      rpc.getStderr(),
+      "Checks unverified: no checks were declared with --magpie-checks.",
+    ),
+  ).toBe(1);
   await sendSettledPrompt({
     rpc,
     id: "p-after-cancel",
     message: "Fresh prompt after cancellation.",
   });
-  expect(rpc.getStderr()).toBe(stderrBefore);
+  expect(rpc.getStderr()).not.toContain("Magpie stopped the run:");
+  expect(
+    _countOccurrences(
+      rpc.getStderr(),
+      "Checks unverified: no checks were declared with --magpie-checks.",
+    ),
+  ).toBe(2);
+  expect(rpc.getStatusHistory().at(-1)).toMatch(/^ready ·/);
+  expect(rpc.isAlive()).toBe(true);
 }
 
 /** Builds the 5-turn RPC script for paused guard stop + fresh recovery turn. */

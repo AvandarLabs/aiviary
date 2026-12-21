@@ -251,28 +251,38 @@ stderr, sets `process.exitCode = 1` for failed `json`/`print` one-shot runs
 without calling `process.exit()` or shutting down blocked `rpc`/`tui` sessions,
 and blocks generation (`input`, `before_agent_start`, `agent_start`,
 `tool_call`, and chat sends) whenever the child is unready, detached, or
-latched. Immediately after `bindSession()`, `extensions/magpieModelLock.ts`
-binds M4's run guards once via `bindGuards()`
-(`birds/magpie/src/guards/bindGuards/bindGuards.ts`), giving each prompt run
-one wall-time timer (60 minutes), turn budget (100 turns, allowing turn 100 to
-finish naturally before stopping ahead of request 101), unchanged tool-turn
-budget (20 consecutive tool-bearing turns without measured workspace progress),
-synchronous tool-call and streamed assistant text/thinking repetition checks,
-pre-execution mutation safety classification and per-operation confirmation,
-shared lazily memoized working-file checkpoints under
-`<birdHome>/guards/run-<id>/`, bash timeout clamping and validated spill
-retention, log-only edit habit observations, and one sanitized settlement
-hand-back diagnostic while preserving M3's first refusal, permanent latch,
-footer, and user cancellation semantics. Its explicit extension order is core
-branding, `extensions/magpieModelLock.ts`, `vendor/read-dir-redirect.ts`, and
-the resolved `@sting8k/pi-vcc` 0.13.1 entry (the standalone
+latched. Immediately after `bindSession()`, `extensions/magpieModelLock.ts` registers
+the `--magpie-checks` string extension flag (`pi.registerFlag("magpie-checks",
+{ type: "string", description: "JSON array of local checks" })`, with no
+default), pins the first session-start `parseChecks(pi.getFlag("magpie-checks"))`
+selection and canonical launch `process.cwd()` across replacements in the child
+process keyed to the single `SessionOwner` (never rebasing on a resumed
+session's cwd), and binds M4's run guards plus M5's evidence gate once via
+`bindGuards()` (`birds/magpie/src/guards/bindGuards/bindGuards.ts`). That gives
+each prompt run one wall-time timer (60 minutes), turn budget (100 turns,
+allowing turn 100 to finish naturally before stopping ahead of request 101),
+unchanged tool-turn budget (20 consecutive tool-bearing turns without measured
+workspace progress), synchronous tool-call and streamed assistant text/thinking
+repetition checks, pre-execution mutation safety classification and
+per-operation confirmation, shared lazily memoized working-file checkpoints
+under `<birdHome>/guards/run-<id>/`, bash timeout clamping and validated spill
+retention, log-only edit habit observations, an awaited red-or-green baseline
+pass before the first provider request, a private append-only `ledger.jsonl`
+beside `manifest.json`, serial completion verification with at most two bounded
+4 KiB repair continuations at `agent_before_settle`, a fresh final tree scan
+and validated terminal `end` record before reporting once at `agent_settled`,
+and sanitized stderr/UI verdicts while preserving M3's first refusal, permanent
+latch, footer, and user cancellation semantics. Its explicit extension order is
+core branding, `extensions/magpieModelLock.ts`, `vendor/read-dir-redirect.ts`,
+and the resolved `@sting8k/pi-vcc` 0.13.1 entry (the standalone
 `vendor/repetition-loop-abort.ts` registration was removed; M4's repetition
 detector reuses only its pure text helpers from
 `alisorcorp/pi-small-model-addons` commit
 `e251d0bb5b650b30b395b61cd8de901533b3944a` without registering its handlers).
 See [`docs/magpie-runtime.md`](magpie-runtime.md) for the complete M3
-single-model runtime contract, M4 guard binding and budgets, internal module
-boundaries, and supervised live verification evidence on Ollama `0.40.21`.
+single-model runtime contract, M4 guard binding and budgets, M5 evidence gate
+and ledger contract, internal module boundaries, and supervised live
+verification evidence on Ollama `0.40.21`.
 
 ### Ordinary opt-in vs frozen baseline vs evaluation-only paths
 

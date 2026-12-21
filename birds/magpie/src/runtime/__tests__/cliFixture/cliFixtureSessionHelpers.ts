@@ -64,6 +64,14 @@ export async function readPersistedSessionRecords(
   });
 }
 
+/** Reads and parses every JSONL row from `runDirectory/ledger.jsonl`. */
+export async function readLedgerRows(
+  runDirectory: string,
+): Promise<Array<Record<string, unknown>>> {
+  const content = await readFile(join(runDirectory, "ledger.jsonl"), "utf8");
+  return parseJsonLines(content);
+}
+
 /** Writes the `/probe-reload` extension into `root` and returns its path. */
 export async function writeReloadProbeExtension(root: string): Promise<string> {
   const reloadExtPath = join(root, "reload-ext.mjs");

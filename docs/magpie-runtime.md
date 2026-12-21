@@ -1818,14 +1818,52 @@ before capturing the final response; they are not final-response evidence.
 The earlier cold refusals and controlled-boundary limitations above remain
 historical results. M5 owns certification and benchmark campaigns.
 
-## M5 Evidence Declarations, Tree Identity, Ledger, Check Runner, Completion Gate, and Guard Binding (Internal)
+## M5 Evidence Gate, Caller Contract, and Private Ledger
 
-The M5 declaration parser, read-only checkpoint tree identity, private evidence
-ledger, serial check runner, completion/repair helpers, and optional
-`bindGuards()` evidence hooks below remain internal until Task 6 registers the
-public `--magpie-checks` flag and wires `readChecks` in
-`birds/magpie/extensions/magpieModelLock.ts`. Until Task 6 lands, normal CLI
-launches do not pass `readChecks` and preserve M4 behavior unchanged.
+Magpie certifies completion only when it ran every caller-declared local check
+successfully against the same current working files and persisted and validated
+the evidence in `<birdHome>/guards/run-<id>/ledger.jsonl`. A model's answer, a
+tool call it made, a passing baseline, or an earlier run's history cannot
+establish success. M5 excludes benchmark campaigns (historical M4 verification
+notes above remain unchanged as historical records).
+
+### Public `--magpie-checks` Caller Contract and Pinning (`birds/magpie/extensions/magpieModelLock.ts`)
+
+```sh
+magpie --magpie-checks='[{"id":"unit","command":"pnpm test"},{"id":"types","command":"pnpm type-check"}]' -p 'Fix the parser'
+```
+
+- **Extension flag registration and pi argument semantics:** Between
+  `bindSession()` and `bindGuards()`, `extensions/magpieModelLock.ts` registers
+  `pi.registerFlag("magpie-checks", { type: "string", description: "JSON array of local checks" })`
+  with no default and reads `pi.getFlag("magpie-checks")` at `session_start`.
+  Magpie adds no custom argv parser, check file discovery, default check list,
+  or model/session override: pi 1.8.0's standard flag handling applies
+  unchanged (repeated `--magpie-checks` keeps the last value; arguments after
+  `--` remain literal prompt text; `--help`, `--pi-help`, `--version`, and
+  locked `--model`/`--models`/`--provider` precedence remain unchanged and
+  network-free).
+- **Child-process launch pinning:** On the first session start, Magpie pins
+  both the parsed `Selection` and canonical `realpath(process.cwd())` in a
+  `WeakMap` keyed to the child process's single `SessionOwner`
+  (`Symbol.for("avandar.magpie.checksLaunchPin.v1")`). Replacements
+  (`/reload`, `/new`, `/resume`, `/fork`, `switch_session`) inherit that pinned
+  selection and launch directory and never rebase onto a resumed session's
+  `cwd`; attempting to run declared checks after switching to another working
+  directory fails closed before work with zero chat requests.
+- **Outcome, warning, and exit semantics:** Stdout stays protocol-clean (plain
+  print answer or valid JSONL/RPC) and assistant messages are preserved;
+  streamed model claims are provisional until final settlement. Verdicts are
+  reported once to stderr through core `Output` and available TUI/RPC UI
+  notifications (suppressed when M3's first refusal, M3's one-shot terminal
+  output-length truncation diagnostic, or M4's single `"checks unverified"`
+  stop hand-back already owns reporting):
+
+| Outcome    | Stderr and UI verdict                                                                                           | Print and JSON exit behavior                                                                            |
+| ---------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Verified   | `Output.success` with passing count, attempts, verified final tree digest, and escaped ledger path              | Preserves ordinary exit status (`0` on clean run)                                                       |
+| Failed     | `Output.error` with safe failing IDs, exits, reason, attempts, repairs, tree, ledger, and fix                   | Marks `process.exitCode = 1` after exhausting permitted repairs                                         |
+| Unverified | `Output.warning` when `--magpie-checks` is omitted; `Output.error` for requested invalid/incomplete/stale gates | Omission preserves ordinary exit behavior; explicit empty, invalid, incomplete, or stale gates exit `1` |
 
 ### Check Declaration Parsing (`birds/magpie/src/guards/evidence/declarations.ts`)
 
@@ -1884,12 +1922,15 @@ frozen `omissions`, and `scan(declarationDigest)`:
 - **Coverage, exclusions, and fail-closed rejections:** Reuses M4 checkpoint
   exclusions, streaming reads, race checks, and bounds (`10,000` files,
   `100 MiB`). Coverage is limited to eligible regular working files under
-  canonical `cwd`: ignored untracked files outside retained paths, protected
-  paths, `node_modules`, symlinks, hard links, special files, nested
-  repositories, Git index, and refs remain outside it. Any invalid declaration
-  digest, incomparable retained path (such as a newly hard-linked or symlinked
-  retained file), cwd or Git root swap, Git error, partial read, race, or file,
-  byte, or retained-union overflow rejects `tree.scan()`.
+  canonical `cwd`: ignored untracked paths outside retained paths, protected
+  paths (`.git`, `.ssh`, `.gnupg`, `.aws`, `.env`, `.env.*`, `birdHome`, Git
+  admin/common roots), dependencies (`node_modules`), symbolic links, hard
+  links, special files, nested repositories, Git index, and refs are excluded.
+  There is no filesystem lock or guarantee against a transient external change
+  and revert between scans. Any invalid declaration digest, incomparable
+  retained path (such as a newly hard-linked or symlinked retained file), cwd
+  or Git root swap, Git error, partial read, race, or file, byte, or
+  retained-union overflow rejects `tree.scan()`.
 
 ### Private Evidence Ledger and Validation (`birds/magpie/src/guards/evidence/{records,ledger}.ts`)
 
@@ -2026,10 +2067,8 @@ output and spill helpers (`checkOutput.ts`, `checkResultHelpers.ts`):
 
 ### Completion Boundary and Bounded Repair Feedback (`birds/magpie/src/guards/evidence/{completion,feedback}.ts`)
 
-`onBeforeSettle(options)` and `buildFeedback(failures)` are internal M5 helpers
-(not yet bound into `bindGuards` or exposed via `--magpie-checks` until Tasks 5
-and 6) that govern completion rechecking and bounded repair continuation within
-the existing M4 run:
+`onBeforeSettle(options)` and `buildFeedback(failures)` govern completion
+rechecking and bounded repair continuation within the existing M4 run:
 
 - **Boundary eligibility and mid-pass queue deferral:** `createCompletionState`
   tracks `baselineComplete`, `lastAssistantStopReason`, `attempts`, `repairs`,
@@ -2079,11 +2118,10 @@ the existing M4 run:
 
 ### Run-Owned Evidence Gate Binding and Settlement (`birds/magpie/src/guards/bindGuards/{evidenceHooks,evidenceSettleHelpers,reportChecks}.ts`)
 
-`bindGuards()` activates M5 gate hooks only when the optional `readChecks`
-callback (`() => Promise<{ selection: Selection; launchCwd: string }>`) is
-supplied (wired unconditionally in production once Task 6 exposes
-`--magpie-checks` in `magpieModelLock.ts`; a reader returning `omitted` still
-enables explicit omitted-check warnings):
+`bindGuards()` activates M5 gate hooks whenever `readChecks`
+(`() => Promise<{ selection: Selection; launchCwd: string }>`) is supplied,
+which `extensions/magpieModelLock.ts` always provides in production (a reader
+returning `omitted` still enables explicit omitted-check warnings):
 
 - **Hook ordering and single baseline per run:**
   1. `session_start`: awaits `readChecks` once per controller binding,
@@ -2161,3 +2199,97 @@ enables explicit omitted-check warnings):
   invalid, incomplete, or stale `print`/`json` runs, preserving ordinary exit
   status for omitted and verified runs and keeping RPC/TUI ready for a fresh
   prompt.
+
+### M5 Real-CLI Verification, Measured Costs, and Supervised Live Evidence
+
+Task 6 verified the public `--magpie-checks` contract through the real pinned
+`birds/magpie/src/main.ts` CLI
+(`birds/magpie/src/guards/__tests__/cliEvidence.integration.test.ts`,
+parameterized `cliGuardsSafety.integration.test.ts`, and updated
+`cliGuardsRpcRecovery.integration.test.ts`) and through one supervised live
+canary against local Ollama `0.40.21`.
+
+- **Tested base revision and toolchain:** Base HEAD
+  `bd7610c727e860c853ff1b2340f40def8e83a476` on `feat/magpie-m5`; Node
+  `v24.19.0`, pnpm `10.30.3`, `@avandar/magpie` `0.1.0`, pinned
+  `@earendil-works/pi-coding-agent` `1.8.0`, Ollama server `0.40.21` (CLI
+  client `0.40.25`), Homebrew Python `3.15.3`.
+- **First-request parity (`cliGuardsSafety.integration.test.ts`):** Running
+  `["--mode", "json", "--print", "--no-session"]` with `"Reply with OK.\n"`
+  both without checks and with a passing check
+  (`[{"id":"seed","command":"test -s seed.txt"}]`) produced identical
+  normalized `messages` SHA-256
+  (`01e0f934bc1c699d14087a24a18af269ad722a7c3a13a14f620d322d9ee5bb38`),
+  identical `tools` SHA-256
+  (`f61d08e0ac0e79d92309fb8a0d85dc2719a95a25b32af95293a6bfd9531131bf`), ordered
+  tools `read, bash, edit, write, vcc_recall`, and identical normalized
+  `{ messages, tools }` size (`8,082` bytes, `2,021` estimated tokens) with
+  **zero** initial byte or token delta.
+- **Measured repair feedback overhead (`cliGuardsSafety.integration.test.ts`):**
+  Measured directly on captured request-2 `/v1/chat/completions` bodies against
+  the same payload with only the appended `magpie-checks` `user` repair message
+  removed:
+
+| Follow-up repair feedback case                 | Added UTF-8 message bytes | Serialized payload JSON delta | `estimateChatPayloadTokens` (with / without / delta) |
+| ---------------------------------------------- | ------------------------: | ----------------------------: | ---------------------------------------------------: |
+| First-request prompt and tools (with check)    |                       `0` |                           `0` |                                 `2,021 / 2,021 / +0` |
+| Silent failure (`status`, exit `1`)            |                     `158` |                        `+214` |                                `2,119 / 2,065 / +54` |
+| Short output (`unit`, exit `1`, 1 stderr line) |                     `177` |                        `+234` |                                `2,124 / 2,065 / +59` |
+| Clipped output (`noisy`, exit `2`, 300 lines)  |                   `4,096` |                      `+4,331` |                             `3,148 / 2,065 / +1,083` |
+
+- **Real-CLI integration suite (`cliEvidence.integration.test.ts`, 16 tests):**
+  Proves red baseline flushed before first chat -> false claim -> edit -> green
+  repair (`3` chat requests, exits `[1, 0, 1, 0, 0, 0]`, `1` verified `end`,
+  exit `0`, exact edited bytes, private `0700`/`0600` retention under
+  `--no-session`, zero baseline or commands on first wire), persistent red
+  exhaustion with noisy multi-thousand-line ANSI/bidi output (`4` retained
+  byte-equal `0600` spills, `1` baseline, `3` completion attempts, `2` bounded
+  escaped repair messages, unchanged prior entries, zero 4th chat, exit `1`),
+  empty/malformed/placeholder rejections with zero chat and safe fix copy,
+  omitted-check warning with ordinary exit and clean print/JSON stdout, pi
+  last-value and `--` semantics plus unchanged `--help`/`--pi-help`/`--model`
+  precedence, lost `ledger.jsonl` during chat, zero-exit mutating check,
+  unrecovered `length` stop, M3 refusal and M4 stop precedence, controlled RPC
+  check cancellation killing its process group without delayed writes followed
+  by a fresh prompt and distinct verified ledger, RPC session replacement cwd
+  refusal with pinned launch cwd, and non-destructive headless/RPC M4 consent.
+- **Supervised D27 live canary (`2026-12-21`, `20:43:15Z` to `20:44:32Z`):**
+  Ran against local Ollama `0.40.21` (`5` installed tags unchanged, zero
+  foreign residents) in a disposable scratch plain `cwd` and `MAGPIE_HOME`
+  (deleted after all children exited):
+  - **Unmodified cold-load refusal (`20:43:32Z`):** With `GET /api/ps` empty,
+    the unmodified one-shot canary exited `1` in `268` ms at observed
+    `34,334,097,408` bytes (`31.98 GiB`) available vs required
+    `34,359,738,368` bytes (`32.0 GiB`). Stdout stayed empty, scratch files
+    remained untouched (`BEFORE\n`, `M5-CANARY\n`), `<birdHome>/guards/` was
+    not created, and `GET /api/ps` stayed empty.
+  - **Supervised finite `10m` pre-warm under D27 (`20:43:43Z` to `20:43:56Z`):**
+    After confirming empty residency and `87%` system-wide free memory
+    (`34,235,400,192` bytes available), one `POST /api/generate`
+    (`keep_alive: "10m"`) loaded `inkling-2-mini-128k:latest` in `12,670` ms
+    (`done_reason: "load"`, sole resident at `22,157,907,184` bytes, `100% GPU`,
+    `context_length: 131072`, `runner: "mlx"`, `46%` free memory remaining).
+  - **Unmodified warm-lease canary (`20:44:11Z` to `20:44:32Z`):** The exact
+    one-shot command with `--no-session --magpie-checks='[{"id":"status","command":"grep -qx AFTER status.txt"}]'`
+    exited `0` in `20,466` ms, returned `M5-CANARY` on stdout, and printed
+    `Verified 1 declared check (attempts=1, tree=2283baed90636cb9c7cd1ca0eb78337baab351bb567f04236349d795e02eae2c, ...)`
+    on stderr. Post-exit inspection confirmed `0700`/`0600` private retention
+    under `run-3e0e13ba166fc97263646765d4db4563`, original checkpoint blobs
+    (`BEFORE\n`, `M5-CANARY\n`), ledger baseline exit `1` (stable digest
+    `5f8da3f3...`), completion exit `0` (stable changed digest `2283baed...`),
+    matching `verified` `end` (`finalAttempt: 1`, `repairs: 0`,
+    `finalDigest: 2283baed...`), and sole final residency (`23,966,643,604`
+    bytes, `100% GPU`, `context_length: 131072`, `mlx`, finite lease left to
+    expire naturally). Independent `cmp` confirmed `canary.txt` matched
+    `M5-CANARY\n` byte-for-byte while observing that the model wrote 5-byte
+    `AFTER` without a trailing newline in `status.txt` (failing strict `cmp`
+    against 6-byte `AFTER\n` at byte 6 while genuinely satisfying BSD
+    `grep -qx AFTER status.txt`, illustrating caller ownership of check
+    strictness).
+- **M5 scope and limitations:** M5 covers the evidence gate and durable private
+  ledger only and **excludes benchmark campaigns**. Dangerous commands, repair
+  exhaustion, consent dialogs, RPC cancellation, ledger loss, mutating checks,
+  and cwd drift are verified in controlled real-CLI fixtures rather than run
+  destructively live; the live canary proves the ordinary 0-repair edit path on
+  a warm lease. Full cold-load admission remains evidenced by M3 live checks
+  and controlled CLI preflight suites.

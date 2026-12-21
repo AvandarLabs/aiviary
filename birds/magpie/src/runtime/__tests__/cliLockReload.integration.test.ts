@@ -88,6 +88,10 @@ function _createFakePiForImport(): {
     setModel: vi.fn(async () => {
       return true;
     }),
+    registerFlag: vi.fn(),
+    getFlag: vi.fn(() => {
+      return undefined;
+    }),
   } as unknown as ExtensionAPI;
   return { pi, handlers };
 }

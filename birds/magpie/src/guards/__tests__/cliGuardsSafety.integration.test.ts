@@ -7,6 +7,7 @@ import type {
   RpcSessionDriver,
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import { parseJsonLines } from "../../runtime/__tests__/cliFixture/cliFixtureSessionHelpers.ts";
+import { estimateChatPayloadTokens } from "../../runtime/__tests__/cliFixture/cliFixtureSseHelpers.ts";
 import {
   isAgentSettled,
   sendSettledPrompt,
@@ -41,6 +42,10 @@ const _EXPECTED_TOOL_ORDER = [
   "write",
   "vcc_recall",
 ] as const;
+
+const _EXPECTED_NORMALIZED_PAYLOAD_BYTES = 8_082;
+const _EXPECTED_NORMALIZED_PAYLOAD_TOKENS = 2_021;
+const _MAX_REPAIR_FEEDBACK_BYTES = 4_096;
 
 const fixtures: CliFixture[] = [];
 
@@ -198,39 +203,192 @@ async function _runRpcExpiredConfirm(rpc: RpcSessionDriver): Promise<void> {
   ).toMatchObject({ isError: true });
 }
 
+/** Extracts UTF-8 text from an OpenAI chat message (`string` or blocks). */
+function _readOpenAiMessageText(
+  message: Readonly<Record<string, unknown>> | undefined,
+): string {
+  const content = message?.["content"];
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content
+    .flatMap((block) => {
+      return isRecord(block) &&
+        block["type"] === "text" &&
+        typeof block["text"] === "string"
+        ? [block["text"]]
+        : [];
+    })
+    .join("");
+}
+
+/** Measures UTF-8, payload JSON, and token deltas of one repair message. */
+function _measureRepairMessageOverhead(body: unknown): {
+  repairContent: string;
+  addedMessageBytes: number;
+  serializedPayloadDelta: number;
+  addedEstimatedTokens: number;
+} {
+  const bodyRecord = isRecord(body) ? body : {};
+  const rawMessages = bodyRecord["messages"];
+  const messages = Array.isArray(rawMessages)
+    ? rawMessages.filter(isRecord)
+    : [];
+  const repairContent = _readOpenAiMessageText(messages.at(-1));
+  const withoutRepairBody = {
+    ...bodyRecord,
+    messages: messages.slice(0, -1),
+  };
+  return {
+    repairContent,
+    addedMessageBytes: Buffer.byteLength(repairContent, "utf8"),
+    serializedPayloadDelta:
+      Buffer.byteLength(JSON.stringify(bodyRecord), "utf8") -
+      Buffer.byteLength(JSON.stringify(withoutRepairBody), "utf8"),
+    addedEstimatedTokens:
+      estimateChatPayloadTokens(bodyRecord) -
+      estimateChatPayloadTokens(withoutRepairBody),
+  };
+}
+
+/** Runs a 1-repair failing-check scenario and measures request-2 overhead. */
+async function _runMeasuredRepairScenario(
+  options: Readonly<{ checkId: string; command: string }>,
+): Promise<ReturnType<typeof _measureRepairMessageOverhead>> {
+  const fixture = await createTrackedFixture({ tracked: fixtures });
+  await writeFile(join(fixture.project, "status.txt"), "BEFORE\n", "utf8");
+  const checks = JSON.stringify([
+    { id: options.checkId, command: options.command },
+  ]);
+  const result = await fixture.runCli({
+    args: [
+      "--mode",
+      "json",
+      "--print",
+      "--no-session",
+      `--magpie-checks=${checks}`,
+    ],
+    input: "Fix the failing check.\n",
+    timeoutMs: 30_000,
+    handlers: {
+      chat: createScriptedChatHandler([
+        createTextReplyStep("CLAIM_1"),
+        createTextReplyStep("CLAIM_2"),
+        createTextReplyStep("CLAIM_3"),
+      ]),
+    },
+  });
+  expect(result.timedOut).toBe(false);
+  expect(result.code).toBe(1);
+  expect(result.chatRequests).toHaveLength(3);
+  return _measureRepairMessageOverhead(result.chatRequests[1]?.body);
+}
+
+/** Asserts exact normalized prompt/tools hashes, order, and zero overhead. */
+async function _assertFirstRequestParity(
+  options: Readonly<{ fixtureRoot: string; body: unknown }>,
+): Promise<void> {
+  const requestBody = isRecord(options.body) ? options.body : {};
+  const normalizedMessages = await _normalizeMessagesWithRoot({
+    fixtureRoot: options.fixtureRoot,
+    messages: requestBody["messages"],
+  });
+  expect(_sha256Utf8(normalizedMessages)).toBe(_EXPECTED_MESSAGES_SHA256);
+
+  const serializedTools = JSON.stringify(requestBody["tools"]);
+  expect(_sha256Utf8(serializedTools)).toBe(_EXPECTED_TOOLS_SHA256);
+
+  const parsedMessages: unknown = JSON.parse(normalizedMessages);
+  const normalizedPayload = JSON.stringify({
+    messages: parsedMessages,
+    tools: requestBody["tools"],
+  });
+  expect(Buffer.byteLength(normalizedPayload, "utf8")).toBe(
+    _EXPECTED_NORMALIZED_PAYLOAD_BYTES,
+  );
+  expect(
+    estimateChatPayloadTokens({
+      messages: parsedMessages,
+      tools: requestBody["tools"],
+    }),
+  ).toBe(_EXPECTED_NORMALIZED_PAYLOAD_TOKENS);
+
+  const rawTools = requestBody["tools"];
+  const tools = Array.isArray(rawTools) ? rawTools.filter(isRecord) : [];
+  expect(
+    tools.map((entry) => {
+      const fn = entry["function"];
+      return isRecord(fn) ? fn["name"] : undefined;
+    }),
+  ).toEqual([..._EXPECTED_TOOL_ORDER]);
+}
+
 describe("Magpie real-CLI safety and consent guards", () => {
-  it("preserves the exact first-request prompt and declared tool contract hashes", async () => {
-    const fixture = await createTrackedFixture({ tracked: fixtures });
-    const result = await fixture.runCli({
-      args: ["--mode", "json", "--print", "--no-session"],
-      input: "Reply with OK.\n",
+  it.each([
+    { label: "without declared checks", withPassingCheck: false },
+    { label: "with a passing declared check", withPassingCheck: true },
+  ])(
+    "preserves the exact first-request prompt, tool hashes, and zero initial overhead $label",
+    async ({ withPassingCheck }) => {
+      const fixture = await createTrackedFixture({ tracked: fixtures });
+      const extraArgs: string[] = [];
+      if (withPassingCheck) {
+        await writeFile(join(fixture.project, "seed.txt"), "ok\n", "utf8");
+        extraArgs.push(
+          `--magpie-checks=${JSON.stringify([{ id: "seed", command: "test -s seed.txt" }])}`,
+        );
+      }
+      const result = await fixture.runCli({
+        args: ["--mode", "json", "--print", "--no-session", ...extraArgs],
+        input: "Reply with OK.\n",
+      });
+
+      expect(result.timedOut).toBe(false);
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.chatRequests).toHaveLength(1);
+      await _assertFirstRequestParity({
+        fixtureRoot: fixture.root,
+        body: result.chatRequests[0]?.body,
+      });
+    },
+    30_000,
+  );
+
+  it("measures bounded repair feedback message bytes, payload delta, and token delta for unclipped and clipped failures", async () => {
+    const silent = await _runMeasuredRepairScenario({
+      checkId: "status",
+      command: "grep -qx AFTER status.txt",
     });
+    expect(silent.repairContent).toContain("status (exit 1): (no output)");
+    expect(silent.addedMessageBytes).toBe(158);
+    expect(silent.serializedPayloadDelta).toBe(214);
+    expect(silent.addedEstimatedTokens).toBe(54);
 
-    expect(result.timedOut).toBe(false);
-    expect(result.code, result.stderr).toBe(0);
-    expect(result.chatRequests).toHaveLength(1);
-
-    const requestBody = isRecord(result.chatRequests[0]?.body)
-      ? result.chatRequests[0].body
-      : {};
-    const normalizedMessages = await _normalizeMessagesWithRoot({
-      fixtureRoot: fixture.root,
-      messages: requestBody["messages"],
+    const shortOutput = await _runMeasuredRepairScenario({
+      checkId: "unit",
+      command:
+        "node -e \"process.stderr.write('AssertionError: expected AFTER\\n'); process.exit(1);\"",
     });
-    expect(_sha256Utf8(normalizedMessages)).toBe(_EXPECTED_MESSAGES_SHA256);
+    expect(shortOutput.repairContent).toContain(
+      "unit (exit 1): AssertionError: expected AFTER\\n",
+    );
+    expect(shortOutput.addedMessageBytes).toBe(177);
+    expect(shortOutput.serializedPayloadDelta).toBe(234);
+    expect(shortOutput.addedEstimatedTokens).toBe(59);
 
-    const serializedTools = JSON.stringify(requestBody["tools"]);
-    expect(_sha256Utf8(serializedTools)).toBe(_EXPECTED_TOOLS_SHA256);
-
-    const rawTools = requestBody["tools"];
-    const tools = Array.isArray(rawTools) ? rawTools.filter(isRecord) : [];
-    expect(
-      tools.map((entry) => {
-        const fn = entry["function"];
-        return isRecord(fn) ? fn["name"] : undefined;
-      }),
-    ).toEqual([..._EXPECTED_TOOL_ORDER]);
-  }, 30_000);
+    const clipped = await _runMeasuredRepairScenario({
+      checkId: "noisy",
+      command:
+        "node -e 'process.stdout.write(\"FAIL_LINE_0123456789\\n\".repeat(300)); process.exit(2);'",
+    });
+    expect(clipped.repairContent).toContain("noisy (exit 2): [truncated]");
+    expect(clipped.addedMessageBytes).toBe(_MAX_REPAIR_FEEDBACK_BYTES);
+    expect(clipped.serializedPayloadDelta).toBe(4_331);
+    expect(clipped.addedEstimatedTokens).toBe(1_083);
+  }, 60_000);
 
   it("denies confirm-required and protected mutations in headless mode with bounded block reasons", async () => {
     const fixture = await createTrackedFixture({ tracked: fixtures });
