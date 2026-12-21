@@ -36,6 +36,10 @@ import {
 } from "./checkpointTestHelpers.ts";
 import type { CheckpointTempFixture } from "./checkpointTestHelpers.ts";
 import { enumerate, enumerateDetailed } from "./enumerate.ts";
+import {
+  createOmissionTracker,
+  validateGitListingStderr,
+} from "./enumerateHelpers.ts";
 import { inspectRegularFileAndHash } from "./fileCaptureHelpers.ts";
 import {
   createPrivateRunStorage,
@@ -839,6 +843,111 @@ describe("capture, storage privacy, and Git non-mutation", () => {
     const embeddedListed = await enumerate(embeddedWorkspace);
     expect(embeddedListed.paths).toEqual(["README.md", "keep.txt"]);
     expect(embeddedListed.omissions["protected"]).toBeGreaterThanOrEqual(1);
+  });
+
+  it("fails closed when .git/info/exclude or .git/info is unreadable at repo root", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const gitInfoPath = join(fixture.cwd, ".git", "info");
+    const excludePath = join(gitInfoPath, "exclude");
+    await writeFile(excludePath, "secret-ignored.txt\n", "utf8");
+    await writeFile(
+      join(fixture.cwd, "secret-ignored.txt"),
+      "must stay ignored\n",
+      "utf8",
+    );
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const beforeListed = await enumerate(workspace);
+    expect(beforeListed.paths).toEqual(["README.md"]);
+    expect(beforeListed.omissions).toEqual({});
+
+    const checkpoint = await capture(workspace);
+    const runsBefore = await readdir(join(fixture.birdHome, "guards"));
+
+    const originalExcludeMode = (await lstat(excludePath)).mode & 0o777;
+    await chmod(excludePath, 0o000);
+    chmodTargets.push({ targetPath: excludePath, mode: originalExcludeMode });
+
+    await expect(enumerate(workspace)).rejects.toThrow(
+      /unreadable|metadata|warning|git/i,
+    );
+    await expect(capture(workspace)).rejects.toThrow(
+      /unreadable|metadata|warning|git/i,
+    );
+    expect(await readdir(join(fixture.birdHome, "guards"))).toEqual(runsBefore);
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.delta()).toBe("unknown");
+
+    await chmod(excludePath, originalExcludeMode);
+    const originalInfoMode = (await lstat(gitInfoPath)).mode & 0o777;
+    await chmod(gitInfoPath, 0o000);
+    chmodTargets.push({ targetPath: gitInfoPath, mode: originalInfoMode });
+
+    await expect(enumerate(workspace)).rejects.toThrow(
+      /unreadable|metadata|warning|git/i,
+    );
+    await expect(capture(workspace)).rejects.toThrow(
+      /unreadable|metadata|warning|git/i,
+    );
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.delta()).toBe("unknown");
+    await chmod(gitInfoPath, originalInfoMode);
+  });
+
+  it("rejects active Git metadata stderr warnings for custom gitDir and case variants before exclusions", async () => {
+    const fixture = await _makeFixture();
+    const customGitDir = join(fixture.cwd, "custom-git-meta");
+    await runCheckpointGit(fixture.cwd, [
+      "init",
+      "--initial-branch=main",
+      `--separate-git-dir=${customGitDir}`,
+    ]);
+    await writeFile(join(fixture.cwd, "README.md"), "initial\n", "utf8");
+    await runCheckpointGit(fixture.cwd, ["add", "README.md"]);
+    await runCheckpointGit(fixture.cwd, ["commit", "-m", "separate git dir"]);
+
+    const customExcludePath = join(customGitDir, "info", "exclude");
+    const originalMode = (await lstat(customExcludePath)).mode & 0o777;
+    await chmod(customExcludePath, 0o000);
+    chmodTargets.push({ targetPath: customExcludePath, mode: originalMode });
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const customTracker = createOmissionTracker();
+    await expect(
+      validateGitListingStderr({
+        workspace,
+        stderrText:
+          "warning: unable to access 'custom-git-meta/info/exclude': Permission denied\n",
+        omissionTracker: customTracker,
+      }),
+    ).rejects.toThrow(/unreadable|metadata|warning|git/i);
+    await expect(
+      validateGitListingStderr({
+        workspace,
+        stderrText:
+          "warning: could not open directory 'custom-git-meta/': Permission denied\n",
+        omissionTracker: customTracker,
+      }),
+    ).rejects.toThrow(/unreadable|metadata|warning|git/i);
+    if (workspace.isCaseInsensitive) {
+      await expect(
+        validateGitListingStderr({
+          workspace,
+          stderrText:
+            "warning: unable to access '.GIT/info/exclude': Permission denied\n",
+          omissionTracker: customTracker,
+        }),
+      ).rejects.toThrow(/unreadable|metadata|warning|git/i);
+    }
+    expect(customTracker.toRecord()).toEqual({});
+    await chmod(customExcludePath, originalMode);
   });
 });
 

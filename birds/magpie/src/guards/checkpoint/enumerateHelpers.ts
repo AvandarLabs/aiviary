@@ -328,25 +328,32 @@ export function findLexicalExclusion(
   return undefined;
 }
 
+/** Checks whether an entry lies inside the configured bird home directory. */
+function _isBirdHomePathOrIdentity(
+  options: Readonly<ProtectedWorkspaceCheckOptions>,
+): boolean {
+  const { workspace, absolutePath, identity } = options;
+  return (
+    isPathWithin({
+      parent: workspace.birdHome,
+      child: absolutePath,
+      isCaseInsensitive: workspace.isCaseInsensitive,
+    }) || areIdentitiesEqual(identity, workspace.birdHomeIdentity)
+  );
+}
+
 /** Checks whether an entry lies inside bird home or Git metadata roots. */
 export function isProtectedWorkspacePathOrIdentity(
   options: Readonly<ProtectedWorkspaceCheckOptions>,
 ): boolean {
   const { workspace, absolutePath, identity } = options;
-  const isCaseInsensitive = workspace.isCaseInsensitive;
-  if (
-    isPathWithin({
-      parent: workspace.birdHome,
-      child: absolutePath,
-      isCaseInsensitive,
-    }) ||
-    areIdentitiesEqual(identity, workspace.birdHomeIdentity)
-  ) {
+  if (_isBirdHomePathOrIdentity(options)) {
     return true;
   }
   if (workspace.git.status !== "repo") {
     return false;
   }
+  const isCaseInsensitive = workspace.isCaseInsensitive;
   const insideGitPaths =
     isPathWithin({
       parent: workspace.git.gitDir,
@@ -485,8 +492,57 @@ function _toWorkspaceRelativeSegments(
   return topLevelSegments.slice(cwdPrefixSegments.length);
 }
 
-/** Checks whether an unreadable warned path resolves to a protected entry. */
-async function _isProtectedUnreadableWarningPath(
+/** Extracts validated top-level path segments from one Git warning line. */
+function _parseGitAccessWarningSegments(warningLine: string): string[] {
+  const match = _GIT_ACCESS_WARNING_PATTERN.exec(warningLine);
+  const rawWarningPath = match?.[1];
+  if (rawWarningPath === undefined) {
+    throw new Error("Git enumeration emitted an unexpected stderr warning.");
+  }
+  const trimmedPath = rawWarningPath.endsWith("/")
+    ? rawWarningPath.slice(0, -1)
+    : rawWarningPath;
+  return validateRelativePathSegments(trimmedPath);
+}
+
+/** Checks whether a warned Git top-level path targets active Git metadata. */
+function _isActiveGitMetadataWarningPath(
+  workspace: Readonly<Workspace>,
+  topLevelSegments: readonly string[],
+): boolean {
+  if (workspace.git.status !== "repo") {
+    return false;
+  }
+  const firstSegment = topLevelSegments[0];
+  if (
+    firstSegment !== undefined &&
+    buildPathComparisonKey(firstSegment, workspace.isCaseInsensitive) === ".git"
+  ) {
+    return true;
+  }
+  const topLevelAbsolutePath = join(
+    workspace.git.topLevel,
+    ...topLevelSegments,
+  );
+  const isCaseInsensitive = workspace.isCaseInsensitive;
+  return [workspace.git.gitDir, workspace.git.gitCommonDir].some((gitRoot) => {
+    return (
+      isPathWithin({
+        parent: gitRoot,
+        child: topLevelAbsolutePath,
+        isCaseInsensitive,
+      }) ||
+      isPathWithin({
+        parent: topLevelAbsolutePath,
+        child: gitRoot,
+        isCaseInsensitive,
+      })
+    );
+  });
+}
+
+/** Checks whether an unreadable warned path resolves inside bird home. */
+async function _isBirdHomeUnreadableWarningPath(
   workspace: Readonly<Workspace>,
   workspaceRelativeSegments: readonly string[],
 ): Promise<boolean> {
@@ -515,11 +571,7 @@ async function _isProtectedUnreadableWarningPath(
     dev: targetStats.dev,
     ino: targetStats.ino,
   };
-  return isProtectedWorkspacePathOrIdentity({
-    workspace,
-    absolutePath,
-    identity,
-  });
+  return _isBirdHomePathOrIdentity({ workspace, absolutePath, identity });
 }
 
 /** Validates one Git stderr warning line, failing closed unless excluded. */
@@ -531,15 +583,12 @@ async function _validateSingleGitWarningLine(
   }>,
 ): Promise<void> {
   const { workspace, warningLine, omissionTracker } = options;
-  const match = _GIT_ACCESS_WARNING_PATTERN.exec(warningLine);
-  const rawWarningPath = match?.[1];
-  if (rawWarningPath === undefined) {
-    throw new Error("Git enumeration emitted an unexpected stderr warning.");
+  const topLevelSegments = _parseGitAccessWarningSegments(warningLine);
+  if (_isActiveGitMetadataWarningPath(workspace, topLevelSegments)) {
+    throw new Error(
+      "Git enumeration encountered unreadable active Git metadata.",
+    );
   }
-  const trimmedPath = rawWarningPath.endsWith("/")
-    ? rawWarningPath.slice(0, -1)
-    : rawWarningPath;
-  const topLevelSegments = validateRelativePathSegments(trimmedPath);
   const workspaceRelativeSegments = _toWorkspaceRelativeSegments(
     workspace,
     topLevelSegments,
@@ -555,11 +604,9 @@ async function _validateSingleGitWarningLine(
     omissionTracker.record(lexicalExclusion.kind, lexicalExclusion.key);
     return;
   }
-  const isProtected = await _isProtectedUnreadableWarningPath(
-    workspace,
-    workspaceRelativeSegments,
-  );
-  if (isProtected) {
+  if (
+    await _isBirdHomeUnreadableWarningPath(workspace, workspaceRelativeSegments)
+  ) {
     omissionTracker.record("protected", workspaceRelativeSegments.join("/"));
     return;
   }
@@ -570,7 +617,7 @@ async function _validateSingleGitWarningLine(
 
 /**
  * Validates bounded stderr from a zero-exit `git ls-files` call, failing
- * closed unless every warning line maps to an excluded or protected path.
+ * closed on active Git metadata or any non-excluded workspace path.
  */
 export async function validateGitListingStderr(
   options: Readonly<{
