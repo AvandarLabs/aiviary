@@ -46,6 +46,22 @@ export type ParsedCheckpointManifest = {
   >;
 };
 
+/** Options for building a `read` tool-call descriptor. */
+export type ReadToolCallOptions = {
+  id: string;
+  path: string;
+  offset?: number;
+  limit?: number;
+};
+
+/** Options for building a stock `edit` tool-call descriptor. */
+export type EditToolCallOptions = {
+  id: string;
+  path: string;
+  oldText: string;
+  newText: string;
+};
+
 /** One scripted turn callback used by `createScriptedChatHandler`. */
 export type ScriptedChatStep = (
   request: Readonly<CliHttpRequest>,
@@ -183,12 +199,7 @@ export function createTextReplyStep(text: string): ScriptedChatStep {
 
 /** Builds a `read` tool-call descriptor for `path` with optional paging. */
 export function buildReadToolCall(
-  options: Readonly<{
-    id: string;
-    path: string;
-    offset?: number;
-    limit?: number;
-  }>,
+  options: Readonly<ReadToolCallOptions>,
 ): CliSseToolCall {
   const args: Record<string, unknown> = { path: options.path };
   if (options.offset !== undefined) {
@@ -220,12 +231,7 @@ export function buildWriteToolCall(
 
 /** Builds a stock `edit` tool-call descriptor using `{ path, edits }`. */
 export function buildEditToolCall(
-  options: Readonly<{
-    id: string;
-    path: string;
-    oldText: string;
-    newText: string;
-  }>,
+  options: Readonly<EditToolCallOptions>,
 ): CliSseToolCall {
   return {
     id: options.id,
@@ -326,7 +332,6 @@ export function measureAddedToolContentContext(
   const lastMessage = messages.at(-1);
   const toolContent =
     typeof lastMessage?.["content"] === "string" ? lastMessage["content"] : "";
-  const removed = options.fragment ?? toolContent;
   const reducedContent =
     options.fragment === undefined
       ? ""
@@ -339,7 +344,9 @@ export function measureAddedToolContentContext(
     ],
   };
   return {
-    addedBytes: Buffer.byteLength(removed, "utf8"),
+    addedBytes:
+      Buffer.byteLength(toolContent, "utf8") -
+      Buffer.byteLength(reducedContent, "utf8"),
     addedTokens:
       estimateChatPayloadTokens(bodyRecord) -
       estimateChatPayloadTokens(baselineBody),

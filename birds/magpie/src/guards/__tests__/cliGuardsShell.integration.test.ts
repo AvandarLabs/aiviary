@@ -50,7 +50,7 @@ function _buildExactBytePayload(extraByte: boolean): string {
   return extraByte ? `${base}z` : base;
 }
 
-/** Builds the node command that emits lines, spawns a delayed writer, and sleeps. */
+/** Builds the node command emitting lines, a delayed writer, and a sleep. */
 function _buildTimeoutProcessGroupCommand(): string {
   return [
     'node -e \'const { spawn } = require("node:child_process"); ',

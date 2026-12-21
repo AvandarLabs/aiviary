@@ -21,6 +21,7 @@ import {
   createToolCallStep,
   createTrackedFixture,
   findToolExecutionEnd,
+  readToolResultText,
   type ScriptedChatStep,
 } from "./cliGuardsHelpers.ts";
 
@@ -36,7 +37,7 @@ afterEach(async () => {
   await closeTrackedFixtures(fixtures);
 });
 
-/** Builds the 3-turn mixed-batch repetition script ending with a marker write. */
+/** Builds the 3-turn mixed-batch loop script ending with a marker write. */
 function _buildMixedBatchSteps(): ScriptedChatStep[] {
   return [
     (req) => {
@@ -70,7 +71,7 @@ function _buildMixedBatchSteps(): ScriptedChatStep[] {
   ];
 }
 
-/** Builds a failing-edit + identical-rewrite script that must not reset loops. */
+/** Builds a failing-edit and identical-rewrite script without loop reset. */
 function _buildUnchangedEditSteps(): ScriptedChatStep[] {
   const failingEdit = (id: string) => {
     return buildEditToolCall({
@@ -103,14 +104,18 @@ function _buildUnchangedEditSteps(): ScriptedChatStep[] {
   ];
 }
 
-/** Builds a 7-turn script proving a verified edit resets repetition history. */
+/** Builds a 9-turn script proving a verified edit resets repetition state. */
 function _buildProgressResetSteps(): ScriptedChatStep[] {
-  const readTarget = (id: string) => {
-    return createToolCallStep(buildReadToolCall({ id, path: "target.txt" }));
+  const readTargetCall = (id: string) => {
+    return buildReadToolCall({ id, path: "target.txt" });
   };
   return [
-    readTarget("call_pre_0"),
-    readTarget("call_pre_1"),
+    createToolCallStep(readTargetCall("call_pre_0")),
+    createToolCallStep(readTargetCall("call_pre_1")),
+    createToolBatchStep([
+      readTargetCall("call_pre_2_blocked"),
+      readTargetCall("call_pre_3_blocked"),
+    ]),
     createToolCallStep(
       buildEditToolCall({
         id: "call_real_edit",
@@ -119,8 +124,9 @@ function _buildProgressResetSteps(): ScriptedChatStep[] {
         newText: "AFTER",
       }),
     ),
-    readTarget("call_post_3"),
-    readTarget("call_post_4"),
+    createToolCallStep(readTargetCall("call_post_3")),
+    createToolCallStep(readTargetCall("call_post_4")),
+    createToolCallStep(readTargetCall("call_post_5_blocked")),
     createToolCallStep(
       buildWriteToolCall({
         id: "call_positive_marker",
@@ -221,13 +227,30 @@ describe("Magpie real-CLI loop detection guards", () => {
 
     expect(result.timedOut).toBe(false);
     expect(result.code, result.stderr).toBe(0);
-    expect(result.chatRequests).toHaveLength(7);
+    expect(result.chatRequests).toHaveLength(9);
     expect(await readFile(join(fixture.project, "target.txt"), "utf8")).toBe(
       "AFTER\n",
     );
     expect(await readFile(join(fixture.project, "marker.txt"), "utf8")).toBe(
       "VERIFIED_PROGRESS_OK\n",
     );
+
+    const events = parseJsonLines(result.stdout);
+    expect(findToolExecutionEnd(events, "call_pre_2_blocked")).toMatchObject({
+      isError: true,
+    });
+    expect(findToolExecutionEnd(events, "call_pre_3_blocked")).toMatchObject({
+      isError: true,
+    });
+    const postRead3 = findToolExecutionEnd(events, "call_post_3");
+    const postRead4 = findToolExecutionEnd(events, "call_post_4");
+    expect(postRead3).toMatchObject({ isError: false });
+    expect(postRead4).toMatchObject({ isError: false });
+    expect(readToolResultText(postRead3)).toContain("AFTER");
+    expect(readToolResultText(postRead4)).toContain("AFTER");
+    expect(findToolExecutionEnd(events, "call_post_5_blocked")).toMatchObject({
+      isError: true,
+    });
   }, 30_000);
 
   it("stops a repeating thinking stream without quoting reasoning or running a marker write", async () => {

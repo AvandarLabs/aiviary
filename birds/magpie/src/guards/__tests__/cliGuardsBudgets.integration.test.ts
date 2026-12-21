@@ -209,15 +209,17 @@ async function _queueMessagesDuringBatch(
   releaseBatch();
 }
 
+type QueuedGuardStopOptions = {
+  rpc: RpcSessionDriver;
+  batchStarted: Promise<void>;
+  releaseBatch: () => void;
+  getChatTurn: () => number;
+  marker: string;
+};
+
 /** Drives queued steer/follow_up during a guard stop and verifies hand-back. */
 async function _runQueuedGuardStopAndFreshPrompt(
-  options: Readonly<{
-    rpc: RpcSessionDriver;
-    batchStarted: Promise<void>;
-    releaseBatch: () => void;
-    getChatTurn: () => number;
-    marker: string;
-  }>,
+  options: Readonly<QueuedGuardStopOptions>,
 ): Promise<void> {
   const { rpc } = options;
   const cursor = rpc.getEvents().length;
@@ -501,10 +503,10 @@ describe("Magpie real-CLI budgets, hand-back, RPC recovery, and M3 precedence", 
     });
     await writeFile(join(fixture.project, "seed.txt"), "rpc-seed\n", "utf8");
 
-    try {
-      await withRpcDriver({
-        fixture,
-        run: async (rpc) => {
+    await withRpcDriver({
+      fixture,
+      run: async (rpc) => {
+        try {
           await _runQueuedGuardStopAndFreshPrompt({
             rpc,
             batchStarted: batchStarted.promise,
@@ -522,11 +524,11 @@ describe("Magpie real-CLI budgets, hand-back, RPC recovery, and M3 precedence", 
             message: "Start fresh prompt after guard stop.",
           });
           expect(chatTurn).toBe(5);
-        },
-      });
-    } finally {
-      batchRelease.resolve();
-    }
+        } finally {
+          batchRelease.resolve();
+        }
+      },
+    });
   }, 45_000);
 
   it("aborts a stalled SSE stream via RPC abort with zero guard diagnosis and recovers cleanly", async () => {
@@ -554,22 +556,22 @@ describe("Magpie real-CLI budgets, hand-back, RPC recovery, and M3 precedence", 
       },
     });
 
-    try {
-      await withRpcDriver({
-        fixture,
-        run: (rpc) => {
-          return _runStalledStreamAbortAndRecover({
+    await withRpcDriver({
+      fixture,
+      run: async (rpc) => {
+        try {
+          await _runStalledStreamAbortAndRecover({
             rpc,
             streamStarted: streamStarted.promise,
             releaseStream: () => {
               streamRelease.resolve();
             },
           });
-        },
-      });
-    } finally {
-      streamRelease.resolve();
-    }
+        } finally {
+          streamRelease.resolve();
+        }
+      },
+    });
   }, 45_000);
 
   it("preserves M3 precedence with a single M3 diagnostic and no M4 double report", async () => {

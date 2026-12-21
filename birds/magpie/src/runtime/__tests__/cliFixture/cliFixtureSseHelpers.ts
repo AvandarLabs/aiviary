@@ -7,7 +7,7 @@ import type {
   CliEndpointResponse,
 } from "./cliFixture.types.ts";
 
-/** Builds indexed OpenAI SSE `tool_calls` entries preserving single-call default. */
+/** Builds indexed SSE `tool_calls` entries keeping single-call defaults. */
 function _buildSseToolCalls(
   sse: Readonly<BuildSseChatFramesOptions>,
 ): Array<Record<string, unknown>> | undefined {
@@ -67,8 +67,9 @@ function _buildSseFinishFrame(
   }>,
 ): Record<string, unknown> {
   const hasToolCalls =
-    (options.sse.toolCalls !== undefined && options.sse.toolCalls.length > 0) ||
-    options.sse.toolCall !== undefined;
+    options.sse.toolCalls !== undefined
+      ? options.sse.toolCalls.length > 0
+      : options.sse.toolCall !== undefined;
   const finishReason =
     options.sse.finishReason ?? (hasToolCalls ? "tool_calls" : "stop");
   const choice: Record<string, unknown> = {

@@ -1644,11 +1644,11 @@ identical payloads with the added guard text or spill pointer omitted:
 | Durable spill path vs stock disposable `<birdHome>/launch-<16>/tmp/pi-bash-...`   |             `+36` |                   `+36` |                           `+9` net tokens |
 
 - **Spill path scaling:** The durable relative suffix
-  `guards/run-<32hex>/spills/bash-<32hex>.log` (`91` bytes) adds a fixed `+36`
+  `guards/run-<32hex>/spills/bash-<32hex>.log` (`92` bytes) adds a fixed `+36`
   UTF-8 bytes (`+9` estimated tokens) relative to pi's disposable launch temp
-  suffix `launch-<16hex>/tmp/pi-bash-<16hex>.log` (`55` bytes), independent of
+  suffix `launch-<16hex>/tmp/pi-bash-<16hex>.log` (`56` bytes), independent of
   `<birdHome>` prefix length. Total pointer length in the disposable test
-  fixture (`159` bytes / `+40` tokens) reflects the 53-byte temporary fixture
+  fixture (`159` bytes / `+40` tokens) reflects the 51-byte temporary fixture
   `<birdHome>` prefix; under a shorter home path such as `/Users/<user>/.magpie`,
   the total `. Full output: <path>` clause is roughly `128` bytes (`~32`
   tokens), still `+36` bytes (`+9` tokens) above stock pi.

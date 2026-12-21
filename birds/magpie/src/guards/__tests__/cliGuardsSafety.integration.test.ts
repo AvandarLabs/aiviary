@@ -94,14 +94,16 @@ async function _normalizeMessagesWithRoot(
     .replaceAll(fixtureRoot, "<root>");
 }
 
+type RpcConfirmPromptOptions = {
+  rpc: RpcSessionDriver;
+  id: string;
+  message: string;
+  confirmed: boolean;
+};
+
 /** Sends one RPC prompt, replies to its confirm dialog, and awaits settle. */
 async function _runRpcConfirmPrompt(
-  options: Readonly<{
-    rpc: RpcSessionDriver;
-    id: string;
-    message: string;
-    confirmed: boolean;
-  }>,
+  options: Readonly<RpcConfirmPromptOptions>,
 ): Promise<Record<string, unknown>> {
   const cursor = options.rpc.getEvents().length;
   const promptPromise = options.rpc.sendCommand({
@@ -289,7 +291,7 @@ function _buildHeadlessDenySteps(externalMarker: string): ScriptedChatStep[] {
   ];
 }
 
-/** Builds the 3-turn script editing dirty tracked.txt and writing created.txt. */
+/** Builds the 3-turn script editing tracked.txt and writing created.txt. */
 function _buildDirtyCheckpointSteps(): ScriptedChatStep[] {
   return [
     createToolCallStep(
@@ -424,14 +426,13 @@ describe("Magpie real-CLI safety, consent, checkpoint, and observation guards", 
       stat(join(fixture.project, ".env.local")),
     ).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(oldDir, "keep.txt"), "utf8")).toBe("keep\n");
+    const events = parseJsonLines(result.stdout);
     expect(
-      readToolResultText(
-        findToolExecutionEnd(
-          parseJsonLines(result.stdout),
-          "call_headless_ext",
-        ),
-      ),
+      readToolResultText(findToolExecutionEnd(events, "call_headless_ext")),
     ).toContain("unavailable");
+    const vetoEnd = findToolExecutionEnd(events, "call_headless_veto");
+    expect(vetoEnd).toMatchObject({ isError: true });
+    expect(readToolResultText(vetoEnd)).toContain(".env.local");
     const overhead = measureAddedToolContentContext({
       body: result.chatRequests[1]?.body,
     });
