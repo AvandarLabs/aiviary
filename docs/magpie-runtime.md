@@ -1818,13 +1818,13 @@ before capturing the final response; they are not final-response evidence.
 The earlier cold refusals and controlled-boundary limitations above remain
 historical results. M5 owns certification and benchmark campaigns.
 
-## M5 Evidence Declarations, Tree Identity, and Ledger (Internal)
+## M5 Evidence Declarations, Tree Identity, Ledger, and Check Runner (Internal)
 
-The M5 declaration parser, read-only checkpoint tree identity, and private
-evidence ledger helpers below are internal building blocks until the remaining
-M5 tasks wire the evidence gate and expose `--magpie-checks` in the lock
-extension. They do not yet alter CLI flags, session hooks, or normal runtime
-execution.
+The M5 declaration parser, read-only checkpoint tree identity, private evidence
+ledger, and serial check runner helpers below are internal building blocks
+until the remaining M5 tasks wire the evidence gate and expose `--magpie-checks`
+in the lock extension. They do not yet alter CLI flags, session hooks, or normal
+runtime execution.
 
 ### Check Declaration Parsing (`birds/magpie/src/guards/evidence/declarations.ts`)
 
@@ -1968,3 +1968,57 @@ and recovery boundaries as M4 checkpoints and retained shell spills:
   ls -la "$run_dir/spills"
   rm -rf "$run_dir"
   ```
+
+### Serial Guarded Check Execution (`birds/magpie/src/guards/evidence/{runChecks,checkOutput}.ts`)
+
+`runChecks(options)` executes a declared check suite serially inside one run
+pass and records every result into the open `ledger.jsonl`, using internal
+output and spill helpers (`checkOutput.ts`, `checkResultHelpers.ts`):
+
+- **Direct pi bash execution with M4 safety and timeouts:** For each check in
+  declaration order, `runChecks()` creates a unique bash call ID, authorizes a
+  local bash `ToolCallEvent` through M4's `authorize()` (requiring fresh
+  per-operation interactive consent where classified and never inferring
+  consent from `--magpie-checks`), scans `checkpoint.tree.scan()` after waits
+  and verifies it matches the pass's first digest, awaits the admitted
+  `revalidate()` callback right before execution (refusing missing revalidation
+  fail-closed), rechecks ownership, M3 health, M4 stop, combined signal
+  cancellation, and deadline around every wait, and computes
+  `makeTimeoutSecondsFromBudget({ remainingMs })` (at most 120 seconds or
+  remaining wall time). Admitted checks invoke pi's exported
+  `createBashTool(workspace.cwd).execute(id, { command, timeout }, signal, onUpdate)`
+  directly so process-group cancellation comes from pi without emitting model
+  tool events, turn counts, or M4 checkpoint progress credit.
+- **Strict metadata validation and isolated spill tracking:** Ordinary exits
+  require a non-negative safe integer `structuredContent.exit_code` consistent
+  with `isError` (`undefined`/`false` for `0`, `true` for nonzero). Text output
+  or exceptions can never establish a pass; M4's `parseTerminalStatus()` is
+  used only to classify thrown failures (`timeout`, `aborted`, missing exit
+  code, or `execution-error`). Same-call `onUpdate` frames and normalized
+  final or thrown results are bridged into a separate per-pass `createShell()`
+  tracker so check output never overwrites the model's `run.shell.lastFailure()`
+  and paths quoted only in command text are never opened. Any failed,
+  conflicting, missing required, or pre-publication deleted spill records
+  `spill: { status: "lost" }` (preserving ordinary exit codes alongside spill
+  status) and stops the pass as incomplete: a zero exit with a lost spill can
+  never certify completion.
+- **Tree stability and sanitized 4 KiB output tails (`buildCheckTail`):**
+  `runChecks()` scans the workspace immediately after every execution
+  (including nonzero exits), records each row before advancing, continues
+  across stable ordinary nonzero exits, and stops immediately on within-check
+  or between-check drift, denial, cancellation, timeout, invalid status, scan
+  failure, or ledger storage loss without joining partial passes or comparing
+  completion digests to baseline for equality. Before clipping,
+  `sanitizeCheckPreview()` strips verified pi status and spill footers,
+  normalizes silent commands to `tail: ""`, redacts raw declared commands and
+  spill paths, escapes every code point (including controls, ANSI, bidi,
+  zero-width, and unpaired surrogates), and retains complete escaped units from
+  the tail within 4,096 UTF-8 bytes without splitting escapes or multibyte
+  characters.
+- **Caller responsibilities for declared checks:** Checks must be trusted,
+  local, noninteractive, and nonmutating commands that leave measured working
+  files untouched and return meaningful exit codes (`0` only for genuine pass,
+  nonzero for failure). The caller owns check relevance and trusts the invoked
+  programs and any project scripts they execute, including edits made to those
+  project scripts during the run; no shell heuristic proves test coverage, and
+  secrets must never appear in declared command argv or check output.
