@@ -3,7 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   bindSession,
   getProcessSessionOwner,
-} from "../src/runtime/session/bindSession.ts";
+} from "../src/runtime/bindSession/bindSession.ts";
 
 /** Reads `PI_PACKAGE_DIR` at the child extension entry boundary. */
 function _readPackageDir(): string | undefined {

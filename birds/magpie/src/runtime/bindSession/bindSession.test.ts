@@ -36,9 +36,12 @@ import type {
   BoundExtensionHandle,
   ReportRuntimeError,
 } from "./bindSession.ts";
-import { SESSION_IDLE_HEARTBEAT_MS, createSessionOwner } from "./session.ts";
-import type { SessionCheckRequest, SessionOwner } from "./session.ts";
-import { MAGPIE_RUNTIME_STATUS_KEY } from "./status.ts";
+import {
+  SESSION_IDLE_HEARTBEAT_MS,
+  createSessionOwner,
+} from "../session/session.ts";
+import type { SessionCheckRequest, SessionOwner } from "../session/session.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY } from "../session/buildStatus.ts";
 
 type FakeEventHandler = (event: unknown, ctx: unknown) => unknown;
 

@@ -12,7 +12,7 @@ import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
 import {
   MAGPIE_RUNTIME_OWNER_SYMBOL,
   bindSession,
-} from "../session/bindSession.ts";
+} from "../bindSession/bindSession.ts";
 import { createSessionOwner } from "../session/session.ts";
 import {
   createCliFixture,

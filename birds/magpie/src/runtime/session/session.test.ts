@@ -42,7 +42,7 @@ import type {
   SessionFailure,
   SessionTimerHandle,
 } from "./session.ts";
-import { MAGPIE_RUNTIME_STATUS_KEY, buildStatus } from "./status.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY, buildStatus } from "./buildStatus.ts";
 
 const GIB = 2 ** 30;
 const RENEWED_SIZE_BYTES = Math.round(22.5 * GIB);

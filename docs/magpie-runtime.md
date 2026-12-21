@@ -84,7 +84,7 @@ helpers shared by Magpie's model and runtime checks:
 - `MagpieModelHelpers.ts` re-exports `MAGPIE_MODEL` for Magpie model-helper
   consumers and tests (such as `birds/magpie/src/main.test.ts`), while
   `birds/magpie/extensions/magpieModelLock.ts` delegates to
-  `birds/magpie/src/runtime/session/bindSession.ts`, which imports
+  `birds/magpie/src/runtime/bindSession/bindSession.ts`, which imports
   `MAGPIE_MODEL` directly from `prescription.ts`.
 - `birds/magpie/package.json` declares `zod` (from the workspace catalog) for
   validating external data and `undici` (`8.12.4`, already resolved in the
@@ -96,10 +96,14 @@ helpers shared by Magpie's model and runtime checks:
   bounded Ollama inspection, cold-load admission, and warm-lease proof
   described below. Per-request input integrity accounting lives under
   `birds/magpie/src/runtime/inputIntegrity/`, serialized child lease
-  coordination, status formatting, and extension hook binding live under
-  `birds/magpie/src/runtime/session/` (`bindSession.ts`, bound by
-  `birds/magpie/extensions/magpieModelLock.ts`), and physical provider chat
-  send enforcement lives under `birds/magpie/src/runtime/chatTransport/`.
+  coordination and status formatting live under
+  `birds/magpie/src/runtime/session/` (`session.ts` and `buildStatus.ts`),
+  extension hook binding lives under `birds/magpie/src/runtime/bindSession/`
+  (`bindSession.ts`, bound by `birds/magpie/extensions/magpieModelLock.ts`),
+  and physical provider chat send enforcement lives under
+  `birds/magpie/src/runtime/chatTransport/`. Each runtime directory decomposes
+  its types, helpers, and focused operations into child sub-modules beneath its
+  entry module.
   Assistant usage-verdict reconciliation inside the bound `message_end`
   handler is wired and verified against both the real pinned CLI and live
   local Ollama `0.40.21` (see
@@ -442,7 +446,7 @@ double counts or unsafe integer sums.
 ## Child Session Lease Coordination and Status
 
 `birds/magpie/src/runtime/session/session.ts` and
-`birds/magpie/src/runtime/session/status.ts` serialize all child-side lease
+`birds/magpie/src/runtime/session/buildStatus.ts` serialize all child-side lease
 checks and own each session's lifetime without durable state files, intervals,
 or unload requests.
 
@@ -555,7 +559,7 @@ or unload requests.
 
 ### Footer Status Formatting
 
-`buildStatus()` in `birds/magpie/src/runtime/session/status.ts` formats the
+`buildStatus()` in `birds/magpie/src/runtime/session/buildStatus.ts` formats the
 `magpie-runtime` (`MAGPIE_RUNTIME_STATUS_KEY`) footer entry from health
 (`"blocked" | "waiting" | "ready"`), the prescribed model
 (`ollama/inkling-2-mini-128k`), last verified input (or `?`), verified active
@@ -775,7 +779,7 @@ physical provider send rules at the child `globalThis.fetch` boundary via
 
 `birds/magpie/extensions/magpieModelLock.ts` remains Magpie's first bird
 extension (loaded immediately after core branding) and delegates child runtime
-wiring to `bindSession()` in `birds/magpie/src/runtime/session/bindSession.ts`
+wiring to `bindSession()` in `birds/magpie/src/runtime/bindSession/bindSession.ts`
 together with `isLockedModel()` and `restoreMagpieModel()` in
 `birds/magpie/src/model/restoreMagpieModel/restoreMagpieModel.ts`.
 

@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
-import { MAGPIE_RUNTIME_STATUS_KEY } from "../session/status.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY } from "../session/buildStatus.ts";
 import {
   OBSERVED_MODEL_ID,
   createObservedShowPayload,

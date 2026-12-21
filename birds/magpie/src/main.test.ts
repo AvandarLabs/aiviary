@@ -14,8 +14,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import magpieModelLock from "../extensions/magpieModelLock.ts";
 import { MAGPIE_MODEL } from "./model/MagpieModelHelpers/MagpieModelHelpers.ts";
 import { createCliFixture } from "./runtime/__tests__/cliFixture.ts";
-import { MAGPIE_RUNTIME_OWNER_SYMBOL } from "./runtime/session/bindSession.ts";
-import { MAGPIE_RUNTIME_STATUS_KEY } from "./runtime/session/status.ts";
+import { MAGPIE_RUNTIME_OWNER_SYMBOL } from "./runtime/bindSession/bindSession.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY } from "./runtime/session/buildStatus.ts";
 
 function _writeFixture(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });

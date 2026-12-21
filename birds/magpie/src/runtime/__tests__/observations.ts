@@ -8,13 +8,13 @@ import type {
   ResidentTargetObservation,
 } from "../ollama/metadata.ts";
 
-/** Deterministic clock instant for Task 2 and Task 3 runtime tests. */
+/** Deterministic clock instant for runtime observation tests. */
 export const FIXED_NOW_MS = Date.parse("2026-12-20T12:00:00.000Z");
 
 /** Observed installed size in bytes on Ollama 0.40.21 for the pinned tag. */
 export const OBSERVED_INSTALLED_SIZE = 20_188_097_699;
 
-/** Synthetic resident size in bytes (22 GiB) pending Task 10 live data. */
+/** Synthetic resident size in bytes (22 GiB) for runtime tests. */
 export const SYNTHETIC_LOADED_SIZE = 22 * 2 ** 30;
 
 /** Independent copy of Magpie's prescribed SHA-256 digest for test fixtures. */

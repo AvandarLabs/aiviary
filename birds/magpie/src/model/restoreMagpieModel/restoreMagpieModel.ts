@@ -17,7 +17,7 @@ export type RestoreMagpieModelOptions<TModel extends LockedModelCandidate> = {
   currentModel: Readonly<LockedModelCandidate> | undefined;
   availableModels: ReadonlyArray<Readonly<{ model: TModel }>>;
   setModel: (model: TModel) => Promise<boolean>;
-  getCurrentModel: () => Readonly<LockedModelCandidate> | undefined;
+  getCurrentModel: () => LockedModelCandidate | undefined;
 };
 
 /** Returns true when `input` matches Magpie's text-only input contract. */
@@ -68,8 +68,8 @@ export function isLockedModel(
 
 /** Reads the active model safely, failing closed if the getter throws. */
 function _tryReadCurrentModel(
-  getCurrentModel: () => Readonly<LockedModelCandidate> | undefined,
-): Readonly<LockedModelCandidate> | undefined {
+  getCurrentModel: () => LockedModelCandidate | undefined,
+): LockedModelCandidate | undefined {
   try {
     return getCurrentModel();
   } catch {

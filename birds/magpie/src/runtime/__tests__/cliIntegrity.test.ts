@@ -3,7 +3,7 @@ import type { ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
-import { BLOCKED_ASSISTANT_ERROR_MESSAGE } from "../session/bindSession.ts";
+import { BLOCKED_ASSISTANT_ERROR_MESSAGE } from "../bindSession/bindSession.ts";
 import {
   buildSseChatFrames,
   createCliFixture,

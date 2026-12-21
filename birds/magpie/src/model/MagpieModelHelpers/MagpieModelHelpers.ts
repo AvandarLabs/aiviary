@@ -72,13 +72,7 @@ export async function writeMagpieModelsConfig(agentDir: string): Promise<void> {
 /**
  * Verifies local Ollama readiness for Magpie's prescribed model at parent
  * launch, admitting safe cold loads and proving final residency before spawn.
- *
- * Always closes its direct Undici dispatcher in `finally`, including on
- * readiness failures or caller aborts.
- *
- * @param fetcher Fetch implementation, defaulting to global `fetch`.
- * @param dependencies Optional clock, memory, output, and transport overrides.
- * @returns `{ available: true }` only after final proof, or actionable failure.
+ * Returns `{ available: true }` after final proof or an actionable failure.
  */
 export async function checkMagpieModel(
   fetcher: typeof fetch = fetch,
