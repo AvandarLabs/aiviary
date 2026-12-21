@@ -72,7 +72,7 @@ function _createWordAccum(): WordAccum {
   };
 }
 
-/** Finalizes a `WordAccum` into a `ShellWord`, classifying leading tilde/assign. */
+/** Finalizes a `WordAccum` into a `ShellWord` with tilde/assignment flags. */
 function _finalizeWord(accum: Readonly<WordAccum>): ShellWord {
   const isAssignment =
     !accum.hasQuotedBeforeEquals &&
@@ -90,11 +90,12 @@ function _finalizeWord(accum: Readonly<WordAccum>): ShellWord {
   };
 }
 
-/** Checks whether `input` at `index` starts a valid `${...}` / `$VAR` expansion. */
+/** Checks whether `input` at `index` starts a `${...}` or `$VAR` expansion. */
 function _isVarExpansionStart(input: string, index: number): boolean {
-  const next = input[index + 1];
+  const nextChar = input[index + 1];
   return (
-    next !== undefined && (/[A-Za-z0-9_@*#?$!-]/.test(next) || next === "{")
+    nextChar !== undefined &&
+    (/[A-Za-z0-9_@*#?$!-]/.test(nextChar) || nextChar === "{")
   );
 }
 
@@ -121,12 +122,12 @@ const _ANSI_C_SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
 function _skipAnsiCQuotedEnd(input: string, startIndex: number): number {
   let index = startIndex + 2;
   while (index < input.length) {
-    const ch = input[index];
-    if (ch === "\\") {
+    const character = input[index];
+    if (character === "\\") {
       index += 2;
       continue;
     }
-    if (ch === "'") {
+    if (character === "'") {
       return index + 1;
     }
     index += 1;
@@ -140,35 +141,33 @@ function _scanNestedDoubleQuote(
   startIndex: number,
   embeddedOut: string[],
   depth: number,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
+): NestedScanStep {
   let index = startIndex + 1;
   while (index < input.length) {
-    const ch = input[index];
-    if (ch === "\\") {
+    const character = input[index];
+    if (character === "\\") {
       if (index + 1 >= input.length) {
         return { ok: false, reason: "Unclosed escape inside double quotes." };
       }
       index += 2;
       continue;
     }
-    if (ch === '"') {
+    if (character === '"') {
       return { ok: true, nextIndex: index + 1 };
     }
-    if (ch === "$") {
-      const res = _scanNestedDollar(input, index, embeddedOut, true, depth + 1);
-      if (!res.ok) {
-        return res;
+    const subStep = _stepNestedSubAtom(
+      input,
+      index,
+      embeddedOut,
+      true,
+      false,
+      depth,
+    );
+    if (subStep !== undefined) {
+      if (!subStep.ok) {
+        return subStep;
       }
-      index = res.nextIndex;
-      continue;
-    }
-    if (ch === "`") {
-      const bt = _scanBacktickSubstitution(input, index);
-      if (!bt.ok) {
-        return { ok: false, reason: "Unclosed backtick in double quotes." };
-      }
-      embeddedOut.push(bt.inner);
-      index = bt.nextIndex;
+      index = subStep.nextIndex;
       continue;
     }
     index += 1;
@@ -189,14 +188,14 @@ function _stepNestedSubAtom(
   allowSingleQuotes: boolean,
   depth: number,
 ): NestedScanStep | undefined {
-  const ch = input[index];
-  if (ch === "$" && allowSingleQuotes && input[index + 1] === "'") {
+  const character = input[index];
+  if (character === "$" && allowSingleQuotes && input[index + 1] === "'") {
     const endAnsi = _skipAnsiCQuotedEnd(input, index);
     return endAnsi === -1
       ? { ok: false, reason: "Unclosed ANSI-C quote in shell expansion." }
       : { ok: true, nextIndex: endAnsi };
   }
-  if (ch === "$") {
+  if (character === "$") {
     return _scanNestedDollar(
       input,
       index,
@@ -205,42 +204,44 @@ function _stepNestedSubAtom(
       depth + 1,
     );
   }
-  if (ch === "`") {
-    const bt = _scanBacktickSubstitution(input, index);
-    if (!bt.ok) {
+  if (character === "`") {
+    const backtick = _scanBacktickSubstitution(input, index);
+    if (!backtick.ok) {
       return { ok: false, reason: "Unclosed backtick in shell expansion." };
     }
-    embeddedOut.push(bt.inner);
-    return { ok: true, nextIndex: bt.nextIndex };
+    embeddedOut.push(backtick.inner);
+    return { ok: true, nextIndex: backtick.nextIndex };
   }
   return undefined;
 }
 
+type StepNestedExpansionAtomOptions = {
+  input: string;
+  index: number;
+  embeddedOut: string[];
+  inDoubleQuotes: boolean;
+  allowSingleQuotes: boolean;
+  depth: number;
+};
+
 /** Scans a backslash, quote, `$`, or backtick unit inside nested expansions. */
 function _stepNestedExpansionAtom(
-  options: Readonly<{
-    input: string;
-    index: number;
-    embeddedOut: string[];
-    inDoubleQuotes: boolean;
-    allowSingleQuotes: boolean;
-    depth: number;
-  }>,
+  options: Readonly<StepNestedExpansionAtomOptions>,
 ): NestedScanStep | undefined {
   const { input, index, embeddedOut, allowSingleQuotes, depth } = options;
-  const ch = input[index];
-  if (ch === "\\") {
+  const character = input[index];
+  if (character === "\\") {
     return index + 1 < input.length
       ? { ok: true, nextIndex: index + 2 }
       : { ok: false, reason: "Unclosed escape in shell expansion." };
   }
-  if (allowSingleQuotes && ch === "'") {
-    const closeIdx = input.indexOf("'", index + 1);
-    return closeIdx === -1
+  if (allowSingleQuotes && character === "'") {
+    const closeIndex = input.indexOf("'", index + 1);
+    return closeIndex === -1
       ? { ok: false, reason: "Unclosed single quote in shell expansion." }
-      : { ok: true, nextIndex: closeIdx + 1 };
+      : { ok: true, nextIndex: closeIndex + 1 };
   }
-  if (ch === '"') {
+  if (character === '"') {
     return _scanNestedDoubleQuote(input, index, embeddedOut, depth + 1);
   }
   return _stepNestedSubAtom(
@@ -253,7 +254,7 @@ function _stepNestedExpansionAtom(
   );
 }
 
-/** Scans balanced `$((...))` arithmetic expansion and extracts nested commands. */
+/** Scans balanced `$((...))` arithmetic and extracts nested commands. */
 function _scanArithmeticExpansion(
   input: string,
   startIndex: number,
@@ -281,10 +282,10 @@ function _scanArithmeticExpansion(
       index = atom.nextIndex;
       continue;
     }
-    const ch = input[index];
-    if (ch === "(") {
+    const character = input[index];
+    if (character === "(") {
       parenDepth += 1;
-    } else if (ch === ")") {
+    } else if (character === ")") {
       if (parenDepth > 0) {
         parenDepth -= 1;
       } else if (input[index + 1] === ")") {
@@ -299,7 +300,7 @@ function _scanArithmeticExpansion(
   };
 }
 
-/** Scans `${...}` parameter expansion and extracts nested command substitutions. */
+/** Scans `${...}` expansion and extracts nested command substitutions. */
 function _scanBraceExpansion(
   input: string,
   startIndex: number,
@@ -338,6 +339,20 @@ function _scanBraceExpansion(
   };
 }
 
+/** Advances past a shell variable name starting after `$`. */
+function _scanVarNameEnd(input: string, index: number): number {
+  let endIndex = index + 2;
+  if (/[A-Za-z_]/.test(input[index + 1] ?? "")) {
+    while (
+      endIndex < input.length &&
+      /[A-Za-z0-9_]/.test(input[endIndex] ?? "")
+    ) {
+      endIndex += 1;
+    }
+  }
+  return endIndex;
+}
+
 /** Scans a `$...` form and collects embedded command substitutions. */
 function _scanNestedDollar(
   input: string,
@@ -345,12 +360,12 @@ function _scanNestedDollar(
   embeddedOut: string[],
   inDoubleQuotes: boolean,
   depth: number,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
-  const next = input[index + 1];
-  if (next === "(" && input[index + 2] === "(") {
+): NestedScanStep {
+  const nextChar = input[index + 1];
+  if (nextChar === "(" && input[index + 2] === "(") {
     return _scanArithmeticExpansion(input, index, embeddedOut, depth);
   }
-  if (next === "(") {
+  if (nextChar === "(") {
     const parsed = _scanParenSubstitution(input, index + 1, depth + 1);
     if (!parsed.ok) {
       return {
@@ -361,7 +376,7 @@ function _scanNestedDollar(
     embeddedOut.push(parsed.inner);
     return { ok: true, nextIndex: parsed.nextIndex };
   }
-  if (next === "{") {
+  if (nextChar === "{") {
     return _scanBraceExpansion(
       input,
       index,
@@ -371,16 +386,7 @@ function _scanNestedDollar(
     );
   }
   if (_isVarExpansionStart(input, index)) {
-    let endIdx = index + 2;
-    if (/[A-Za-z_]/.test(next ?? "")) {
-      while (
-        endIdx < input.length &&
-        /[A-Za-z0-9_]/.test(input[endIdx] ?? "")
-      ) {
-        endIdx += 1;
-      }
-    }
-    return { ok: true, nextIndex: endIdx };
+    return { ok: true, nextIndex: _scanVarNameEnd(input, index) };
   }
   return { ok: true, nextIndex: index + 1 };
 }
@@ -448,11 +454,11 @@ type ParenScanState = {
 
 /** Applies one operator inside a `case` pattern list during `$(...)` scan. */
 function _stepParenCasePatternOp(
-  op: string,
+  operator: string,
   frame: ParenCaseFrame,
   state: ParenScanState,
 ): boolean {
-  if (op === "(") {
+  if (operator === "(") {
     if (!frame.hasPatternToken && !frame.hasLeadingParen) {
       frame.hasLeadingParen = true;
     } else {
@@ -460,7 +466,7 @@ function _stepParenCasePatternOp(
     }
     return true;
   }
-  if (op === ")") {
+  if (operator === ")") {
     if (frame.patternParenDepth > 0) {
       frame.patternParenDepth -= 1;
     } else {
@@ -469,13 +475,13 @@ function _stepParenCasePatternOp(
     }
     return true;
   }
-  if (op === "|" || op === "\n") {
-    if (op === "|") {
+  if (operator === "|" || operator === "\n") {
+    if (operator === "|") {
       frame.hasPatternToken = true;
     }
     return true;
   }
-  if (op === ";;" || op === ";&" || op === ";;&") {
+  if (operator === ";;" || operator === ";&" || operator === ";;&") {
     frame.hasLeadingParen = false;
     frame.hasPatternToken = false;
     frame.patternParenDepth = 0;
@@ -484,58 +490,80 @@ function _stepParenCasePatternOp(
   return false;
 }
 
+/** Handles `(` and `)` grouping operators inside `_scanParenSubstitution`. */
+function _stepParenGroupingOperator(
+  operator: string,
+  nextIndex: number,
+  top: ParenScanFrame | undefined,
+  state: ParenScanState,
+): { ok: true; nextIndex: number } | { ok: false } {
+  if (operator === "(") {
+    state.frames.push({ kind: "paren" });
+    state.atCommandPos = true;
+    return { ok: true, nextIndex };
+  }
+  if (top?.kind !== "paren") {
+    return { ok: false };
+  }
+  state.frames.pop();
+  state.atCommandPos = true;
+  return { ok: true, nextIndex };
+}
+
 /** Handles one matched operator token inside `_scanParenSubstitution`. */
 function _stepParenOperator(
   input: string,
-  opMatch: Readonly<{ token: ShellOperatorToken; nextIndex: number }>,
+  operatorMatch: Readonly<{ token: ShellOperatorToken; nextIndex: number }>,
   state: ParenScanState,
 ): { ok: true; nextIndex: number } | { ok: false } {
-  const op = opMatch.token.value;
+  const operator = operatorMatch.token.value;
   if (state.expectHeredocDelim !== undefined) {
     return { ok: false };
   }
   state.expectRedirectTarget = false;
   const top = state.frames[state.frames.length - 1];
   if (top?.kind === "case" && top.phase !== "body") {
-    if (top.phase === "in" && op === "\n") {
-      return { ok: true, nextIndex: opMatch.nextIndex };
+    if (top.phase === "in" && operator === "\n") {
+      return { ok: true, nextIndex: operatorMatch.nextIndex };
     }
-    return top.phase === "pattern" && _stepParenCasePatternOp(op, top, state)
-      ? { ok: true, nextIndex: opMatch.nextIndex }
+    return top.phase === "pattern" &&
+      _stepParenCasePatternOp(operator, top, state)
+      ? { ok: true, nextIndex: operatorMatch.nextIndex }
       : { ok: false };
   }
-  if (_PAREN_REDIRECT_OPS.has(op)) {
+  if (_PAREN_REDIRECT_OPS.has(operator)) {
     state.expectRedirectTarget = true;
-    if (op === "<<" || op === "<<-") {
-      state.expectHeredocDelim = { stripTabs: op === "<<-" };
+    if (operator === "<<" || operator === "<<-") {
+      state.expectHeredocDelim = { stripTabs: operator === "<<-" };
     }
-    return { ok: true, nextIndex: opMatch.nextIndex };
+    return { ok: true, nextIndex: operatorMatch.nextIndex };
   }
-  if (op === "(") {
-    state.frames.push({ kind: "paren" });
-    state.atCommandPos = true;
-    return { ok: true, nextIndex: opMatch.nextIndex };
+  if (operator === "(" || operator === ")") {
+    return _stepParenGroupingOperator(
+      operator,
+      operatorMatch.nextIndex,
+      top,
+      state,
+    );
   }
-  if (op === ")") {
-    if (top?.kind !== "paren") {
-      return { ok: false };
-    }
-    state.frames.pop();
-    state.atCommandPos = true;
-    return { ok: true, nextIndex: opMatch.nextIndex };
-  }
-  return _stepParenListOperator(input, op, opMatch.nextIndex, top, state);
+  return _stepParenListOperator(
+    input,
+    operator,
+    operatorMatch.nextIndex,
+    top,
+    state,
+  );
 }
 
 /** Handles separators, `;;`, and heredoc newlines inside `$(...)` scan. */
 function _stepParenListOperator(
   input: string,
-  op: string,
+  operator: string,
   nextIndex: number,
   top: ParenScanFrame | undefined,
   state: ParenScanState,
 ): { ok: true; nextIndex: number } | { ok: false } {
-  if (op === ";;" || op === ";&" || op === ";;&") {
+  if (operator === ";;" || operator === ";&" || operator === ";;&") {
     if (top?.kind === "case") {
       top.phase = "pattern";
       top.hasLeadingParen = false;
@@ -545,7 +573,7 @@ function _stepParenListOperator(
     state.atCommandPos = true;
     return { ok: true, nextIndex };
   }
-  if (op === "\n" && state.pendingHeredocs.length > 0) {
+  if (operator === "\n" && state.pendingHeredocs.length > 0) {
     state.atCommandPos = true;
     const consumed = _consumeHeredocs(
       input,
@@ -557,13 +585,13 @@ function _stepParenListOperator(
       ? { ok: true, nextIndex: consumed.nextIndex }
       : { ok: false };
   }
-  if (_PAREN_SEPARATOR_OPS.has(op)) {
+  if (_PAREN_SEPARATOR_OPS.has(operator)) {
     state.atCommandPos = true;
   }
   return { ok: true, nextIndex };
 }
 
-/** Applies one word token while inside a `case` header or pattern in `$(...)`. */
+/** Applies one word inside a `case` header or pattern inside `$(...)`. */
 function _stepParenCaseWord(
   word: Readonly<ShellWord>,
   frame: ParenCaseFrame,
@@ -632,11 +660,11 @@ function _stepParenWord(
   state: ParenScanState,
   depth: number,
 ): { ok: true; nextIndex: number } | { ok: false } {
-  const wordRes = _scanWord(input, index, depth);
-  if (!wordRes.ok) {
+  const wordResult = _scanWord(input, index, depth);
+  if (!wordResult.ok) {
     return { ok: false };
   }
-  const { word } = wordRes.token;
+  const { word } = wordResult.token;
   if (state.expectHeredocDelim !== undefined) {
     state.pendingHeredocs.push({
       delimiter: word.value,
@@ -645,53 +673,56 @@ function _stepParenWord(
     });
     state.expectHeredocDelim = undefined;
     state.expectRedirectTarget = false;
-    return { ok: true, nextIndex: wordRes.nextIndex };
+    return { ok: true, nextIndex: wordResult.nextIndex };
   }
   if (state.expectRedirectTarget) {
     state.expectRedirectTarget = false;
-    return { ok: true, nextIndex: wordRes.nextIndex };
+    return { ok: true, nextIndex: wordResult.nextIndex };
   }
   const top = state.frames[state.frames.length - 1];
   if (top?.kind === "case" && top.phase !== "body") {
     return _stepParenCaseWord(word, top, state)
-      ? { ok: true, nextIndex: wordRes.nextIndex }
+      ? { ok: true, nextIndex: wordResult.nextIndex }
       : { ok: false };
   }
   _applyParenCommandWord(word, top, state);
-  return { ok: true, nextIndex: wordRes.nextIndex };
+  return { ok: true, nextIndex: wordResult.nextIndex };
 }
 
-/** Advances `_scanParenSubstitution` by one whitespace, comment, or token step. */
+/** Advances `_scanParenSubstitution` by one whitespace or token step. */
 function _stepParenScanAt(
   input: string,
   index: number,
   state: ParenScanState,
   depth: number,
 ): { ok: true; nextIndex: number } | { ok: false } {
-  const ch = input[index] ?? "";
-  if (ch === " " || ch === "\t" || ch === "\r") {
+  const character = input[index] ?? "";
+  if (character === " " || character === "\t" || character === "\r") {
     return { ok: true, nextIndex: index + 1 };
   }
-  if (ch === "#") {
-    const nl = input.indexOf("\n", index);
-    return { ok: true, nextIndex: nl === -1 ? input.length : nl };
+  if (character === "#") {
+    const newlineIndex = input.indexOf("\n", index);
+    return {
+      ok: true,
+      nextIndex: newlineIndex === -1 ? input.length : newlineIndex,
+    };
   }
-  if ((ch === "<" || ch === ">") && input[index + 1] === "(") {
-    const sub = _scanParenSubstitution(input, index + 1, depth + 1);
-    if (!sub.ok) {
+  if ((character === "<" || character === ">") && input[index + 1] === "(") {
+    const substitution = _scanParenSubstitution(input, index + 1, depth + 1);
+    if (!substitution.ok) {
       return { ok: false };
     }
     state.atCommandPos = false;
     state.expectRedirectTarget = false;
-    return { ok: true, nextIndex: sub.nextIndex };
+    return { ok: true, nextIndex: substitution.nextIndex };
   }
-  const opMatch = _matchOperator(input, index);
-  return opMatch !== undefined
-    ? _stepParenOperator(input, opMatch, state)
+  const operatorMatch = _matchOperator(input, index);
+  return operatorMatch !== undefined
+    ? _stepParenOperator(input, operatorMatch, state)
     : _stepParenWord(input, index, state, depth + 1);
 }
 
-/** Advances past balanced `$(...)` or `<(...)` or `>(...)`, returning inner text. */
+/** Advances past balanced `$(...)`, `<(...)`, or `>(...)` substitutions. */
 function _scanParenSubstitution(
   input: string,
   openParenIndex: number,
@@ -732,8 +763,8 @@ function _scanBacktickSubstitution(
   let index = startIndex + 1;
   let inner = "";
   while (index < input.length) {
-    const ch = input[index];
-    if (ch === "\\") {
+    const character = input[index];
+    if (character === "\\") {
       const escaped = input[index + 1];
       if (escaped === undefined) {
         return { ok: false };
@@ -742,10 +773,10 @@ function _scanBacktickSubstitution(
       index += 2;
       continue;
     }
-    if (ch === "`") {
+    if (character === "`") {
       return { ok: true, inner, nextIndex: index + 1 };
     }
-    inner = `${inner}${ch}`;
+    inner = `${inner}${character}`;
     index += 1;
   }
   return { ok: false };
@@ -772,10 +803,10 @@ function _scanDollar(
   accum: WordAccum,
   inDoubleQuotes = false,
   depth = 0,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
-  const next = input[index + 1];
+): NestedScanStep {
+  const nextChar = input[index + 1];
   const isExpansion =
-    next === "(" || next === "{" || _isVarExpansionStart(input, index);
+    nextChar === "(" || nextChar === "{" || _isVarExpansionStart(input, index);
   if (!isExpansion) {
     accum.raw = `${accum.raw}$`;
     accum.value = `${accum.value}$`;
@@ -799,19 +830,19 @@ function _scanSingleQuoted(
   input: string,
   startIndex: number,
   accum: WordAccum,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
-  const closeIdx = input.indexOf("'", startIndex + 1);
-  if (closeIdx === -1) {
+): NestedScanStep {
+  const closeIndex = input.indexOf("'", startIndex + 1);
+  if (closeIndex === -1) {
     return { ok: false, reason: "Unclosed single quote in shell command." };
   }
   accum.hasQuote = true;
   if (!accum.seenEquals) {
     accum.hasQuotedBeforeEquals = true;
   }
-  const inner = input.slice(startIndex + 1, closeIdx);
+  const inner = input.slice(startIndex + 1, closeIndex);
   accum.raw = `${accum.raw}'${inner}'`;
   accum.value = `${accum.value}${inner}`;
-  return { ok: true, nextIndex: closeIdx + 1 };
+  return { ok: true, nextIndex: closeIndex + 1 };
 }
 
 type AnsiCEscapeResult =
@@ -844,11 +875,11 @@ function _decodeAnsiCUnicode(
   index: number,
   maxDigits: number,
 ): AnsiCEscapeResult {
-  const esc = input[index + 1] ?? "u";
+  const escapeChar = input[index + 1] ?? "u";
   const hexRegex = maxDigits === 4 ? /^[0-9a-fA-F]{1,4}/ : /^[0-9a-fA-F]{1,8}/;
   const match = hexRegex.exec(input.slice(index + 2));
   if (match === null) {
-    return { ok: true, text: `\\${esc}`, nextIndex: index + 2 };
+    return { ok: true, text: `\\${escapeChar}`, nextIndex: index + 2 };
   }
   const codePoint = Number.parseInt(match[0], 16);
   if (codePoint === 0) {
@@ -866,15 +897,15 @@ function _decodeAnsiCUnicode(
 
 /** Decodes one backslash escape sequence inside bash ANSI-C `$'...'` quotes. */
 function _decodeAnsiCEscape(input: string, index: number): AnsiCEscapeResult {
-  const esc = input[index + 1];
-  if (esc === undefined) {
+  const escapeChar = input[index + 1];
+  if (escapeChar === undefined) {
     return { ok: false, reason: "Unclosed ANSI-C quote in shell command." };
   }
-  const simple = _ANSI_C_SIMPLE_ESCAPES[esc];
+  const simple = _ANSI_C_SIMPLE_ESCAPES[escapeChar];
   if (simple !== undefined) {
     return { ok: true, text: simple, nextIndex: index + 2 };
   }
-  if (esc === "x") {
+  if (escapeChar === "x") {
     const match = /^[0-9a-fA-F]{1,2}/.exec(input.slice(index + 2));
     if (match === null) {
       return { ok: true, text: "\\x", nextIndex: index + 2 };
@@ -884,21 +915,21 @@ function _decodeAnsiCEscape(input: string, index: number): AnsiCEscapeResult {
       ? { ok: false, reason: "ANSI-C quote contains a NUL byte." }
       : { ok: true, byte, nextIndex: index + 2 + match[0].length };
   }
-  if (/^[0-7]$/.test(esc)) {
+  if (/^[0-7]$/.test(escapeChar)) {
     const match = /^[0-7]{1,3}/.exec(input.slice(index + 1));
-    const digits = match?.[0] ?? esc;
+    const digits = match?.[0] ?? escapeChar;
     const byte = Number.parseInt(digits, 8) & 0xff;
     return byte === 0
       ? { ok: false, reason: "ANSI-C quote contains a NUL byte." }
       : { ok: true, byte, nextIndex: index + 1 + digits.length };
   }
-  if (esc === "u" || esc === "U") {
-    return _decodeAnsiCUnicode(input, index, esc === "u" ? 4 : 8);
+  if (escapeChar === "u" || escapeChar === "U") {
+    return _decodeAnsiCUnicode(input, index, escapeChar === "u" ? 4 : 8);
   }
-  if (esc === "c") {
+  if (escapeChar === "c") {
     return _decodeAnsiCControl(input, index);
   }
-  return { ok: true, text: `\\${esc}`, nextIndex: index + 2 };
+  return { ok: true, text: `\\${escapeChar}`, nextIndex: index + 2 };
 }
 
 /** Flushes buffered ANSI-C hex/octal bytes as UTF-8 text. */
@@ -916,7 +947,7 @@ function _scanAnsiCQuoted(
   input: string,
   startIndex: number,
   accum: WordAccum,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
+): NestedScanStep {
   accum.hasQuote = true;
   if (!accum.seenEquals) {
     accum.hasQuotedBeforeEquals = true;
@@ -925,14 +956,14 @@ function _scanAnsiCQuoted(
   let inner = "";
   const pendingBytes: number[] = [];
   while (index < input.length) {
-    const ch = input[index];
-    if (ch === "'") {
+    const character = input[index];
+    if (character === "'") {
       inner = `${inner}${_flushAnsiCBytes(pendingBytes)}`;
       accum.raw = `${accum.raw}${input.slice(startIndex, index + 1)}`;
       accum.value = `${accum.value}${inner}`;
       return { ok: true, nextIndex: index + 1 };
     }
-    if (ch === "\\") {
+    if (character === "\\") {
       const decoded = _decodeAnsiCEscape(input, index);
       if (!decoded.ok) {
         return decoded;
@@ -945,10 +976,25 @@ function _scanAnsiCQuoted(
       index = decoded.nextIndex;
       continue;
     }
-    inner = `${inner}${_flushAnsiCBytes(pendingBytes)}${ch}`;
+    inner = `${inner}${_flushAnsiCBytes(pendingBytes)}${character}`;
     index += 1;
   }
   return { ok: false, reason: "Unclosed ANSI-C quote in shell command." };
+}
+
+/** Scans a backtick substitution and records it into `accum`. */
+function _scanBacktickIntoWord(
+  input: string,
+  index: number,
+  accum: WordAccum,
+  unclosedReason: string,
+): NestedScanStep {
+  const backtick = _scanBacktickSubstitution(input, index);
+  if (!backtick.ok) {
+    return { ok: false, reason: unclosedReason };
+  }
+  accum.embeddedCommands.push(backtick.inner);
+  return _appendExpansionPart(input, index, backtick.nextIndex, accum);
 }
 
 /** Processes one character inside a double-quoted string. */
@@ -957,35 +1003,38 @@ function _scanDoubleQuotedStep(
   index: number,
   accum: WordAccum,
   depth = 0,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
-  const ch = input[index] ?? "";
-  if (ch === "\\") {
-    const next = input[index + 1];
-    if (next === undefined) {
+): NestedScanStep {
+  const character = input[index] ?? "";
+  if (character === "\\") {
+    const nextChar = input[index + 1];
+    if (nextChar === undefined) {
       return { ok: false, reason: "Unclosed escape inside double quotes." };
     }
-    if (next === "\n") {
+    if (nextChar === "\n") {
       return { ok: true, nextIndex: index + 2 };
     }
     const isEscapable =
-      next === "$" || next === "`" || next === '"' || next === "\\";
-    accum.raw = `${accum.raw}\\${next}`;
-    accum.value = `${accum.value}${isEscapable ? next : `\\${next}`}`;
+      nextChar === "$" ||
+      nextChar === "`" ||
+      nextChar === '"' ||
+      nextChar === "\\";
+    accum.raw = `${accum.raw}\\${nextChar}`;
+    accum.value = `${accum.value}${isEscapable ? nextChar : `\\${nextChar}`}`;
     return { ok: true, nextIndex: index + 2 };
   }
-  if (ch === "$") {
+  if (character === "$") {
     return _scanDollar(input, index, accum, true, depth);
   }
-  if (ch === "`") {
-    const bt = _scanBacktickSubstitution(input, index);
-    if (!bt.ok) {
-      return { ok: false, reason: "Unclosed backtick in double quotes." };
-    }
-    accum.embeddedCommands.push(bt.inner);
-    return _appendExpansionPart(input, index, bt.nextIndex, accum);
+  if (character === "`") {
+    return _scanBacktickIntoWord(
+      input,
+      index,
+      accum,
+      "Unclosed backtick in double quotes.",
+    );
   }
-  accum.raw = `${accum.raw}${ch}`;
-  accum.value = `${accum.value}${ch}`;
+  accum.raw = `${accum.raw}${character}`;
+  accum.value = `${accum.value}${character}`;
   return { ok: true, nextIndex: index + 1 };
 }
 
@@ -995,7 +1044,7 @@ function _scanDoubleQuoted(
   startIndex: number,
   accum: WordAccum,
   depth = 0,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
+): NestedScanStep {
   accum.hasQuote = true;
   if (!accum.seenEquals) {
     accum.hasQuotedBeforeEquals = true;
@@ -1021,20 +1070,20 @@ function _scanUnquotedEscape(
   input: string,
   index: number,
   accum: WordAccum,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
-  const next = input[index + 1];
-  if (next === undefined) {
+): NestedScanStep {
+  const nextChar = input[index + 1];
+  if (nextChar === undefined) {
     return { ok: false, reason: "Trailing backslash in shell command." };
   }
-  if (next === "\n") {
+  if (nextChar === "\n") {
     return { ok: true, nextIndex: index + 2 };
   }
   accum.hasQuote = true;
   if (!accum.seenEquals) {
     accum.hasQuotedBeforeEquals = true;
   }
-  accum.raw = `${accum.raw}\\${next}`;
-  accum.value = `${accum.value}${next}`;
+  accum.raw = `${accum.raw}\\${nextChar}`;
+  accum.value = `${accum.value}${nextChar}`;
   return { ok: true, nextIndex: index + 2 };
 }
 
@@ -1044,44 +1093,44 @@ function _scanUnquotedChar(
   index: number,
   accum: WordAccum,
   depth = 0,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
-  const ch = input[index] ?? "";
-  if (ch === "\\") {
+): NestedScanStep {
+  const character = input[index] ?? "";
+  if (character === "\\") {
     return _scanUnquotedEscape(input, index, accum);
   }
-  if (ch === "'") {
+  if (character === "'") {
     return _scanSingleQuoted(input, index, accum);
   }
-  if (ch === '"') {
+  if (character === '"') {
     return _scanDoubleQuoted(input, index, accum, depth);
   }
-  if (ch === "$" && input[index + 1] === "'") {
+  if (character === "$" && input[index + 1] === "'") {
     return _scanAnsiCQuoted(input, index, accum);
   }
-  if (ch === "$" && input[index + 1] === '"') {
+  if (character === "$" && input[index + 1] === '"') {
     return _scanDoubleQuoted(input, index + 1, accum, depth);
   }
-  if (ch === "$") {
+  if (character === "$") {
     return _scanDollar(input, index, accum, false, depth);
   }
-  if (ch === "`") {
-    const bt = _scanBacktickSubstitution(input, index);
-    if (!bt.ok) {
-      return { ok: false, reason: "Unclosed backtick substitution." };
-    }
-    accum.embeddedCommands.push(bt.inner);
-    return _appendExpansionPart(input, index, bt.nextIndex, accum);
+  if (character === "`") {
+    return _scanBacktickIntoWord(
+      input,
+      index,
+      accum,
+      "Unclosed backtick substitution.",
+    );
   }
-  if (ch === "*" || ch === "?" || ch === "[") {
+  if (character === "*" || character === "?" || character === "[") {
     accum.hasGlob = true;
     accum.hasExpansion = true;
   }
-  if (ch === "=") {
+  if (character === "=") {
     accum.seenEquals = true;
   }
-  accum.raw = `${accum.raw}${ch}`;
-  accum.value = `${accum.value}${ch}`;
-  accum.unquoted = `${accum.unquoted}${ch}`;
+  accum.raw = `${accum.raw}${character}`;
+  accum.value = `${accum.value}${character}`;
+  accum.unquoted = `${accum.unquoted}${character}`;
   return { ok: true, nextIndex: index + 1 };
 }
 
@@ -1094,8 +1143,8 @@ function _classifyLeadingTilde(accum: WordAccum): void {
     accum.hasLeadingUnquotedTilde = true;
     return;
   }
-  const slashIdx = accum.raw.indexOf("/");
-  const prefix = slashIdx === -1 ? accum.raw : accum.raw.slice(0, slashIdx);
+  const slashIndex = accum.raw.indexOf("/");
+  const prefix = slashIndex === -1 ? accum.raw : accum.raw.slice(0, slashIndex);
   if (
     !prefix.includes("'") &&
     !prefix.includes('"') &&
@@ -1183,12 +1232,12 @@ function _extractHeredocEmbedded(body: string): {
   const commands: string[] = [];
   let index = 0;
   while (index < body.length) {
-    const ch = body[index];
-    if (ch === "\\") {
+    const character = body[index];
+    if (character === "\\") {
       index += 2;
       continue;
     }
-    if (ch === "$") {
+    if (character === "$") {
       const scanned = _scanNestedDollar(body, index, commands, true, 0);
       if (!scanned.ok) {
         return { ok: false, commands };
@@ -1196,13 +1245,13 @@ function _extractHeredocEmbedded(body: string): {
       index = scanned.nextIndex;
       continue;
     }
-    if (ch === "`") {
-      const bt = _scanBacktickSubstitution(body, index);
-      if (!bt.ok) {
+    if (character === "`") {
+      const backtick = _scanBacktickSubstitution(body, index);
+      if (!backtick.ok) {
         return { ok: false, commands };
       }
-      commands.push(bt.inner);
-      index = bt.nextIndex;
+      commands.push(backtick.inner);
+      index = backtick.nextIndex;
       continue;
     }
     index += 1;
@@ -1216,16 +1265,16 @@ function _consumeSingleHeredoc(
   startIndex: number,
   spec: Readonly<PendingHeredoc>,
   embeddedOut: string[],
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
+): NestedScanStep {
   let index = startIndex;
   const bodyLines: string[] = [];
   let closed = false;
   while (index <= input.length) {
-    const nl = input.indexOf("\n", index);
-    const lineEnd = nl === -1 ? input.length : nl;
+    const newlineIndex = input.indexOf("\n", index);
+    const lineEnd = newlineIndex === -1 ? input.length : newlineIndex;
     const rawLine = input.slice(index, lineEnd).replace(/\r$/, "");
     const candidate = spec.stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
-    index = nl === -1 ? input.length + 1 : nl + 1;
+    index = newlineIndex === -1 ? input.length + 1 : newlineIndex + 1;
     if (candidate === spec.delimiter) {
       closed = true;
       break;
@@ -1240,8 +1289,8 @@ function _consumeSingleHeredoc(
     if (!extracted.ok) {
       return { ok: false, reason: "Unclosed substitution in heredoc body." };
     }
-    extracted.commands.forEach((cmd) => {
-      embeddedOut.push(cmd);
+    extracted.commands.forEach((nestedCommand) => {
+      embeddedOut.push(nestedCommand);
     });
   }
   return { ok: true, nextIndex: Math.min(index, input.length) };
@@ -1253,11 +1302,11 @@ function _consumeHeredocs(
   startIndex: number,
   heredocs: readonly PendingHeredoc[],
   embeddedOut: string[],
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
+): NestedScanStep {
   let index = startIndex;
-  let docIdx = 0;
-  while (docIdx < heredocs.length) {
-    const spec = heredocs[docIdx];
+  let docIndex = 0;
+  while (docIndex < heredocs.length) {
+    const spec = heredocs[docIndex];
     if (spec === undefined) {
       break;
     }
@@ -1266,7 +1315,7 @@ function _consumeHeredocs(
       return consumed;
     }
     index = consumed.nextIndex;
-    docIdx += 1;
+    docIndex += 1;
   }
   return { ok: true, nextIndex: index };
 }
@@ -1283,16 +1332,19 @@ function _stepTokenize(
   command: string,
   index: number,
   state: LexerState,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
-  const ch = command[index] ?? "";
-  if (ch === " " || ch === "\t" || ch === "\r") {
+): NestedScanStep {
+  const character = command[index] ?? "";
+  if (character === " " || character === "\t" || character === "\r") {
     return { ok: true, nextIndex: index + 1 };
   }
-  if (ch === "#") {
-    const nl = command.indexOf("\n", index);
-    return { ok: true, nextIndex: nl === -1 ? command.length : nl };
+  if (character === "#") {
+    const newlineIndex = command.indexOf("\n", index);
+    return {
+      ok: true,
+      nextIndex: newlineIndex === -1 ? command.length : newlineIndex,
+    };
   }
-  if ((ch === "<" || ch === ">") && command[index + 1] === "(") {
+  if ((character === "<" || character === ">") && command[index + 1] === "(") {
     const parsed = _scanParenSubstitution(command, index + 1);
     if (!parsed.ok) {
       return { ok: false, reason: "Unclosed process substitution." };
@@ -1314,9 +1366,9 @@ function _stepTokenize(
     });
     return { ok: true, nextIndex: parsed.nextIndex };
   }
-  const opMatch = _matchOperator(command, index);
-  if (opMatch !== undefined) {
-    return _applyOperatorToken(command, opMatch, state);
+  const operatorMatch = _matchOperator(command, index);
+  if (operatorMatch !== undefined) {
+    return _applyOperatorToken(command, operatorMatch, state);
   }
   return _applyWordToken(command, index, state);
 }
@@ -1324,23 +1376,28 @@ function _stepTokenize(
 /** Records a matched operator token and handles heredoc trigger/consumption. */
 function _applyOperatorToken(
   command: string,
-  opMatch: Readonly<{ token: ShellOperatorToken; nextIndex: number }>,
+  operatorMatch: Readonly<{ token: ShellOperatorToken; nextIndex: number }>,
   state: LexerState,
-): { ok: true; nextIndex: number } | { ok: false; reason: string } {
-  state.tokens.push(opMatch.token);
-  if (opMatch.token.value === "<<" || opMatch.token.value === "<<-") {
-    state.expectHeredocDelim = { stripTabs: opMatch.token.value === "<<-" };
-    return { ok: true, nextIndex: opMatch.nextIndex };
+): NestedScanStep {
+  state.tokens.push(operatorMatch.token);
+  if (
+    operatorMatch.token.value === "<<" ||
+    operatorMatch.token.value === "<<-"
+  ) {
+    state.expectHeredocDelim = {
+      stripTabs: operatorMatch.token.value === "<<-",
+    };
+    return { ok: true, nextIndex: operatorMatch.nextIndex };
   }
-  if (opMatch.token.value === "\n" && state.pendingHeredocs.length > 0) {
+  if (operatorMatch.token.value === "\n" && state.pendingHeredocs.length > 0) {
     return _consumeHeredocs(
       command,
-      opMatch.nextIndex,
+      operatorMatch.nextIndex,
       state.pendingHeredocs.splice(0),
       state.embeddedFromHeredocs,
     );
   }
-  return { ok: true, nextIndex: opMatch.nextIndex };
+  return { ok: true, nextIndex: operatorMatch.nextIndex };
 }
 
 /** Scans and records a word token, capturing pending heredoc delimiters. */

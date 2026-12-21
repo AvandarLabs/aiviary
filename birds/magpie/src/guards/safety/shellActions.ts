@@ -70,7 +70,7 @@ const _SEPARATOR_OPS = new Set([
 type SegmentResult = {
   words: ShellWord[];
   redirects: ParsedRedirect[];
-  trailingOp: string | undefined;
+  trailingOperator: string | undefined;
   nextIndex: number;
 };
 
@@ -98,7 +98,7 @@ function _readSimpleSegment(
       return {
         words,
         redirects,
-        trailingOp: token.value,
+        trailingOperator: token.value,
         nextIndex: index + 1,
       };
     }
@@ -113,10 +113,10 @@ function _readSimpleSegment(
     words.push(token.word);
     index += 1;
   }
-  return { words, redirects, trailingOp: undefined, nextIndex: index };
+  return { words, redirects, trailingOperator: undefined, nextIndex: index };
 }
 
-/** Consumes consecutive redirects appearing immediately after `)` in a subshell. */
+/** Consumes consecutive redirects immediately following `)` in a subshell. */
 function _readPostGroupRedirects(
   tokens: readonly ShellToken[],
   startIndex: number,
@@ -126,8 +126,9 @@ function _readPostGroupRedirects(
   while (index < tokens.length) {
     const token = tokens[index];
     if (token?.kind === "operator" && _REDIRECT_OPS.has(token.value)) {
-      const targetTok = tokens[index + 1];
-      const target = targetTok?.kind === "word" ? targetTok.word : undefined;
+      const targetToken = tokens[index + 1];
+      const target =
+        targetToken?.kind === "word" ? targetToken.word : undefined;
       redirects.push({ operator: token.value, fd: token.fd, target });
       index += target !== undefined ? 2 : 1;
       continue;
@@ -154,22 +155,26 @@ function _unwrapDirBuiltinWords(words: readonly ShellWord[]): ShellWord[] {
       continue;
     }
     if (headName === "command") {
-      let idx = 1;
-      while (idx < current.length) {
-        const val = current[idx]?.value ?? "";
-        if (!val.startsWith("--") && val.startsWith("-") && /[vV]/.test(val)) {
+      let wordIndex = 1;
+      while (wordIndex < current.length) {
+        const wordValue = current[wordIndex]?.value ?? "";
+        if (
+          !wordValue.startsWith("--") &&
+          wordValue.startsWith("-") &&
+          /[vV]/.test(wordValue)
+        ) {
           return [];
         }
-        if (val === "--") {
-          idx += 1;
+        if (wordValue === "--") {
+          wordIndex += 1;
           break;
         }
-        if (!val.startsWith("-") || val === "-") {
+        if (!wordValue.startsWith("-") || wordValue === "-") {
           break;
         }
-        idx += 1;
+        wordIndex += 1;
       }
-      current = current.slice(idx);
+      current = current.slice(wordIndex);
       continue;
     }
     break;
@@ -196,36 +201,39 @@ function _findStaticCdTarget(
   return target;
 }
 
-/** Updates working directory context after a `cd`, `pushd`, or `popd` command. */
+type ApplyDirectoryChangeOptions = {
+  words: readonly ShellWord[];
+  trailingOperator: string | undefined;
+  previousOperator: string | undefined;
+  isConditionalContext: boolean;
+  ctx: Readonly<CommandContext>;
+};
+
+/** Updates working-directory context after a `cd`, `pushd`, or `popd`. */
 function _applyDirectoryChange(
-  options: Readonly<{
-    words: readonly ShellWord[];
-    trailingOp: string | undefined;
-    prevOp: string | undefined;
-    isConditionalContext: boolean;
-    ctx: Readonly<CommandContext>;
-  }>,
+  options: Readonly<ApplyDirectoryChangeOptions>,
 ): { ctx: CommandContext; changedCwd: boolean } {
-  const { trailingOp, prevOp, isConditionalContext, ctx } = options;
+  const { trailingOperator, previousOperator, isConditionalContext, ctx } =
+    options;
   const effectiveWords = _unwrapDirBuiltinWords(options.words);
   const head = effectiveWords[0];
   if (head === undefined) {
     return { ctx: { ...ctx }, changedCwd: false };
   }
-  const cmdName = posix.basename(head.value);
-  if (cmdName === "pushd" || cmdName === "popd") {
+  const commandName = posix.basename(head.value);
+  if (commandName === "pushd" || commandName === "popd") {
     return { ctx: { ...ctx, hasUnresolvedCwd: true }, changedCwd: true };
   }
-  if (cmdName !== "cd") {
+  if (commandName !== "cd") {
     return { ctx: { ...ctx }, changedCwd: false };
   }
   const target = _findStaticCdTarget(effectiveWords);
-  const isPipeline = prevOp === "|" || prevOp === "|&";
+  const isPipeline = previousOperator === "|" || previousOperator === "|&";
   if (
     target === undefined ||
     isConditionalContext ||
     isPipeline ||
-    trailingOp !== "&&"
+    trailingOperator !== "&&"
   ) {
     return { ctx: { ...ctx, hasUnresolvedCwd: true }, changedCwd: true };
   }
@@ -265,7 +273,7 @@ type ParseWalkState = {
   controlDepth: number;
   listHasCd: boolean;
   inOrBranch: boolean;
-  prevOp: string | undefined;
+  previousOperator: string | undefined;
 };
 
 /** Returns the top structural frame on `state.contextStack`. */
@@ -285,7 +293,7 @@ function _pushWordEmbeddedActions(
   });
 }
 
-/** Closes the active `case` frame on `esac` without touching subshell frames. */
+/** Closes the active `case` frame on `esac` without popping subshells. */
 function _closeCaseFrame(state: ParseWalkState): void {
   const top = _topContextFrame(state);
   if (top?.kind !== "case") {
@@ -299,11 +307,11 @@ function _closeCaseFrame(state: ParseWalkState): void {
 
 /** Applies one operator token inside a `case` pattern list before `)`. */
 function _applyCasePatternOperator(
-  op: string,
+  operator: string,
   frame: SavedCaseFrame,
   state: ParseWalkState,
 ): void {
-  if (op === "(") {
+  if (operator === "(") {
     if (!frame.hasPatternToken && !frame.hasLeadingParen) {
       frame.hasLeadingParen = true;
     } else {
@@ -311,20 +319,20 @@ function _applyCasePatternOperator(
     }
     return;
   }
-  if (op === ")") {
+  if (operator === ")") {
     if (frame.patternParenDepth > 0) {
       frame.patternParenDepth -= 1;
     } else {
       frame.phase = "body";
-      state.prevOp = undefined;
+      state.previousOperator = undefined;
     }
     return;
   }
-  if (op === "|") {
+  if (operator === "|") {
     frame.hasPatternToken = true;
     return;
   }
-  if (op === ";;" || op === ";&" || op === ";;&") {
+  if (operator === ";;" || operator === ";&" || operator === ";;&") {
     frame.hasLeadingParen = false;
     frame.hasPatternToken = false;
     frame.patternParenDepth = 0;
@@ -385,13 +393,13 @@ function _stepCaseToken(
 
 /** Applies separator operator effects onto directory-context tracking state. */
 function _applyTrailingOperator(
-  op: string | undefined,
+  operator: string | undefined,
   state: ParseWalkState,
 ): void {
-  if (op === undefined) {
+  if (operator === undefined) {
     return;
   }
-  if (op === ";;" || op === ";&" || op === ";;&") {
+  if (operator === ";;" || operator === ";&" || operator === ";;&") {
     const top = _topContextFrame(state);
     if (top?.kind === "case") {
       top.phase = "pattern";
@@ -400,29 +408,29 @@ function _applyTrailingOperator(
       top.patternParenDepth = 0;
     }
   }
-  if (op === "||") {
+  if (operator === "||") {
     if (state.listHasCd) {
       state.ctx = { ...state.ctx, hasUnresolvedCwd: true };
     }
     state.inOrBranch = true;
-    state.prevOp = op;
+    state.previousOperator = operator;
     return;
   }
-  if (_LIST_BOUNDARY_OPS.has(op)) {
+  if (_LIST_BOUNDARY_OPS.has(operator)) {
     if (state.listHasCd) {
       state.ctx = { ...state.ctx, hasUnresolvedCwd: true };
     }
     state.listHasCd = false;
     state.inOrBranch = false;
-    state.prevOp = op;
+    state.previousOperator = operator;
     return;
   }
-  state.prevOp = op;
+  state.previousOperator = operator;
 }
 
 /** Pushes or pops subshell context when encountering `(` or `)`. */
-function _applySubshellParen(op: string, state: ParseWalkState): void {
-  if (op === "(") {
+function _applySubshellParen(operator: string, state: ParseWalkState): void {
+  if (operator === "(") {
     state.contextStack.push({
       kind: "subshell",
       ctx: { ...state.ctx },
@@ -431,11 +439,11 @@ function _applySubshellParen(op: string, state: ParseWalkState): void {
     });
     state.listHasCd = false;
     state.inOrBranch = false;
-    state.prevOp = undefined;
+    state.previousOperator = undefined;
     return;
   }
   const top = _topContextFrame(state);
-  if (op === ")" && top?.kind === "subshell") {
+  if (operator === ")" && top?.kind === "subshell") {
     state.contextStack.pop();
     state.ctx = top.ctx;
     state.listHasCd = top.listHasCd;
@@ -458,8 +466,8 @@ function _consumeSimpleSegment(
     );
     const cdUpdate = _applyDirectoryChange({
       words: segment.words,
-      trailingOp: segment.trailingOp,
-      prevOp: state.prevOp,
+      trailingOperator: segment.trailingOperator,
+      previousOperator: state.previousOperator,
       isConditionalContext: state.controlDepth > 0 || state.inOrBranch,
       ctx: state.ctx,
     });
@@ -468,10 +476,10 @@ function _consumeSimpleSegment(
       state.listHasCd = true;
     }
   }
-  if (segment.trailingOp === "(" || segment.trailingOp === ")") {
-    _applySubshellParen(segment.trailingOp, state);
+  if (segment.trailingOperator === "(" || segment.trailingOperator === ")") {
+    _applySubshellParen(segment.trailingOperator, state);
   } else {
-    _applyTrailingOperator(segment.trailingOp, state);
+    _applyTrailingOperator(segment.trailingOperator, state);
   }
   return segment.nextIndex;
 }
@@ -536,9 +544,11 @@ function _stepScriptToken(
   }
   if (token.kind === "operator" && token.value === ")") {
     _applySubshellParen(")", state);
-    const post = _readPostGroupRedirects(tokens, index + 1);
-    state.actions.push(...extractRedirectActions(post.redirects, state.ctx));
-    return post.nextIndex;
+    const postRedirects = _readPostGroupRedirects(tokens, index + 1);
+    state.actions.push(
+      ...extractRedirectActions(postRedirects.redirects, state.ctx),
+    );
+    return postRedirects.nextIndex;
   }
   if (token.kind === "operator" && _SEPARATOR_OPS.has(token.value)) {
     _applyTrailingOperator(token.value, state);
@@ -580,7 +590,7 @@ function _parseScript(
     controlDepth: 0,
     listHasCd: false,
     inOrBranch: false,
-    prevOp: undefined,
+    previousOperator: undefined,
   };
   let index = 0;
   while (index < tokenized.tokens.length) {

@@ -62,9 +62,9 @@ export function buildPrefixesFromRoot(normalizedPath: string): string[] {
     return part.length > 0;
   });
   return parts.reduce<string[]>(
-    (acc, part) => {
-      const previous = acc[acc.length - 1] ?? root;
-      return [...acc, join(previous, part)];
+    (prefixes, part) => {
+      const previous = prefixes[prefixes.length - 1] ?? root;
+      return [...prefixes, join(previous, part)];
     },
     [root],
   );
@@ -129,7 +129,7 @@ function _assertCleanAbsolutePath(inputPath: string, label: string): string {
     : normalized;
 }
 
-/** Validates one existing directory segment without traversing user symlinks. */
+/** Validates one existing directory segment without crossing user symlinks. */
 async function _validateDirectorySegment(
   options: Readonly<{
     prefix: string;
@@ -313,7 +313,7 @@ function _readStderr(error: unknown): string {
   return "";
 }
 
-/** Discovers Git admin dirs when `dir` is itself inside a `.git` or bare dir. */
+/** Discovers Git admin dirs when `dir` sits inside a `.git` or bare repo. */
 async function _discoverBareOrGitDir(
   dir: string,
   env: Readonly<Record<string, string>>,

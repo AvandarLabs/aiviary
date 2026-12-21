@@ -88,7 +88,7 @@ function _isOutputFileRedirect(redirect: Readonly<ParsedRedirect>): boolean {
   return _OUTPUT_REDIRECT_OPS.has(operator);
 }
 
-/** Extracts mutation actions from output redirects, ignoring fd dup and null. */
+/** Extracts actions from output redirects, ignoring fd dups and `/dev/null`. */
 export function extractRedirectActions(
   redirects: readonly ParsedRedirect[],
   ctx: Readonly<CommandContext>,
@@ -128,7 +128,7 @@ export function extractRedirectActions(
   return actions;
 }
 
-/** Extracts literal or unresolved write actions for `tee`/`touch`/`mkdir`/`sudo -e`. */
+/** Extracts literal or unresolved write actions for simple write commands. */
 function _extractWriteTargets(
   label: string,
   operands: readonly ShellWord[],
@@ -174,14 +174,16 @@ function _isRmRecursiveFlag(flag: string): boolean {
   );
 }
 
+type BuildDeleteTargetOptions = {
+  word: ShellWord;
+  isRecursive: boolean;
+  label: string;
+  ctx: Readonly<CommandContext>;
+};
+
 /** Builds one delete action for a target word. */
 function _buildDeleteTargetAction(
-  options: Readonly<{
-    word: ShellWord;
-    isRecursive: boolean;
-    label: string;
-    ctx: Readonly<CommandContext>;
-  }>,
+  options: Readonly<BuildDeleteTargetOptions>,
 ): ShellAction {
   const { word, isRecursive, label, ctx } = options;
   if (isDynamicWord(word)) {
@@ -247,15 +249,38 @@ type TransferParseState = {
   hasDynamicFlag: boolean;
 };
 
+type StepTransferOptionOptions = {
+  name: "mv" | "cp";
+  word: ShellWord;
+  nextWord: ShellWord | undefined;
+  index: number;
+  state: TransferParseState;
+};
+
+/** Parses clustered short flags (`-t`, `-T`) for `mv` or `cp`. */
+function _stepTransferShortFlags(
+  options: Readonly<StepTransferOptionOptions>,
+): number {
+  const { word, nextWord, index, state } = options;
+  const flags = word.value.slice(1);
+  const targetFlagIndex = flags.indexOf("t");
+  if (targetFlagIndex !== -1) {
+    const rest = flags.slice(targetFlagIndex + 1);
+    state.targetDir =
+      rest.length > 0
+        ? { ...word, value: rest, hasLeadingUnquotedTilde: false }
+        : nextWord;
+    return index + (rest.length > 0 ? 1 : 2);
+  }
+  if (flags.includes("T")) {
+    state.noTargetDir = true;
+  }
+  return index + 1;
+}
+
 /** Applies one option token in `mv` or `cp` argument parsing. */
 function _stepTransferOption(
-  options: Readonly<{
-    name: "mv" | "cp";
-    word: ShellWord;
-    nextWord: ShellWord | undefined;
-    index: number;
-    state: TransferParseState;
-  }>,
+  options: Readonly<StepTransferOptionOptions>,
 ): number {
   const { name, word, nextWord, index, state } = options;
   if (isDynamicWord(word)) {
@@ -285,22 +310,9 @@ function _stepTransferOption(
     state.preserveParents = true;
     return index + 1;
   }
-  if (!word.value.startsWith("--")) {
-    const flags = word.value.slice(1);
-    const tPos = flags.indexOf("t");
-    if (tPos !== -1) {
-      const rest = flags.slice(tPos + 1);
-      state.targetDir =
-        rest.length > 0
-          ? { ...word, value: rest, hasLeadingUnquotedTilde: false }
-          : nextWord;
-      return index + (rest.length > 0 ? 1 : 2);
-    }
-    if (flags.includes("T")) {
-      state.noTargetDir = true;
-    }
-  }
-  return index + 1;
+  return word.value.startsWith("--")
+    ? index + 1
+    : _stepTransferShortFlags(options);
 }
 
 /** Parses `mv` or `cp` flags, target-directory options, and operands. */
@@ -344,10 +356,10 @@ function _parseTransferArgs(
 
 /** Builds one `mv` source mutation action. */
 function _buildMoveSourceAction(
-  src: ShellWord,
+  source: ShellWord,
   ctx: Readonly<CommandContext>,
 ): ShellAction {
-  if (isDynamicWord(src)) {
+  if (isDynamicWord(source)) {
     return createUnresolvedAction(
       "move source",
       "Blocked mv: unresolved source path.",
@@ -357,8 +369,8 @@ function _buildMoveSourceAction(
     {
       kind: "move-source",
       label: "move source",
-      target: src.value,
-      targetUnquotedTilde: src.hasLeadingUnquotedTilde,
+      target: source.value,
+      targetUnquotedTilde: source.hasLeadingUnquotedTilde,
       destructive: true,
       alwaysConfirm: false,
     },
@@ -366,19 +378,21 @@ function _buildMoveSourceAction(
   );
 }
 
+type BuildTransferDestOptions = {
+  name: "mv" | "cp";
+  destination: ShellWord;
+  sources: readonly ShellWord[];
+  hasTargetDirFlag: boolean;
+  parsed: Readonly<TransferParseState>;
+  ctx: Readonly<CommandContext>;
+};
+
 /** Builds the destination mutation action for `mv` or `cp`. */
 function _buildTransferDestAction(
-  options: Readonly<{
-    name: "mv" | "cp";
-    dest: ShellWord;
-    sources: readonly ShellWord[];
-    hasTargetDirFlag: boolean;
-    parsed: Readonly<TransferParseState>;
-    ctx: Readonly<CommandContext>;
-  }>,
+  options: Readonly<BuildTransferDestOptions>,
 ): ShellAction {
-  const { name, dest, sources, hasTargetDirFlag, parsed, ctx } = options;
-  if (isDynamicWord(dest)) {
+  const { name, destination, sources, hasTargetDirFlag, parsed, ctx } = options;
+  if (isDynamicWord(destination)) {
     return createUnresolvedAction(
       `${name} destination`,
       `Blocked ${name}: unresolved destination path.`,
@@ -388,8 +402,8 @@ function _buildTransferDestAction(
     {
       kind: name === "mv" ? "move-dest" : "copy-dest",
       label: name === "mv" ? "move destination" : "copy destination",
-      target: dest.value,
-      targetUnquotedTilde: dest.hasLeadingUnquotedTilde,
+      target: destination.value,
+      targetUnquotedTilde: destination.hasLeadingUnquotedTilde,
       sources: sources.map(_toSourceOperand),
       targetDirectoryFlag: hasTargetDirFlag,
       noTargetDirectoryFlag: parsed.noTargetDir,
@@ -417,21 +431,21 @@ function _extractTransferActions(
   const sources = hasTargetDirFlag
     ? parsed.operands
     : parsed.operands.slice(0, -1);
-  const dest = hasTargetDirFlag
+  const destination = hasTargetDirFlag
     ? parsed.targetDir
     : parsed.operands[parsed.operands.length - 1];
-  if (dest === undefined || sources.length === 0) {
+  if (destination === undefined || sources.length === 0) {
     return [];
   }
   const sourceActions =
     name === "mv"
-      ? sources.map((src) => {
-          return _buildMoveSourceAction(src, ctx);
+      ? sources.map((source) => {
+          return _buildMoveSourceAction(source, ctx);
         })
       : [];
   const destAction = _buildTransferDestAction({
     name,
-    dest,
+    destination,
     sources,
     hasTargetDirFlag,
     parsed,
@@ -460,11 +474,14 @@ function _extractSimpleWriteCmd(
       continue;
     }
     if (!afterDoubleDash && word.value.startsWith("-") && word.value !== "-") {
-      const val = word.value;
+      const flagValue = word.value;
       const takesArg =
         (name === "touch" &&
-          ["-d", "--date", "-r", "--reference", "-t", "-A"].includes(val)) ||
-        (name === "mkdir" && ["-m", "--mode", "-Z", "--context"].includes(val));
+          ["-d", "--date", "-r", "--reference", "-t", "-A"].includes(
+            flagValue,
+          )) ||
+        (name === "mkdir" &&
+          ["-m", "--mode", "-Z", "--context"].includes(flagValue));
       index += takesArg ? 2 : 1;
       continue;
     }
@@ -482,17 +499,24 @@ function _extractSimpleWriteCmd(
 /** Splits `find` arguments into leading root paths and expression tokens. */
 function _splitFindArgs(args: readonly ShellWord[]): {
   roots: ShellWord[];
-  exprArgs: ShellWord[];
+  expressionArgs: ShellWord[];
 } {
   const roots: ShellWord[] = [];
   let index = 0;
   while (index < args.length) {
-    const val = args[index]?.value ?? "";
-    if (["-H", "-L", "-P", "-D"].includes(val) || /^-O\d*$/.test(val)) {
-      index += val === "-D" ? 2 : 1;
+    const tokenValue = args[index]?.value ?? "";
+    if (
+      ["-H", "-L", "-P", "-D"].includes(tokenValue) ||
+      /^-O\d*$/.test(tokenValue)
+    ) {
+      index += tokenValue === "-D" ? 2 : 1;
       continue;
     }
-    if (val.startsWith("-") || val === "(" || val === "!") {
+    if (
+      tokenValue.startsWith("-") ||
+      tokenValue === "(" ||
+      tokenValue === "!"
+    ) {
       break;
     }
     const rootWord = args[index];
@@ -501,7 +525,7 @@ function _splitFindArgs(args: readonly ShellWord[]): {
     }
     index += 1;
   }
-  return { roots, exprArgs: args.slice(index) };
+  return { roots, expressionArgs: args.slice(index) };
 }
 
 const _DEFAULT_FIND_ROOT: ShellWord = {
@@ -518,11 +542,11 @@ const _DEFAULT_FIND_ROOT: ShellWord = {
 
 /** Checks whether a subcommand passed to `xargs` or `find -exec` is risky. */
 function _isRiskySubcommand(
-  subWords: readonly ShellWord[],
+  subcommandWords: readonly ShellWord[],
   ctx: Readonly<CommandContext>,
   checkFindPlaceholder: boolean,
 ): boolean {
-  const first = subWords[0];
+  const first = subcommandWords[0];
   if (first === undefined) {
     return false;
   }
@@ -533,9 +557,13 @@ function _isRiskySubcommand(
     return true;
   }
   const startsWithWrapper = isWrapperCommandName(first);
-  const unwrapped = unwrapCommandPrefixes(subWords, ctx, (targets, nextCtx) => {
-    return _extractWriteTargets("sudo -e", targets, nextCtx);
-  });
+  const unwrapped = unwrapCommandPrefixes(
+    subcommandWords,
+    ctx,
+    (targets, nextCtx) => {
+      return _extractWriteTargets("sudo -e", targets, nextCtx);
+    },
+  );
   if (unwrapped.extra.length > 0) {
     return true;
   }
@@ -552,15 +580,17 @@ function _isRiskySubcommand(
 
 /** Extracts the command tokens following `find -exec`/`-execdir`/`-ok`. */
 function _sliceFindExecTokens(
-  exprArgs: readonly ShellWord[],
+  expressionArgs: readonly ShellWord[],
   startIndex: number,
 ): ShellWord[] {
-  const endIdx = exprArgs.findIndex((token, idx) => {
-    return idx >= startIndex && (token.value === ";" || token.value === "+");
+  const endIndex = expressionArgs.findIndex((token, tokenIndex) => {
+    return (
+      tokenIndex >= startIndex && (token.value === ";" || token.value === "+")
+    );
   });
-  return endIdx === -1
-    ? exprArgs.slice(startIndex)
-    : exprArgs.slice(startIndex, endIdx);
+  return endIndex === -1
+    ? expressionArgs.slice(startIndex)
+    : expressionArgs.slice(startIndex, endIndex);
 }
 
 /** Handles `find ... -delete` and `find ... -exec/-ok <risky>`. */
@@ -568,13 +598,13 @@ function _extractFindActions(
   args: readonly ShellWord[],
   ctx: Readonly<CommandContext>,
 ): ShellAction[] {
-  const { roots, exprArgs } = _splitFindArgs(args);
-  const hasRiskyExec = exprArgs.some((word, idx) => {
+  const { roots, expressionArgs } = _splitFindArgs(args);
+  const hasRiskyExec = expressionArgs.some((word, argIndex) => {
     if (!_FIND_EXEC_FLAGS.has(word.value)) {
       return false;
     }
-    const subWords = _sliceFindExecTokens(exprArgs, idx + 1);
-    return _isRiskySubcommand(subWords, ctx, true);
+    const subcommandWords = _sliceFindExecTokens(expressionArgs, argIndex + 1);
+    return _isRiskySubcommand(subcommandWords, ctx, true);
   });
   if (hasRiskyExec) {
     return [
@@ -584,7 +614,7 @@ function _extractFindActions(
       ),
     ];
   }
-  const hasDelete = exprArgs.some((word) => {
+  const hasDelete = expressionArgs.some((word) => {
     return word.value === "-delete";
   });
   if (!hasDelete) {
@@ -618,8 +648,8 @@ function _extractEvalCommand(
   }
   return ctx.parseNested(
     args
-      .map((w) => {
-        return w.value;
+      .map((word) => {
+        return word.value;
       })
       .join(" "),
     ctx,
@@ -635,11 +665,11 @@ function _parseShellShortFlags(flagToken: string): {
   const chars = flagToken.slice(1);
   let setsCommand = false;
   let consumedArgs = 0;
-  [...chars].forEach((ch) => {
-    if (isMinus && ch === "c") {
+  [...chars].forEach((character) => {
+    if (isMinus && character === "c") {
       setsCommand = true;
     }
-    if (ch === "o" || ch === "O") {
+    if (character === "o" || character === "O") {
       consumedArgs += 1;
     }
   });
@@ -657,12 +687,12 @@ function _scanShellOptions(args: readonly ShellWord[]): {
   let hasDynamicOption = false;
   while (index < args.length) {
     const word = args[index];
-    const val = word?.value ?? "";
-    if (word === undefined || val === "--" || val === "-") {
-      index += val === "--" || val === "-" ? 1 : 0;
+    const optionValue = word?.value ?? "";
+    if (word === undefined || optionValue === "--" || optionValue === "-") {
+      index += optionValue === "--" || optionValue === "-" ? 1 : 0;
       break;
     }
-    if (!val.startsWith("-") && !val.startsWith("+")) {
+    if (!optionValue.startsWith("-") && !optionValue.startsWith("+")) {
       break;
     }
     if (isDynamicWord(word)) {
@@ -670,22 +700,22 @@ function _scanShellOptions(args: readonly ShellWord[]): {
       index += 1;
       continue;
     }
-    if (val === "--rcfile" || val === "--init-file") {
+    if (optionValue === "--rcfile" || optionValue === "--init-file") {
       index += 2;
       continue;
     }
-    if (val.startsWith("--")) {
+    if (optionValue.startsWith("--")) {
       index += 1;
       continue;
     }
-    const parsed = _parseShellShortFlags(val);
+    const parsed = _parseShellShortFlags(optionValue);
     hasCommandFlag = hasCommandFlag || parsed.setsCommand;
     index += 1 + parsed.consumedArgs;
   }
   return { operandIndex: index, hasCommandFlag, hasDynamicOption };
 }
 
-/** Handles `sh`/`bash`/`zsh`/`dash`/`ksh -c` and `eval` nested shell scripts. */
+/** Handles `sh`/`bash`/`zsh`/`dash`/`ksh -c` and `eval` nested scripts. */
 function _extractNestedShellCommand(
   name: string,
   args: readonly ShellWord[],
@@ -716,20 +746,24 @@ function _extractNestedShellCommand(
 
 /** Parses one long `--...` `xargs` option token. */
 function _stepXargsLongOption(
-  val: string,
+  flagToken: string,
   nextWord: Readonly<ShellWord> | undefined,
   index: number,
 ): { handled: boolean; nextIndex: number } {
-  const eqIdx = val.indexOf("=");
-  const flagName = eqIdx === -1 ? val : val.slice(0, eqIdx);
+  const equalsIndex = flagToken.indexOf("=");
+  const flagName =
+    equalsIndex === -1 ? flagToken : flagToken.slice(0, equalsIndex);
   if (_XARGS_LONG_BOOL.has(flagName)) {
     return { handled: true, nextIndex: index + 1 };
   }
   if (_XARGS_LONG_VALUE.has(flagName)) {
-    return { handled: true, nextIndex: index + (eqIdx === -1 ? 2 : 1) };
+    return {
+      handled: true,
+      nextIndex: index + (equalsIndex === -1 ? 2 : 1),
+    };
   }
   if (_XARGS_LONG_OPTIONAL.has(flagName)) {
-    if (eqIdx !== -1) {
+    if (equalsIndex !== -1) {
       return { handled: true, nextIndex: index + 1 };
     }
     const nextIsOptionalValue =
@@ -753,18 +787,18 @@ function _stepXargsOption(
     return _stepXargsLongOption(word.value, nextWord, index);
   }
   const chars = word.value.slice(1);
-  let charIdx = 0;
-  while (charIdx < chars.length) {
-    const ch = chars[charIdx] ?? "";
-    if (_XARGS_SHORT_BOOL.has(ch)) {
-      charIdx += 1;
+  let charIndex = 0;
+  while (charIndex < chars.length) {
+    const character = chars[charIndex] ?? "";
+    if (_XARGS_SHORT_BOOL.has(character)) {
+      charIndex += 1;
       continue;
     }
-    if (_XARGS_SHORT_OPTIONAL.has(ch)) {
+    if (_XARGS_SHORT_OPTIONAL.has(character)) {
       return { handled: true, nextIndex: index + 1 };
     }
-    if (_XARGS_SHORT_VALUE.has(ch)) {
-      const hasAttached = charIdx + 1 < chars.length;
+    if (_XARGS_SHORT_VALUE.has(character)) {
+      const hasAttached = charIndex + 1 < chars.length;
       return { handled: true, nextIndex: index + (hasAttached ? 1 : 2) };
     }
     return { handled: false, nextIndex: index };
@@ -775,16 +809,19 @@ function _stepXargsOption(
 /** Scans `xargs` leading options and returns subcommand start or an error. */
 function _scanXargsOptions(
   args: readonly ShellWord[],
-): { ok: true; subIndex: number } | { ok: false; action?: ShellAction } {
+): { ok: true; subcommandIndex: number } | { ok: false; action?: ShellAction } {
   let index = 0;
   while (index < args.length) {
     const word = args[index];
-    const val = word?.value ?? "";
-    if (word === undefined || val === "--") {
-      return { ok: true, subIndex: index + (val === "--" ? 1 : 0) };
+    const optionValue = word?.value ?? "";
+    if (word === undefined || optionValue === "--") {
+      return {
+        ok: true,
+        subcommandIndex: index + (optionValue === "--" ? 1 : 0),
+      };
     }
-    if (!val.startsWith("-") || val === "-") {
-      return { ok: true, subIndex: index };
+    if (!optionValue.startsWith("-") || optionValue === "-") {
+      return { ok: true, subcommandIndex: index };
     }
     if (isDynamicWord(word)) {
       return {
@@ -810,7 +847,7 @@ function _scanXargsOptions(
     }
     index = step.nextIndex;
   }
-  return { ok: true, subIndex: index };
+  return { ok: true, subcommandIndex: index };
 }
 
 /** Handles `xargs` invoking a recognized risky command with piped targets. */
@@ -822,7 +859,7 @@ function _extractXargsActions(
   if (!scanned.ok) {
     return scanned.action !== undefined ? [scanned.action] : [];
   }
-  if (_isRiskySubcommand(args.slice(scanned.subIndex), ctx, false)) {
+  if (_isRiskySubcommand(args.slice(scanned.subcommandIndex), ctx, false)) {
     return [
       createUnresolvedAction(
         "xargs",
@@ -890,7 +927,7 @@ export function extractSimpleCommandActions(
     return _extractWriteTargets("sudo -e", targets, nextCtx);
   });
   actions.push(...unwrapped.extra);
-  actions.push(...extractRedirectActions(redirects, unwrapped.ctx));
+  actions.push(...extractRedirectActions(redirects, ctx));
   const head = unwrapped.words[0];
   if (head === undefined) {
     return actions;

@@ -189,22 +189,26 @@ export function isWrapperCommandName(word: Readonly<ShellWord>): boolean {
   return _WRAPPER_BASENAMES.has(commandBasename(word));
 }
 
-/** Checks whether any word in `words` names a recognized risky command or wrapper. */
+/** Checks whether `words` contains a recognized risky command or wrapper. */
 export function containsRiskyWord(words: readonly ShellWord[]): boolean {
   return words.some((word) => {
     return isRiskyCommandName(word) || isWrapperCommandName(word);
   });
 }
 
+/** Options for composing two literal shell working-directory overrides. */
+export type JoinCwdOverrideOptions = {
+  parentCwd: string | undefined;
+  parentUnquotedTilde: boolean;
+  nextCwd: string;
+  nextUnquotedTilde: boolean;
+};
+
 /** Composes two literal cwd overrides while preserving leading tilde state. */
-export function joinCwdOverride(
-  options: Readonly<{
-    parentCwd: string | undefined;
-    parentUnquotedTilde: boolean;
-    nextCwd: string;
-    nextUnquotedTilde: boolean;
-  }>,
-): { cwdOverride: string; cwdOverrideUnquotedTilde: boolean } {
+export function joinCwdOverride(options: Readonly<JoinCwdOverrideOptions>): {
+  cwdOverride: string;
+  cwdOverrideUnquotedTilde: boolean;
+} {
   const { parentCwd, parentUnquotedTilde, nextCwd, nextUnquotedTilde } =
     options;
   if (nextUnquotedTilde || nextCwd.startsWith("/")) {
@@ -222,9 +226,9 @@ export function joinCwdOverride(
   };
 }
 
-/** Attaches context `cwdOverride` to a literal action, or fails if cwd unknown. */
+/** Attaches context `cwdOverride` to a literal action, or fails if unknown. */
 export function attachCommandContext(
-  action: ShellAction,
+  action: Readonly<ShellAction>,
   ctx: Readonly<CommandContext>,
 ): ShellAction {
   if (ctx.hasUnresolvedCwd) {
@@ -240,58 +244,73 @@ export function attachCommandContext(
       cwdOverrideUnquotedTilde: ctx.cwdOverrideUnquotedTilde,
     };
   }
-  return action;
+  return { ...action };
 }
+
+/** Options for applying a `-C`, `--chdir`, or `-D` directory flag. */
+export type ApplyChdirOptionOptions = {
+  ctx: Readonly<CommandContext>;
+  valueWord: ShellWord | undefined;
+  valueText: string | undefined;
+  preserveTilde: boolean;
+};
 
 /** Applies a `-C`/`--chdir`/`-D` directory option onto `ctx`. */
 export function applyChdirOption(
-  options: Readonly<{
-    ctx: Readonly<CommandContext>;
-    valueWord: ShellWord | undefined;
-    valText: string | undefined;
-    preserveTilde: boolean;
-  }>,
+  options: Readonly<ApplyChdirOptionOptions>,
 ): CommandContext {
-  const { ctx, valueWord, valText, preserveTilde } = options;
+  const { ctx, valueWord, valueText, preserveTilde } = options;
   if (
     valueWord === undefined ||
     isDynamicWord(valueWord) ||
-    valText === undefined
+    valueText === undefined
   ) {
     return { ...ctx, hasUnresolvedCwd: true };
   }
   const joined = joinCwdOverride({
     parentCwd: ctx.cwdOverride,
     parentUnquotedTilde: ctx.cwdOverrideUnquotedTilde ?? false,
-    nextCwd: valText,
+    nextCwd: valueText,
     nextUnquotedTilde: preserveTilde && valueWord.hasLeadingUnquotedTilde,
   });
   return { ...ctx, ...joined };
 }
 
+type EnvSplitStringInput = {
+  valueWord: ShellWord | undefined;
+  valueText: string | undefined;
+};
+
 type EnvOptionStep = {
   handled: boolean;
   nextIndex: number;
   ctx: CommandContext;
-  splitString?: {
-    valueWord: ShellWord | undefined;
-    valText: string | undefined;
-  };
+  splitString?: EnvSplitStringInput;
+};
+
+type ApplyEnvValueFlagOptions = {
+  isChdir: boolean;
+  isSplitString: boolean;
+  valueWord: ShellWord | undefined;
+  valueText: string | undefined;
+  preserveTilde: boolean;
+  nextIndex: number;
+  ctx: CommandContext;
+};
+
+type StepWrapperOptionOptions = {
+  word: ShellWord;
+  nextWord: ShellWord | undefined;
+  index: number;
+  ctx: CommandContext;
 };
 
 /** Applies one `env` value option (`-C`/`--chdir`, `-S`/`--split-string`). */
 function _applyEnvValueFlag(
-  options: Readonly<{
-    isChdir: boolean;
-    isSplitString: boolean;
-    valueWord: ShellWord | undefined;
-    valText: string | undefined;
-    preserveTilde: boolean;
-    nextIndex: number;
-    ctx: CommandContext;
-  }>,
+  options: Readonly<ApplyEnvValueFlagOptions>,
 ): EnvOptionStep {
-  const { isChdir, isSplitString, valueWord, valText, preserveTilde } = options;
+  const { isChdir, isSplitString, valueWord, valueText, preserveTilde } =
+    options;
   if (isChdir) {
     return {
       handled: true,
@@ -299,7 +318,7 @@ function _applyEnvValueFlag(
       ctx: applyChdirOption({
         ctx: options.ctx,
         valueWord,
-        valText,
+        valueText,
         preserveTilde,
       }),
     };
@@ -309,7 +328,7 @@ function _applyEnvValueFlag(
       handled: true,
       nextIndex: options.nextIndex,
       ctx: options.ctx,
-      splitString: { valueWord, valText },
+      splitString: { valueWord, valueText },
     };
   }
   return { handled: true, nextIndex: options.nextIndex, ctx: options.ctx };
@@ -317,32 +336,27 @@ function _applyEnvValueFlag(
 
 /** Parses a clustered short `env` flag token such as `-iS` or `-S"cmd"`. */
 function _parseEnvShortCluster(
-  options: Readonly<{
-    word: ShellWord;
-    nextWord: ShellWord | undefined;
-    index: number;
-    ctx: CommandContext;
-  }>,
+  options: Readonly<StepWrapperOptionOptions>,
 ): EnvOptionStep {
   const { word, nextWord, index, ctx } = options;
   const chars = word.value.slice(1);
-  let charIdx = 0;
-  while (charIdx < chars.length) {
-    const flagChar = chars[charIdx] ?? "";
+  let charIndex = 0;
+  while (charIndex < chars.length) {
+    const flagChar = chars[charIndex] ?? "";
     if (_ENV_SHORT_BOOL.has(flagChar)) {
-      charIdx += 1;
+      charIndex += 1;
       continue;
     }
     if (!_ENV_SHORT_VALUE.has(flagChar)) {
       return { handled: false, nextIndex: index, ctx };
     }
-    const attached = chars.slice(charIdx + 1);
+    const attached = chars.slice(charIndex + 1);
     const hasAttached = attached.length > 0;
     return _applyEnvValueFlag({
       isChdir: flagChar === "C",
       isSplitString: flagChar === "S",
       valueWord: hasAttached ? word : nextWord,
-      valText: hasAttached ? attached : nextWord?.value,
+      valueText: hasAttached ? attached : nextWord?.value,
       preserveTilde: !hasAttached,
       nextIndex: index + (hasAttached ? 1 : 2),
       ctx,
@@ -351,14 +365,9 @@ function _parseEnvShortCluster(
   return { handled: true, nextIndex: index + 1, ctx };
 }
 
-/** Processes one `env` flag token, returning next index, updated ctx, and `-S`. */
+/** Processes one `env` flag token, updating index, context, and `-S`. */
 function _stepEnvOption(
-  options: Readonly<{
-    word: ShellWord;
-    nextWord: ShellWord | undefined;
-    index: number;
-    ctx: CommandContext;
-  }>,
+  options: Readonly<StepWrapperOptionOptions>,
 ): EnvOptionStep {
   const { word, nextWord, index, ctx } = options;
   if (_ENV_BOOL_FLAGS.has(word.value)) {
@@ -367,16 +376,20 @@ function _stepEnvOption(
   if (!word.value.startsWith("--") && word.value.length > 1) {
     return _parseEnvShortCluster({ word, nextWord, index, ctx });
   }
-  const eqIdx = word.value.indexOf("=");
-  const flagName = eqIdx === -1 ? word.value : word.value.slice(0, eqIdx);
+  const equalsIndex = word.value.indexOf("=");
+  const flagName =
+    equalsIndex === -1 ? word.value : word.value.slice(0, equalsIndex);
   if (_ENV_VALUE_FLAGS.has(flagName)) {
     return _applyEnvValueFlag({
       isChdir: flagName === "--chdir",
       isSplitString: flagName === "--split-string",
-      valueWord: eqIdx === -1 ? nextWord : word,
-      valText: eqIdx === -1 ? nextWord?.value : word.value.slice(eqIdx + 1),
-      preserveTilde: eqIdx === -1,
-      nextIndex: index + (eqIdx === -1 ? 2 : 1),
+      valueWord: equalsIndex === -1 ? nextWord : word,
+      valueText:
+        equalsIndex === -1
+          ? nextWord?.value
+          : word.value.slice(equalsIndex + 1),
+      preserveTilde: equalsIndex === -1,
+      nextIndex: index + (equalsIndex === -1 ? 2 : 1),
       ctx,
     });
   }
@@ -389,7 +402,7 @@ function _stepEnvOption(
     : { handled: false, nextIndex: index, ctx };
 }
 
-/** Extracts split words and embedded commands from a tokenized `env -S` string. */
+/** Extracts split words and nested commands from tokenized `env -S`. */
 function _collectEnvSplitWords(
   tokens: readonly ShellToken[],
   ctx: Readonly<CommandContext>,
@@ -407,12 +420,9 @@ function _collectEnvSplitWords(
   return splitWords;
 }
 
-/** Validates raw `env -S` split-string text and returns it if safe to tokenize. */
+/** Validates raw `env -S` split-string text before tokenizing it. */
 function _validateEnvSplitText(
-  splitString: Readonly<{
-    valueWord: ShellWord | undefined;
-    valText: string | undefined;
-  }>,
+  splitString: Readonly<EnvSplitStringInput>,
   splitCount: number,
   extra: ShellAction[],
 ): string | undefined {
@@ -425,8 +435,8 @@ function _validateEnvSplitText(
   if (
     splitString.valueWord === undefined ||
     isDynamicWord(splitString.valueWord) ||
-    splitString.valText === undefined ||
-    /\\[_s#cftnrv$]/.test(splitString.valText)
+    splitString.valueText === undefined ||
+    /\\[_s#cftnrv$]/.test(splitString.valueText)
   ) {
     extra.push(
       createUnresolvedAction(
@@ -436,17 +446,17 @@ function _validateEnvSplitText(
     );
     return undefined;
   }
-  return splitString.valText;
+  return splitString.valueText;
 }
 
 /** Records nested actions when an `env -S` string contains shell operators. */
 function _handleCompoundEnvSplit(
-  valText: string,
+  valueText: string,
   remaining: readonly ShellWord[],
   ctx: Readonly<CommandContext>,
   extra: ShellAction[],
 ): void {
-  extra.push(...ctx.parseNested(valText, ctx));
+  extra.push(...ctx.parseNested(valueText, ctx));
   if (remaining.length > 0) {
     extra.push(
       createUnresolvedAction(
@@ -457,25 +467,24 @@ function _handleCompoundEnvSplit(
   }
 }
 
-/** Expands an `env -S` / `--split-string` value into queued words or actions. */
+type ExpandEnvSplitStringOptions = {
+  splitString: Readonly<EnvSplitStringInput>;
+  splitCount: number;
+  remaining: readonly ShellWord[];
+  ctx: Readonly<CommandContext>;
+  extra: ShellAction[];
+};
+
+/** Expands an `env -S` / `--split-string` value into queued words/actions. */
 function _expandEnvSplitString(
-  options: Readonly<{
-    splitString: Readonly<{
-      valueWord: ShellWord | undefined;
-      valText: string | undefined;
-    }>;
-    splitCount: number;
-    remaining: readonly ShellWord[];
-    ctx: Readonly<CommandContext>;
-    extra: ShellAction[];
-  }>,
+  options: Readonly<ExpandEnvSplitStringOptions>,
 ): { ok: true; nextQueue: ShellWord[] } | { ok: false } {
   const { splitString, splitCount, remaining, ctx, extra } = options;
-  const valText = _validateEnvSplitText(splitString, splitCount, extra);
-  if (valText === undefined) {
+  const valueText = _validateEnvSplitText(splitString, splitCount, extra);
+  if (valueText === undefined) {
     return { ok: false };
   }
-  const tokenized = tokenizeShell(valText);
+  const tokenized = tokenizeShell(valueText);
   if (!tokenized.ok) {
     extra.push(
       createUnresolvedAction("env -S", `Blocked env -S: ${tokenized.reason}`),
@@ -488,7 +497,7 @@ function _expandEnvSplitString(
       return token.kind === "word";
     });
   if (!hasOnlyWords) {
-    _handleCompoundEnvSplit(valText, remaining, ctx, extra);
+    _handleCompoundEnvSplit(valueText, remaining, ctx, extra);
     return { ok: false };
   }
   return {
@@ -500,7 +509,7 @@ function _expandEnvSplitString(
   };
 }
 
-/** Flags `GIT_DIR=` or `GIT_WORK_TREE=` assignments as ambiguous cwd context. */
+/** Flags `GIT_DIR=` or `GIT_WORK_TREE=` assignments as ambiguous cwd. */
 function _applyGitEnvAssignment(
   word: Readonly<ShellWord>,
   ctx: CommandContext,
@@ -644,16 +653,18 @@ type SudoOptionStep = {
   isEdit: boolean;
 };
 
+type ApplySudoValueCtxOptions = {
+  isChroot: boolean;
+  isChdir: boolean;
+  valueWord: ShellWord | undefined;
+  valueText: string | undefined;
+  preserveTilde: boolean;
+  ctx: CommandContext;
+};
+
 /** Applies context changes for `sudo` chroot (`-R`) or chdir (`-D`) options. */
 function _applySudoValueCtx(
-  options: Readonly<{
-    isChroot: boolean;
-    isChdir: boolean;
-    valueWord: ShellWord | undefined;
-    valText: string | undefined;
-    preserveTilde: boolean;
-    ctx: CommandContext;
-  }>,
+  options: Readonly<ApplySudoValueCtxOptions>,
 ): CommandContext {
   if (options.isChroot) {
     return { ...options.ctx, hasUnresolvedCwd: true };
@@ -662,7 +673,7 @@ function _applySudoValueCtx(
     return applyChdirOption({
       ctx: options.ctx,
       valueWord: options.valueWord,
-      valText: options.valText,
+      valueText: options.valueText,
       preserveTilde: options.preserveTilde,
     });
   }
@@ -671,28 +682,23 @@ function _applySudoValueCtx(
 
 /** Parses a clustered short `sudo` flag token such as `-ne` or `-nD dir`. */
 function _parseSudoShortCluster(
-  options: Readonly<{
-    word: ShellWord;
-    nextWord: ShellWord | undefined;
-    index: number;
-    ctx: CommandContext;
-  }>,
+  options: Readonly<StepWrapperOptionOptions>,
 ): SudoOptionStep {
   const { word, nextWord, index, ctx } = options;
   const chars = word.value.slice(1);
   let isEdit = false;
-  let charIdx = 0;
-  while (charIdx < chars.length) {
-    const flagChar = chars[charIdx] ?? "";
+  let charIndex = 0;
+  while (charIndex < chars.length) {
+    const flagChar = chars[charIndex] ?? "";
     if (_SUDO_SHORT_BOOL.has(flagChar)) {
       isEdit = isEdit || flagChar === "e";
-      charIdx += 1;
+      charIndex += 1;
       continue;
     }
     if (!_SUDO_SHORT_VALUE.has(flagChar)) {
       return { handled: false, nextIndex: index, ctx, isEdit: false };
     }
-    const attached = chars.slice(charIdx + 1);
+    const attached = chars.slice(charIndex + 1);
     const hasAttached = attached.length > 0;
     return {
       handled: true,
@@ -701,7 +707,7 @@ function _parseSudoShortCluster(
         isChroot: flagChar === "R",
         isChdir: flagChar === "D",
         valueWord: hasAttached ? word : nextWord,
-        valText: hasAttached ? attached : nextWord?.value,
+        valueText: hasAttached ? attached : nextWord?.value,
         preserveTilde: !hasAttached,
         ctx,
       }),
@@ -713,12 +719,7 @@ function _parseSudoShortCluster(
 
 /** Processes one `sudo` flag token, updating cwd or edit mode. */
 function _stepSudoOption(
-  options: Readonly<{
-    word: ShellWord;
-    nextWord: ShellWord | undefined;
-    index: number;
-    ctx: CommandContext;
-  }>,
+  options: Readonly<StepWrapperOptionOptions>,
 ): SudoOptionStep {
   const { word, nextWord, index, ctx } = options;
   if (word.value === "--edit") {
@@ -727,21 +728,25 @@ function _stepSudoOption(
   if (!word.value.startsWith("--") && word.value.length > 1) {
     return _parseSudoShortCluster({ word, nextWord, index, ctx });
   }
-  const eqIdx = word.value.indexOf("=");
-  const flagName = eqIdx === -1 ? word.value : word.value.slice(0, eqIdx);
+  const equalsIndex = word.value.indexOf("=");
+  const flagName =
+    equalsIndex === -1 ? word.value : word.value.slice(0, equalsIndex);
   if (_SUDO_BOOL_FLAGS.has(flagName)) {
     return { handled: true, nextIndex: index + 1, ctx, isEdit: false };
   }
   if (_SUDO_VALUE_FLAGS.has(flagName)) {
     return {
       handled: true,
-      nextIndex: index + (eqIdx === -1 ? 2 : 1),
+      nextIndex: index + (equalsIndex === -1 ? 2 : 1),
       ctx: _applySudoValueCtx({
         isChroot: flagName === "--chroot",
         isChdir: flagName === "--chdir",
-        valueWord: eqIdx === -1 ? nextWord : word,
-        valText: eqIdx === -1 ? nextWord?.value : word.value.slice(eqIdx + 1),
-        preserveTilde: eqIdx === -1,
+        valueWord: equalsIndex === -1 ? nextWord : word,
+        valueText:
+          equalsIndex === -1
+            ? nextWord?.value
+            : word.value.slice(equalsIndex + 1),
+        preserveTilde: equalsIndex === -1,
         ctx,
       }),
       isEdit: false,
@@ -768,20 +773,22 @@ function _recordUnrecognizedSudoOption(
   _recordUnrecognizedWrapperOption("sudo", remaining, extra);
 }
 
+type FinalizeUnwrappedSudoOptions = {
+  args: readonly ShellWord[];
+  index: number;
+  isEditMode: boolean;
+  sawDoubleDash: boolean;
+  ctx: CommandContext;
+  extra: ShellAction[];
+  onEditTargets: (
+    targets: readonly ShellWord[],
+    nextCtx: Readonly<CommandContext>,
+  ) => ShellAction[];
+};
+
 /** Finalizes unwrapped `sudo` operands for edit or command dispatch. */
 function _finalizeUnwrappedSudo(
-  options: Readonly<{
-    args: readonly ShellWord[];
-    index: number;
-    isEditMode: boolean;
-    sawDoubleDash: boolean;
-    ctx: CommandContext;
-    extra: ShellAction[];
-    onEditTargets: (
-      targets: readonly ShellWord[],
-      nextCtx: Readonly<CommandContext>,
-    ) => ShellAction[];
-  }>,
+  options: Readonly<FinalizeUnwrappedSudoOptions>,
 ): { rest: ShellWord[]; ctx: CommandContext; extra: ShellAction[] } {
   const { args, index, isEditMode, sawDoubleDash, ctx, extra, onEditTargets } =
     options;
@@ -944,26 +951,26 @@ type SimpleOptionStep =
 /** Parses one short option cluster for a simple command wrapper. */
 function _stepSimpleWrapperShortCluster(
   name: string,
-  val: string,
+  flagToken: string,
   spec: Readonly<SimpleWrapperSpec>,
   index: number,
 ): SimpleOptionStep {
-  const chars = val.slice(1);
+  const chars = flagToken.slice(1);
   if (name === "command" && /[vV]/.test(chars)) {
-    const validLookup = [...chars].every((ch) => {
-      return ch === "p" || ch === "v" || ch === "V";
+    const validLookup = [...chars].every((character) => {
+      return character === "p" || character === "v" || character === "V";
     });
     return validLookup ? { status: "skip" } : { status: "unknown" };
   }
-  let charIdx = 0;
-  while (charIdx < chars.length) {
-    const flagChar = chars[charIdx] ?? "";
+  let charIndex = 0;
+  while (charIndex < chars.length) {
+    const flagChar = chars[charIndex] ?? "";
     if (spec.shortBool.has(flagChar)) {
-      charIdx += 1;
+      charIndex += 1;
       continue;
     }
     if (spec.shortValue.has(flagChar)) {
-      const hasAttached = charIdx + 1 < chars.length;
+      const hasAttached = charIndex + 1 < chars.length;
       return { status: "continue", nextIndex: index + (hasAttached ? 1 : 2) };
     }
     return { status: "unknown" };
@@ -971,30 +978,34 @@ function _stepSimpleWrapperShortCluster(
   return { status: "continue", nextIndex: index + 1 };
 }
 
-/** Parses one flag token for `builtin`/`command`/`exec`/`nohup`/`nice`/`timeout`. */
+/** Parses one flag token for a simple command prefix wrapper. */
 function _stepSimpleWrapperOption(
   name: string,
   word: Readonly<ShellWord>,
   spec: Readonly<SimpleWrapperSpec>,
   index: number,
 ): SimpleOptionStep {
-  const val = word.value;
+  const wordValue = word.value;
   if (isDynamicWord(word)) {
     return { status: "unknown" };
   }
-  if (name === "nice" && /^--?\d+$/.test(val)) {
+  if (name === "nice" && /^--?\d+$/.test(wordValue)) {
     return { status: "continue", nextIndex: index + 1 };
   }
-  if (!val.startsWith("--")) {
-    return _stepSimpleWrapperShortCluster(name, val, spec, index);
+  if (!wordValue.startsWith("--")) {
+    return _stepSimpleWrapperShortCluster(name, wordValue, spec, index);
   }
-  const eqIdx = val.indexOf("=");
-  const flagName = eqIdx === -1 ? val : val.slice(0, eqIdx);
+  const equalsIndex = wordValue.indexOf("=");
+  const flagName =
+    equalsIndex === -1 ? wordValue : wordValue.slice(0, equalsIndex);
   if (spec.longBool.has(flagName)) {
     return { status: "continue", nextIndex: index + 1 };
   }
   if (spec.longValue.has(flagName)) {
-    return { status: "continue", nextIndex: index + (eqIdx === -1 ? 2 : 1) };
+    return {
+      status: "continue",
+      nextIndex: index + (equalsIndex === -1 ? 2 : 1),
+    };
   }
   return { status: "unknown" };
 }
@@ -1012,12 +1023,12 @@ function _unwrapSimpleWrapper(
   let index = 0;
   while (index < args.length) {
     const word = args[index];
-    const val = word?.value ?? "";
-    if (word === undefined || val === "--") {
-      index += val === "--" ? 1 : 0;
+    const wordValue = word?.value ?? "";
+    if (word === undefined || wordValue === "--") {
+      index += wordValue === "--" ? 1 : 0;
       break;
     }
-    if (!val.startsWith("-") || val === "-") {
+    if (!wordValue.startsWith("-") || wordValue === "-") {
       break;
     }
     const step = _stepSimpleWrapperOption(name, word, spec, index);
@@ -1055,7 +1066,7 @@ function _stripLeadingAssignments(
   return nextCtx;
 }
 
-/** Strips leading shell assignments and wrapper prefixes (`env`, `sudo`, etc.). */
+/** Strips leading assignments and wrapper prefixes (`env`, `sudo`, etc.). */
 export function unwrapCommandPrefixes(
   words: readonly ShellWord[],
   initialCtx: Readonly<CommandContext>,
@@ -1077,23 +1088,23 @@ export function unwrapCommandPrefixes(
     }
     const name = commandBasename(head);
     if (name === "env" || name === "sudo") {
-      const res =
+      const unwrapped =
         name === "env"
           ? _unwrapEnv(current.slice(1), ctx)
           : _unwrapSudo(current.slice(1), ctx, onSudoEdit);
-      current = res.rest;
-      ctx = res.ctx;
-      extra.push(...res.extra);
+      current = unwrapped.rest;
+      ctx = unwrapped.ctx;
+      extra.push(...unwrapped.extra);
       continue;
     }
     if (_SIMPLE_WRAPPER_SPECS[name] === undefined) {
       break;
     }
-    const res = _unwrapSimpleWrapper(name, current.slice(1), extra);
-    if (res.skipCommand) {
+    const unwrapped = _unwrapSimpleWrapper(name, current.slice(1), extra);
+    if (unwrapped.skipCommand) {
       return { words: [], ctx, extra };
     }
-    current = res.rest;
+    current = unwrapped.rest;
   }
   return { words: current, ctx, extra };
 }

@@ -70,15 +70,19 @@ async function _assertOptionalRealDir(
   }
 }
 
-/** Validates `<birdHome>/launch[-16hex]/package` layout and derives roots. */
-async function _resolveValidatedLaunchLayout(packageDir: string): Promise<{
+type ValidatedLaunchLayout = {
   birdHome: string;
   birdHomeIdentity: FileIdentity;
   launchRoot: string;
   packageDir: string;
   childHome: string;
   tmpDir: string;
-}> {
+};
+
+/** Validates `<birdHome>/launch[-16hex]/package` layout and derives roots. */
+async function _resolveValidatedLaunchLayout(
+  packageDir: string,
+): Promise<ValidatedLaunchLayout> {
   const realPackageDir = await resolveSafeRealDirectory({
     path: packageDir,
     label: "packageDir",
@@ -210,7 +214,7 @@ export async function resolveWorkspacePath(
   });
 }
 
-/** Checks whether `target` resolves inside the workspace's Git metadata dirs. */
+/** Checks whether `target` resolves inside workspace Git metadata dirs. */
 function _isInsideWorkspaceGitDir(
   target: Readonly<ResolvedTargetSnapshot>,
   workspace: Readonly<Workspace>,
@@ -230,16 +234,17 @@ function _isInsideWorkspaceGitDir(
       child: target.canonicalPath,
       isCaseInsensitive: caseInsensitive,
     }) ||
-    workspace.gitIdentities.some((id) => {
-      return areIdentitiesEqual(target.identity, id);
+    workspace.gitIdentities.some((gitIdentity) => {
+      return areIdentitiesEqual(target.identity, gitIdentity);
     })
   );
 }
 
-/** Checks whether `target` directly mutates a protected root or Git metadata. */
+/** Checks whether `target` directly mutates a protected root or Git dir. */
 function _findDirectProtectionReason(
   target: Readonly<ResolvedTargetSnapshot>,
   workspace: Readonly<Workspace>,
+  allowWorkspaceRoot: boolean,
 ): string | undefined {
   const isCaseInsensitive = target.isCaseInsensitive;
   const canonical = target.canonicalPath;
@@ -254,16 +259,6 @@ function _findDirectProtectionReason(
     return "Refused mutation of the filesystem root.";
   }
   if (
-    arePathsEqual({
-      left: canonical,
-      right: workspace.cwd,
-      isCaseInsensitive,
-    }) ||
-    areIdentitiesEqual(target.identity, workspace.cwdIdentity)
-  ) {
-    return "Refused direct mutation of the workspace root.";
-  }
-  if (
     isPathWithin({
       parent: workspace.birdHome,
       child: canonical,
@@ -273,12 +268,24 @@ function _findDirectProtectionReason(
   ) {
     return "Refused mutation inside Magpie home.";
   }
-  return _isInsideWorkspaceGitDir(target, workspace)
-    ? "Refused mutation of Git metadata."
-    : undefined;
+  if (_isInsideWorkspaceGitDir(target, workspace)) {
+    return "Refused mutation of Git metadata.";
+  }
+  if (
+    !allowWorkspaceRoot &&
+    (arePathsEqual({
+      left: canonical,
+      right: workspace.cwd,
+      isCaseInsensitive,
+    }) ||
+      areIdentitiesEqual(target.identity, workspace.cwdIdentity))
+  ) {
+    return "Refused direct mutation of the workspace root.";
+  }
+  return undefined;
 }
 
-/** Checks whether a destructive operation targets an ancestor of protected roots. */
+/** Checks whether a destructive target is an ancestor of protected roots. */
 async function _findDestructiveAncestorReason(
   target: Readonly<ResolvedTargetSnapshot>,
   workspace: Readonly<Workspace>,
@@ -343,20 +350,31 @@ export type ClassifyMutationTargetOptions = {
   baseDir?: string;
   expandLeadingTilde?: boolean;
   destructive: boolean;
+  allowWorkspaceRoot?: boolean;
+};
+
+type ClassifyResolvedTargetOptions = {
+  resolved: Readonly<ResolvedTargetSnapshot>;
+  protectedReason: string | undefined;
+  workspace: Readonly<Workspace>;
+  destructive: boolean;
+  allowWorkspaceRoot: boolean;
 };
 
 /** Evaluates protection and workspace containment on a resolved target. */
 async function _classifyResolvedTarget(
-  options: Readonly<{
-    resolved: Readonly<ResolvedTargetSnapshot>;
-    protectedReason: string | undefined;
-    workspace: Readonly<Workspace>;
-    destructive: boolean;
-  }>,
+  options: Readonly<ClassifyResolvedTargetOptions>,
 ): Promise<TargetClassification> {
-  const { resolved, protectedReason, workspace, destructive } = options;
+  const {
+    resolved,
+    protectedReason,
+    workspace,
+    destructive,
+    allowWorkspaceRoot,
+  } = options;
   const direct =
-    protectedReason ?? _findDirectProtectionReason(resolved, workspace);
+    protectedReason ??
+    _findDirectProtectionReason(resolved, workspace, allowWorkspaceRoot);
   if (direct !== undefined) {
     return { decision: "refuse", reason: direct };
   }
@@ -404,6 +422,7 @@ export async function classifyMutationTarget(
     protectedReason: resolved.protectedReason,
     workspace: options.workspace,
     destructive: options.destructive,
+    allowWorkspaceRoot: options.allowWorkspaceRoot ?? false,
   });
 }
 

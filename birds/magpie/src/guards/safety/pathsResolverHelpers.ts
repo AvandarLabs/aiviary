@@ -244,11 +244,11 @@ async function _inspectSymlinkChainHops(
     const nextPath = isAbsolute(target)
       ? resolve(target)
       : resolve(dirname(current), target);
-    const protectedSeg =
+    const protectedSegment =
       findProtectedSegment(target, caseInsensitive) ??
       findProtectedSegment(nextPath, caseInsensitive);
-    if (protectedSeg !== undefined) {
-      return `Target traverses protected symlink hop ${protectedSeg}.`;
+    if (protectedSegment !== undefined) {
+      return `Target traverses protected symlink hop ${protectedSegment}.`;
     }
     try {
       const stats = await lstat(nextPath);
@@ -264,11 +264,7 @@ async function _inspectSymlinkChainHops(
   return undefined;
 }
 
-/** Validates a symlink entry and returns its canonical resolved path. */
-async function _followSafeSymlink(
-  linkPath: string,
-  state: Readonly<WalkState>,
-): Promise<
+type SafeSymlinkResult =
   | {
       ok: true;
       resolved: string;
@@ -277,20 +273,15 @@ async function _followSafeSymlink(
       identity: FileIdentity;
       hopProtectedReason: string | undefined;
     }
-  | { ok: false; reason: string }
-> {
-  if (state.symlinkHops >= _MAX_SYMLINK_HOPS) {
-    return {
-      ok: false,
-      reason: "Refused symlink loop during path resolution.",
-    };
-  }
-  const hopProtectedReason = await _inspectSymlinkChainHops(
-    linkPath,
-    state.currentCaseInsensitive,
-  );
+  | { ok: false; reason: string };
+
+/** Checks that a symlink target exists and is free of loops or read errors. */
+async function _assertSymlinkReachable(
+  linkPath: string,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
   try {
     await stat(linkPath);
+    return { ok: true };
   } catch (error: unknown) {
     const code = getErrnoCode(error);
     if (code === "ENOENT") {
@@ -303,6 +294,27 @@ async function _followSafeSymlink(
       };
     }
     return { ok: false, reason: "Refused unreadable symlink target." };
+  }
+}
+
+/** Validates a symlink entry and returns its canonical resolved path. */
+async function _followSafeSymlink(
+  linkPath: string,
+  state: Readonly<WalkState>,
+): Promise<SafeSymlinkResult> {
+  if (state.symlinkHops >= _MAX_SYMLINK_HOPS) {
+    return {
+      ok: false,
+      reason: "Refused symlink loop during path resolution.",
+    };
+  }
+  const hopProtectedReason = await _inspectSymlinkChainHops(
+    linkPath,
+    state.currentCaseInsensitive,
+  );
+  const reachable = await _assertSymlinkReachable(linkPath);
+  if (!reachable.ok) {
+    return reachable;
   }
   const resolved = await realpath(linkPath);
   const resolvedStats = await lstat(resolved, { bigint: true });
@@ -322,18 +334,20 @@ async function _followSafeSymlink(
   };
 }
 
+type BuildExistingResultOptions = {
+  canonicalPath: string;
+  isDirectory: boolean;
+  isFile: boolean;
+  isSymlink: boolean;
+  isCaseInsensitive: boolean;
+  identity: FileIdentity;
+  protectedReason: string | undefined;
+  ctx: Readonly<WalkContext>;
+};
+
 /** Builds a resolved result for an existing canonical filesystem target. */
 function _buildExistingResult(
-  options: Readonly<{
-    canonicalPath: string;
-    isDirectory: boolean;
-    isFile: boolean;
-    isSymlink: boolean;
-    isCaseInsensitive: boolean;
-    identity: FileIdentity;
-    protectedReason: string | undefined;
-    ctx: Readonly<WalkContext>;
-  }>,
+  options: Readonly<BuildExistingResultOptions>,
 ): ResolvePathResult {
   return {
     ok: true,
@@ -408,36 +422,40 @@ function _finalizeMissingTail(
   };
 }
 
-/** Processes a symlink encountered during component walking. */
-async function _handleSymlinkStep(
-  options: Readonly<{
-    nextPath: string;
-    remainingAfter: readonly string[];
-    state: Readonly<WalkState>;
-    ctx: Readonly<WalkContext>;
-  }>,
-): Promise<StepOutcome> {
-  const { nextPath, remainingAfter, state, ctx } = options;
-  const followed = await _followSafeSymlink(nextPath, state);
-  if (!followed.ok) {
-    return { done: true, result: followed };
-  }
-  const caseInsensitive =
-    followed.identity.dev === state.currentIdentity.dev
-      ? state.currentCaseInsensitive
-      : await detectCaseInsensitive(
-          followed.isDirectory ? followed.resolved : dirname(followed.resolved),
-        );
-  const resolvedProtected = findProtectedSegment(
-    followed.resolved,
+/** Detects case sensitivity only when crossing to a different mount device. */
+async function _resolveEntryCaseInsensitive(
+  probeDir: string,
+  entryDev: bigint,
+  state: Readonly<WalkState>,
+): Promise<boolean> {
+  return entryDev === state.currentIdentity.dev
+    ? state.currentCaseInsensitive
+    : detectCaseInsensitive(probeDir);
+}
+
+type ResolvedSymlinkTarget = Extract<SafeSymlinkResult, { ok: true }>;
+
+type CompleteSymlinkStepOptions = {
+  followed: Readonly<ResolvedSymlinkTarget>;
+  caseInsensitive: boolean;
+  protectedReason: string | undefined;
+  remainingAfter: readonly string[];
+  state: Readonly<WalkState>;
+  ctx: Readonly<WalkContext>;
+};
+
+/** Finalizes a followed symlink as a terminal result or next walk dir. */
+function _completeFollowedSymlinkStep(
+  options: Readonly<CompleteSymlinkStepOptions>,
+): StepOutcome {
+  const {
+    followed,
     caseInsensitive,
-  );
-  const protectedReason =
-    state.protectedReason ??
-    followed.hopProtectedReason ??
-    (resolvedProtected !== undefined
-      ? `Target resolves through protected component ${resolvedProtected}.`
-      : undefined);
+    protectedReason,
+    remainingAfter,
+    state,
+    ctx,
+  } = options;
   if (remainingAfter.length === 0) {
     return {
       done: true,
@@ -473,16 +491,62 @@ async function _handleSymlinkStep(
   };
 }
 
+type HandleSymlinkStepOptions = {
+  nextPath: string;
+  remainingAfter: readonly string[];
+  state: Readonly<WalkState>;
+  ctx: Readonly<WalkContext>;
+};
+
+/** Processes a symlink encountered during component walking. */
+async function _handleSymlinkStep(
+  options: Readonly<HandleSymlinkStepOptions>,
+): Promise<StepOutcome> {
+  const { nextPath, remainingAfter, state, ctx } = options;
+  const followed = await _followSafeSymlink(nextPath, state);
+  if (!followed.ok) {
+    return { done: true, result: followed };
+  }
+  const probeDir = followed.isDirectory
+    ? followed.resolved
+    : dirname(followed.resolved);
+  const caseInsensitive = await _resolveEntryCaseInsensitive(
+    probeDir,
+    followed.identity.dev,
+    state,
+  );
+  const resolvedProtected = findProtectedSegment(
+    followed.resolved,
+    caseInsensitive,
+  );
+  const protectedReason =
+    state.protectedReason ??
+    followed.hopProtectedReason ??
+    (resolvedProtected !== undefined
+      ? `Target resolves through protected component ${resolvedProtected}.`
+      : undefined);
+  return _completeFollowedSymlinkStep({
+    followed,
+    caseInsensitive,
+    protectedReason,
+    remainingAfter,
+    state,
+    ctx,
+  });
+}
+
+type HandleRegularFileEntryOptions = {
+  nextPath: string;
+  identity: Readonly<FileIdentity>;
+  nlink: bigint;
+  remainingAfter: readonly string[];
+  state: Readonly<WalkState>;
+  ctx: Readonly<WalkContext>;
+};
+
 /** Processes an existing regular file entry during component walking. */
 async function _handleRegularFileEntry(
-  options: Readonly<{
-    nextPath: string;
-    identity: Readonly<FileIdentity>;
-    nlink: bigint;
-    remainingAfter: readonly string[];
-    state: Readonly<WalkState>;
-    ctx: Readonly<WalkContext>;
-  }>,
+  options: Readonly<HandleRegularFileEntryOptions>,
 ): Promise<StepOutcome> {
   const { nextPath, identity, nlink, remainingAfter, state, ctx } = options;
   if (nlink > 1n) {
@@ -524,22 +588,25 @@ async function _handleRegularFileEntry(
   };
 }
 
+type HandleDirectoryEntryOptions = {
+  nextPath: string;
+  identity: Readonly<FileIdentity>;
+  remainingAfter: readonly string[];
+  state: Readonly<WalkState>;
+  ctx: Readonly<WalkContext>;
+};
+
 /** Processes an existing directory entry during component walking. */
 async function _handleDirectoryEntry(
-  options: Readonly<{
-    nextPath: string;
-    identity: Readonly<FileIdentity>;
-    remainingAfter: readonly string[];
-    state: Readonly<WalkState>;
-    ctx: Readonly<WalkContext>;
-  }>,
+  options: Readonly<HandleDirectoryEntryOptions>,
 ): Promise<StepOutcome> {
   const { nextPath, identity, remainingAfter, state, ctx } = options;
   const canonicalDir = await realpath(nextPath);
-  const caseInsensitive =
-    identity.dev === state.currentIdentity.dev
-      ? state.currentCaseInsensitive
-      : await detectCaseInsensitive(canonicalDir);
+  const caseInsensitive = await _resolveEntryCaseInsensitive(
+    canonicalDir,
+    identity.dev,
+    state,
+  );
   const canonicalProtected = findProtectedSegment(
     canonicalDir,
     caseInsensitive,
@@ -576,44 +643,29 @@ async function _handleDirectoryEntry(
   };
 }
 
-/** Handles `lstat` classification for a single concrete path entry. */
-async function _inspectWalkEntry(
-  options: Readonly<{
-    nextPath: string;
-    segment: string;
-    remainingAfter: readonly string[];
-    state: Readonly<WalkState>;
-    ctx: Readonly<WalkContext>;
-  }>,
+type InspectWalkEntryOptions = {
+  nextPath: string;
+  segment: string;
+  remainingAfter: readonly string[];
+  state: Readonly<WalkState>;
+  ctx: Readonly<WalkContext>;
+};
+
+/** Dispatches an already-statted walk entry by filesystem entry kind. */
+async function _dispatchWalkEntryStats(
+  stats: Awaited<ReturnType<typeof lstat>>,
+  options: Readonly<InspectWalkEntryOptions>,
 ): Promise<StepOutcome> {
-  const { nextPath, segment, remainingAfter, state, ctx } = options;
-  let stats;
-  try {
-    stats = await lstat(nextPath, { bigint: true });
-  } catch (error: unknown) {
-    if (getErrnoCode(error) === "ENOENT") {
-      return {
-        done: false,
-        state: { ...state, missingTail: [segment] },
-      };
-    }
-    return {
-      done: true,
-      result: {
-        ok: false,
-        reason: "Refused unreadable or invalid path entry.",
-      },
-    };
-  }
+  const { nextPath, remainingAfter, state, ctx } = options;
   if (stats.isSymbolicLink()) {
     return _handleSymlinkStep({ nextPath, remainingAfter, state, ctx });
   }
-  const identity = { dev: stats.dev, ino: stats.ino };
+  const identity = { dev: BigInt(stats.dev), ino: BigInt(stats.ino) };
   if (stats.isFile()) {
     return _handleRegularFileEntry({
       nextPath,
       identity,
-      nlink: stats.nlink,
+      nlink: BigInt(stats.nlink),
       remainingAfter,
       state,
       ctx,
@@ -634,6 +686,30 @@ async function _inspectWalkEntry(
   };
 }
 
+/** Handles `lstat` classification for a single concrete path entry. */
+async function _inspectWalkEntry(
+  options: Readonly<InspectWalkEntryOptions>,
+): Promise<StepOutcome> {
+  try {
+    const stats = await lstat(options.nextPath, { bigint: true });
+    return _dispatchWalkEntryStats(stats, options);
+  } catch (error: unknown) {
+    if (getErrnoCode(error) === "ENOENT") {
+      return {
+        done: false,
+        state: { ...options.state, missingTail: [options.segment] },
+      };
+    }
+    return {
+      done: true,
+      result: {
+        ok: false,
+        reason: "Refused unreadable or invalid path entry.",
+      },
+    };
+  }
+}
+
 /** Advances one segment while walking inside a non-existent path tail. */
 function _stepMissingSegment(
   state: Readonly<WalkState>,
@@ -651,7 +727,7 @@ function _stepMissingSegment(
       state: { ...state, missingTail: state.missingTail.slice(0, -1) },
     };
   }
-  const segProtected = isProtectedComponent(
+  const segmentProtected = isProtectedComponent(
     segment,
     state.currentCaseInsensitive,
   )
@@ -661,7 +737,7 @@ function _stepMissingSegment(
     done: false,
     state: {
       ...state,
-      protectedReason: state.protectedReason ?? segProtected,
+      protectedReason: state.protectedReason ?? segmentProtected,
       missingTail: [...state.missingTail, segment],
     },
   };
@@ -673,10 +749,11 @@ async function _stepParentDirectory(
 ): Promise<StepOutcome> {
   const parent = dirname(state.currentCanonical);
   const parentStats = await lstat(parent, { bigint: true });
-  const parentCaseInsensitive =
-    parentStats.dev === state.currentIdentity.dev
-      ? state.currentCaseInsensitive
-      : await detectCaseInsensitive(parent);
+  const parentCaseInsensitive = await _resolveEntryCaseInsensitive(
+    parent,
+    parentStats.dev,
+    state,
+  );
   return {
     done: false,
     state: {
@@ -688,14 +765,16 @@ async function _stepParentDirectory(
   };
 }
 
+type StepWalkSegmentOptions = {
+  state: Readonly<WalkState>;
+  segment: string;
+  remainingAfter: readonly string[];
+  ctx: Readonly<WalkContext>;
+};
+
 /** Advances the filesystem walker by one path segment. */
 async function _stepWalkSegment(
-  options: Readonly<{
-    state: Readonly<WalkState>;
-    segment: string;
-    remainingAfter: readonly string[];
-    ctx: Readonly<WalkContext>;
-  }>,
+  options: Readonly<StepWalkSegmentOptions>,
 ): Promise<StepOutcome> {
   const { state, segment, remainingAfter, ctx } = options;
   if (state.missingTail.length > 0) {
@@ -707,7 +786,7 @@ async function _stepWalkSegment(
   if (segment === "..") {
     return _stepParentDirectory(state);
   }
-  const segProtected = isProtectedComponent(
+  const segmentProtected = isProtectedComponent(
     segment,
     state.currentCaseInsensitive,
   )
@@ -719,7 +798,7 @@ async function _stepWalkSegment(
     remainingAfter,
     state: {
       ...state,
-      protectedReason: state.protectedReason ?? segProtected,
+      protectedReason: state.protectedReason ?? segmentProtected,
     },
     ctx,
   });
@@ -847,14 +926,16 @@ async function _resolveRelativeShellStart(
   }
 }
 
+type ResolveWalkStartOptions = {
+  normalizedInput: string;
+  baseDir: string;
+  lexicalPath: string;
+  mode: PathInputMode;
+};
+
 /** Selects an existing start directory and component list for walking. */
 async function _resolveWalkStart(
-  options: Readonly<{
-    normalizedInput: string;
-    baseDir: string;
-    lexicalPath: string;
-    mode: PathInputMode;
-  }>,
+  options: Readonly<ResolveWalkStartOptions>,
 ): Promise<WalkStartResult> {
   const { normalizedInput, baseDir, lexicalPath, mode } = options;
   const useCollapsedWalk = mode !== "shell-literal";
@@ -926,14 +1007,17 @@ function _createWalkStartState(
   };
 }
 
-/** Walks `normalizedInput` component-by-component against the live filesystem. */
+/** Options for walking a normalized path component by component. */
+export type WalkPathComponentsOptions = {
+  workspace: Readonly<Workspace>;
+  normalizedInput: string;
+  baseDir: string;
+  mode: PathInputMode;
+};
+
+/** Walks `normalizedInput` component by component on the live filesystem. */
 export async function walkPathComponents(
-  options: Readonly<{
-    workspace: Readonly<Workspace>;
-    normalizedInput: string;
-    baseDir: string;
-    mode: PathInputMode;
-  }>,
+  options: Readonly<WalkPathComponentsOptions>,
 ): Promise<ResolvePathResult> {
   const { workspace, normalizedInput, baseDir, mode } = options;
   const { ctx, protectedReason } = await _buildWalkContext(options);
@@ -970,14 +1054,16 @@ export async function walkPathComponents(
   return _walkSegmentsSequentially({ state, segments: start.segments, ctx });
 }
 
+type ScanDirectoryEntriesOptions = {
+  currentDir: string;
+  isCaseInsensitive: boolean;
+  queue: string[];
+  remainingBudget: number;
+};
+
 /** Reads direct entries of `currentDir` without following symlinks. */
 async function _scanDirectoryEntries(
-  options: Readonly<{
-    currentDir: string;
-    isCaseInsensitive: boolean;
-    queue: string[];
-    remainingBudget: number;
-  }>,
+  options: Readonly<ScanDirectoryEntriesOptions>,
 ): Promise<{ scanned: number; protectedName: string | undefined }> {
   let scanned = 0;
   try {

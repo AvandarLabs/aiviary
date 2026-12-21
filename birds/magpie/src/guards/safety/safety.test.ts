@@ -2230,4 +2230,129 @@ describe("authorize bash safety, compound consent, and UI contracts", () => {
     });
     expect(confirm).not.toHaveBeenCalled();
   });
+
+  it("evaluates shell redirects under shell cwd rather than env/sudo/git wrapper context", async () => {
+    const fixture = await _makeFixture();
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedRedirects = [
+      `cd '${fixture.birdHome}' && env -C '${fixture.cwd}' echo x > pwned.txt`,
+      `cd '${fixture.birdHome}' && sudo -D '${fixture.cwd}' echo x > pwned.txt`,
+    ];
+    await _runSequentially(refusedRedirects, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const allowedRedirects = [
+      `env -C '${fixture.outsideDir}' echo hi > local.txt`,
+      "GIT_DIR=/nonexistent/git echo hi > local.txt",
+    ];
+    await _runSequentially(allowedRedirects, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected allow for ${command}`).toBe(false);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const outsideShellRedirect = await authorize({
+      workspace,
+      event: createBashEvent(
+        `cd '${fixture.outsideDir}' && env -C '${fixture.cwd}' echo x > outside.txt`,
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(outsideShellRedirect.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(String(confirm.mock.calls[0]?.[1] ?? "")).toContain(
+      join(fixture.outsideDir, "outside.txt"),
+    );
+
+    confirm.mockClear();
+    const mixedCmdAndRedirect = await authorize({
+      workspace,
+      event: createBashEvent(
+        `env -C '${fixture.outsideDir}' touch ext.txt > local.txt`,
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(mixedCmdAndRedirect.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(String(confirm.mock.calls[0]?.[1] ?? "")).toContain(
+      join(fixture.outsideDir, "ext.txt"),
+    );
+  });
+
+  it("confirms git -C . reset --hard instead of refusing workspace root", async () => {
+    const fixture = await _makeFixture();
+    await initTestGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const decision = await authorize({
+      workspace,
+      event: createBashEvent("git -C . reset --hard"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(decision.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(String(confirm.mock.calls[0]?.[0] ?? "")).toContain(
+      "git reset --hard",
+    );
+  });
 });

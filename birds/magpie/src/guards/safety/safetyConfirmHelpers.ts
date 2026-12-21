@@ -42,14 +42,14 @@ export function escapeForDisplay(rawText: string): string {
     .join("");
 }
 
-/** Escapes leading and trailing ASCII spaces so boundary whitespace is visible. */
+/** Escapes leading and trailing ASCII spaces to expose boundary spacing. */
 function _escapeBoundarySpaces(text: string): string {
   return text.replace(/^ +| +$/g, (match) => {
     return "\\x20".repeat(match.length);
   });
 }
 
-/** Formats escaped, bounded confirmation title and body, or fails if ambiguous. */
+/** Formats escaped, bounded confirm title/body, or fails if ambiguous. */
 export function formatConfirmPrompt(
   options: Readonly<{ action: string; target: string }>,
 ):
@@ -112,19 +112,53 @@ function _hasInteractiveConfirmUi(ctx: ExtensionContext): boolean {
   );
 }
 
+/** Options for requesting a single bounded user confirmation dialog. */
+export type RequestOperationConfirmOptions = {
+  action: string;
+  target: string;
+  ctx: ExtensionContext;
+  remainingMs: () => number;
+  isCurrent: () => boolean;
+};
+
+/** Prompts the interactive UI and validates post-wait liveness and approval. */
+async function _invokeConfirmDialog(
+  options: Readonly<RequestOperationConfirmOptions>,
+  prompt: Readonly<{ title: string; message: string }>,
+  timeout: number,
+): Promise<{ approved: true } | { approved: false; reason: string }> {
+  let decision: unknown;
+  try {
+    decision = await options.ctx.ui.confirm(prompt.title, prompt.message, {
+      signal: options.ctx.signal,
+      timeout,
+    });
+  } catch {
+    return {
+      approved: false,
+      reason: `Blocked ${options.action}: confirmation failed or timed out.`,
+    };
+  }
+  const after = checkGuardLiveness(options);
+  if (!after.ok) {
+    return { approved: false, reason: after.reason };
+  }
+  if (decision !== true) {
+    return {
+      approved: false,
+      reason: `Blocked ${options.action}: confirmation was declined.`,
+    };
+  }
+  return { approved: true };
+}
+
 /**
  * Requests a single fresh user confirmation via TUI/RPC `ctx.ui.confirm`,
  * requiring literal `true` and rechecking session currency, cancellation, and
  * remaining time before and after waiting.
  */
 export async function requestOperationConfirm(
-  options: Readonly<{
-    action: string;
-    target: string;
-    ctx: ExtensionContext;
-    remainingMs: () => number;
-    isCurrent: () => boolean;
-  }>,
+  options: Readonly<RequestOperationConfirmOptions>,
 ): Promise<{ approved: true } | { approved: false; reason: string }> {
   const before = checkGuardLiveness(options);
   if (!before.ok) {
@@ -144,31 +178,5 @@ export async function requestOperationConfirm(
     return { approved: false, reason: formatted.reason };
   }
   const timeout = Math.min(_CONFIRM_MAX_TIMEOUT_MS, before.remaining);
-  let decision: unknown;
-  try {
-    decision = await options.ctx.ui.confirm(
-      formatted.title,
-      formatted.message,
-      {
-        signal: options.ctx.signal,
-        timeout,
-      },
-    );
-  } catch {
-    return {
-      approved: false,
-      reason: `Blocked ${options.action}: confirmation failed or timed out.`,
-    };
-  }
-  const after = checkGuardLiveness(options);
-  if (!after.ok) {
-    return { approved: false, reason: after.reason };
-  }
-  if (decision !== true) {
-    return {
-      approved: false,
-      reason: `Blocked ${options.action}: confirmation was declined.`,
-    };
-  }
-  return { approved: true };
+  return _invokeConfirmDialog(options, formatted, timeout);
 }

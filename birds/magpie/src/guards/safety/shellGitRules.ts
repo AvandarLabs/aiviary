@@ -49,50 +49,58 @@ const _GIT_PUSH_VALUE_FLAGS = new Set([
   "--exec",
 ]);
 
-/** Applies one Git global value flag (`-C`, `--git-dir`, `--work-tree`, etc.). */
+type ApplyGitGlobalValueOptions = {
+  flagName: string;
+  equalsIndex: number;
+  word: ShellWord;
+  nextWord: ShellWord | undefined;
+  index: number;
+  ctx: CommandContext;
+};
+
+/** Applies one Git global value flag (`-C`, `--git-dir`, `--work-tree`). */
 function _applyGitGlobalValueFlag(
-  options: Readonly<{
-    flagName: string;
-    eqIdx: number;
-    word: ShellWord;
-    nextWord: ShellWord | undefined;
-    index: number;
-    ctx: CommandContext;
-  }>,
+  options: Readonly<ApplyGitGlobalValueOptions>,
 ): { handled: boolean; nextIndex: number; ctx: CommandContext } {
-  const { flagName, eqIdx, word, nextWord, index, ctx } = options;
-  const valueWord = eqIdx === -1 ? nextWord : word;
-  const valText = eqIdx === -1 ? valueWord?.value : word.value.slice(eqIdx + 1);
+  const { flagName, equalsIndex, word, nextWord, index, ctx } = options;
+  const valueWord = equalsIndex === -1 ? nextWord : word;
+  const valueText =
+    equalsIndex === -1 ? valueWord?.value : word.value.slice(equalsIndex + 1);
   const nextCtx =
     flagName === "-C"
       ? applyChdirOption({
           ctx,
           valueWord,
-          valText,
-          preserveTilde: eqIdx === -1,
+          valueText,
+          preserveTilde: equalsIndex === -1,
         })
       : flagName === "--git-dir" || flagName === "--work-tree"
         ? { ...ctx, hasUnresolvedCwd: true }
         : ctx;
   return {
     handled: true,
-    nextIndex: index + (eqIdx === -1 ? 2 : 1),
+    nextIndex: index + (equalsIndex === -1 ? 2 : 1),
     ctx: nextCtx,
   };
 }
 
+type StepGitGlobalOptionOptions = {
+  word: ShellWord;
+  nextWord: ShellWord | undefined;
+  index: number;
+  ctx: CommandContext;
+};
+
 /** Processes one Git global flag before the subcommand. */
-function _stepGitGlobalOption(
-  options: Readonly<{
-    word: ShellWord;
-    nextWord: ShellWord | undefined;
-    index: number;
-    ctx: CommandContext;
-  }>,
-): { handled: boolean; nextIndex: number; ctx: CommandContext } {
+function _stepGitGlobalOption(options: Readonly<StepGitGlobalOptionOptions>): {
+  handled: boolean;
+  nextIndex: number;
+  ctx: CommandContext;
+} {
   const { word, nextWord, index, ctx } = options;
-  const eqIdx = word.value.indexOf("=");
-  const flagName = eqIdx === -1 ? word.value : word.value.slice(0, eqIdx);
+  const equalsIndex = word.value.indexOf("=");
+  const flagName =
+    equalsIndex === -1 ? word.value : word.value.slice(0, equalsIndex);
   if (
     _GIT_GLOBAL_BOOL_FLAGS.has(flagName) ||
     flagName.startsWith("--list-cmds")
@@ -102,7 +110,7 @@ function _stepGitGlobalOption(
   if (_GIT_GLOBAL_VALUE_FLAGS.has(flagName)) {
     return _applyGitGlobalValueFlag({
       flagName,
-      eqIdx,
+      equalsIndex,
       word,
       nextWord,
       index,
@@ -114,7 +122,7 @@ function _stepGitGlobalOption(
       ? applyChdirOption({
           ctx,
           valueWord: word,
-          valText: word.value.slice(2),
+          valueText: word.value.slice(2),
           preserveTilde: false,
         })
       : ctx;
@@ -123,16 +131,42 @@ function _stepGitGlobalOption(
   return { handled: false, nextIndex: index, ctx };
 }
 
+type ParsedGitGlobalOptions = {
+  subcommand?: ShellWord;
+  subcommandArgs: ShellWord[];
+  ctx: CommandContext;
+  error?: ShellAction;
+};
+
+/** Blocks unrecognized git global options when a guarded subcommand follows. */
+function _handleUnknownGitGlobalOption(
+  remainingArgs: readonly ShellWord[],
+  ctx: CommandContext,
+): ParsedGitGlobalOptions {
+  const hasGuardedSub = remainingArgs.some((candidate) => {
+    return (
+      candidate.value === "reset" ||
+      candidate.value === "clean" ||
+      candidate.value === "push"
+    );
+  });
+  return hasGuardedSub
+    ? {
+        subcommandArgs: [],
+        ctx,
+        error: createUnresolvedAction(
+          "git",
+          "Blocked git with unrecognized global option.",
+        ),
+      }
+    : { subcommandArgs: [], ctx };
+}
+
 /** Parses `git` global options before the subcommand. */
 function _parseGitGlobalOptions(
   args: readonly ShellWord[],
   ctx: Readonly<CommandContext>,
-): {
-  subcommand?: ShellWord;
-  subArgs: ShellWord[];
-  ctx: CommandContext;
-  error?: ShellAction;
-} {
+): ParsedGitGlobalOptions {
   let index = 0;
   let nextCtx: CommandContext = { ...ctx };
   while (index < args.length) {
@@ -141,7 +175,11 @@ function _parseGitGlobalOptions(
       break;
     }
     if (!word.value.startsWith("-") || word.value === "-") {
-      return { subcommand: word, subArgs: args.slice(index + 1), ctx: nextCtx };
+      return {
+        subcommand: word,
+        subcommandArgs: args.slice(index + 1),
+        ctx: nextCtx,
+      };
     }
     const step = _stepGitGlobalOption({
       word,
@@ -150,24 +188,12 @@ function _parseGitGlobalOptions(
       ctx: nextCtx,
     });
     if (!step.handled) {
-      const hasGuardedSub = args.slice(index + 1).some((w) => {
-        return w.value === "reset" || w.value === "clean" || w.value === "push";
-      });
-      return hasGuardedSub
-        ? {
-            subArgs: [],
-            ctx: nextCtx,
-            error: createUnresolvedAction(
-              "git",
-              "Blocked git with unrecognized global option.",
-            ),
-          }
-        : { subArgs: [], ctx: nextCtx };
+      return _handleUnknownGitGlobalOption(args.slice(index + 1), nextCtx);
     }
     nextCtx = step.ctx;
     index = step.nextIndex;
   }
-  return { subArgs: [], ctx: nextCtx };
+  return { subcommandArgs: [], ctx: nextCtx };
 }
 
 /** Classifies `git reset` for `--hard` or unresolved flags. */
@@ -175,10 +201,11 @@ function _extractGitReset(
   args: readonly ShellWord[],
   ctx: Readonly<CommandContext>,
 ): ShellAction[] {
-  const dashIdx = args.findIndex((word) => {
+  const doubleDashIndex = args.findIndex((word) => {
     return word.value === "--";
   });
-  const optionArgs = dashIdx === -1 ? args : args.slice(0, dashIdx);
+  const optionArgs =
+    doubleDashIndex === -1 ? args : args.slice(0, doubleDashIndex);
   const isHard = optionArgs.some((word) => {
     return word.value === "--hard";
   });
@@ -222,8 +249,10 @@ function _hasShortFlagBefore(
     return false;
   }
   const chars = flag.slice(1);
-  const stopIdx = chars.indexOf(stop);
-  return (stopIdx === -1 ? chars : chars.slice(0, stopIdx)).includes(target);
+  const stopIndex = chars.indexOf(stop);
+  return (stopIndex === -1 ? chars : chars.slice(0, stopIndex)).includes(
+    target,
+  );
 }
 
 /** Parses `git clean` flags and path operands. */
@@ -274,10 +303,10 @@ function _parseGitCleanArgs(args: readonly ShellWord[]): {
 
 /** Builds a guarded delete action for one `git clean` path operand. */
 function _buildGitCleanPathAction(
-  op: ShellWord,
+  operand: ShellWord,
   ctx: Readonly<CommandContext>,
 ): ShellAction {
-  if (isDynamicWord(op)) {
+  if (isDynamicWord(operand)) {
     return createUnresolvedAction(
       "forced git clean",
       "Blocked git clean with unresolved path.",
@@ -287,8 +316,8 @@ function _buildGitCleanPathAction(
     {
       kind: "delete-recursive",
       label: "forced git clean target",
-      target: op.value,
-      targetUnquotedTilde: op.hasLeadingUnquotedTilde,
+      target: operand.value,
+      targetUnquotedTilde: operand.hasLeadingUnquotedTilde,
       destructive: true,
       alwaysConfirm: false,
     },
@@ -313,8 +342,8 @@ function _extractGitClean(
   if (!isForced) {
     return [];
   }
-  const pathActions = pathOperands.map((op) => {
-    return _buildGitCleanPathAction(op, ctx);
+  const pathActions = pathOperands.map((operand) => {
+    return _buildGitCleanPathAction(operand, ctx);
   });
   return [
     attachCommandContext(
@@ -403,8 +432,8 @@ function _extractGitPush(
   const summary =
     positionals.length > 0
       ? positionals
-          .map((w) => {
-            return w.value;
+          .map((word) => {
+            return word.value;
           })
           .join(" ")
       : "default remote";
@@ -422,7 +451,7 @@ function _extractGitPush(
   ];
 }
 
-/** Extracts guarded `git reset --hard`, forced `git clean`, and force `git push`. */
+/** Extracts `git reset --hard`, forced `git clean`, and force `git push`. */
 export function extractGitActions(
   args: readonly ShellWord[],
   ctx: Readonly<CommandContext>,
@@ -431,23 +460,23 @@ export function extractGitActions(
   if (parsed.error !== undefined) {
     return [parsed.error];
   }
-  const sub = parsed.subcommand;
-  if (sub === undefined) {
+  const subcommand = parsed.subcommand;
+  if (subcommand === undefined) {
     return [];
   }
-  if (isDynamicWord(sub)) {
+  if (isDynamicWord(subcommand)) {
     return [
       createUnresolvedAction("git", "Blocked git with unresolved subcommand."),
     ];
   }
-  if (sub.value === "reset") {
-    return _extractGitReset(parsed.subArgs, parsed.ctx);
+  if (subcommand.value === "reset") {
+    return _extractGitReset(parsed.subcommandArgs, parsed.ctx);
   }
-  if (sub.value === "clean") {
-    return _extractGitClean(parsed.subArgs, parsed.ctx);
+  if (subcommand.value === "clean") {
+    return _extractGitClean(parsed.subcommandArgs, parsed.ctx);
   }
-  if (sub.value === "push") {
-    return _extractGitPush(parsed.subArgs, parsed.ctx);
+  if (subcommand.value === "push") {
+    return _extractGitPush(parsed.subcommandArgs, parsed.ctx);
   }
   return [];
 }
