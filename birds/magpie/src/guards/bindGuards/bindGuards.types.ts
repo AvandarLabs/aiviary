@@ -17,7 +17,7 @@ import type {
 import type { CompletionState } from "../evidence/completion.ts";
 import type { Selection } from "../evidence/declarations.ts";
 import type { EvidenceRun, Ledger, openLedger } from "../evidence/ledger.ts";
-import type { CheckResult } from "../evidence/records.ts";
+import type { CheckResult, End } from "../evidence/records.ts";
 import type {
   CreateBashToolFunction,
   runChecks,
@@ -141,20 +141,26 @@ export type RunEvidenceBaselineFailure = {
   results: CheckResult[];
 };
 
-/** Pre-settlement verification outcome recorded in `agent_before_settle`. */
-export type PreSettleVerification =
+/** Provisional terminal finalization outcome from `agent_before_settle`. */
+export type ProvisionalFinalization =
   | {
-      ok: true;
+      status: "ready";
       kind: "verified" | "failed";
       attempt: number;
-      digest: string;
+      end: End;
+      successVerdict: Verdict;
+      failureResults: CheckResult[];
+      evidenceRun: EvidenceRun;
+      ledger: Ledger;
     }
   | {
-      ok: false;
+      status: "failed";
       kind: "verified" | "failed";
       attempt: number;
+      endWritten: boolean;
       reason: string;
       observedDigest: string;
+      results: CheckResult[];
     };
 
 /** Mutable per-run evidence state held beside M4 state on `Run`. */
@@ -172,7 +178,7 @@ export type RunEvidenceState = {
   baselineFailure: RunEvidenceBaselineFailure | undefined;
   cwdDriftFailure: string | undefined;
   lastRecordedCompletionAttempt: number;
-  preSettleCheck: PreSettleVerification | undefined;
+  provisionalFinalization: ProvisionalFinalization | undefined;
 };
 
 /** Final run-level evidence verdict computed once at `agent_settled`. */

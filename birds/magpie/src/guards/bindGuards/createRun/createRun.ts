@@ -49,7 +49,7 @@ function _createRunEvidenceState(): RunEvidenceState {
     baselineFailure: undefined,
     cwdDriftFailure: undefined,
     lastRecordedCompletionAttempt: 0,
-    preSettleCheck: undefined,
+    provisionalFinalization: undefined,
   };
 }
 

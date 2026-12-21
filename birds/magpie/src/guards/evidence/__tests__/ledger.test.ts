@@ -208,6 +208,8 @@ describe("evidence ledger validation and freshness", () => {
     };
     await ledger.finish(verifiedEnd);
     await ledger.close();
+    expect(await isFresh(expected)).toBe(false);
+    expect(ledger.acceptPublication()).toBe(true);
 
     const evidence = await readEvidence(expected);
     expect(evidence.verdict).toBe("verified");
@@ -811,6 +813,8 @@ describe("evidence ledger validation and freshness", () => {
       finalDigest: postDigest,
       endedAt: _RUN_ENDED_AT,
     });
+    expect(await isFresh(postLedger.ref)).toBe(false);
+    expect(postLedger.acceptPublication()).toBe(true);
     expect(await isFresh(postLedger.ref)).toBe(true);
 
     const originalBytes = await readFile(postLedger.path);
@@ -895,6 +899,8 @@ describe("evidence ledger validation and freshness", () => {
       finalDigest: swapDigest,
       endedAt: _RUN_ENDED_AT,
     });
+    expect(await isFresh(swapLedger.ref)).toBe(false);
+    expect(swapLedger.acceptPublication()).toBe(true);
     expect(await isFresh(swapLedger.ref)).toBe(true);
 
     // Hard link raises nlink to 2 -> rejected until unlinked.
@@ -1047,6 +1053,8 @@ describe("evidence ledger validation and freshness", () => {
       finalDigest: digest,
       endedAt: _RUN_ENDED_AT,
     });
+    expect(await isFresh(ledger.ref)).toBe(false);
+    expect(ledger.acceptPublication()).toBe(true);
     expect(await isFresh(ledger.ref)).toBe(true);
 
     // Loose permissions on spill file or spills directory reject reading.
@@ -1406,6 +1414,8 @@ describe("evidence ledger validation and freshness", () => {
     });
     const multiEvidence = await readEvidence(multiLedger.ref);
     expect(multiEvidence.completions).toHaveLength(3);
+    expect(await isFresh(multiLedger.ref)).toBe(false);
+    expect(multiLedger.acceptPublication()).toBe(true);
     expect(await isFresh(multiLedger.ref)).toBe(true);
 
     // Swapping <birdHome>/guards while keeping runDir/ledger inodes rejects.
@@ -2035,6 +2045,8 @@ describe("evidence ledger validation and freshness", () => {
       finalDigest: postDigest,
       endedAt: _RUN_ENDED_AT,
     });
+    expect(await isFresh(postLedger.ref)).toBe(false);
+    expect(postLedger.acceptPublication()).toBe(true);
     expect(await isFresh(postLedger.ref)).toBe(true);
 
     const postManifestPath = join(postCheckpoint.directory, "manifest.json");
@@ -2160,7 +2172,14 @@ describe("evidence ledger validation and freshness", () => {
     expect(finishLedgerReadOpens).toBe(1);
     expect(finishManifestReadOpens).toBe(1);
 
-    // Legitimate clone of the outer EvidenceRef referencing original tree passes.
+    // C1: successful finish read-back stays provisional until owner calls
+    // synchronous acceptPublication().
+    expect(await isFresh(ledger.ref)).toBe(false);
+    expect(ledger.acceptPublication()).toBe(true);
+    expect(await isFresh(ledger.ref)).toBe(true);
+    await expect(ledger.verifyPublishedArtifacts()).resolves.toBeUndefined();
+
+    // Legitimate clone of outer EvidenceRef referencing original tree passes.
     const outerClone: EvidenceRef = Object.freeze({
       selection: ledger.ref.selection,
       workspace: { ...ledger.ref.workspace },
@@ -2194,7 +2213,7 @@ describe("evidence ledger validation and freshness", () => {
     expect(await isFresh(detachedRef)).toBe(false);
     expect(forgedScan).not.toHaveBeenCalled();
 
-    // Structural clone of checkpoint.tree with original scan also fails isFresh.
+    // Structural clone of checkpoint.tree with original scan fails isFresh.
     const clonedTreeRef: EvidenceRef = Object.freeze({
       ...ledger.ref,
       checkpoint: {
@@ -2206,14 +2225,16 @@ describe("evidence ledger validation and freshness", () => {
     expect(await isFresh(clonedTreeRef)).toBe(false);
 
     // invalidatePublication marks the published ledger ineligible for isFresh
-    // while keeping readEvidence usable for historical inspection.
+    // while keeping readEvidence usable for historical inspection, and
+    // permanently prevents a later acceptPublication() call.
     ledger.invalidatePublication();
     ledger.invalidatePublication();
+    expect(ledger.acceptPublication()).toBe(false);
     expect(await isFresh(ledger.ref)).toBe(false);
     expect(await isFresh(outerClone)).toBe(false);
     expect((await readEvidence(ledger.ref)).verdict).toBe("verified");
 
-    // Pre-finish invalidatePublication also prevents finish from authorizing isFresh.
+    // Pre-finish invalidatePublication prevents finish from authorizing fresh.
     const preInvFixture = await createCheckpointTempFixture();
     await writeFile(join(preInvFixture.cwd, "app.txt"), "v1\n", "utf8");
     const preInvWorkspace = await createWorkspace({
@@ -2258,6 +2279,7 @@ describe("evidence ledger validation and freshness", () => {
       endedAt: _RUN_ENDED_AT,
     });
     expect(preInvEvidence.verdict).toBe("verified");
+    expect(preInvLedger.acceptPublication()).toBe(false);
     expect(await isFresh(preInvLedger.ref)).toBe(false);
 
     // Tampering manifest or retained spill between openLedger and finish fails
@@ -2420,5 +2442,83 @@ describe("evidence ledger validation and freshness", () => {
     }
     await expect(ledger.verifyPending()).rejects.toThrow(/SHA-256|digest/i);
     await ledger.close();
+  });
+
+  it("verifyPublishedArtifacts confirms manifest, ledger, and retained spills identity/size and rejects loss or swap", async () => {
+    const fixture = await createCheckpointTempFixture();
+    await writeFile(join(fixture.cwd, "app.txt"), "v1\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+    const selection = _declareChecks([{ id: "unit", command: "pnpm test" }]);
+    const digest = await checkpoint.tree.scan(selection.declarationDigest);
+    const spillsDir = join(checkpoint.directory, "spills");
+    await mkdir(spillsDir, { mode: 0o700 });
+    const spillRel = "spills/bash-22334455667788992233445566778899.log";
+    const spillAbs = join(checkpoint.directory, spillRel);
+    const spillBytes = Buffer.from("artifact spill ok\n", "utf8");
+    await writeFile(spillAbs, spillBytes, { mode: 0o600 });
+    await chmod(spillAbs, 0o600);
+    const spillStats = await lstat(spillAbs, { bigint: true });
+
+    const ledger = await openLedger({
+      selection,
+      workspace,
+      checkpoint,
+      startedAt: _RUN_STARTED_AT,
+    });
+    expect(ledger.acceptPublication()).toBe(false);
+    await ledger.append(
+      _makeOrdinaryResult({
+        phase: "baseline",
+        attempt: 0,
+        id: "unit",
+        digest,
+        exitCode: 0,
+      }),
+    );
+    await ledger.append(
+      _makeOrdinaryResult({
+        phase: "completion",
+        attempt: 1,
+        id: "unit",
+        digest,
+        exitCode: 0,
+        truncated: true,
+        spill: {
+          status: "retained",
+          path: spillRel,
+          identity: {
+            dev: spillStats.dev.toString(10),
+            ino: spillStats.ino.toString(10),
+          },
+          byteLength: spillBytes.byteLength,
+          sha256: createHash("sha256").update(spillBytes).digest("hex"),
+        },
+      }),
+    );
+    await ledger.finish({
+      verdict: "verified",
+      reason: "All checks passed.",
+      finalAttempt: 1,
+      repairs: 0,
+      finalDigest: digest,
+      endedAt: _RUN_ENDED_AT,
+    });
+    expect(await isFresh(ledger.ref)).toBe(false);
+    await expect(ledger.verifyPublishedArtifacts()).resolves.toBeUndefined();
+
+    // Removing the retained spill fails verifyPublishedArtifacts immediately.
+    await unlink(spillAbs);
+    await expect(ledger.verifyPublishedArtifacts()).rejects.toThrow();
+
+    // Recreating the spill with identical bytes on a new inode still fails.
+    await writeFile(spillAbs, spillBytes, { mode: 0o600 });
+    await chmod(spillAbs, 0o600);
+    await expect(ledger.verifyPublishedArtifacts()).rejects.toThrow(
+      /identity/i,
+    );
   });
 });

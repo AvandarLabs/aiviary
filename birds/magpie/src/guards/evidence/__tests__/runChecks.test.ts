@@ -1894,6 +1894,8 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
         finalDigest: completionPass.digest,
         endedAt: "2026-12-21T12:04:00.000Z",
       });
+      expect(await isFresh(harness.ledger.ref)).toBe(false);
+      expect(harness.ledger.acceptPublication()).toBe(true);
       expect(await isFresh(harness.ledger.ref)).toBe(true);
     } finally {
       if (previousTmpDir === undefined) {
@@ -2418,5 +2420,118 @@ describe("runChecks metadata validation, spill retention, and output bounds", ()
       expect(pass.failureKind).toBe("denied");
     }
     await harness.ledger.close();
+  });
+
+  it("Important #3: resolves canonical cwd before revalidate with zero async cwd waits between revalidate and execute", async () => {
+    const harness = await _createCheckRunHarness({
+      checks: [{ id: "only", command: "test -s status.txt" }],
+    });
+    const { ctx } = createFakeSafetyContext({
+      cwd: harness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
+    const order: string[] = [];
+    const verifyCwd = vi.fn(async () => {
+      order.push("verifyCwd");
+      return { ok: true as const };
+    });
+    const authorizeSpy = vi.fn(async () => {
+      order.push("authorize");
+      return {
+        block: false as const,
+        revalidate: async () => {
+          order.push("revalidate");
+          return { ok: true as const };
+        },
+      };
+    });
+    const execute = vi.fn(async () => {
+      order.push("execute");
+      return _makeBashToolResult({ exitCode: 0 });
+    });
+
+    const pass = await runChecks({
+      run: harness.run,
+      ledger: harness.ledger,
+      phase: "baseline",
+      attempt: 0,
+      ctx,
+      authorize: authorizeSpy,
+      verifyCwd,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+      createBashTool: (() => {
+        return { execute };
+      }) as unknown as CreateBashToolFunction,
+    });
+
+    expect(pass.complete).toBe(true);
+    const revalidateIndex = order.indexOf("revalidate");
+    const executeIndex = order.indexOf("execute");
+    expect(revalidateIndex).toBeGreaterThan(0);
+    expect(order[revalidateIndex - 1]).toBe("verifyCwd");
+    expect(executeIndex).toBe(revalidateIndex + 1);
+    await harness.ledger.close();
+
+    // Synchronous ctx.cwd change during revalidate still blocks execute
+    // without awaiting another async cwd lookup.
+    const driftHarness = await _createCheckRunHarness({
+      checks: [{ id: "only", command: "test -s status.txt" }],
+    });
+    const alienDir = join(driftHarness.fixture.root, "sync-reval-alien");
+    await mkdir(alienDir, { recursive: true });
+    const { ctx: driftCtx } = createFakeSafetyContext({
+      cwd: driftHarness.workspace.cwd,
+      mode: "print",
+      hasUI: false,
+    });
+    const driftOrder: string[] = [];
+    const driftVerifyCwd = vi.fn(async () => {
+      driftOrder.push("verifyCwd");
+      return { ok: true as const };
+    });
+    const driftExecute = vi.fn(async () => {
+      driftOrder.push("execute");
+      return _makeBashToolResult({ exitCode: 0 });
+    });
+    const driftPass = await runChecks({
+      run: driftHarness.run,
+      ledger: driftHarness.ledger,
+      phase: "baseline",
+      attempt: 0,
+      ctx: driftCtx,
+      verifyCwd: driftVerifyCwd,
+      authorize: async () => {
+        return {
+          block: false as const,
+          revalidate: async () => {
+            driftOrder.push("revalidate");
+            (driftCtx as unknown as { cwd: string }).cwd = alienDir;
+            return { ok: true as const };
+          },
+        };
+      },
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+      createBashTool: (() => {
+        return { execute: driftExecute };
+      }) as unknown as CreateBashToolFunction,
+    });
+    expect(driftExecute).not.toHaveBeenCalled();
+    expect(driftPass.complete).toBe(false);
+    if (!driftPass.complete) {
+      expect(driftPass.failureKind).toBe("denied");
+    }
+    expect(driftOrder[driftOrder.length - 1]).toBe("revalidate");
+    await driftHarness.ledger.close();
   });
 });

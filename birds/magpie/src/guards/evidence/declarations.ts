@@ -216,20 +216,26 @@ function _extractStandaloneWords(
   return words;
 }
 
-/** Strips pure prefix assignments and bare `command`/`builtin` wrappers. */
-function _stripLeadingWrappers(words: readonly ShellWord[]): ShellWord[] {
+/** Splits all leading `NAME=VALUE` assignments from remaining command words. */
+function _splitLeadingAssignments(words: readonly ShellWord[]): {
+  assignments: ShellWord[];
+  commandWords: ShellWord[];
+} {
+  let index = 0;
+  while (index < words.length && words[index]?.isAssignment === true) {
+    index += 1;
+  }
+  return {
+    assignments: words.slice(0, index),
+    commandWords: words.slice(index),
+  };
+}
+
+/** Strips bare `command` and `builtin` wrappers from a command word vector. */
+function _stripBareCommandWrappers(words: readonly ShellWord[]): ShellWord[] {
   let index = 0;
   while (index < words.length) {
     const word = words[index];
-    if (
-      word !== undefined &&
-      word.isAssignment &&
-      !word.hasExpansion &&
-      word.embeddedCommands.length === 0
-    ) {
-      index += 1;
-      continue;
-    }
     if (
       word !== undefined &&
       !word.hasExpansion &&
@@ -289,8 +295,15 @@ function _isPlaceholderCommand(command: string): boolean {
   if (standaloneWords === undefined) {
     return false;
   }
-  const commandWords = _stripLeadingWrappers(standaloneWords);
-  const firstWord = commandWords[0];
+  const { assignments, commandWords } =
+    _splitLeadingAssignments(standaloneWords);
+  if (commandWords.length === 0) {
+    return !assignments.some((word) => {
+      return word.hasExpansion || word.embeddedCommands.length > 0;
+    });
+  }
+  const unwrappedCommand = _stripBareCommandWrappers(commandWords);
+  const firstWord = unwrappedCommand[0];
   if (firstWord === undefined) {
     return true;
   }
@@ -300,7 +313,7 @@ function _isPlaceholderCommand(command: string): boolean {
   if (_ALWAYS_PLACEHOLDER_COMMANDS.has(firstWord.value)) {
     return true;
   }
-  return firstWord.value === "exit" && _isZeroExitPlaceholder(commandWords);
+  return firstWord.value === "exit" && _isZeroExitPlaceholder(unwrappedCommand);
 }
 
 /** Validates one check entry and returns an error reason if invalid. */

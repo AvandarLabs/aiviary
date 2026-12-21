@@ -386,13 +386,19 @@ function _takeRetainedSpillForCall(
  * retaining validated output spills into private run storage, and remembering
  * the last actual non-zero exit or timeout failure across later successes.
  *
+ * Pass `{ trackRetainedSpills: true }` only when the caller consumes per-call
+ * retained spill metadata via `takeRetainedSpill()` (such as `runChecks`).
+ *
  * Called by `createRun` so `bindGuards` can retain spills and report failures.
  */
 export function createShell(
   retainSpillFunction: RetainSpillFunction = retainSpill,
+  options: Readonly<{ trackRetainedSpills?: boolean }> = {},
 ): ShellGuard {
   const pendingSpillsByCallId = new Map<string, PendingCallSpill>();
-  const retainedSpillsByCallId = new Map<string, RetainedSpill>();
+  const retainedSpillsByCallId = options.trackRetainedSpills
+    ? new Map<string, RetainedSpill>()
+    : undefined;
   let recordedFailure: ShellFailure | undefined;
 
   return {
@@ -407,18 +413,22 @@ export function createShell(
         pendingSpillsByCallId,
         retainSpillFunction,
       });
-      _storeRetainedSpillForCall({
-        retainedSpillsByCallId,
-        event: finishOptions.event,
-        retainedSpill: finalized.retainedSpill,
-      });
+      if (retainedSpillsByCallId !== undefined) {
+        _storeRetainedSpillForCall({
+          retainedSpillsByCallId,
+          event: finishOptions.event,
+          retainedSpill: finalized.retainedSpill,
+        });
+      }
       if (finalized.failure !== undefined) {
         recordedFailure = finalized.failure;
       }
       return finalized.result;
     },
     takeRetainedSpill: (toolCallId: string): RetainedSpill | undefined => {
-      return _takeRetainedSpillForCall({ retainedSpillsByCallId, toolCallId });
+      return retainedSpillsByCallId === undefined
+        ? undefined
+        : _takeRetainedSpillForCall({ retainedSpillsByCallId, toolCallId });
     },
     lastFailure: (): ShellFailure | undefined => {
       return recordedFailure === undefined ? undefined : { ...recordedFailure };

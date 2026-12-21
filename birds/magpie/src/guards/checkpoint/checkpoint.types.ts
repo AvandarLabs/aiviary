@@ -168,6 +168,7 @@ export type PublishManifestOptions = {
   runDirectory: string;
   manifest: CheckpointManifest;
   generateId?: () => string;
+  openFn?: typeof open;
 };
 
 /** Injectable filesystem primitives for deterministic race verification. */

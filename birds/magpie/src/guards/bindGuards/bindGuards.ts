@@ -128,7 +128,10 @@ function _onTurnStartHook(
   run.repetition.startMessage();
   run.resetAssistantMessageMatch();
   invalidateCompletionForTurnStart(run.evidence.completion);
-  run.evidence.preSettleCheck = undefined;
+  if (run.evidence.provisionalFinalization !== undefined) {
+    run.evidence.ledger?.invalidatePublication();
+    run.evidence.provisionalFinalization = undefined;
+  }
   if (run.getStopReason() !== undefined || isContextAborted(ctx)) {
     return;
   }

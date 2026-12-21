@@ -10,6 +10,7 @@ import {
 import {
   assertPrivateRealDirectory,
   assertPrivateRegularFileStats,
+  assertValidatedPrivateRunDirectory,
 } from "../checkpoint/storageHelpers.ts";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 import {
@@ -109,6 +110,20 @@ type VerifyOpenSpillHandleOptions = {
   expectedIdentity: Readonly<FileIdentity>;
   expectedSize: bigint;
   expectedSha256: string;
+  io: EffectiveLedgerIo;
+};
+
+/** Inputs for verifying published private evidence files still exist intact. */
+export type VerifyPublishedArtifactStatsOptions = {
+  workspace: Workspace;
+  checkpoint: Checkpoint;
+  expectedGuardsIdentity: Readonly<FileIdentity>;
+  manifestByteLength: bigint;
+  ledgerPath: string;
+  ledgerIdentity: Readonly<FileIdentity>;
+  ledgerByteLength: bigint;
+  results: ReadonlyArray<Readonly<{ spill: CheckSpillStatus }>>;
+  expectedSpillsIdentity?: Readonly<FileIdentity>;
   io: EffectiveLedgerIo;
 };
 
@@ -313,13 +328,14 @@ export async function readBoundedPrivateFile(
 
 /**
  * Validates `manifest.json` inside `runDirectory` and confirms its identity,
- * SHA-256 digest, `cwd`, `sourceMode`, and `omissions` match capture.
+ * SHA-256 digest, `cwd`, `sourceMode`, and `omissions` match capture,
+ * returning its verified exact byte count.
  *
  * Called by `openLedger` and `readEvidence`.
  */
 export async function readAndVerifyManifest(
   options: Readonly<ReadAndVerifyManifestOptions>,
-): Promise<void> {
+): Promise<bigint> {
   const { manifestIdentity, manifestSha256 } = options.checkpoint.tree;
   if (!_SHA256_HEX_PATTERN.test(manifestSha256)) {
     throw new Error("Checkpoint manifest SHA-256 reference is invalid.");
@@ -358,6 +374,7 @@ export async function readAndVerifyManifest(
       "Checkpoint manifest does not match expected workspace scope.",
     );
   }
+  return BigInt(rawBytes.byteLength);
 }
 
 /** Streams an open spill handle in 64 KiB chunks and computes SHA-256. */
@@ -533,7 +550,8 @@ export function extractRetainedSpills(
 /**
  * Verifies every retained spill reference exists as an intact private `0600`
  * regular file inside a private `0700` `spills/` dir matching exact `(dev,
- * ino)`, byte length, and streaming SHA-256 digest.
+ * ino)`, byte length, and streaming SHA-256 digest, returning the verified
+ * `spills/` directory identity when at least one spill is present.
  *
  * Shared directly by pass completion and ledger read-back validation.
  */
@@ -543,10 +561,10 @@ export async function verifyRetainedSpills(
     spills: readonly RetainedSpillRef[];
     io: EffectiveLedgerIo;
   }>,
-): Promise<void> {
+): Promise<FileIdentity | undefined> {
   const uniqueSpills = _deduplicateSpillRefs(options.spills);
   if (uniqueSpills.length === 0) {
-    return;
+    return undefined;
   }
   const spillsDirectory = join(options.runDirectory, "spills");
   const spillsIdentity = await assertPrivateRealDirectory({
@@ -568,6 +586,103 @@ export async function verifyRetainedSpills(
     directoryPath: spillsDirectory,
     label: "spills directory",
     expectedIdentity: spillsIdentity,
+    io: options.io,
+  });
+  return spillsIdentity;
+}
+
+/** Verifies private spill files still match exact `(dev, ino)` and size. */
+async function _verifyPublishedSpillStats(
+  options: Readonly<{
+    runDirectory: string;
+    spills: readonly RetainedSpillRef[];
+    expectedSpillsIdentity: Readonly<FileIdentity> | undefined;
+    io: EffectiveLedgerIo;
+  }>,
+): Promise<void> {
+  const uniqueSpills = _deduplicateSpillRefs(options.spills);
+  if (uniqueSpills.length === 0) {
+    return;
+  }
+  const spillsDirectory = join(options.runDirectory, "spills");
+  const spillsIdentity = await assertPrivateRealDirectory({
+    directoryPath: spillsDirectory,
+    label: "spills directory",
+    expectedIdentity: options.expectedSpillsIdentity,
+    io: options.io,
+  });
+  await uniqueSpills.reduce<Promise<void>>((previous, spill) => {
+    return previous.then(async () => {
+      const { spillPath, expectedIdentity, expectedSize } =
+        _resolveSpillVerificationTarget({
+          runDirectory: options.runDirectory,
+          spillsDirectory,
+          spill,
+        });
+      const stats = await options.io.lstat(spillPath, { bigint: true });
+      assertPrivateRegularFileStats({
+        stats,
+        label: "retained spill",
+        expectedIdentity,
+        expectedSize,
+      });
+    });
+  }, Promise.resolve());
+  await assertPrivateRealDirectory({
+    directoryPath: spillsDirectory,
+    label: "spills directory",
+    expectedIdentity: spillsIdentity,
+    io: options.io,
+  });
+}
+
+/**
+ * Confirms the private run directory chain, `manifest.json`, `ledger.jsonl`,
+ * and every retained spill file still exist at acceptance with their exact
+ * verified `(dev, ino)` identities, `0600` modes, single links, and sizes.
+ *
+ * Called by `Ledger.verifyPublishedArtifacts()` right before owner acceptance.
+ */
+export async function verifyPublishedArtifactStats(
+  options: Readonly<VerifyPublishedArtifactStatsOptions>,
+): Promise<void> {
+  const runDirectory = options.checkpoint.directory;
+  await assertValidatedPrivateRunDirectory({
+    workspace: options.workspace,
+    runDirectory,
+    expectedRunDirectoryIdentity: options.checkpoint.tree.runDirectoryIdentity,
+    expectedGuardsIdentity: options.expectedGuardsIdentity,
+    io: options.io,
+  });
+  const manifestPath = join(runDirectory, MANIFEST_RELATIVE_PATH);
+  const [manifestStats, ledgerStats] = await Promise.all([
+    options.io.lstat(manifestPath, { bigint: true }),
+    options.io.lstat(options.ledgerPath, { bigint: true }),
+  ]);
+  assertPrivateRegularFileStats({
+    stats: manifestStats,
+    label: "checkpoint manifest",
+    expectedIdentity: options.checkpoint.tree.manifestIdentity,
+    expectedSize: options.manifestByteLength,
+  });
+  assertPrivateRegularFileStats({
+    stats: ledgerStats,
+    label: "evidence ledger",
+    expectedIdentity: options.ledgerIdentity,
+    expectedSize: options.ledgerByteLength,
+  });
+  const spills = extractRetainedSpills(options.results);
+  await _verifyPublishedSpillStats({
+    runDirectory,
+    spills,
+    expectedSpillsIdentity: options.expectedSpillsIdentity,
+    io: options.io,
+  });
+  await assertValidatedPrivateRunDirectory({
+    workspace: options.workspace,
+    runDirectory,
+    expectedRunDirectoryIdentity: options.checkpoint.tree.runDirectoryIdentity,
+    expectedGuardsIdentity: options.expectedGuardsIdentity,
     io: options.io,
   });
 }

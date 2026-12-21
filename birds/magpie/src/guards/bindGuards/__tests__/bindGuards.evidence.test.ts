@@ -1,4 +1,14 @@
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1142,10 +1152,8 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       "checks unverified",
     );
     expect(run.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(run.finishSpy).toHaveBeenCalledTimes(1);
     expect(run.closeSpy).toHaveBeenCalledTimes(1);
-    expect((await readEvidence(run.getLedger().ref)).verdict).toBe(
-      "unverified",
-    );
     expect(await isFresh(run.getLedger().ref)).toBe(false);
   });
 
@@ -1185,7 +1193,6 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect(run.harness.ctxHandle.notify).not.toHaveBeenCalled();
     expect(run.harness.onOneShotFailure).not.toHaveBeenCalled();
     expect(run.closeSpy).toHaveBeenCalledTimes(1);
-    await expect(readEvidence(run.getLedger().ref)).rejects.toThrow();
     expect(await isFresh(run.getLedger().ref)).toBe(false);
   });
 
@@ -1194,17 +1201,30 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "print",
+      advanceTo: "agent_start",
       holdOperation: "ledger-finish",
     });
-    const settlePromise = run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
+    await emitTurnWithTools({
+      ext: run.harness.ext,
+      ctx: run.harness.ctxHandle.ctx,
+      turnIndex: 0,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    const beforeSettlePromise = run.harness.ext.emit(
+      "agent_before_settle",
+      makeBeforeSettleEvent(),
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
     vi.advanceTimersByTime(WALL_BUDGET_MS);
     run.holdFinishRelease.resolve();
-    await settlePromise;
+    await beforeSettlePromise;
+    await run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
@@ -1224,11 +1244,19 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "print",
+      advanceTo: "agent_start",
       holdOperation: "ledger-finish",
     });
-    const settlePromise = run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
+    await emitTurnWithTools({
+      ext: run.harness.ext,
+      ctx: run.harness.ctxHandle.ctx,
+      turnIndex: 0,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    const beforeSettlePromise = run.harness.ext.emit(
+      "agent_before_settle",
+      makeBeforeSettleEvent(),
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
@@ -1238,7 +1266,12 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       "utf8",
     );
     run.holdFinishRelease.resolve();
-    await settlePromise;
+    await beforeSettlePromise;
+    await run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
@@ -1254,11 +1287,11 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect(await isFresh(run.getLedger().ref)).toBe(false);
   });
 
-  it("C1c: replacing activeRun during held ledger.finish suppresses late reporting, invalidates superseded isFresh, and lets Run 2 verify", async () => {
+  it("C1c: replacing activeRun during held post-End gate suppresses late reporting, invalidates superseded isFresh, and lets Run 2 verify", async () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "rpc",
-      holdOperation: "ledger-finish",
+      holdOperation: "settlement-scan",
     });
     const run1Settle = run.harness.ext.emit(
       "agent_settled",
@@ -1266,13 +1299,15 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
+    expect(run.finishSpy).toHaveBeenCalledTimes(1);
+    expect(await isFresh(run.getLedger(0).ref)).toBe(false);
 
     await run.harness.ext.emit(
       "before_agent_start",
       { type: "before_agent_start" },
       run.harness.ctxHandle.ctx,
     );
-    run.holdFinishRelease.resolve();
+    run.holdScanRelease.resolve(run.getLastCompletionDigest());
     await run1Settle;
 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
@@ -1335,7 +1370,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect(run.harness.onOneShotFailure).not.toHaveBeenCalled();
   });
 
-  it("byte drift between agent_before_settle and agent_settled defeats provisional pass with unverified End", async () => {
+  it("byte drift between agent_before_settle and agent_settled defeats provisional pass and invalidates isFresh", async () => {
     const run = await setupDeclaredRunFixture({ suite, mode: "print" });
     await writeFile(join(run.fixture.cwd, "app.txt"), "drifted\n", "utf8");
     await run.harness.ext.emit(
@@ -1346,9 +1381,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
     expect(run.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
-    expect((await readEvidence(run.getLedger().ref)).verdict).toBe(
-      "unverified",
-    );
+    expect(run.finishSpy).toHaveBeenCalledTimes(1);
     expect(await isFresh(run.getLedger().ref)).toBe(false);
   });
 
@@ -1381,14 +1414,12 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
     expect(run.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(run.finishSpy).toHaveBeenCalledTimes(1);
     expect(run.closeSpy).toHaveBeenCalledTimes(1);
-    expect((await readEvidence(run.getLedger().ref)).verdict).toBe(
-      "unverified",
-    );
     expect(await isFresh(run.getLedger().ref)).toBe(false);
   });
 
-  it("I1: runs pre-settlement final tree scan inside agent_before_settle and defeats provisional pass when agent_settled arrives aborted", async () => {
+  it("I1: runs pre-settlement final tree scan and provisional finish inside agent_before_settle and defeats provisional pass when agent_settled arrives aborted", async () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "rpc",
@@ -1411,6 +1442,8 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     await run.holdEntered.promise;
     run.holdScanRelease.resolve(run.getLastCompletionDigest());
     await beforeSettlePromise;
+    expect(run.finishSpy).toHaveBeenCalledTimes(1);
+    expect(await isFresh(run.getLedger().ref)).toBe(false);
 
     await run.harness.ext.emit(
       "agent_settled",
@@ -1419,10 +1452,8 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     );
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(run.finishSpy).toHaveBeenCalledTimes(1);
     expect(await isFresh(run.getLedger().ref)).toBe(false);
-    expect((await readEvidence(run.getLedger().ref)).verdict).toBe(
-      "unverified",
-    );
   });
 
   it("I1: tampered manifest before agent_before_settle fails pre-settlement validation without writing a verified End", async () => {
@@ -1489,7 +1520,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect((await readEvidence(run.getLedger().ref)).verdict).toBe("failed");
   });
 
-  it("I6b: editing a file between exhausted red completion and settlement publishes unverified with observed digest and exit 1", async () => {
+  it("I6b: editing a file during pre-settlement scan of exhausted red publishes unverified with observed digest and exit 1", async () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "json",
@@ -1499,14 +1530,49 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       ],
       baselineExits: [0, 3],
       completionExits: [0, 3],
-      advanceTo: "exhausted_red",
+      advanceTo: "agent_start",
+      holdOperation: "pre-settle-scan",
+      holdScanIndex: 5,
     });
+    await [0, 1].reduce<Promise<void>>(async (previousTurn, turnIndex) => {
+      await previousTurn;
+      await emitTurnWithTools({
+        ext: run.harness.ext,
+        ctx: run.harness.ctxHandle.ctx,
+        turnIndex,
+        toolResultCount: 0,
+        messageStopReason: "stop",
+      });
+      await run.harness.ext.emit(
+        "agent_before_settle",
+        makeBeforeSettleEvent(),
+        run.harness.ctxHandle.ctx,
+      );
+    }, Promise.resolve());
+    await emitTurnWithTools({
+      ext: run.harness.ext,
+      ctx: run.harness.ctxHandle.ctx,
+      turnIndex: 2,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    const beforeSettlePromise = run.harness.ext.emit(
+      "agent_before_settle",
+      makeBeforeSettleEvent(),
+      run.harness.ctxHandle.ctx,
+    );
+    await run.holdEntered.promise;
     const staleDigest = run.getLastCompletionDigest();
     await writeFile(
       join(run.fixture.cwd, "app.txt"),
       "edited-after-red\n",
       "utf8",
     );
+    const driftedDigest = await run
+      .getLedger()
+      .ref.checkpoint.tree.scan(run.selection.declarationDigest);
+    run.holdScanRelease.resolve(driftedDigest);
+    await beforeSettlePromise;
     await run.harness.ext.emit(
       "agent_settled",
       { type: "agent_settled", aborted: false },
@@ -1515,6 +1581,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
 
     const saved = await readEvidence(run.getLedger().ref);
     expect(saved.verdict).toBe("unverified");
+    expect(saved.finalDigest).toBe(driftedDigest);
     expect(saved.finalDigest).not.toBe(staleDigest);
     expect(saved.finalDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(saved.completions).toHaveLength(3);
@@ -1530,7 +1597,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect(run.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
   });
 
-  it("I6c: switching cwd after exhausted red completion publishes unverified with unknown digest and preserves nonzero exits", async () => {
+  it("I6c: switching cwd after exhausted red provisional finalization downgrades report to unverified and preserves nonzero exits", async () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "json",
@@ -1552,8 +1619,6 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     );
 
     const saved = await readEvidence(run.getLedger().ref);
-    expect(saved.verdict).toBe("unverified");
-    expect(saved.finalDigest).toBe("unknown");
     expect(saved.completions[2]?.[1]?.exitCode).toBe(3);
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
     expect(run.harness.reportError.mock.calls[0]?.[0].message).toContain(
@@ -1563,6 +1628,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       "unit (exit 3)",
     );
     expect(run.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(run.finishSpy).toHaveBeenCalledTimes(1);
   });
 
   it("I6d: editing a file during held ledger.finish of an exhausted red pass downgrades report to unverified", async () => {
@@ -1575,12 +1641,34 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       ],
       baselineExits: [0, 3],
       completionExits: [0, 3],
-      advanceTo: "exhausted_red",
+      advanceTo: "agent_start",
       holdOperation: "ledger-finish",
     });
-    const settlePromise = run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
+    await [0, 1].reduce<Promise<void>>(async (previousTurn, turnIndex) => {
+      await previousTurn;
+      await emitTurnWithTools({
+        ext: run.harness.ext,
+        ctx: run.harness.ctxHandle.ctx,
+        turnIndex,
+        toolResultCount: 0,
+        messageStopReason: "stop",
+      });
+      await run.harness.ext.emit(
+        "agent_before_settle",
+        makeBeforeSettleEvent(),
+        run.harness.ctxHandle.ctx,
+      );
+    }, Promise.resolve());
+    await emitTurnWithTools({
+      ext: run.harness.ext,
+      ctx: run.harness.ctxHandle.ctx,
+      turnIndex: 2,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    const beforeSettlePromise = run.harness.ext.emit(
+      "agent_before_settle",
+      makeBeforeSettleEvent(),
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
@@ -1590,7 +1678,12 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       "utf8",
     );
     run.holdFinishRelease.resolve();
-    await settlePromise;
+    await beforeSettlePromise;
+    await run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
@@ -1602,6 +1695,279 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     );
     expect(run.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
     expect(run.finishSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("C1: concurrent isFresh stays false while owner post-End gate is pending, then flips true on acceptance and false on rejection", async () => {
+    const acceptedRun = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "settlement-scan",
+    });
+    // Provisional finish in agent_before_settle must not expose freshness yet.
+    expect(await isFresh(acceptedRun.getLedger().ref)).toBe(false);
+
+    const acceptSettle = acceptedRun.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      acceptedRun.harness.ctxHandle.ctx,
+    );
+    await acceptedRun.holdEntered.promise;
+    expect(acceptedRun.finishSpy).toHaveBeenCalledTimes(1);
+    expect(await isFresh(acceptedRun.getLedger().ref)).toBe(false);
+
+    acceptedRun.holdScanRelease.resolve(acceptedRun.getLastCompletionDigest());
+    await acceptSettle;
+    expect(acceptedRun.harness.reportSuccess).toHaveBeenCalledTimes(1);
+    expect(await isFresh(acceptedRun.getLedger().ref)).toBe(true);
+
+    const rejectedRun = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "settlement-scan",
+    });
+    expect(await isFresh(rejectedRun.getLedger().ref)).toBe(false);
+    const rejectSettle = rejectedRun.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      rejectedRun.harness.ctxHandle.ctx,
+    );
+    await rejectedRun.holdEntered.promise;
+    expect(rejectedRun.finishSpy).toHaveBeenCalledTimes(1);
+    expect(await isFresh(rejectedRun.getLedger().ref)).toBe(false);
+    await writeFile(
+      join(rejectedRun.fixture.cwd, "app.txt"),
+      "drifted-during-post-end-gate\n",
+      "utf8",
+    );
+    rejectedRun.holdScanRelease.resolve("b".repeat(64));
+    await rejectSettle;
+    expect(rejectedRun.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(rejectedRun.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(rejectedRun.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(await isFresh(rejectedRun.getLedger().ref)).toBe(false);
+  });
+
+  it("Important #2: removing ledger, retained spill, or replacing manifest while post-End scan is pending defeats verified reporting and sets one-shot exit 1", async () => {
+    // 1. Removing ledger.jsonl during pending post-End scan.
+    const ledgerLossRun = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "settlement-scan",
+    });
+    const ledgerLossSettle = ledgerLossRun.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      ledgerLossRun.harness.ctxHandle.ctx,
+    );
+    await ledgerLossRun.holdEntered.promise;
+    expect(ledgerLossRun.finishSpy).toHaveBeenCalledTimes(1);
+    await unlink(ledgerLossRun.getLedger().path);
+    ledgerLossRun.holdScanRelease.resolve(
+      ledgerLossRun.getLastCompletionDigest(),
+    );
+    await ledgerLossSettle;
+    expect(ledgerLossRun.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(ledgerLossRun.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(
+      ledgerLossRun.harness.reportError.mock.calls[0]?.[0].message,
+    ).toContain("Checks unverified:");
+    expect(ledgerLossRun.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(await isFresh(ledgerLossRun.getLedger().ref)).toBe(false);
+
+    // 2. Removing a required retained spill during pending post-End scan.
+    let spillAbsPath = "";
+    let spillCompletionDigest = "";
+    const spillLossRun = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "settlement-scan",
+      bindOverrides: {
+        runChecksFn: async (passOptions) => {
+          const digest = await passOptions.run.checkpoint.tree.scan(
+            passOptions.run.selection.declarationDigest,
+          );
+          if (passOptions.phase === "baseline") {
+            const row = {
+              phase: "baseline" as const,
+              attempt: 0,
+              id: "unit",
+              recordedAt: new Date().toISOString(),
+              durationMs: 10,
+              beforeDigest: digest,
+              afterDigest: digest,
+              exitCode: 1,
+              tail: "baseline fail",
+              truncated: false,
+              spill: { status: "none" as const },
+            };
+            await passOptions.ledger.append(row);
+            return {
+              complete: true,
+              phase: "baseline",
+              attempt: 0,
+              digest,
+              results: [row],
+            };
+          }
+          spillCompletionDigest = digest;
+          const spillsDir = join(
+            passOptions.run.checkpoint.directory,
+            "spills",
+          );
+          await mkdir(spillsDir, { mode: 0o700, recursive: true });
+          const spillRel = "spills/bash-aaaabbbbccccddddeeeeffff00001111.log";
+          spillAbsPath = join(passOptions.run.checkpoint.directory, spillRel);
+          const spillBytes = Buffer.from("completion full output\n", "utf8");
+          await writeFile(spillAbsPath, spillBytes, { mode: 0o600 });
+          await chmod(spillAbsPath, 0o600);
+          const spillStats = await lstat(spillAbsPath, { bigint: true });
+          const row = {
+            phase: "completion" as const,
+            attempt: passOptions.attempt,
+            id: "unit",
+            recordedAt: new Date().toISOString(),
+            durationMs: 12,
+            beforeDigest: digest,
+            afterDigest: digest,
+            exitCode: 0,
+            tail: "ok",
+            truncated: true,
+            spill: {
+              status: "retained" as const,
+              path: spillRel,
+              identity: {
+                dev: spillStats.dev.toString(10),
+                ino: spillStats.ino.toString(10),
+              },
+              byteLength: spillBytes.byteLength,
+              sha256: createHash("sha256").update(spillBytes).digest("hex"),
+            },
+          };
+          await passOptions.ledger.append(row);
+          return {
+            complete: true,
+            phase: "completion",
+            attempt: passOptions.attempt,
+            digest,
+            results: [row],
+          };
+        },
+      },
+    });
+    const spillLossSettle = spillLossRun.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      spillLossRun.harness.ctxHandle.ctx,
+    );
+    await spillLossRun.holdEntered.promise;
+    expect(spillLossRun.finishSpy).toHaveBeenCalledTimes(1);
+    await unlink(spillAbsPath);
+    spillLossRun.holdScanRelease.resolve(spillCompletionDigest);
+    await spillLossSettle;
+    expect(spillLossRun.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(spillLossRun.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(
+      spillLossRun.harness.reportError.mock.calls[0]?.[0].message,
+    ).toContain("Checks unverified:");
+    expect(spillLossRun.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(await isFresh(spillLossRun.getLedger().ref)).toBe(false);
+
+    // 3. Replacing manifest.json with a new inode during pending post-End scan.
+    const manifestSwapRun = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "settlement-scan",
+    });
+    const manifestSwapSettle = manifestSwapRun.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      manifestSwapRun.harness.ctxHandle.ctx,
+    );
+    await manifestSwapRun.holdEntered.promise;
+    expect(manifestSwapRun.finishSpy).toHaveBeenCalledTimes(1);
+    const manifestPath = join(
+      manifestSwapRun.getLedger().ref.checkpoint.directory,
+      "manifest.json",
+    );
+    const replacementPath = `${manifestPath}.copy`;
+    const manifestBytes = await readFile(manifestPath);
+    await writeFile(replacementPath, manifestBytes, { mode: 0o600 });
+    await chmod(replacementPath, 0o600);
+    await rename(replacementPath, manifestPath);
+    manifestSwapRun.holdScanRelease.resolve(
+      manifestSwapRun.getLastCompletionDigest(),
+    );
+    await manifestSwapSettle;
+    expect(manifestSwapRun.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(manifestSwapRun.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(manifestSwapRun.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(await isFresh(manifestSwapRun.getLedger().ref)).toBe(false);
+  });
+
+  it("Minor #1 (I6): preserves exhausted-red check IDs and nonzero exits when cwd drifts during pre-settlement verification", async () => {
+    const run = await setupDeclaredRunFixture({
+      suite,
+      mode: "json",
+      checks: [
+        { id: "lint", command: "pnpm lint" },
+        { id: "unit", command: "pnpm test" },
+      ],
+      baselineExits: [0, 3],
+      completionExits: [0, 3],
+      advanceTo: "agent_start",
+      holdOperation: "pre-settle-scan",
+      holdScanIndex: 5,
+    });
+    const alienDir = join(run.fixture.outsideDir, "pre-settle-red-alien");
+    await mkdir(alienDir, { recursive: true });
+    await [0, 1].reduce<Promise<void>>(async (previousTurn, turnIndex) => {
+      await previousTurn;
+      await emitTurnWithTools({
+        ext: run.harness.ext,
+        ctx: run.harness.ctxHandle.ctx,
+        turnIndex,
+        toolResultCount: 0,
+        messageStopReason: "stop",
+      });
+      await run.harness.ext.emit(
+        "agent_before_settle",
+        makeBeforeSettleEvent(),
+        run.harness.ctxHandle.ctx,
+      );
+    }, Promise.resolve());
+    await emitTurnWithTools({
+      ext: run.harness.ext,
+      ctx: run.harness.ctxHandle.ctx,
+      turnIndex: 2,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    const beforeSettlePromise = run.harness.ext.emit(
+      "agent_before_settle",
+      makeBeforeSettleEvent(),
+      run.harness.ctxHandle.ctx,
+    );
+    await run.holdEntered.promise;
+    run.harness.ctxHandle.ctx["cwd"] = alienDir;
+    run.holdScanRelease.resolve(run.getLastCompletionDigest());
+    await beforeSettlePromise;
+
+    await run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
+    const saved = await readEvidence(run.getLedger().ref);
+    expect(saved.verdict).toBe("unverified");
+    expect(saved.finalDigest).toBe("unknown");
+    expect(saved.completions[2]?.[1]?.exitCode).toBe(3);
+    expect(run.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(run.harness.reportError).toHaveBeenCalledTimes(1);
+    const message = run.harness.reportError.mock.calls[0]?.[0].message ?? "";
+    expect(message).toContain("Checks unverified:");
+    expect(message).toContain("launch working directory");
+    expect(message).toContain("unit (exit 3)");
+    expect(run.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -2007,11 +2373,19 @@ describe("bindGuards M5 lifecycle, precedence, reporting, and teardown", () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "rpc",
+      advanceTo: "agent_start",
       holdOperation: "ledger-finish",
     });
-    const settlePromise = run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
+    await emitTurnWithTools({
+      ext: run.harness.ext,
+      ctx: run.harness.ctxHandle.ctx,
+      turnIndex: 0,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    const beforeSettlePromise = run.harness.ext.emit(
+      "agent_before_settle",
+      makeBeforeSettleEvent(),
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
@@ -2030,17 +2404,17 @@ describe("bindGuards M5 lifecycle, precedence, reporting, and teardown", () => {
     expect(shutdownResolved).toBe(false);
 
     run.holdFinishRelease.resolve();
-    await Promise.all([shutdownPromise, settlePromise]);
+    await Promise.all([shutdownPromise, beforeSettlePromise]);
     expect(shutdownResolved).toBe(true);
     expect(run.getLedgerReadOpensDuringFinish()).toBeLessThanOrEqual(1);
     expect(await isFresh(run.getLedger().ref)).toBe(false);
   });
 
-  it("Q1: session_shutdown drains superseded settling Run 1 ledger.finish and invalidates freshness", async () => {
+  it("Q1: session_shutdown drains superseded settling Run 1 post-End gate and invalidates freshness", async () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "rpc",
-      holdOperation: "ledger-finish",
+      holdOperation: "settlement-scan",
     });
     const run1Settle = run.harness.ext.emit(
       "agent_settled",
@@ -2067,7 +2441,7 @@ describe("bindGuards M5 lifecycle, precedence, reporting, and teardown", () => {
     await _waitBriefTick();
     expect(shutdownResolved).toBe(false);
 
-    run.holdFinishRelease.resolve();
+    run.holdScanRelease.resolve(run.getLastCompletionDigest());
     await Promise.all([shutdownPromise, run1Settle]);
     expect(shutdownResolved).toBe(true);
     expect(run.closeSpy).toHaveBeenCalledTimes(1);

@@ -1,6 +1,8 @@
 import {
   link,
   mkdir,
+  open,
+  readdir,
   rename,
   rm,
   symlink,
@@ -225,5 +227,75 @@ describe("capture submodules, symlink parents, case renames, and incomparable fi
     await symlink("other.txt", origPath);
     expect(await symlinkCheckpoint.observe()).toBe("unknown");
     expect(await symlinkCheckpoint.delta()).toBe("unknown");
+  });
+
+  it("Minor #3: unlinks the temporary manifest when fileHandle.close rejects and preserves prior write errors", async () => {
+    const fixture = await createCheckpointTempFixture();
+    await writeFile(join(fixture.cwd, "app.txt"), "v1\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+    const manifest = await readCheckpointManifest(checkpoint.directory);
+
+    const closeFailDir = join(fixture.root, "close-fail-run");
+    await mkdir(closeFailDir, { mode: 0o700 });
+    const closeError = new Error("simulated close EIO");
+    let caughtClose: unknown;
+    try {
+      await publishManifestAtomically({
+        runDirectory: closeFailDir,
+        manifest,
+        generateId: () => {
+          return "a".repeat(32);
+        },
+        openFn: (async (...args: Parameters<typeof open>) => {
+          const handle = await open(...args);
+          const originalClose = handle.close.bind(handle);
+          handle.close = async () => {
+            await originalClose();
+            throw closeError;
+          };
+          return handle;
+        }) as typeof open,
+      });
+    } catch (error: unknown) {
+      caughtClose = error;
+    }
+    expect(caughtClose).toBeInstanceOf(Error);
+    expect((caughtClose as Error).cause).toBe(closeError);
+    expect(await readdir(closeFailDir)).toEqual([]);
+
+    const syncFailDir = join(fixture.root, "sync-fail-run");
+    await mkdir(syncFailDir, { mode: 0o700 });
+    const syncError = new Error("simulated sync EIO");
+    let caughtSync: unknown;
+    try {
+      await publishManifestAtomically({
+        runDirectory: syncFailDir,
+        manifest,
+        generateId: () => {
+          return "b".repeat(32);
+        },
+        openFn: (async (...args: Parameters<typeof open>) => {
+          const handle = await open(...args);
+          const originalClose = handle.close.bind(handle);
+          handle.sync = async () => {
+            throw syncError;
+          };
+          handle.close = async () => {
+            await originalClose();
+            throw new Error("secondary close error");
+          };
+          return handle;
+        }) as typeof open,
+      });
+    } catch (error: unknown) {
+      caughtSync = error;
+    }
+    expect(caughtSync).toBeInstanceOf(Error);
+    expect((caughtSync as Error).cause).toBe(syncError);
+    expect(await readdir(syncFailDir)).toEqual([]);
   });
 });

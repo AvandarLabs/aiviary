@@ -459,43 +459,51 @@ async function _unlinkQuietly(filePath: string): Promise<void> {
   }
 }
 
-/** Writes, syncs, and stats an exclusive temporary manifest file. */
+/** Writes, syncs, stats, and closes an exclusive temporary manifest file. */
 async function _writeExclusiveTempManifest(
-  options: Readonly<{ temporaryPath: string; payload: Buffer }>,
+  options: Readonly<{
+    temporaryPath: string;
+    payload: Buffer;
+    openFn?: typeof open;
+  }>,
 ): Promise<FileIdentity> {
+  const openFunction = options.openFn ?? open;
   const openFlags =
     fsConstants.O_WRONLY |
     fsConstants.O_CREAT |
     fsConstants.O_EXCL |
     fsConstants.O_NOFOLLOW;
   let temporaryHandle: FileHandle | undefined;
+  let wasCreated = false;
   try {
-    temporaryHandle = await open(
+    temporaryHandle = await openFunction(
       options.temporaryPath,
       openFlags,
       _PRIVATE_FILE_MODE,
     );
+    wasCreated = true;
     await temporaryHandle.writeFile(options.payload);
     await temporaryHandle.sync();
     const tempStats = await temporaryHandle.stat({ bigint: true });
-    return assertPrivateRegularFileStats({
+    const identity = assertPrivateRegularFileStats({
       stats: tempStats,
       label: "checkpoint manifest temp file",
       expectedSize: BigInt(options.payload.byteLength),
     });
+    const handleToClose = temporaryHandle;
+    temporaryHandle = undefined;
+    await handleToClose.close();
+    return identity;
   } catch (error: unknown) {
     if (temporaryHandle !== undefined) {
       await temporaryHandle.close().catch(() => {
         return undefined;
       });
-      temporaryHandle = undefined;
+    }
+    if (wasCreated) {
       await _unlinkQuietly(options.temporaryPath);
     }
     throw error;
-  } finally {
-    if (temporaryHandle !== undefined) {
-      await temporaryHandle.close();
-    }
   }
 }
 
@@ -519,10 +527,11 @@ export async function publishManifestAtomically(
   const manifestPath = join(runDirectory, "manifest.json");
   let wasTemporaryCreated = false;
   try {
-    // Write an exclusive temp file and hard-link into place to prevent overwrites.
+    // Write exclusive temp file and hard-link into place without overwrite.
     const identity = await _writeExclusiveTempManifest({
       temporaryPath,
       payload,
+      openFn: options.openFn,
     });
     wasTemporaryCreated = true;
     await link(temporaryPath, manifestPath);

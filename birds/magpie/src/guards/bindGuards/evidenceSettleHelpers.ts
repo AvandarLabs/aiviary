@@ -31,6 +31,10 @@ import {
 
 type DeclaredSelection = Extract<Selection, { kind: "declared" }>;
 type ExhaustedFailure = Extract<CompletionFailure, { kind: "failed" }>;
+type ReadyProvisionalFinalization = Extract<
+  NonNullable<Run["evidence"]["provisionalFinalization"]>,
+  { status: "ready" }
+>;
 
 type FinalScanOutcome =
   | { ok: true; digest: string }
@@ -61,7 +65,8 @@ type UnverifiedDetails = {
   observedDigest: string;
 };
 
-type FinalVerificationTarget =
+/** Candidate or exhausted-red target queued for pre-settlement finalization. */
+export type PreSettleTarget =
   | {
       kind: "verified";
       attempt: number;
@@ -79,6 +84,14 @@ type FinalVerificationTarget =
       ledger: Ledger;
     };
 
+/** End row, success verdict, and fallback metadata for one terminal target. */
+export type TargetFinalizationPlan = {
+  end: End;
+  successVerdict: Verdict;
+  failureReason: string;
+  failureResults: CheckResult[];
+};
+
 /** Options for checking whether M3, M4, or ownership suppresses reports. */
 export type CheckReportSuppressedOptions = {
   controller: GuardController;
@@ -87,7 +100,8 @@ export type CheckReportSuppressedOptions = {
   snapshot: RunSnapshot;
 };
 
-type FinishValidateEndOptions = {
+/** Options for writing and validating one terminal ledger `End` row. */
+export type FinishValidateEndOptions = {
   run: Run;
   ledger: Ledger;
   end: End;
@@ -127,14 +141,12 @@ type CheckLiveAfterPersistOptions = {
   results: readonly CheckResult[];
 };
 
-type PersistTerminalEndOptions = {
-  context: SettleDeclaredContext;
-  evidenceRun: EvidenceRun;
-  ledger: Ledger;
-  end: End;
-  successVerdict: Verdict;
-  failureReason: string;
-  failureResults: readonly CheckResult[];
+type BuildTargetPlanOptions = {
+  controller: GuardController;
+  selection: DeclaredSelection;
+  target: PreSettleTarget;
+  finalDigest: string;
+  repairs: number;
 };
 
 /** Returns true when M3 already owns the one-shot terminal truncation error. */
@@ -161,14 +173,15 @@ export function isCheckReportSuppressed(
   );
 }
 
-/** Returns verified or exhausted-red target when live settlement qualifies. */
-function _getFinalVerificationTarget(
+/** Returns a ready provisional finalization when live settlement qualifies. */
+function _getReadyProvisionalFinalization(
   context: Readonly<SettleDeclaredContext>,
-): FinalVerificationTarget | undefined {
+): ReadyProvisionalFinalization | undefined {
   const { controller, run, event } = context;
   const { evidence } = run;
-  const { evidenceRun, ledger } = evidence;
+  const provisional = evidence.provisionalFinalization;
   if (
+    provisional?.status !== "ready" ||
     !isRunLiveForEvidence({
       controller,
       run,
@@ -178,34 +191,11 @@ function _getFinalVerificationTarget(
     !evidence.completion.baselineComplete ||
     evidence.startupFailure !== undefined ||
     evidence.baselineFailure !== undefined ||
-    evidence.cwdDriftFailure !== undefined ||
-    evidenceRun === undefined ||
-    ledger === undefined
+    evidence.cwdDriftFailure !== undefined
   ) {
     return undefined;
   }
-  const { candidate, terminalFailure } = evidence.completion;
-  if (candidate !== undefined) {
-    return {
-      kind: "verified",
-      attempt: candidate.attempt,
-      expectedDigest: candidate.digest,
-      candidate,
-      evidenceRun,
-      ledger,
-    };
-  }
-  if (terminalFailure?.kind === "failed") {
-    return {
-      kind: "failed",
-      attempt: terminalFailure.attempt,
-      expectedDigest: terminalFailure.digest,
-      failure: terminalFailure,
-      evidenceRun,
-      ledger,
-    };
-  }
-  return undefined;
+  return provisional;
 }
 
 /** Performs one fresh read-only tree scan, returning undefined on error. */
@@ -304,8 +294,8 @@ async function _verifyFinalTreeAndCwd(
   return _classifyFinalScanDigest({ freshDigest, expectedDigest });
 }
 
-/** Persists one `End` row and validates the returned `Evidence` once. */
-async function _finishAndValidateEnd(
+/** Persists one provisional `End` row and validates returned `Evidence`. */
+export async function finishAndValidateEnd(
   options: Readonly<FinishValidateEndOptions>,
 ): Promise<boolean> {
   const { run, ledger, end, selection } = options;
@@ -379,7 +369,11 @@ function _resolveEarlyUnverifiedDetails(
     };
   }
   if (evidence.cwdDriftFailure !== undefined) {
-    return { reason: evidence.cwdDriftFailure, results: [], observedDigest };
+    return {
+      reason: evidence.cwdDriftFailure,
+      results: _getPriorScanFailureResults(run),
+      observedDigest,
+    };
   }
   if (evidence.baselineFailure !== undefined) {
     return {
@@ -564,93 +558,16 @@ function _checkLiveAfterPersist(
   });
 }
 
-/** Runs post-persistence tree/cwd recheck and gates final publication. */
-async function _verifyPostPersistFreshness(
-  options: Readonly<PersistTerminalEndOptions>,
-): Promise<Verdict> {
-  const { context, evidenceRun, ledger, end, successVerdict, failureResults } =
-    options;
-  const { controller, run, event } = context;
-  const postScan = await run.trackInFlight(
-    _verifyFinalTreeAndCwd({
-      context,
-      evidenceRun,
-      expectedDigest: end.finalDigest,
-    }),
-  );
-  const liveFailure = _checkLiveAfterPersist({
-    context,
-    ledger,
-    end,
-    results: failureResults,
-  });
-  if (liveFailure !== undefined) {
-    return liveFailure;
-  }
-  if (!postScan.ok) {
-    return _invalidateAndDowngrade({
-      context,
-      ledger,
-      end,
-      reason: postScan.lostOwnership
-        ? "Run lost ownership during final evidence publication."
-        : postScan.reason,
-      results: failureResults,
-    });
-  }
-  const snapshot = run.freeze();
-  if (isCheckReportSuppressed({ controller, run, event, snapshot })) {
-    ledger.invalidatePublication();
-    return { kind: "suppressed" };
-  }
-  return successVerdict;
-}
-
-/** Persists one verified or failed End with live post-I/O and tree gating. */
-async function _persistTerminalEndOrDowngrade(
-  options: Readonly<PersistTerminalEndOptions>,
-): Promise<Verdict> {
-  const { context, ledger, end, failureReason, failureResults } = options;
-  const { run, selection } = context;
-  const persisted = await run.trackInFlight(
-    _finishAndValidateEnd({ run, ledger, selection, end }),
-  );
-  const liveFailure = _checkLiveAfterPersist({
-    context,
-    ledger,
-    end,
-    results: failureResults,
-  });
-  if (liveFailure !== undefined) {
-    return liveFailure;
-  }
-  if (!persisted) {
-    return _invalidateAndDowngrade({
-      context,
-      ledger,
-      end,
-      reason: failureReason,
-      results: failureResults,
-    });
-  }
-  return _verifyPostPersistFreshness(options);
-}
-
-/** Builds End and persistence options for a verified target. */
-function _buildVerifiedPersistOptions(
-  options: Readonly<{
-    context: SettleDeclaredContext;
-    target: Extract<FinalVerificationTarget, { kind: "verified" }>;
-    finalDigest: string;
-    repairs: number;
-  }>,
-): PersistTerminalEndOptions {
-  const { context, target, finalDigest, repairs } = options;
-  const { controller, selection } = context;
+/** Builds provisional `End` and verdict plan for a verified candidate. */
+function _buildVerifiedFinalizationPlan(
+  options: Readonly<
+    Omit<BuildTargetPlanOptions, "target"> & {
+      target: Extract<PreSettleTarget, { kind: "verified" }>;
+    }
+  >,
+): TargetFinalizationPlan {
+  const { controller, selection, target, finalDigest, repairs } = options;
   return {
-    context,
-    evidenceRun: target.evidenceRun,
-    ledger: target.ledger,
     end: _buildTerminalEnd({
       controller,
       verdict: "verified",
@@ -669,26 +586,22 @@ function _buildVerifiedPersistOptions(
       ledgerPath: target.ledger.path,
     },
     failureReason: "Failed to persist or validate final check evidence.",
-    failureResults: target.candidate.results,
+    failureResults: [...target.candidate.results],
   };
 }
 
-/** Builds End and persistence options for an exhausted-red target. */
-function _buildFailedPersistOptions(
-  options: Readonly<{
-    context: SettleDeclaredContext;
-    target: Extract<FinalVerificationTarget, { kind: "failed" }>;
-    finalDigest: string;
-    repairs: number;
-  }>,
-): PersistTerminalEndOptions {
-  const { context, target, finalDigest, repairs } = options;
+/** Builds provisional `End` and verdict plan for an exhausted-red target. */
+function _buildFailedFinalizationPlan(
+  options: Readonly<
+    Omit<BuildTargetPlanOptions, "target"> & {
+      target: Extract<PreSettleTarget, { kind: "failed" }>;
+    }
+  >,
+): TargetFinalizationPlan {
+  const { controller, target, finalDigest, repairs } = options;
   return {
-    context,
-    evidenceRun: target.evidenceRun,
-    ledger: target.ledger,
     end: _buildTerminalEnd({
-      controller: context.controller,
+      controller,
       verdict: "failed",
       rawReason: target.failure.reason,
       fallback: "Declared checks failed after permitted repair attempts.",
@@ -707,25 +620,131 @@ function _buildFailedPersistOptions(
     },
     failureReason:
       "Failed to persist or validate final check failure evidence.",
-    failureResults: target.failure.failures,
+    failureResults: [...target.failure.failures],
   };
 }
 
-/** Finalizes a verified or exhausted-red target after pre-commit scan. */
-function _commitTargetVerdict(
+/** Builds provisional `End` and verdict plan for a verified or failed run. */
+export function buildTargetFinalizationPlan(
+  options: Readonly<BuildTargetPlanOptions>,
+): TargetFinalizationPlan {
+  if (options.target.kind === "verified") {
+    return _buildVerifiedFinalizationPlan({
+      ...options,
+      target: options.target,
+    });
+  }
+  return _buildFailedFinalizationPlan({
+    ...options,
+    target: options.target,
+  });
+}
+
+/** Verifies private evidence files still match verified identity and size. */
+async function _verifyAcceptanceArtifacts(
+  options: Readonly<{ run: Run; ledger: Ledger }>,
+): Promise<boolean> {
+  return options.run.trackInFlight(
+    options.ledger.verifyPublishedArtifacts().then(
+      () => {
+        return true;
+      },
+      () => {
+        return false;
+      },
+    ),
+  );
+}
+
+/** Runs synchronous freeze, suppression check, and publication acceptance. */
+function _acceptSynchronouslyOrDowngrade(
   options: Readonly<{
     context: SettleDeclaredContext;
-    target: FinalVerificationTarget;
-    finalDigest: string;
+    provisional: ReadyProvisionalFinalization;
+  }>,
+): Verdict {
+  const { context, provisional } = options;
+  const { controller, run, event } = context;
+  const snapshot = run.freeze();
+  if (isCheckReportSuppressed({ controller, run, event, snapshot })) {
+    provisional.ledger.invalidatePublication();
+    return { kind: "suppressed" };
+  }
+  if (
+    provisional.end.verdict === "verified" &&
+    !provisional.ledger.acceptPublication()
+  ) {
+    return _invalidateAndDowngrade({
+      context,
+      ledger: provisional.ledger,
+      end: provisional.end,
+      reason: "Failed to accept final check evidence publication.",
+      results: provisional.failureResults,
+    });
+  }
+  return provisional.successVerdict;
+}
+
+/** Runs live post-End cwd, tree, and artifact checks before acceptance. */
+async function _acceptProvisionalPublication(
+  options: Readonly<{
+    context: SettleDeclaredContext;
+    provisional: ReadyProvisionalFinalization;
   }>,
 ): Promise<Verdict> {
-  const { context, target, finalDigest } = options;
-  const repairs = context.run.evidence.completion.repairs;
-  return _persistTerminalEndOrDowngrade(
-    target.kind === "verified"
-      ? _buildVerifiedPersistOptions({ context, target, finalDigest, repairs })
-      : _buildFailedPersistOptions({ context, target, finalDigest, repairs }),
+  const { context, provisional } = options;
+  const { run } = context;
+  const postScan = await run.trackInFlight(
+    _verifyFinalTreeAndCwd({
+      context,
+      evidenceRun: provisional.evidenceRun,
+      expectedDigest: provisional.end.finalDigest,
+    }),
   );
+  const afterScanFailure = _checkLiveAfterPersist({
+    context,
+    ledger: provisional.ledger,
+    end: provisional.end,
+    results: provisional.failureResults,
+  });
+  if (afterScanFailure !== undefined) {
+    return afterScanFailure;
+  }
+  if (!postScan.ok) {
+    return _invalidateAndDowngrade({
+      context,
+      ledger: provisional.ledger,
+      end: provisional.end,
+      reason: postScan.lostOwnership
+        ? "Run lost ownership during final evidence publication."
+        : postScan.reason,
+      results: provisional.failureResults,
+    });
+  }
+  const artifactsIntact = await _verifyAcceptanceArtifacts({
+    run,
+    ledger: provisional.ledger,
+  });
+  const afterArtifactFailure = _checkLiveAfterPersist({
+    context,
+    ledger: provisional.ledger,
+    end: provisional.end,
+    results: provisional.failureResults,
+  });
+  if (afterArtifactFailure !== undefined) {
+    return afterArtifactFailure;
+  }
+  if (!artifactsIntact) {
+    return _invalidateAndDowngrade({
+      context,
+      ledger: provisional.ledger,
+      end: provisional.end,
+      reason:
+        "Published check evidence files disappeared or changed before acceptance.",
+      results: provisional.failureResults,
+    });
+  }
+  return _acceptSynchronouslyOrDowngrade({ context, provisional });
 }
 
 /** Appends one terminal `unverified` End when the ledger is still writable. */
@@ -747,7 +766,7 @@ async function _persistUnverifiedEndIfWritable(
   const finalAttempt = run.evidence.lastRecordedCompletionAttempt;
   const repairs = Math.min(run.evidence.completion.repairs, finalAttempt);
   await run.trackInFlight(
-    _finishAndValidateEnd({
+    finishAndValidateEnd({
       run,
       ledger,
       selection,
@@ -799,93 +818,41 @@ async function _finalizeUnverifiedVerdict(
   };
 }
 
-/** Returns any pre-settlement verification failure matching `target`. */
-function _findPreSettleScanFailure(
-  options: Readonly<{ run: Run; target: FinalVerificationTarget }>,
-): FinalScanFailure | undefined {
-  const preCheck = options.run.evidence.preSettleCheck;
-  if (
-    preCheck === undefined ||
-    preCheck.ok ||
-    preCheck.kind !== options.target.kind ||
-    preCheck.attempt !== options.target.attempt
-  ) {
+/** Extracts any pre-settlement verification failure recorded on `run`. */
+function _extractPreSettleScanFailure(run: Run): FinalScanFailure | undefined {
+  const provisional = run.evidence.provisionalFinalization;
+  if (provisional === undefined || provisional.status !== "failed") {
     return undefined;
   }
   return {
     ok: false,
     lostOwnership: false,
-    reason: preCheck.reason,
-    observedDigest: preCheck.observedDigest,
+    reason: provisional.reason,
+    observedDigest: provisional.observedDigest,
   };
-}
-
-/** Runs pre-commit scan for `target` and commits or falls back unverified. */
-async function _verifyAndCommitTarget(
-  options: Readonly<{
-    context: SettleDeclaredContext;
-    target: FinalVerificationTarget;
-  }>,
-): Promise<Verdict> {
-  const { context, target } = options;
-  const { controller, run, event } = context;
-  const preCommitScan = await run.trackInFlight(
-    _verifyFinalTreeAndCwd({
-      context,
-      evidenceRun: target.evidenceRun,
-      expectedDigest: target.expectedDigest,
-    }),
-  );
-  if (
-    !isRunOwned({ controller, run }) ||
-    (!preCommitScan.ok && preCommitScan.lostOwnership)
-  ) {
-    return { kind: "suppressed" };
-  }
-  stopIfWallExpired({ controller, run, eventAborted: event.aborted });
-  if (
-    !isRunLiveForEvidence({
-      controller,
-      run,
-      allowSettling: true,
-      eventAborted: event.aborted,
-    })
-  ) {
-    return _finalizeUnverifiedVerdict({ context, scanFailure: undefined });
-  }
-  if (!preCommitScan.ok) {
-    return _finalizeUnverifiedVerdict({ context, scanFailure: preCommitScan });
-  }
-  return _commitTargetVerdict({
-    context,
-    target,
-    finalDigest: preCommitScan.digest,
-  });
 }
 
 /**
  * Evaluates a declared-check run at settlement while keeping ownership and the
- * wall-time timer live through pre-commit scan, single-pass `ledger.finish`,
- * and post-persistence freshness gating before freezing M4 and publishing.
+ * wall-time timer live through post-End cwd, tree, and artifact identity
+ * verification before synchronously accepting publication and freezing M4.
  */
 export async function settleDeclaredChecksRun(
   context: Readonly<SettleDeclaredContext>,
 ): Promise<Verdict> {
   const { controller, run, event } = context;
   if (!isRunOwned({ controller, run })) {
+    run.evidence.ledger?.invalidatePublication();
     return { kind: "suppressed" };
   }
   stopIfWallExpired({ controller, run, eventAborted: event.aborted });
-  const target = _getFinalVerificationTarget(context);
-  if (target === undefined) {
-    return _finalizeUnverifiedVerdict({ context, scanFailure: undefined });
+  const provisional = _getReadyProvisionalFinalization(context);
+  if (provisional !== undefined) {
+    return _acceptProvisionalPublication({ context, provisional });
   }
-  const preSettleFailure = _findPreSettleScanFailure({ run, target });
-  if (preSettleFailure !== undefined) {
-    return _finalizeUnverifiedVerdict({
-      context,
-      scanFailure: preSettleFailure,
-    });
-  }
-  return _verifyAndCommitTarget({ context, target });
+  run.evidence.ledger?.invalidatePublication();
+  return _finalizeUnverifiedVerdict({
+    context,
+    scanFailure: _extractPreSettleScanFailure(run),
+  });
 }

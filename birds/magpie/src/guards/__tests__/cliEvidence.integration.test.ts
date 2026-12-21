@@ -443,6 +443,36 @@ function _buildFinalVerifyCancelCheckCommand(
   ].join("");
 }
 
+type AbortedFreshCheckOptions = {
+  rpc: RpcSessionDriver;
+  birdHome: string;
+  freshId: string;
+  freshMessage: string;
+};
+
+/** Asserts aborted run stays unverified and a fresh prompt verifies cleanly. */
+async function _assertAbortedPassAndVerifyFreshPrompt(
+  options: Readonly<AbortedFreshCheckOptions>,
+): Promise<void> {
+  const { rpc, birdHome, freshId, freshMessage } = options;
+  const firstDirs = await listGuardRunDirectories(birdHome);
+  expect(firstDirs).toHaveLength(1);
+  const firstDir = firstDirs[0] ?? "";
+  const firstRows = await readLedgerRows(firstDir);
+  expect(_extractResultExits(firstRows)).toEqual([0, 0]);
+  expect(_findEndRows(firstRows)).toHaveLength(1);
+  expect(rpc.getStderr()).toContain("Checks unverified:");
+  expect(rpc.getStderr()).not.toContain("Verified 1 declared check");
+
+  await sendSettledPrompt({ rpc, id: freshId, message: freshMessage });
+  await _assertDistinctCancelAndFreshLedgers({
+    birdHome,
+    firstDir,
+    firstRows,
+    stderr: rpc.getStderr(),
+  });
+}
+
 /** Drives RPC abort after entering completion/final verification wait. */
 async function _runRpcFinalVerificationAbortAndFreshPrompt(
   options: Readonly<RpcFinalVerifyAbortOptions>,
@@ -460,35 +490,73 @@ async function _runRpcFinalVerificationAbortAndFreshPrompt(
     id: "abort-during-final-verify",
     type: "abort",
   });
-  // Allow pi's RPC loop to process abort while still in agent_before_settle,
-  // then release the completion check so it exits 0 (provisional pass).
+  // Let pi process abort inside agent_before_settle, then release exit 0.
   await _waitMs(250);
   await writeFile(completionReleaseFile, "RELEASE\n", "utf8");
   expect((await abortPromise)["success"]).toBe(true);
   await promptPromise;
-  await rpc.waitForEvent({ predicate: isAgentSettled, fromIndex: cursor });
-
-  const firstDirs = await listGuardRunDirectories(birdHome);
-  expect(firstDirs).toHaveLength(1);
-  const firstDir = firstDirs[0] ?? "";
-  const firstRows = await readLedgerRows(firstDir);
-  expect(_extractResultExits(firstRows)).toEqual([0, 0]);
-  expect(_findEndRows(firstRows)).toEqual([
-    expect.objectContaining({ type: "end", verdict: "unverified" }),
-  ]);
-  expect(rpc.getStderr()).toContain("Checks unverified:");
-  expect(rpc.getStderr()).not.toContain("Verified 1 declared check");
-
-  await sendSettledPrompt({
-    rpc,
-    id: "p-fresh-after-final-verify-abort",
-    message: "Fresh prompt after final verification abort.",
+  const settledEvent = await rpc.waitForEvent({
+    predicate: isAgentSettled,
+    fromIndex: cursor,
   });
-  await _assertDistinctCancelAndFreshLedgers({
+  expect(settledEvent["aborted"]).toBe(true);
+  await _assertAbortedPassAndVerifyFreshPrompt({
+    rpc,
     birdHome,
-    firstDir,
-    firstRows,
-    stderr: rpc.getStderr(),
+    freshId: "p-fresh-after-final-verify-abort",
+    freshMessage: "Fresh prompt after final verification abort.",
+  });
+}
+
+type RpcBarrierAbortOptions = {
+  rpc: RpcSessionDriver;
+  birdHome: string;
+  barrierEnteredFile: string;
+  barrierReleaseFile: string;
+};
+
+/** Drives RPC abort from a barrier after completion rows hit ledger.jsonl. */
+async function _runRpcPostCompletionBarrierAbortAndFreshPrompt(
+  options: Readonly<RpcBarrierAbortOptions>,
+): Promise<void> {
+  const { rpc, birdHome, barrierEnteredFile, barrierReleaseFile } = options;
+  const cursor = rpc.getEvents().length;
+  const promptPromise = rpc.sendCommand({
+    id: "p-barrier-abort",
+    type: "prompt",
+    message: "Finish cleanly so final publication verification starts.",
+  });
+  await _waitForFileExists({ filePath: barrierEnteredFile });
+
+  // Prove the completion check already flushed its result row to ledger.jsonl.
+  const dirsAtBarrier = await listGuardRunDirectories(birdHome);
+  expect(dirsAtBarrier).toHaveLength(1);
+  const rowsAtBarrier = await readLedgerRows(dirsAtBarrier[0] ?? "");
+  expect(_extractResultExits(rowsAtBarrier)).toEqual([0, 0]);
+  expect(
+    _findResultRows(rowsAtBarrier).map((row) => {
+      return row["phase"];
+    }),
+  ).toEqual(["baseline", "completion"]);
+
+  const abortPromise = rpc.sendCommand({
+    id: "abort-at-final-verify-barrier",
+    type: "abort",
+  });
+  await _waitMs(250);
+  await writeFile(barrierReleaseFile, "RELEASE\n", "utf8");
+  expect((await abortPromise)["success"]).toBe(true);
+  await promptPromise;
+  const settledEvent = await rpc.waitForEvent({
+    predicate: isAgentSettled,
+    fromIndex: cursor,
+  });
+  expect(settledEvent["aborted"]).toBe(true);
+  await _assertAbortedPassAndVerifyFreshPrompt({
+    rpc,
+    birdHome,
+    freshId: "p-fresh-after-barrier-abort",
+    freshMessage: "Fresh prompt after final-verification barrier abort.",
   });
 }
 
@@ -919,6 +987,13 @@ describe("Magpie real-CLI M5 evidence gate and ledger", () => {
       ]),
       secret: "assign_secret",
     },
+    {
+      label: "expanded assignment prefix before placeholder",
+      raw: JSON.stringify([
+        { id: "exp_placeholder_secret", command: "CHECK_MODE=$MODE true" },
+      ]),
+      secret: "exp_placeholder_secret",
+    },
   ])(
     "rejects $label --magpie-checks with zero chat, safe fix example, and no checkpoint",
     async ({ raw, secret }) => {
@@ -1343,6 +1418,42 @@ describe("Magpie real-CLI M5 evidence gate and ledger", () => {
           birdHome: fixture.birdHome,
           completionEnteredFile,
           completionReleaseFile,
+        });
+      },
+    });
+  }, 60_000);
+
+  it("I1: defeats a provisional green pass when real RPC abort arrives at a deterministic barrier after completion rows are written", async () => {
+    const fixture = await createTrackedFixture({
+      tracked: fixtures,
+      handlers: {
+        chat: createScriptedChatHandler([
+          createTextReplyStep("PROVISIONAL_GREEN_BEFORE_BARRIER_ABORT"),
+          createTextReplyStep("FRESH_VERIFIED_AFTER_BARRIER_ABORT"),
+        ]),
+      },
+    });
+    await writeFile(join(fixture.project, "status.txt"), "AFTER\n", "utf8");
+    const barrierDir = join(fixture.root, "rpc-final-barrier-coord");
+    await mkdir(barrierDir, { recursive: true });
+    const barrierEnteredFile = join(barrierDir, "barrier.entered");
+    const barrierReleaseFile = join(barrierDir, "barrier.release");
+    const checks = JSON.stringify([
+      { id: "status", command: "grep -qx AFTER status.txt" },
+    ]);
+    await withRpcDriver({
+      fixture,
+      extraArgs: [`--magpie-checks=${checks}`],
+      finalVerifyBarrier: {
+        enteredPath: barrierEnteredFile,
+        releasePath: barrierReleaseFile,
+      },
+      run: (rpc) => {
+        return _runRpcPostCompletionBarrierAbortAndFreshPrompt({
+          rpc,
+          birdHome: fixture.birdHome,
+          barrierEnteredFile,
+          barrierReleaseFile,
         });
       },
     });

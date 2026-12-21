@@ -54,6 +54,7 @@ export type SetupDeclaredRunOptions = {
   baselineExits?: readonly number[];
   completionExits?: readonly number[];
   holdOperation?: HeldEvidenceOperation;
+  holdScanIndex?: number;
   failSyncOnCount?: number;
   advanceTo?: FixtureTargetStage;
   bindOverrides?: Partial<BindGuardsOptions>;
@@ -119,6 +120,7 @@ type BuildFixtureBindOverridesOptions = {
   launchCwd: string;
   selection: Extract<Selection, { kind: "declared" }>;
   holdOperation: HeldEvidenceOperation;
+  holdScanIndex: number | undefined;
   advanceTo: FixtureTargetStage;
   controls: ReturnType<typeof _createFixtureControls>;
   runChecksSpy: DeclaredRunFixture["runChecksSpy"];
@@ -248,6 +250,8 @@ function _createWrappedOpenLedger(state: LedgerWrapperState) {
         }
         return realLedger.finish(end);
       },
+      verifyPublishedArtifacts: realLedger.verifyPublishedArtifacts,
+      acceptPublication: realLedger.acceptPublication,
       invalidatePublication: realLedger.invalidatePublication,
       close: async () => {
         state.closeSpy();
@@ -455,10 +459,12 @@ function _buildFixtureBindOverrides(
     createWorkspaceFn: createWorkspace,
     authorizeFn: authorize,
     captureFn: _createWrappedCapture({
-      holdScanIndex: _resolveHoldScanIndex({
-        holdOperation: options.holdOperation,
-        advanceTo: options.advanceTo,
-      }),
+      holdScanIndex:
+        options.holdScanIndex ??
+        _resolveHoldScanIndex({
+          holdOperation: options.holdOperation,
+          advanceTo: options.advanceTo,
+        }),
       holdEntered: options.controls.holdEntered,
       holdScanRelease: options.controls.holdScanRelease,
     }),
@@ -497,21 +503,23 @@ export async function setupDeclaredRunFixture(
     baselineExits: options.baselineExits ?? [1],
     completionExits: options.completionExits ?? [0],
   });
+  const bindOverrides = _buildFixtureBindOverrides({
+    packageDir: fixture.packageDir,
+    launchCwd,
+    selection,
+    holdOperation,
+    holdScanIndex: options.holdScanIndex,
+    advanceTo,
+    controls,
+    runChecksSpy: synthetic.runChecksSpy,
+    bindOverrides: options.bindOverrides ?? {},
+  });
   const harness = await createGuardTestHarness({
     mode,
     cwd: fixture.cwd,
     hasUI: mode === "rpc" || mode === "tui",
     owner: options.owner,
-    bindOverrides: _buildFixtureBindOverrides({
-      packageDir: fixture.packageDir,
-      launchCwd,
-      selection,
-      holdOperation,
-      advanceTo,
-      controls,
-      runChecksSpy: synthetic.runChecksSpy,
-      bindOverrides: options.bindOverrides ?? {},
-    }),
+    bindOverrides,
   });
   options.suite.trackSession(harness.session);
   await _advanceFixtureToStage({ harness, advanceTo });

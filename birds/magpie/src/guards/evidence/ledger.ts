@@ -21,6 +21,7 @@ import {
   readAndVerifyManifest,
   readBoundedPrivateFile,
   verifyOpenLedgerHandle,
+  verifyPublishedArtifactStats,
   verifyRetainedSpills,
   writeAllHandleBytes,
   type EffectiveLedgerIo,
@@ -77,6 +78,8 @@ export type Ledger = {
   append: (result: Readonly<CheckResult>) => Promise<void>;
   verifyPending: () => Promise<void>;
   finish: (end: Readonly<End>) => Promise<Evidence>;
+  verifyPublishedArtifacts: () => Promise<void>;
+  acceptPublication: () => boolean;
   invalidatePublication: () => void;
   close: () => Promise<void>;
 };
@@ -131,6 +134,13 @@ type LoadedVerifiedLedgerBytes = {
   rawBytes: Buffer;
   identity: FileIdentity;
   guardsDirectoryIdentity: FileIdentity;
+  manifestByteLength: bigint;
+};
+
+type ValidatedEvidenceWithArtifacts = {
+  evidence: Evidence;
+  manifestByteLength: bigint;
+  spillsDirectoryIdentity: FileIdentity | undefined;
 };
 
 type LoadVerifiedLedgerBytesOptions = {
@@ -162,6 +172,10 @@ type OpenLedgerState = {
   hasher: Hash;
   results: ResultRecord[];
   finished: boolean;
+  readBackVerified: boolean;
+  provisionalVerdict: EvidenceVerdict | undefined;
+  manifestByteLength: bigint | undefined;
+  spillsDirectoryIdentity: FileIdentity | undefined;
   published: boolean;
   poisoned: boolean;
   publicationInvalidated: boolean;
@@ -414,7 +428,7 @@ async function _loadVerifiedLedgerBytes(
     expectedGuardsIdentity: tracker?.guardsDirectoryIdentity,
     io,
   });
-  await readAndVerifyManifest({
+  const manifestByteLength = await readAndVerifyManifest({
     runDirectory,
     workspace: expected.workspace,
     checkpoint: expected.checkpoint,
@@ -444,19 +458,20 @@ async function _loadVerifiedLedgerBytes(
     rawBytes,
     identity,
     guardsDirectoryIdentity: verifiedDirectories.guardsDirectoryIdentity,
+    manifestByteLength,
   };
 }
 
 /** Verifies referenced spills and rechecks the private run directory chain. */
 async function _verifySpillsAndDirectoryChain(
   options: Readonly<VerifySpillsAndDirectoryChainOptions>,
-): Promise<void> {
+): Promise<FileIdentity | undefined> {
   const { expected, results, expectedGuardsIdentity, io } = options;
   const spills = extractRetainedSpills(results);
   if (spills.length === 0) {
-    return;
+    return undefined;
   }
-  await verifyRetainedSpills({
+  const spillsDirectoryIdentity = await verifyRetainedSpills({
     runDirectory: expected.checkpoint.directory,
     spills,
     io,
@@ -466,12 +481,13 @@ async function _verifySpillsAndDirectoryChain(
     expectedGuardsIdentity,
     io,
   });
+  return spillsDirectoryIdentity;
 }
 
-/** Reads and validates a finalized `ledger.jsonl` using the supplied I/O. */
-async function _readAndValidateEvidence(
+/** Reads and validates a finalized ledger and returns verified metadata. */
+async function _readAndValidateEvidenceWithArtifacts(
   options: Readonly<{ expected: Readonly<EvidenceRef>; io: EffectiveLedgerIo }>,
-): Promise<Evidence> {
+): Promise<ValidatedEvidenceWithArtifacts> {
   const { expected, io } = options;
   const expectedRun = _buildExpectedRunRecord(expected);
   const tracker = _LEDGER_TRACKERS.get(expected.checkpoint.tree);
@@ -490,11 +506,16 @@ async function _readAndValidateEvidence(
       throw new Error("Evidence ledger is unfinalized or poisoned.");
     }
   }
-  const { ledgerPath, rawBytes, identity, guardsDirectoryIdentity } =
-    await _loadVerifiedLedgerBytes({ expected, tracker, io });
+  const {
+    ledgerPath,
+    rawBytes,
+    identity,
+    guardsDirectoryIdentity,
+    manifestByteLength,
+  } = await _loadVerifiedLedgerBytes({ expected, tracker, io });
   const records = decodeLedgerLines(rawBytes);
   const validated = validateLedgerRecordSequence({ records, expectedRun });
-  await _verifySpillsAndDirectoryChain({
+  const spillsDirectoryIdentity = await _verifySpillsAndDirectoryChain({
     expected,
     results: validated.results,
     expectedGuardsIdentity:
@@ -502,12 +523,24 @@ async function _readAndValidateEvidence(
     io,
   });
   return {
-    ...validated,
-    verdict: validated.end.verdict,
-    finalDigest: validated.end.finalDigest,
-    ledgerPath,
-    ledgerIdentity: identity,
+    evidence: {
+      ...validated,
+      verdict: validated.end.verdict,
+      finalDigest: validated.end.finalDigest,
+      ledgerPath,
+      ledgerIdentity: identity,
+    },
+    manifestByteLength,
+    spillsDirectoryIdentity,
   };
+}
+
+/** Reads and validates a finalized `ledger.jsonl` using the supplied I/O. */
+async function _readAndValidateEvidence(
+  options: Readonly<{ expected: Readonly<EvidenceRef>; io: EffectiveLedgerIo }>,
+): Promise<Evidence> {
+  const validated = await _readAndValidateEvidenceWithArtifacts(options);
+  return validated.evidence;
 }
 
 /** Validates, appends, and syncs one `CheckResult` onto an open ledger. */
@@ -533,7 +566,7 @@ async function _appendResultToLedger(
   state.results.push(record);
 }
 
-/** Validates, appends, syncs, closes, and returns verified `Evidence` once. */
+/** Validates, appends, syncs, closes, and returns provisional `Evidence`. */
 async function _finishLedger(
   options: Readonly<{ state: OpenLedgerState; end: Readonly<End> }>,
 ): Promise<Evidence> {
@@ -554,12 +587,57 @@ async function _finishLedger(
   }
   state.finished = true;
   await _closeLedgerHandleOnce(state);
-  const evidence = await _readAndValidateEvidence({
+  const validated = await _readAndValidateEvidenceWithArtifacts({
     expected: state.ref,
     io: state.io,
   });
-  state.published = !state.publicationInvalidated;
-  return evidence;
+  state.readBackVerified = true;
+  state.provisionalVerdict = validated.evidence.verdict;
+  state.manifestByteLength = validated.manifestByteLength;
+  state.spillsDirectoryIdentity = validated.spillsDirectoryIdentity;
+  return validated.evidence;
+}
+
+/** Verifies private dirs, manifest, ledger, and spills at owner acceptance. */
+async function _verifyPublishedArtifacts(
+  state: OpenLedgerState,
+): Promise<void> {
+  if (
+    !state.finished ||
+    !state.readBackVerified ||
+    state.poisoned ||
+    state.publicationInvalidated ||
+    state.manifestByteLength === undefined
+  ) {
+    throw new Error("Evidence ledger is not provisionally verified.");
+  }
+  await verifyPublishedArtifactStats({
+    workspace: state.ref.workspace,
+    checkpoint: state.ref.checkpoint,
+    expectedGuardsIdentity: state.guardsDirectoryIdentity,
+    manifestByteLength: state.manifestByteLength,
+    ledgerPath: state.ledgerPath,
+    ledgerIdentity: state.ref.ledgerIdentity,
+    ledgerByteLength: state.bytesWritten,
+    results: state.results,
+    expectedSpillsIdentity: state.spillsDirectoryIdentity,
+    io: state.io,
+  });
+}
+
+/** Synchronously accepts provisional verified publication when eligible. */
+function _acceptLedgerPublication(state: OpenLedgerState): boolean {
+  if (
+    !state.finished ||
+    !state.readBackVerified ||
+    state.provisionalVerdict !== "verified" ||
+    state.poisoned ||
+    state.publicationInvalidated
+  ) {
+    return false;
+  }
+  state.published = true;
+  return true;
 }
 
 /** Verifies dirs, open handle, manifest, and spills before finishing. */
@@ -610,6 +688,12 @@ function _createLedgerHandle(state: OpenLedgerState): Ledger {
           return _finishLedger({ state, end });
         },
       });
+    },
+    verifyPublishedArtifacts: () => {
+      return _verifyPublishedArtifacts(state);
+    },
+    acceptPublication: () => {
+      return _acceptLedgerPublication(state);
     },
     invalidatePublication: () => {
       state.publicationInvalidated = true;
@@ -678,6 +762,10 @@ function _createOpenLedgerState(
     hasher: createHash("sha256"),
     results: [],
     finished: false,
+    readBackVerified: false,
+    provisionalVerdict: undefined,
+    manifestByteLength: undefined,
+    spillsDirectoryIdentity: undefined,
     published: false,
     poisoned: false,
     publicationInvalidated: false,

@@ -5,6 +5,7 @@ import { MAGPIE_MODEL } from "../../model/prescription/prescription.ts";
 import { BLOCKED_ASSISTANT_ERROR_MESSAGE } from "../bindSession/bindSession.ts";
 import type {
   CliFixture,
+  FinalVerifyBarrier,
   RpcSessionDriver,
   RunCliResult,
 } from "./cliFixture/cliFixture.types.ts";
@@ -103,12 +104,14 @@ export async function withRpcDriver(
   options: Readonly<{
     fixture: Readonly<CliFixture>;
     extraArgs?: readonly string[];
+    finalVerifyBarrier?: Readonly<FinalVerifyBarrier>;
     run: (rpc: RpcSessionDriver) => Promise<void>;
   }>,
 ): Promise<void> {
   const rpc = await startRpcDriver({
     fixture: options.fixture,
     extraArgs: options.extraArgs,
+    finalVerifyBarrier: options.finalVerifyBarrier,
   });
   let closed = false;
   try {

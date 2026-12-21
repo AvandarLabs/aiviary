@@ -394,7 +394,7 @@ function _createPassRunnerContext(
     }),
     authorizeFunction: options.authorize ?? authorize,
     createBashToolFunction: options.createBashTool ?? createBashTool,
-    checkShell: createShell(options.retainSpill),
+    checkShell: createShell(options.retainSpill, { trackRetainedSpills: true }),
     declaredCommands: options.run.selection.checks.map((check) => {
       return check.command;
     }),
@@ -632,7 +632,55 @@ function _invokeRevalidationSafely(
   });
 }
 
-/** Revalidates targets right before execution and computes bash timeout. */
+type PostRevalidateCheckOptions = {
+  step: CheckStepContext;
+  capturedCtx: ExtensionContext;
+  verifiedRawCwd: string;
+  revalidation: RevalidationResult;
+};
+
+/** Synchronously validates liveness, context/cwd, revalidation, and timeout. */
+function _validatePostRevalidateSync(
+  options: Readonly<PostRevalidateCheckOptions>,
+):
+  | { ok: true; timeoutSeconds: number }
+  | { ok: false; failureKind: CheckFailureKind; reason: string } {
+  const { step, capturedCtx, verifiedRawCwd, revalidation } = options;
+  const postLiveness = _checkPassLiveness(step.runner);
+  if (!postLiveness.ok) {
+    return {
+      ok: false,
+      failureKind: postLiveness.failureKind,
+      reason: postLiveness.reason,
+    };
+  }
+  if (
+    step.runner.options.ctx !== capturedCtx ||
+    _readContextCwd(step.runner.options.ctx) !== verifiedRawCwd
+  ) {
+    return {
+      ok: false,
+      failureKind: "denied",
+      reason:
+        "Refused declared checks after switching away from the launch working directory.",
+    };
+  }
+  if (!revalidation.ok) {
+    return { ok: false, failureKind: "denied", reason: revalidation.reason };
+  }
+  const timeoutSeconds = makeTimeoutSecondsFromBudget({
+    remainingMs: postLiveness.remainingMs,
+  });
+  return timeoutSeconds === undefined
+    ? {
+        ok: false,
+        failureKind: "timeout",
+        reason: "Run wall-time budget exhausted before check execution.",
+      }
+    : { ok: true, timeoutSeconds };
+}
+
+/** Verifies canonical cwd before target revalidation, then checks sync. */
 async function _revalidateAndComputeTimeout(
   options: Readonly<{
     step: CheckStepContext;
@@ -641,45 +689,39 @@ async function _revalidateAndComputeTimeout(
   }>,
 ): Promise<number | undefined> {
   const { step, beforeDigest, revalidate } = options;
+  const preRevalidate = await _checkLiveAndCwd(step.runner);
+  if (!preRevalidate.ok) {
+    await _recordIncompleteCheck({
+      step,
+      beforeDigest,
+      afterDigest: "unknown",
+      failureKind: preRevalidate.failureKind,
+      passFailureKind: preRevalidate.failureKind,
+      reason: preRevalidate.reason,
+    });
+    return undefined;
+  }
+  const capturedCtx = step.runner.options.ctx;
+  const verifiedRawCwd = _readContextCwd(capturedCtx);
   const revalidation = await _invokeRevalidationSafely(revalidate);
-  const preExecute = await _checkLiveAndCwd(step.runner);
-  if (!preExecute.ok) {
-    await _recordIncompleteCheck({
-      step,
-      beforeDigest,
-      afterDigest: "unknown",
-      failureKind: preExecute.failureKind,
-      passFailureKind: preExecute.failureKind,
-      reason: preExecute.reason,
-    });
-    return undefined;
-  }
-  if (!revalidation.ok) {
-    await _recordIncompleteCheck({
-      step,
-      beforeDigest,
-      afterDigest: "unknown",
-      failureKind: "denied",
-      passFailureKind: "denied",
-      reason: revalidation.reason,
-    });
-    return undefined;
-  }
-  const timeoutSeconds = makeTimeoutSecondsFromBudget({
-    remainingMs: preExecute.remainingMs,
+  const checked = _validatePostRevalidateSync({
+    step,
+    capturedCtx,
+    verifiedRawCwd,
+    revalidation,
   });
-  if (timeoutSeconds === undefined) {
+  if (!checked.ok) {
     await _recordIncompleteCheck({
       step,
       beforeDigest,
       afterDigest: "unknown",
-      failureKind: "timeout",
-      passFailureKind: "timeout",
-      reason: "Run wall-time budget exhausted before check execution.",
+      failureKind: checked.failureKind,
+      passFailureKind: checked.failureKind,
+      reason: checked.reason,
     });
     return undefined;
   }
-  return timeoutSeconds;
+  return checked.timeoutSeconds;
 }
 
 /** Executes one check directly via pi's `createBashTool(cwd).execute`. */

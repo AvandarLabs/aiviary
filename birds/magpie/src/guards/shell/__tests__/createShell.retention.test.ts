@@ -272,4 +272,70 @@ describe("createShell spill retention and footer rewriting", () => {
       `tail\n\n[Showing last 512B of line 1 (line is 1.2MB). Full output: ${retainedByteMbPath}]`,
     );
   });
+
+  it("Minor #2: only tracks per-call retained spill metadata when trackRetainedSpills is opted in", async () => {
+    const fixture = await createShellTempFixture();
+    const defaultSpillPath = join(
+      fixture.tempDirectory,
+      "pi-bash-aaaa1111bbbb2222.log",
+    );
+    const trackedSpillPath = join(
+      fixture.tempDirectory,
+      "pi-bash-cccc3333dddd4444.log",
+    );
+    await Promise.all([
+      writeFile(defaultSpillPath, "ordinary model shell spill\n", "utf8"),
+      writeFile(trackedSpillPath, "evidence check shell spill\n", "utf8"),
+    ]);
+
+    const ordinaryShell = createShell();
+    const ordinaryResult = await ordinaryShell.finish({
+      event: makeBashResultFromOptions({
+        toolCallId: "ordinary-call",
+        text: `tail\n\n[Showing lines 1-2000 of 3000. Full output: ${defaultSpillPath}]`,
+        details: { fullOutputPath: defaultSpillPath },
+        structuredContent: {
+          output: "ordinary model shell spill\n",
+          truncated: true,
+          exit_code: 0,
+          wall_time_seconds: 0.1,
+        },
+      }),
+      workspace: fixture.workspace,
+      directory: fixture.runDirectory,
+    });
+    const ordinaryRetainedPath = readResultFullOutputPath(ordinaryResult);
+    expect(ordinaryRetainedPath).toBeDefined();
+    expect(await readFile(ordinaryRetainedPath!, "utf8")).toBe(
+      "ordinary model shell spill\n",
+    );
+    expect(ordinaryShell.takeRetainedSpill("ordinary-call")).toBeUndefined();
+
+    const evidenceShell = createShell(undefined, {
+      trackRetainedSpills: true,
+    });
+    const evidenceResult = await evidenceShell.finish({
+      event: makeBashResultFromOptions({
+        toolCallId: "evidence-call",
+        text: `tail\n\n[Showing lines 1-2000 of 3000. Full output: ${trackedSpillPath}]`,
+        details: { fullOutputPath: trackedSpillPath },
+        structuredContent: {
+          output: "evidence check shell spill\n",
+          truncated: true,
+          exit_code: 0,
+          wall_time_seconds: 0.1,
+        },
+      }),
+      workspace: fixture.workspace,
+      directory: fixture.runDirectory,
+    });
+    const evidenceRetainedPath = readResultFullOutputPath(evidenceResult);
+    expect(evidenceRetainedPath).toBeDefined();
+    const taken = evidenceShell.takeRetainedSpill("evidence-call");
+    expect(taken?.path).toBe(evidenceRetainedPath);
+    expect(taken?.byteLength).toBe(
+      BigInt(Buffer.byteLength("evidence check shell spill\n", "utf8")),
+    );
+    expect(evidenceShell.takeRetainedSpill("evidence-call")).toBeUndefined();
+  });
 });

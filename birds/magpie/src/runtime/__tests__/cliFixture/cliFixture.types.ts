@@ -137,11 +137,18 @@ export type CliFixture = {
 /** Parsed JSON event emitted on stdout by a Magpie RPC child session. */
 export type RpcDriverEvent = Record<string, unknown>;
 
+/** Deterministic preload barrier pausing ledger read-back in child RPC runs. */
+export type FinalVerifyBarrier = {
+  enteredPath: string;
+  releasePath: string;
+};
+
 /** Options for launching a managed Magpie `--mode rpc` child session. */
 export type StartRpcOptions = {
   fixture: Readonly<CliFixture>;
   extraArgs?: readonly string[];
   failMagpieReloadMarkerPath?: string;
+  finalVerifyBarrier?: Readonly<FinalVerifyBarrier>;
 };
 
 /** Final process exit status returned when an RPC driver closes. */
@@ -207,6 +214,7 @@ export type PreloadConfig = {
   availableMemoryMode: "bytes" | "undefined";
   availableMemoryBytes: number | undefined;
   failMagpieReloadMarkerPath?: string;
+  finalVerifyBarrier?: FinalVerifyBarrier;
 };
 
 /** Mutable per-run request and resident state for the fake Ollama server. */

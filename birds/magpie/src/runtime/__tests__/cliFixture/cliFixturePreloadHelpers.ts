@@ -185,27 +185,50 @@ function installExtensionReloadHook(config, rawExistsSync) {
 }`;
 }
 
-/** Builds the complete ESM preload script written into the disposable root. */
-export function buildPreloadScriptSource(): string {
-  return `import childProcess from "node:child_process";
-import dgram from "node:dgram";
-import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-import net from "node:net";
-import { resolve } from "node:path";
-import tls from "node:tls";
-import { promisify } from "node:util";
-${_buildPreloadConnectHelpers()}
-${_buildPreloadNetworkHooks()}
-${_buildPreloadProcessSource()}
-${_buildPreloadExtensionReloadHook()}
-const rawCfg = new URL(import.meta.url).searchParams.get("cfg");
+/** Builds child fs hook pausing ledger finish read-back for RPC abort tests. */
+function _buildPreloadFinalVerifyBarrierHook(): string {
+  return `
+function installFinalVerifyBarrierHook(config, rawExistsSync, rawReadFileSync, rawWriteFileSync) {
+  if (config.role !== "child" || !config.finalVerifyBarrier) {
+    return;
+  }
+  const { enteredPath, releasePath } = config.finalVerifyBarrier;
+  let triggered = false;
+  const origOpen = fsPromises.open;
+  const wrappedOpen = async function wrappedOpen(filePath, flags, ...rest) {
+    const asString = typeof filePath === "string" ? filePath : filePath instanceof URL ? filePath.pathname : "";
+    const isReadOnly = typeof flags === "number" && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+    if (!triggered && isReadOnly && asString.replace(/\\\\/g, "/").endsWith("/ledger.jsonl")) {
+      try {
+        const content = rawReadFileSync(asString, "utf8");
+        if (content.includes('"phase":"completion"') && content.includes('"type":"end"')) {
+          triggered = true;
+          rawWriteFileSync(enteredPath, "ENTERED\\n", "utf8");
+          const started = Date.now();
+          while (!rawExistsSync(releasePath) && Date.now() - started < 15000) {
+            await new Promise((resolveTick) => { setTimeout(resolveTick, 25); });
+          }
+        }
+      } catch {}
+    }
+    return origOpen.call(this, filePath, flags, ...rest);
+  };
+  fsPromises.open = wrappedOpen;
+  fs.promises.open = wrappedOpen;
+}`;
+}
+
+/** Builds the preload entry bootstrap that wires configured hooks. */
+function _buildPreloadBootstrapSource(): string {
+  return `const rawCfg = new URL(import.meta.url).searchParams.get("cfg");
 const config = rawCfg ? JSON.parse(Buffer.from(rawCfg, "base64url").toString("utf8")) : undefined;
 if (config !== undefined && typeof config.logPath === "string") {
   const rawOpenSync = fs.openSync.bind(fs);
   const rawWriteSync = fs.writeSync.bind(fs);
   const rawRealpathSync = fs.realpathSync.bind(fs);
   const rawExistsSync = fs.existsSync.bind(fs);
+  const rawReadFileSync = fs.readFileSync.bind(fs);
+  const rawWriteFileSync = fs.writeFileSync.bind(fs);
   const selfExecPath = rawRealpathSync(process.execPath);
   const logFd = rawOpenSync(resolve(config.logPath), fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT, 0o600);
   const childUrl = new URL(String(config.preloadHref));
@@ -222,10 +245,30 @@ if (config !== undefined && typeof config.logPath === "string") {
     }
   }
   installExtensionReloadHook(config, rawExistsSync);
+  installFinalVerifyBarrierHook(config, rawExistsSync, rawReadFileSync, rawWriteFileSync);
   installProcessHooks(emit, rawRealpathSync, selfExecPath, childUrl.href);
   installNetworkHooks(config);
   syncBuiltinESMExports();
+}`;
 }
+
+/** Builds the complete ESM preload script written into the disposable root. */
+export function buildPreloadScriptSource(): string {
+  return `import childProcess from "node:child_process";
+import dgram from "node:dgram";
+import fs from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
+import { resolve } from "node:path";
+import tls from "node:tls";
+import { promisify } from "node:util";
+${_buildPreloadConnectHelpers()}
+${_buildPreloadNetworkHooks()}
+${_buildPreloadProcessSource()}
+${_buildPreloadExtensionReloadHook()}
+${_buildPreloadFinalVerifyBarrierHook()}
+${_buildPreloadBootstrapSource()}
 `;
 }
 

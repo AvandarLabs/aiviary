@@ -52,6 +52,10 @@ async function _buildRpcPreloadHref(
     availableMemoryMode: "bytes",
     availableMemoryBytes: DEFAULT_AVAILABLE_MEMORY_BYTES,
     failMagpieReloadMarkerPath: options.failMagpieReloadMarkerPath,
+    finalVerifyBarrier:
+      options.finalVerifyBarrier !== undefined
+        ? { ...options.finalVerifyBarrier }
+        : undefined,
   });
 }
 
