@@ -40,6 +40,63 @@ export type EffectiveLedgerIo = {
   realpath: typeof realpath;
 };
 
+type VerifyOpenLedgerHandleOptions = {
+  ledgerPath: string;
+  fileHandle: FileHandle;
+  ledgerIdentity: Readonly<FileIdentity>;
+  expectedBytes: bigint;
+  io: EffectiveLedgerIo;
+};
+
+type ReadHandleChunksOptions = {
+  fileHandle: FileHandle;
+  expectedSize: bigint;
+  maxBytes: number;
+  chunks: Buffer[];
+  totalRead: number;
+};
+
+type VerifyHandleAndPathStatsOptions = {
+  filePath: string;
+  fileHandle: FileHandle;
+  label: string;
+  identity: Readonly<FileIdentity>;
+  expectedSize: bigint;
+  io: EffectiveLedgerIo;
+};
+
+type ReadOpenPrivateHandleOptions = {
+  fileHandle: FileHandle;
+  filePath: string;
+  label: string;
+  identity: FileIdentity;
+  expectedSize: bigint;
+  maxBytes: number;
+  io: EffectiveLedgerIo;
+};
+
+type ReadBoundedPrivateFileOptions = {
+  filePath: string;
+  label: string;
+  maxBytes: number;
+  expectedIdentity?: Readonly<FileIdentity>;
+  io: EffectiveLedgerIo;
+};
+
+type ReadAndVerifyManifestOptions = {
+  runDirectory: string;
+  workspace: Workspace;
+  checkpoint: Checkpoint;
+  io: EffectiveLedgerIo;
+};
+
+type VerifyOneRetainedSpillOptions = {
+  runDirectory: string;
+  spillsDirectory: string;
+  relativePath: string;
+  io: EffectiveLedgerIo;
+};
+
 /**
  * Fills omitted ledger I/O overrides with `node:fs/promises` defaults.
  *
@@ -93,13 +150,7 @@ export async function writeAllHandleBytes(
  * Called before and after every write in `openLedger`, `append`, and `finish`.
  */
 export async function verifyOpenLedgerHandle(
-  options: Readonly<{
-    ledgerPath: string;
-    fileHandle: FileHandle;
-    ledgerIdentity: Readonly<FileIdentity>;
-    expectedBytes: bigint;
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<VerifyOpenLedgerHandleOptions>,
 ): Promise<void> {
   const [handleStats, pathStats] = await Promise.all([
     options.fileHandle.stat({ bigint: true }),
@@ -121,13 +172,7 @@ export async function verifyOpenLedgerHandle(
 
 /** Streams an open handle in bounded chunks, rejecting size drift. */
 async function _readHandleBoundedChunks(
-  options: Readonly<{
-    fileHandle: FileHandle;
-    expectedSize: bigint;
-    maxBytes: number;
-    chunks: Buffer[];
-    totalRead: number;
-  }>,
+  options: Readonly<ReadHandleChunksOptions>,
 ): Promise<Buffer> {
   const chunkBuffer = Buffer.allocUnsafe(_READ_CHUNK_BYTES);
   const { bytesRead } = await options.fileHandle.read(
@@ -158,14 +203,7 @@ async function _readHandleBoundedChunks(
 
 /** Verifies open handle and path stats match identity, mode, and size. */
 async function _verifyHandleAndPathStats(
-  options: Readonly<{
-    filePath: string;
-    fileHandle: FileHandle;
-    label: string;
-    identity: Readonly<FileIdentity>;
-    expectedSize: bigint;
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<VerifyHandleAndPathStatsOptions>,
 ): Promise<void> {
   const [afterHandleStats, afterPathStats] = await Promise.all([
     options.fileHandle.stat({ bigint: true }),
@@ -187,15 +225,7 @@ async function _verifyHandleAndPathStats(
 
 /** Reads all bounded bytes from an opened handle and rechecks stats. */
 async function _readAndVerifyOpenPrivateHandle(
-  options: Readonly<{
-    fileHandle: FileHandle;
-    filePath: string;
-    label: string;
-    identity: FileIdentity;
-    expectedSize: bigint;
-    maxBytes: number;
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<ReadOpenPrivateHandleOptions>,
 ): Promise<{ rawBytes: Buffer; sha256: string }> {
   const openedStats = await options.fileHandle.stat({ bigint: true });
   assertPrivateRegularFileStats({
@@ -232,13 +262,7 @@ async function _readAndVerifyOpenPrivateHandle(
  * Shared by ledger read-back and checkpoint manifest verification.
  */
 export async function readBoundedPrivateFile(
-  options: Readonly<{
-    filePath: string;
-    label: string;
-    maxBytes: number;
-    expectedIdentity?: Readonly<FileIdentity>;
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<ReadBoundedPrivateFileOptions>,
 ): Promise<{ rawBytes: Buffer; sha256: string; identity: FileIdentity }> {
   const beforePathStats = await options.io.lstat(options.filePath, {
     bigint: true,
@@ -279,12 +303,7 @@ export async function readBoundedPrivateFile(
  * Called by `openLedger` and `readEvidence`.
  */
 export async function readAndVerifyManifest(
-  options: Readonly<{
-    runDirectory: string;
-    workspace: Workspace;
-    checkpoint: Checkpoint;
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<ReadAndVerifyManifestOptions>,
 ): Promise<void> {
   const manifestPath = join(options.runDirectory, MANIFEST_RELATIVE_PATH);
   const { rawBytes } = await readBoundedPrivateFile({
@@ -318,12 +337,7 @@ export async function readAndVerifyManifest(
 
 /** Verifies one referenced `spills/bash-<hex>.log` file is intact and 0600. */
 async function _verifyOneRetainedSpill(
-  options: Readonly<{
-    runDirectory: string;
-    spillsDirectory: string;
-    relativePath: string;
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<VerifyOneRetainedSpillOptions>,
 ): Promise<void> {
   const spillPath = join(options.runDirectory, options.relativePath);
   if (dirname(spillPath) !== options.spillsDirectory) {

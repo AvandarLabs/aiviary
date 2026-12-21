@@ -372,10 +372,10 @@ function _refineEndRecord(
   record: Readonly<EndRecord>,
   ctx: z.RefinementCtx,
 ): void {
-  if (record.finalAttempt === 0 && record.repairs !== 0) {
+  if (record.repairs > record.finalAttempt) {
     ctx.addIssue({
       code: "custom",
-      message: "Repairs must be 0 when no completion attempt ran.",
+      message: "Repairs cannot exceed recorded completion attempts.",
     });
   }
   if (record.verdict === "verified" || record.verdict === "failed") {

@@ -52,6 +52,35 @@ export type ValidatedPrivateRunDirectory = {
   runDirectoryIdentity: FileIdentity;
 };
 
+type AssertPrivateDirectoryOptions = {
+  directoryPath: string;
+  label: string;
+  expectedIdentity?: Readonly<FileIdentity>;
+  io?: Readonly<PrivateStorageIo>;
+};
+
+type AssertPrivateRegularFileStatsOptions = {
+  stats: BigIntStats;
+  label: string;
+  expectedIdentity?: Readonly<FileIdentity>;
+  expectedSize?: bigint;
+};
+
+type AssertSafePrivateGuardsDirectoryOptions = {
+  workspace: Workspace;
+  birdHome: string;
+  expectedGuardsIdentity?: Readonly<FileIdentity>;
+  io?: Readonly<PrivateStorageIo>;
+};
+
+type AssertValidatedPrivateRunDirectoryOptions = {
+  workspace: Workspace;
+  runDirectory: string;
+  expectedRunDirectoryIdentity: Readonly<FileIdentity>;
+  expectedGuardsIdentity?: Readonly<FileIdentity>;
+  io?: Readonly<PrivateStorageIo>;
+};
+
 /** Generates a 32-character lowercase hexadecimal identifier. */
 function _generateHexId(): string {
   return randomBytes(16).toString("hex");
@@ -74,16 +103,11 @@ function _assertValidStorageId(
  * Shared by checkpoint creation, evidence ledger I/O, and spill verification.
  */
 export async function assertPrivateRealDirectory(
-  options: Readonly<{
-    directoryPath: string;
-    label: string;
-    expectedIdentity?: Readonly<FileIdentity>;
-    io?: Readonly<PrivateStorageIo>;
-  }>,
+  options: Readonly<AssertPrivateDirectoryOptions>,
 ): Promise<FileIdentity> {
-  const lstatFn = options.io?.lstat ?? lstat;
-  const realpathFn = options.io?.realpath ?? realpath;
-  const stats = await lstatFn(options.directoryPath, { bigint: true });
+  const lstatFunction = options.io?.lstat ?? lstat;
+  const realpathFunction = options.io?.realpath ?? realpath;
+  const stats = await lstatFunction(options.directoryPath, { bigint: true });
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
     throw new Error(`Unsafe ${options.label}: must be a real directory.`);
   }
@@ -98,7 +122,8 @@ export async function assertPrivateRealDirectory(
       `Unsafe ${options.label}: directory permissions must be 0700.`,
     );
   }
-  if ((await realpathFn(options.directoryPath)) !== options.directoryPath) {
+  const canonicalPath = await realpathFunction(options.directoryPath);
+  if (canonicalPath !== options.directoryPath) {
     throw new Error(`Unsafe ${options.label}: canonical path drifted.`);
   }
   const identity: FileIdentity = { dev: stats.dev, ino: stats.ino };
@@ -118,12 +143,7 @@ export async function assertPrivateRealDirectory(
  * Used by evidence ledger writers, readers, and spill/manifest checks.
  */
 export function assertPrivateRegularFileStats(
-  options: Readonly<{
-    stats: BigIntStats;
-    label: string;
-    expectedIdentity?: Readonly<FileIdentity>;
-    expectedSize?: bigint;
-  }>,
+  options: Readonly<AssertPrivateRegularFileStatsOptions>,
 ): FileIdentity {
   const { stats, label, expectedIdentity, expectedSize } = options;
   if (stats.isSymbolicLink() || !stats.isFile()) {
@@ -161,7 +181,7 @@ async function _assertOwnedBirdHome(
     io?: Readonly<PrivateStorageIo>;
   }>,
 ): Promise<string> {
-  const lstatFn = options.io?.lstat ?? lstat;
+  const lstatFunction = options.io?.lstat ?? lstat;
   const canonicalBirdHome = await getSafeRealDirectoryFromPath({
     path: options.workspace.birdHome,
     label: "birdHome",
@@ -169,7 +189,7 @@ async function _assertOwnedBirdHome(
   if (canonicalBirdHome !== options.workspace.birdHome) {
     throw new Error("Unsafe birdHome: canonical path drifted.");
   }
-  const homeStats = await lstatFn(canonicalBirdHome, { bigint: true });
+  const homeStats = await lstatFunction(canonicalBirdHome, { bigint: true });
   if (homeStats.isSymbolicLink() || !homeStats.isDirectory()) {
     throw new Error("Unsafe birdHome: must be a real directory.");
   }
@@ -190,13 +210,8 @@ async function _assertOwnedBirdHome(
 }
 
 /** Verifies `guards` resides outside `launchRoot` and is a private 0700 dir. */
-async function _assertSafePrivateGuardsDir(
-  options: Readonly<{
-    workspace: Workspace;
-    birdHome: string;
-    expectedGuardsIdentity?: Readonly<FileIdentity>;
-    io?: Readonly<PrivateStorageIo>;
-  }>,
+async function _assertSafePrivateGuardsDirectory(
+  options: Readonly<AssertSafePrivateGuardsDirectoryOptions>,
 ): Promise<{ guardsDirectory: string; guardsDirectoryIdentity: FileIdentity }> {
   const guardsDirectory = join(options.birdHome, "guards");
   if (
@@ -224,20 +239,14 @@ async function _assertSafePrivateGuardsDir(
  * Called before and after private evidence ledger I/O.
  */
 export async function assertValidatedPrivateRunDirectory(
-  options: Readonly<{
-    workspace: Workspace;
-    runDirectory: string;
-    expectedRunDirectoryIdentity: Readonly<FileIdentity>;
-    expectedGuardsIdentity?: Readonly<FileIdentity>;
-    io?: Readonly<PrivateStorageIo>;
-  }>,
+  options: Readonly<AssertValidatedPrivateRunDirectoryOptions>,
 ): Promise<ValidatedPrivateRunDirectory> {
   const birdHome = await _assertOwnedBirdHome({
     workspace: options.workspace,
     io: options.io,
   });
   const { guardsDirectory, guardsDirectoryIdentity } =
-    await _assertSafePrivateGuardsDir({
+    await _assertSafePrivateGuardsDirectory({
       workspace: options.workspace,
       birdHome,
       expectedGuardsIdentity: options.expectedGuardsIdentity,

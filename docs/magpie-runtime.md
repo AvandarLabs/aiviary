@@ -1926,12 +1926,15 @@ checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
   - `end`: single terminal row recording `verdict` (`verified`, `failed`, or
     `unverified`), bounded `reason`, `finalAttempt`, `repairs` (`0` to `2`),
     `finalDigest` (64-hex or `"unknown"`), and `endedAt`.
-- **Identity pinning, read-back validation, and freshness:** `ledger.ref` pins
-  the original `ledger.jsonl` `(dev, ino)` identity and tracks the written byte
-  count and running SHA-256 hash. Replacing `ledger.jsonl` with an identical
-  byte-for-byte copy at a different inode, modifying it in place, adding a hard
-  link, loosening permissions, swapping a parent directory, or deleting a
-  referenced spill fails closed during `finish()` read-back and `readEvidence()`.
+- **Identity pinning, read-back validation, and freshness:** `openLedger()` pins
+  the original `ledger.jsonl` `(dev, ino)` identity, `guards` directory
+  identity, written byte count, and running SHA-256 hash per `checkpoint.tree`
+  (rejecting a second ledger on the same checkpoint and enforcing tracking even
+  across value-cloned `EvidenceRef` copies). Replacing `ledger.jsonl` with an
+  identical byte-for-byte copy at a different inode, modifying it in place,
+  adding a hard link, loosening permissions, swapping a parent directory, or
+  deleting a referenced spill fails closed during `finish()` read-back and
+  `readEvidence()`.
   Validation enforces consecutive attempts, exact declaration order, complete
   stable baseline and intermediate passes with constant known tree digests, and
   intact private spills; only a complete all-zero final completion matching a

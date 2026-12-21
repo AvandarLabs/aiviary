@@ -2,11 +2,16 @@ import { createHash, type Hash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
-import type { Checkpoint } from "../checkpoint/checkpoint.types.ts";
+import type {
+  Checkpoint,
+  TreeIdentity,
+} from "../checkpoint/checkpoint.types.ts";
 import {
   assertPrivateRegularFileStats,
   assertValidatedPrivateRunDirectory,
+  type ValidatedPrivateRunDirectory,
 } from "../checkpoint/storageHelpers.ts";
+import { areIdentitiesEqual } from "../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 import { parseChecks } from "./declarations.ts";
 import {
@@ -87,11 +92,56 @@ export type Evidence = {
 };
 
 type LedgerWrittenTracker = {
+  ledgerIdentity: Readonly<FileIdentity>;
   guardsDirectoryIdentity: FileIdentity;
   getBytesWritten: () => bigint;
   getSha256: () => string;
   isFinished: () => boolean;
   isPoisoned: () => boolean;
+};
+
+type ExpectedRunRecordOptions = {
+  selection: DeclaredSelection;
+  workspace: Workspace;
+  checkpoint: Checkpoint;
+  startedAt: string;
+};
+
+type AssertTrackerBytesMatchOptions = {
+  tracker: LedgerWrittenTracker | undefined;
+  expectedIdentity: Readonly<FileIdentity>;
+  byteLength: number;
+  actualSha256: string;
+};
+
+type VerifySpillsAndDirectoryChainOptions = {
+  expected: Readonly<EvidenceRef>;
+  results: readonly ResultRecord[];
+  expectedGuardsIdentity: FileIdentity;
+  io: EffectiveLedgerIo;
+};
+
+type LoadedVerifiedLedgerBytes = {
+  ledgerPath: string;
+  rawBytes: Buffer;
+  identity: FileIdentity;
+  guardsDirectoryIdentity: FileIdentity;
+};
+
+type LoadVerifiedLedgerBytesOptions = {
+  expected: Readonly<EvidenceRef>;
+  tracker: LedgerWrittenTracker | undefined;
+  io: EffectiveLedgerIo;
+};
+
+type CreateOpenLedgerStateOptions = {
+  runOptions: Readonly<EvidenceRun>;
+  runRecord: RunRecord;
+  ledgerPath: string;
+  guardsDirectoryIdentity: FileIdentity;
+  fileHandle: FileHandle;
+  ledgerIdentity: Readonly<FileIdentity>;
+  io: EffectiveLedgerIo;
 };
 
 type OpenLedgerState = {
@@ -110,19 +160,11 @@ type OpenLedgerState = {
   poisoned: boolean;
 };
 
-const _LEDGER_TRACKERS = new WeakMap<
-  Readonly<FileIdentity>,
-  LedgerWrittenTracker
->();
+const _LEDGER_TRACKERS = new WeakMap<TreeIdentity, LedgerWrittenTracker>();
 
 /** Re-validates declared checks and builds the canonical expected Run row. */
 function _buildExpectedRunRecord(
-  options: Readonly<{
-    selection: DeclaredSelection;
-    workspace: Workspace;
-    checkpoint: Checkpoint;
-    startedAt: string;
-  }>,
+  options: Readonly<ExpectedRunRecordOptions>,
 ): RunRecord {
   const { selection, workspace, checkpoint, startedAt } = options;
   if (selection.kind !== "declared") {
@@ -234,6 +276,10 @@ async function _runExclusiveWrite(
     state.inFlight !== undefined
   ) {
     if (!state.finished) {
+      state.poisoned = true;
+      if (state.inFlight !== undefined) {
+        await state.inFlight;
+      }
       await _poisonAndCloseLedger(state);
     }
     throw new Error("Evidence ledger is closed, finalized, or poisoned.");
@@ -299,15 +345,21 @@ async function _openExclusiveLedgerFile(
 
 /** Validates tracker state and verifies read bytes against written SHA-256. */
 function _assertTrackerBytesMatch(
-  options: Readonly<{
-    tracker: LedgerWrittenTracker | undefined;
-    byteLength: number;
-    actualSha256: string;
-  }>,
+  options: Readonly<AssertTrackerBytesMatchOptions>,
 ): void {
-  const { tracker, byteLength, actualSha256 } = options;
+  const { tracker, expectedIdentity, byteLength, actualSha256 } = options;
   if (tracker === undefined) {
     return;
+  }
+  if (
+    !areIdentitiesEqual({
+      left: expectedIdentity,
+      right: tracker.ledgerIdentity,
+    })
+  ) {
+    throw new Error(
+      "Evidence ledger identity does not match original run ledger.",
+    );
   }
   if (
     tracker.isPoisoned() ||
@@ -321,20 +373,32 @@ function _assertTrackerBytesMatch(
   }
 }
 
-/** Reads verified ledger bytes and rechecks directory chain and manifest. */
-async function _loadVerifiedLedgerBytes(
+/** Verifies the expected private run directory chain for `expected`. */
+function _assertExpectedRunDirectory(
   options: Readonly<{
     expected: Readonly<EvidenceRef>;
-    tracker: LedgerWrittenTracker | undefined;
+    expectedGuardsIdentity?: Readonly<FileIdentity>;
     io: EffectiveLedgerIo;
   }>,
-): Promise<{ ledgerPath: string; rawBytes: Buffer; identity: FileIdentity }> {
+): Promise<ValidatedPrivateRunDirectory> {
+  return assertValidatedPrivateRunDirectory({
+    workspace: options.expected.workspace,
+    runDirectory: options.expected.checkpoint.directory,
+    expectedRunDirectoryIdentity:
+      options.expected.checkpoint.tree.runDirectoryIdentity,
+    expectedGuardsIdentity: options.expectedGuardsIdentity,
+    io: options.io,
+  });
+}
+
+/** Reads verified ledger bytes and rechecks directory chain and manifest. */
+async function _loadVerifiedLedgerBytes(
+  options: Readonly<LoadVerifiedLedgerBytesOptions>,
+): Promise<LoadedVerifiedLedgerBytes> {
   const { expected, tracker, io } = options;
   const runDirectory = expected.checkpoint.directory;
-  const verifiedDirs = await assertValidatedPrivateRunDirectory({
-    workspace: expected.workspace,
-    runDirectory,
-    expectedRunDirectoryIdentity: expected.checkpoint.tree.runDirectoryIdentity,
+  const verifiedDirectories = await _assertExpectedRunDirectory({
+    expected,
     expectedGuardsIdentity: tracker?.guardsDirectoryIdentity,
     io,
   });
@@ -352,31 +416,30 @@ async function _loadVerifiedLedgerBytes(
     expectedIdentity: expected.ledgerIdentity,
     io,
   });
-  await assertValidatedPrivateRunDirectory({
-    workspace: expected.workspace,
-    runDirectory,
-    expectedRunDirectoryIdentity: expected.checkpoint.tree.runDirectoryIdentity,
-    expectedGuardsIdentity: verifiedDirs.guardsDirectoryIdentity,
+  await _assertExpectedRunDirectory({
+    expected,
+    expectedGuardsIdentity: verifiedDirectories.guardsDirectoryIdentity,
     io,
   });
   _assertTrackerBytesMatch({
     tracker,
+    expectedIdentity: expected.ledgerIdentity,
     byteLength: rawBytes.byteLength,
     actualSha256: sha256,
   });
-  return { ledgerPath, rawBytes, identity };
+  return {
+    ledgerPath,
+    rawBytes,
+    identity,
+    guardsDirectoryIdentity: verifiedDirectories.guardsDirectoryIdentity,
+  };
 }
 
 /** Verifies referenced spills and rechecks the private run directory chain. */
 async function _verifySpillsAndDirectoryChain(
-  options: Readonly<{
-    expected: Readonly<EvidenceRef>;
-    results: readonly ResultRecord[];
-    tracker: LedgerWrittenTracker | undefined;
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<VerifySpillsAndDirectoryChainOptions>,
 ): Promise<void> {
-  const { expected, results, tracker, io } = options;
+  const { expected, results, expectedGuardsIdentity, io } = options;
   const hasRetainedSpill = results.some((row) => {
     return row.spill.status === "retained";
   });
@@ -388,11 +451,9 @@ async function _verifySpillsAndDirectoryChain(
     results,
     io,
   });
-  await assertValidatedPrivateRunDirectory({
-    workspace: expected.workspace,
-    runDirectory: expected.checkpoint.directory,
-    expectedRunDirectoryIdentity: expected.checkpoint.tree.runDirectoryIdentity,
-    expectedGuardsIdentity: tracker?.guardsDirectoryIdentity,
+  await _assertExpectedRunDirectory({
+    expected,
+    expectedGuardsIdentity,
     io,
   });
 }
@@ -403,24 +464,31 @@ async function _readAndValidateEvidence(
 ): Promise<Evidence> {
   const { expected, io } = options;
   const expectedRun = _buildExpectedRunRecord(expected);
-  const tracker = _LEDGER_TRACKERS.get(expected.ledgerIdentity);
-  if (
-    tracker !== undefined &&
-    (tracker.isPoisoned() || !tracker.isFinished())
-  ) {
-    throw new Error("Evidence ledger is unfinalized or poisoned.");
+  const tracker = _LEDGER_TRACKERS.get(expected.checkpoint.tree);
+  if (tracker !== undefined) {
+    if (
+      !areIdentitiesEqual({
+        left: expected.ledgerIdentity,
+        right: tracker.ledgerIdentity,
+      })
+    ) {
+      throw new Error(
+        "Evidence ledger identity does not match original run ledger.",
+      );
+    }
+    if (tracker.isPoisoned() || !tracker.isFinished()) {
+      throw new Error("Evidence ledger is unfinalized or poisoned.");
+    }
   }
-  const { ledgerPath, rawBytes, identity } = await _loadVerifiedLedgerBytes({
-    expected,
-    tracker,
-    io,
-  });
+  const { ledgerPath, rawBytes, identity, guardsDirectoryIdentity } =
+    await _loadVerifiedLedgerBytes({ expected, tracker, io });
   const records = decodeLedgerLines(rawBytes);
   const validated = validateLedgerRecordSequence({ records, expectedRun });
   await _verifySpillsAndDirectoryChain({
     expected,
     results: validated.results,
-    tracker,
+    expectedGuardsIdentity:
+      tracker?.guardsDirectoryIdentity ?? guardsDirectoryIdentity,
     io,
   });
   return {
@@ -514,7 +582,8 @@ function _createLedgerHandle(state: OpenLedgerState): Ledger {
 
 /** Registers running byte-count and SHA-256 verification for `state`. */
 function _registerLedgerTracker(state: OpenLedgerState): void {
-  _LEDGER_TRACKERS.set(state.ref.ledgerIdentity, {
+  _LEDGER_TRACKERS.set(state.ref.checkpoint.tree, {
+    ledgerIdentity: state.ref.ledgerIdentity,
     guardsDirectoryIdentity: state.guardsDirectoryIdentity,
     getBytesWritten: () => {
       return state.bytesWritten;
@@ -533,15 +602,7 @@ function _registerLedgerTracker(state: OpenLedgerState): void {
 
 /** Initializes `OpenLedgerState` and registers its byte/SHA-256 tracker. */
 function _createOpenLedgerState(
-  options: Readonly<{
-    runOptions: Readonly<EvidenceRun>;
-    runRecord: RunRecord;
-    ledgerPath: string;
-    guardsDirectoryIdentity: FileIdentity;
-    fileHandle: FileHandle;
-    ledgerIdentity: Readonly<FileIdentity>;
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<CreateOpenLedgerStateOptions>,
 ): OpenLedgerState {
   const { runOptions, ledgerIdentity, guardsDirectoryIdentity } = options;
   const ref: EvidenceRef = Object.freeze({
@@ -580,11 +641,14 @@ function _createOpenLedgerState(
 export async function openLedger(
   options: Readonly<EvidenceRun>,
 ): Promise<Ledger> {
+  if (_LEDGER_TRACKERS.has(options.checkpoint.tree)) {
+    throw new Error("Evidence ledger was already opened for this checkpoint.");
+  }
   const io = makeEffectiveLedgerIo(options.io);
   const runRecord = _buildExpectedRunRecord(options);
   const runLineBytes = encodeLedgerRecordLine(runRecord);
   const runDirectory = options.checkpoint.directory;
-  const verifiedDirs = await assertValidatedPrivateRunDirectory({
+  const verifiedDirectories = await assertValidatedPrivateRunDirectory({
     workspace: options.workspace,
     runDirectory,
     expectedRunDirectoryIdentity: options.checkpoint.tree.runDirectoryIdentity,
@@ -605,7 +669,7 @@ export async function openLedger(
     runOptions: options,
     runRecord,
     ledgerPath,
-    guardsDirectoryIdentity: verifiedDirs.guardsDirectoryIdentity,
+    guardsDirectoryIdentity: verifiedDirectories.guardsDirectoryIdentity,
     fileHandle,
     ledgerIdentity,
     io,

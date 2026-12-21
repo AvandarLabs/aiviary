@@ -904,20 +904,41 @@ describe("evidence ledger validation and freshness", () => {
     await chmod(swapLedger.path, 0o600);
     expect(await isFresh(swapLedger.ref)).toBe(true);
 
-    // In-place edit on same inode is rejected by written SHA-256 / byte check.
+    // In-place valid-JSONL edit on same inode fails running SHA-256 check.
     const backupBytes = await readFile(swapLedger.path);
+    const originalSnippet = Buffer.from('"reason":"ok"', "utf8");
+    const replacementSnippet = Buffer.from('"reason":"no"', "utf8");
+    const snippetOffset = backupBytes.indexOf(originalSnippet);
+    expect(snippetOffset).toBeGreaterThan(-1);
     const tamperHandle = await open(swapLedger.path, "r+");
     try {
       await tamperHandle.write(
-        Buffer.from(" ", "utf8"),
+        replacementSnippet,
         0,
-        1,
-        backupBytes.length - 1,
+        replacementSnippet.byteLength,
+        snippetOffset,
       );
     } finally {
       await tamperHandle.close();
     }
-    await expect(readEvidence(swapLedger.ref)).rejects.toThrow();
+    const mutatedBytes = await readFile(swapLedger.path);
+    expect(mutatedBytes.byteLength).toBe(backupBytes.byteLength);
+    expect(decodeLedgerLines(mutatedBytes)).toHaveLength(4);
+    const clonedIdentityRef: EvidenceRef = Object.freeze({
+      ...swapLedger.ref,
+      ledgerIdentity: Object.freeze({
+        dev: swapLedger.ref.ledgerIdentity.dev,
+        ino: swapLedger.ref.ledgerIdentity.ino,
+      }),
+    });
+    await expect(readEvidence(swapLedger.ref)).rejects.toThrow(
+      /original written run history/i,
+    );
+    expect(await isFresh(swapLedger.ref)).toBe(false);
+    await expect(readEvidence(clonedIdentityRef)).rejects.toThrow(
+      /original written run history/i,
+    );
+    expect(await isFresh(clonedIdentityRef)).toBe(false);
     // Restore exact bytes on the same inode.
     const restoreHandle = await open(swapLedger.path, "r+");
     try {
@@ -926,6 +947,7 @@ describe("evidence ledger validation and freshness", () => {
       await restoreHandle.close();
     }
     expect(await isFresh(swapLedger.ref)).toBe(true);
+    expect(await isFresh(clonedIdentityRef)).toBe(true);
 
     // Symlink replacement of ledger.jsonl -> rejected.
     const movedLedger = join(swapFixture.root, "moved-ledger.jsonl");
@@ -1333,8 +1355,17 @@ describe("evidence ledger validation and freshness", () => {
     await rename(guardsDir, movedGuards);
     await mkdir(guardsDir, { mode: 0o700 });
     await rename(join(movedGuards, runBasename), join(guardsDir, runBasename));
+    const multiClonedRef: EvidenceRef = Object.freeze({
+      ...multiLedger.ref,
+      ledgerIdentity: Object.freeze({
+        dev: multiLedger.ref.ledgerIdentity.dev,
+        ino: multiLedger.ref.ledgerIdentity.ino,
+      }),
+    });
     await expect(readEvidence(multiLedger.ref)).rejects.toThrow();
     expect(await isFresh(multiLedger.ref)).toBe(false);
+    await expect(readEvidence(multiClonedRef)).rejects.toThrow();
+    expect(await isFresh(multiClonedRef)).toBe(false);
 
     // Restore guards directory, then deleting manifest.json fails closed.
     await rename(join(guardsDir, runBasename), join(movedGuards, runBasename));
@@ -1386,6 +1417,30 @@ describe("evidence ledger validation and freshness", () => {
         endedAt: _RUN_ENDED_AT,
       });
     }).toThrow();
+    expect(() => {
+      encodeLedgerRecordLine({
+        version: 1,
+        type: "end",
+        verdict: "unverified",
+        reason: "repairs exceed attempts",
+        finalAttempt: 1,
+        repairs: 2,
+        finalDigest: "unknown",
+        endedAt: _RUN_ENDED_AT,
+      });
+    }).toThrow();
+    expect(() => {
+      encodeLedgerRecordLine({
+        version: 1,
+        type: "end",
+        verdict: "unverified",
+        reason: "aborted during first repair",
+        finalAttempt: 1,
+        repairs: 1,
+        finalDigest: "unknown",
+        endedAt: _RUN_ENDED_AT,
+      });
+    }).not.toThrow();
 
     // 3. Earlier green attempt followed by red cannot be certified verified.
     const singleSelection = _declareChecks([
@@ -1498,5 +1553,299 @@ describe("evidence ledger validation and freshness", () => {
     ).rejects.toThrow();
     expect(await isFresh(msLedger.ref)).toBe(false);
     await msLedger.close();
+  });
+
+  it("pins checkpoint.tree trackers across cloned refs, failed opens, re-statted replacements, and concurrent writes", async () => {
+    const selection = _declareChecks([{ id: "unit", command: "pnpm test" }]);
+
+    // 1. Pre-existing ledger.jsonl on a fresh checkpoint fails O_EXCL safely.
+    const preexistingFixture = await createCheckpointTempFixture();
+    await writeFile(join(preexistingFixture.cwd, "a.txt"), "a\n", "utf8");
+    const preexistingWorkspace = await createWorkspace({
+      cwd: preexistingFixture.cwd,
+      packageDir: preexistingFixture.packageDir,
+    });
+    const preexistingCheckpoint = await capture(preexistingWorkspace);
+    const preexistingPath = join(
+      preexistingCheckpoint.directory,
+      "ledger.jsonl",
+    );
+    await writeFile(preexistingPath, "existing\n", { mode: 0o600 });
+    await chmod(preexistingPath, 0o600);
+    await expect(
+      openLedger({
+        selection,
+        workspace: preexistingWorkspace,
+        checkpoint: preexistingCheckpoint,
+        startedAt: _RUN_STARTED_AT,
+      }),
+    ).rejects.toThrow();
+    expect(await readFile(preexistingPath, "utf8")).toBe("existing\n");
+
+    // 2. Re-statted replaced inode and second open on same checkpoint fail.
+    const pinFixture = await createCheckpointTempFixture();
+    await writeFile(join(pinFixture.cwd, "a.txt"), "a\n", "utf8");
+    const pinWorkspace = await createWorkspace({
+      cwd: pinFixture.cwd,
+      packageDir: pinFixture.packageDir,
+    });
+    const pinCheckpoint = await capture(pinWorkspace);
+    const pinDigest = await pinCheckpoint.tree.scan(
+      selection.declarationDigest,
+    );
+    const pinLedger = await openLedger({
+      selection,
+      workspace: pinWorkspace,
+      checkpoint: pinCheckpoint,
+      startedAt: _RUN_STARTED_AT,
+    });
+    await pinLedger.append(
+      _makeOrdinaryResult({
+        phase: "baseline",
+        attempt: 0,
+        id: "unit",
+        digest: pinDigest,
+        exitCode: 0,
+      }),
+    );
+    await pinLedger.append(
+      _makeOrdinaryResult({
+        phase: "completion",
+        attempt: 1,
+        id: "unit",
+        digest: pinDigest,
+        exitCode: 0,
+      }),
+    );
+    await pinLedger.finish({
+      verdict: "verified",
+      reason: "ok",
+      finalAttempt: 1,
+      repairs: 0,
+      finalDigest: pinDigest,
+      endedAt: _RUN_ENDED_AT,
+    });
+
+    const originalBytes = await readFile(pinLedger.path);
+    const replacedPath = join(pinCheckpoint.directory, "replaced.jsonl");
+    await writeFile(replacedPath, originalBytes, { mode: 0o600 });
+    await chmod(replacedPath, 0o600);
+    await rename(replacedPath, pinLedger.path);
+    const replacedStats = await lstat(pinLedger.path, { bigint: true });
+    const restattedRef: EvidenceRef = Object.freeze({
+      selection,
+      workspace: pinWorkspace,
+      checkpoint: pinCheckpoint,
+      startedAt: _RUN_STARTED_AT,
+      ledgerIdentity: Object.freeze({
+        dev: replacedStats.dev,
+        ino: replacedStats.ino,
+      }),
+    });
+    await expect(readEvidence(restattedRef)).rejects.toThrow(/identity/i);
+    expect(await isFresh(restattedRef)).toBe(false);
+
+    // Unlinking ledger.jsonl cannot reopen a second ledger on the same tree.
+    await unlink(pinLedger.path);
+    await expect(
+      openLedger({
+        selection,
+        workspace: pinWorkspace,
+        checkpoint: pinCheckpoint,
+        startedAt: _RUN_STARTED_AT,
+      }),
+    ).rejects.toThrow(/already opened/i);
+
+    // 3. Failed openLedger poisons checkpoint.tree for crafted or cloned reads.
+    const poisonOpenFixture = await createCheckpointTempFixture();
+    await writeFile(join(poisonOpenFixture.cwd, "a.txt"), "a\n", "utf8");
+    const poisonOpenWorkspace = await createWorkspace({
+      cwd: poisonOpenFixture.cwd,
+      packageDir: poisonOpenFixture.packageDir,
+    });
+    const poisonOpenCheckpoint = await capture(poisonOpenWorkspace);
+    const poisonDigest = await poisonOpenCheckpoint.tree.scan(
+      selection.declarationDigest,
+    );
+    await expect(
+      openLedger({
+        selection,
+        workspace: poisonOpenWorkspace,
+        checkpoint: poisonOpenCheckpoint,
+        startedAt: _RUN_STARTED_AT,
+        io: {
+          open: async (filePath, flags, mode) => {
+            const handle = await open(filePath, flags, mode);
+            if (!String(filePath).endsWith("ledger.jsonl")) {
+              return handle;
+            }
+            return new Proxy(handle, {
+              get(target, property) {
+                if (property === "sync") {
+                  return () => {
+                    return Promise.reject(
+                      new Error("Injected open sync fail."),
+                    );
+                  };
+                }
+                const value: unknown = Reflect.get(target, property, target);
+                return typeof value === "function" ? value.bind(target) : value;
+              },
+            });
+          },
+        },
+      }),
+    ).rejects.toThrow(/open sync fail/i);
+    const craftedOnPoisoned = await _writeCraftedLedger({
+      selection,
+      workspace: poisonOpenWorkspace,
+      checkpoint: poisonOpenCheckpoint,
+      content: Buffer.concat([
+        encodeLedgerRecordLine({
+          version: 1,
+          type: "run",
+          runId: poisonOpenCheckpoint.tree.runId,
+          cwd: poisonOpenWorkspace.cwd,
+          cwdIdentity: {
+            dev: poisonOpenWorkspace.cwdIdentity.dev.toString(10),
+            ino: poisonOpenWorkspace.cwdIdentity.ino.toString(10),
+          },
+          sourceMode: poisonOpenCheckpoint.tree.sourceMode,
+          omissions: { ...poisonOpenCheckpoint.tree.omissions },
+          manifest: "manifest.json",
+          checks: selection.checks.map((check) => {
+            return { id: check.id, command: check.command };
+          }),
+          declarationDigest: selection.declarationDigest,
+          startedAt: _RUN_STARTED_AT,
+        }),
+        encodeLedgerRecordLine({
+          version: 1,
+          type: "result",
+          ..._makeOrdinaryResult({
+            phase: "baseline",
+            attempt: 0,
+            id: "unit",
+            digest: poisonDigest,
+            exitCode: 0,
+          }),
+        }),
+        encodeLedgerRecordLine({
+          version: 1,
+          type: "result",
+          ..._makeOrdinaryResult({
+            phase: "completion",
+            attempt: 1,
+            id: "unit",
+            digest: poisonDigest,
+            exitCode: 0,
+          }),
+        }),
+        encodeLedgerRecordLine({
+          version: 1,
+          type: "end",
+          verdict: "verified",
+          reason: "crafted after failed open",
+          finalAttempt: 1,
+          repairs: 0,
+          finalDigest: poisonDigest,
+          endedAt: _RUN_ENDED_AT,
+        }),
+      ]),
+    });
+    await expect(readEvidence(craftedOnPoisoned)).rejects.toThrow(
+      /poisoned|identity/i,
+    );
+    expect(await isFresh(craftedOnPoisoned)).toBe(false);
+
+    // 4. Concurrent write awaits in-flight syscall before closing handle once.
+    const raceFixture = await createCheckpointTempFixture();
+    await writeFile(join(raceFixture.cwd, "a.txt"), "a\n", "utf8");
+    const raceWorkspace = await createWorkspace({
+      cwd: raceFixture.cwd,
+      packageDir: raceFixture.packageDir,
+    });
+    const raceCheckpoint = await capture(raceWorkspace);
+    const raceDigest = await raceCheckpoint.tree.scan(
+      selection.declarationDigest,
+    );
+    const events: string[] = [];
+    let releaseWrite: (() => void) | undefined;
+    const writeBlocked = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    let writeStarted: (() => void) | undefined;
+    const writeHasStarted = new Promise<void>((resolve) => {
+      writeStarted = resolve;
+    });
+    let writeCount = 0;
+    const raceLedger = await openLedger({
+      selection,
+      workspace: raceWorkspace,
+      checkpoint: raceCheckpoint,
+      startedAt: _RUN_STARTED_AT,
+      io: {
+        open: async (filePath, flags, mode) => {
+          const handle = await open(filePath, flags, mode);
+          if (!String(filePath).endsWith("ledger.jsonl")) {
+            return handle;
+          }
+          const originalWrite = handle.write.bind(handle);
+          const originalClose = handle.close.bind(handle);
+          return new Proxy(handle, {
+            get(target, property) {
+              if (property === "write") {
+                return async (...args: Parameters<FileHandle["write"]>) => {
+                  writeCount += 1;
+                  if (writeCount === 2) {
+                    writeStarted?.();
+                    await writeBlocked;
+                  }
+                  const result = await originalWrite(...args);
+                  if (writeCount === 2) {
+                    events.push("write-done");
+                  }
+                  return result;
+                };
+              }
+              if (property === "close") {
+                return () => {
+                  events.push("close");
+                  return originalClose();
+                };
+              }
+              const value: unknown = Reflect.get(target, property, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        },
+      },
+    });
+    const firstAppend = raceLedger.append(
+      _makeOrdinaryResult({
+        phase: "baseline",
+        attempt: 0,
+        id: "unit",
+        digest: raceDigest,
+        exitCode: 0,
+      }),
+    );
+    await writeHasStarted;
+    const secondAppend = raceLedger.append(
+      _makeOrdinaryResult({
+        phase: "completion",
+        attempt: 1,
+        id: "unit",
+        digest: raceDigest,
+        exitCode: 0,
+      }),
+    );
+    // Give secondAppend a tick to enter _runExclusiveWrite before releasing.
+    await Promise.resolve();
+    expect(events).toEqual([]);
+    releaseWrite?.();
+    await expect(firstAppend).rejects.toThrow();
+    await expect(secondAppend).rejects.toThrow();
+    expect(events).toEqual(["write-done", "close"]);
   });
 });
