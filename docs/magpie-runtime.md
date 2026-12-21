@@ -1216,3 +1216,116 @@ This safety layer prevents recognizable accidents in model-issued `write`,
 - **Non-recoverability:** User confirmation allows an external write or remote
   force push to proceed, but confirmation cannot make an outside-workspace
   mutation or remote Git history rewrite recoverable.
+
+## M4 Working-File Checkpoints and Progress Helpers (Unbound Until Task 5)
+
+`birds/magpie/src/guards/checkpoint/` implements Magpie's private working-file
+snapshot and workspace progress measurement helpers as standalone **unbound
+helper modules** until Task 5 binds them into `extensions/magpieModelLock.ts`.
+Magpie never stashes, commits, stages, resets, restores, or deletes user work
+automatically.
+
+### Enumeration, Bounds, and Exclusions
+
+- **Git enumeration (`enumerate.ts`):** When `Workspace.git.status === "repo"`,
+  `enumerate(workspace)` runs bounded read-only
+  `git --no-optional-locks ls-files -z --cached --others --exclude-standard -- .`
+  and `git --no-optional-locks ls-files -z --cached --stage -- .` at canonical
+  `ctx.cwd` (scoped strictly to `cwd`, even inside a subdirectory of a larger
+  repository or linked worktree) with sanitized environment variables
+  (`LC_ALL=C`, `LANG=C`, `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_GLOBAL=/dev/null`). It leaves `HEAD`, refs, and `.git/index`
+  untouched. Any Git failure (`workspace.git.status === "error"`, missing `git`,
+  corrupt metadata, nonzero exit, or truncated NUL output) aborts instead of
+  falling back to a directory walk.
+- **Plain-folder walk and ignore limits:** Only when `workspace.git.status` is
+  `"none"` and a fresh `discoverGitRoots(workspace.cwd)` confirms `"none"` does
+  Magpie walk `cwd` with bounded `opendir`. Plain folders have no Git ignore
+  guarantee: `.gitignore` files inside a non-repository folder are not applied,
+  so non-protected files matching `.gitignore` patterns are still scanned and
+  captured.
+- **Exclusions and omission counts:** Both modes exclude protected trees
+  (`.git`, `.ssh`, `.gnupg`, `.aws`, `.env`, `.env.*`, `birdHome`, and Git
+  admin/common roots), `node_modules` dependency trees, symbolic links,
+  hard-linked files (`nlink > 1`), special filesystem entries (FIFOs, sockets,
+  devices, non-regular entries), and nested repositories (untracked nested Git
+  directories, nested `.git` files, and tracked gitlink/submodule entries),
+  recording counts by category in `omissions` (`protected`, `node_modules`,
+  `symlink`, `hardlink`, `special`, `nested-repo`). Unsafe relative names,
+  symlinked parent traversal, and case-insensitive path collisions abort.
+- **Hard bounds and race checks:** Capture and rescans enforce hard bounds of
+  `10,000` files (`MAX_CHECKPOINT_FILES`) and `104,857,600` bytes (100 MiB,
+  `MAX_CHECKPOINT_BYTES`). Regular files are streamed through `O_NOFOLLOW`
+  handles without loading whole files into memory, verifying before-and-after
+  inode identity, size, mode, timestamps, and read completeness. Capture rejects
+  unreadable files, concurrent modifications, mid-capture disappearances, or
+  overflows and cleans up its newly created run directory without publishing
+  `manifest.json`.
+
+### Private Storage and Retention (Including `--no-session`)
+
+- **Private layout outside launch (`capture`):** `capture(workspace)` validates
+  `<birdHome>` (derived from `<birdHome>/launch[-16hex]/package`, never child
+  `HOME`), rejects symlinked or non-`0700` existing `<birdHome>/guards`, and
+  exclusively creates `<birdHome>/guards/run-<32hex>/` (`0700`) with a private
+  `files/` directory (`0700`), exclusive `0600` raw byte blobs keyed by
+  generated 32-hex ID, and an atomically linked `0600` `manifest.json` written
+  last. Because `<birdHome>/guards/` lives outside the disposable launch
+  directory, checkpoints remain on disk after exit even when Magpie runs with
+  `--no-session` until manually cleaned up.
+- **Manifest contents:** `manifest.json` records `version: 1`, `createdAt`,
+  canonical `cwd`, `sourceMode` (`"git"` or `"plain"`), `omissions`, and sorted
+  `entries` containing either `{ path, status: "present", id, mode, size, sha256 }`
+  (capturing live working-tree bytes including dirty edits, nonignored untracked
+  files, and 4-digit octal POSIX mode) or `{ path, status: "absent" }` for
+  tracked paths that were already deleted before capture.
+
+### Progress Measurement and Baseline Delta
+
+- **`observe()`:** Re-enumerates and hashes within both bounds while retaining
+  all baseline paths (and previously observed present paths) even if ignore
+  rules change, so adding a `.gitignore` entry cannot hide a subsequent
+  modification or deletion of a captured file. Compares presence, POSIX mode,
+  size, and SHA-256 digest against the immediately preceding snapshot, ignoring
+  timestamps and identical rewrites. Scan errors, unreadable entries, unsafe
+  parents, or limit overflows clear the preceding snapshot and return
+  `"unknown"` without crediting progress or inventing deletions; the first
+  clean scan after an unknown gap re-establishes the baseline observation and
+  returns `"unknown"` before subsequent verified edits can return `"changed"`.
+- **`delta()`:** Always rescans live working files against the immutable
+  original baseline without mutating `observe()` state, returning
+  `{ added, changed, deleted }` (with zero net delta when a change is reverted
+  to exact original bytes and mode) or `"unknown"` when the rescan fails.
+
+### Recovery Scope, Manual Inspection, Selective Restore, and Cleanup
+
+Checkpoints capture **working-tree regular files under `cwd` only**. Changes
+outside `cwd`, excluded or omitted paths (`.env*`, `.ssh`, `node_modules`,
+symlinks, hard links, special files, nested repositories), Git index staging
+changes, Git refs or `HEAD` moves, and remote repository mutations are outside
+checkpoint recovery. Because private checkpoints can hold sensitive local file
+bytes, inspect and remove finished runs deliberately:
+
+1. **Inspect the manifest and locate a file's blob ID:**
+   ```sh
+   run_dir="$HOME/.magpie/guards/run-<id>"
+   cat "$run_dir/manifest.json"
+   ```
+2. **Compare a captured file against the current workspace copy:**
+   ```sh
+   diff -u "$run_dir/files/<manifest-entry-id>" "./relative/path"
+   shasum -a 256 "$run_dir/files/<manifest-entry-id>" "./relative/path"
+   ```
+3. **Back up the current workspace file first, then selectively restore bytes and mode by manifest ID:**
+   ```sh
+   cp -p "./relative/path" "./relative/path.after-run.bak"
+   cp "$run_dir/files/<manifest-entry-id>" "./relative/path"
+   chmod <manifest-mode> "./relative/path"
+   ```
+   For entries recorded with `"status": "absent"`, the file did not exist on
+   disk when the checkpoint was captured; review any newly created file before
+   removing it manually.
+4. **Manually clean up a verified finished run once you no longer need its checkpoint or spills:**
+   ```sh
+   rm -rf "$run_dir"
+   ```

@@ -1,0 +1,960 @@
+import { createHash } from "node:crypto";
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  truncate,
+  unlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createWorkspace } from "../safety/paths.ts";
+import type { Workspace } from "../safety/safety.types.ts";
+import { capture } from "./checkpoint.ts";
+import {
+  MAX_CHECKPOINT_BYTES,
+  MAX_CHECKPOINT_FILES,
+} from "./checkpoint.types.ts";
+import {
+  createCheckpointTempFixture,
+  createNamedFifo,
+  initCheckpointGitRepo,
+  populateManyEmptyFiles,
+  runCheckpointGit,
+} from "./checkpointTestHelpers.ts";
+import type { CheckpointTempFixture } from "./checkpointTestHelpers.ts";
+import { enumerate } from "./enumerate.ts";
+import { inspectRegularFileAndHash } from "./fileCaptureHelpers.ts";
+import {
+  createPrivateRunStorage,
+  openExclusivePrivateBlob,
+  publishManifestAtomically,
+  readCheckpointManifest,
+} from "./storageHelpers.ts";
+
+const fixtures: CheckpointTempFixture[] = [];
+const chmodTargets: Array<{ targetPath: string; mode: number }> = [];
+
+async function _makeFixture(cwdName?: string): Promise<CheckpointTempFixture> {
+  const fixture = await createCheckpointTempFixture(cwdName);
+  fixtures.push(fixture);
+  return fixture;
+}
+
+function _sha256Hex(content: Buffer | string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+afterEach(async () => {
+  await Promise.all(
+    chmodTargets.splice(0).map(async ({ targetPath, mode }) => {
+      try {
+        await chmod(targetPath, mode);
+      } catch {
+        // Ignore already-deleted paths during cleanup.
+      }
+    }),
+  );
+  await Promise.all(
+    fixtures.splice(0).map((fixture) => {
+      return fixture.cleanup();
+    }),
+  );
+});
+
+describe("enumerate", () => {
+  it("lists tracked, staged, dirty, tracked-absent, and untracked files while excluding ignored and special trees", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+
+    await writeFile(join(fixture.cwd, ".gitignore"), "ignored.txt\n", "utf8");
+    await writeFile(join(fixture.cwd, "deleted.txt"), "gone\n", "utf8");
+    await writeFile(join(fixture.cwd, "staged.txt"), "staged\n", "utf8");
+    await runCheckpointGit(fixture.cwd, [
+      "add",
+      ".gitignore",
+      "deleted.txt",
+      "staged.txt",
+    ]);
+    await runCheckpointGit(fixture.cwd, ["commit", "-m", "add tracked files"]);
+
+    await unlink(join(fixture.cwd, "deleted.txt"));
+    await writeFile(join(fixture.cwd, "staged.txt"), "dirty\n", "utf8");
+    await writeFile(join(fixture.cwd, "untracked.txt"), "new\n", "utf8");
+    await writeFile(join(fixture.cwd, "ignored.txt"), "skip me\n", "utf8");
+    await writeFile(join(fixture.cwd, ".env"), "SECRET=1\n", "utf8");
+    await writeFile(join(fixture.cwd, ".env.local"), "SECRET=2\n", "utf8");
+    await writeFile(join(fixture.cwd, ".envrc"), "allowed\n", "utf8");
+    await mkdir(join(fixture.cwd, ".ssh"), { recursive: true });
+    await writeFile(join(fixture.cwd, ".ssh", "id_rsa"), "key\n", "utf8");
+    await mkdir(join(fixture.cwd, "node_modules", "pkg"), { recursive: true });
+    await writeFile(
+      join(fixture.cwd, "node_modules", "pkg", "index.js"),
+      "module.exports = 1;\n",
+      "utf8",
+    );
+    await symlink("README.md", join(fixture.cwd, "link.txt"));
+
+    const hardSource = join(fixture.root, "external-secret.txt");
+    await writeFile(hardSource, "outside\n", "utf8");
+    await link(hardSource, join(fixture.cwd, "hard-alias.txt"));
+
+    const nestedRepo = join(fixture.cwd, "nested-repo");
+    await initCheckpointGitRepo(nestedRepo);
+    await writeFile(join(nestedRepo, "inner.txt"), "inner\n", "utf8");
+
+    const brokenNested = join(fixture.cwd, "nested-gitfile");
+    await mkdir(brokenNested, { recursive: true });
+    await writeFile(join(brokenNested, ".git"), "gitdir: /nonexistent\n");
+    await writeFile(join(brokenNested, "inside.txt"), "inside\n", "utf8");
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const result = await enumerate(workspace);
+
+    expect(result.paths).toEqual([
+      ".envrc",
+      ".gitignore",
+      "README.md",
+      "deleted.txt",
+      "staged.txt",
+      "untracked.txt",
+    ]);
+    expect(result.omissions["protected"]).toBeGreaterThanOrEqual(3);
+    expect(result.omissions["node_modules"]).toBe(1);
+    expect(result.omissions["symlink"]).toBe(1);
+    expect(result.omissions["hardlink"]).toBe(1);
+    expect(result.omissions["nested-repo"]).toBe(2);
+  });
+
+  it("scopes enumeration to a subdirectory cwd inside a larger repository", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const subDirectory = join(fixture.cwd, "packages", "app");
+    await mkdir(join(fixture.cwd, "packages", "sibling"), { recursive: true });
+    await mkdir(subDirectory, { recursive: true });
+    await writeFile(join(fixture.cwd, "root-only.txt"), "root\n", "utf8");
+    await writeFile(
+      join(fixture.cwd, "packages", "sibling", "other.txt"),
+      "sibling\n",
+      "utf8",
+    );
+    await writeFile(join(subDirectory, "inside.txt"), "inside\n", "utf8");
+    await writeFile(join(subDirectory, "absent.txt"), "gone\n", "utf8");
+    await runCheckpointGit(fixture.cwd, ["add", "."]);
+    await runCheckpointGit(fixture.cwd, ["commit", "-m", "subdir setup"]);
+    await unlink(join(subDirectory, "absent.txt"));
+    await writeFile(join(subDirectory, "untracked.txt"), "extra\n", "utf8");
+
+    const workspace = await createWorkspace({
+      cwd: subDirectory,
+      packageDir: fixture.packageDir,
+    });
+    const result = await enumerate(workspace);
+
+    expect(result.paths).toEqual(["absent.txt", "inside.txt", "untracked.txt"]);
+  });
+
+  it("walks confirmed plain folders without applying gitignore and excludes links, special files, and nested repos", async () => {
+    const fixture = await _makeFixture();
+    await writeFile(join(fixture.cwd, ".gitignore"), "kept.log\n", "utf8");
+    await writeFile(join(fixture.cwd, "kept.log"), "plain folder keeps me\n");
+    await writeFile(join(fixture.cwd, ".env"), "SECRET=plain\n", "utf8");
+    await mkdir(join(fixture.cwd, "node_modules", "dep"), { recursive: true });
+    await writeFile(
+      join(fixture.cwd, "node_modules", "dep", "a.js"),
+      "1\n",
+      "utf8",
+    );
+    await symlink("kept.log", join(fixture.cwd, "sym.log"));
+    await createNamedFifo(join(fixture.cwd, "pipe.fifo"));
+
+    const nestedRepo = join(fixture.cwd, "child-repo");
+    await initCheckpointGitRepo(nestedRepo);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    expect(workspace.git.status).toBe("none");
+
+    const result = await enumerate(workspace);
+    expect(result.paths).toEqual([".gitignore", "kept.log"]);
+    expect(result.omissions["protected"]).toBe(1);
+    expect(result.omissions["node_modules"]).toBe(1);
+    expect(result.omissions["symlink"]).toBe(1);
+    expect(result.omissions["special"]).toBe(1);
+    expect(result.omissions["nested-repo"]).toBe(1);
+  });
+
+  it("aborts on missing or malformed Git without falling back to plain walk", async () => {
+    const malformedFixture = await _makeFixture();
+    await writeFile(
+      join(malformedFixture.cwd, ".git"),
+      "gitdir: /nonexistent/malformed/gitdir\n",
+      "utf8",
+    );
+    await writeFile(join(malformedFixture.cwd, "a.txt"), "data\n", "utf8");
+
+    const malformedWorkspace = await createWorkspace({
+      cwd: malformedFixture.cwd,
+      packageDir: malformedFixture.packageDir,
+    });
+    expect(malformedWorkspace.git.status).toBe("error");
+    await expect(enumerate(malformedWorkspace)).rejects.toThrow(/git/i);
+
+    const missingGitFixture = await _makeFixture();
+    await writeFile(join(missingGitFixture.cwd, "a.txt"), "data\n", "utf8");
+    const plainWorkspace = await createWorkspace({
+      cwd: missingGitFixture.cwd,
+      packageDir: missingGitFixture.packageDir,
+    });
+    const brokenGitWorkspace: Workspace = {
+      ...plainWorkspace,
+      git: { status: "error", reason: "git binary missing" },
+    };
+    await expect(enumerate(brokenGitWorkspace)).rejects.toThrow(/git/i);
+
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = "";
+    try {
+      await expect(enumerate(plainWorkspace)).rejects.toThrow();
+    } finally {
+      process.env["PATH"] = previousPath;
+    }
+  });
+
+  it("aborts on unsafe symlinked parent directory for a tracked path", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    await mkdir(join(fixture.cwd, "sub"), { recursive: true });
+    await writeFile(join(fixture.cwd, "sub", "data.txt"), "safe\n", "utf8");
+    await runCheckpointGit(fixture.cwd, ["add", "sub/data.txt"]);
+    await runCheckpointGit(fixture.cwd, ["commit", "-m", "add sub"]);
+
+    const outsideDir = join(fixture.root, "outside");
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(join(outsideDir, "data.txt"), "outside secret\n", "utf8");
+    await rm(join(fixture.cwd, "sub"), { recursive: true, force: true });
+    await symlink(outsideDir, join(fixture.cwd, "sub"));
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    await expect(enumerate(workspace)).rejects.toThrow(/symlink|unsafe/i);
+  });
+
+  it("aborts on case-insensitive path collisions in Git index", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    if (!workspace.isCaseInsensitive) {
+      return;
+    }
+    await writeFile(join(fixture.cwd, "Case.txt"), "v1\n", "utf8");
+    const blobHash = await runCheckpointGit(fixture.cwd, [
+      "hash-object",
+      "-w",
+      "Case.txt",
+    ]);
+    await runCheckpointGit(fixture.cwd, [
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `100644,${blobHash},Case.txt`,
+    ]);
+    await runCheckpointGit(fixture.cwd, [
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `100644,${blobHash},case.txt`,
+    ]);
+
+    await expect(enumerate(workspace)).rejects.toThrow(/collision/i);
+  });
+});
+
+describe("capture, storage privacy, and Git non-mutation", () => {
+  it("captures dirty, staged, untracked, binary, modes, and tracked absence privately without mutating Git state", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+
+    await writeFile(join(fixture.cwd, "deleted.txt"), "tracked\n", "utf8");
+    await writeFile(join(fixture.cwd, "dirty.txt"), "committed\n", "utf8");
+    await writeFile(join(fixture.cwd, "script.sh"), "#!/bin/sh\necho hi\n");
+    await chmod(join(fixture.cwd, "script.sh"), 0o755);
+    await runCheckpointGit(fixture.cwd, ["add", "."]);
+    await runCheckpointGit(fixture.cwd, ["commit", "-m", "baseline"]);
+
+    await writeFile(join(fixture.cwd, "dirty.txt"), "staged\n", "utf8");
+    await runCheckpointGit(fixture.cwd, ["add", "dirty.txt"]);
+    await writeFile(join(fixture.cwd, "dirty.txt"), "dirty-bytes\n", "utf8");
+    await unlink(join(fixture.cwd, "deleted.txt"));
+
+    const binaryBytes = Buffer.from([0x00, 0x01, 0xfe, 0xff, 0x80, 0x0a]);
+    await writeFile(join(fixture.cwd, "raw.bin"), binaryBytes);
+    await writeFile(join(fixture.cwd, "untracked.txt"), "untracked\n", "utf8");
+
+    const indexPath = join(fixture.cwd, ".git", "index");
+    const headPath = join(fixture.cwd, ".git", "HEAD");
+    const indexBefore = await readFile(indexPath);
+    const headBefore = await readFile(headPath);
+    const refsBefore = await runCheckpointGit(fixture.cwd, ["show-ref"]);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+
+    expect(
+      checkpoint.directory.startsWith(join(fixture.birdHome, "guards")),
+    ).toBe(true);
+    expect(checkpoint.directory.startsWith(fixture.launchRoot)).toBe(false);
+
+    const guardsStats = await lstat(join(fixture.birdHome, "guards"));
+    const runStats = await lstat(checkpoint.directory);
+    const filesStats = await lstat(join(checkpoint.directory, "files"));
+    const manifestStats = await lstat(
+      join(checkpoint.directory, "manifest.json"),
+    );
+
+    expect(guardsStats.mode & 0o777).toBe(0o700);
+    expect(runStats.mode & 0o777).toBe(0o700);
+    expect(filesStats.mode & 0o777).toBe(0o700);
+    expect(manifestStats.mode & 0o777).toBe(0o600);
+
+    const manifest = await readCheckpointManifest(checkpoint.directory);
+    expect(manifest.sourceMode).toBe("git");
+    expect(manifest.cwd).toBe(workspace.cwd);
+
+    const byPath = new Map(
+      manifest.entries.map((entry) => {
+        return [entry.path, entry];
+      }),
+    );
+
+    const dirtyEntry = byPath.get("dirty.txt");
+    expect(dirtyEntry?.status).toBe("present");
+    if (dirtyEntry?.status === "present") {
+      expect(dirtyEntry.sha256).toBe(_sha256Hex("dirty-bytes\n"));
+      const blobPath = join(checkpoint.directory, "files", dirtyEntry.id);
+      expect((await lstat(blobPath)).mode & 0o777).toBe(0o600);
+      expect(await readFile(blobPath, "utf8")).toBe("dirty-bytes\n");
+    }
+
+    const scriptEntry = byPath.get("script.sh");
+    expect(scriptEntry?.status).toBe("present");
+    if (scriptEntry?.status === "present") {
+      expect(scriptEntry.mode).toBe("0755");
+    }
+
+    const binaryEntry = byPath.get("raw.bin");
+    expect(binaryEntry?.status).toBe("present");
+    if (binaryEntry?.status === "present") {
+      const blobBytes = await readFile(
+        join(checkpoint.directory, "files", binaryEntry.id),
+      );
+      expect(blobBytes).toEqual(binaryBytes);
+      expect(binaryEntry.sha256).toBe(_sha256Hex(binaryBytes));
+    }
+
+    const deletedEntry = byPath.get("deleted.txt");
+    expect(deletedEntry).toEqual({ path: "deleted.txt", status: "absent" });
+
+    expect(await readFile(indexPath)).toEqual(indexBefore);
+    expect(await readFile(headPath)).toEqual(headBefore);
+    expect(await runCheckpointGit(fixture.cwd, ["show-ref"])).toBe(refsBefore);
+  });
+
+  it("rejects symlinked or group/world-accessible guard storage and handles run/blob collisions", async () => {
+    const symlinkFixture = await _makeFixture();
+    await writeFile(join(symlinkFixture.cwd, "a.txt"), "a\n", "utf8");
+    const externalGuards = join(symlinkFixture.root, "external-guards");
+    await mkdir(externalGuards, { mode: 0o700 });
+    await symlink(externalGuards, join(symlinkFixture.birdHome, "guards"));
+    const symlinkWorkspace = await createWorkspace({
+      cwd: symlinkFixture.cwd,
+      packageDir: symlinkFixture.packageDir,
+    });
+    await expect(capture(symlinkWorkspace)).rejects.toThrow(/symlink|unsafe/i);
+
+    const loosePermFixture = await _makeFixture();
+    await writeFile(join(loosePermFixture.cwd, "a.txt"), "a\n", "utf8");
+    await mkdir(join(loosePermFixture.birdHome, "guards"), { mode: 0o755 });
+    await chmod(join(loosePermFixture.birdHome, "guards"), 0o755);
+    const looseWorkspace = await createWorkspace({
+      cwd: loosePermFixture.cwd,
+      packageDir: loosePermFixture.packageDir,
+    });
+    await expect(capture(looseWorkspace)).rejects.toThrow(/permission|unsafe/i);
+
+    const collisionFixture = await _makeFixture();
+    const collisionWorkspace = await createWorkspace({
+      cwd: collisionFixture.cwd,
+      packageDir: collisionFixture.packageDir,
+    });
+    const first = await createPrivateRunStorage(collisionWorkspace, {
+      generateId: () => {
+        return "aaaaaaaaaaaaaaaa0000000000000001";
+      },
+    });
+    let attempts = 0;
+    const second = await createPrivateRunStorage(collisionWorkspace, {
+      generateId: () => {
+        attempts += 1;
+        return attempts === 1
+          ? "aaaaaaaaaaaaaaaa0000000000000001"
+          : "aaaaaaaaaaaaaaaa0000000000000002";
+      },
+    });
+    expect(second.runDirectory).not.toBe(first.runDirectory);
+
+    const firstBlob = await openExclusivePrivateBlob(first.filesDirectory, {
+      generateId: () => {
+        return "bbbbbbbbbbbbbbbb0000000000000001";
+      },
+    });
+    await firstBlob.fileHandle.close();
+    await expect(
+      openExclusivePrivateBlob(first.filesDirectory, {
+        generateId: () => {
+          return "bbbbbbbbbbbbbbbb0000000000000001";
+        },
+        maxAttempts: 2,
+      }),
+    ).rejects.toThrow(/collision|create/i);
+  });
+
+  it("rejects partial capture on unreadable files or mid-read races without leaving a manifest", async () => {
+    const fixture = await _makeFixture();
+    await writeFile(join(fixture.cwd, "good.txt"), "ok\n", "utf8");
+    const unreadablePath = join(fixture.cwd, "secret.txt");
+    await writeFile(unreadablePath, "nope\n", "utf8");
+    await chmod(unreadablePath, 0o000);
+    chmodTargets.push({ targetPath: unreadablePath, mode: 0o600 });
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    await expect(capture(workspace)).rejects.toThrow();
+
+    const guardsDirectory = join(fixture.birdHome, "guards");
+    let remainingRuns: string[] = [];
+    try {
+      remainingRuns = await readdir(guardsDirectory);
+    } catch {
+      remainingRuns = [];
+    }
+    expect(remainingRuns).toEqual([]);
+
+    const raceFixture = await _makeFixture();
+    const raceFile = join(raceFixture.cwd, "race.txt");
+    await writeFile(raceFile, "before-race\n", "utf8");
+    const raceWorkspace = await createWorkspace({
+      cwd: raceFixture.cwd,
+      packageDir: raceFixture.packageDir,
+    });
+    await expect(
+      inspectRegularFileAndHash({
+        workspace: raceWorkspace,
+        relativePath: "race.txt",
+        remainingBytes: MAX_CHECKPOINT_BYTES,
+        io: {
+          open: async (filePath, flags, mode) => {
+            const handle = await open(filePath, flags, mode);
+            const replacement = join(raceFixture.cwd, "race-replacement.txt");
+            await writeFile(replacement, "mutated-race\n", "utf8");
+            await unlink(raceFile);
+            await link(replacement, raceFile);
+            return handle;
+          },
+        },
+      }),
+    ).rejects.toThrow(/race|changed|identity|size/i);
+
+    const truncateFixture = await _makeFixture();
+    const truncateFile = join(truncateFixture.cwd, "shrink.txt");
+    await writeFile(truncateFile, "0123456789abcdef\n", "utf8");
+    const truncateWorkspace = await createWorkspace({
+      cwd: truncateFixture.cwd,
+      packageDir: truncateFixture.packageDir,
+    });
+    await expect(
+      inspectRegularFileAndHash({
+        workspace: truncateWorkspace,
+        relativePath: "shrink.txt",
+        remainingBytes: MAX_CHECKPOINT_BYTES,
+        io: {
+          open: async (filePath, flags, mode) => {
+            const handle = await open(filePath, flags, mode);
+            await truncate(truncateFile, 4);
+            return handle;
+          },
+        },
+      }),
+    ).rejects.toThrow(/changed|incomplete|size/i);
+
+    const symlinkRaceFixture = await _makeFixture();
+    const targetFile = join(symlinkRaceFixture.cwd, "swap.txt");
+    const outsideTarget = join(symlinkRaceFixture.root, "outside-secret.txt");
+    await writeFile(targetFile, "original\n", "utf8");
+    await writeFile(outsideTarget, "secret\n", "utf8");
+    const symlinkRaceWorkspace = await createWorkspace({
+      cwd: symlinkRaceFixture.cwd,
+      packageDir: symlinkRaceFixture.packageDir,
+    });
+    await expect(
+      inspectRegularFileAndHash({
+        workspace: symlinkRaceWorkspace,
+        relativePath: "swap.txt",
+        remainingBytes: MAX_CHECKPOINT_BYTES,
+        io: {
+          open: async (filePath, flags, mode) => {
+            await unlink(targetFile);
+            await symlink(outsideTarget, targetFile);
+            return open(filePath, flags, mode);
+          },
+        },
+      }),
+    ).rejects.toThrow();
+  });
+});
+
+describe("observe and delta progress measurement", () => {
+  it("rescan sees deletion after ignore rules change and preserves Git index", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    await writeFile(join(fixture.cwd, "notes.tmp"), "draft\n", "utf8");
+
+    const indexPath = join(fixture.cwd, ".git", "index");
+    const indexBefore = await readFile(indexPath);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+
+    await writeFile(join(fixture.cwd, ".gitignore"), "notes.tmp\n", "utf8");
+    expect(await checkpoint.observe()).toBe("changed");
+
+    await unlink(join(fixture.cwd, "notes.tmp"));
+    expect(await checkpoint.observe()).toBe("changed");
+    expect(await checkpoint.delta()).toMatchObject({ deleted: 1 });
+    expect(await readFile(indexPath)).toEqual(indexBefore);
+  });
+
+  it("ignores timestamps and identical rewrites, detects mode changes, additions, and zero net delta on revert", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const readmePath = join(fixture.cwd, "README.md");
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+
+    expect(await checkpoint.observe()).toBe("unchanged");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+
+    const futureTime = new Date(Date.now() + 60_000);
+    await utimes(readmePath, futureTime, futureTime);
+    expect(await checkpoint.observe()).toBe("unchanged");
+
+    await writeFile(readmePath, "initial\n", "utf8");
+    expect(await checkpoint.observe()).toBe("unchanged");
+
+    await chmod(readmePath, 0o755);
+    expect(await checkpoint.observe()).toBe("changed");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 1,
+      deleted: 0,
+    });
+
+    await chmod(readmePath, 0o644);
+    expect(await checkpoint.observe()).toBe("changed");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+
+    await writeFile(readmePath, "edited\n", "utf8");
+    await writeFile(join(fixture.cwd, "added.txt"), "new\n", "utf8");
+    expect(await checkpoint.delta()).toEqual({
+      added: 1,
+      changed: 1,
+      deleted: 0,
+    });
+    expect(await checkpoint.observe()).toBe("changed");
+
+    await writeFile(readmePath, "initial\n", "utf8");
+    await unlink(join(fixture.cwd, "added.txt"));
+    expect(await checkpoint.observe()).toBe("changed");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+  });
+
+  it("handles tracked-absent recreation and plain-folder progress tracking", async () => {
+    const fixture = await _makeFixture();
+    await writeFile(join(fixture.cwd, "plain.txt"), "v1\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+
+    expect(await checkpoint.observe()).toBe("unchanged");
+    await writeFile(join(fixture.cwd, "plain.txt"), "v2\n", "utf8");
+    expect(await checkpoint.observe()).toBe("changed");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 1,
+      deleted: 0,
+    });
+
+    const repoFixture = await _makeFixture();
+    await initCheckpointGitRepo(repoFixture.cwd);
+    await writeFile(join(repoFixture.cwd, "gone.txt"), "old\n", "utf8");
+    await runCheckpointGit(repoFixture.cwd, ["add", "gone.txt"]);
+    await runCheckpointGit(repoFixture.cwd, ["commit", "-m", "track gone"]);
+    await unlink(join(repoFixture.cwd, "gone.txt"));
+
+    const repoWorkspace = await createWorkspace({
+      cwd: repoFixture.cwd,
+      packageDir: repoFixture.packageDir,
+    });
+    const repoCheckpoint = await capture(repoWorkspace);
+    expect(await repoCheckpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+
+    await writeFile(join(repoFixture.cwd, "gone.txt"), "restored\n", "utf8");
+    expect(await repoCheckpoint.observe()).toBe("changed");
+    expect(await repoCheckpoint.delta()).toEqual({
+      added: 1,
+      changed: 0,
+      deleted: 0,
+    });
+  });
+
+  it("returns unknown on scan failures and re-establishes observation before crediting changes across an unknown gap", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const blockedPath = join(fixture.cwd, "blocked.txt");
+    await writeFile(blockedPath, "ok\n", "utf8");
+    const originalMode = (await lstat(blockedPath)).mode & 0o777;
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+
+    await writeFile(join(fixture.cwd, "README.md"), "edited-in-gap\n", "utf8");
+    await chmod(blockedPath, 0o000);
+    chmodTargets.push({ targetPath: blockedPath, mode: originalMode });
+
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.delta()).toBe("unknown");
+
+    await chmod(blockedPath, originalMode);
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 1,
+      deleted: 0,
+    });
+
+    expect(await checkpoint.observe()).toBe("unchanged");
+    await writeFile(join(fixture.cwd, "README.md"), "edited-after\n", "utf8");
+    expect(await checkpoint.observe()).toBe("changed");
+  });
+
+  it("isolates subdirectory scope, linked worktrees, birdHome inside cwd, and survives launch cleanup", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+
+    const subDirectory = join(fixture.cwd, "packages", "app");
+    await mkdir(join(fixture.cwd, "packages", "sibling"), { recursive: true });
+    await mkdir(subDirectory, { recursive: true });
+    await writeFile(join(fixture.cwd, "root.txt"), "root\n", "utf8");
+    await writeFile(
+      join(fixture.cwd, "packages", "sibling", "other.txt"),
+      "sibling\n",
+      "utf8",
+    );
+    await writeFile(join(subDirectory, "app.txt"), "v1\n", "utf8");
+    await mkdir(join(subDirectory, "gone-dir"), { recursive: true });
+    await writeFile(join(subDirectory, "gone-dir", "old.txt"), "old\n", "utf8");
+    await runCheckpointGit(fixture.cwd, ["add", "."]);
+    await runCheckpointGit(fixture.cwd, ["commit", "-m", "nested scope"]);
+
+    await rm(join(subDirectory, "gone-dir"), { recursive: true, force: true });
+    await writeFile(join(subDirectory, "gone-dir"), "now a file\n", "utf8");
+
+    const workspace = await createWorkspace({
+      cwd: subDirectory,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+
+    await writeFile(join(fixture.cwd, "root.txt"), "root-changed\n", "utf8");
+    await writeFile(
+      join(fixture.cwd, "packages", "sibling", "other.txt"),
+      "sibling-changed\n",
+      "utf8",
+    );
+    expect(await checkpoint.observe()).toBe("unchanged");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+
+    await rm(fixture.launchRoot, { recursive: true, force: true });
+    const manifestAfterLaunchDelete = await readCheckpointManifest(
+      checkpoint.directory,
+    );
+    expect(
+      manifestAfterLaunchDelete.entries.find((entry) => {
+        return entry.path === "gone-dir/old.txt";
+      }),
+    ).toEqual({ path: "gone-dir/old.txt", status: "absent" });
+
+    const worktreeDir = join(fixture.root, "linked-wt");
+    await runCheckpointGit(fixture.cwd, [
+      "worktree",
+      "add",
+      "-b",
+      "wt-branch",
+      worktreeDir,
+    ]);
+    await mkdir(fixture.packageDir, { recursive: true });
+    const wtWorkspace = await createWorkspace({
+      cwd: worktreeDir,
+      packageDir: fixture.packageDir,
+    });
+    const wtCheckpoint = await capture(wtWorkspace);
+    await writeFile(join(worktreeDir, "README.md"), "wt-edit\n", "utf8");
+    expect(await wtCheckpoint.delta()).toEqual({
+      added: 0,
+      changed: 1,
+      deleted: 0,
+    });
+    expect(await wtCheckpoint.observe()).toBe("changed");
+    expect(await wtCheckpoint.observe()).toBe("unchanged");
+
+    const embeddedFixture = await _makeFixture();
+    const embeddedBirdHome = join(embeddedFixture.cwd, "local-magpie-home");
+    const embeddedPackageDir = join(embeddedBirdHome, "launch", "package");
+    await mkdir(embeddedPackageDir, { recursive: true });
+    await writeFile(join(embeddedFixture.cwd, "keep.txt"), "keep\n", "utf8");
+    const embeddedWorkspace = await createWorkspace({
+      cwd: embeddedFixture.cwd,
+      packageDir: embeddedPackageDir,
+    });
+    const embeddedEnum = await enumerate(embeddedWorkspace);
+    expect(embeddedEnum.paths).toEqual(["keep.txt"]);
+    expect(embeddedEnum.omissions["protected"]).toBeGreaterThanOrEqual(1);
+  });
+
+  it("handles tracked submodules, retained symlink parents, case renames, and exclusive manifest publish", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+
+    const externalRepo = join(fixture.root, "ext-submod");
+    await initCheckpointGitRepo(externalRepo);
+    await runCheckpointGit(fixture.cwd, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      externalRepo,
+      "submod",
+    ]);
+    await runCheckpointGit(fixture.cwd, ["commit", "-m", "add submodule"]);
+
+    await mkdir(join(fixture.cwd, "dir"), { recursive: true });
+    await writeFile(join(fixture.cwd, "dir", "tracked-note.tmp"), "note\n");
+    await writeFile(join(fixture.cwd, "Foo.txt"), "case-content\n", "utf8");
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const listed = await enumerate(workspace);
+    expect(listed.paths).not.toContain("submod");
+    expect(listed.omissions["nested-repo"]).toBe(1);
+
+    const checkpoint = await capture(workspace);
+    const manifest = await readCheckpointManifest(checkpoint.directory);
+    await expect(
+      publishManifestAtomically({
+        runDirectory: checkpoint.directory,
+        manifest,
+      }),
+    ).rejects.toThrow();
+
+    if (workspace.isCaseInsensitive) {
+      await rename(join(fixture.cwd, "Foo.txt"), join(fixture.cwd, "foo.txt"));
+      expect(await checkpoint.observe()).toBe("changed");
+      expect(await checkpoint.delta()).toEqual({
+        added: 1,
+        changed: 0,
+        deleted: 1,
+      });
+    }
+
+    await writeFile(join(fixture.cwd, ".gitignore"), "dir/\n", "utf8");
+    expect(await checkpoint.observe()).toBe("changed");
+    const outsideDir = join(fixture.root, "outside-swap");
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(join(outsideDir, "tracked-note.tmp"), "outside\n");
+    await rm(join(fixture.cwd, "dir"), { recursive: true, force: true });
+    await symlink(outsideDir, join(fixture.cwd, "dir"));
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.delta()).toBe("unknown");
+  });
+
+  it("rejects growth mid-read and unreadable directories", async () => {
+    const growFixture = await _makeFixture();
+    const growFile = join(growFixture.cwd, "grow.txt");
+    await writeFile(growFile, "short\n", "utf8");
+    const growWorkspace = await createWorkspace({
+      cwd: growFixture.cwd,
+      packageDir: growFixture.packageDir,
+    });
+    await expect(
+      inspectRegularFileAndHash({
+        workspace: growWorkspace,
+        relativePath: "grow.txt",
+        remainingBytes: MAX_CHECKPOINT_BYTES,
+        io: {
+          open: async (filePath, flags, mode) => {
+            const handle = await open(filePath, flags, mode);
+            await writeFile(growFile, "much-longer-concurrent-write\n", "utf8");
+            return handle;
+          },
+        },
+      }),
+    ).rejects.toThrow(/changed|grew|size/i);
+
+    const unreadableDirFixture = await _makeFixture();
+    const lockedSubdir = join(unreadableDirFixture.cwd, "locked");
+    await mkdir(lockedSubdir, { recursive: true });
+    await writeFile(join(lockedSubdir, "a.txt"), "secret\n", "utf8");
+    await chmod(lockedSubdir, 0o000);
+    chmodTargets.push({ targetPath: lockedSubdir, mode: 0o700 });
+
+    const lockedWorkspace = await createWorkspace({
+      cwd: unreadableDirFixture.cwd,
+      packageDir: unreadableDirFixture.packageDir,
+    });
+    await expect(capture(lockedWorkspace)).rejects.toThrow();
+  });
+});
+
+describe("exact file-count and byte-size bounds on capture and rescan", () => {
+  it("enforces exact 100 MiB (104_857_600 bytes) and +1 byte overflow on capture and rescan", async () => {
+    expect(MAX_CHECKPOINT_BYTES).toBe(104_857_600);
+    const fixture = await _makeFixture();
+    const halfLimit = MAX_CHECKPOINT_BYTES / 2;
+    const firstFile = join(fixture.cwd, "part-a.bin");
+    const secondFile = join(fixture.cwd, "part-b.bin");
+    await writeFile(firstFile, "");
+    await writeFile(secondFile, "");
+    await truncate(firstFile, halfLimit);
+    await truncate(secondFile, halfLimit);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+    expect(await checkpoint.observe()).toBe("unchanged");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+
+    const overflowFile = join(fixture.cwd, "one-byte.bin");
+    await writeFile(overflowFile, Buffer.from([0x41]));
+
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.delta()).toBe("unknown");
+    await expect(capture(workspace)).rejects.toThrow(/size|byte|limit|bound/i);
+
+    await unlink(overflowFile);
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.observe()).toBe("unchanged");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+  }, 30_000);
+
+  it("enforces exact 10_000 files and 10_001 overflow on capture and rescan", async () => {
+    expect(MAX_CHECKPOINT_FILES).toBe(10_000);
+    const fixture = await _makeFixture();
+    await populateManyEmptyFiles(fixture.cwd, MAX_CHECKPOINT_FILES);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+    expect(await checkpoint.observe()).toBe("unchanged");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+
+    const extraFile = join(fixture.cwd, "file-10001.txt");
+    await writeFile(extraFile, "", "utf8");
+
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.delta()).toBe("unknown");
+    await expect(capture(workspace)).rejects.toThrow(/file|limit|bound/i);
+
+    await unlink(extraFile);
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.observe()).toBe("unchanged");
+    expect(await checkpoint.delta()).toEqual({
+      added: 0,
+      changed: 0,
+      deleted: 0,
+    });
+  }, 60_000);
+});
