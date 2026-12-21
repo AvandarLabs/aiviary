@@ -10,6 +10,8 @@ import {
   containsRiskyWord,
   createUnresolvedAction,
   isDynamicWord,
+  isRiskyCommandName,
+  isWrapperCommandName,
   unwrapCommandPrefixes,
 } from "./shellWrapperRules.ts";
 import type { CommandContext } from "./shellWrapperRules.ts";
@@ -26,19 +28,42 @@ export type ParsedRedirect = {
 
 const _SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const _OUTPUT_REDIRECT_OPS = new Set([">", ">|", ">>", "&>", "&>>", "<>"]);
-const _XARGS_VALUE_FLAGS = new Set([
-  "-I",
-  "-L",
-  "-n",
-  "-P",
-  "-s",
-  "-E",
-  "-d",
-  "-a",
-  "-R",
-  "-S",
-  "-J",
+const _XARGS_SHORT_BOOL = new Set(["0", "p", "r", "t", "x", "o"]);
+const _XARGS_SHORT_OPTIONAL = new Set(["i", "e", "l"]);
+const _XARGS_SHORT_VALUE = new Set([
+  "I",
+  "L",
+  "n",
+  "P",
+  "s",
+  "E",
+  "d",
+  "a",
+  "R",
+  "S",
+  "J",
 ]);
+const _XARGS_LONG_BOOL = new Set([
+  "--null",
+  "--interactive",
+  "--no-run-if-empty",
+  "--verbose",
+  "--exit",
+  "--open-tty",
+  "--show-limits",
+  "--help",
+  "--version",
+]);
+const _XARGS_LONG_VALUE = new Set([
+  "--arg-file",
+  "--delimiter",
+  "--max-args",
+  "--max-chars",
+  "--max-procs",
+  "--process-slot-var",
+]);
+const _XARGS_LONG_OPTIONAL = new Set(["--replace", "--eof", "--max-lines"]);
+const _FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
 /** Converts a `ShellWord` to `ShellSourceOperand`. */
 function _toSourceOperand(word: Readonly<ShellWord>): ShellSourceOperand {
@@ -463,7 +488,7 @@ function _splitFindArgs(args: readonly ShellWord[]): {
   let index = 0;
   while (index < args.length) {
     const val = args[index]?.value ?? "";
-    if (["-H", "-L", "-P", "-O", "-D"].includes(val)) {
+    if (["-H", "-L", "-P", "-D"].includes(val) || /^-O\d*$/.test(val)) {
       index += val === "-D" ? 2 : 1;
       continue;
     }
@@ -491,19 +516,65 @@ const _DEFAULT_FIND_ROOT: ShellWord = {
   embeddedCommands: [],
 };
 
-/** Handles `find ... -delete` and `find ... -exec <risky>`. */
+/** Checks whether a subcommand passed to `xargs` or `find -exec` is risky. */
+function _isRiskySubcommand(
+  subWords: readonly ShellWord[],
+  ctx: Readonly<CommandContext>,
+  checkFindPlaceholder: boolean,
+): boolean {
+  const first = subWords[0];
+  if (first === undefined) {
+    return false;
+  }
+  if (
+    isDynamicWord(first) ||
+    (checkFindPlaceholder && first.value.includes("{}"))
+  ) {
+    return true;
+  }
+  const startsWithWrapper = isWrapperCommandName(first);
+  const unwrapped = unwrapCommandPrefixes(subWords, ctx, (targets, nextCtx) => {
+    return _extractWriteTargets("sudo -e", targets, nextCtx);
+  });
+  if (unwrapped.extra.length > 0) {
+    return true;
+  }
+  const head = unwrapped.words[0];
+  if (head === undefined) {
+    return startsWithWrapper;
+  }
+  return (
+    isDynamicWord(head) ||
+    (checkFindPlaceholder && head.value.includes("{}")) ||
+    isRiskyCommandName(head)
+  );
+}
+
+/** Extracts the command tokens following `find -exec`/`-execdir`/`-ok`. */
+function _sliceFindExecTokens(
+  exprArgs: readonly ShellWord[],
+  startIndex: number,
+): ShellWord[] {
+  const endIdx = exprArgs.findIndex((token, idx) => {
+    return idx >= startIndex && (token.value === ";" || token.value === "+");
+  });
+  return endIdx === -1
+    ? exprArgs.slice(startIndex)
+    : exprArgs.slice(startIndex, endIdx);
+}
+
+/** Handles `find ... -delete` and `find ... -exec/-ok <risky>`. */
 function _extractFindActions(
   args: readonly ShellWord[],
   ctx: Readonly<CommandContext>,
 ): ShellAction[] {
   const { roots, exprArgs } = _splitFindArgs(args);
   const hasRiskyExec = exprArgs.some((word, idx) => {
-    const cmd = exprArgs[idx + 1];
-    return (
-      (word.value === "-exec" || word.value === "-execdir") &&
-      cmd !== undefined &&
-      (isDynamicWord(cmd) || containsRiskyWord([cmd]))
-    );
+    if (!_FIND_EXEC_FLAGS.has(word.value)) {
+      return false;
+    }
+    const subWords = _sliceFindExecTokens(exprArgs, idx + 1);
+    return _isRiskySubcommand(subWords, ctx, true);
   });
   if (hasRiskyExec) {
     return [
@@ -555,7 +626,66 @@ function _extractEvalCommand(
   );
 }
 
-/** Handles `sh`/`bash`/`zsh`/`dash -c` and `eval` nested shell scripts. */
+/** Parses one short option cluster (`-flags` or `+flags`) for `sh`/`bash`. */
+function _parseShellShortFlags(flagToken: string): {
+  setsCommand: boolean;
+  consumedArgs: number;
+} {
+  const isMinus = flagToken.startsWith("-");
+  const chars = flagToken.slice(1);
+  let setsCommand = false;
+  let consumedArgs = 0;
+  [...chars].forEach((ch) => {
+    if (isMinus && ch === "c") {
+      setsCommand = true;
+    }
+    if (ch === "o" || ch === "O") {
+      consumedArgs += 1;
+    }
+  });
+  return { setsCommand, consumedArgs };
+}
+
+/** Scans leading options of `sh`/`bash`/`zsh`/`dash`/`ksh` before operands. */
+function _scanShellOptions(args: readonly ShellWord[]): {
+  operandIndex: number;
+  hasCommandFlag: boolean;
+  hasDynamicOption: boolean;
+} {
+  let index = 0;
+  let hasCommandFlag = false;
+  let hasDynamicOption = false;
+  while (index < args.length) {
+    const word = args[index];
+    const val = word?.value ?? "";
+    if (word === undefined || val === "--" || val === "-") {
+      index += val === "--" || val === "-" ? 1 : 0;
+      break;
+    }
+    if (!val.startsWith("-") && !val.startsWith("+")) {
+      break;
+    }
+    if (isDynamicWord(word)) {
+      hasDynamicOption = true;
+      index += 1;
+      continue;
+    }
+    if (val === "--rcfile" || val === "--init-file") {
+      index += 2;
+      continue;
+    }
+    if (val.startsWith("--")) {
+      index += 1;
+      continue;
+    }
+    const parsed = _parseShellShortFlags(val);
+    hasCommandFlag = hasCommandFlag || parsed.setsCommand;
+    index += 1 + parsed.consumedArgs;
+  }
+  return { operandIndex: index, hasCommandFlag, hasDynamicOption };
+}
+
+/** Handles `sh`/`bash`/`zsh`/`dash`/`ksh -c` and `eval` nested shell scripts. */
 function _extractNestedShellCommand(
   name: string,
   args: readonly ShellWord[],
@@ -564,44 +694,135 @@ function _extractNestedShellCommand(
   if (name === "eval") {
     return _extractEvalCommand(args, ctx);
   }
+  const scanned = _scanShellOptions(args);
+  if (scanned.hasDynamicOption) {
+    return [
+      createUnresolvedAction(name, `Blocked ${name} with unresolved option.`),
+    ];
+  }
+  if (!scanned.hasCommandFlag) {
+    return [];
+  }
+  const script = args[scanned.operandIndex];
+  return script === undefined || isDynamicWord(script)
+    ? [
+        createUnresolvedAction(
+          `${name} -c`,
+          `Blocked ${name} -c with unresolved script.`,
+        ),
+      ]
+    : ctx.parseNested(script.value, ctx);
+}
+
+/** Parses one long `--...` `xargs` option token. */
+function _stepXargsLongOption(
+  val: string,
+  nextWord: Readonly<ShellWord> | undefined,
+  index: number,
+): { handled: boolean; nextIndex: number } {
+  const eqIdx = val.indexOf("=");
+  const flagName = eqIdx === -1 ? val : val.slice(0, eqIdx);
+  if (_XARGS_LONG_BOOL.has(flagName)) {
+    return { handled: true, nextIndex: index + 1 };
+  }
+  if (_XARGS_LONG_VALUE.has(flagName)) {
+    return { handled: true, nextIndex: index + (eqIdx === -1 ? 2 : 1) };
+  }
+  if (_XARGS_LONG_OPTIONAL.has(flagName)) {
+    if (eqIdx !== -1) {
+      return { handled: true, nextIndex: index + 1 };
+    }
+    const nextIsOptionalValue =
+      nextWord !== undefined &&
+      !nextWord.value.startsWith("-") &&
+      !isDynamicWord(nextWord) &&
+      !isRiskyCommandName(nextWord) &&
+      !isWrapperCommandName(nextWord);
+    return { handled: true, nextIndex: index + (nextIsOptionalValue ? 2 : 1) };
+  }
+  return { handled: false, nextIndex: index };
+}
+
+/** Parses one short or long `xargs` option token. */
+function _stepXargsOption(
+  word: Readonly<ShellWord>,
+  nextWord: Readonly<ShellWord> | undefined,
+  index: number,
+): { handled: boolean; nextIndex: number } {
+  if (word.value.startsWith("--")) {
+    return _stepXargsLongOption(word.value, nextWord, index);
+  }
+  const chars = word.value.slice(1);
+  let charIdx = 0;
+  while (charIdx < chars.length) {
+    const ch = chars[charIdx] ?? "";
+    if (_XARGS_SHORT_BOOL.has(ch)) {
+      charIdx += 1;
+      continue;
+    }
+    if (_XARGS_SHORT_OPTIONAL.has(ch)) {
+      return { handled: true, nextIndex: index + 1 };
+    }
+    if (_XARGS_SHORT_VALUE.has(ch)) {
+      const hasAttached = charIdx + 1 < chars.length;
+      return { handled: true, nextIndex: index + (hasAttached ? 1 : 2) };
+    }
+    return { handled: false, nextIndex: index };
+  }
+  return { handled: true, nextIndex: index + 1 };
+}
+
+/** Scans `xargs` leading options and returns subcommand start or an error. */
+function _scanXargsOptions(
+  args: readonly ShellWord[],
+): { ok: true; subIndex: number } | { ok: false; action?: ShellAction } {
   let index = 0;
   while (index < args.length) {
-    const val = args[index]?.value ?? "";
-    if (val === "--" || !val.startsWith("-")) {
-      return [];
+    const word = args[index];
+    const val = word?.value ?? "";
+    if (word === undefined || val === "--") {
+      return { ok: true, subIndex: index + (val === "--" ? 1 : 0) };
     }
-    if (val === "-c" || (!val.startsWith("--") && val.slice(1).includes("c"))) {
-      const script = args[index + 1];
-      return script === undefined || isDynamicWord(script)
-        ? [
-            createUnresolvedAction(
-              `${name} -c`,
-              `Blocked ${name} -c with unresolved script.`,
+    if (!val.startsWith("-") || val === "-") {
+      return { ok: true, subIndex: index };
+    }
+    if (isDynamicWord(word)) {
+      return {
+        ok: false,
+        action: createUnresolvedAction(
+          "xargs",
+          "Blocked xargs with unresolved option.",
+        ),
+      };
+    }
+    const step = _stepXargsOption(word, args[index + 1], index);
+    if (!step.handled) {
+      const restAfter = args.slice(index + 1);
+      return containsRiskyWord(restAfter) || restAfter.some(isDynamicWord)
+        ? {
+            ok: false,
+            action: createUnresolvedAction(
+              "xargs",
+              "Blocked xargs with unrecognized option before risky command.",
             ),
-          ]
-        : ctx.parseNested(script.value, ctx);
+          }
+        : { ok: false };
     }
-    index += 1;
+    index = step.nextIndex;
   }
-  return [];
+  return { ok: true, subIndex: index };
 }
 
 /** Handles `xargs` invoking a recognized risky command with piped targets. */
-function _extractXargsActions(args: readonly ShellWord[]): ShellAction[] {
-  let index = 0;
-  while (index < args.length) {
-    const val = args[index]?.value ?? "";
-    if (val === "--") {
-      index += 1;
-      break;
-    }
-    if (!val.startsWith("-")) {
-      break;
-    }
-    index += _XARGS_VALUE_FLAGS.has(val) ? 2 : 1;
+function _extractXargsActions(
+  args: readonly ShellWord[],
+  ctx: Readonly<CommandContext>,
+): ShellAction[] {
+  const scanned = _scanXargsOptions(args);
+  if (!scanned.ok) {
+    return scanned.action !== undefined ? [scanned.action] : [];
   }
-  const cmd = args[index];
-  if (cmd !== undefined && (isDynamicWord(cmd) || containsRiskyWord([cmd]))) {
+  if (_isRiskySubcommand(args.slice(scanned.subIndex), ctx, false)) {
     return [
       createUnresolvedAction(
         "xargs",
@@ -634,7 +855,7 @@ function _dispatchCommand(
     return _extractFindActions(rest, ctx);
   }
   if (name === "xargs") {
-    return _extractXargsActions(rest);
+    return _extractXargsActions(rest, ctx);
   }
   if (name === "eval" || _SHELL_NAMES.has(name)) {
     return _extractNestedShellCommand(name, rest, ctx);

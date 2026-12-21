@@ -20,6 +20,11 @@ export function escapeForDisplay(rawText: string): string {
       }
       const isControl = code < 0x20 || (code >= 0x7f && code <= 0x9f);
       const isLineSep = code === 0x2028 || code === 0x2029;
+      const isZeroWidth =
+        code === 0x200b ||
+        code === 0x200c ||
+        code === 0x200d ||
+        code === 0xfeff;
       const isBidi =
         (code >= 0x202a && code <= 0x202e) ||
         (code >= 0x2066 && code <= 0x2069) ||
@@ -29,12 +34,19 @@ export function escapeForDisplay(rawText: string): string {
       if (isControl && code <= 0xff) {
         return `\\x${code.toString(16).padStart(2, "0")}`;
       }
-      if (isControl || isLineSep || isBidi) {
+      if (isControl || isLineSep || isZeroWidth || isBidi) {
         return `\\u${code.toString(16).padStart(4, "0")}`;
       }
       return character;
     })
     .join("");
+}
+
+/** Escapes leading and trailing ASCII spaces so boundary whitespace is visible. */
+function _escapeBoundarySpaces(text: string): string {
+  return text.replace(/^ +| +$/g, (match) => {
+    return "\\x20".repeat(match.length);
+  });
 }
 
 /** Formats escaped, bounded confirmation title and body, or fails if ambiguous. */
@@ -43,14 +55,16 @@ export function formatConfirmPrompt(
 ):
   | { ok: true; title: string; message: string }
   | { ok: false; reason: string } {
-  const escapedAction = escapeForDisplay(options.action.trim());
-  const escapedTarget = escapeForDisplay(options.target.trim());
-  if (escapedAction === "" || escapedTarget === "") {
+  if (options.action.trim() === "" || options.target.trim() === "") {
     return {
       ok: false,
       reason: "Blocked: action or target cannot be displayed unambiguously.",
     };
   }
+  const escapedAction = _escapeBoundarySpaces(
+    escapeForDisplay(options.action.trim()),
+  );
+  const escapedTarget = _escapeBoundarySpaces(escapeForDisplay(options.target));
   if (
     escapedAction.length > _MAX_DISPLAY_ACTION_CHARS ||
     escapedTarget.length > _MAX_DISPLAY_TARGET_CHARS

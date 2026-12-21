@@ -49,6 +49,38 @@ const _GIT_PUSH_VALUE_FLAGS = new Set([
   "--exec",
 ]);
 
+/** Applies one Git global value flag (`-C`, `--git-dir`, `--work-tree`, etc.). */
+function _applyGitGlobalValueFlag(
+  options: Readonly<{
+    flagName: string;
+    eqIdx: number;
+    word: ShellWord;
+    nextWord: ShellWord | undefined;
+    index: number;
+    ctx: CommandContext;
+  }>,
+): { handled: boolean; nextIndex: number; ctx: CommandContext } {
+  const { flagName, eqIdx, word, nextWord, index, ctx } = options;
+  const valueWord = eqIdx === -1 ? nextWord : word;
+  const valText = eqIdx === -1 ? valueWord?.value : word.value.slice(eqIdx + 1);
+  const nextCtx =
+    flagName === "-C"
+      ? applyChdirOption({
+          ctx,
+          valueWord,
+          valText,
+          preserveTilde: eqIdx === -1,
+        })
+      : flagName === "--git-dir" || flagName === "--work-tree"
+        ? { ...ctx, hasUnresolvedCwd: true }
+        : ctx;
+  return {
+    handled: true,
+    nextIndex: index + (eqIdx === -1 ? 2 : 1),
+    ctx: nextCtx,
+  };
+}
+
 /** Processes one Git global flag before the subcommand. */
 function _stepGitGlobalOption(
   options: Readonly<{
@@ -68,28 +100,14 @@ function _stepGitGlobalOption(
     return { handled: true, nextIndex: index + 1, ctx };
   }
   if (_GIT_GLOBAL_VALUE_FLAGS.has(flagName)) {
-    const valueWord = eqIdx === -1 ? nextWord : word;
-    const valText =
-      eqIdx === -1 ? valueWord?.value : word.value.slice(eqIdx + 1);
-    let nextCtx = ctx;
-    if (flagName === "-C" || flagName === "--work-tree") {
-      nextCtx = applyChdirOption({
-        ctx,
-        valueWord,
-        valText,
-        preserveTilde: eqIdx === -1,
-      });
-    } else if (
-      flagName === "--git-dir" &&
-      (valueWord === undefined || isDynamicWord(valueWord))
-    ) {
-      nextCtx = { ...ctx, hasUnresolvedCwd: true };
-    }
-    return {
-      handled: true,
-      nextIndex: index + (eqIdx === -1 ? 2 : 1),
-      ctx: nextCtx,
-    };
+    return _applyGitGlobalValueFlag({
+      flagName,
+      eqIdx,
+      word,
+      nextWord,
+      index,
+      ctx,
+    });
   }
   if (/^-[Cc].+/.test(word.value)) {
     const nextCtx = word.value.startsWith("-C")

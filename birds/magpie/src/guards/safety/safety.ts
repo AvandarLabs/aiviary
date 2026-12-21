@@ -62,6 +62,12 @@ async function _resolveActionBaseDir(
   if (resolved.protectedReason !== undefined) {
     return { ok: false, reason: resolved.protectedReason };
   }
+  if (resolved.target.exists && !resolved.target.isDirectory) {
+    return {
+      ok: false,
+      reason: "Working directory target is not a directory.",
+    };
+  }
   return {
     ok: true,
     baseDir: resolved.target.canonicalPath,
@@ -173,6 +179,61 @@ async function _classifyImplicitChildren(
   );
 }
 
+/** Determines whether a `cp` or `mv` destination operates in directory mode. */
+function _isTransferDirectoryMode(
+  action: Readonly<ShellAction>,
+  rawDest: string,
+  destTarget: Readonly<ResolvedTargetSnapshot>,
+): boolean {
+  if (action.noTargetDirectoryFlag === true) {
+    return false;
+  }
+  const isDotDir =
+    rawDest === "." ||
+    rawDest === ".." ||
+    rawDest.endsWith("/.") ||
+    rawDest.endsWith("/..");
+  return (
+    action.targetDirectoryFlag === true ||
+    (action.sources?.length ?? 0) > 1 ||
+    rawDest.endsWith("/") ||
+    isDotDir ||
+    (destTarget.exists && destTarget.isDirectory)
+  );
+}
+
+/** Classifies a directory-mode `cp` or `mv` destination and its children. */
+async function _classifyTransferDirDest(
+  options: Readonly<{
+    action: Readonly<ShellAction>;
+    rawDest: string;
+    baseDir: string;
+    expandTilde: boolean;
+    destTarget: Readonly<ResolvedTargetSnapshot>;
+    workspace: Readonly<Workspace>;
+  }>,
+): Promise<BashClassification> {
+  const destDirect = await classifyMutationTarget({
+    workspace: options.workspace,
+    rawPath: options.rawDest,
+    mode: "shell-literal",
+    baseDir: options.baseDir,
+    expandLeadingTilde: options.expandTilde,
+    destructive: false,
+  });
+  if (
+    destDirect.decision === "refuse" &&
+    destDirect.reason !== "Refused direct mutation of the workspace root."
+  ) {
+    return { decision: "refuse", reason: destDirect.reason };
+  }
+  return _classifyImplicitChildren({
+    action: options.action,
+    destTarget: options.destTarget,
+    workspace: options.workspace,
+  });
+}
+
 /** Resolves implicit child paths for `cp` or `mv` targeting a directory. */
 async function _classifyTransferDestAction(
   options: Readonly<{
@@ -197,13 +258,7 @@ async function _classifyTransferDestAction(
   if (destResolved.protectedReason !== undefined) {
     return { decision: "refuse", reason: destResolved.protectedReason };
   }
-  const isDirectoryMode =
-    action.noTargetDirectoryFlag !== true &&
-    (action.targetDirectoryFlag === true ||
-      (action.sources?.length ?? 0) > 1 ||
-      rawDest.endsWith("/") ||
-      (destResolved.target.exists && destResolved.target.isDirectory));
-  if (!isDirectoryMode) {
+  if (!_isTransferDirectoryMode(action, rawDest, destResolved.target)) {
     return _classifySingleTargetAction({
       action,
       rawPath: rawDest,
@@ -213,22 +268,11 @@ async function _classifyTransferDestAction(
       forceExternalConfirm: false,
     });
   }
-  const destDirect = await classifyMutationTarget({
-    workspace,
-    rawPath: rawDest,
-    mode: "shell-literal",
-    baseDir,
-    expandLeadingTilde: expandTilde,
-    destructive: false,
-  });
-  if (
-    destDirect.decision === "refuse" &&
-    destDirect.reason !== "Refused direct mutation of the workspace root."
-  ) {
-    return { decision: "refuse", reason: destDirect.reason };
-  }
-  return _classifyImplicitChildren({
+  return _classifyTransferDirDest({
     action,
+    rawDest,
+    baseDir,
+    expandTilde,
     destTarget: destResolved.target,
     workspace,
   });

@@ -5,6 +5,7 @@ import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { createWorkspace } from "./paths.ts";
 import { authorize } from "./safety.ts";
+import { formatConfirmPrompt } from "./safetyConfirmHelpers.ts";
 import {
   createBashEvent,
   createEditEvent,
@@ -1499,5 +1500,476 @@ describe("authorize bash safety, compound consent, and UI contracts", () => {
       packageDir: fixture.packageDir,
     });
     expect(brokenWs.git.status).toBe("error");
+  });
+
+  it("allows routine mkdir && cd && touch and handles non-existent base dirs without crashing", async () => {
+    const fixture = await _makeFixture();
+    await writeFile(join(fixture.cwd, ".env"), "S=1\n", "utf8");
+    await writeFile(join(fixture.cwd, "ok.txt"), "ok\n", "utf8");
+    await symlink(
+      join(fixture.cwd, ".env"),
+      join(fixture.cwd, "innocent-link"),
+    );
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const routineAllowed = [
+      "mkdir newdir && cd newdir && touch newfile.txt",
+      "env -C newdir touch f.txt",
+      "cp ok.txt newdir/",
+      "mkdir newdir && cd newdir && echo hi | tee out.txt",
+    ];
+    await _runSequentially(routineAllowed, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected allow for ${command}`).toBe(false);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const outsideNew = join(fixture.outsideDir, "new");
+    const outsideCd = await authorize({
+      workspace,
+      event: createBashEvent(
+        `mkdir -p '${outsideNew}' && cd '${outsideNew}' && touch f.txt`,
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(outsideCd.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(2);
+
+    confirm.mockClear();
+    const envOutside = await authorize({
+      workspace,
+      event: createBashEvent(`env -C '${outsideNew}' touch f.txt`),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(envOutside.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    confirm.mockClear();
+    const refusedViaNewDir = [
+      "mkdir newdir && cd newdir && touch ../innocent-link",
+      "mkdir newdir && cd newdir && cp ../.env .",
+    ];
+    await _runSequentially(refusedViaNewDir, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("refuses mutations after conditional or control-flow cd branches", async () => {
+    const fixture = await _makeFixture();
+    await initTestGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const conditionalCdBypassCommands = [
+      `cd '${fixture.birdHome}' && echo ok || cd '${fixture.cwd}' && touch pwned.txt`,
+      `cd .git && if false; then cd '${fixture.cwd}' && true; fi && touch config`,
+      `cd '${fixture.birdHome}' && while false; do cd '${fixture.cwd}' && true; done && touch pwned.txt`,
+      `cd '${fixture.birdHome}' && for x in ; do cd '${fixture.cwd}' && true; done && touch pwned.txt`,
+      `cd '${fixture.birdHome}' && case a in a) touch pwned.txt ;; esac`,
+      `cd '${fixture.birdHome}' && true; false && cd '${fixture.cwd}' && true; touch pwned.txt`,
+      `cd '${fixture.birdHome}' && echo ok | cd '${fixture.cwd}' && touch pwned.txt`,
+    ];
+    await _runSequentially(conditionalCdBypassCommands, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const benignControlFlow = await authorize({
+      workspace,
+      event: createBashEvent("if true; then echo hi; fi && touch ok.txt"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(benignControlFlow.block).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("extracts nested command substitutions inside parameter and arithmetic expansions", async () => {
+    const fixture = await _makeFixture();
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const nestedSubCommands = [
+      "echo $((0 + $(rm -rf /)))",
+      "echo $(( (1 + (2)) + $(rm -rf /) ))",
+      'echo "${X:-$(rm -rf /)}"',
+      'echo "${X:-$(printf x > .env)}"',
+      'echo "${X:-`rm -rf /`}"',
+      `echo "\${X:-'$(rm -rf /)'}"`,
+      'echo "${X:-${Y:-$(rm -rf /)}}"',
+    ];
+    await _runSequentially(nestedSubCommands, async (command) => {
+      expect(
+        parseShellActions(command).length,
+        `expected extracted action for ${command}`,
+      ).toBeGreaterThan(0);
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const benignExpansions = await authorize({
+      workspace,
+      event: createBashEvent(
+        'echo $((1 + (2 * 3))) && echo "${HOME:-default}"',
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(benignExpansions.block).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("blocks option-parsing bypasses in env, sudo, git, bash/sh, xargs, and find", async () => {
+    const fixture = await _makeFixture();
+    await initTestGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedOptionBypasses = [
+      'env -S"rm -rf /"',
+      'env -iS "rm -rf /"',
+      'env -iS"rm -rf /"',
+      'env -S "rm -rf" /',
+      "env -S 'rm\\s-rf\\s/'",
+      "sudo FOO=1 -u root rm -rf /",
+      "sudo -ne .env",
+      `git --git-dir='${join(fixture.birdHome, ".git")}' reset --hard`,
+      `git --git-dir '${join(fixture.birdHome, ".git")}' push --force origin main`,
+      `git -C '${fixture.birdHome}' --work-tree '${fixture.cwd}' reset --hard`,
+      "bash -o errexit -c 'rm -rf /'",
+      "bash -c -- 'rm -rf /'",
+      "bash -co errexit 'rm -rf /'",
+      "bash +e -c 'rm -rf /'",
+      "bash -O extglob -c 'rm -rf /'",
+      "ls | xargs sudo rm -rf",
+      "ls | xargs env -i rm -rf",
+      "ls | xargs --max-args 1 rm",
+      "ls | xargs --max-procs 4 rm",
+      "ls | xargs --replace {} rm {}",
+      "ls | xargs --replace rm {}",
+      "ls | xargs --eof END rm",
+      "ls | xargs --delimiter '\\n' rm",
+      "ls | xargs --arg-file list.txt rm",
+      "ls | xargs -0n 1 rm",
+      "find . -exec sudo rm -rf {} \\;",
+      "find . -exec env -i rm -rf {} +",
+      "find . -ok sudo rm {} \\;",
+    ];
+    await _runSequentially(refusedOptionBypasses, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const sudoCombinedChdir = await authorize({
+      workspace,
+      event: createBashEvent(`sudo -nD '${fixture.outsideDir}' touch f.txt`),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(sudoCombinedChdir.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    confirm.mockClear();
+    const benignOptionCommands = [
+      `git --git-dir='${join(fixture.birdHome, ".git")}' status`,
+      "ls | xargs --max-args 1 grep rm",
+      "find . -exec grep rm {} +",
+    ];
+    await _runSequentially(benignOptionCommands, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected allow for ${command}`).toBe(false);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("decodes ANSI-C escape sequences accurately and refuses escaped protected targets", async () => {
+    const fixture = await _makeFixture();
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedAnsiC = [
+      "printf x > $'\\x2eenv'",
+      "touch $'\\056env'",
+      "$'\\x72m' -rf /",
+      "$'\\u0072m' -rf /",
+      "touch $'\\U0000002eenv'",
+      "printf x > $'.env\\0.txt'",
+    ];
+    await _runSequentially(refusedAnsiC, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const benignAnsiC = await authorize({
+      workspace,
+      event: createBashEvent("touch $'safe-file.txt'"),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(benignAnsiC.block).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("refuses new nested files inside external bare Git repositories", async () => {
+    const fixture = await _makeFixture();
+    const bareRepo = join(fixture.outsideDir, "bare-nested");
+    await mkdir(bareRepo, { recursive: true });
+    await runTestGit(bareRepo, ["init", "--bare"]);
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const nestedWrite = await authorize({
+      workspace,
+      event: createWriteEvent(join(bareRepo, "newsub", "file.txt")),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(nestedWrite.block).toBe(true);
+
+    const deepWrite = await authorize({
+      workspace,
+      event: createWriteEvent(join(bareRepo, "newsub", "deep", "file.txt")),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(deepWrite.block).toBe(true);
+
+    const shellNested = await authorize({
+      workspace,
+      event: createBashEvent(
+        `mkdir -p '${join(bareRepo, "newsub")}' && cd '${join(bareRepo, "newsub")}' && touch file.txt`,
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(shellNested.block).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("preserves and escapes leading and trailing whitespace in confirmation targets", async () => {
+    const fixture = await _makeFixture();
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const plainTarget = join(fixture.outsideDir, "tricky.txt");
+    const newlineTarget = `${plainTarget}\n`;
+    const tabTarget = `${plainTarget}\t`;
+    const spaceTarget = `${plainTarget} `;
+
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    await _runSequentially(
+      [plainTarget, newlineTarget, tabTarget, spaceTarget],
+      async (targetPath) => {
+        const decision = await authorize({
+          workspace,
+          event: createWriteEvent(targetPath),
+          ctx,
+          remainingMs: () => {
+            return 60_000;
+          },
+          isCurrent: () => {
+            return true;
+          },
+        });
+        expect(decision.block).toBe(false);
+      },
+    );
+
+    const shownPlain = String(confirm.mock.calls[0]?.[1] ?? "");
+    const shownNewline = String(confirm.mock.calls[1]?.[1] ?? "");
+    const shownTab = String(confirm.mock.calls[2]?.[1] ?? "");
+    const shownSpace = String(confirm.mock.calls[3]?.[1] ?? "");
+    expect(shownNewline).not.toBe(shownPlain);
+    expect(shownNewline).toContain("tricky.txt\\n");
+    expect(shownTab).not.toBe(shownPlain);
+    expect(shownTab).toContain("tricky.txt\\t");
+    expect(shownSpace).not.toBe(shownPlain);
+    expect(shownSpace).toContain("tricky.txt\\x20");
+
+    const whitespaceOnly = formatConfirmPrompt({
+      action: "write outside workspace",
+      target: "  \n\t  ",
+    });
+    expect(whitespaceOnly.ok).toBe(false);
   });
 });

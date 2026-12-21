@@ -1131,16 +1131,18 @@ workspace enumeration.
   `<home>/launch-<16 lowercase hex>/package` (allowing only verified macOS
   root-owned `/var`, `/tmp`, and `/etc` aliases), derives bird home alongside
   sibling `home` (`childHome`) and `tmp` (`tmpDir`) without reading `HOME`,
-  probes filesystem case sensitivity through read-only inode checks, and runs
-  bounded read-only Git discovery (`git --no-optional-locks rev-parse`) to
-  record repository and linked worktree admin/common roots while distinguishing
+  probes filesystem case sensitivity through read-only same-mount inode checks,
+  and runs bounded read-only Git discovery (`git --no-optional-locks rev-parse`
+  with `LC_ALL=C`, `LANG=C`, and `GIT_CONFIG_GLOBAL=/dev/null`) to record
+  repository and linked worktree admin/common roots while distinguishing
   confirmed non-repositories from malformed Git state.
 - **Component-aware resolution and aliases:** `resolveWorkspacePath()` mirrors
   pinned pi file normalization (`@`, Unicode spaces, `~` against `childHome`,
   and `file://` URLs) for `write`/`edit` (and optional `pi-read` variants)
   while preserving literal shell semantics separately for `bash`. Both lexical
-  components and live resolved components (including intermediate symlink hops
-  and the nearest existing ancestor of new files) are checked while respecting
+  components and live resolved components (including intermediate symlink hops,
+  non-existent intermediate `cd`/`env -C` base directories, and the nearest
+  existing directory ancestor of new files) are checked while respecting
   filesystem case and component boundaries. Dangling symlinks, symlink loops,
   hard-linked regular files (`nlink > 1`), malformed `file://` URLs, and
   special filesystem entries are refused as unsafe or ambiguous resolution.
@@ -1151,27 +1153,32 @@ workspace enumeration.
   - **Refuse:** Direct mutation of the filesystem root, the workspace root
     itself, Magpie home (including private launch `home`/`tmp`), Git metadata
     (including `.git`, linked worktree admin/common dirs, and external bare/Git
-    directories), sensitive components (`.ssh`, `.gnupg`, `.aws`, `.env`, and
-    `.env.*`), destructive operations on their ancestors (including directories
-    containing protected descendants), and recognized risky shell operations
-    whose target, flags, or changed working-directory context are unresolved.
-    Refusal wins across an entire compound command before any dialog appears.
+    directories checked through the nearest existing directory ancestor),
+    sensitive components (`.ssh`, `.gnupg`, `.aws`, `.env`, and `.env.*`),
+    destructive operations on their ancestors (including directories containing
+    protected descendants), and recognized risky shell operations whose target,
+    flags, or changed working-directory context are unresolved. Refusal wins
+    across an entire compound command before any dialog appears.
   - **Confirm:** Outside-workspace mutations (lexically or canonically),
     recursive deletes, `git reset --hard`, forced `git clean`, and force pushes
     (including `-f`, `--force`, `--force-with-lease`, `--force-if-includes`,
     and `+` refspecs).
   - **Allow:** Other ordinary calls inside the workspace, including routine
-    file rewrites, unread edits, non-protected dotfile siblings (`.gitignore`,
-    `.github`, `.envrc`), fd duplications, `/dev/null` sinks, and inert quoted
-    data.
+    file rewrites, unread edits, `mkdir && cd && touch` chains, non-protected
+    dotfile siblings (`.gitignore`, `.github`, `.envrc`), fd duplications,
+    `/dev/null` sinks, and inert quoted data.
 - **Shell inspection (`parseShellActions`):** Tokenizes quotes, escapes,
-  heredocs, substitutions, pipelines, lists, newlines, subshells, `env`/`sudo`
-  and wrapper options, Git global options (including `-C` and `--work-tree`),
-  combined/long flags, and `--`, extracting ordered actions for deletes (`rm`,
-  `rmdir`, `unlink`, `find -delete`), both sides of `mv`, `cp` destinations
-  including implicit directory children, `tee`, `touch`, `mkdir`, output
-  redirects, and guarded Git subcommands while blocking unresolved expansions,
-  piped `xargs` deletions, or ambiguous directory-context shifts.
+  ANSI-C `$'...'` sequences, heredocs, command substitutions (including nested
+  substitutions inside `${...}` and balanced `$((...))`), pipelines, lists,
+  newlines, subshells, control-flow constructs (tainting conditional, piped,
+  or branched `cd` contexts), `env`/`sudo`/`bash`/`sh`/`xargs`/`find` options
+  and wrapper prefixes, Git global options (including `-C`, `--git-dir`, and
+  `--work-tree`), combined/long flags, and `--`, extracting ordered actions for
+  deletes (`rm`, `rmdir`, `unlink`, `find -delete`), both sides of `mv`, `cp`
+  destinations including implicit directory children, `tee`, `touch`, `mkdir`,
+  output redirects, and guarded Git subcommands while blocking unresolved
+  expansions, piped `xargs` or `find -exec`/`-ok` risky invocations, or
+  ambiguous directory-context shifts.
 
 ### Per-Operation Consent, Display, and Revalidation
 
@@ -1184,11 +1191,12 @@ workspace enumeration.
   sessions, or exhausted budgets block with a short explicit reason. Consent is
   never cached or inferred from launch flags.
 - **Escaped bounded display and post-wait revalidation:** Action labels and
-  targets escape control, ANSI, and Unicode bidi characters and deny display
-  that exceeds unambiguous bounds. After confirmation returns `true`,
-  `authorize()` rechecks session currency, cancellation, remaining time, and
-  live target classification and identity (blocking if any target was swapped
-  or drifted while waiting).
+  targets preserve target characters verbatim before escaping control, ANSI,
+  Unicode bidi/zero-width, and boundary space characters, and deny empty or
+  oversized display that exceeds unambiguous bounds. After confirmation returns
+  `true`, `authorize()` rechecks session currency, cancellation, remaining
+  time, and live target classification and identity (blocking if any target was
+  swapped or drifted while waiting).
 
 ### Recognizable Accidents and Boundary Limits
 

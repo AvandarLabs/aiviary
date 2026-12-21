@@ -214,6 +214,7 @@ type WalkState = {
   protectedReason: string | undefined;
   sawSymlink: boolean;
   symlinkHops: number;
+  missingTail: string[];
 };
 
 type WalkContext = {
@@ -346,6 +347,9 @@ function _buildExistingResult(
       isSymlink: options.isSymlink,
       isCaseInsensitive: options.isCaseInsensitive,
       identity: options.identity,
+      ancestorPath: options.isDirectory
+        ? options.canonicalPath
+        : dirname(options.canonicalPath),
       ancestorIdentity: options.identity,
       isWithinWorkspace: isPathWithin({
         parent: options.ctx.workspace.cwd,
@@ -392,6 +396,7 @@ function _finalizeMissingTail(
       isSymlink: state.sawSymlink,
       isCaseInsensitive: state.currentCaseInsensitive,
       identity: undefined,
+      ancestorPath: state.currentCanonical,
       ancestorIdentity: state.currentIdentity,
       isWithinWorkspace: isPathWithin({
         parent: ctx.workspace.cwd,
@@ -463,6 +468,7 @@ async function _handleSymlinkStep(
       protectedReason,
       sawSymlink: true,
       symlinkHops: state.symlinkHops + 1,
+      missingTail: [],
     },
   };
 }
@@ -587,12 +593,8 @@ async function _inspectWalkEntry(
   } catch (error: unknown) {
     if (getErrnoCode(error) === "ENOENT") {
       return {
-        done: true,
-        result: _finalizeMissingTail({
-          state,
-          remaining: [segment, ...remainingAfter],
-          ctx,
-        }),
+        done: false,
+        state: { ...state, missingTail: [segment] },
       };
     }
     return {
@@ -632,6 +634,60 @@ async function _inspectWalkEntry(
   };
 }
 
+/** Advances one segment while walking inside a non-existent path tail. */
+function _stepMissingSegment(
+  state: Readonly<WalkState>,
+  segment: string,
+): StepOutcome {
+  if (segment === ".") {
+    return {
+      done: false,
+      state: { ...state, missingTail: [...state.missingTail] },
+    };
+  }
+  if (segment === "..") {
+    return {
+      done: false,
+      state: { ...state, missingTail: state.missingTail.slice(0, -1) },
+    };
+  }
+  const segProtected = isProtectedComponent(
+    segment,
+    state.currentCaseInsensitive,
+  )
+    ? `Target touches protected component ${segment}.`
+    : undefined;
+  return {
+    done: false,
+    state: {
+      ...state,
+      protectedReason: state.protectedReason ?? segProtected,
+      missingTail: [...state.missingTail, segment],
+    },
+  };
+}
+
+/** Moves the walk state up one existing directory on `..`. */
+async function _stepParentDirectory(
+  state: Readonly<WalkState>,
+): Promise<StepOutcome> {
+  const parent = dirname(state.currentCanonical);
+  const parentStats = await lstat(parent, { bigint: true });
+  const parentCaseInsensitive =
+    parentStats.dev === state.currentIdentity.dev
+      ? state.currentCaseInsensitive
+      : await detectCaseInsensitive(parent);
+  return {
+    done: false,
+    state: {
+      ...state,
+      currentCanonical: parent,
+      currentIdentity: { dev: parentStats.dev, ino: parentStats.ino },
+      currentCaseInsensitive: parentCaseInsensitive,
+    },
+  };
+}
+
 /** Advances the filesystem walker by one path segment. */
 async function _stepWalkSegment(
   options: Readonly<{
@@ -642,20 +698,14 @@ async function _stepWalkSegment(
   }>,
 ): Promise<StepOutcome> {
   const { state, segment, remainingAfter, ctx } = options;
+  if (state.missingTail.length > 0) {
+    return _stepMissingSegment(state, segment);
+  }
   if (segment === ".") {
     return { done: false, state: { ...state } };
   }
   if (segment === "..") {
-    const parent = dirname(state.currentCanonical);
-    const parentStats = await lstat(parent, { bigint: true });
-    return {
-      done: false,
-      state: {
-        ...state,
-        currentCanonical: parent,
-        currentIdentity: { dev: parentStats.dev, ino: parentStats.ino },
-      },
-    };
+    return _stepParentDirectory(state);
   }
   const segProtected = isProtectedComponent(
     segment,
@@ -723,6 +773,13 @@ async function _walkSegmentsSequentially(
     current = outcome.state;
     index += 1;
   }
+  if (current.missingTail.length > 0) {
+    return _finalizeMissingTail({
+      state: current,
+      remaining: current.missingTail,
+      ctx: options.ctx,
+    });
+  }
   return _buildExistingResult({
     canonicalPath: current.currentCanonical,
     isDirectory: true,
@@ -735,6 +792,140 @@ async function _walkSegmentsSequentially(
   });
 }
 
+type WalkStartResult =
+  | {
+      ok: true;
+      startDir: string;
+      startIdentity: FileIdentity;
+      isDirectory: boolean;
+      isFile: boolean;
+      segments: string[];
+    }
+  | { ok: false; reason: string };
+
+/** Resolves start dir and segments for relative `shell-literal` inputs. */
+async function _resolveRelativeShellStart(
+  baseDir: string,
+  normalizedInput: string,
+): Promise<WalkStartResult> {
+  try {
+    const baseStats = await lstat(baseDir, { bigint: true });
+    if (!baseStats.isDirectory()) {
+      return {
+        ok: false,
+        reason: "Working directory target is not a directory.",
+      };
+    }
+    return {
+      ok: true,
+      startDir: baseDir,
+      startIdentity: { dev: baseStats.dev, ino: baseStats.ino },
+      isDirectory: true,
+      isFile: false,
+      segments: _splitPathSegments(normalizedInput),
+    };
+  } catch (error: unknown) {
+    if (getErrnoCode(error) !== "ENOENT") {
+      return {
+        ok: false,
+        reason: "Refused unreadable or invalid base directory.",
+      };
+    }
+    const baseRoot = parse(baseDir).root;
+    const rootStats = await lstat(baseRoot, { bigint: true });
+    return {
+      ok: true,
+      startDir: baseRoot,
+      startIdentity: { dev: rootStats.dev, ino: rootStats.ino },
+      isDirectory: rootStats.isDirectory(),
+      isFile: rootStats.isFile(),
+      segments: [
+        ..._splitPathSegments(baseDir.slice(baseRoot.length)),
+        ..._splitPathSegments(normalizedInput),
+      ],
+    };
+  }
+}
+
+/** Selects an existing start directory and component list for walking. */
+async function _resolveWalkStart(
+  options: Readonly<{
+    normalizedInput: string;
+    baseDir: string;
+    lexicalPath: string;
+    mode: PathInputMode;
+  }>,
+): Promise<WalkStartResult> {
+  const { normalizedInput, baseDir, lexicalPath, mode } = options;
+  const useCollapsedWalk = mode !== "shell-literal";
+  if (!useCollapsedWalk && !isAbsolute(normalizedInput)) {
+    return _resolveRelativeShellStart(baseDir, normalizedInput);
+  }
+  const startDir = useCollapsedWalk
+    ? parse(lexicalPath).root
+    : parse(normalizedInput).root;
+  const stats = await lstat(startDir, { bigint: true });
+  const segments = useCollapsedWalk
+    ? _splitPathSegments(lexicalPath.slice(startDir.length))
+    : _splitPathSegments(normalizedInput.slice(startDir.length));
+  return {
+    ok: true,
+    startDir,
+    startIdentity: { dev: stats.dev, ino: stats.ino },
+    isDirectory: stats.isDirectory(),
+    isFile: stats.isFile(),
+    segments,
+  };
+}
+
+/** Builds the initial `WalkContext` and lexical protected reason. */
+async function _buildWalkContext(
+  options: Readonly<{
+    workspace: Readonly<Workspace>;
+    normalizedInput: string;
+    baseDir: string;
+  }>,
+): Promise<{ ctx: WalkContext; protectedReason: string | undefined }> {
+  const { workspace, normalizedInput, baseDir } = options;
+  const lexicalPath = isAbsolute(normalizedInput)
+    ? resolve(normalizedInput)
+    : resolve(baseDir, normalizedInput);
+  const initialProtected =
+    findProtectedSegment(normalizedInput, workspace.isCaseInsensitive) ??
+    findProtectedSegment(lexicalPath, workspace.isCaseInsensitive);
+  return {
+    protectedReason:
+      initialProtected !== undefined
+        ? `Target touches protected component ${initialProtected}.`
+        : undefined,
+    ctx: {
+      lexicalPath,
+      isLexicallyWithinWorkspace: await _isLexicalPathInWorkspace(
+        lexicalPath,
+        workspace,
+      ),
+      workspace,
+    },
+  };
+}
+
+/** Builds the initial `WalkState` from a resolved walk start directory. */
+function _createWalkStartState(
+  start: Readonly<{ startDir: string; startIdentity: FileIdentity }>,
+  isCaseInsensitive: boolean,
+  protectedReason: string | undefined,
+): WalkState {
+  return {
+    currentCanonical: start.startDir,
+    currentIdentity: start.startIdentity,
+    currentCaseInsensitive: isCaseInsensitive,
+    protectedReason,
+    sawSymlink: false,
+    symlinkHops: 0,
+    missingTail: [],
+  };
+}
+
 /** Walks `normalizedInput` component-by-component against the live filesystem. */
 export async function walkPathComponents(
   options: Readonly<{
@@ -745,60 +936,38 @@ export async function walkPathComponents(
   }>,
 ): Promise<ResolvePathResult> {
   const { workspace, normalizedInput, baseDir, mode } = options;
-  const lexicalPath = isAbsolute(normalizedInput)
-    ? resolve(normalizedInput)
-    : resolve(baseDir, normalizedInput);
-  const initialProtected =
-    findProtectedSegment(normalizedInput, workspace.isCaseInsensitive) ??
-    findProtectedSegment(lexicalPath, workspace.isCaseInsensitive);
-  const protectedReason =
-    initialProtected !== undefined
-      ? `Target touches protected component ${initialProtected}.`
-      : undefined;
-  const ctx: WalkContext = {
-    lexicalPath,
-    isLexicallyWithinWorkspace: await _isLexicalPathInWorkspace(
-      lexicalPath,
-      workspace,
-    ),
-    workspace,
-  };
-  const { root } = parse(lexicalPath);
-  const useCollapsedWalk = mode !== "shell-literal";
-  const startDir =
-    useCollapsedWalk || isAbsolute(normalizedInput) ? root : baseDir;
-  const segments = useCollapsedWalk
-    ? _splitPathSegments(lexicalPath.slice(root.length))
-    : _splitPathSegments(
-        isAbsolute(normalizedInput)
-          ? normalizedInput.slice(parse(normalizedInput).root.length)
-          : normalizedInput,
-      );
-  const startStats = await lstat(startDir, { bigint: true });
-  const startCaseInsensitive =
-    startDir === workspace.cwd
+  const { ctx, protectedReason } = await _buildWalkContext(options);
+  const start = await _resolveWalkStart({
+    normalizedInput,
+    baseDir,
+    lexicalPath: ctx.lexicalPath,
+    mode,
+  });
+  if (!start.ok) {
+    return start;
+  }
+  const isCaseInsensitive =
+    start.startDir === workspace.cwd
       ? workspace.isCaseInsensitive
-      : await detectCaseInsensitive(startDir);
-  const startState: WalkState = {
-    currentCanonical: startDir,
-    currentIdentity: { dev: startStats.dev, ino: startStats.ino },
-    currentCaseInsensitive: startCaseInsensitive,
+      : await detectCaseInsensitive(start.startDir);
+  if (start.segments.length === 0) {
+    return _buildExistingResult({
+      canonicalPath: start.startDir,
+      isDirectory: start.isDirectory,
+      isFile: start.isFile,
+      isSymlink: false,
+      isCaseInsensitive,
+      identity: start.startIdentity,
+      protectedReason,
+      ctx,
+    });
+  }
+  const state = _createWalkStartState(
+    start,
+    isCaseInsensitive,
     protectedReason,
-    sawSymlink: false,
-    symlinkHops: 0,
-  };
-  return segments.length === 0
-    ? _buildExistingResult({
-        canonicalPath: startDir,
-        isDirectory: startStats.isDirectory(),
-        isFile: startStats.isFile(),
-        isSymlink: false,
-        isCaseInsensitive: startCaseInsensitive,
-        identity: startState.currentIdentity,
-        protectedReason,
-        ctx,
-      })
-    : _walkSegmentsSequentially({ state: startState, segments, ctx });
+  );
+  return _walkSegmentsSequentially({ state, segments: start.segments, ctx });
 }
 
 /** Reads direct entries of `currentDir` without following symlinks. */

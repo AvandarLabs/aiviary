@@ -25,13 +25,7 @@ const _DARWIN_SYSTEM_LINKS: Readonly<Record<string, string>> = {
   "/etc": "private/etc",
 };
 
-const _GIT_ALLOWED_ENV_KEYS: readonly string[] = [
-  "PATH",
-  "LANG",
-  "LC_ALL",
-  "LC_CTYPE",
-  "TZ",
-];
+const _GIT_ALLOWED_ENV_KEYS: readonly string[] = ["PATH", "TZ"];
 
 /** Extracts an errno code from an unknown filesystem or process error. */
 export function getErrnoCode(error: unknown): string | undefined {
@@ -43,11 +37,13 @@ export function getErrnoCode(error: unknown): string | undefined {
 }
 
 /** Builds a clean read-only environment for bounded Git discovery commands. */
-function _buildSanitizedGitEnv(cwd: string): Record<string, string> {
+function _buildSanitizedGitEnv(): Record<string, string> {
   const env: Record<string, string> = {
-    HOME: cwd,
+    LC_ALL: "C",
+    LANG: "C",
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
   };
   _GIT_ALLOWED_ENV_KEYS.forEach((key) => {
     const value = process.env[key];
@@ -225,10 +221,11 @@ async function _sameInodeWithToggledCase(
   }
 }
 
-/** Finds an existing entry inside `dirPath` whose name has ASCII letters. */
+/** Finds an existing same-mount entry inside `dirPath` with ASCII letters. */
 async function _findAlphaChildInDir(
   dirPath: string,
-): Promise<string | undefined> {
+  targetDev: bigint,
+): Promise<{ path: string; identity: FileIdentity } | undefined> {
   try {
     const dir = await opendir(dirPath);
     let checked = 0;
@@ -239,8 +236,20 @@ async function _findAlphaChildInDir(
           return undefined;
         }
         checked += 1;
-        if (/[A-Za-z]/.test(entry.name)) {
-          return join(dirPath, entry.name);
+        if (!/[A-Za-z]/.test(entry.name)) {
+          continue;
+        }
+        const candidatePath = join(dirPath, entry.name);
+        try {
+          const childStats = await lstat(candidatePath, { bigint: true });
+          if (childStats.dev === targetDev) {
+            return {
+              path: candidatePath,
+              identity: { dev: childStats.dev, ino: childStats.ino },
+            };
+          }
+        } catch {
+          continue;
         }
       }
     } finally {
@@ -288,15 +297,11 @@ export async function detectCaseInsensitive(dirPath: string): Promise<boolean> {
   if (ancestorMatch.found) {
     return ancestorMatch.isCaseInsensitive;
   }
-  const childPath = await _findAlphaChildInDir(dirPath);
-  if (childPath === undefined) {
+  const child = await _findAlphaChildInDir(dirPath, targetDev);
+  if (child === undefined) {
     return false;
   }
-  const childStats = await lstat(childPath, { bigint: true });
-  return _sameInodeWithToggledCase(childPath, {
-    dev: childStats.dev,
-    ino: childStats.ino,
-  });
+  return _sameInodeWithToggledCase(child.path, child.identity);
 }
 
 /** Reads stderr text from an `execFile` rejection if available. */
@@ -366,7 +371,7 @@ function _parseStdoutLines(stdout: string): string[] {
  * non-repositories from malformed or failing Git environments.
  */
 export async function discoverGitRoots(dir: string): Promise<WorkspaceGitInfo> {
-  const env = _buildSanitizedGitEnv(dir);
+  const env = _buildSanitizedGitEnv();
   try {
     const result = await _execFileAsync(
       "git",
@@ -411,7 +416,7 @@ export async function discoverGitRoots(dir: string): Promise<WorkspaceGitInfo> {
  * (including bare repositories or non-`.git` worktree admin directories).
  */
 export async function isDirectoryInsideGitDir(dir: string): Promise<boolean> {
-  const env = _buildSanitizedGitEnv(dir);
+  const env = _buildSanitizedGitEnv();
   try {
     const result = await _execFileAsync(
       "git",

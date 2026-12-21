@@ -56,6 +56,7 @@ export type ResolvedTargetSnapshot = {
   isSymlink: boolean;
   isCaseInsensitive: boolean;
   identity: FileIdentity | undefined;
+  ancestorPath: string;
   ancestorIdentity: FileIdentity;
   isWithinWorkspace: boolean;
   isLexicallyWithinWorkspace: boolean;

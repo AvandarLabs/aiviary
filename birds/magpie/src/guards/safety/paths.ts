@@ -323,10 +323,7 @@ async function _isExternalTargetInsideGitDir(
   if (target.isWithinWorkspace) {
     return false;
   }
-  const existingDir =
-    target.exists && target.isDirectory
-      ? target.canonicalPath
-      : dirname(target.canonicalPath);
+  const existingDir = target.ancestorPath;
   try {
     const dirStats = await stat(existingDir);
     if (!dirStats.isDirectory()) {

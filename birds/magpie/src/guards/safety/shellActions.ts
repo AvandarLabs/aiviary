@@ -29,23 +29,30 @@ const _REDIRECT_OPS = new Set([
   "<<<",
 ]);
 
-const _COMMAND_SKIP_KEYWORDS = new Set([
+const _CONTROL_OPEN_KEYWORDS = new Set([
   "if",
+  "while",
+  "until",
+  "for",
+  "select",
+  "case",
+]);
+
+const _CONTROL_CLOSE_KEYWORDS = new Set(["fi", "done", "esac"]);
+
+const _COMMAND_SKIP_KEYWORDS = new Set([
   "then",
   "elif",
   "else",
-  "fi",
-  "while",
-  "until",
   "do",
-  "done",
-  "esac",
   "!",
   "time",
   "coproc",
   "{",
   "}",
 ]);
+
+const _LIST_BOUNDARY_OPS = new Set([";", "\n", "&", ";;", ";&", ";;&"]);
 
 const _SEPARATOR_OPS = new Set([
   ";",
@@ -95,7 +102,11 @@ function _readSimpleSegment(
         nextIndex: index + 1,
       };
     }
-    if (words.length === 0 && _COMMAND_SKIP_KEYWORDS.has(token.word.value)) {
+    if (
+      words.length === 0 &&
+      !token.word.hasQuote &&
+      _COMMAND_SKIP_KEYWORDS.has(token.word.value)
+    ) {
       index += 1;
       continue;
     }
@@ -126,38 +137,88 @@ function _readPostGroupRedirects(
   return { redirects, nextIndex: index };
 }
 
+/** Strips leading `builtin` or `command` prefixes for directory commands. */
+function _unwrapDirBuiltinWords(words: readonly ShellWord[]): ShellWord[] {
+  const head = words[0];
+  if (head === undefined) {
+    return [];
+  }
+  const headName = posix.basename(head.value);
+  if (headName === "builtin") {
+    const rest = words.slice(1);
+    return rest[0]?.value === "--" ? rest.slice(1) : rest;
+  }
+  if (headName === "command") {
+    let idx = 1;
+    while (idx < words.length) {
+      const val = words[idx]?.value ?? "";
+      if (val === "-v" || val === "-V") {
+        return [];
+      }
+      if (val === "--") {
+        return words.slice(idx + 1);
+      }
+      if (!val.startsWith("-")) {
+        break;
+      }
+      idx += 1;
+    }
+    return words.slice(idx);
+  }
+  return [...words];
+}
+
+/** Extracts the literal operand of `cd` if statically resolvable. */
+function _findStaticCdTarget(
+  effectiveWords: readonly ShellWord[],
+): ShellWord | undefined {
+  const target = effectiveWords.slice(1).find((word) => {
+    return word.value !== "--" && word.value !== "-L" && word.value !== "-P";
+  });
+  if (
+    target === undefined ||
+    target.value === "-" ||
+    target.hasExpansion ||
+    target.hasGlob ||
+    target.hasUnresolvedTilde
+  ) {
+    return undefined;
+  }
+  return target;
+}
+
 /** Updates working directory context after a `cd`, `pushd`, or `popd` command. */
 function _applyDirectoryChange(
   options: Readonly<{
     words: readonly ShellWord[];
     trailingOp: string | undefined;
+    prevOp: string | undefined;
+    isConditionalContext: boolean;
     ctx: Readonly<CommandContext>;
   }>,
-): CommandContext {
-  const { words, trailingOp, ctx } = options;
-  const head = words[0];
+): { ctx: CommandContext; changedCwd: boolean } {
+  const { trailingOp, prevOp, isConditionalContext, ctx } = options;
+  const effectiveWords = _unwrapDirBuiltinWords(options.words);
+  const head = effectiveWords[0];
   if (head === undefined) {
-    return { ...ctx };
+    return { ctx: { ...ctx }, changedCwd: false };
   }
   const cmdName = posix.basename(head.value);
   if (cmdName === "pushd" || cmdName === "popd") {
-    return { ...ctx, hasUnresolvedCwd: true };
+    return { ctx: { ...ctx, hasUnresolvedCwd: true }, changedCwd: true };
   }
   if (cmdName !== "cd") {
-    return { ...ctx };
+    return { ctx: { ...ctx }, changedCwd: false };
   }
-  const operands = words.slice(1).filter((word) => {
-    return word.value !== "--" && word.value !== "-L" && word.value !== "-P";
-  });
-  const target = operands[0];
-  const isDynamic =
+  const target = _findStaticCdTarget(effectiveWords);
+  const isPipeline = prevOp === "|" || prevOp === "|&";
+  if (
     target === undefined ||
-    target.value === "-" ||
-    target.hasExpansion ||
-    target.hasGlob ||
-    target.hasUnresolvedTilde;
-  if (isDynamic || trailingOp !== "&&") {
-    return { ...ctx, hasUnresolvedCwd: true };
+    isConditionalContext ||
+    isPipeline ||
+    trailingOp !== "&&"
+  ) {
+    return { ctx: { ...ctx, hasUnresolvedCwd: true }, changedCwd: true };
   }
   const joined = joinCwdOverride({
     parentCwd: ctx.cwdOverride,
@@ -165,15 +226,109 @@ function _applyDirectoryChange(
     nextCwd: target.value,
     nextUnquotedTilde: target.hasLeadingUnquotedTilde,
   });
-  return { ...ctx, ...joined };
+  return { ctx: { ...ctx, ...joined }, changedCwd: true };
 }
+
+type SavedSubshellFrame = {
+  ctx: CommandContext;
+  listHasCd: boolean;
+  inOrBranch: boolean;
+};
 
 type ParseWalkState = {
   ctx: CommandContext;
-  contextStack: CommandContext[];
+  contextStack: SavedSubshellFrame[];
   actions: ShellAction[];
   baseCtx: CommandContext;
+  controlDepth: number;
+  listHasCd: boolean;
+  inOrBranch: boolean;
+  prevOp: string | undefined;
 };
+
+/** Applies separator operator effects onto directory-context tracking state. */
+function _applyTrailingOperator(
+  op: string | undefined,
+  state: ParseWalkState,
+): void {
+  if (op === undefined) {
+    return;
+  }
+  if (op === "||") {
+    if (state.listHasCd) {
+      state.ctx = { ...state.ctx, hasUnresolvedCwd: true };
+    }
+    state.inOrBranch = true;
+    state.prevOp = op;
+    return;
+  }
+  if (_LIST_BOUNDARY_OPS.has(op)) {
+    if (state.listHasCd) {
+      state.ctx = { ...state.ctx, hasUnresolvedCwd: true };
+    }
+    state.listHasCd = false;
+    state.inOrBranch = false;
+    state.prevOp = op;
+    return;
+  }
+  state.prevOp = op;
+}
+
+/** Pushes or pops subshell context when encountering `(` or `)`. */
+function _applySubshellParen(op: string, state: ParseWalkState): void {
+  if (op === "(") {
+    state.contextStack.push({
+      ctx: { ...state.ctx },
+      listHasCd: state.listHasCd,
+      inOrBranch: state.inOrBranch,
+    });
+    state.listHasCd = false;
+    state.inOrBranch = false;
+    state.prevOp = undefined;
+    return;
+  }
+  if (op === ")" && state.contextStack.length > 0) {
+    const popped = state.contextStack.pop();
+    if (popped !== undefined) {
+      state.ctx = popped.ctx;
+      state.listHasCd = popped.listHasCd;
+      state.inOrBranch = popped.inOrBranch;
+    }
+  }
+}
+
+/** Handles one simple command segment and updates walk state. */
+function _consumeSimpleSegment(
+  segment: Readonly<SegmentResult>,
+  state: ParseWalkState,
+): number {
+  if (segment.words.length > 0 || segment.redirects.length > 0) {
+    state.actions.push(
+      ...extractSimpleCommandActions({
+        words: segment.words,
+        redirects: segment.redirects,
+        ctx: state.ctx,
+      }),
+    );
+    const cdUpdate = _applyDirectoryChange({
+      words: segment.words,
+      trailingOp: segment.trailingOp,
+      prevOp: state.prevOp,
+      isConditionalContext: state.controlDepth > 0 || state.inOrBranch,
+      ctx: state.ctx,
+    });
+    state.ctx = cdUpdate.ctx;
+    if (cdUpdate.changedCwd) {
+      state.listHasCd = true;
+    }
+  }
+  if (segment.trailingOp === "(" || segment.trailingOp === ")") {
+    _applySubshellParen(segment.trailingOp, state);
+  } else {
+    _applyTrailingOperator(segment.trailingOp, state);
+  }
+  return segment.nextIndex;
+}
 
 /** Processes one token-stream step inside `_parseScript`. */
 function _stepScriptToken(
@@ -185,40 +340,31 @@ function _stepScriptToken(
   if (token === undefined) {
     return tokens.length;
   }
+  if (token.kind === "word" && !token.word.hasQuote) {
+    if (_CONTROL_OPEN_KEYWORDS.has(token.word.value)) {
+      state.controlDepth += 1;
+      return index + 1;
+    }
+    if (_CONTROL_CLOSE_KEYWORDS.has(token.word.value)) {
+      state.controlDepth = Math.max(0, state.controlDepth - 1);
+      return index + 1;
+    }
+  }
   if (token.kind === "operator" && token.value === "(") {
-    state.contextStack.push({ ...state.ctx });
+    _applySubshellParen("(", state);
     return index + 1;
   }
   if (token.kind === "operator" && token.value === ")") {
-    state.ctx = state.contextStack.pop() ?? { ...state.baseCtx };
+    _applySubshellParen(")", state);
     const post = _readPostGroupRedirects(tokens, index + 1);
     state.actions.push(...extractRedirectActions(post.redirects, state.ctx));
     return post.nextIndex;
   }
   if (token.kind === "operator" && _SEPARATOR_OPS.has(token.value)) {
+    _applyTrailingOperator(token.value, state);
     return index + 1;
   }
-  const segment = _readSimpleSegment(tokens, index);
-  if (segment.words.length > 0 || segment.redirects.length > 0) {
-    state.actions.push(
-      ...extractSimpleCommandActions({
-        words: segment.words,
-        redirects: segment.redirects,
-        ctx: state.ctx,
-      }),
-    );
-    state.ctx = _applyDirectoryChange({
-      words: segment.words,
-      trailingOp: segment.trailingOp,
-      ctx: state.ctx,
-    });
-  }
-  if (segment.trailingOp === "(") {
-    state.contextStack.push({ ...state.ctx });
-  } else if (segment.trailingOp === ")") {
-    state.ctx = state.contextStack.pop() ?? { ...state.baseCtx };
-  }
-  return segment.nextIndex;
+  return _consumeSimpleSegment(_readSimpleSegment(tokens, index), state);
 }
 
 /** Parses one shell script with bounded recursion depth for substitutions. */
@@ -251,6 +397,10 @@ function _parseScript(
     contextStack: [],
     actions: [],
     baseCtx,
+    controlDepth: 0,
+    listHasCd: false,
+    inOrBranch: false,
+    prevOp: undefined,
   };
   let index = 0;
   while (index < tokenized.tokens.length) {

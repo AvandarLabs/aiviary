@@ -98,24 +98,291 @@ function _isVarExpansionStart(input: string, index: number): boolean {
   );
 }
 
-/** Advances past a `${...}` parameter expansion, returning end index or -1. */
-function _scanBraceExpansionEnd(input: string, startIndex: number): number {
+const _MAX_EXPANSION_DEPTH = 32;
+const _UTF8_DECODER = new TextDecoder("utf-8");
+
+const _ANSI_C_SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+  a: "\x07",
+  b: "\b",
+  e: "\x1b",
+  E: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "\\": "\\",
+  "'": "'",
+  '"': '"',
+  "?": "?",
+};
+
+/** Skips a `$'...'` segment inside an outer parameter expansion. */
+function _skipAnsiCQuotedEnd(input: string, startIndex: number): number {
   let index = startIndex + 2;
-  let depth = 1;
-  while (index < input.length && depth > 0) {
+  while (index < input.length) {
     const ch = input[index];
     if (ch === "\\") {
       index += 2;
       continue;
     }
-    if (ch === "{") {
-      depth += 1;
-    } else if (ch === "}") {
-      depth -= 1;
+    if (ch === "'") {
+      return index + 1;
     }
     index += 1;
   }
-  return depth === 0 ? index : -1;
+  return -1;
+}
+
+/** Scans a nested double-quoted string inside `${...}` or `$((...))`. */
+function _scanNestedDoubleQuote(
+  input: string,
+  startIndex: number,
+  embeddedOut: string[],
+  depth: number,
+): { ok: true; nextIndex: number } | { ok: false; reason: string } {
+  let index = startIndex + 1;
+  while (index < input.length) {
+    const ch = input[index];
+    if (ch === "\\") {
+      if (index + 1 >= input.length) {
+        return { ok: false, reason: "Unclosed escape inside double quotes." };
+      }
+      index += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return { ok: true, nextIndex: index + 1 };
+    }
+    if (ch === "$") {
+      const res = _scanNestedDollar(input, index, embeddedOut, true, depth + 1);
+      if (!res.ok) {
+        return res;
+      }
+      index = res.nextIndex;
+      continue;
+    }
+    if (ch === "`") {
+      const bt = _scanBacktickSubstitution(input, index);
+      if (!bt.ok) {
+        return { ok: false, reason: "Unclosed backtick in double quotes." };
+      }
+      embeddedOut.push(bt.inner);
+      index = bt.nextIndex;
+      continue;
+    }
+    index += 1;
+  }
+  return { ok: false, reason: "Unclosed double quote in shell expansion." };
+}
+
+type NestedScanStep =
+  | { ok: true; nextIndex: number }
+  | { ok: false; reason: string };
+
+/** Scans a `$` or backtick substitution atom inside nested expansions. */
+function _stepNestedSubAtom(
+  input: string,
+  index: number,
+  embeddedOut: string[],
+  inDoubleQuotes: boolean,
+  allowSingleQuotes: boolean,
+  depth: number,
+): NestedScanStep | undefined {
+  const ch = input[index];
+  if (ch === "$" && allowSingleQuotes && input[index + 1] === "'") {
+    const endAnsi = _skipAnsiCQuotedEnd(input, index);
+    return endAnsi === -1
+      ? { ok: false, reason: "Unclosed ANSI-C quote in shell expansion." }
+      : { ok: true, nextIndex: endAnsi };
+  }
+  if (ch === "$") {
+    return _scanNestedDollar(
+      input,
+      index,
+      embeddedOut,
+      inDoubleQuotes,
+      depth + 1,
+    );
+  }
+  if (ch === "`") {
+    const bt = _scanBacktickSubstitution(input, index);
+    if (!bt.ok) {
+      return { ok: false, reason: "Unclosed backtick in shell expansion." };
+    }
+    embeddedOut.push(bt.inner);
+    return { ok: true, nextIndex: bt.nextIndex };
+  }
+  return undefined;
+}
+
+/** Scans a backslash, quote, `$`, or backtick unit inside nested expansions. */
+function _stepNestedExpansionAtom(
+  options: Readonly<{
+    input: string;
+    index: number;
+    embeddedOut: string[];
+    inDoubleQuotes: boolean;
+    allowSingleQuotes: boolean;
+    depth: number;
+  }>,
+): NestedScanStep | undefined {
+  const { input, index, embeddedOut, allowSingleQuotes, depth } = options;
+  const ch = input[index];
+  if (ch === "\\") {
+    return index + 1 < input.length
+      ? { ok: true, nextIndex: index + 2 }
+      : { ok: false, reason: "Unclosed escape in shell expansion." };
+  }
+  if (allowSingleQuotes && ch === "'") {
+    const closeIdx = input.indexOf("'", index + 1);
+    return closeIdx === -1
+      ? { ok: false, reason: "Unclosed single quote in shell expansion." }
+      : { ok: true, nextIndex: closeIdx + 1 };
+  }
+  if (ch === '"') {
+    return _scanNestedDoubleQuote(input, index, embeddedOut, depth + 1);
+  }
+  return _stepNestedSubAtom(
+    input,
+    index,
+    embeddedOut,
+    options.inDoubleQuotes,
+    allowSingleQuotes,
+    depth,
+  );
+}
+
+/** Scans balanced `$((...))` arithmetic expansion and extracts nested commands. */
+function _scanArithmeticExpansion(
+  input: string,
+  startIndex: number,
+  embeddedOut: string[],
+  depth: number,
+): NestedScanStep {
+  if (depth > _MAX_EXPANSION_DEPTH) {
+    return { ok: false, reason: "Exceeded nested expansion depth in shell." };
+  }
+  let index = startIndex + 3;
+  let parenDepth = 0;
+  while (index < input.length) {
+    const atom = _stepNestedExpansionAtom({
+      input,
+      index,
+      embeddedOut,
+      inDoubleQuotes: false,
+      allowSingleQuotes: true,
+      depth,
+    });
+    if (atom !== undefined) {
+      if (!atom.ok) {
+        return atom;
+      }
+      index = atom.nextIndex;
+      continue;
+    }
+    const ch = input[index];
+    if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      if (parenDepth > 0) {
+        parenDepth -= 1;
+      } else if (input[index + 1] === ")") {
+        return { ok: true, nextIndex: index + 2 };
+      }
+    }
+    index += 1;
+  }
+  return {
+    ok: false,
+    reason: "Unclosed arithmetic expansion in shell command.",
+  };
+}
+
+/** Scans `${...}` parameter expansion and extracts nested command substitutions. */
+function _scanBraceExpansion(
+  input: string,
+  startIndex: number,
+  embeddedOut: string[],
+  inDoubleQuotes: boolean,
+  depth: number,
+): NestedScanStep {
+  if (depth > _MAX_EXPANSION_DEPTH) {
+    return { ok: false, reason: "Exceeded nested expansion depth in shell." };
+  }
+  let index = startIndex + 2;
+  while (index < input.length) {
+    if (input[index] === "}") {
+      return { ok: true, nextIndex: index + 1 };
+    }
+    const atom = _stepNestedExpansionAtom({
+      input,
+      index,
+      embeddedOut,
+      inDoubleQuotes,
+      allowSingleQuotes: !inDoubleQuotes,
+      depth,
+    });
+    if (atom !== undefined) {
+      if (!atom.ok) {
+        return atom;
+      }
+      index = atom.nextIndex;
+      continue;
+    }
+    index += 1;
+  }
+  return {
+    ok: false,
+    reason: "Unclosed parameter expansion in shell command.",
+  };
+}
+
+/** Scans a `$...` form and collects embedded command substitutions. */
+function _scanNestedDollar(
+  input: string,
+  index: number,
+  embeddedOut: string[],
+  inDoubleQuotes: boolean,
+  depth: number,
+): { ok: true; nextIndex: number } | { ok: false; reason: string } {
+  const next = input[index + 1];
+  if (next === "(" && input[index + 2] === "(") {
+    return _scanArithmeticExpansion(input, index, embeddedOut, depth);
+  }
+  if (next === "(") {
+    const parsed = _scanParenSubstitution(input, index + 1);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        reason: "Unclosed command substitution in shell command.",
+      };
+    }
+    embeddedOut.push(parsed.inner);
+    return { ok: true, nextIndex: parsed.nextIndex };
+  }
+  if (next === "{") {
+    return _scanBraceExpansion(
+      input,
+      index,
+      embeddedOut,
+      inDoubleQuotes,
+      depth,
+    );
+  }
+  if (_isVarExpansionStart(input, index)) {
+    let endIdx = index + 2;
+    if (/[A-Za-z_]/.test(next ?? "")) {
+      while (
+        endIdx < input.length &&
+        /[A-Za-z0-9_]/.test(input[endIdx] ?? "")
+      ) {
+        endIdx += 1;
+      }
+    }
+    return { ok: true, nextIndex: endIdx };
+  }
+  return { ok: true, nextIndex: index + 1 };
 }
 
 /** Advances past balanced `$(...)` or `<(...)` or `>(...)`, returning inner text. */
@@ -209,46 +476,27 @@ function _scanDollar(
   input: string,
   index: number,
   accum: WordAccum,
+  inDoubleQuotes = false,
 ): { ok: true; nextIndex: number } | { ok: false; reason: string } {
   const next = input[index + 1];
-  if (next === "(" && input[index + 2] === "(") {
-    const closeIdx = input.indexOf("))", index + 3);
-    return closeIdx === -1
-      ? { ok: false, reason: "Unclosed arithmetic expansion in shell command." }
-      : _appendExpansionPart(input, index, closeIdx + 2, accum);
+  const isExpansion =
+    next === "(" || next === "{" || _isVarExpansionStart(input, index);
+  if (!isExpansion) {
+    accum.raw = `${accum.raw}$`;
+    accum.value = `${accum.value}$`;
+    return { ok: true, nextIndex: index + 1 };
   }
-  if (next === "(") {
-    const parsed = _scanParenSubstitution(input, index + 1);
-    if (!parsed.ok) {
-      return {
-        ok: false,
-        reason: "Unclosed command substitution in shell command.",
-      };
-    }
-    accum.embeddedCommands.push(parsed.inner);
-    return _appendExpansionPart(input, index, parsed.nextIndex, accum);
+  const scanned = _scanNestedDollar(
+    input,
+    index,
+    accum.embeddedCommands,
+    inDoubleQuotes,
+    0,
+  );
+  if (!scanned.ok) {
+    return scanned;
   }
-  if (next === "{") {
-    const endIdx = _scanBraceExpansionEnd(input, index);
-    return endIdx === -1
-      ? { ok: false, reason: "Unclosed parameter expansion in shell command." }
-      : _appendExpansionPart(input, index, endIdx, accum);
-  }
-  if (_isVarExpansionStart(input, index)) {
-    let endIdx = index + 2;
-    if (/[A-Za-z_]/.test(next ?? "")) {
-      while (
-        endIdx < input.length &&
-        /[A-Za-z0-9_]/.test(input[endIdx] ?? "")
-      ) {
-        endIdx += 1;
-      }
-    }
-    return _appendExpansionPart(input, index, endIdx, accum);
-  }
-  accum.raw = `${accum.raw}$`;
-  accum.value = `${accum.value}$`;
-  return { ok: true, nextIndex: index + 1 };
+  return _appendExpansionPart(input, index, scanned.nextIndex, accum);
 }
 
 /** Scans a single-quoted literal `'...'` segment into `accum`. */
@@ -271,6 +519,103 @@ function _scanSingleQuoted(
   return { ok: true, nextIndex: closeIdx + 1 };
 }
 
+type AnsiCEscapeResult =
+  | { ok: true; nextIndex: number; text?: string; byte?: number }
+  | { ok: false; reason: string };
+
+/** Decodes `\cX` control escape inside ANSI-C `$'...'` quotes. */
+function _decodeAnsiCControl(input: string, index: number): AnsiCEscapeResult {
+  const ctrlChar = input[index + 2];
+  if (ctrlChar === undefined) {
+    return { ok: false, reason: "Unclosed ANSI-C control escape." };
+  }
+  const isDoubleBackslash = ctrlChar === "\\" && input[index + 3] === "\\";
+  const code = isDoubleBackslash
+    ? 0x1c
+    : (ctrlChar.toUpperCase().charCodeAt(0) & 0x7f) ^ 0x40;
+  if (code === 0) {
+    return { ok: false, reason: "ANSI-C quote contains a NUL byte." };
+  }
+  return {
+    ok: true,
+    text: String.fromCharCode(code),
+    nextIndex: index + (isDoubleBackslash ? 4 : 3),
+  };
+}
+
+/** Decodes `\uHHHH` or `\UHHHHHHHH` Unicode escape inside ANSI-C `$'...'`. */
+function _decodeAnsiCUnicode(
+  input: string,
+  index: number,
+  maxDigits: number,
+): AnsiCEscapeResult {
+  const esc = input[index + 1] ?? "u";
+  const hexRegex = maxDigits === 4 ? /^[0-9a-fA-F]{1,4}/ : /^[0-9a-fA-F]{1,8}/;
+  const match = hexRegex.exec(input.slice(index + 2));
+  if (match === null) {
+    return { ok: true, text: `\\${esc}`, nextIndex: index + 2 };
+  }
+  const codePoint = Number.parseInt(match[0], 16);
+  if (codePoint === 0) {
+    return { ok: false, reason: "ANSI-C quote contains a NUL byte." };
+  }
+  if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+    return { ok: false, reason: "Invalid Unicode escape in ANSI-C quote." };
+  }
+  return {
+    ok: true,
+    text: String.fromCodePoint(codePoint),
+    nextIndex: index + 2 + match[0].length,
+  };
+}
+
+/** Decodes one backslash escape sequence inside bash ANSI-C `$'...'` quotes. */
+function _decodeAnsiCEscape(input: string, index: number): AnsiCEscapeResult {
+  const esc = input[index + 1];
+  if (esc === undefined) {
+    return { ok: false, reason: "Unclosed ANSI-C quote in shell command." };
+  }
+  const simple = _ANSI_C_SIMPLE_ESCAPES[esc];
+  if (simple !== undefined) {
+    return { ok: true, text: simple, nextIndex: index + 2 };
+  }
+  if (esc === "x") {
+    const match = /^[0-9a-fA-F]{1,2}/.exec(input.slice(index + 2));
+    if (match === null) {
+      return { ok: true, text: "\\x", nextIndex: index + 2 };
+    }
+    const byte = Number.parseInt(match[0], 16);
+    return byte === 0
+      ? { ok: false, reason: "ANSI-C quote contains a NUL byte." }
+      : { ok: true, byte, nextIndex: index + 2 + match[0].length };
+  }
+  if (/^[0-7]$/.test(esc)) {
+    const match = /^[0-7]{1,3}/.exec(input.slice(index + 1));
+    const digits = match?.[0] ?? esc;
+    const byte = Number.parseInt(digits, 8) & 0xff;
+    return byte === 0
+      ? { ok: false, reason: "ANSI-C quote contains a NUL byte." }
+      : { ok: true, byte, nextIndex: index + 1 + digits.length };
+  }
+  if (esc === "u" || esc === "U") {
+    return _decodeAnsiCUnicode(input, index, esc === "u" ? 4 : 8);
+  }
+  if (esc === "c") {
+    return _decodeAnsiCControl(input, index);
+  }
+  return { ok: true, text: `\\${esc}`, nextIndex: index + 2 };
+}
+
+/** Flushes buffered ANSI-C hex/octal bytes as UTF-8 text. */
+function _flushAnsiCBytes(pendingBytes: number[]): string {
+  if (pendingBytes.length === 0) {
+    return "";
+  }
+  const text = _UTF8_DECODER.decode(Uint8Array.from(pendingBytes));
+  pendingBytes.length = 0;
+  return text;
+}
+
 /** Scans an ANSI-C quoted literal `$'...'` segment into `accum`. */
 function _scanAnsiCQuoted(
   input: string,
@@ -283,22 +628,29 @@ function _scanAnsiCQuoted(
   }
   let index = startIndex + 2;
   let inner = "";
+  const pendingBytes: number[] = [];
   while (index < input.length) {
     const ch = input[index];
     if (ch === "'") {
+      inner = `${inner}${_flushAnsiCBytes(pendingBytes)}`;
       accum.raw = `${accum.raw}${input.slice(startIndex, index + 1)}`;
       accum.value = `${accum.value}${inner}`;
       return { ok: true, nextIndex: index + 1 };
     }
-    if (ch === "\\" && index + 1 < input.length) {
-      const esc = input[index + 1];
-      const decoded =
-        esc === "n" ? "\n" : esc === "r" ? "\r" : esc === "t" ? "\t" : esc;
-      inner = `${inner}${decoded}`;
-      index += 2;
+    if (ch === "\\") {
+      const decoded = _decodeAnsiCEscape(input, index);
+      if (!decoded.ok) {
+        return decoded;
+      }
+      if (decoded.byte !== undefined) {
+        pendingBytes.push(decoded.byte);
+      } else {
+        inner = `${inner}${_flushAnsiCBytes(pendingBytes)}${decoded.text ?? ""}`;
+      }
+      index = decoded.nextIndex;
       continue;
     }
-    inner = `${inner}${ch}`;
+    inner = `${inner}${_flushAnsiCBytes(pendingBytes)}${ch}`;
     index += 1;
   }
   return { ok: false, reason: "Unclosed ANSI-C quote in shell command." };
@@ -326,7 +678,7 @@ function _scanDoubleQuotedStep(
     return { ok: true, nextIndex: index + 2 };
   }
   if (ch === "$") {
-    return _scanDollar(input, index, accum);
+    return _scanDollar(input, index, accum, true);
   }
   if (ch === "`") {
     const bt = _scanBacktickSubstitution(input, index);
@@ -412,7 +764,7 @@ function _scanUnquotedChar(
     return _scanDoubleQuoted(input, index + 1, accum);
   }
   if (ch === "$") {
-    return _scanDollar(input, index, accum);
+    return _scanDollar(input, index, accum, true);
   }
   if (ch === "`") {
     const bt = _scanBacktickSubstitution(input, index);
@@ -537,13 +889,12 @@ function _extractHeredocEmbedded(body: string): {
       index += 2;
       continue;
     }
-    if (ch === "$" && body[index + 1] === "(" && body[index + 2] !== "(") {
-      const parsed = _scanParenSubstitution(body, index + 1);
-      if (!parsed.ok) {
+    if (ch === "$") {
+      const scanned = _scanNestedDollar(body, index, commands, false, 0);
+      if (!scanned.ok) {
         return { ok: false, commands };
       }
-      commands.push(parsed.inner);
-      index = parsed.nextIndex;
+      index = scanned.nextIndex;
       continue;
     }
     if (ch === "`") {
