@@ -1,4 +1,4 @@
-import type { FileHandle, lstat, open } from "node:fs/promises";
+import type { FileHandle, lstat, open, opendir } from "node:fs/promises";
 import { z } from "zod";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 
@@ -153,6 +153,12 @@ export type PublishManifestOptions = {
 export type FileCaptureIo = {
   lstat: typeof lstat;
   open: typeof open;
+};
+
+/** Injectable directory-walk primitives for deterministic race tests. */
+export type PlainWalkIo = {
+  lstat: typeof lstat;
+  opendir: typeof opendir;
 };
 
 /** Options for safely inspecting, hashing, and optionally copying one file. */

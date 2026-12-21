@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import type { ChildProcessByStdio } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { isPathWithin, isProtectedComponent } from "../safety/paths.ts";
 import { getErrnoCode } from "../safety/pathsGitHelpers.ts";
@@ -13,6 +13,8 @@ const _GIT_LIST_TIMEOUT_MS = 15_000;
 const _GIT_MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 const _GIT_MAX_STDERR_BYTES = 64 * 1024;
 const _ALLOWED_ENV_KEYS: readonly string[] = ["PATH", "TZ"];
+const _GIT_ACCESS_WARNING_PATTERN =
+  /^warning: (?:could not open directory|unable to access) '(.+)': [^\r\n]+$/;
 
 /** Options for executing a bounded NUL-delimited Git listing subprocess. */
 export type BoundedGitCommandOptions = {
@@ -20,6 +22,12 @@ export type BoundedGitCommandOptions = {
   gitArguments: readonly string[];
   timeoutMs?: number;
   maxStdoutBytes?: number;
+};
+
+/** Decoded stdout entries and bounded stderr text from a Git command. */
+export type BoundedGitCommandResult = {
+  entries: string[];
+  stderr: string;
 };
 
 /** Options for checking whether an entry falls under protected roots. */
@@ -49,7 +57,7 @@ type GitStreamCollector = {
   onStdoutChunk: (chunk: Buffer) => string | undefined;
   onStderrChunk: (chunk: Buffer) => string | undefined;
   finalizeEntries: () =>
-    | { ok: true; entries: string[] }
+    | { ok: true; result: BoundedGitCommandResult }
     | { ok: false; error: string };
 };
 
@@ -59,7 +67,7 @@ type AttachGitListenersOptions = {
   timeoutHandle: ReturnType<typeof setTimeout>;
   isSettled: () => boolean;
   onFail: (message: string, cause?: unknown) => void;
-  onResolve: (entries: string[]) => void;
+  onResolve: (result: BoundedGitCommandResult) => void;
 };
 
 /** Builds a clean read-only environment for Git enumeration subprocesses. */
@@ -97,9 +105,25 @@ function _extractNulEntries(accumulated: Buffer): {
   return { extracted, remainder };
 }
 
+/** Appends one stdout chunk, extracting NUL entries and returning remainder. */
+function _appendStdoutNulChunk(
+  pendingStdout: Buffer,
+  chunk: Buffer,
+  entries: string[],
+): Buffer {
+  const combined =
+    pendingStdout.length === 0 ? chunk : Buffer.concat([pendingStdout, chunk]);
+  const { extracted, remainder } = _extractNulEntries(combined);
+  extracted.forEach((entry) => {
+    entries.push(entry);
+  });
+  return remainder;
+}
+
 /** Creates a bounded NUL-delimited stdout/stderr stream collector. */
 function _createGitStreamCollector(maxStdoutBytes: number): GitStreamCollector {
   const entries: string[] = [];
+  const stderrChunks: Buffer[] = [];
   let pendingStdout: Buffer = Buffer.alloc(0);
   let stdoutBytes = 0;
   let stderrBytes = 0;
@@ -110,22 +134,16 @@ function _createGitStreamCollector(maxStdoutBytes: number): GitStreamCollector {
       if (stdoutBytes > maxStdoutBytes) {
         return "Git enumeration output exceeded byte limit.";
       }
-      const combined =
-        pendingStdout.length === 0
-          ? chunk
-          : Buffer.concat([pendingStdout, chunk]);
-      const { extracted, remainder } = _extractNulEntries(combined);
-      extracted.forEach((entry) => {
-        entries.push(entry);
-      });
-      pendingStdout = remainder;
+      pendingStdout = _appendStdoutNulChunk(pendingStdout, chunk, entries);
       return undefined;
     },
     onStderrChunk: (chunk) => {
       stderrBytes += chunk.length;
-      return stderrBytes > _GIT_MAX_STDERR_BYTES
-        ? "Git enumeration stderr exceeded byte limit."
-        : undefined;
+      if (stderrBytes > _GIT_MAX_STDERR_BYTES) {
+        return "Git enumeration stderr exceeded byte limit.";
+      }
+      stderrChunks.push(chunk);
+      return undefined;
     },
     finalizeEntries: () => {
       if (pendingStdout.length > 0) {
@@ -134,7 +152,8 @@ function _createGitStreamCollector(maxStdoutBytes: number): GitStreamCollector {
           error: "Git enumeration produced truncated NUL output.",
         };
       }
-      return { ok: true, entries };
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      return { ok: true, result: { entries, stderr } };
     },
   };
 }
@@ -145,17 +164,23 @@ function _attachGitSubprocessListeners(
 ): void {
   const { child, collector, timeoutHandle, isSettled, onFail, onResolve } =
     options;
-  child.stdout.on("data", (chunk: Buffer) => {
-    const errorMessage = collector.onStdoutChunk(chunk);
+  const onChunk = (
+    chunk: Buffer,
+    collectChunk: (data: Buffer) => string | undefined,
+  ): void => {
+    if (isSettled()) {
+      return;
+    }
+    const errorMessage = collectChunk(chunk);
     if (errorMessage !== undefined) {
       onFail(errorMessage);
     }
+  };
+  child.stdout.on("data", (chunk: Buffer) => {
+    onChunk(chunk, collector.onStdoutChunk);
   });
   child.stderr.on("data", (chunk: Buffer) => {
-    const errorMessage = collector.onStderrChunk(chunk);
-    if (errorMessage !== undefined) {
-      onFail(errorMessage);
-    }
+    onChunk(chunk, collector.onStderrChunk);
   });
   child.on("error", (error) => {
     onFail("Failed to spawn git for workspace enumeration.", error);
@@ -174,7 +199,7 @@ function _attachGitSubprocessListeners(
       onFail(finalized.error);
       return;
     }
-    onResolve(finalized.entries);
+    onResolve(finalized.result);
   });
 }
 
@@ -192,11 +217,11 @@ function _spawnGitNulChild(
 
 /**
  * Runs a bounded read-only `git --no-optional-locks` command and decodes
- * NUL-terminated stdout entries, aborting on timeout, overflow, or errors.
+ * NUL-terminated stdout entries and bounded stderr text.
  */
 export function runBoundedGitNulCommand(
   options: Readonly<BoundedGitCommandOptions>,
-): Promise<string[]> {
+): Promise<BoundedGitCommandResult> {
   const timeoutMs = options.timeoutMs ?? _GIT_LIST_TIMEOUT_MS;
   const maxStdoutBytes = options.maxStdoutBytes ?? _GIT_MAX_STDOUT_BYTES;
   return new Promise((resolvePromise, rejectPromise) => {
@@ -209,6 +234,8 @@ export function runBoundedGitNulCommand(
       }
       settled = true;
       clearTimeout(timeoutHandle);
+      child.stdout.destroy();
+      child.stderr.destroy();
       child.kill("SIGKILL");
       const wrapped =
         cause === undefined
@@ -228,9 +255,9 @@ export function runBoundedGitNulCommand(
         return settled;
       },
       onFail,
-      onResolve: (entries) => {
+      onResolve: (result) => {
         settled = true;
-        resolvePromise(entries);
+        resolvePromise(result);
       },
     });
   });
@@ -420,4 +447,151 @@ export function createPathCollisionTracker(
       return false;
     },
   };
+}
+
+/** Maps Git top-level-relative segments into segments strictly inside cwd. */
+function _toWorkspaceRelativeSegments(
+  workspace: Readonly<Workspace>,
+  topLevelSegments: readonly string[],
+): string[] | undefined {
+  if (workspace.git.status !== "repo") {
+    return undefined;
+  }
+  const relativeCwd = relative(workspace.git.topLevel, workspace.cwd);
+  if (
+    relativeCwd === ".." ||
+    relativeCwd.startsWith(`..${sep}`) ||
+    isAbsolute(relativeCwd)
+  ) {
+    return undefined;
+  }
+  const cwdPrefixSegments = relativeCwd === "" ? [] : relativeCwd.split(sep);
+  if (topLevelSegments.length <= cwdPrefixSegments.length) {
+    return undefined;
+  }
+  const matchesPrefix = cwdPrefixSegments.every((prefixSegment, index) => {
+    const candidate = topLevelSegments[index];
+    if (candidate === undefined) {
+      return false;
+    }
+    return (
+      buildPathComparisonKey(candidate, workspace.isCaseInsensitive) ===
+      buildPathComparisonKey(prefixSegment, workspace.isCaseInsensitive)
+    );
+  });
+  if (!matchesPrefix) {
+    return undefined;
+  }
+  return topLevelSegments.slice(cwdPrefixSegments.length);
+}
+
+/** Checks whether an unreadable warned path resolves to a protected entry. */
+async function _isProtectedUnreadableWarningPath(
+  workspace: Readonly<Workspace>,
+  workspaceRelativeSegments: readonly string[],
+): Promise<boolean> {
+  let currentPath = workspace.cwd;
+  for (
+    let index = 0;
+    index < workspaceRelativeSegments.length - 1;
+    index += 1
+  ) {
+    const segment = workspaceRelativeSegments[index];
+    if (segment === undefined) {
+      break;
+    }
+    currentPath = join(currentPath, segment);
+    const parentStats = await lstat(currentPath, { bigint: true });
+    if (parentStats.isSymbolicLink() || !parentStats.isDirectory()) {
+      return false;
+    }
+  }
+  const absolutePath = join(workspace.cwd, ...workspaceRelativeSegments);
+  const targetStats = await lstat(absolutePath, { bigint: true });
+  if (targetStats.isSymbolicLink()) {
+    return false;
+  }
+  const identity: FileIdentity = {
+    dev: targetStats.dev,
+    ino: targetStats.ino,
+  };
+  return isProtectedWorkspacePathOrIdentity({
+    workspace,
+    absolutePath,
+    identity,
+  });
+}
+
+/** Validates one Git stderr warning line, failing closed unless excluded. */
+async function _validateSingleGitWarningLine(
+  options: Readonly<{
+    workspace: Readonly<Workspace>;
+    warningLine: string;
+    omissionTracker: OmissionTracker;
+  }>,
+): Promise<void> {
+  const { workspace, warningLine, omissionTracker } = options;
+  const match = _GIT_ACCESS_WARNING_PATTERN.exec(warningLine);
+  const rawWarningPath = match?.[1];
+  if (rawWarningPath === undefined) {
+    throw new Error("Git enumeration emitted an unexpected stderr warning.");
+  }
+  const trimmedPath = rawWarningPath.endsWith("/")
+    ? rawWarningPath.slice(0, -1)
+    : rawWarningPath;
+  const topLevelSegments = validateRelativePathSegments(trimmedPath);
+  const workspaceRelativeSegments = _toWorkspaceRelativeSegments(
+    workspace,
+    topLevelSegments,
+  );
+  if (workspaceRelativeSegments === undefined) {
+    throw new Error("Git enumeration skipped an unreadable path.");
+  }
+  const lexicalExclusion = findLexicalExclusion({
+    segments: workspaceRelativeSegments,
+    isCaseInsensitive: workspace.isCaseInsensitive,
+  });
+  if (lexicalExclusion !== undefined) {
+    omissionTracker.record(lexicalExclusion.kind, lexicalExclusion.key);
+    return;
+  }
+  const isProtected = await _isProtectedUnreadableWarningPath(
+    workspace,
+    workspaceRelativeSegments,
+  );
+  if (isProtected) {
+    omissionTracker.record("protected", workspaceRelativeSegments.join("/"));
+    return;
+  }
+  throw new Error(
+    "Git enumeration skipped an unreadable workspace directory or file.",
+  );
+}
+
+/**
+ * Validates bounded stderr from a zero-exit `git ls-files` call, failing
+ * closed unless every warning line maps to an excluded or protected path.
+ */
+export async function validateGitListingStderr(
+  options: Readonly<{
+    workspace: Readonly<Workspace>;
+    stderrText: string;
+    omissionTracker: OmissionTracker;
+  }>,
+): Promise<void> {
+  const warningLines = options.stderrText
+    .split(/\r?\n/)
+    .map((line) => {
+      return line.trim();
+    })
+    .filter((line) => {
+      return line.length > 0;
+    });
+  for (const warningLine of warningLines) {
+    await _validateSingleGitWarningLine({
+      workspace: options.workspace,
+      warningLine,
+      omissionTracker: options.omissionTracker,
+    });
+  }
 }

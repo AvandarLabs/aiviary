@@ -305,9 +305,9 @@ async function _readAndVerifyOpenHandle(
 }
 
 /**
- * Safely opens one regular workspace file with `O_NOFOLLOW`, verifies before
- * and after identity, size, mode, and read completeness, and hashes (and
- * optionally copies) its bytes within `remainingBytes`.
+ * Safely opens one regular workspace file with `O_NOFOLLOW` and `O_NONBLOCK`,
+ * verifies before and after identity, size, mode, and read completeness, and
+ * hashes (and optionally copies) its bytes within `remainingBytes`.
  */
 export async function inspectRegularFileAndHash(
   options: Readonly<InspectRegularFileOptions>,
@@ -334,7 +334,9 @@ export async function inspectRegularFileAndHash(
   }
   const sourceHandle = await openFunction(
     absolutePath,
-    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+    fsConstants.O_RDONLY |
+      fsConstants.O_NOFOLLOW |
+      (fsConstants.O_NONBLOCK ?? 0),
   );
   try {
     return await _readAndVerifyOpenHandle({

@@ -1,6 +1,6 @@
 import type { BigIntStats } from "node:fs";
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { join, sep } from "node:path";
 import { getErrnoCode } from "../safety/pathsGitHelpers.ts";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 import {
@@ -55,7 +55,7 @@ type RescanRetainedPathOptions = {
 
 type RetainedRescanOutcome =
   | { status: "absent" }
-  | { status: "present"; record: SnapshotFileRecord };
+  | { status: "present"; relativePath: string; record: SnapshotFileRecord };
 
 type CheckpointHandleOptions = {
   workspace: Readonly<Workspace>;
@@ -290,6 +290,35 @@ async function _isRetainedPathHashable(
   );
 }
 
+/** Resolves live on-disk relative casing on case-insensitive filesystems. */
+async function _resolveLiveRetainedRelativePath(
+  workspace: Readonly<Workspace>,
+  relativePath: string,
+): Promise<string> {
+  if (!workspace.isCaseInsensitive) {
+    return relativePath;
+  }
+  const segments = validateRelativePathSegments(relativePath);
+  const canonicalAbsolute = await realpath(join(workspace.cwd, ...segments));
+  const cwdPrefix = workspace.cwd.endsWith(sep)
+    ? workspace.cwd
+    : `${workspace.cwd}${sep}`;
+  if (!canonicalAbsolute.startsWith(cwdPrefix)) {
+    throw new Error("Retained file resolved outside canonical workspace root.");
+  }
+  const liveRelativePath = canonicalAbsolute
+    .slice(cwdPrefix.length)
+    .split(sep)
+    .join("/");
+  validateRelativePathSegments(liveRelativePath);
+  const originalKey = buildPathComparisonKey(relativePath, true);
+  const liveKey = buildPathComparisonKey(liveRelativePath, true);
+  if (liveKey !== originalKey) {
+    throw new Error("Retained file path target changed during rescan.");
+  }
+  return liveRelativePath;
+}
+
 /** Rescans one retained path that is no longer returned by enumeration. */
 async function _rescanRetainedOnlyPath(
   options: Readonly<RescanRetainedPathOptions>,
@@ -302,16 +331,21 @@ async function _rescanRetainedOnlyPath(
   if (!isHashable) {
     return { status: "absent" };
   }
+  const liveRelativePath = await _resolveLiveRetainedRelativePath(
+    options.workspace,
+    options.relativePath,
+  );
   if (options.countedFileTotal + 1 > MAX_CHECKPOINT_FILES) {
     throw new Error("Rescan exceeded checkpoint file count limit.");
   }
   const inspected = await inspectRegularFileAndHash({
     workspace: options.workspace,
-    relativePath: options.relativePath,
+    relativePath: liveRelativePath,
     remainingBytes: options.remainingBytes,
   });
   return {
     status: "present",
+    relativePath: liveRelativePath,
     record: {
       mode: inspected.mode,
       size: inspected.size,
@@ -366,6 +400,7 @@ async function _rescanWorkspace(
     workspace,
     enumeration,
   );
+  const seenKeys = new Set<string>(enumeratedKeys);
   let countedFileTotal = enumeration.paths.length;
   const nestedRepoChecker = createNestedRepoChecker();
   for (const retainedPath of retainedPaths) {
@@ -373,9 +408,10 @@ async function _rescanWorkspace(
       retainedPath,
       workspace.isCaseInsensitive,
     );
-    if (enumeratedKeys.has(key)) {
+    if (seenKeys.has(key)) {
       continue;
     }
+    seenKeys.add(key);
     const outcome = await _rescanRetainedOnlyPath({
       workspace,
       relativePath: retainedPath,
@@ -388,24 +424,27 @@ async function _rescanWorkspace(
     } else {
       countedFileTotal += 1;
       snapshot.totalBytes += outcome.record.size;
-      snapshot.presentFiles.set(retainedPath, outcome.record);
+      snapshot.presentFiles.set(outcome.relativePath, outcome.record);
     }
   }
   await assertWorkspaceCwdIntact(workspace);
   return snapshot;
 }
 
-/** Builds the set of retained paths across baseline and previous snapshots. */
+/** Builds the set of retained paths across previous and baseline snapshots. */
 function _buildRetainedPathSet(
   baselinePaths: ReadonlySet<string>,
   previousSnapshot: Readonly<WorkspaceSnapshot> | undefined,
 ): Set<string> {
-  const retainedPaths = new Set<string>(baselinePaths);
+  const retainedPaths = new Set<string>();
   if (previousSnapshot !== undefined) {
     previousSnapshot.presentFiles.forEach((_record, relativePath) => {
       retainedPaths.add(relativePath);
     });
   }
+  baselinePaths.forEach((relativePath) => {
+    retainedPaths.add(relativePath);
+  });
   return retainedPaths;
 }
 
@@ -413,7 +452,7 @@ function _buildRetainedPathSet(
 async function _runObservationStep(
   workspace: Readonly<Workspace>,
   baselinePaths: ReadonlySet<string>,
-  previousSnapshot: WorkspaceSnapshot | undefined,
+  previousSnapshot: Readonly<WorkspaceSnapshot> | undefined,
 ): Promise<{
   outcome: CheckpointObservation;
   updatedSnapshot: WorkspaceSnapshot | undefined;

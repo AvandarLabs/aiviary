@@ -3,11 +3,13 @@ import { lstat, opendir } from "node:fs/promises";
 import { join } from "node:path";
 import { discoverGitRoots, isProtectedComponent } from "../safety/paths.ts";
 import { getErrnoCode } from "../safety/pathsGitHelpers.ts";
+import { areIdentitiesEqual } from "../safety/pathsResolverHelpers.ts";
 import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 import {
   MAX_CHECKPOINT_FILES,
   type EnumerationResult,
   type OmissionKind,
+  type PlainWalkIo,
   type WorkspaceEnumerationDetail,
 } from "./checkpoint.types.ts";
 import {
@@ -18,11 +20,13 @@ import {
   findLexicalExclusion,
   isProtectedWorkspacePathOrIdentity,
   runBoundedGitNulCommand,
+  validateGitListingStderr,
   validateRelativePathSegments,
   type NestedRepoChecker,
   type OmissionTracker,
   type PathCollisionTracker,
 } from "./enumerateHelpers.ts";
+import { assertSafeParentChain } from "./fileCaptureHelpers.ts";
 
 const _MAX_PLAIN_WALK_ENTRIES = 200_000;
 const _MAX_PLAIN_WALK_DEPTH = 256;
@@ -101,16 +105,23 @@ type InspectPlainEntryOptions = {
   depth: number;
   entryName: string;
   nestedRepoChecker: NestedRepoChecker;
+  lstatFunction: typeof lstat;
 };
 
 type PlainEntryOutcome =
   | { status: "included"; relativePath: string }
-  | { status: "directory"; relativeDirectory: string; depth: number }
+  | {
+      status: "directory";
+      relativeDirectory: string;
+      depth: number;
+      identity: FileIdentity;
+    }
   | { status: "omitted"; kind: OmissionKind; dedupeKey?: string };
 
 type PlainDirectoryQueueItem = {
   relativeDirectory: string;
   depth: number;
+  identity: FileIdentity;
 };
 
 type PlainWalkContext = {
@@ -118,6 +129,7 @@ type PlainWalkContext = {
   omissionTracker: OmissionTracker;
   collisionTracker: PathCollisionTracker;
   nestedRepoChecker: NestedRepoChecker;
+  lstatFunction: typeof lstat;
   onEnqueueDirectory: (item: Readonly<PlainDirectoryQueueItem>) => void;
   onIncludePath: (relativePath: string) => void;
 };
@@ -350,10 +362,11 @@ async function _evaluateGitListedEntry(
 /** Runs the two bounded read-only Git listings needed for enumeration. */
 async function _listGitWorkspacePaths(workspace: Readonly<Workspace>): Promise<{
   allRawEntries: string[];
+  allRawStderr: string;
   cachedPaths: Set<string>;
   gitlinkPaths: Set<string>;
 }> {
-  const [allRawEntries, cachedStageRecords] = await Promise.all([
+  const [allRawResult, cachedStageResult] = await Promise.all([
     runBoundedGitNulCommand({
       cwd: workspace.cwd,
       gitArguments: [
@@ -371,9 +384,18 @@ async function _listGitWorkspacePaths(workspace: Readonly<Workspace>): Promise<{
       gitArguments: ["ls-files", "-z", "--cached", "--stage", "--", "."],
     }),
   ]);
-  const { cachedPaths, gitlinkPaths } =
-    _parseCachedStageRecords(cachedStageRecords);
-  return { allRawEntries, cachedPaths, gitlinkPaths };
+  if (cachedStageResult.stderr.trim() !== "") {
+    throw new Error("Git cached index listing emitted unexpected warnings.");
+  }
+  const { cachedPaths, gitlinkPaths } = _parseCachedStageRecords(
+    cachedStageResult.entries,
+  );
+  return {
+    allRawEntries: allRawResult.entries,
+    allRawStderr: allRawResult.stderr,
+    cachedPaths,
+    gitlinkPaths,
+  };
 }
 
 /** Creates a bounded included-path collector enforcing the 10,000-file cap. */
@@ -463,9 +485,14 @@ function _createGitCollector(
 async function _enumerateGitWorkspace(
   workspace: Readonly<Workspace>,
 ): Promise<WorkspaceEnumerationDetail> {
-  const { allRawEntries, cachedPaths, gitlinkPaths } =
+  const { allRawEntries, allRawStderr, cachedPaths, gitlinkPaths } =
     await _listGitWorkspacePaths(workspace);
   const collector = _createGitCollector(workspace, cachedPaths, gitlinkPaths);
+  await validateGitListingStderr({
+    workspace,
+    stderrText: allRawStderr,
+    omissionTracker: collector.context.omissionTracker,
+  });
   for (const rawEntry of allRawEntries) {
     await _evaluateGitListedEntry(collector.context, rawEntry);
   }
@@ -516,6 +543,7 @@ async function _classifyPlainDirectory(
     status: "directory",
     relativeDirectory: options.relativePath,
     depth: options.depth + 1,
+    identity: { dev: options.stats.dev, ino: options.stats.ino },
   };
 }
 
@@ -562,7 +590,7 @@ async function _inspectPlainWalkEntry(
     return { status: "omitted", kind: nameExclusion, dedupeKey: relativePath };
   }
   const absolutePath = join(options.workspace.cwd, ...relativePath.split("/"));
-  const stats = await lstat(absolutePath, { bigint: true });
+  const stats = await options.lstatFunction(absolutePath, { bigint: true });
   return _classifyPlainEntryStats({
     workspace: options.workspace,
     relativePath,
@@ -575,10 +603,15 @@ async function _inspectPlainWalkEntry(
 
 /** Reads sorted direct entry names of one directory within remaining budget. */
 async function _readSortedDirectoryEntries(
-  absoluteDirectory: string,
-  remainingEntryBudget: number,
+  options: Readonly<{
+    absoluteDirectory: string;
+    remainingEntryBudget: number;
+    opendirFunction: typeof opendir;
+  }>,
 ): Promise<string[]> {
-  const directoryHandle = await opendir(absoluteDirectory);
+  const directoryHandle = await options.opendirFunction(
+    options.absoluteDirectory,
+  );
   const entryNames: string[] = [];
   try {
     while (true) {
@@ -586,7 +619,7 @@ async function _readSortedDirectoryEntries(
       if (entry === null) {
         break;
       }
-      if (entryNames.length >= remainingEntryBudget) {
+      if (entryNames.length >= options.remainingEntryBudget) {
         throw new Error("Plain directory walk exceeded entry scan bound.");
       }
       entryNames.push(entry.name);
@@ -596,6 +629,35 @@ async function _readSortedDirectoryEntries(
   }
   entryNames.sort();
   return entryNames;
+}
+
+/** Verifies a queued plain directory and parents stay real and unchanged. */
+async function _assertQueuedPlainDirectoryIntact(
+  options: Readonly<{
+    workspace: Readonly<Workspace>;
+    queueEntry: Readonly<PlainDirectoryQueueItem>;
+    absoluteDirectory: string;
+    lstatFunction: typeof lstat;
+  }>,
+): Promise<void> {
+  const { workspace, queueEntry, absoluteDirectory, lstatFunction } = options;
+  if (queueEntry.relativeDirectory !== "") {
+    const segments = validateRelativePathSegments(queueEntry.relativeDirectory);
+    await assertSafeParentChain({ workspace, segments, lstatFunction });
+  }
+  const liveStats = await lstatFunction(absoluteDirectory, { bigint: true });
+  if (liveStats.isSymbolicLink() || !liveStats.isDirectory()) {
+    throw new Error(
+      "Queued workspace directory changed to a symlink or non-directory.",
+    );
+  }
+  const liveIdentity: FileIdentity = {
+    dev: liveStats.dev,
+    ino: liveStats.ino,
+  };
+  if (!areIdentitiesEqual(liveIdentity, queueEntry.identity)) {
+    throw new Error("Queued workspace directory identity changed during walk.");
+  }
 }
 
 /** Processes sorted entry names for one plain-folder directory. */
@@ -611,23 +673,33 @@ async function _applyPlainDirectoryEntries(
       depth: queueEntry.depth,
       entryName,
       nestedRepoChecker: context.nestedRepoChecker,
+      lstatFunction: context.lstatFunction,
     });
     if (outcome.status === "omitted") {
       context.omissionTracker.record(outcome.kind, outcome.dedupeKey);
     } else if (outcome.status === "directory") {
-      context.onEnqueueDirectory({
-        relativeDirectory: outcome.relativeDirectory,
-        depth: outcome.depth,
-      });
-    } else {
-      context.collisionTracker.isDuplicateOrRecord(outcome.relativePath);
+      if (
+        !context.collisionTracker.isDuplicateOrRecord(outcome.relativeDirectory)
+      ) {
+        context.onEnqueueDirectory({
+          relativeDirectory: outcome.relativeDirectory,
+          depth: outcome.depth,
+          identity: outcome.identity,
+        });
+      }
+    } else if (
+      !context.collisionTracker.isDuplicateOrRecord(outcome.relativePath)
+    ) {
       context.onIncludePath(outcome.relativePath);
     }
   }
 }
 
 /** Creates a bounded plain-folder walker collector and directory queue. */
-function _createPlainWalkCollector(workspace: Readonly<Workspace>): {
+function _createPlainWalkCollector(
+  workspace: Readonly<Workspace>,
+  lstatFunction: typeof lstat,
+): {
   context: PlainWalkContext;
   directoryQueue: PlainDirectoryQueueItem[];
   getResult: () => WorkspaceEnumerationDetail;
@@ -639,13 +711,14 @@ function _createPlainWalkCollector(workspace: Readonly<Workspace>): {
   );
   const nestedRepoChecker = createNestedRepoChecker();
   const directoryQueue: PlainDirectoryQueueItem[] = [
-    { relativeDirectory: "", depth: 0 },
+    { relativeDirectory: "", depth: 0, identity: workspace.cwdIdentity },
   ];
   const context: PlainWalkContext = {
     workspace,
     omissionTracker,
     collisionTracker,
     nestedRepoChecker,
+    lstatFunction,
     onEnqueueDirectory: (item) => {
       directoryQueue.push({ ...item });
     },
@@ -671,8 +744,9 @@ function _createPlainWalkCollector(workspace: Readonly<Workspace>): {
 /** Walks a confirmed non-repository directory using bounded `opendir`. */
 async function _enumeratePlainWorkspace(
   workspace: Readonly<Workspace>,
+  plainWalkIo: Readonly<PlainWalkIo>,
 ): Promise<WorkspaceEnumerationDetail> {
-  const collector = _createPlainWalkCollector(workspace);
+  const collector = _createPlainWalkCollector(workspace, plainWalkIo.lstat);
   let visitedEntryCount = 0;
   while (collector.directoryQueue.length > 0) {
     const queueEntry = collector.directoryQueue.shift();
@@ -683,10 +757,23 @@ async function _enumeratePlainWorkspace(
       queueEntry.relativeDirectory === ""
         ? workspace.cwd
         : join(workspace.cwd, ...queueEntry.relativeDirectory.split("/"));
-    const entryNames = await _readSortedDirectoryEntries(
+    await _assertQueuedPlainDirectoryIntact({
+      workspace,
+      queueEntry,
       absoluteDirectory,
-      _MAX_PLAIN_WALK_ENTRIES - visitedEntryCount,
-    );
+      lstatFunction: plainWalkIo.lstat,
+    });
+    const entryNames = await _readSortedDirectoryEntries({
+      absoluteDirectory,
+      remainingEntryBudget: _MAX_PLAIN_WALK_ENTRIES - visitedEntryCount,
+      opendirFunction: plainWalkIo.opendir,
+    });
+    await _assertQueuedPlainDirectoryIntact({
+      workspace,
+      queueEntry,
+      absoluteDirectory,
+      lstatFunction: plainWalkIo.lstat,
+    });
     visitedEntryCount += entryNames.length;
     await _applyPlainDirectoryEntries(
       collector.context,
@@ -703,6 +790,7 @@ async function _enumeratePlainWorkspace(
  */
 export async function enumerateDetailed(
   workspace: Readonly<Workspace>,
+  options: Readonly<{ plainWalkIo?: Partial<PlainWalkIo> }> = {},
 ): Promise<WorkspaceEnumerationDetail> {
   await assertWorkspaceCwdIntact(workspace);
   if (workspace.git.status === "error") {
@@ -719,7 +807,10 @@ export async function enumerateDetailed(
       "Cannot use plain-directory enumeration when Git state is not confirmed none.",
     );
   }
-  return _enumeratePlainWorkspace(workspace);
+  return _enumeratePlainWorkspace(workspace, {
+    lstat: options.plainWalkIo?.lstat ?? lstat,
+    opendir: options.plainWalkIo?.opendir ?? opendir,
+  });
 }
 
 /**

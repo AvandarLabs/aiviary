@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import type { Dirent } from "node:fs";
 import {
   chmod,
   link,
   lstat,
   mkdir,
   open,
+  opendir,
   readdir,
   readFile,
   rename,
@@ -32,7 +35,7 @@ import {
   runCheckpointGit,
 } from "./checkpointTestHelpers.ts";
 import type { CheckpointTempFixture } from "./checkpointTestHelpers.ts";
-import { enumerate } from "./enumerate.ts";
+import { enumerate, enumerateDetailed } from "./enumerate.ts";
 import { inspectRegularFileAndHash } from "./fileCaptureHelpers.ts";
 import {
   createPrivateRunStorage,
@@ -287,6 +290,150 @@ describe("enumerate", () => {
 
     await expect(enumerate(workspace)).rejects.toThrow(/collision/i);
   });
+
+  it("skips duplicate opendir entries in plain-folder walk instead of emitting duplicate paths", async () => {
+    const fixture = await _makeFixture();
+    await writeFile(join(fixture.cwd, "dup.txt"), "hello\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+
+    const result = await enumerateDetailed(workspace, {
+      plainWalkIo: {
+        opendir: async (directoryPath, options) => {
+          const realHandle = await opendir(directoryPath, options);
+          if (String(directoryPath) !== workspace.cwd) {
+            return realHandle;
+          }
+          let replayedDuplicate = false;
+          let cachedDuplicateEntry: Dirent | null = null;
+          return {
+            path: realHandle.path,
+            read: async () => {
+              if (cachedDuplicateEntry !== null && !replayedDuplicate) {
+                replayedDuplicate = true;
+                return cachedDuplicateEntry;
+              }
+              const entry = await realHandle.read();
+              if (entry !== null && entry.name === "dup.txt") {
+                cachedDuplicateEntry = entry;
+              }
+              return entry;
+            },
+            close: () => {
+              return realHandle.close();
+            },
+          } as Awaited<ReturnType<typeof opendir>>;
+        },
+      },
+    });
+
+    expect(result.paths).toEqual(["dup.txt"]);
+  });
+
+  it("rejects queued plain-folder directories swapped to symlinks or replaced before opendir", async () => {
+    const symlinkFixture = await _makeFixture();
+    await mkdir(join(symlinkFixture.cwd, "dir-a"), { recursive: true });
+    await mkdir(join(symlinkFixture.cwd, "dir-b"), { recursive: true });
+    await writeFile(join(symlinkFixture.cwd, "dir-a", "a.txt"), "a\n", "utf8");
+    await writeFile(join(symlinkFixture.cwd, "dir-b", "b.txt"), "b\n", "utf8");
+    const outsideDir = join(symlinkFixture.root, "outside-plain");
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(join(outsideDir, "secret.txt"), "outside\n", "utf8");
+
+    const symlinkWorkspace = await createWorkspace({
+      cwd: symlinkFixture.cwd,
+      packageDir: symlinkFixture.packageDir,
+    });
+    const dirAPath = join(symlinkWorkspace.cwd, "dir-a");
+    const dirBPath = join(symlinkWorkspace.cwd, "dir-b");
+    await expect(
+      enumerateDetailed(symlinkWorkspace, {
+        plainWalkIo: {
+          opendir: async (directoryPath, options) => {
+            if (String(directoryPath) === dirAPath) {
+              await rm(dirBPath, { recursive: true, force: true });
+              await symlink(outsideDir, dirBPath);
+            }
+            return opendir(directoryPath, options);
+          },
+        },
+      }),
+    ).rejects.toThrow(/symlink|directory|identity/i);
+
+    const replaceFixture = await _makeFixture();
+    await mkdir(join(replaceFixture.cwd, "dir-a"), { recursive: true });
+    await mkdir(join(replaceFixture.cwd, "dir-b"), { recursive: true });
+    await writeFile(join(replaceFixture.cwd, "dir-a", "a.txt"), "a\n", "utf8");
+    await writeFile(join(replaceFixture.cwd, "dir-b", "b.txt"), "b\n", "utf8");
+
+    const replaceWorkspace = await createWorkspace({
+      cwd: replaceFixture.cwd,
+      packageDir: replaceFixture.packageDir,
+    });
+    const replaceDirA = join(replaceWorkspace.cwd, "dir-a");
+    const replaceDirB = join(replaceWorkspace.cwd, "dir-b");
+    await expect(
+      enumerateDetailed(replaceWorkspace, {
+        plainWalkIo: {
+          opendir: async (directoryPath, options) => {
+            if (String(directoryPath) === replaceDirA) {
+              await rm(replaceDirB, { recursive: true, force: true });
+              await mkdir(replaceDirB, { recursive: true });
+              await writeFile(join(replaceDirB, "new.txt"), "new\n", "utf8");
+            }
+            return opendir(directoryPath, options);
+          },
+        },
+      }),
+    ).rejects.toThrow(/identity|directory/i);
+
+    const parentSwapFixture = await _makeFixture();
+    await mkdir(join(parentSwapFixture.cwd, "a-dir", "sub"), {
+      recursive: true,
+    });
+    await mkdir(join(parentSwapFixture.cwd, "b-dir", "child"), {
+      recursive: true,
+    });
+    await writeFile(
+      join(parentSwapFixture.cwd, "a-dir", "sub", "a.txt"),
+      "a\n",
+      "utf8",
+    );
+    await writeFile(
+      join(parentSwapFixture.cwd, "b-dir", "child", "b.txt"),
+      "b\n",
+      "utf8",
+    );
+    const outsideParent = join(parentSwapFixture.root, "outside-parent");
+    await mkdir(join(outsideParent, "child"), { recursive: true });
+    await writeFile(
+      join(outsideParent, "child", "secret.txt"),
+      "secret\n",
+      "utf8",
+    );
+
+    const parentSwapWorkspace = await createWorkspace({
+      cwd: parentSwapFixture.cwd,
+      packageDir: parentSwapFixture.packageDir,
+    });
+    const aSubPath = join(parentSwapWorkspace.cwd, "a-dir", "sub");
+    const bDirPath = join(parentSwapWorkspace.cwd, "b-dir");
+    await expect(
+      enumerateDetailed(parentSwapWorkspace, {
+        plainWalkIo: {
+          opendir: async (directoryPath, options) => {
+            if (String(directoryPath) === aSubPath) {
+              await rm(bDirPath, { recursive: true, force: true });
+              await symlink(outsideParent, bDirPath);
+            }
+            return opendir(directoryPath, options);
+          },
+        },
+      }),
+    ).rejects.toThrow(/symlink|unsafe|parent/i);
+  });
 });
 
 describe("capture, storage privacy, and Git non-mutation", () => {
@@ -534,6 +681,164 @@ describe("capture, storage privacy, and Git non-mutation", () => {
         },
       }),
     ).rejects.toThrow();
+  });
+
+  it("rejects a FIFO-swap race immediately via O_NONBLOCK without hanging", async () => {
+    const fixture = await _makeFixture();
+    const targetFile = join(fixture.cwd, "fifo-swap.txt");
+    await writeFile(targetFile, "before-fifo\n", "utf8");
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+
+    let watchdogHandle: ReturnType<typeof setTimeout> | undefined;
+    const inspectPromise = inspectRegularFileAndHash({
+      workspace,
+      relativePath: "fifo-swap.txt",
+      remainingBytes: MAX_CHECKPOINT_BYTES,
+      io: {
+        open: async (filePath, flags, mode) => {
+          await unlink(targetFile);
+          await createNamedFifo(targetFile);
+          return open(filePath, flags, mode);
+        },
+      },
+    });
+    const watchdogPromise = new Promise<never>((_resolve, reject) => {
+      watchdogHandle = setTimeout(() => {
+        void open(
+          targetFile,
+          fsConstants.O_WRONLY | (fsConstants.O_NONBLOCK ?? 0),
+        )
+          .then((writerHandle) => {
+            return writerHandle.close();
+          })
+          .catch(() => {
+            return undefined;
+          });
+        reject(new Error("open() blocked on FIFO without O_NONBLOCK."));
+      }, 500);
+    });
+
+    try {
+      await expect(
+        Promise.race([inspectPromise, watchdogPromise]),
+      ).rejects.toThrow(/changed|identity|regular/i);
+    } finally {
+      if (watchdogHandle !== undefined) {
+        clearTimeout(watchdogHandle);
+      }
+      await inspectPromise.catch(() => {
+        return undefined;
+      });
+    }
+  });
+
+  it("rejects Git capture and returns unknown when an unignored subdirectory is unreadable", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const lockedDir = join(fixture.cwd, "locked");
+    await mkdir(lockedDir, { recursive: true });
+    await writeFile(join(lockedDir, "secret.txt"), "hidden\n", "utf8");
+
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const checkpoint = await capture(workspace);
+    const runsBefore = await readdir(join(fixture.birdHome, "guards"));
+
+    await chmod(lockedDir, 0o000);
+    chmodTargets.push({ targetPath: lockedDir, mode: 0o700 });
+
+    await expect(enumerate(workspace)).rejects.toThrow(
+      /unreadable|warning|git/i,
+    );
+    await expect(capture(workspace)).rejects.toThrow(/unreadable|warning|git/i);
+    expect(await readdir(join(fixture.birdHome, "guards"))).toEqual(runsBefore);
+    expect(await checkpoint.observe()).toBe("unknown");
+    expect(await checkpoint.delta()).toBe("unknown");
+
+    const subFixture = await _makeFixture();
+    await initCheckpointGitRepo(subFixture.cwd);
+    const appDir = join(subFixture.cwd, "packages", "app");
+    const appLocked = join(appDir, "locked");
+    await mkdir(appLocked, { recursive: true });
+    await writeFile(join(appLocked, "data.txt"), "x\n", "utf8");
+    await chmod(appLocked, 0o000);
+    chmodTargets.push({ targetPath: appLocked, mode: 0o700 });
+
+    const subWorkspace = await createWorkspace({
+      cwd: appDir,
+      packageDir: subFixture.packageDir,
+    });
+    await expect(capture(subWorkspace)).rejects.toThrow(
+      /unreadable|warning|git/i,
+    );
+  });
+
+  it("allows unreadable excluded directories in Git repos while rejecting unreadable .gitignore", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const appDir = join(fixture.cwd, "packages", "app");
+    const appNodeModules = join(appDir, "node_modules");
+    const appSsh = join(appDir, ".ssh");
+    await mkdir(appNodeModules, { recursive: true });
+    await mkdir(appSsh, { recursive: true });
+    await writeFile(join(appDir, "inside.txt"), "ok\n", "utf8");
+    await writeFile(join(appNodeModules, "dep.js"), "1\n", "utf8");
+    await writeFile(join(appSsh, "id_rsa"), "secret\n", "utf8");
+    await chmod(appNodeModules, 0o000);
+    await chmod(appSsh, 0o000);
+    chmodTargets.push({ targetPath: appNodeModules, mode: 0o700 });
+    chmodTargets.push({ targetPath: appSsh, mode: 0o700 });
+
+    const subWorkspace = await createWorkspace({
+      cwd: appDir,
+      packageDir: fixture.packageDir,
+    });
+    const subListed = await enumerate(subWorkspace);
+    expect(subListed.paths).toEqual(["inside.txt"]);
+    expect(subListed.omissions["node_modules"]).toBe(1);
+    expect(subListed.omissions["protected"]).toBe(1);
+
+    const rootWorkspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const rootListed = await enumerate(rootWorkspace);
+    expect(rootListed.paths).toEqual(["README.md", "packages/app/inside.txt"]);
+    expect(rootListed.omissions["node_modules"]).toBe(1);
+    expect(rootListed.omissions["protected"]).toBe(1);
+
+    const gitignorePath = join(appDir, ".gitignore");
+    await writeFile(gitignorePath, "*.tmp\n", "utf8");
+    await chmod(gitignorePath, 0o000);
+    chmodTargets.push({ targetPath: gitignorePath, mode: 0o600 });
+    await expect(enumerate(subWorkspace)).rejects.toThrow(
+      /unreadable|warning|git/i,
+    );
+
+    const embeddedFixture = await _makeFixture();
+    await initCheckpointGitRepo(embeddedFixture.cwd);
+    const embeddedBirdHome = join(embeddedFixture.cwd, "local-magpie-home");
+    const embeddedPackageDir = join(embeddedBirdHome, "launch", "package");
+    const embeddedLocked = join(embeddedBirdHome, "locked-sub");
+    await mkdir(embeddedPackageDir, { recursive: true });
+    await mkdir(embeddedLocked, { recursive: true });
+    await writeFile(join(embeddedFixture.cwd, "keep.txt"), "ok\n", "utf8");
+    await writeFile(join(embeddedLocked, "inner.txt"), "secret\n", "utf8");
+    await chmod(embeddedLocked, 0o000);
+    chmodTargets.push({ targetPath: embeddedLocked, mode: 0o700 });
+
+    const embeddedWorkspace = await createWorkspace({
+      cwd: embeddedFixture.cwd,
+      packageDir: embeddedPackageDir,
+    });
+    const embeddedListed = await enumerate(embeddedWorkspace);
+    expect(embeddedListed.paths).toEqual(["README.md", "keep.txt"]);
+    expect(embeddedListed.omissions["protected"]).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -881,6 +1186,90 @@ describe("observe and delta progress measurement", () => {
     });
     await expect(capture(lockedWorkspace)).rejects.toThrow();
   });
+
+  it("does not emit phantom changed progress after case-only rename followed by ignore rule", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    if (!workspace.isCaseInsensitive) {
+      return;
+    }
+
+    await writeFile(join(fixture.cwd, "Foo.txt"), "case-content\n", "utf8");
+    await mkdir(join(fixture.cwd, "SubDir"), { recursive: true });
+    await writeFile(
+      join(fixture.cwd, "SubDir", "Bar.txt"),
+      "nested-case\n",
+      "utf8",
+    );
+
+    const checkpoint = await capture(workspace);
+    await rename(join(fixture.cwd, "Foo.txt"), join(fixture.cwd, "foo.txt"));
+    await rename(
+      join(fixture.cwd, "SubDir", "Bar.txt"),
+      join(fixture.cwd, "SubDir", "bar.txt"),
+    );
+    await rename(join(fixture.cwd, "SubDir"), join(fixture.cwd, "subdir"));
+
+    expect(await checkpoint.observe()).toBe("changed");
+    expect(await checkpoint.delta()).toEqual({
+      added: 2,
+      changed: 0,
+      deleted: 2,
+    });
+
+    await writeFile(
+      join(fixture.cwd, ".git", "info", "exclude"),
+      "*.txt\n",
+      "utf8",
+    );
+    expect(await checkpoint.observe()).toBe("unchanged");
+    expect(await checkpoint.delta()).toEqual({
+      added: 2,
+      changed: 0,
+      deleted: 2,
+    });
+
+    await writeFile(join(fixture.cwd, "foo.txt"), "edited-after\n", "utf8");
+    expect(await checkpoint.observe()).toBe("changed");
+    expect(await checkpoint.observe()).toBe("unchanged");
+  });
+
+  it("does not double-count retained bytes after case-only rename and ignore rule", async () => {
+    const fixture = await _makeFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    if (!workspace.isCaseInsensitive) {
+      return;
+    }
+
+    const sixtyMiB = 60 * 1024 * 1024;
+    const bigPath = join(fixture.cwd, "Big.bin");
+    await writeFile(bigPath, "");
+    await truncate(bigPath, sixtyMiB);
+
+    const checkpoint = await capture(workspace);
+    await rename(bigPath, join(fixture.cwd, "big.bin"));
+    expect(await checkpoint.observe()).toBe("changed");
+
+    await writeFile(
+      join(fixture.cwd, ".git", "info", "exclude"),
+      "*.bin\n",
+      "utf8",
+    );
+    expect(await checkpoint.observe()).toBe("unchanged");
+    expect(await checkpoint.delta()).toEqual({
+      added: 1,
+      changed: 0,
+      deleted: 1,
+    });
+  }, 30_000);
 });
 
 describe("exact file-count and byte-size bounds on capture and rescan", () => {

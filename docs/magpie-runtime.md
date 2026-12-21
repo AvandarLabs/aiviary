@@ -1236,8 +1236,9 @@ automatically.
   (`LC_ALL=C`, `LANG=C`, `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`,
   `GIT_CONFIG_GLOBAL=/dev/null`). It leaves `HEAD`, refs, and `.git/index`
   untouched. Any Git failure (`workspace.git.status === "error"`, missing `git`,
-  corrupt metadata, nonzero exit, or truncated NUL output) aborts instead of
-  falling back to a directory walk.
+  corrupt metadata, nonzero exit, truncated NUL output, or unexpected stderr
+  access warnings for non-excluded paths) aborts instead of falling back to a
+  directory walk.
 - **Plain-folder walk and ignore limits:** Only when `workspace.git.status` is
   `"none"` and a fresh `discoverGitRoots(workspace.cwd)` confirms `"none"` does
   Magpie walk `cwd` with bounded `opendir`. Plain folders have no Git ignore
@@ -1255,8 +1256,8 @@ automatically.
   symlinked parent traversal, and case-insensitive path collisions abort.
 - **Hard bounds and race checks:** Capture and rescans enforce hard bounds of
   `10,000` files (`MAX_CHECKPOINT_FILES`) and `104,857,600` bytes (100 MiB,
-  `MAX_CHECKPOINT_BYTES`). Regular files are streamed through `O_NOFOLLOW`
-  handles without loading whole files into memory, verifying before-and-after
+  `MAX_CHECKPOINT_BYTES`). Regular files are streamed through
+  `O_NOFOLLOW | O_NONBLOCK` handles without loading whole files into memory, verifying before-and-after
   inode identity, size, mode, timestamps, and read completeness. Capture rejects
   unreadable files, concurrent modifications, mid-capture disappearances, or
   overflows and cleans up its newly created run directory without publishing
