@@ -139,33 +139,42 @@ function _readPostGroupRedirects(
 
 /** Strips leading `builtin` or `command` prefixes for directory commands. */
 function _unwrapDirBuiltinWords(words: readonly ShellWord[]): ShellWord[] {
-  const head = words[0];
-  if (head === undefined) {
-    return [];
-  }
-  const headName = posix.basename(head.value);
-  if (headName === "builtin") {
-    const rest = words.slice(1);
-    return rest[0]?.value === "--" ? rest.slice(1) : rest;
-  }
-  if (headName === "command") {
-    let idx = 1;
-    while (idx < words.length) {
-      const val = words[idx]?.value ?? "";
-      if (val === "-v" || val === "-V") {
-        return [];
-      }
-      if (val === "--") {
-        return words.slice(idx + 1);
-      }
-      if (!val.startsWith("-")) {
-        break;
-      }
-      idx += 1;
+  let current = [...words];
+  let steps = 0;
+  while (current.length > 0 && steps < 8) {
+    steps += 1;
+    const head = current[0];
+    if (head === undefined) {
+      return [];
     }
-    return words.slice(idx);
+    const headName = posix.basename(head.value);
+    if (headName === "builtin") {
+      const rest = current.slice(1);
+      current = rest[0]?.value === "--" ? rest.slice(1) : rest;
+      continue;
+    }
+    if (headName === "command") {
+      let idx = 1;
+      while (idx < current.length) {
+        const val = current[idx]?.value ?? "";
+        if (!val.startsWith("--") && val.startsWith("-") && /[vV]/.test(val)) {
+          return [];
+        }
+        if (val === "--") {
+          idx += 1;
+          break;
+        }
+        if (!val.startsWith("-") || val === "-") {
+          break;
+        }
+        idx += 1;
+      }
+      current = current.slice(idx);
+      continue;
+    }
+    break;
   }
-  return [...words];
+  return current;
 }
 
 /** Extracts the literal operand of `cd` if statically resolvable. */
@@ -230,14 +239,27 @@ function _applyDirectoryChange(
 }
 
 type SavedSubshellFrame = {
+  kind: "subshell";
   ctx: CommandContext;
   listHasCd: boolean;
   inOrBranch: boolean;
 };
 
+type SavedCaseFrame = {
+  kind: "case";
+  phase: "word" | "in" | "pattern" | "body";
+  hasLeadingParen: boolean;
+  hasPatternToken: boolean;
+  patternParenDepth: number;
+  outerListHasCd: boolean;
+  outerInOrBranch: boolean;
+};
+
+type ContextFrame = SavedSubshellFrame | SavedCaseFrame;
+
 type ParseWalkState = {
   ctx: CommandContext;
-  contextStack: SavedSubshellFrame[];
+  contextStack: ContextFrame[];
   actions: ShellAction[];
   baseCtx: CommandContext;
   controlDepth: number;
@@ -246,6 +268,121 @@ type ParseWalkState = {
   prevOp: string | undefined;
 };
 
+/** Returns the top structural frame on `state.contextStack`. */
+function _topContextFrame(
+  state: Readonly<ParseWalkState>,
+): ContextFrame | undefined {
+  return state.contextStack[state.contextStack.length - 1];
+}
+
+/** Extracts nested command substitutions embedded inside a consumed word. */
+function _pushWordEmbeddedActions(
+  word: Readonly<ShellWord>,
+  state: ParseWalkState,
+): void {
+  word.embeddedCommands.forEach((script) => {
+    state.actions.push(...state.ctx.parseNested(script, state.ctx));
+  });
+}
+
+/** Closes the active `case` frame on `esac` without touching subshell frames. */
+function _closeCaseFrame(state: ParseWalkState): void {
+  const top = _topContextFrame(state);
+  if (top?.kind !== "case") {
+    return;
+  }
+  state.contextStack.pop();
+  state.controlDepth = Math.max(0, state.controlDepth - 1);
+  state.listHasCd = top.outerListHasCd || state.listHasCd;
+  state.inOrBranch = top.outerInOrBranch;
+}
+
+/** Applies one operator token inside a `case` pattern list before `)`. */
+function _applyCasePatternOperator(
+  op: string,
+  frame: SavedCaseFrame,
+  state: ParseWalkState,
+): void {
+  if (op === "(") {
+    if (!frame.hasPatternToken && !frame.hasLeadingParen) {
+      frame.hasLeadingParen = true;
+    } else {
+      frame.patternParenDepth += 1;
+    }
+    return;
+  }
+  if (op === ")") {
+    if (frame.patternParenDepth > 0) {
+      frame.patternParenDepth -= 1;
+    } else {
+      frame.phase = "body";
+      state.prevOp = undefined;
+    }
+    return;
+  }
+  if (op === "|") {
+    frame.hasPatternToken = true;
+    return;
+  }
+  if (op === ";;" || op === ";&" || op === ";;&") {
+    frame.hasLeadingParen = false;
+    frame.hasPatternToken = false;
+    frame.patternParenDepth = 0;
+  }
+}
+
+/** Handles one token while inside a `case` pattern list before `)`. */
+function _stepCasePatternToken(
+  token: Readonly<ShellToken>,
+  frame: SavedCaseFrame,
+  state: ParseWalkState,
+  index: number,
+): number {
+  if (token.kind === "word") {
+    if (
+      !token.word.hasQuote &&
+      token.word.value === "esac" &&
+      !frame.hasLeadingParen &&
+      !frame.hasPatternToken
+    ) {
+      _closeCaseFrame(state);
+      return index + 1;
+    }
+    _pushWordEmbeddedActions(token.word, state);
+    frame.hasPatternToken = true;
+    return index + 1;
+  }
+  _applyCasePatternOperator(token.value, frame, state);
+  return index + 1;
+}
+
+/** Handles one token while inside a `case` header (`word`/`in`) or pattern. */
+function _stepCaseToken(
+  token: Readonly<ShellToken>,
+  frame: SavedCaseFrame,
+  state: ParseWalkState,
+  index: number,
+): number {
+  if (frame.phase === "pattern") {
+    return _stepCasePatternToken(token, frame, state, index);
+  }
+  if (frame.phase === "word") {
+    if (token.kind === "word") {
+      _pushWordEmbeddedActions(token.word, state);
+      frame.phase = "in";
+    }
+    return index + 1;
+  }
+  if (token.kind === "word") {
+    if (!token.word.hasQuote && token.word.value === "in") {
+      frame.phase = "pattern";
+    } else {
+      _pushWordEmbeddedActions(token.word, state);
+    }
+  }
+  return index + 1;
+}
+
 /** Applies separator operator effects onto directory-context tracking state. */
 function _applyTrailingOperator(
   op: string | undefined,
@@ -253,6 +390,15 @@ function _applyTrailingOperator(
 ): void {
   if (op === undefined) {
     return;
+  }
+  if (op === ";;" || op === ";&" || op === ";;&") {
+    const top = _topContextFrame(state);
+    if (top?.kind === "case") {
+      top.phase = "pattern";
+      top.hasLeadingParen = false;
+      top.hasPatternToken = false;
+      top.patternParenDepth = 0;
+    }
   }
   if (op === "||") {
     if (state.listHasCd) {
@@ -278,6 +424,7 @@ function _applyTrailingOperator(
 function _applySubshellParen(op: string, state: ParseWalkState): void {
   if (op === "(") {
     state.contextStack.push({
+      kind: "subshell",
       ctx: { ...state.ctx },
       listHasCd: state.listHasCd,
       inOrBranch: state.inOrBranch,
@@ -287,13 +434,12 @@ function _applySubshellParen(op: string, state: ParseWalkState): void {
     state.prevOp = undefined;
     return;
   }
-  if (op === ")" && state.contextStack.length > 0) {
-    const popped = state.contextStack.pop();
-    if (popped !== undefined) {
-      state.ctx = popped.ctx;
-      state.listHasCd = popped.listHasCd;
-      state.inOrBranch = popped.inOrBranch;
-    }
+  const top = _topContextFrame(state);
+  if (op === ")" && top?.kind === "subshell") {
+    state.contextStack.pop();
+    state.ctx = top.ctx;
+    state.listHasCd = top.listHasCd;
+    state.inOrBranch = top.inOrBranch;
   }
 }
 
@@ -330,6 +476,38 @@ function _consumeSimpleSegment(
   return segment.nextIndex;
 }
 
+/** Applies control-flow open/close keywords at command position. */
+function _stepControlKeyword(word: string, state: ParseWalkState): boolean {
+  if (word === "case") {
+    state.contextStack.push({
+      kind: "case",
+      phase: "word",
+      hasLeadingParen: false,
+      hasPatternToken: false,
+      patternParenDepth: 0,
+      outerListHasCd: state.listHasCd,
+      outerInOrBranch: state.inOrBranch,
+    });
+    state.controlDepth += 1;
+    state.listHasCd = false;
+    state.inOrBranch = false;
+    return true;
+  }
+  if (_CONTROL_OPEN_KEYWORDS.has(word)) {
+    state.controlDepth += 1;
+    return true;
+  }
+  if (word === "esac") {
+    _closeCaseFrame(state);
+    return true;
+  }
+  if (_CONTROL_CLOSE_KEYWORDS.has(word)) {
+    state.controlDepth = Math.max(0, state.controlDepth - 1);
+    return true;
+  }
+  return false;
+}
+
 /** Processes one token-stream step inside `_parseScript`. */
 function _stepScriptToken(
   tokens: readonly ShellToken[],
@@ -340,13 +518,15 @@ function _stepScriptToken(
   if (token === undefined) {
     return tokens.length;
   }
+  const top = _topContextFrame(state);
+  if (top?.kind === "case" && top.phase !== "body") {
+    return _stepCaseToken(token, top, state, index);
+  }
   if (token.kind === "word" && !token.word.hasQuote) {
-    if (_CONTROL_OPEN_KEYWORDS.has(token.word.value)) {
-      state.controlDepth += 1;
-      return index + 1;
-    }
-    if (_CONTROL_CLOSE_KEYWORDS.has(token.word.value)) {
-      state.controlDepth = Math.max(0, state.controlDepth - 1);
+    if (
+      _COMMAND_SKIP_KEYWORDS.has(token.word.value) ||
+      _stepControlKeyword(token.word.value, state)
+    ) {
       return index + 1;
     }
   }

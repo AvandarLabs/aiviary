@@ -1972,4 +1972,262 @@ describe("authorize bash safety, compound consent, and UI contracts", () => {
     });
     expect(whitespaceOnly.ok).toBe(false);
   });
+
+  it("preserves subshell cwd context across case pattern parentheses", async () => {
+    const fixture = await _makeFixture();
+    await initTestGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedSubshellCase = [
+      `(cd '${fixture.birdHome}' && case a in a) touch pwned.txt ;; esac)`,
+      `(cd '${fixture.birdHome}'; case a in a) touch pwned.txt ;; esac)`,
+      "(cd .git && case x in x) printf pwned > config ;; esac)",
+      `(cd '${fixture.birdHome}' && case a in (a|b) touch pwned.txt ;; esac)`,
+      `(cd '${fixture.birdHome}' && case a in a) echo ok ;; b) touch pwned.txt ;; esac)`,
+      `(cd '${fixture.birdHome}' && if true; then case a in a) touch pwned.txt ;; esac; fi)`,
+      `(cd '${fixture.birdHome}' && { case a in a) touch pwned.txt ;; esac; })`,
+    ];
+    await _runSequentially(refusedSubshellCase, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const outsideCase = await authorize({
+      workspace,
+      event: createBashEvent(
+        `(cd '${fixture.outsideDir}' && case a in a) touch ext.txt ;; esac) && touch local.txt`,
+      ),
+      ctx,
+      remainingMs: () => {
+        return 60_000;
+      },
+      isCurrent: () => {
+        return true;
+      },
+    });
+    expect(outsideCase.block).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(String(confirm.mock.calls[0]?.[1] ?? "")).toContain("ext.txt");
+  });
+
+  it("extracts command substitutions from unquoted brace and heredoc expansions", async () => {
+    const fixture = await _makeFixture();
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedExpansions = [
+      "echo ${X:-'}'$(rm -rf /)\"'\"} # \"",
+      "echo ${X:-'}'$(printf x > .env)\"'\"} # \"",
+      "echo ${X:-'}'`rm -rf /`\"'\"} # \"",
+      "cat <<EOF\n${X:-'$(rm -rf /)'}\nEOF\n",
+      "cat <<EOF\n${X:-'$(printf x > .env)'}\nEOF\n",
+      `echo "$((0 + '$(rm -rf /)'))"`,
+    ];
+    await _runSequentially(refusedExpansions, async (command) => {
+      expect(
+        parseShellActions(command).length,
+        `expected extracted action for ${command}`,
+      ).toBeGreaterThan(0);
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const benignExpansions = [
+      "echo ${X:-'$(rm -rf /)'}",
+      "cat <<'EOF'\n${X:-'$(rm -rf /)'}\nEOF\n",
+    ];
+    await _runSequentially(benignExpansions, async (command) => {
+      expect(parseShellActions(command)).toEqual([]);
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected allow for ${command}`).toBe(false);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("handles comments and case statements inside paren command substitutions", async () => {
+    const fixture = await _makeFixture();
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedParenSubs = [
+      'echo "$(true # )\nrm -rf /\n)"',
+      'echo "$(# )\nprintf x > .env\n)"',
+      'echo "$(case a in a) rm -rf / ;; esac)"',
+      'echo "$(case a in (a|b) printf x > .env ;; esac)"',
+      'echo "$(if true; then case a in a) rm -rf / ;; esac; fi)"',
+      'echo "$(case a in a) rm -rf /)"',
+    ];
+    await _runSequentially(refusedParenSubs, async (command) => {
+      expect(
+        parseShellActions(command).length,
+        `expected extracted action for ${command}`,
+      ).toBeGreaterThan(0);
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const benignParenSubs = [
+      'echo "$(echo foo#)"',
+      'echo "$(echo case)"',
+      'echo "$(case a in a) echo ok ;; esac)"',
+    ];
+    await _runSequentially(benignParenSubs, async (command) => {
+      expect(parseShellActions(command)).toEqual([]);
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected allow for ${command}`).toBe(false);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("blocks remaining wrapper bypasses in env, sudo, exec, nice, timeout, and builtin", async () => {
+    const fixture = await _makeFixture();
+    await initTestGitRepo(fixture.cwd);
+    const workspace = await createWorkspace({
+      cwd: fixture.cwd,
+      packageDir: fixture.packageDir,
+    });
+    const { ctx, confirm } = createFakeSafetyContext({
+      cwd: fixture.cwd,
+      confirm: async () => {
+        return true;
+      },
+    });
+
+    const refusedWrappers = [
+      `env -- GIT_DIR='${join(fixture.birdHome, ".git")}' git reset --hard`,
+      `env -i -- GIT_DIR='${join(fixture.birdHome, ".git")}' git clean -fd`,
+      `env -- GIT_WORK_TREE='${fixture.birdHome}' git reset --hard`,
+      `env 'GIT_DIR=${join(fixture.birdHome, ".git")}' git reset --hard`,
+      `sudo -- GIT_DIR='${join(fixture.birdHome, ".git")}' git reset --hard`,
+      "exec -ca myname rm -rf /",
+      "exec -la myname rm -rf /",
+      "nice --adjustment 10 rm -rf /",
+      "nice --adjustment=10 rm -rf /",
+      "timeout -vk 5 10 rm -rf /",
+      "timeout -vs KILL 10 rm -rf /",
+      "builtin eval 'rm -rf /'",
+      "builtin -- eval 'rm -rf /'",
+      "builtin command rm -rf /",
+      "builtin exec rm -rf /",
+      `builtin command cd '${fixture.birdHome}' && touch pwned.txt`,
+      "ls | xargs builtin exec rm -rf",
+      "find . -exec builtin exec rm -rf {} \\;",
+    ];
+    await _runSequentially(refusedWrappers, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected refuse for ${command}`).toBe(true);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+
+    const benignWrappers = [
+      "builtin echo ok",
+      "command -pv rm",
+      "timeout -vk 5 10 echo ok",
+      "nice --adjustment 10 echo ok",
+      "exec -ca myname echo ok",
+    ];
+    await _runSequentially(benignWrappers, async (command) => {
+      const decision = await authorize({
+        workspace,
+        event: createBashEvent(command),
+        ctx,
+        remainingMs: () => {
+          return 60_000;
+        },
+        isCurrent: () => {
+          return true;
+        },
+      });
+      expect(decision.block, `expected allow for ${command}`).toBe(false);
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
 });

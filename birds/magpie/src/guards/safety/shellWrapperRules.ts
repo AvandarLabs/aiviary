@@ -110,6 +110,7 @@ const _RISKY_BASENAMES = new Set([
 ]);
 
 const _WRAPPER_BASENAMES = new Set([
+  "builtin",
   "sudo",
   "env",
   "command",
@@ -529,16 +530,28 @@ function _recordUnrecognizedWrapperOption(
   }
 }
 
-/** Skips trailing `NAME=VALUE` wrapper arguments after `--` or options. */
+/** Checks whether a wrapper argument sets an environment variable. */
+function _isWrapperAssignment(word: Readonly<ShellWord>): boolean {
+  return word.isAssignment || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word.value);
+}
+
+/** Skips trailing `NAME=VALUE` wrapper arguments, flagging Git env vars. */
 function _skipTrailingAssignments(
   args: readonly ShellWord[],
   startIndex: number,
-): ShellWord[] {
+  ctx: Readonly<CommandContext>,
+): { rest: ShellWord[]; ctx: CommandContext } {
   let index = startIndex;
-  while (index < args.length && args[index]?.isAssignment) {
+  let nextCtx: CommandContext = { ...ctx };
+  while (index < args.length) {
+    const word = args[index];
+    if (word === undefined || !_isWrapperAssignment(word)) {
+      break;
+    }
+    nextCtx = _applyGitEnvAssignment(word, nextCtx);
     index += 1;
   }
-  return args.slice(index);
+  return { rest: args.slice(index), ctx: nextCtx };
 }
 
 type EnvLoopState = {
@@ -604,7 +617,7 @@ function _unwrapEnv(
       state.index += word?.value === "--" ? 1 : 0;
       break;
     }
-    if (word.isAssignment) {
+    if (_isWrapperAssignment(word)) {
       state.ctx = _applyGitEnvAssignment(word, state.ctx);
       state.index += 1;
       continue;
@@ -616,9 +629,10 @@ function _unwrapEnv(
       return { rest: [], ctx: state.ctx, extra: state.extra };
     }
   }
+  const skipped = _skipTrailingAssignments(state.queue, state.index, state.ctx);
   return {
-    rest: _skipTrailingAssignments(state.queue, state.index),
-    ctx: state.ctx,
+    rest: skipped.rest,
+    ctx: skipped.ctx,
     extra: state.extra,
   };
 }
@@ -771,17 +785,17 @@ function _finalizeUnwrappedSudo(
 ): { rest: ShellWord[]; ctx: CommandContext; extra: ShellAction[] } {
   const { args, index, isEditMode, sawDoubleDash, ctx, extra, onEditTargets } =
     options;
-  const rest =
+  const skipped =
     isEditMode && sawDoubleDash
-      ? args.slice(index)
-      : _skipTrailingAssignments(args, index);
+      ? { rest: args.slice(index), ctx }
+      : _skipTrailingAssignments(args, index, ctx);
   return isEditMode
     ? {
         rest: [],
-        ctx,
-        extra: [...extra, ...onEditTargets(rest, ctx)],
+        ctx: skipped.ctx,
+        extra: [...extra, ...onEditTargets(skipped.rest, skipped.ctx)],
       }
-    : { rest, ctx, extra };
+    : { rest: skipped.rest, ctx: skipped.ctx, extra };
 }
 
 type SudoLoopState = {
@@ -804,7 +818,7 @@ function _scanSudoPrefix(
       state.index += state.sawDoubleDash ? 1 : 0;
       return true;
     }
-    if (word.isAssignment) {
+    if (_isWrapperAssignment(word)) {
       state.ctx = _applyGitEnvAssignment(word, state.ctx);
       state.index += 1;
       continue;
@@ -863,36 +877,161 @@ function _unwrapSudo(
   });
 }
 
-/** Unwraps `command`, `exec`, `nohup`, `nice`, and `timeout` wrappers. */
+type SimpleWrapperSpec = {
+  shortBool: ReadonlySet<string>;
+  shortValue: ReadonlySet<string>;
+  longBool: ReadonlySet<string>;
+  longValue: ReadonlySet<string>;
+  skipsPositional: number;
+};
+
+const _SIMPLE_WRAPPER_SPECS: Readonly<Record<string, SimpleWrapperSpec>> = {
+  builtin: {
+    shortBool: new Set(),
+    shortValue: new Set(),
+    longBool: new Set(),
+    longValue: new Set(),
+    skipsPositional: 0,
+  },
+  command: {
+    shortBool: new Set(["p"]),
+    shortValue: new Set(),
+    longBool: new Set(),
+    longValue: new Set(),
+    skipsPositional: 0,
+  },
+  exec: {
+    shortBool: new Set(["c", "l"]),
+    shortValue: new Set(["a"]),
+    longBool: new Set(),
+    longValue: new Set(),
+    skipsPositional: 0,
+  },
+  nohup: {
+    shortBool: new Set(),
+    shortValue: new Set(),
+    longBool: new Set(["--help", "--version"]),
+    longValue: new Set(),
+    skipsPositional: 0,
+  },
+  nice: {
+    shortBool: new Set(),
+    shortValue: new Set(["n"]),
+    longBool: new Set(["--help", "--version"]),
+    longValue: new Set(["--adjustment"]),
+    skipsPositional: 0,
+  },
+  timeout: {
+    shortBool: new Set(["v", "f", "p"]),
+    shortValue: new Set(["k", "s"]),
+    longBool: new Set([
+      "--preserve-status",
+      "--foreground",
+      "--verbose",
+      "--help",
+      "--version",
+    ]),
+    longValue: new Set(["--kill-after", "--signal"]),
+    skipsPositional: 1,
+  },
+};
+
+type SimpleOptionStep =
+  | { status: "continue"; nextIndex: number }
+  | { status: "skip" }
+  | { status: "unknown" };
+
+/** Parses one short option cluster for a simple command wrapper. */
+function _stepSimpleWrapperShortCluster(
+  name: string,
+  val: string,
+  spec: Readonly<SimpleWrapperSpec>,
+  index: number,
+): SimpleOptionStep {
+  const chars = val.slice(1);
+  if (name === "command" && /[vV]/.test(chars)) {
+    const validLookup = [...chars].every((ch) => {
+      return ch === "p" || ch === "v" || ch === "V";
+    });
+    return validLookup ? { status: "skip" } : { status: "unknown" };
+  }
+  let charIdx = 0;
+  while (charIdx < chars.length) {
+    const flagChar = chars[charIdx] ?? "";
+    if (spec.shortBool.has(flagChar)) {
+      charIdx += 1;
+      continue;
+    }
+    if (spec.shortValue.has(flagChar)) {
+      const hasAttached = charIdx + 1 < chars.length;
+      return { status: "continue", nextIndex: index + (hasAttached ? 1 : 2) };
+    }
+    return { status: "unknown" };
+  }
+  return { status: "continue", nextIndex: index + 1 };
+}
+
+/** Parses one flag token for `builtin`/`command`/`exec`/`nohup`/`nice`/`timeout`. */
+function _stepSimpleWrapperOption(
+  name: string,
+  word: Readonly<ShellWord>,
+  spec: Readonly<SimpleWrapperSpec>,
+  index: number,
+): SimpleOptionStep {
+  const val = word.value;
+  if (isDynamicWord(word)) {
+    return { status: "unknown" };
+  }
+  if (name === "nice" && /^--?\d+$/.test(val)) {
+    return { status: "continue", nextIndex: index + 1 };
+  }
+  if (!val.startsWith("--")) {
+    return _stepSimpleWrapperShortCluster(name, val, spec, index);
+  }
+  const eqIdx = val.indexOf("=");
+  const flagName = eqIdx === -1 ? val : val.slice(0, eqIdx);
+  if (spec.longBool.has(flagName)) {
+    return { status: "continue", nextIndex: index + 1 };
+  }
+  if (spec.longValue.has(flagName)) {
+    return { status: "continue", nextIndex: index + (eqIdx === -1 ? 2 : 1) };
+  }
+  return { status: "unknown" };
+}
+
+/** Unwraps `builtin`, `command`, `exec`, `nohup`, `nice`, and `timeout`. */
 function _unwrapSimpleWrapper(
   name: string,
   args: readonly ShellWord[],
+  extra: ShellAction[],
 ): { rest: ShellWord[]; skipCommand: boolean } {
+  const spec = _SIMPLE_WRAPPER_SPECS[name];
+  if (spec === undefined) {
+    return { rest: [...args], skipCommand: false };
+  }
   let index = 0;
   while (index < args.length) {
-    const val = args[index]?.value ?? "";
-    if (name === "command" && (val === "-v" || val === "-V")) {
+    const word = args[index];
+    const val = word?.value ?? "";
+    if (word === undefined || val === "--") {
+      index += val === "--" ? 1 : 0;
+      break;
+    }
+    if (!val.startsWith("-") || val === "-") {
+      break;
+    }
+    const step = _stepSimpleWrapperOption(name, word, spec, index);
+    if (step.status === "skip") {
       return { rest: [], skipCommand: true };
     }
-    if (val === "--") {
-      index += 1;
-      break;
+    if (step.status === "unknown") {
+      _recordUnrecognizedWrapperOption(name, args.slice(index + 1), extra);
+      return { rest: [], skipCommand: false };
     }
-    if (!val.startsWith("-")) {
-      break;
-    }
-    const takesArg =
-      (name === "exec" && val === "-a") ||
-      (name === "nice" && val === "-n") ||
-      (name === "timeout" &&
-        (val === "-k" ||
-          val === "-s" ||
-          val === "--kill-after" ||
-          val === "--signal"));
-    index += takesArg ? 2 : 1;
+    index = step.nextIndex;
   }
-  if (name === "timeout" && index < args.length) {
-    index += 1;
+  if (spec.skipsPositional > 0 && index < args.length) {
+    index += spec.skipsPositional;
   }
   return { rest: args.slice(index), skipCommand: false };
 }
@@ -947,10 +1086,10 @@ export function unwrapCommandPrefixes(
       extra.push(...res.extra);
       continue;
     }
-    if (!["command", "exec", "nohup", "nice", "timeout"].includes(name)) {
+    if (_SIMPLE_WRAPPER_SPECS[name] === undefined) {
       break;
     }
-    const res = _unwrapSimpleWrapper(name, current.slice(1));
+    const res = _unwrapSimpleWrapper(name, current.slice(1), extra);
     if (res.skipCommand) {
       return { words: [], ctx, extra };
     }

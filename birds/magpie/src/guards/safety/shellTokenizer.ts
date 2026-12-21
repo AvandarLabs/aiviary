@@ -270,8 +270,8 @@ function _scanArithmeticExpansion(
       input,
       index,
       embeddedOut,
-      inDoubleQuotes: false,
-      allowSingleQuotes: true,
+      inDoubleQuotes: true,
+      allowSingleQuotes: false,
       depth,
     });
     if (atom !== undefined) {
@@ -351,7 +351,7 @@ function _scanNestedDollar(
     return _scanArithmeticExpansion(input, index, embeddedOut, depth);
   }
   if (next === "(") {
-    const parsed = _scanParenSubstitution(input, index + 1);
+    const parsed = _scanParenSubstitution(input, index + 1, depth + 1);
     if (!parsed.ok) {
       return {
         ok: false,
@@ -385,43 +385,337 @@ function _scanNestedDollar(
   return { ok: true, nextIndex: index + 1 };
 }
 
+const _PAREN_CMD_PREFIX_KEYWORDS = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "while",
+  "until",
+  "do",
+  "!",
+  "time",
+  "coproc",
+  "{",
+  "}",
+]);
+
+const _PAREN_REDIRECT_OPS = new Set([
+  ">",
+  ">|",
+  ">>",
+  "&>",
+  "&>>",
+  "<>",
+  ">&",
+  "<&",
+  "<",
+  "<<",
+  "<<-",
+  "<<<",
+]);
+
+const _PAREN_SEPARATOR_OPS = new Set([
+  ";",
+  "&&",
+  "||",
+  "&",
+  "|",
+  "|&",
+  "\n",
+  ";;",
+  ";&",
+  ";;&",
+]);
+
+type ParenCaseFrame = {
+  kind: "case";
+  phase: "word" | "in" | "pattern" | "body";
+  hasLeadingParen: boolean;
+  hasPatternToken: boolean;
+  patternParenDepth: number;
+};
+
+type ParenScanFrame = { kind: "paren" } | ParenCaseFrame;
+
+type ParenScanState = {
+  frames: ParenScanFrame[];
+  atCommandPos: boolean;
+  expectRedirectTarget: boolean;
+  pendingHeredocs: PendingHeredoc[];
+  expectHeredocDelim: { stripTabs: boolean } | undefined;
+};
+
+/** Applies one operator inside a `case` pattern list during `$(...)` scan. */
+function _stepParenCasePatternOp(
+  op: string,
+  frame: ParenCaseFrame,
+  state: ParenScanState,
+): boolean {
+  if (op === "(") {
+    if (!frame.hasPatternToken && !frame.hasLeadingParen) {
+      frame.hasLeadingParen = true;
+    } else {
+      frame.patternParenDepth += 1;
+    }
+    return true;
+  }
+  if (op === ")") {
+    if (frame.patternParenDepth > 0) {
+      frame.patternParenDepth -= 1;
+    } else {
+      frame.phase = "body";
+      state.atCommandPos = true;
+    }
+    return true;
+  }
+  if (op === "|" || op === "\n") {
+    if (op === "|") {
+      frame.hasPatternToken = true;
+    }
+    return true;
+  }
+  if (op === ";;" || op === ";&" || op === ";;&") {
+    frame.hasLeadingParen = false;
+    frame.hasPatternToken = false;
+    frame.patternParenDepth = 0;
+    return true;
+  }
+  return false;
+}
+
+/** Handles one matched operator token inside `_scanParenSubstitution`. */
+function _stepParenOperator(
+  input: string,
+  opMatch: Readonly<{ token: ShellOperatorToken; nextIndex: number }>,
+  state: ParenScanState,
+): { ok: true; nextIndex: number } | { ok: false } {
+  const op = opMatch.token.value;
+  if (state.expectHeredocDelim !== undefined) {
+    return { ok: false };
+  }
+  state.expectRedirectTarget = false;
+  const top = state.frames[state.frames.length - 1];
+  if (top?.kind === "case" && top.phase !== "body") {
+    if (top.phase === "in" && op === "\n") {
+      return { ok: true, nextIndex: opMatch.nextIndex };
+    }
+    return top.phase === "pattern" && _stepParenCasePatternOp(op, top, state)
+      ? { ok: true, nextIndex: opMatch.nextIndex }
+      : { ok: false };
+  }
+  if (_PAREN_REDIRECT_OPS.has(op)) {
+    state.expectRedirectTarget = true;
+    if (op === "<<" || op === "<<-") {
+      state.expectHeredocDelim = { stripTabs: op === "<<-" };
+    }
+    return { ok: true, nextIndex: opMatch.nextIndex };
+  }
+  if (op === "(") {
+    state.frames.push({ kind: "paren" });
+    state.atCommandPos = true;
+    return { ok: true, nextIndex: opMatch.nextIndex };
+  }
+  if (op === ")") {
+    if (top?.kind !== "paren") {
+      return { ok: false };
+    }
+    state.frames.pop();
+    state.atCommandPos = true;
+    return { ok: true, nextIndex: opMatch.nextIndex };
+  }
+  return _stepParenListOperator(input, op, opMatch.nextIndex, top, state);
+}
+
+/** Handles separators, `;;`, and heredoc newlines inside `$(...)` scan. */
+function _stepParenListOperator(
+  input: string,
+  op: string,
+  nextIndex: number,
+  top: ParenScanFrame | undefined,
+  state: ParenScanState,
+): { ok: true; nextIndex: number } | { ok: false } {
+  if (op === ";;" || op === ";&" || op === ";;&") {
+    if (top?.kind === "case") {
+      top.phase = "pattern";
+      top.hasLeadingParen = false;
+      top.hasPatternToken = false;
+      top.patternParenDepth = 0;
+    }
+    state.atCommandPos = true;
+    return { ok: true, nextIndex };
+  }
+  if (op === "\n" && state.pendingHeredocs.length > 0) {
+    state.atCommandPos = true;
+    const consumed = _consumeHeredocs(
+      input,
+      nextIndex,
+      state.pendingHeredocs.splice(0),
+      [],
+    );
+    return consumed.ok
+      ? { ok: true, nextIndex: consumed.nextIndex }
+      : { ok: false };
+  }
+  if (_PAREN_SEPARATOR_OPS.has(op)) {
+    state.atCommandPos = true;
+  }
+  return { ok: true, nextIndex };
+}
+
+/** Applies one word token while inside a `case` header or pattern in `$(...)`. */
+function _stepParenCaseWord(
+  word: Readonly<ShellWord>,
+  frame: ParenCaseFrame,
+  state: ParenScanState,
+): boolean {
+  if (frame.phase === "word") {
+    frame.phase = "in";
+    return true;
+  }
+  if (frame.phase === "in") {
+    if (!word.hasQuote && word.value === "in") {
+      frame.phase = "pattern";
+      return true;
+    }
+    return false;
+  }
+  if (
+    !word.hasQuote &&
+    word.value === "esac" &&
+    !frame.hasLeadingParen &&
+    !frame.hasPatternToken
+  ) {
+    state.frames.pop();
+    state.atCommandPos = false;
+    return true;
+  }
+  frame.hasPatternToken = true;
+  return true;
+}
+
+/** Updates `case`/`esac` and command-position state for a normal word. */
+function _applyParenCommandWord(
+  word: Readonly<ShellWord>,
+  top: ParenScanFrame | undefined,
+  state: ParenScanState,
+): void {
+  if (!state.atCommandPos || word.hasQuote) {
+    state.atCommandPos = false;
+    return;
+  }
+  if (word.value === "case") {
+    state.frames.push({
+      kind: "case",
+      phase: "word",
+      hasLeadingParen: false,
+      hasPatternToken: false,
+      patternParenDepth: 0,
+    });
+    state.atCommandPos = false;
+    return;
+  }
+  if (word.value === "esac") {
+    if (top?.kind === "case") {
+      state.frames.pop();
+    }
+    state.atCommandPos = false;
+    return;
+  }
+  state.atCommandPos = _PAREN_CMD_PREFIX_KEYWORDS.has(word.value);
+}
+
+/** Scans and applies one word token inside `_scanParenSubstitution`. */
+function _stepParenWord(
+  input: string,
+  index: number,
+  state: ParenScanState,
+  depth: number,
+): { ok: true; nextIndex: number } | { ok: false } {
+  const wordRes = _scanWord(input, index, depth);
+  if (!wordRes.ok) {
+    return { ok: false };
+  }
+  const { word } = wordRes.token;
+  if (state.expectHeredocDelim !== undefined) {
+    state.pendingHeredocs.push({
+      delimiter: word.value,
+      stripTabs: state.expectHeredocDelim.stripTabs,
+      isQuoted: word.hasQuote,
+    });
+    state.expectHeredocDelim = undefined;
+    state.expectRedirectTarget = false;
+    return { ok: true, nextIndex: wordRes.nextIndex };
+  }
+  if (state.expectRedirectTarget) {
+    state.expectRedirectTarget = false;
+    return { ok: true, nextIndex: wordRes.nextIndex };
+  }
+  const top = state.frames[state.frames.length - 1];
+  if (top?.kind === "case" && top.phase !== "body") {
+    return _stepParenCaseWord(word, top, state)
+      ? { ok: true, nextIndex: wordRes.nextIndex }
+      : { ok: false };
+  }
+  _applyParenCommandWord(word, top, state);
+  return { ok: true, nextIndex: wordRes.nextIndex };
+}
+
+/** Advances `_scanParenSubstitution` by one whitespace, comment, or token step. */
+function _stepParenScanAt(
+  input: string,
+  index: number,
+  state: ParenScanState,
+  depth: number,
+): { ok: true; nextIndex: number } | { ok: false } {
+  const ch = input[index] ?? "";
+  if (ch === " " || ch === "\t" || ch === "\r") {
+    return { ok: true, nextIndex: index + 1 };
+  }
+  if (ch === "#") {
+    const nl = input.indexOf("\n", index);
+    return { ok: true, nextIndex: nl === -1 ? input.length : nl };
+  }
+  if ((ch === "<" || ch === ">") && input[index + 1] === "(") {
+    const sub = _scanParenSubstitution(input, index + 1, depth + 1);
+    if (!sub.ok) {
+      return { ok: false };
+    }
+    state.atCommandPos = false;
+    state.expectRedirectTarget = false;
+    return { ok: true, nextIndex: sub.nextIndex };
+  }
+  const opMatch = _matchOperator(input, index);
+  return opMatch !== undefined
+    ? _stepParenOperator(input, opMatch, state)
+    : _stepParenWord(input, index, state, depth + 1);
+}
+
 /** Advances past balanced `$(...)` or `<(...)` or `>(...)`, returning inner text. */
 function _scanParenSubstitution(
   input: string,
   openParenIndex: number,
+  depth = 0,
 ): { ok: true; inner: string; nextIndex: number } | { ok: false } {
-  let index = openParenIndex + 1;
-  let depth = 1;
-  let inSingle = false;
-  let inDouble = false;
-  while (index < input.length && depth > 0) {
-    const ch = input[index];
-    if (inSingle) {
-      inSingle = ch !== "'";
-      index += 1;
-      continue;
-    }
-    if (ch === "\\") {
-      index += 2;
-      continue;
-    }
-    if (inDouble) {
-      inDouble = ch !== '"';
-      index += 1;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-    } else if (ch === '"') {
-      inDouble = true;
-    } else if (ch === "(") {
-      depth += 1;
-    } else if (ch === ")") {
-      depth -= 1;
-    }
-    index += 1;
+  if (depth > _MAX_EXPANSION_DEPTH) {
+    return { ok: false };
   }
-  return depth === 0
+  const state: ParenScanState = {
+    frames: [{ kind: "paren" }],
+    atCommandPos: true,
+    expectRedirectTarget: false,
+    pendingHeredocs: [],
+    expectHeredocDelim: undefined,
+  };
+  let index = openParenIndex + 1;
+  while (index < input.length && state.frames.length > 0) {
+    const step = _stepParenScanAt(input, index, state, depth);
+    if (!step.ok) {
+      return { ok: false };
+    }
+    index = step.nextIndex;
+  }
+  return state.frames.length === 0 && state.pendingHeredocs.length === 0
     ? {
         ok: true,
         inner: input.slice(openParenIndex + 1, index - 1),
@@ -477,6 +771,7 @@ function _scanDollar(
   index: number,
   accum: WordAccum,
   inDoubleQuotes = false,
+  depth = 0,
 ): { ok: true; nextIndex: number } | { ok: false; reason: string } {
   const next = input[index + 1];
   const isExpansion =
@@ -491,7 +786,7 @@ function _scanDollar(
     index,
     accum.embeddedCommands,
     inDoubleQuotes,
-    0,
+    depth,
   );
   if (!scanned.ok) {
     return scanned;
@@ -661,6 +956,7 @@ function _scanDoubleQuotedStep(
   input: string,
   index: number,
   accum: WordAccum,
+  depth = 0,
 ): { ok: true; nextIndex: number } | { ok: false; reason: string } {
   const ch = input[index] ?? "";
   if (ch === "\\") {
@@ -678,7 +974,7 @@ function _scanDoubleQuotedStep(
     return { ok: true, nextIndex: index + 2 };
   }
   if (ch === "$") {
-    return _scanDollar(input, index, accum, true);
+    return _scanDollar(input, index, accum, true, depth);
   }
   if (ch === "`") {
     const bt = _scanBacktickSubstitution(input, index);
@@ -698,6 +994,7 @@ function _scanDoubleQuoted(
   input: string,
   startIndex: number,
   accum: WordAccum,
+  depth = 0,
 ): { ok: true; nextIndex: number } | { ok: false; reason: string } {
   accum.hasQuote = true;
   if (!accum.seenEquals) {
@@ -710,7 +1007,7 @@ function _scanDoubleQuoted(
       accum.raw = `${accum.raw}"`;
       return { ok: true, nextIndex: index + 1 };
     }
-    const step = _scanDoubleQuotedStep(input, index, accum);
+    const step = _scanDoubleQuotedStep(input, index, accum, depth);
     if (!step.ok) {
       return step;
     }
@@ -746,6 +1043,7 @@ function _scanUnquotedChar(
   input: string,
   index: number,
   accum: WordAccum,
+  depth = 0,
 ): { ok: true; nextIndex: number } | { ok: false; reason: string } {
   const ch = input[index] ?? "";
   if (ch === "\\") {
@@ -755,16 +1053,16 @@ function _scanUnquotedChar(
     return _scanSingleQuoted(input, index, accum);
   }
   if (ch === '"') {
-    return _scanDoubleQuoted(input, index, accum);
+    return _scanDoubleQuoted(input, index, accum, depth);
   }
   if (ch === "$" && input[index + 1] === "'") {
     return _scanAnsiCQuoted(input, index, accum);
   }
   if (ch === "$" && input[index + 1] === '"') {
-    return _scanDoubleQuoted(input, index + 1, accum);
+    return _scanDoubleQuoted(input, index + 1, accum, depth);
   }
   if (ch === "$") {
-    return _scanDollar(input, index, accum, true);
+    return _scanDollar(input, index, accum, false, depth);
   }
   if (ch === "`") {
     const bt = _scanBacktickSubstitution(input, index);
@@ -811,13 +1109,14 @@ function _classifyLeadingTilde(accum: WordAccum): void {
 function _scanWord(
   input: string,
   startIndex: number,
+  depth = 0,
 ):
   | { ok: true; token: ShellWordToken; nextIndex: number }
   | { ok: false; reason: string } {
   const accum = _createWordAccum();
   let index = startIndex;
   while (index < input.length && !_WORD_BREAK_CHARS.has(input[index] ?? "")) {
-    const step = _scanUnquotedChar(input, index, accum);
+    const step = _scanUnquotedChar(input, index, accum, depth);
     if (!step.ok) {
       return step;
     }
@@ -890,7 +1189,7 @@ function _extractHeredocEmbedded(body: string): {
       continue;
     }
     if (ch === "$") {
-      const scanned = _scanNestedDollar(body, index, commands, false, 0);
+      const scanned = _scanNestedDollar(body, index, commands, true, 0);
       if (!scanned.ok) {
         return { ok: false, commands };
       }
