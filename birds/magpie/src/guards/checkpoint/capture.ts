@@ -23,6 +23,10 @@ import {
   openExclusivePrivateBlob,
   publishManifestAtomically,
 } from "./storageHelpers.ts";
+import {
+  createRetainedPathTracker,
+  createTreeIdentity,
+} from "./treeIdentity.ts";
 
 type CapturePathOptions = {
   workspace: Workspace;
@@ -34,7 +38,9 @@ type CapturePathOptions = {
 
 type CheckpointHandleOptions = {
   workspace: Workspace;
-  directory: string;
+  storage: PrivateRunStorage;
+  sourceMode: "git" | "plain";
+  omissions: Record<string, number>;
   baselineSnapshot: WorkspaceSnapshot;
   baselinePaths: Set<string>;
 };
@@ -236,38 +242,81 @@ async function _measureBaselineDelta(
       });
 }
 
-/** Builds the `Checkpoint` handle with distinct baseline and previous maps. */
-function _createCheckpointHandle(
-  options: Readonly<CheckpointHandleOptions>,
-): Checkpoint {
-  const { workspace, directory, baselineSnapshot, baselinePaths } = options;
-  let previousSnapshot: WorkspaceSnapshot | undefined = baselineSnapshot;
+/** Serializes `observe()` executions while feeding clean snapshots to tree. */
+function _createSerializedObserve(
+  options: Readonly<{
+    workspace: Workspace;
+    baselineSnapshot: WorkspaceSnapshot;
+    baselinePaths: ReadonlySet<string>;
+    onObservedSnapshot: (snapshot: Readonly<WorkspaceSnapshot>) => void;
+  }>,
+): () => Promise<CheckpointObservation> {
+  let previousSnapshot: WorkspaceSnapshot | undefined =
+    options.baselineSnapshot;
   let observeQueue: Promise<void> = Promise.resolve();
 
   const observeOnce = async (): Promise<CheckpointObservation> => {
     const stepResult = await _runObservationStep({
-      workspace,
-      baselinePaths,
+      workspace: options.workspace,
+      baselinePaths: options.baselinePaths,
       previousSnapshot,
     });
     previousSnapshot = stepResult.updatedSnapshot;
+    if (stepResult.updatedSnapshot !== undefined) {
+      options.onObservedSnapshot(stepResult.updatedSnapshot);
+    }
     return stepResult.outcome;
   };
 
+  return () => {
+    const scheduled = observeQueue.then(observeOnce, observeOnce);
+    observeQueue = scheduled.then(
+      () => {
+        return undefined;
+      },
+      () => {
+        return undefined;
+      },
+    );
+    return scheduled;
+  };
+}
+
+/** Builds the `Checkpoint` handle with distinct baseline and previous maps. */
+function _createCheckpointHandle(
+  options: Readonly<CheckpointHandleOptions>,
+): Checkpoint {
+  const {
+    workspace,
+    storage,
+    sourceMode,
+    omissions,
+    baselineSnapshot,
+    baselinePaths,
+  } = options;
+  const retainedTracker = createRetainedPathTracker({
+    isCaseInsensitive: workspace.isCaseInsensitive,
+    initialPaths: baselinePaths,
+  });
+  const tree = createTreeIdentity({
+    workspace,
+    storage,
+    sourceMode,
+    omissions,
+    baselinePaths,
+    retainedTracker,
+  });
   return {
-    directory,
-    observe: () => {
-      const scheduled = observeQueue.then(observeOnce, observeOnce);
-      observeQueue = scheduled.then(
-        () => {
-          return undefined;
-        },
-        () => {
-          return undefined;
-        },
-      );
-      return scheduled;
-    },
+    directory: storage.runDirectory,
+    tree,
+    observe: _createSerializedObserve({
+      workspace,
+      baselineSnapshot,
+      baselinePaths,
+      onObservedSnapshot: (snapshot) => {
+        retainedTracker.recordSnapshot(snapshot);
+      },
+    }),
     delta: () => {
       return _measureBaselineDelta({
         workspace,
@@ -280,7 +329,7 @@ function _createCheckpointHandle(
 
 /**
  * Captures a private working-tree baseline for `workspace` and returns a
- * `Checkpoint` handle exposing `directory`, `observe()`, and `delta()`.
+ * `Checkpoint` handle exposing `directory`, `tree`, `observe()`, and `delta()`.
  *
  * Called lazily by `createRun` (wired via `bindGuards`) before the first
  * mutating tool call executes.
@@ -314,7 +363,9 @@ export async function capture(
     const baselinePaths = new Set<string>(enumeration.paths);
     return _createCheckpointHandle({
       workspace,
-      directory: storage.runDirectory,
+      storage,
+      sourceMode: enumeration.sourceMode,
+      omissions: enumeration.omissions,
       baselineSnapshot,
       baselinePaths,
     });

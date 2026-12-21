@@ -116,9 +116,19 @@ export type CheckpointDelta = {
   deleted: number;
 };
 
+/** Read-only workspace tree identity scanner bound to one captured run. */
+export type TreeIdentity = Readonly<{
+  runId: string;
+  runDirectoryIdentity: Readonly<FileIdentity>;
+  sourceMode: "git" | "plain";
+  omissions: Readonly<Record<string, number>>;
+  scan: (declarationDigest: string) => Promise<string>;
+}>;
+
 /** Captured private workspace checkpoint and progress measurement handle. */
 export type Checkpoint = {
   directory: string;
+  tree: TreeIdentity;
   observe: () => Promise<CheckpointObservation>;
   delta: () => Promise<CheckpointDelta | "unknown">;
 };

@@ -1813,3 +1813,74 @@ interactive runs confirmed the edit and checkpoint but their drivers quit
 before capturing the final response; they are not final-response evidence.
 The earlier cold refusals and controlled-boundary limitations above remain
 historical results. M5 owns certification and benchmark campaigns.
+
+## M5 Evidence Declarations and Workspace Tree Identity (Internal)
+
+The M5 declaration parser and read-only checkpoint tree identity helpers below
+are internal building blocks until the remaining M5 tasks wire the evidence
+gate and expose `--magpie-checks` in the lock extension. They do not yet alter
+CLI flags, session hooks, or normal runtime execution.
+
+### Check Declaration Parsing (`birds/magpie/src/guards/evidence/declarations.ts`)
+
+`parseChecks(raw)` validates the caller's `--magpie-checks` value into an
+immutable `Selection` (`{ kind: "omitted" }`, `{ kind: "invalid", reason, fix }`,
+or `{ kind: "declared", checks, declarationDigest }`) and
+`buildDeclarationDigest(checks)` computes its canonical SHA-256 digest:
+
+- **Absence vs explicit rejection:** Only `raw === undefined` opts out as
+  `"omitted"`. Explicit `"[]"`, blank or non-string inputs, malformed JSON,
+  extra keys, invalid entries, and oversized raw payloads reject the entire
+  declaration as `"invalid"` with a safe fix example
+  (`--magpie-checks='[{"id":"unit","command":"pnpm test"}]'`) without echoing
+  untrusted caller input.
+- **Strict validation bounds:** Validates the full array with strict Zod
+  objects (`1` to `8` entries) before exposing any check. Enforces distinct
+  `^[A-Za-z0-9_-]{1,48}$` IDs, distinct single-line non-blank commands of at
+  most `2,048` UTF-8 bytes each, well-formed UTF-16 (no unpaired surrogates),
+  and zero C0/C1 control characters or Unicode line/paragraph separators
+  (`U+2028`, `U+2029`).
+- **Placeholder rejection and byte preservation:** Rejects obvious no-op
+  placeholders (`true`, `:`, `exit 0`, bare `exit`, standalone `echo`, and
+  standalone `printf`, including trimmed, quoted, grouped, commented, and
+  argument-bearing standalone forms) while preserving compound assertions
+  (such as `&&`, `||`, `;`, or pipelines), exact command bytes, leading or
+  internal spaces, and declaration order.
+- **Declaration digest:** `buildDeclarationDigest(checks)` hashes UTF-8 JSON
+  of ordered `[id, command]` pairs with SHA-256 so reordering entries or
+  changing command bytes changes the digest.
+
+### Read-Only Checkpoint Tree Identity (`birds/magpie/src/guards/checkpoint/treeIdentity.ts`)
+
+`createTreeIdentity(options)` is exposed on `Checkpoint.tree` by `capture()`,
+providing frozen `runId` (extracted from the validated `run-<hex>` directory
+basename), captured `runDirectoryIdentity`, `sourceMode` (`"git"` or `"plain"`),
+frozen `omissions`, and `scan(declarationDigest)`:
+
+- **Read-only isolation from M4 progress:** `tree.scan(declarationDigest)`
+  performs fresh streaming `rescanWorkspace()` content reads even when file
+  sizes and timestamps match, without modifying M4's `previousSnapshot`,
+  `observe()` queue, `delta()`, or Git `HEAD`/refs/index.
+- **Monotonic bounded path retention:** `capture()` maintains a separate
+  case-aware bounded union (`MAX_CHECKPOINT_FILES = 10,000`) seeded from
+  baseline present and tracked-absent paths and fed by every clean `observe()`
+  and `tree.scan()` snapshot. A later `.gitignore` or `.git/info/exclude` edit
+  therefore cannot conceal modifications or deletions of a path seen only on a
+  tool turn. If evidence path retention overflows `10,000` distinct keys, M4
+  `observe()` continues unchanged while `tree.scan()` fails closed.
+- **Scope verification and serialization:** Before and after each rescan,
+  `tree.scan()` verifies canonical `cwd` identity and live Git root paths and
+  admin directory identities (or confirmed non-repository status in `"plain"`
+  mode) against the captured scope. It hashes UTF-8 JSON of
+  `[1, runId, cwd, dev, ino, sourceMode, declarationDigest, rows]` using
+  decimal `cwdIdentity` strings and UTF-16 code-unit sorted rows of
+  `[path, "absent"]` or `[path, "present", mode, size, sha256]`.
+- **Coverage, exclusions, and fail-closed rejections:** Reuses M4 checkpoint
+  exclusions, streaming reads, race checks, and bounds (`10,000` files,
+  `100 MiB`). Coverage is limited to eligible regular working files under
+  canonical `cwd`: ignored untracked files outside retained paths, protected
+  paths, `node_modules`, symlinks, hard links, special files, nested
+  repositories, Git index, and refs remain outside it. Any invalid declaration
+  digest, incomparable retained path (such as a newly hard-linked or symlinked
+  retained file), cwd or Git root swap, Git error, partial read, race, or file,
+  byte, or retained-union overflow rejects `tree.scan()`.

@@ -91,15 +91,15 @@ describe("makeHandBackFromRun formatting and unknown scan tracking", () => {
     await run.ensureCheckpoint({
       workspace: createStubWorkspace(),
       captureFn: async () => {
-        return {
+        return createStubCheckpoint({
           directory: dirtyDirectory,
-          observe: async () => {
+          observeImpl: async () => {
             return "unknown";
           },
-          delta: async () => {
+          deltaImpl: async () => {
             return "unknown";
           },
-        };
+        }).checkpoint;
       },
     });
     run.recordTurnStart();
