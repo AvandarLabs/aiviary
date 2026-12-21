@@ -1749,6 +1749,30 @@ before and after, zero foreign residents):
     `runner: "mlx"`, `expires_at: 2026-12-21T04:57:02.637846-05:00`) to expire
     naturally, and deleted only the disposable `<scratch>` directory after
     exit.
+- **Post-review live recheck at `4f22069e4ef68f683077c8393ce9b8e8ab74e7de` (`13:16:20Z` to `13:18:41Z`):**
+  Repeated the same D27 supervised check on Node `v24.19.0` (`SKIP_SKILLS_INSTALL=1`)
+  against local Ollama `0.40.21` (`5` tags before and after, zero foreign
+  residents):
+  - Unmodified cold-load preflight (`13:16:20Z`) failed closed (`exit 1` in
+    `0.22s`) at `32,552,665,088` bytes (`30.3 GiB`) available vs
+    `34,359,738,368` bytes (`32.0 GiB`) required, leaving `ollama ps` empty,
+    scratch files untouched, and no `<scratch>/home/guards/` directory.
+  - After finite local pre-warm (`POST /api/generate`, `keep_alive: "10m"`,
+    `12,132 ms`, `20.6 GiB` `100% GPU`, `context_length: 131072`, `mlx`,
+    leaving `14.12 GiB` / `43%` free), an unmodified interactive PTY run of
+    `MAGPIE_HOME=<scratch>/home node birds/magpie/src/main.ts --no-session`
+    reached `ready · ollama/inkling-2-mini-128k · ?/131072 · 22.7 GiB` in
+    `1.88s`, executed `read` on `canary.txt` and `status.txt` plus `edit` on
+    `status.txt`, progressed verified input footers through `4144/131072 ·
+24.7 GiB`, returned `M4-CANARY-71`, and exited `0` on `/quit` (`57.38s`).
+  - Post-exit `cmp` verified `canary.txt` (`M4-CANARY-71\n`) and `status.txt`
+    (`STATUS=AFTER\n`), `<scratch>/home/guards/run-f793f143c2cbc5d8c41b7bf5586184ce`
+    retained `0700`/`0600` private `plain` checkpoint files with exact
+    `status.txt` before-bytes (`STATUS=BEFORE\n`) and `canary.txt` bytes
+    (`M4-CANARY-71\n`), `ollama ps` held only `inkling-2-mini-128k:latest` at
+    `131072` context (`24.7 GiB`, `100% GPU`, `mlx`, finite lease left to
+    expire naturally), and the disposable `<scratch>` directory was removed
+    cleanly.
 
 ### M4 Verification Limitations
 
