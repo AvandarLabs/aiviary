@@ -1818,13 +1818,13 @@ before capturing the final response; they are not final-response evidence.
 The earlier cold refusals and controlled-boundary limitations above remain
 historical results. M5 owns certification and benchmark campaigns.
 
-## M5 Evidence Declarations, Tree Identity, Ledger, and Check Runner (Internal)
+## M5 Evidence Declarations, Tree Identity, Ledger, Check Runner, and Completion Gate (Internal)
 
 The M5 declaration parser, read-only checkpoint tree identity, private evidence
-ledger, and serial check runner helpers below are internal building blocks
-until the remaining M5 tasks wire the evidence gate and expose `--magpie-checks`
-in the lock extension. They do not yet alter CLI flags, session hooks, or normal
-runtime execution.
+ledger, serial check runner, and completion/repair helpers below are internal
+building blocks until the remaining M5 tasks wire the evidence gate and expose
+`--magpie-checks` in the lock extension. They do not yet alter CLI flags,
+session hooks, or normal runtime execution.
 
 ### Check Declaration Parsing (`birds/magpie/src/guards/evidence/declarations.ts`)
 
@@ -2022,3 +2022,56 @@ output and spill helpers (`checkOutput.ts`, `checkResultHelpers.ts`):
   programs and any project scripts they execute, including edits made to those
   project scripts during the run; no shell heuristic proves test coverage, and
   secrets must never appear in declared command argv or check output.
+
+### Completion Boundary and Bounded Repair Feedback (`birds/magpie/src/guards/evidence/{completion,feedback}.ts`)
+
+`onBeforeSettle(options)` and `buildFeedback(failures)` are internal M5 helpers
+(not yet bound into `bindGuards` or exposed via `--magpie-checks` until Tasks 5
+and 6) that govern completion rechecking and bounded repair continuation within
+the existing M4 run:
+
+- **Boundary eligibility and mid-pass queue deferral:** `createCompletionState`
+  tracks `baselineComplete`, `lastAssistantStopReason`, `attempts`, `repairs`,
+  provisional `candidate`, and `terminalFailure` across turns, with
+  `invalidateCompletionForTurnStart` clearing provisional state on each new turn
+  without resetting attempt or repair counts and `recordAssistantStopReason`
+  capturing each turn's assistant stop reason. `onBeforeSettle()` runs the full
+  declared check suite via `run.trackInFlight()` only when the run is owned,
+  active, healthy, unstopped, not cancelled, within wall-time budget, has a
+  completed baseline, `event.outcome === "completed"`,
+  `lastAssistantStopReason === "stop"` (rejecting terminal `"length"` even when
+  pi marks `outcome === "completed"`), `event.continue !== true`, no
+  `event.context.pendingMessages`, and `ctx.hasPendingMessages() === false`. It
+  rechecks ownership, health, cancellation, wall time, baseline/stop validity,
+  and queued work after awaiting checks: if work queues mid-pass, the deferred
+  red or green result is discarded without spending a repair or keeping a
+  candidate while preserving attempt numbering for rechecking at the next
+  eligible boundary.
+- **Shared repair limits and M4 budget enforcement:** Only a complete, stable
+  pass with ordinary nonzero exits (including pre-existing red failures) can
+  spend a repair, capped at `MAX_REPAIR_COUNT = 2` continuations across the run
+  (giving one baseline and at most three completion attempts with no queued
+  work). Incomplete or unsafe passes remain unverified with zero repairs, and
+  all-zero passes stay provisional until final settlement. Extra user turns can
+  add completion attempts but never replenish repairs. Before every repair
+  continuation, `onBeforeSettle()` enforces
+  `findExhaustedBudget({ run, checkTurnLimit: true })` (priority: `wall-time`
+  at `3,600,000` ms, `turn-limit` at `100` turns, `unchanged-turns` at `20`
+  unchanged tool turns) and routes exhaustion through `run.stop(reason)` without
+  spending a repair or appending a draft. Turn `100` may still pass cleanly on
+  a green check pass (or retain an already-exhausted terminal failure without
+  requesting turn `101`), while wall-time expiry before or during checks stops
+  the run immediately. When repairs are exhausted, `terminalFailure` retains the
+  last stable failure with no additional draft.
+- **4 KiB UTF-8 repair feedback draft (`buildFeedback`):** Each permitted repair
+  returns `{ continue: true, entries: [...event.entries, draft] }` preserving
+  prior boundary drafts and appending one string-content `custom_message`
+  (`customType: "magpie-checks"`, `display: false`) even when initial
+  `event.context.canContinue` is `false` (pi recomputes `canContinue` after
+  applying entries). `buildFeedback()` reserves framing, correction request,
+  untrusted-data label, every failing check ID and exit code, and `(no output)`
+  or `[truncated]` markers first, then distributes remaining bytes within
+  `4,096` UTF-8 bytes (`MAX_FEEDBACK_BYTES`) fairly across failing tails via
+  max-min allocation without double-escaping or splitting escape sequences or
+  multibyte UTF-8 characters. Raw commands, absolute spill paths, and reasoning
+  are excluded from repair context.
