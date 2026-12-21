@@ -268,9 +268,10 @@ async function _assertRetainedNoisySpills(
     noisyRows.map(async (row) => {
       const spill = isRecord(row["spill"]) ? row["spill"] : {};
       expect(spill["status"]).toBe("retained");
-      const relPath = typeof spill["path"] === "string" ? spill["path"] : "";
-      expect(relPath).toMatch(/^spills\/bash-[0-9a-f]+\.log$/);
-      const fullPath = join(options.runDir, relPath);
+      const relativePath =
+        typeof spill["path"] === "string" ? spill["path"] : "";
+      expect(relativePath).toMatch(/^spills\/bash-[0-9a-f]+\.log$/);
+      const fullPath = join(options.runDir, relativePath);
       expect((await stat(fullPath)).mode & 0o777).toBe(0o600);
       expect(await readFile(fullPath, "utf8")).toBe(options.expectedOutput);
     }),
@@ -293,11 +294,15 @@ function _assertPersistentRedRequests(
   expect(messages1.slice(0, messages0.length)).toEqual(messages0);
   expect(messages2.slice(0, messages1.length)).toEqual(messages1);
 
-  const feedbackReq1 = _extractFeedbackContents(options.chatRequests[1]?.body);
-  const feedbackReq2 = _extractFeedbackContents(options.chatRequests[2]?.body);
-  expect(feedbackReq1).toHaveLength(1);
-  expect(feedbackReq2).toHaveLength(2);
-  feedbackReq2.forEach((content) => {
+  const firstRepairFeedback = _extractFeedbackContents(
+    options.chatRequests[1]?.body,
+  );
+  const secondRepairFeedback = _extractFeedbackContents(
+    options.chatRequests[2]?.body,
+  );
+  expect(firstRepairFeedback).toHaveLength(1);
+  expect(secondRepairFeedback).toHaveLength(2);
+  secondRepairFeedback.forEach((content) => {
     expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(
       _MAX_FEEDBACK_BYTES,
     );
@@ -393,6 +398,35 @@ async function _assertPrecedenceNetworkFree(
   expect(modelFlagResult.stderr).toContain("model");
 }
 
+type DistinctLedgerAssertionOptions = {
+  birdHome: string;
+  firstDir: string;
+  firstRows: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  stderr: string;
+};
+
+type RpcCheckAbortOptions = {
+  rpc: RpcSessionDriver;
+  birdHome: string;
+  holdFile: string;
+  startedFile: string;
+  delayedFile: string;
+};
+
+type RpcPromptConfirmsOptions = {
+  rpc: RpcSessionDriver;
+  id: string;
+  message: string;
+  decisions: readonly boolean[];
+};
+
+type RpcAlienCwdRefusalOptions = {
+  rpc: RpcSessionDriver;
+  switchTarget: string;
+  birdHome: string;
+  getChatCalls: () => number;
+};
+
 /** Builds the outside-cwd coordinated RPC cancellation check command. */
 function _buildControlledCancelCheckCommand(
   options: Readonly<{
@@ -402,14 +436,16 @@ function _buildControlledCancelCheckCommand(
   }>,
 ): string {
   const holdJson = JSON.stringify(options.holdFile);
-  const startedJson = JSON.stringify(options.startedFile);
-  const delayedJson = JSON.stringify(options.delayedFile);
+  const grandchildScript = [
+    'const gfs = require("node:fs");',
+    `gfs.writeFileSync(${JSON.stringify(options.startedFile)}, "STARTED\\n");`,
+    `setTimeout(() => { gfs.writeFileSync(${JSON.stringify(options.delayedFile)}, "LATE"); }, 2200);`,
+  ].join(" ");
   return [
     'node -e \'const fs = require("node:fs"); ',
     'const { spawn } = require("node:child_process"); ',
     `if (fs.existsSync(${holdJson})) { `,
-    `fs.writeFileSync(${startedJson}, "STARTED\\n"); `,
-    `spawn(process.execPath, ["-e", "setTimeout(() => require(\\"node:fs\\").writeFileSync(" + ${JSON.stringify(delayedJson)} + ", \\"LATE\\"), 2200)"], { stdio: "inherit" }); `,
+    `spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], { stdio: "inherit" }); `,
     "setTimeout(() => {}, 15000); ",
     "} else { ",
     'process.exit(fs.readFileSync("status.txt", "utf8") === "AFTER\\n" ? 0 : 1); ',
@@ -419,12 +455,7 @@ function _buildControlledCancelCheckCommand(
 
 /** Asserts the cancelled baseline ledger and distinct verified fresh ledger. */
 async function _assertDistinctCancelAndFreshLedgers(
-  options: Readonly<{
-    birdHome: string;
-    firstDir: string;
-    firstRows: ReadonlyArray<Readonly<Record<string, unknown>>>;
-    stderr: string;
-  }>,
+  options: Readonly<DistinctLedgerAssertionOptions>,
 ): Promise<void> {
   const allDirs = await listGuardRunDirectories(options.birdHome);
   expect(allDirs).toHaveLength(2);
@@ -471,13 +502,7 @@ async function _assertCancelledBaselineLedger(
 
 /** Drives RPC check abort, verifies killed group, then runs fresh prompt. */
 async function _runRpcCheckAbortAndFreshPrompt(
-  options: Readonly<{
-    rpc: RpcSessionDriver;
-    birdHome: string;
-    holdFile: string;
-    startedFile: string;
-    delayedFile: string;
-  }>,
+  options: Readonly<RpcCheckAbortOptions>,
 ): Promise<void> {
   const { rpc, birdHome, holdFile, startedFile, delayedFile } = options;
   const cursor = rpc.getEvents().length;
@@ -559,12 +584,7 @@ async function _seedSessionWithAlternateCwd(
 
 /** Drives one RPC prompt that expects `decisions.length` confirm dialogs. */
 async function _runRpcPromptWithConfirms(
-  options: Readonly<{
-    rpc: RpcSessionDriver;
-    id: string;
-    message: string;
-    decisions: readonly boolean[];
-  }>,
+  options: Readonly<RpcPromptConfirmsOptions>,
 ): Promise<Array<Record<string, unknown>>> {
   const { rpc, decisions } = options;
   const cursor = rpc.getEvents().length;
@@ -690,12 +710,7 @@ async function _runRpcConsentDeclineThenApprove(
 
 /** Switches RPC session into `switchTarget` and verifies alien cwd refusal. */
 async function _runRpcAlienCwdRefusal(
-  options: Readonly<{
-    rpc: RpcSessionDriver;
-    switchTarget: string;
-    birdHome: string;
-    getChatCalls: () => number;
-  }>,
+  options: Readonly<RpcAlienCwdRefusalOptions>,
 ): Promise<void> {
   const { rpc } = options;
   const statusCursor = rpc.getStatusHistory().length;
@@ -1170,11 +1185,11 @@ describe("Magpie real-CLI M5 evidence gate and ledger", () => {
       },
     });
     await writeFile(join(fixture.project, "status.txt"), "AFTER\n", "utf8");
-    const coordDir = join(fixture.root, "rpc-cancel-coord");
-    await mkdir(coordDir, { recursive: true });
-    const holdFile = join(coordDir, "hold.flag");
-    const startedFile = join(coordDir, "started.flag");
-    const delayedFile = join(coordDir, "delayed.txt");
+    const coordinationDirectory = join(fixture.root, "rpc-cancel-coord");
+    await mkdir(coordinationDirectory, { recursive: true });
+    const holdFile = join(coordinationDirectory, "hold.flag");
+    const startedFile = join(coordinationDirectory, "started.flag");
+    const delayedFile = join(coordinationDirectory, "delayed.txt");
     await writeFile(holdFile, "HOLD\n", "utf8");
     const checks = JSON.stringify([
       {

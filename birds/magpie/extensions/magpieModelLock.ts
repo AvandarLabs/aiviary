@@ -8,6 +8,7 @@ import { parseChecks } from "../src/guards/evidence/declarations.ts";
 import {
   bindSession,
   getProcessSessionOwner,
+  retainProcessAdmissionGate,
 } from "../src/runtime/bindSession/bindSession.ts";
 import type { SessionOwner } from "../src/runtime/session/session.ts";
 
@@ -79,7 +80,7 @@ async function _resolveLaunchChecks(
     options.rawLaunchCwd === ""
       ? ""
       : await realpath(resolve(options.rawLaunchCwd)).catch(() => {
-          return options.rawLaunchCwd;
+          return "";
         });
   return Object.freeze({ selection, launchCwd });
 }
@@ -115,21 +116,32 @@ export default function magpieModelLock(pi: ExtensionAPI): void {
     reportWarning: Output.warning,
     onOneShotFailure: _markOneShotExit,
   });
-  pi.registerFlag(_MAGPIE_CHECKS_FLAG, {
-    type: "string",
-    description: "JSON array of local checks",
-  });
-  const launchPin = _ensureLaunchChecksPin(owner);
-  bindGuards({
-    pi,
-    session,
-    packageDir: _readPackageDir(),
-    readChecks: () => {
-      return _readPinnedChecks({ pi, pin: launchPin });
-    },
-    reportError: Output.error,
-    reportSuccess: Output.success,
-    reportWarning: Output.warning,
-    onOneShotFailure: _markOneShotExit,
-  });
+  try {
+    pi.registerFlag(_MAGPIE_CHECKS_FLAG, {
+      type: "string",
+      description: "JSON array of local checks",
+    });
+    const launchPin = _ensureLaunchChecksPin(owner);
+    bindGuards({
+      pi,
+      session,
+      packageDir: _readPackageDir(),
+      readChecks: () => {
+        return _readPinnedChecks({ pi, pin: launchPin });
+      },
+      reportError: Output.error,
+      reportSuccess: Output.success,
+      reportWarning: Output.warning,
+      onOneShotFailure: _markOneShotExit,
+    });
+  } catch (error: unknown) {
+    void session.dispose().catch(() => {});
+    retainProcessAdmissionGate({
+      owner,
+      reportError: Output.error,
+      onOneShotFailure: _markOneShotExit,
+      cause: error,
+    });
+    throw error;
+  }
 }

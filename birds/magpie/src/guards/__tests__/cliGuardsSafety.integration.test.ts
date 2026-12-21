@@ -225,13 +225,15 @@ function _readOpenAiMessageText(
     .join("");
 }
 
-/** Measures UTF-8, payload JSON, and token deltas of one repair message. */
-function _measureRepairMessageOverhead(body: unknown): {
+type RepairMessageOverhead = {
   repairContent: string;
   addedMessageBytes: number;
   serializedPayloadDelta: number;
   addedEstimatedTokens: number;
-} {
+};
+
+/** Measures UTF-8, payload JSON, and token deltas of one repair message. */
+function _measureRepairMessageOverhead(body: unknown): RepairMessageOverhead {
   const bodyRecord = isRecord(body) ? body : {};
   const rawMessages = bodyRecord["messages"];
   const messages = Array.isArray(rawMessages)
@@ -257,7 +259,7 @@ function _measureRepairMessageOverhead(body: unknown): {
 /** Runs a 1-repair failing-check scenario and measures request-2 overhead. */
 async function _runMeasuredRepairScenario(
   options: Readonly<{ checkId: string; command: string }>,
-): Promise<ReturnType<typeof _measureRepairMessageOverhead>> {
+): Promise<RepairMessageOverhead> {
   const fixture = await createTrackedFixture({ tracked: fixtures });
   await writeFile(join(fixture.project, "status.txt"), "BEFORE\n", "utf8");
   const checks = JSON.stringify([

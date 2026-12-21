@@ -61,9 +61,9 @@ async function _dispatchMockEvent(options: {
   return lastResult;
 }
 
-function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
-  pi: ExtensionAPI;
+function _createMockEventRegistry(): {
   handlers: Map<string, MockHandler>;
+  on: (event: string, handler: MockHandler) => () => void;
 } {
   const handlerLists = new Map<string, MockHandler[]>();
   const handlers = new Map<string, MockHandler>();
@@ -82,25 +82,31 @@ function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
       });
     });
   };
+  const on = (event: string, handler: MockHandler): (() => void) => {
+    const list = handlerLists.get(event) ?? [];
+    list.push(handler);
+    handlerLists.set(event, list);
+    syncEvent(event);
+    return () => {
+      const current = handlerLists.get(event);
+      const index = current?.indexOf(handler) ?? -1;
+      if (current !== undefined && index !== -1) {
+        current.splice(index, 1);
+        syncEvent(event);
+      }
+    };
+  };
+  return { handlers, on };
+}
+
+function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
+  pi: ExtensionAPI;
+  handlers: Map<string, MockHandler>;
+} {
+  const { handlers, on } = _createMockEventRegistry();
   // Third-party ExtensionAPI has dozens of methods unused by these hooks.
   const pi = {
-    on: (event: string, handler: MockHandler) => {
-      const list = handlerLists.get(event) ?? [];
-      list.push(handler);
-      handlerLists.set(event, list);
-      syncEvent(event);
-      return () => {
-        const current = handlerLists.get(event);
-        if (current === undefined) {
-          return;
-        }
-        const index = current.indexOf(handler);
-        if (index !== -1) {
-          current.splice(index, 1);
-          syncEvent(event);
-        }
-      };
-    },
+    on,
     setModel,
     registerFlag: vi.fn(),
     getFlag: vi.fn(() => {
