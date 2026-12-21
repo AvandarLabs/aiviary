@@ -1408,3 +1408,83 @@ results, prompts, approvals, or budgets:
     stock regular-file read of that canonical path in the current run.
 - **Fail-safe isolation:** Any read-path resolution error or `pi.appendEntry`
   exception is swallowed without rejecting, throwing, or altering admission.
+
+## M4 Shell Timeout and Output Spill Retention Helpers (Unbound Until Task 5)
+
+`birds/magpie/src/guards/shell/` implements Magpie's bash timeout clamping,
+validated raw spill retention, and last-failure tracking as standalone
+**unbound helper modules** until Task 5 wires them into
+`extensions/magpieModelLock.ts`. Stock file paging and the vendor 200-entry
+directory listing remain unchanged, and pi retains process-group cancellation
+and shell execution ownership.
+
+### Timeout Bounds (`shell.ts`)
+
+`buildTimeout({ requested, remainingMs })` computes the effective bash timeout
+in seconds immediately before admission without mutating caller inputs:
+
+- Defaults to `120` seconds (`DEFAULT_SHELL_TIMEOUT_SECONDS`) when `requested`
+  is omitted or `undefined`.
+- Caps at `600` seconds (`MAX_SHELL_TIMEOUT_SECONDS`) and `remainingMs / 1000`
+  (preserving smaller positive fractional values such as remaining wall time
+  after an approval dialog).
+- Returns `undefined` when `requested` or `remainingMs` is zero, negative,
+  non-finite, wrong-typed, exhausted, or underflows to zero.
+
+### Validated Spill Retention (`spill.ts`, `shell.ts`)
+
+Because pi writes truncated bash output to the disposable launch temp directory
+(`<birdHome>/launch[-16hex]/tmp/pi-bash-<16 lowercase hex>.log`), those links
+disappear at launch cleanup. At `tool_result`, `createShell()` (`update`,
+`finish`, `lastFailure`) copies validated raw spills into Task 2's private run
+directory (`<birdHome>/guards/run-<id>/spills/bash-<32hex>.log`) before exit:
+
+- **Strict source validation and streaming (`retainSpill`):** Accepts only a
+  direct `pi-bash-<16 lowercase hex>.log` child of the canonical launch temp
+  directory (allowing only verified macOS root-owned `/var`/`/tmp` aliases
+  when resolving parent paths). Opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
+  rejects symlinks, hard links (`nlink > 1`), FIFOs, special files, and foreign
+  owners, streams raw bytes in bounded 64 KiB chunks via `stream.pipeline`
+  without loading spills into memory into an exclusive `0600` file under a
+  validated `0700` `<directory>/spills/` directory, and verifies `lstat` and
+  handle identity, permissions, and exact byte count before and after copying
+  (cleaning up partial files on any read, write, close, or identity failure).
+- **Same-call attribution and forged-footer protection:** Normal and nonzero
+  results validate `details.fullOutputPath` out of band. Thrown timeout and
+  abort results (where pinned `dist/core/tools/bash.js` throws without
+  `details`) require matching same-call `partialResult.details.fullOutputPath`
+  from `tool_execution_update` plus the exact terminal showing footer and
+  generated status from pinned `bash.js` (including its optional
+  background-process exit suffix). Per-call update metadata is cleared
+  synchronously on consumption, and paths appearing solely in command text are
+  never opened.
+- **Model-visible preservation and sanitized loss:** Preserves pi's 2,000-line
+  / 50 KiB UTF-8 tail, error flag, exit status, usage, and structured 1 MiB
+  output bound. Rewrites only the generated terminal footer pointer, `details`,
+  and any existing matching `structuredContent.full_output_path` together,
+  always returning `structuredContent` explicitly alongside changed `content`
+  so pi does not drop it. On original spill failure or retention failure,
+  invalid paths and raw system errors are omitted and replaced with a sanitized
+  loss label (`Full output could not be retained`). `lastFailure()` retains the
+  most recent actual non-zero exit or timeout (with durable path if retained)
+  across later successful commands and aborts while ignoring marker-like text
+  printed by successful or unrelated commands.
+
+### Preview Context Bounds, Private Disk Usage, Secrets, and Retention
+
+- **Preview vs full disk usage:** Pi's 2,000-line / 50 KiB preview limit bounds
+  what enters model context, and `structuredContent.output` remains capped at
+  1 MiB. Retained spill files store the complete raw byte stream of truncated
+  commands and can consume substantial private disk space when a command prints
+  large logs.
+- **Secrets in raw output:** Because retained spills preserve raw stdout and
+  stderr verbatim, they may contain secrets, tokens, or sensitive workspace
+  data printed by commands. Spills are stored only in private `0700`
+  directories with exclusive `0600` file permissions under `<birdHome>/guards/`
+  outside the disposable launch directory.
+- **Retention and manual cleanup:** Retained spills remain under
+  `<birdHome>/guards/run-<id>/spills/` after Magpie exits (including under
+  `--no-session`) so the person can inspect full failure output post-run.
+  Magpie never deletes retained run directories automatically; remove finished
+  run directories manually (`rm -rf "$HOME/.magpie/guards/run-<id>"`) once
+  checkpoint and spill artifacts are no longer needed.
