@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { CheckpointObservation } from "../../checkpoint/checkpoint.types.ts";
+import { createCompletionState } from "../../evidence/completion.ts";
 import { createObservations } from "../../repetition/createObservations/createObservations.ts";
 import { createRepetition } from "../../repetition/createRepetition.ts";
 import { createShell } from "../../shell/createShell.ts";
@@ -7,6 +8,7 @@ import {
   WALL_BUDGET_MS,
   type CreateRunOptions,
   type Run,
+  type RunEvidenceState,
 } from "../bindGuards.types.ts";
 import {
   buildRunSnapshot,
@@ -30,6 +32,45 @@ import {
 const _NOOP_APPEND_ENTRY: Pick<ExtensionAPI, "appendEntry"> = {
   appendEntry: () => {},
 };
+
+/** Creates initial per-run evidence state held beside M4 state on `Run`. */
+function _createRunEvidenceState(): RunEvidenceState {
+  return {
+    completion: createCompletionState(),
+    abortController: new AbortController(),
+    baselinePromise: undefined,
+    evidenceRun: undefined,
+    ledger: undefined,
+    ledgerClosePromise: undefined,
+    ledgerEndAttempted: false,
+    selection: undefined,
+    launchCwd: undefined,
+    startupFailure: undefined,
+    baselineFailure: undefined,
+    cwdDriftFailure: undefined,
+    lastRecordedCompletionAttempt: 0,
+    hasObservedFirstStart: false,
+  };
+}
+
+/** Closes the run's open ledger at most once, ignoring close errors. */
+function _closeRunLedgerOnce(evidence: RunEvidenceState): Promise<void> {
+  if (evidence.ledgerClosePromise !== undefined) {
+    return evidence.ledgerClosePromise;
+  }
+  const ledger = evidence.ledger;
+  if (ledger === undefined) {
+    return Promise.resolve();
+  }
+  evidence.ledgerClosePromise = Promise.resolve()
+    .then(() => {
+      return ledger.close();
+    })
+    .catch(() => {
+      return undefined;
+    });
+  return evidence.ledgerClosePromise;
+}
 
 /** Builds context read/write accessors for a `Run`. */
 function _createRunContextMethods(
@@ -85,6 +126,47 @@ function _createRunStatusMethods(
     },
     isDisposed: () => {
       return state.disposed;
+    },
+  };
+}
+
+/** Builds settling guard, evidence abort, and ledger-close methods. */
+function _createRunEvidenceMethods(
+  options: Readonly<{
+    state: RunMutableState;
+    evidence: RunEvidenceState;
+    settlingState: { active: boolean };
+  }>,
+): Pick<
+  Run,
+  | "beginSettling"
+  | "isSettling"
+  | "getEvidenceSignal"
+  | "abortEvidence"
+  | "closeLedgerOnce"
+> {
+  const { state, evidence, settlingState } = options;
+  return {
+    beginSettling: () => {
+      if (settlingState.active || state.settled || state.disposed) {
+        return false;
+      }
+      settlingState.active = true;
+      return true;
+    },
+    isSettling: () => {
+      return settlingState.active && !state.settled && !state.disposed;
+    },
+    getEvidenceSignal: () => {
+      return evidence.abortController.signal;
+    },
+    abortEvidence: () => {
+      if (!evidence.abortController.signal.aborted) {
+        evidence.abortController.abort();
+      }
+    },
+    closeLedgerOnce: () => {
+      return _closeRunLedgerOnce(evidence);
     },
   };
 }
@@ -213,8 +295,13 @@ function _createRunResourceMethods(
 
 /** Builds timer and idempotent stop methods for a `Run`. */
 function _createRunTimerAndStopMethods(
-  state: RunMutableState,
+  options: Readonly<{
+    state: RunMutableState;
+    evidence: RunEvidenceState;
+    settlingState: { active: boolean };
+  }>,
 ): Pick<Run, "armTimer" | "clearTimer" | "stop" | "dispose"> {
+  const { state, evidence, settlingState } = options;
   return {
     armTimer: (timer) => {
       armRunTimer({ state, timer });
@@ -228,12 +315,22 @@ function _createRunTimerAndStopMethods(
       }
       state.stopReason = reason;
       clearRunTimer(state);
+      if (!evidence.abortController.signal.aborted) {
+        evidence.abortController.abort();
+      }
       abortContextSafely(state.currentCtx);
     },
     dispose: () => {
+      settlingState.active = false;
       state.disposed = true;
       state.settled = true;
       clearRunTimer(state);
+      if (!evidence.abortController.signal.aborted) {
+        evidence.abortController.abort();
+      }
+      void _closeRunLedgerOnce(evidence);
+      evidence.baselinePromise = undefined;
+      evidence.evidenceRun = undefined;
       state.currentCtx = undefined;
     },
   };
@@ -272,6 +369,8 @@ function _createRunSettlementMethods(
 export function createRun(options: Readonly<CreateRunOptions>): Run {
   const { ctx, pi = _NOOP_APPEND_ENTRY, createShellFn = createShell } = options;
   const state = createRunState(options);
+  const evidence = _createRunEvidenceState();
+  const settlingState = { active: false };
   const repetition = createRepetition();
   const shell = createShellFn();
   const observations = createObservations({
@@ -283,12 +382,14 @@ export function createRun(options: Readonly<CreateRunOptions>): Run {
     repetition,
     shell,
     observations,
+    evidence,
     ..._createRunContextMethods(state),
     ..._createRunStatusMethods(state),
+    ..._createRunEvidenceMethods({ state, evidence, settlingState }),
     ..._createRunProgressMethods({ state, repetition }),
     ..._createRunBlockCounterMethods(state),
     ..._createRunResourceMethods(state),
-    ..._createRunTimerAndStopMethods(state),
+    ..._createRunTimerAndStopMethods({ state, evidence, settlingState }),
     ..._createRunSettlementMethods({ state, shell }),
   };
 }

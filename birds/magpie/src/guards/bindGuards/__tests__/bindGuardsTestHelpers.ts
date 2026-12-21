@@ -59,6 +59,8 @@ export type GuardTestHarness = {
       ) => void
     >
   >;
+  reportSuccess: ReturnType<typeof vi.fn<(message: string) => void>>;
+  reportWarning: ReturnType<typeof vi.fn<(message: string) => void>>;
   onOneShotFailure: ReturnType<typeof vi.fn<() => void>>;
 };
 
@@ -99,7 +101,7 @@ export type EmitTurnWithToolsOptions = {
   turnIndex: number;
   toolCalls?: readonly ToolCallEvent[];
   toolResultCount?: number;
-  messageStopReason?: "stop" | "toolUse" | "aborted" | "error";
+  messageStopReason?: "stop" | "toolUse" | "aborted" | "error" | "length";
   shouldContinue?: boolean;
 };
 
@@ -197,16 +199,29 @@ export async function createGuardTestHarness(
         options: Readonly<{ command: string; message: string; fix: string }>,
       ) => void
     >();
+  const reportSuccess = vi.fn<(message: string) => void>();
+  const reportWarning = vi.fn<(message: string) => void>();
   const onOneShotFailure = vi.fn<() => void>();
   bindGuards({
     pi: ext.pi,
     session,
     packageDir: "/tmp/magpie-home/launch/package",
     reportError,
+    reportSuccess,
+    reportWarning,
     onOneShotFailure,
     ...options.bindOverrides,
   });
-  return { owner, session, ext, ctxHandle, reportError, onOneShotFailure };
+  return {
+    owner,
+    session,
+    ext,
+    ctxHandle,
+    reportError,
+    reportSuccess,
+    reportWarning,
+    onOneShotFailure,
+  };
 }
 
 /** Builds a minimal valid `Workspace` stub for isolated unit tests. */

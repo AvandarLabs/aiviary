@@ -1,10 +1,15 @@
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { openLedger, readEvidence } from "../evidence/ledger.ts";
+import type { runChecks } from "../evidence/runChecks.ts";
 import {
   MAX_RUN_TURNS,
   MAX_UNCHANGED_TURNS,
   type BindGuardsOptions,
   type GuardClock,
   type GuardToolContext,
+  type LoadedChecksBinding,
   type Run,
   type StopReason,
 } from "./bindGuards.types.ts";
@@ -14,12 +19,26 @@ export type GuardController = {
   readonly options: BindGuardsOptions;
   readonly clock: GuardClock;
   readonly reportError: NonNullable<BindGuardsOptions["reportError"]>;
+  readonly reportSuccess: NonNullable<BindGuardsOptions["reportSuccess"]>;
+  readonly reportWarning: NonNullable<BindGuardsOptions["reportWarning"]>;
+  readonly wallClock: () => Date;
+  readonly openLedgerFn: typeof openLedger;
+  readonly runChecksFn: typeof runChecks;
+  readonly readEvidenceFn: typeof readEvidence;
+  readonly resolveRealCwdFn: (cwd: string) => Promise<string>;
   readonly toolContext: GuardToolContext;
   readonly unsubscribes: Array<() => void>;
+  checksLoadPromise: Promise<LoadedChecksBinding> | undefined;
+  checksBinding: LoadedChecksBinding | undefined;
   activeRun: Run | undefined;
   isDisposed: boolean;
   onSessionAbort: (() => void) | undefined;
 };
+
+/** Resolves a lexical cwd to its canonical filesystem path. */
+export function resolveDefaultRealCwd(rawCwd: string): Promise<string> {
+  return realpath(resolve(rawCwd));
+}
 
 /** Creates the default unreferenced clock supporting fake timers. */
 export function createDefaultGuardClock(): GuardClock {
@@ -96,6 +115,25 @@ function _canNotifyInteractiveUi(
 }
 
 /** Notifies interactive UI safely without throwing on stale contexts. */
+export function notifyUiSafely(
+  options: Readonly<{
+    ctx: ExtensionContext | undefined;
+    mode: ExtensionContext["mode"] | undefined;
+    text: string;
+    level: "info" | "warning" | "error";
+  }>,
+): void {
+  if (!_canNotifyInteractiveUi({ ctx: options.ctx, mode: options.mode })) {
+    return;
+  }
+  try {
+    options.ctx?.ui.notify(options.text, options.level);
+  } catch {
+    // Ignore UI notification errors on invalidated contexts.
+  }
+}
+
+/** Notifies interactive UI safely with a warning hand-back message. */
 export function notifyHandBackSafely(
   options: Readonly<{
     ctx: ExtensionContext | undefined;
@@ -103,17 +141,10 @@ export function notifyHandBackSafely(
     text: string;
   }>,
 ): void {
-  if (!_canNotifyInteractiveUi({ ctx: options.ctx, mode: options.mode })) {
-    return;
-  }
-  try {
-    options.ctx?.ui.notify(options.text, "warning");
-  } catch {
-    // Ignore UI notification errors on invalidated contexts.
-  }
+  notifyUiSafely({ ...options, level: "warning" });
 }
 
-/** Checks whether the session is live, current, and unblocked by runtime checks. */
+/** Checks whether the session is live, current, and unblocked by runtime. */
 export function isSessionActiveAndUnblocked(
   controller: Readonly<GuardController>,
 ): boolean {
@@ -155,8 +186,9 @@ export function disposeController(controller: GuardController): void {
     controller.onSessionAbort = undefined;
   }
   if (controller.activeRun !== undefined) {
-    controller.activeRun.dispose();
+    const activeRun = controller.activeRun;
     controller.activeRun = undefined;
+    activeRun.dispose();
   }
   controller.unsubscribes.splice(0).forEach((unsubscribe) => {
     try {
@@ -165,4 +197,15 @@ export function disposeController(controller: GuardController): void {
       // Ignore secondary unsubscribe errors during teardown.
     }
   });
+}
+
+/** Disposes `controller` synchronously and awaits idempotent ledger closure. */
+export async function disposeControllerAsync(
+  controller: GuardController,
+): Promise<void> {
+  const activeRun = controller.activeRun;
+  disposeController(controller);
+  if (activeRun !== undefined) {
+    await activeRun.closeLedgerOnce();
+  }
 }

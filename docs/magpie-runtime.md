@@ -1818,13 +1818,14 @@ before capturing the final response; they are not final-response evidence.
 The earlier cold refusals and controlled-boundary limitations above remain
 historical results. M5 owns certification and benchmark campaigns.
 
-## M5 Evidence Declarations, Tree Identity, Ledger, Check Runner, and Completion Gate (Internal)
+## M5 Evidence Declarations, Tree Identity, Ledger, Check Runner, Completion Gate, and Guard Binding (Internal)
 
 The M5 declaration parser, read-only checkpoint tree identity, private evidence
-ledger, serial check runner, and completion/repair helpers below are internal
-building blocks until the remaining M5 tasks wire the evidence gate and expose
-`--magpie-checks` in the lock extension. They do not yet alter CLI flags,
-session hooks, or normal runtime execution.
+ledger, serial check runner, completion/repair helpers, and optional
+`bindGuards()` evidence hooks below remain internal until Task 6 registers the
+public `--magpie-checks` flag and wires `readChecks` in
+`birds/magpie/extensions/magpieModelLock.ts`. Until Task 6 lands, normal CLI
+launches do not pass `readChecks` and preserve M4 behavior unchanged.
 
 ### Check Declaration Parsing (`birds/magpie/src/guards/evidence/declarations.ts`)
 
@@ -2075,3 +2076,80 @@ the existing M4 run:
   max-min allocation without double-escaping or splitting escape sequences or
   multibyte UTF-8 characters. Raw commands, absolute spill paths, and reasoning
   are excluded from repair context.
+
+### Run-Owned Evidence Gate Binding and Settlement (`birds/magpie/src/guards/bindGuards/{evidenceHooks,evidenceSettleHelpers,reportChecks}.ts`)
+
+`bindGuards()` activates M5 gate hooks only when the optional `readChecks`
+callback (`() => Promise<{ selection: Selection; launchCwd: string }>`) is
+supplied (wired unconditionally in production once Task 6 exposes
+`--magpie-checks` in `magpieModelLock.ts`; a reader returning `omitted` still
+enables explicit omitted-check warnings):
+
+- **Hook ordering and single baseline per run:**
+  1. `session_start`: awaits `readChecks` once per controller binding,
+     re-validates declared selections, canonicalizes `launchCwd`, and retains
+     an invalid selection on failure without throwing through pi.
+  2. `before_agent_start` and first-`agent_start` fallback: preserves M4's
+     original 60-minute monotonic wall-time timer and single `Run` identity
+     across retries, compaction, steering, and queued follow-ups.
+  3. First awaited `agent_start` (`startChecks`): compares real live `ctx.cwd`
+     against canonical `launchCwd` (refusing switches away from `launchCwd`),
+     never forces workspace or checkpoint capture for omitted, invalid, or
+     alien-cwd selections, and memoizes one baseline pass (`ensureWorkspace`,
+     `ensureCheckpoint`, `openLedger`, and `runChecks` attempt `0`) tracked
+     with `run.trackInFlight()` across concurrent `agent_start` calls before
+     the first provider request. Stable ordinary nonzero baseline exits keep
+     work enabled without spending repairs or aborting, and subsequent
+     mutating tool calls share the same memoized checkpoint. Invalid input,
+     alien cwd, or unavailable/unstable baselines abort the run before work.
+  4. `turn_start` and `turn_end`: `turn_start` invalidates any provisional
+     candidate and prior assistant stop reason while preserving attempt and
+     repair counts; `turn_end` records the assistant message's `stopReason`.
+  5. `agent_before_settle` (`onBeforeSettleChecks`): re-verifies canonical
+     `launchCwd` before execution and delegates to `onBeforeSettle()`,
+     combining `session.signal`, a run-owned abort signal fired on `run.stop()`
+     or `run.dispose()`, and any available `ctx.signal`.
+  6. `agent_settled` (`onAgentSettledHook` -> `settleChecks` -> `reportChecks`):
+     replaces early run detachment and timer clearing with an idempotent
+     settling guard (`run.beginSettling()`), aborts in-flight check execution
+     immediately when `event.aborted === true`, drains `run.waitForInFlight()`,
+     and for an eligible provisional candidate executes a fresh
+     `checkpoint.tree.scan()` while run ownership and the wall-time timer
+     remain active. Ownership, M3 health, deadline (stopping expired
+     non-aborted runs before freezing), M4 stop state, and tree digest match
+     are all rechecked before `run.freeze()`. `settleChecks()` persists and
+     syncs at most one terminal `End` row where writable, validates `verified`
+     and `failed` ledgers via `readEvidence()` (downgrading any mismatch or
+     I/O failure to `unverified` without appending a second `End`), closes the
+     ledger once, and releases run references.
+- **Cancellation, Escape timing, and boundary draft semantics:**
+  - At `agent_before_settle`, pi's low-level agent loop has already ended so
+    `ctx.signal` can be absent. Pressing Escape may therefore wait for bounded
+    check work (clamped to 120 seconds or remaining wall time), whereas
+    wall-time expiry, M4 stops, M3 refusals, session replacement, and
+    `session_shutdown` interrupt execution immediately through the run-owned
+    and session abort signals.
+  - Pi suppresses continuation on abort, yet it can still commit boundary
+    entry drafts returned by `agent_before_settle`. Provisional passes never
+    authorize success on their own: only final `agent_settled` with
+    `aborted === false`, live ownership, unexpired budget, matching fresh tree
+    scan, and validated persisted `End` evidence produces `verified`.
+  - On replacement or `session_shutdown`, `disposeControllerAsync()` cancels
+    timers and check signals immediately, unsubscribes hooks, closes open
+    ledgers once (leaving interrupted ledgers unfinalized and unusable), and
+    ignores late callbacks.
+- **Precedence, reporting, and exit behavior (`reportChecks`):** M3's first
+  refusal, M3's one-shot (`print`/`json`) terminal output-length truncation
+  diagnostic, and M4's single `"checks unverified"` stop hand-back suppress
+  competing check diagnostics. Otherwise `reportChecks()` writes verdicts only
+  to stderr via core `Output` (`Output.success` with passing count, attempts,
+  tree digest, and escaped ledger path; `Output.warning` for omitted checks;
+  `Output.error` for exhausted `failed` or requested invalid, incomplete, or
+  stale `unverified` gates with safe IDs, exits, reason, attempts, escaped
+  ledger path, manual next step, and
+  `--magpie-checks='[{"id":"unit","command":"pnpm test"}]'` without echoing
+  rejected input) and notifies available TUI/RPC UI safely without writing to
+  stdout. `onOneShotFailure` is invoked only for `failed` or requested
+  invalid, incomplete, or stale `print`/`json` runs, preserving ordinary exit
+  status for omitted and verified runs and keeping RPC/TUI ready for a fresh
+  prompt.

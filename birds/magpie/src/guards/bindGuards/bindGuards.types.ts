@@ -14,6 +14,19 @@ import type {
   CheckpointDelta,
   CheckpointObservation,
 } from "../checkpoint/checkpoint.types.ts";
+import type { CompletionState } from "../evidence/completion.ts";
+import type { Selection } from "../evidence/declarations.ts";
+import type {
+  EvidenceRun,
+  Ledger,
+  openLedger,
+  readEvidence,
+} from "../evidence/ledger.ts";
+import type { CheckResult } from "../evidence/records.ts";
+import type {
+  CreateBashToolFunction,
+  runChecks,
+} from "../evidence/runChecks.ts";
 import type { GuardObservations } from "../repetition/createObservations/createObservations.ts";
 import type { Repetition } from "../repetition/createRepetition.ts";
 import type { authorize } from "../safety/authorize.ts";
@@ -102,11 +115,96 @@ export type ArmRunTimerOptions = {
   onExpired: () => void;
 };
 
-/** Per-run guard owner holding repetition, shell, observation, budget, and stop state. */
+/** Launch-scoped check selection and launch cwd returned by `readChecks`. */
+export type ReadChecksResult = {
+  selection: Selection;
+  launchCwd: string;
+};
+
+/** Async reader supplying the launch check selection once per binding. */
+export type ReadChecksFunction = () => Promise<ReadChecksResult>;
+
+/** Cached, validated launch check binding for one `GuardController`. */
+export type LoadedChecksBinding = {
+  selection: Selection;
+  launchCwd: string;
+  canonicalLaunchCwd: string | undefined;
+  launchCwdError: string | undefined;
+};
+
+/** Startup failure recorded before model work when checks cannot begin. */
+export type RunEvidenceStartupFailure = {
+  reason: string;
+  fix?: string;
+  isInvalidDeclaration: boolean;
+};
+
+/** Incomplete baseline failure retained for settlement hand-back. */
+export type RunEvidenceBaselineFailure = {
+  reason: string;
+  results: CheckResult[];
+};
+
+/** Mutable per-run evidence state held beside M4 state on `Run`. */
+export type RunEvidenceState = {
+  completion: CompletionState;
+  abortController: AbortController;
+  baselinePromise: Promise<void> | undefined;
+  evidenceRun: EvidenceRun | undefined;
+  ledger: Ledger | undefined;
+  ledgerClosePromise: Promise<void> | undefined;
+  ledgerEndAttempted: boolean;
+  selection: Selection | undefined;
+  launchCwd: string | undefined;
+  startupFailure: RunEvidenceStartupFailure | undefined;
+  baselineFailure: RunEvidenceBaselineFailure | undefined;
+  cwdDriftFailure: string | undefined;
+  lastRecordedCompletionAttempt: number;
+  hasObservedFirstStart: boolean;
+};
+
+/** Final run-level evidence verdict computed once at `agent_settled`. */
+export type Verdict =
+  | {
+      kind: "suppressed";
+    }
+  | {
+      kind: "omitted";
+    }
+  | {
+      kind: "verified";
+      checkCount: number;
+      attempts: number;
+      repairs: number;
+      finalDigest: string;
+      ledgerPath: string;
+    }
+  | {
+      kind: "failed";
+      reason: string;
+      attempts: number;
+      repairs: number;
+      finalDigest: string;
+      failures: CheckResult[];
+      ledgerPath: string | undefined;
+    }
+  | {
+      kind: "unverified";
+      reason: string;
+      fix?: string;
+      isInvalidDeclaration: boolean;
+      attempts: number;
+      repairs: number;
+      results: CheckResult[];
+      ledgerPath: string | undefined;
+    };
+
+/** Per-run guard owner for repetition, shell, budgets, stop, and evidence. */
 export type Run = {
   repetition: Repetition;
   shell: ShellGuard;
   observations: GuardObservations;
+  evidence: RunEvidenceState;
   getContext: () => ExtensionContext | undefined;
   setContext: (ctx: ExtensionContext) => void;
   getMode: () => ExtensionContext["mode"] | undefined;
@@ -114,8 +212,13 @@ export type Run = {
   getTurns: () => number;
   getUnchangedTurns: () => number;
   getStopReason: () => StopReason | undefined;
+  beginSettling: () => boolean;
+  isSettling: () => boolean;
   isSettled: () => boolean;
   isDisposed: () => boolean;
+  getEvidenceSignal: () => AbortSignal;
+  abortEvidence: () => void;
+  closeLedgerOnce: () => Promise<void>;
   recordTurnStart: () => void;
   recordToolTurnProgress: (
     outcome: CheckpointObservation | "pre-capture",
@@ -155,14 +258,23 @@ export type BindGuardsOptions = {
   pi: ExtensionAPI;
   session: ChildSession;
   packageDir?: string;
+  readChecks?: ReadChecksFunction;
   reportError?: ReportRuntimeError;
+  reportSuccess?: (message: string) => void;
+  reportWarning?: (message: string) => void;
   onOneShotFailure?: () => void;
   now?: () => number;
+  wallClock?: () => Date;
   clock?: GuardClock;
   createWorkspaceFn?: typeof createWorkspace;
   authorizeFn?: typeof authorize;
   captureFn?: typeof capture;
   createShellFn?: typeof createShell;
+  openLedgerFn?: typeof openLedger;
+  runChecksFn?: typeof runChecks;
+  readEvidenceFn?: typeof readEvidence;
+  createBashToolFn?: CreateBashToolFunction;
+  resolveRealCwdFn?: (cwd: string) => Promise<string>;
 };
 
 /** Internal dependencies passed to tool-call and tool-result guard helpers. */

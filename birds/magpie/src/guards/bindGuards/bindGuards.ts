@@ -1,17 +1,27 @@
 import { Output } from "@avandar/aiviary-core";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { capture } from "../checkpoint/capture.ts";
+import { invalidateCompletionForTurnStart } from "../evidence/completion.ts";
+import { openLedger, readEvidence } from "../evidence/ledger.ts";
+import { runChecks } from "../evidence/runChecks.ts";
 import { authorize } from "../safety/authorize.ts";
 import { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import { createShell } from "../shell/createShell.ts";
 import type { BindGuardsOptions, Run } from "./bindGuards.types.ts";
 import { createRun } from "./createRun/createRun.ts";
 import {
+  onBeforeSettleChecks,
+  onSessionStartChecks,
+  startChecks,
+} from "./evidenceHooks.ts";
+import {
   createDefaultGuardClock,
   disposeController,
+  disposeControllerAsync,
   findExhaustedBudget,
   isContextAborted,
   isSessionActiveAndUnblocked,
+  resolveDefaultRealCwd,
   type GuardController,
 } from "./guardContextHelpers.ts";
 import {
@@ -61,7 +71,11 @@ function _onRunStartHook(
   if (!isSessionActiveAndUnblocked(controller)) {
     return;
   }
-  if (controller.activeRun !== undefined && !controller.activeRun.isSettled()) {
+  if (
+    controller.activeRun !== undefined &&
+    !controller.activeRun.isSettled() &&
+    !controller.activeRun.isSettling()
+  ) {
     controller.activeRun.setContext(ctx);
     if (
       controller.activeRun.getStopReason() === undefined &&
@@ -96,13 +110,15 @@ function _onTurnStartHook(
   if (
     !isSessionActiveAndUnblocked(controller) ||
     run === undefined ||
-    run.isSettled()
+    run.isSettled() ||
+    run.isSettling()
   ) {
     return;
   }
   run.setContext(ctx);
   run.repetition.startMessage();
   run.resetAssistantMessageMatch();
+  invalidateCompletionForTurnStart(run.evidence.completion);
   if (run.getStopReason() !== undefined || isContextAborted(ctx)) {
     return;
   }
@@ -126,9 +142,30 @@ function _trackHook(
   }
 }
 
+/** Registers optional M5 evidence lifecycle hooks when `readChecks` exists. */
+function _registerEvidenceLifecycleHooks(controller: GuardController): void {
+  const { pi, readChecks } = controller.options;
+  if (readChecks === undefined) {
+    return;
+  }
+  _trackHook({
+    controller,
+    unsubscribe: pi.on("session_start", () => {
+      return onSessionStartChecks(controller);
+    }),
+  });
+  _trackHook({
+    controller,
+    unsubscribe: pi.on("agent_before_settle", (event, ctx) => {
+      return onBeforeSettleChecks({ controller, event, ctx });
+    }),
+  });
+}
+
 /** Registers run, turn, and settlement lifecycle hooks on `pi`. */
 function _registerRunLifecycleHooks(controller: GuardController): void {
-  const { pi } = controller.options;
+  const { pi, readChecks } = controller.options;
+  _registerEvidenceLifecycleHooks(controller);
   _trackHook({
     controller,
     unsubscribe: pi.on("before_agent_start", (_event, ctx) => {
@@ -139,6 +176,7 @@ function _registerRunLifecycleHooks(controller: GuardController): void {
     controller,
     unsubscribe: pi.on("agent_start", (_event, ctx) => {
       _onRunStartHook({ controller, ctx });
+      return readChecks !== undefined ? startChecks(controller) : undefined;
     }),
   });
   _trackHook({
@@ -155,14 +193,14 @@ function _registerRunLifecycleHooks(controller: GuardController): void {
   });
   _trackHook({
     controller,
-    unsubscribe: pi.on("agent_settled", (_event, ctx) => {
-      return onAgentSettledHook({ controller, ctx });
+    unsubscribe: pi.on("agent_settled", (event, ctx) => {
+      return onAgentSettledHook({ controller, event, ctx });
     }),
   });
   _trackHook({
     controller,
     unsubscribe: pi.on("session_shutdown", () => {
-      disposeController(controller);
+      return disposeControllerAsync(controller);
     }),
   });
 }
@@ -220,38 +258,60 @@ function _registerToolHooks(controller: GuardController): void {
   });
 }
 
+/** Builds the `GuardToolContext` bound to `controller`'s active run. */
+function _createGuardToolContext(
+  options: Readonly<{
+    bindOptions: Readonly<BindGuardsOptions>;
+    getController: () => GuardController;
+  }>,
+): GuardController["toolContext"] {
+  const { bindOptions, getController } = options;
+  return {
+    session: bindOptions.session,
+    packageDir: bindOptions.packageDir,
+    createWorkspaceFn: bindOptions.createWorkspaceFn ?? createWorkspace,
+    authorizeFn: bindOptions.authorizeFn ?? authorize,
+    captureFn: bindOptions.captureFn ?? capture,
+    getActiveRun: () => {
+      return getController().activeRun;
+    },
+    isDisposed: () => {
+      return getController().isDisposed;
+    },
+  };
+}
+
 /** Builds the mutable `GuardController` wired to one bound `ChildSession`. */
 function _createGuardController(
   options: Readonly<BindGuardsOptions>,
 ): GuardController {
-  const {
-    clock = createDefaultGuardClock(),
-    reportError = Output.error,
-    createWorkspaceFn = createWorkspace,
-    authorizeFn = authorize,
-    captureFn = capture,
-  } = options;
   const controller: GuardController = {
     options,
-    clock,
-    reportError,
+    clock: options.clock ?? createDefaultGuardClock(),
+    reportError: options.reportError ?? Output.error,
+    reportSuccess: options.reportSuccess ?? Output.success,
+    reportWarning: options.reportWarning ?? Output.warning,
+    wallClock:
+      options.wallClock ??
+      (() => {
+        return new Date();
+      }),
+    openLedgerFn: options.openLedgerFn ?? openLedger,
+    runChecksFn: options.runChecksFn ?? runChecks,
+    readEvidenceFn: options.readEvidenceFn ?? readEvidence,
+    resolveRealCwdFn: options.resolveRealCwdFn ?? resolveDefaultRealCwd,
     unsubscribes: [],
+    checksLoadPromise: undefined,
+    checksBinding: undefined,
     activeRun: undefined,
     isDisposed: false,
     onSessionAbort: undefined,
-    toolContext: {
-      session: options.session,
-      packageDir: options.packageDir,
-      createWorkspaceFn,
-      authorizeFn,
-      captureFn,
-      getActiveRun: () => {
-        return controller.activeRun;
+    toolContext: _createGuardToolContext({
+      bindOptions: options,
+      getController: () => {
+        return controller;
       },
-      isDisposed: () => {
-        return controller.isDisposed;
-      },
-    },
+    }),
   };
   return controller;
 }
