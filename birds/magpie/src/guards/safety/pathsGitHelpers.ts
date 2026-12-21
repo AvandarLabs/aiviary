@@ -340,7 +340,7 @@ function _readStderr(error: unknown): string {
   return "";
 }
 
-/** Splits exact raw lines from git stdout, preserving pathname whitespace. */
+/** Splits exact raw lines from git stdout, preserving pathname bytes. */
 function _parseExactGitStdoutLines(
   stdout: string,
   expectedCount: number,
@@ -348,10 +348,14 @@ function _parseExactGitStdoutLines(
   if (!stdout.endsWith("\n")) {
     return undefined;
   }
-  const withoutFinalNewline = stdout.endsWith("\r\n")
-    ? stdout.slice(0, -2)
-    : stdout.slice(0, -1);
-  const lines = withoutFinalNewline.split(/\r?\n/);
+  const isWindows = process.platform === "win32";
+  const withoutFinalNewline =
+    isWindows && stdout.endsWith("\r\n")
+      ? stdout.slice(0, -2)
+      : stdout.slice(0, -1);
+  const lines = isWindows
+    ? withoutFinalNewline.split(/\r?\n/)
+    : withoutFinalNewline.split("\n");
   const hasEmptyLine = lines.some((line) => {
     return line.length === 0;
   });
@@ -591,6 +595,32 @@ export async function inspectDirectoryGitAdminStatus(
   return { status: "outside" };
 }
 
+/** Checks whether `ancestorDir` equals `targetDir` or an ancestor of it. */
+async function _isSameOrAncestorDir(
+  options: Readonly<{ ancestorDir: string; targetDir: string }>,
+): Promise<boolean> {
+  const { ancestorDir, targetDir } = options;
+  const prefix = ancestorDir.endsWith(sep)
+    ? ancestorDir
+    : `${ancestorDir}${sep}`;
+  if (targetDir === ancestorDir || targetDir.startsWith(prefix)) {
+    return true;
+  }
+  const ancestorStats = await lstat(ancestorDir, { bigint: true });
+  const prefixes = buildPrefixesFromRoot(targetDir).reverse();
+  return prefixes.reduce<Promise<boolean>>(async (previous, candidate) => {
+    if (await previous) {
+      return true;
+    }
+    try {
+      const stats = await lstat(candidate, { bigint: true });
+      return stats.dev === ancestorStats.dev && stats.ino === ancestorStats.ino;
+    } catch {
+      return false;
+    }
+  }, Promise.resolve(false));
+}
+
 /**
  * Discovers the effective Git worktree root for `dir`, distinguishing a real
  * worktree from a non-repository, bare/git-dir context, or Git error.
@@ -611,10 +641,21 @@ export async function discoverGitWorktreeRoot(
         reason: "Target directory is not inside a Git worktree.",
       };
     }
-    const [topLevel, gitDir] = await Promise.all([
+    const [realDir, topLevel, gitDir] = await Promise.all([
+      realpath(dir),
       realpath(resolve(dir, lines[1] ?? "")),
       realpath(resolve(dir, lines[2] ?? "")),
     ]);
+    const isContained = await _isSameOrAncestorDir({
+      ancestorDir: topLevel,
+      targetDir: realDir,
+    });
+    if (!isContained) {
+      return {
+        status: "indeterminate",
+        reason: "Resolved Git worktree root does not contain target directory.",
+      };
+    }
     return { status: "worktree", topLevel, gitDir };
   } catch (error: unknown) {
     if (_isConfirmedNotGitRepoError(error)) {

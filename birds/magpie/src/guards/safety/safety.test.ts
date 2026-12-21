@@ -5,6 +5,7 @@ import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { createWorkspace } from "./paths.ts";
 import {
+  discoverGitRoots,
   discoverGitWorktreeRoot,
   inspectGitAdminRoot,
 } from "./pathsGitHelpers.ts";
@@ -3000,6 +3001,87 @@ describe("authorize bash safety, compound consent, and UI contracts", () => {
       expect.any(Object),
     );
   });
+
+  it.skipIf(process.platform === "win32")(
+    "preserves trailing carriage returns in git reset --hard worktree roots",
+    async () => {
+      const fixture = await _makeFixture();
+      const siblingDir = join(fixture.root, "cr-repo");
+      const crRepoDir = `${siblingDir}\r`;
+      const onlyCrBase = join(fixture.root, "only-cr");
+      const onlyCrRepo = `${onlyCrBase}\r`;
+      const nestedSub = join(crRepoDir, "packages", "app");
+      await Promise.all([
+        mkdir(siblingDir, { recursive: true }),
+        initTestGitRepo(crRepoDir),
+        initTestGitRepo(onlyCrRepo),
+      ]);
+      await mkdir(nestedSub, { recursive: true });
+
+      expect(await discoverGitWorktreeRoot(nestedSub)).toEqual({
+        status: "worktree",
+        topLevel: crRepoDir,
+        gitDir: join(crRepoDir, ".git"),
+      });
+      expect(await discoverGitWorktreeRoot(onlyCrRepo)).toEqual({
+        status: "worktree",
+        topLevel: onlyCrRepo,
+        gitDir: join(onlyCrRepo, ".git"),
+      });
+      const withSibling = await _authorizeResetInDir(
+        nestedSub,
+        fixture.packageDir,
+      );
+      expect(withSibling.decision.block).toBe(false);
+      expect(withSibling.confirm).toHaveBeenCalledWith(
+        "Magpie confirm: git reset --hard",
+        `Allow git reset --hard on:\n${siblingDir}\\r`,
+        expect.any(Object),
+      );
+      const withoutSibling = await _authorizeResetInDir(
+        onlyCrRepo,
+        fixture.packageDir,
+      );
+      expect(withoutSibling.decision.block).toBe(false);
+      expect(withoutSibling.confirm).toHaveBeenCalledWith(
+        "Magpie confirm: git reset --hard",
+        `Allow git reset --hard on:\n${onlyCrBase}\\r`,
+        expect.any(Object),
+      );
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "preserves trailing carriage returns on final git rev-parse output lines",
+    async () => {
+      const fixture = await _makeFixture();
+      const bareSibling = join(fixture.root, "bare-cr.git");
+      const bareCrDir = `${bareSibling}\r`;
+      const onlyBareCrDir = `${join(fixture.root, "only-bare-cr.git")}\r`;
+      await Promise.all([
+        mkdir(bareSibling, { recursive: true }),
+        mkdir(bareCrDir, { recursive: true }),
+        mkdir(onlyBareCrDir, { recursive: true }),
+      ]);
+      await Promise.all([
+        runTestGit(bareCrDir, ["init", "--bare"]),
+        runTestGit(onlyBareCrDir, ["init", "--bare"]),
+      ]);
+
+      expect(await discoverGitRoots(join(bareCrDir, "refs"))).toEqual({
+        status: "repo",
+        topLevel: bareCrDir,
+        gitDir: bareCrDir,
+        gitCommonDir: bareCrDir,
+      });
+      expect(await discoverGitRoots(join(onlyBareCrDir, "refs"))).toEqual({
+        status: "repo",
+        topLevel: onlyBareCrDir,
+        gitDir: onlyBareCrDir,
+        gitCommonDir: onlyBareCrDir,
+      });
+    },
+  );
 
   it("refuses git reset --hard when worktree root contains an embedded newline", async () => {
     const fixture = await _makeFixture();
