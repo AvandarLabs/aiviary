@@ -188,7 +188,7 @@ function history<E extends { type: string }>(branch: E[], toolCallId: string | u
 	if (!toolCallId) return branch;
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const msg = (branch[i] as { message?: { role?: string; content?: unknown } }).message;
-		if (branch[i].type !== "message" || msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+		if (branch[i]!.type !== "message" || msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
 		if ((msg.content as ToolCallBlock[]).some((b) => b?.type === "toolCall" && b.id === toolCallId)) {
 			return branch.slice(0, i);
 		}
@@ -250,7 +250,7 @@ export default function (pi: ExtensionAPI) {
 		// and spans at most `windowSize` turns.
 		let start = Math.max(0, turns.length - windowSize);
 		for (let i = turns.length - 1; i >= start; i--) {
-			if (turns[i].mutating) {
+			if (turns[i]!.mutating) {
 				start = i + 1;
 				break;
 			}

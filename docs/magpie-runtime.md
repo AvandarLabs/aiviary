@@ -1330,3 +1330,81 @@ bytes, inspect and remove finished runs deliberately:
    ```sh
    rm -rf "$run_dir"
    ```
+
+## M4 Repetition Detection and Edit Observations (Unbound Until Task 5)
+
+`birds/magpie/src/guards/repetition/` implements Magpie's per-run tool-call loop
+detection, assistant text/thinking stream loop scanning, and log-only edit habit
+observations as standalone **unbound helper modules** until Task 5 wires them
+into `extensions/magpieModelLock.ts`.
+
+### Tool-Call Repetition Thresholds (`repetition.ts`)
+
+`createRepetition()` owns one run's synchronous call-attempt window and
+progress-gated stop streak without reading or writing session files:
+
+- **Canonical call digests:** `attempt(event)` validates `toolName` and `input`
+  with Zod, recursively sorts plain-object keys (omitting `undefined` entries),
+  preserves array order, guards against cyclic structures, and computes a
+  SHA-256 digest separating tool name and serialized arguments before any bash
+  timeout mutation. Input objects are never mutated.
+- **Window and stop thresholds:**
+
+| Constant / threshold              | Value | Behavior                                                                                  |
+| --------------------------------- | ----: | ----------------------------------------------------------------------------------------- |
+| `REPETITION_CALL_WINDOW`          |  `12` | Rolling admission-order window including same-batch and blocked calls                     |
+| `REPETITION_CALL_BLOCK_THRESHOLD` |   `3` | Occurrence 3+ of an identical digest in the window returns `"block"` (covers 2-4 cycles)  |
+| `REPETITION_STOP_AFTER_BLOCKS`    |   `3` | 3rd repetition block since verified progress returns `"stop"`, even after window eviction |
+
+- **Verified progress reset:** Only `progress()` (called after a verified
+  workspace change in Task 5) clears the 12-call window and resets the
+  repetition block streak. Safety denials are tracked separately and do not
+  increment the repetition stop streak.
+
+### Assistant Text and Thinking Stream Scanning (`repetition.ts`)
+
+`createRepetition()` reuses only the pure `__test` helpers (`streamedText`,
+`normalise`, `repeatingSuffix`) from `birds/magpie/vendor/repetition-loop-abort.ts`
+without registering or invoking its default extension export (with only two
+type-only erased non-null assertions added at vendor lines 191 and 253 for
+strict `noUncheckedIndexedAccess` checking):
+
+| Constant / threshold         |  Value | Behavior                                                                                    |
+| ---------------------------- | -----: | ------------------------------------------------------------------------------------------- |
+| `REPETITION_TEXT_STRIDE`     |  `300` | Every crossed 300-character stride is checked independently so trailing text cannot mask it |
+| `REPETITION_TEXT_WINDOW`     | `6000` | Trailing whitespace-normalized text and thinking characters scanned at each check point     |
+| `REPETITION_TEXT_MIN_PERIOD` |   `64` | Shortest primitive repeating suffix must be at least 64 characters (excludes short rows)    |
+| `REPETITION_TEXT_REPEATS`    |    `3` | Requires three consecutive copies (`>= 192` normalized characters) to return `true`         |
+
+- **Message isolation and channels:** `startMessage()` resets the numeric scan
+  cursor (`checkedLength`) per assistant message without retaining prior text
+  buffers. `matches({ message, final })` ignores non-assistant roles, scans text
+  and thinking blocks while excluding tool call arguments, checks every crossed
+  300-character stride plus the current suffix when a stride is crossed, and
+  checks the final suffix when `final: true` (catching final-only 192-character
+  repeats). Reasoning text is never quoted or returned in diagnostics.
+
+### Log-Only Edit and Rewrite Observations (`observations.ts`)
+
+`createObservations({ pi, cwd })` tracks successful stock regular-file reads and
+emits shadow observation entries for one run without changing execution, tool
+results, prompts, approvals, or budgets:
+
+- **Strict read credit (`read(event)`):** Grants canonical-path read credit only
+  for non-error stock `read` tool results on verified regular files, resolving
+  pi path aliases (`@`, Unicode spaces, `~`, `file://`, symlinks, macOS read
+  variants, and filesystem case sensitivity) through the shared resolver helpers
+  in `birds/magpie/src/guards/safety/`. Failed reads (`isError: true`),
+  directory reads (including `read-dir-redirect` results with
+  `details.readDirRedirect`), shell commands (`bash`), and prior `write` calls
+  grant no read credit.
+- **Shadow metadata entries (`admit({ event, target })`):** Emits entries via
+  `pi.appendEntry("magpie-guards", { kind, count })` (in memory when running
+  with `--no-session`), recording only `kind` and the per-kind monotonic counter
+  for the run with no paths or contents:
+  - `kind: "rewrite"` for admitted `write` calls targeting an existing file
+    (`target.exists === true`), whether or not the file was previously read.
+  - `kind: "unread-edit"` for admitted `edit` calls lacking a prior successful
+    stock regular-file read of that canonical path in the current run.
+- **Fail-safe isolation:** Any read-path resolution error or `pi.appendEntry`
+  exception is swallowed without rejecting, throwing, or altering admission.
