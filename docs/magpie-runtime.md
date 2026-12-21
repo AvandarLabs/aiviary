@@ -1792,3 +1792,24 @@ before and after, zero foreign residents):
   cancellation and live 60,000 ms RPC confirmation dialog expiry.
 - **Certification deferred:** M4 hand-back explicitly labels checks unverified;
   M5 owns benchmark campaigns and verification certification.
+
+### M4 integration verification at b6a2e44
+
+On 2026-12-21 the local integration branch fast-forwarded from
+`ccb0abc2abccd6f6618a720953b859f106601bfb` to reviewed milestone tip
+`b6a2e440c7a866fa186d8055c3725df3e2dad3fc`. The latter differs from reviewed
+code `4f22069e4ef68f683077c8393ce9b8e8ab74e7de` only in documentation.
+The skill lock was unchanged.
+
+Fresh Node 24.19.0 `pnpm check` passed 942 workspace and 353 script tests,
+including real CLI guard, checkpoint, failure and hand-back fixtures. The
+offline Harbor 0.30.0 adapter suite passed 11 tests and Magpie CLI help exited
+zero. A supervised unmodified cold start with no resident model and 35,982,098,432
+bytes available passed the 32 GiB admission floor. The prescribed model ran
+with 131072 context on MLX and 100% GPU; a subsequent bounded one-shot run
+read and edited disposable files, returned the canary, exited zero and
+recorded a private checkpoint manifest with the original file hash. Two earlier
+interactive runs confirmed the edit and checkpoint but their drivers quit
+before capturing the final response; they are not final-response evidence.
+The earlier cold refusals and controlled-boundary limitations above remain
+historical results. M5 owns certification and benchmark campaigns.

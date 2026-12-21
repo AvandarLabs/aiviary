@@ -12,7 +12,7 @@
 | M1  | Offline MVP                                   | -             | None       | -                   | Complete |
 | M2  | Freeze the baseline and establish evaluations | -             | M1         | -                   | Complete |
 | M3  | Single-model runtime                          | -             | M2         | M4                  | Complete |
-| M4  | Guards and budgets                            | -             | M2         | M3                  | Pending  |
+| M4  | Guards and budgets                            | -             | M2         | M3                  | Complete |
 | M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Pending  |
 | M6  | Planning workflow                             | -             | M5         | -                   | Pending  |
 | M7  | Delivery workflow                             | -             | M6         | -                   | Pending  |
@@ -101,7 +101,7 @@ M9 -> M10
   - Long-running commands and output are bounded while preserving access to complete output.
   - Budget exhaustion returns a useful hand-back with verified state and the reason for stopping.
   - The write-versus-edit guard remains observational, and read-before-edit remains log-only.
-- **Readiness & verification:** The M1 baseline and representative failure cases are available for focused tests.
+- **Readiness & verification:** The M1 baseline and representative failure cases support focused tests. See [M4 integration verification](../magpie-runtime.md#m4-integration-verification-at-b6a2e44) for fresh checks and retained prior evidence.
 - **Deferred to milestone spec:** Guard thresholds, protected-path policy, checkpoint behavior, and output truncation details.
 
 ## M5: Evidence Gate and Ledger
