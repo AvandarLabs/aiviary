@@ -36,11 +36,17 @@ export const PLANNING_SHUTDOWN_GRACE_MS = 5_000;
 /** Grace window after `SIGTERM` before escalating to `SIGKILL` (5 seconds). */
 export const PLANNING_KILL_GRACE_MS = 5_000;
 
-const _MAX_RETAINED_STDERR_BYTES = 16_384;
 const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
   fatal: true,
   ignoreBOM: true,
 });
+const _TURN_ACTIVITY_EVENTS = new Set([
+  "turn_start",
+  "turn_end",
+  "message_end",
+  "tool_execution_start",
+  "tool_execution_end",
+]);
 const _ALLOWED_CHILD_ENV_KEYS: readonly string[] = [
   "TERM",
   "COLORTERM",
@@ -180,7 +186,7 @@ type ConversationState = {
   readonly frameBuffer: FrameBufferState;
   readonly exitPromise: Promise<ProcessExitOutcome>;
   phase: ConversationPhase;
-  sawRuntimeReady: boolean;
+  sawRuntimeStartupStatus: boolean;
   promptOrdinal: number;
   abortCounter: number;
   startup: StartupState | undefined;
@@ -192,7 +198,6 @@ type ConversationState = {
   escalatedToSignal: boolean;
   failedByOperation: boolean;
   idleFailure: Error | undefined;
-  stderrTail: string;
   onAbortSignal: (() => void) | undefined;
 };
 
@@ -467,16 +472,6 @@ function _failConversation(
   }
 }
 
-/** Appends a bounded stderr slice so stderr drains without unbounded memory. */
-function _appendBoundedStderr(state: ConversationState, chunk: Buffer): void {
-  const combined = `${state.stderrTail}${chunk.toString("utf8")}`;
-  if (Buffer.byteLength(combined, "utf8") <= _MAX_RETAINED_STDERR_BYTES) {
-    state.stderrTail = combined;
-    return;
-  }
-  state.stderrTail = combined.slice(-_MAX_RETAINED_STDERR_BYTES);
-}
-
 /** Completes startup once authentic `magpie-plan` ready (ordinal 0) arrives. */
 function _completeStartupIfReady(
   state: ConversationState,
@@ -549,7 +544,7 @@ function _onPlanningStatusUpdate(
   }
 }
 
-/** Tracks M3 `magpie-runtime` readiness and fails on post-ready blocks. */
+/** Tracks M3 `magpie-runtime` progression and fails on latched blocks. */
 function _onRuntimeStatusUpdate(
   state: ConversationState,
   statusText: unknown,
@@ -557,21 +552,23 @@ function _onRuntimeStatusUpdate(
   if (typeof statusText !== "string") {
     return;
   }
-  if (statusText.startsWith("ready ·")) {
-    state.sawRuntimeReady = true;
+  if (statusText.startsWith("ready ·") || statusText.startsWith("waiting ·")) {
+    state.sawRuntimeStartupStatus = true;
     return;
   }
-  if (
-    statusText.startsWith("blocked ·") &&
-    (state.phase !== "starting" || state.sawRuntimeReady)
-  ) {
-    _failConversation(
-      state,
-      new Error(
-        `Magpie planning runtime preflight or session blocked: ${statusText}`,
-      ),
-    );
+  if (!statusText.startsWith("blocked ·")) {
+    return;
   }
+  if (state.phase === "starting" && !state.sawRuntimeStartupStatus) {
+    state.sawRuntimeStartupStatus = true;
+    return;
+  }
+  _failConversation(
+    state,
+    new Error(
+      `Magpie planning runtime preflight or session blocked: ${statusText}`,
+    ),
+  );
 }
 
 /** Handles one `extension_ui_request` event from the RPC stream. */
@@ -762,29 +759,51 @@ function _extractFinalAssistantCandidate(
   return _collectStrictAssistantText(content);
 }
 
-/** Processes assistant `message_end` and resets candidates on every turn. */
+/** Invalidates a premature `settled` status if more turn work arrives. */
+function _invalidatePrematureSettledStatus(
+  activePrompt: ActivePromptState,
+): void {
+  if (activePrompt.settledStatusVerified) {
+    activePrompt.settledStatusInvalid = true;
+    activePrompt.settledStatusVerified = false;
+  }
+}
+
+/** Resets candidate text if a `turn_end` bore tools or non-stop assistant. */
+function _onPromptTurnEnd(
+  activePrompt: ActivePromptState,
+  event: Readonly<Record<string, unknown>>,
+): void {
+  const toolResults = event["toolResults"];
+  const message = event["message"];
+  const hasToolResults = Array.isArray(toolResults) && toolResults.length > 0;
+  const isNonStopAssistant =
+    _isPlainRecord(message) &&
+    message["role"] === "assistant" &&
+    message["stopReason"] !== "stop";
+  if (hasToolResults || isNonStopAssistant) {
+    activePrompt.candidateText = undefined;
+    activePrompt.candidateError = undefined;
+  }
+}
+
+/** Processes assistant `message_end` and resets candidates on turns/tools. */
 function _onPromptTurnOrMessageEvent(
   activePrompt: ActivePromptState,
   event: Readonly<Record<string, unknown>>,
 ): void {
   const eventType = event["type"];
+  if (typeof eventType !== "string" || !_TURN_ACTIVITY_EVENTS.has(eventType)) {
+    return;
+  }
+  _invalidatePrematureSettledStatus(activePrompt);
   if (eventType === "turn_start") {
     activePrompt.candidateText = undefined;
     activePrompt.candidateError = undefined;
     return;
   }
   if (eventType === "turn_end") {
-    const toolResults = event["toolResults"];
-    const message = event["message"];
-    const hasToolResults = Array.isArray(toolResults) && toolResults.length > 0;
-    const isNonStopAssistant =
-      _isPlainRecord(message) &&
-      message["role"] === "assistant" &&
-      message["stopReason"] !== "stop";
-    if (hasToolResults || isNonStopAssistant) {
-      activePrompt.candidateText = undefined;
-      activePrompt.candidateError = undefined;
-    }
+    _onPromptTurnEnd(activePrompt, event);
     return;
   }
   if (eventType === "message_end") {
@@ -798,12 +817,12 @@ function _onPromptTurnOrMessageEvent(
     return;
   }
   if (eventType === "tool_execution_start") {
+    activePrompt.candidateText = undefined;
+    activePrompt.candidateError = undefined;
     activePrompt.readTracker.recordToolExecutionStart(event);
     return;
   }
-  if (eventType === "tool_execution_end") {
-    activePrompt.readTracker.recordToolExecutionEnd(event);
-  }
+  activePrompt.readTracker.recordToolExecutionEnd(event);
 }
 
 /** Finds the first settlement precondition violation or returns undefined. */
@@ -959,6 +978,8 @@ function _takeBoundedFrameOrFail(
 ): Buffer | undefined {
   const nextBytes = state.frameBuffer.pendingBytes + piece.byteLength;
   if (nextBytes > MAX_RPC_FRAME_BYTES + 1) {
+    state.frameBuffer.chunks = [];
+    state.frameBuffer.pendingBytes = 0;
     _failConversation(
       state,
       new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
@@ -1061,23 +1082,55 @@ function _onChildExitOutcome(
   }
 }
 
+/** Fails closed on unexpected child stdio stream errors outside shutdown. */
+function _onChildStreamError(
+  options: Readonly<{
+    state: ConversationState;
+    streamName: "stdout" | "stderr";
+    rawError: unknown;
+  }>,
+): void {
+  const { state, streamName, rawError } = options;
+  if (state.closingInitiated || state.phase === "closed") {
+    return;
+  }
+  const streamError =
+    rawError instanceof Error ? rawError : new Error(String(rawError));
+  _failConversation(
+    state,
+    new Error(
+      `Planning RPC child ${streamName} stream error: ${streamError.message}`,
+      { cause: streamError },
+    ),
+  );
+}
+
+/** Attaches stdin/stdout/stderr listeners with safe draining and faults. */
+function _attachStdioListeners(state: ConversationState): void {
+  state.child.stdin?.on("error", () => {});
+  state.child.stderr?.on("data", () => {});
+  state.child.stderr?.on("error", (rawError) => {
+    _onChildStreamError({ state, streamName: "stderr", rawError });
+  });
+  state.child.stdout?.on("data", (chunk: Buffer | string) => {
+    const buffer =
+      typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    _consumeStdoutChunk(state, buffer);
+  });
+  state.child.stdout?.on("end", () => {
+    _onStdoutEnd(state);
+  });
+  state.child.stdout?.on("error", (rawError) => {
+    _onChildStreamError({ state, streamName: "stdout", rawError });
+  });
+}
+
 /** Attaches stdout JSONL framing, stderr draining, and exit/error listeners. */
 function _attachProcessListeners(
   state: ConversationState,
   resolveExit: (outcome: ProcessExitOutcome) => void,
 ): void {
-  state.child.stdin?.on("error", () => {});
-  state.child.stderr?.on("data", (chunk: Buffer | string) => {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    _appendBoundedStderr(state, buf);
-  });
-  state.child.stdout?.on("data", (chunk: Buffer | string) => {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    _consumeStdoutChunk(state, buf);
-  });
-  state.child.stdout?.on("end", () => {
-    _onStdoutEnd(state);
-  });
+  _attachStdioListeners(state);
   state.child.once("error", (rawError) => {
     const spawnError =
       rawError instanceof Error ? rawError : new Error(String(rawError));
@@ -1171,13 +1224,16 @@ function _createActivePromptState(
 }
 
 /** Sends one serial planning prompt and awaits authenticated settlement. */
-function _sendPlanningPrompt(
+async function _sendPlanningPrompt(
   state: ConversationState,
   message: string,
 ): Promise<ConversationPromptResult> {
   const preError = _validatePromptPreconditions(state, message);
   if (preError !== undefined) {
-    return Promise.reject(preError);
+    if (state.teardownPromise !== undefined) {
+      await state.teardownPromise;
+    }
+    throw preError;
   }
   state.promptOrdinal += 1;
   const ordinal = state.promptOrdinal;
@@ -1273,7 +1329,7 @@ function _createConversationState(
     frameBuffer: { chunks: [], pendingBytes: 0 },
     exitPromise,
     phase: "starting",
-    sawRuntimeReady: false,
+    sawRuntimeStartupStatus: false,
     promptOrdinal: 0,
     abortCounter: 0,
     startup: undefined,
@@ -1285,7 +1341,6 @@ function _createConversationState(
     escalatedToSignal: false,
     failedByOperation: false,
     idleFailure: undefined,
-    stderrTail: "",
     onAbortSignal: undefined,
   };
   return { state, resolveExit };

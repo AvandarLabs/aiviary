@@ -20,6 +20,7 @@ import {
 import type {
   CliFixture,
   RpcDriverEvent,
+  RpcSessionDriver,
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import { buildPreloadHref } from "../../runtime/__tests__/cliFixture/cliFixturePreloadHelpers.ts";
 import { startRpcDriver } from "../../runtime/__tests__/cliFixture/startRpcDriver.ts";
@@ -72,6 +73,19 @@ function _parsePlanStatusEvent(
     return undefined;
   }
   return parsePlanningStatusText(event["statusText"]);
+}
+
+/** Recursively awaits natural child exit without closing stdin early. */
+async function _waitForRpcDriverExit(
+  options: Readonly<{ rpc: RpcSessionDriver; deadlineMs: number }>,
+): Promise<void> {
+  if (!options.rpc.isAlive() || Date.now() >= options.deadlineMs) {
+    return;
+  }
+  await new Promise((resolveTick) => {
+    setTimeout(resolveTick, 25);
+  });
+  return _waitForRpcDriverExit(options);
 }
 
 /** Builds a fixture preload `--import` URL for e2e `openConversation`. */
@@ -302,12 +316,7 @@ describe("planningConversation real RPC integration", () => {
       failMagpieReloadMarkerPath: markerPath,
     });
     try {
-      const deadline = Date.now() + 15_000;
-      while (rpc.isAlive() && Date.now() < deadline) {
-        await new Promise((resolveTick) => {
-          setTimeout(resolveTick, 25);
-        });
-      }
+      await _waitForRpcDriverExit({ rpc, deadlineMs: Date.now() + 15_000 });
       const exitResult = await rpc.close();
       expect(exitResult.code).toBe(1);
       expect(exitResult.stderr).toContain("Failed to load extension");
@@ -332,7 +341,7 @@ describe("planningConversation real RPC integration", () => {
     expect(cliResult.chatRequests).toHaveLength(0);
   }, 30_000);
 
-  it("runs openConversation end-to-end against real Magpie and rejects missing readiness with zero chat", async () => {
+  it("runs openConversation end-to-end against real Magpie and rejects missing readiness or child M3 block promptly with zero chat", async () => {
     let chatCalls = 0;
     const fixture = await createTrackedFixture({
       tracked: fixtures,
@@ -438,5 +447,58 @@ describe("planningConversation real RPC integration", () => {
       }),
     ).rejects.toThrow(/extension|readiness|failed/i);
     expect(chatCalls).toBe(callsBeforeFail);
-  }, 45_000);
+
+    // Child M3 session_start failure (HTTP 500 on child's /api/tags after
+    // parent checkModel succeeds) must fail fast without waiting for timeout.
+    let childBlockChatCalls = 0;
+    const childFailFixture = await createTrackedFixture({
+      tracked: fixtures,
+      handlers: {
+        tags: (_request, context) => {
+          return context.callIndex >= 1
+            ? { status: 500, body: { error: "simulated child M3 tags error" } }
+            : undefined;
+        },
+        chat: (request) => {
+          childBlockChatCalls += 1;
+          return createTextReplyStep("UNREACHABLE")(request);
+        },
+      },
+    });
+    await _seedPlanningProject(childFailFixture.project);
+    const childFailScope = await createPlanningScope({
+      cwd: childFailFixture.project,
+      home: childFailFixture.birdHome,
+      create: false,
+    });
+    const childFailPreloadHref = await _buildConversationPreloadHref({
+      fixture: childFailFixture,
+      logName: "conv-child-m3-fail.jsonl",
+    });
+    const startedAt = Date.now();
+    await expect(
+      openConversation({
+        entry: MAGPIE_MAIN_PATH,
+        scope: childFailScope,
+        runId: _RUN_ID,
+        startupTimeoutMs: 15_000,
+        env: {
+          PATH: process.env["PATH"],
+          HOME: childFailFixture.home,
+          USERPROFILE: childFailFixture.home,
+        },
+        spawnProcess: (command, args, spawnOptions) => {
+          return spawn(command, ["--import", childFailPreloadHref, ...args], {
+            cwd: spawnOptions.cwd,
+            env: spawnOptions.env,
+            detached: spawnOptions.detached,
+            shell: spawnOptions.shell,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+        },
+      }),
+    ).rejects.toThrow(/blocked|preflight|runtime/i);
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    expect(childBlockChatCalls).toBe(0);
+  }, 60_000);
 });

@@ -230,7 +230,13 @@ function _resolveTrackerLimits(
 
 /** Poisons a duplicate/ambiguous `toolCallId` and drops any retained read. */
 function _poisonCallId(state: TrackerMutableState, toolCallId: string): void {
-  state.poisonedCallIds.add(toolCallId);
+  if (
+    state.seenCallIds.has(toolCallId) ||
+    state.seenCallIds.size < state.limits.maxTrackedCallIds
+  ) {
+    state.seenCallIds.add(toolCallId);
+    state.poisonedCallIds.add(toolCallId);
+  }
   state.pendingStarts.delete(toolCallId);
   const removedBytes = state.entryBytesByCallId.get(toolCallId);
   if (removedBytes !== undefined) {
@@ -916,8 +922,7 @@ function _filterValidUniqueReads(reads: readonly VisibleRead[]): VisibleRead[] {
       return (
         typeof line === "string" &&
         isWellFormedUtf16(line) &&
-        !line.includes("\n") &&
-        !line.includes("\r")
+        !line.includes("\n")
       );
     });
   });

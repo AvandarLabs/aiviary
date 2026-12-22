@@ -17,8 +17,20 @@ import { createPlanningScope } from "../workspace.ts";
 
 afterEach(cleanupCheckpointTestFixtures);
 
+type RecordStockReadOptions = {
+  tracker: ReturnType<typeof createVisibleReadTracker>;
+  toolCallId: string;
+  path: string;
+  offset?: number;
+  limit?: number;
+  text: string;
+  isError?: boolean;
+  details?: Record<string, unknown>;
+  content?: unknown[];
+};
+
 /** Builds one valid `Finding` fixture with optional field overrides. */
-function _makeFinding(overrides: Partial<Finding> = {}): Finding {
+function _createFinding(overrides: Partial<Finding> = {}): Finding {
   return {
     observation: "parseDate returns null for invalid input.",
     path: "src/date.ts",
@@ -29,19 +41,7 @@ function _makeFinding(overrides: Partial<Finding> = {}): Finding {
 }
 
 /** Records one paired `tool_execution_start` and `tool_execution_end`. */
-function _recordStockRead(
-  options: Readonly<{
-    tracker: ReturnType<typeof createVisibleReadTracker>;
-    toolCallId: string;
-    path: string;
-    offset?: number;
-    limit?: number;
-    text: string;
-    isError?: boolean;
-    details?: Record<string, unknown>;
-    content?: unknown[];
-  }>,
-): void {
+function _recordStockRead(options: Readonly<RecordStockReadOptions>): void {
   const args: Record<string, unknown> = {
     path: options.path,
     ...(options.offset !== undefined ? { offset: options.offset } : {}),
@@ -94,9 +94,12 @@ describe("planningCitations visible read correlation and verification", () => {
       path: "src/paged.ts",
       offset: 11,
       limit: 2,
-      text:
-        "line-11 value\nline-12 value\n\n" +
+      text: [
+        "line-11 value",
+        "line-12 value",
+        "",
         "[8 more lines in file. Use offset=13 to continue.]",
+      ].join("\n"),
     });
 
     const reads = tracker.getReads();
@@ -114,7 +117,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/paged.ts",
             line: 12,
             excerpt: "line-12 value",
@@ -128,7 +131,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/paged.ts",
             line: 10,
             excerpt: "line-10 value",
@@ -142,7 +145,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/paged.ts",
             line: 13,
             excerpt: "line-13 value",
@@ -156,7 +159,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/paged.ts",
             line: 14,
             excerpt: "[8 more lines in file. Use offset=13 to continue.]",
@@ -167,12 +170,22 @@ describe("planningCitations visible read correlation and verification", () => {
     ).rejects.toThrow(/--magpie-plan/);
   });
 
-  it("handles CRLF files and repeated lines strictly by exact visible line number", async () => {
+  it("handles CRLF files, embedded bare CR lines, un-normalized synthetic CR reads, and repeated lines", async () => {
     const fixture = await createCheckpointTempFixture();
     await mkdir(join(fixture.cwd, "src"), { recursive: true });
     await writeFile(
       join(fixture.cwd, "src", "date.ts"),
       "return null\r\nconst x = 1;\r\nreturn null\r\nconst y = 2;\r\nreturn null\r\n",
+      "utf8",
+    );
+    await writeFile(
+      join(fixture.cwd, "src", "single-cr.ts"),
+      "foo\rbar\nbaz\n",
+      "utf8",
+    );
+    await writeFile(
+      join(fixture.cwd, "src", "double-cr.ts"),
+      "foo\r\r\nbaz\n",
       "utf8",
     );
     const scope = await createPlanningScope({
@@ -190,22 +203,36 @@ describe("planningCitations visible read correlation and verification", () => {
       limit: 1,
       text: "return null\r\n\n[3 more lines in file. Use offset=4 to continue.]",
     });
+    _recordStockRead({
+      tracker,
+      toolCallId: "read_single_cr",
+      path: "src/single-cr.ts",
+      text: "foo\rbar\nbaz\n",
+    });
+    _recordStockRead({
+      tracker,
+      toolCallId: "read_double_cr",
+      path: "src/double-cr.ts",
+      text: "foo\r\r\nbaz\n",
+    });
 
     const reads = tracker.getReads();
-    expect(reads).toEqual([
-      {
-        toolCallId: "read_crlf_1",
-        path: "src/date.ts",
-        startLine: 3,
-        endLine: 3,
-        lines: ["return null"],
-      },
-    ]);
+    expect(reads[0]).toEqual({
+      toolCallId: "read_crlf_1",
+      path: "src/date.ts",
+      startLine: 3,
+      endLine: 3,
+      lines: ["return null"],
+    });
 
     await expect(
       verifyFindings({
         scope,
-        findings: [_makeFinding({ line: 3, excerpt: "return null" })],
+        findings: [
+          _createFinding({ line: 3, excerpt: "return null" }),
+          _createFinding({ path: "src/single-cr.ts", line: 2, excerpt: "baz" }),
+          _createFinding({ path: "src/double-cr.ts", line: 2, excerpt: "baz" }),
+        ],
         reads,
       }),
     ).resolves.toBeUndefined();
@@ -213,7 +240,7 @@ describe("planningCitations visible read correlation and verification", () => {
     await expect(
       verifyFindings({
         scope,
-        findings: [_makeFinding({ line: 1, excerpt: "return null" })],
+        findings: [_createFinding({ line: 1, excerpt: "return null" })],
         reads,
       }),
     ).rejects.toThrow(/--magpie-plan/);
@@ -221,10 +248,27 @@ describe("planningCitations visible read correlation and verification", () => {
     await expect(
       verifyFindings({
         scope,
-        findings: [_makeFinding({ line: 5, excerpt: "return null" })],
+        findings: [_createFinding({ line: 5, excerpt: "return null" })],
         reads,
       }),
     ).rejects.toThrow(/--magpie-plan/);
+
+    // Synthetic un-normalized CRLF trailing CR must still fail line equality.
+    await expect(
+      verifyFindings({
+        scope,
+        findings: [_createFinding({ line: 1, excerpt: "return null" })],
+        reads: [
+          {
+            toolCallId: "syn_unnormalized_cr",
+            path: "src/date.ts",
+            startLine: 1,
+            endLine: 1,
+            lines: ["return null\r"],
+          },
+        ],
+      }),
+    ).rejects.toThrow(/changed.*--magpie-plan/i);
   });
 
   it("rejects invented, unread, changed, and truncated-away excerpts and fails with remedy when no finding survives", async () => {
@@ -238,12 +282,12 @@ describe("planningCitations visible read correlation and verification", () => {
     );
     await writeFile(
       join(fixture.cwd, "src", "truncated.ts"),
-      [
+      `${[
         "first visible line",
         "second visible line",
         "third truncated away",
         "[Showing lines 1-2 of 4 (50.0KB limit). Use offset=3 to continue.]",
-      ].join("\n") + "\n",
+      ].join("\n")}\n`,
     );
     const scope = await createPlanningScope({
       cwd: fixture.cwd,
@@ -262,9 +306,12 @@ describe("planningCitations visible read correlation and verification", () => {
       tracker,
       toolCallId: "read_trunc",
       path: "src/truncated.ts",
-      text:
-        "first visible line\nsecond visible line\n\n" +
+      text: [
+        "first visible line",
+        "second visible line",
+        "",
         "[Showing lines 1-2 of 4 (50.0KB limit). Use offset=3 to continue.]",
+      ].join("\n"),
       details: {
         truncation: {
           content: "first visible line\nsecond visible line",
@@ -281,7 +328,7 @@ describe("planningCitations visible read correlation and verification", () => {
     await expect(
       verifyFindings({
         scope,
-        findings: [_makeFinding({ line: 1, excerpt: "return undefined" })],
+        findings: [_createFinding({ line: 1, excerpt: "return undefined" })],
         reads,
       }),
     ).rejects.toThrow(/No grounded.*--magpie-plan/i);
@@ -291,7 +338,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/unread.ts",
             line: 1,
             excerpt: "untouched = 1",
@@ -306,7 +353,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/truncated.ts",
             line: 2,
             excerpt: "second visible line",
@@ -319,7 +366,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/truncated.ts",
             line: 3,
             excerpt: "third truncated away",
@@ -332,7 +379,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/truncated.ts",
             line: 4,
             excerpt:
@@ -356,7 +403,7 @@ describe("planningCitations visible read correlation and verification", () => {
     await expect(
       verifyFindings({
         scope,
-        findings: [_makeFinding({ line: 1, excerpt: "return null" })],
+        findings: [_createFinding({ line: 1, excerpt: "return null" })],
         reads,
       }),
     ).rejects.toThrow(/No grounded.*changed.*--magpie-plan/i);
@@ -478,6 +525,26 @@ describe("planningCitations visible read correlation and verification", () => {
     expect(tracker.getReads()).toHaveLength(2);
     expect(tracker.getRetainedBytes()).toBeLessThanOrEqual(64);
 
+    // Unknown end floods stay bounded under maxTrackedCallIds without accepting
+    // post-cap starts.
+    const cappedTracker = createVisibleReadTracker({ maxTrackedCallIds: 3 });
+    Array.from({ length: 10 }, (_unused, index) => {
+      cappedTracker.recordToolExecutionEnd({
+        type: "tool_execution_end",
+        toolCallId: `unknown_end_${index}`,
+        toolName: "read",
+        isError: false,
+        result: { content: [{ type: "text", text: "return null\n" }] },
+      });
+    });
+    _recordStockRead({
+      tracker: cappedTracker,
+      toolCallId: "post_cap_read",
+      path: "src/date.ts",
+      text: "return null\n",
+    });
+    expect(cappedTracker.getReads()).toEqual([]);
+
     // Unsafe targets (symlink, hard link) fail even with synthetic reads.
     const syntheticReads: VisibleRead[] = [
       {
@@ -499,7 +566,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/alias.ts",
             line: 1,
             excerpt: "return null",
@@ -512,7 +579,7 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/hard.ts",
             line: 1,
             excerpt: "return null",
@@ -592,7 +659,7 @@ describe("planningCitations visible read correlation and verification", () => {
     await expect(
       verifyFindings({
         scope,
-        findings: [_makeFinding({ path: "src/date.ts", line: 1 })],
+        findings: [_createFinding({ path: "src/date.ts", line: 1 })],
         reads,
       }),
     ).resolves.toBeUndefined();
@@ -602,12 +669,12 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({
+          _createFinding({
             path: "src/date.ts",
             line: 1,
             excerpt: "return null",
           }),
-          _makeFinding({
+          _createFinding({
             path: "src/date.ts",
             line: 1,
             excerpt: "invented excerpt",
@@ -622,7 +689,11 @@ describe("planningCitations visible read correlation and verification", () => {
       verifyFindings({
         scope,
         findings: [
-          _makeFinding({ path: "ignored.ts", line: 1, excerpt: "return null" }),
+          _createFinding({
+            path: "ignored.ts",
+            line: 1,
+            excerpt: "return null",
+          }),
         ],
         reads: [
           {

@@ -4,16 +4,16 @@ import { describe, expect, it } from "vitest";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { MAGPIE_RUNTIME_STATUS_KEY } from "../../runtime/session/buildStatus.ts";
 import {
-  MAGPIE_PLAN_STATUS_KEY,
-  formatPlanningStatusText,
-} from "../readPolicy.ts";
-import { MAX_PLANNING_RESPONSE_BYTES, type PlanningDepth } from "../records.ts";
-import {
   MAX_RPC_FRAME_BYTES,
   openConversation,
   type ConversationChildProcess,
   type ConversationSpawnOptions,
 } from "../conversation.ts";
+import {
+  MAGPIE_PLAN_STATUS_KEY,
+  formatPlanningStatusText,
+} from "../readPolicy.ts";
+import { MAX_PLANNING_RESPONSE_BYTES } from "../records.ts";
 
 const _ENTRY_PATH = "/fake/aiviary/birds/magpie/src/main.ts";
 const _RUN_ID = "0123456789abcdef0123456789abcdef";
@@ -23,6 +23,33 @@ const _BIRD_HOME = "/fake/homes/magpie";
 
 type SentCommand = Record<string, unknown>;
 
+type AssistantMessageEndOptions = {
+  text?: string;
+  thinking?: string;
+  stopReason?: string;
+  content?: unknown[];
+  errorMessage?: string;
+};
+
+type PlanStatusEventOptions = {
+  phase: "ready" | "settled";
+  promptOrdinal: number;
+  runId?: string;
+  correlation?: string;
+  cwd?: string;
+  statusKey?: string;
+  rawStatusText?: string | undefined;
+};
+
+type RecordStdinCommandOptions = {
+  line: string;
+  stdinLines: string[];
+  sentCommands: SentCommand[];
+  sentPrompts: SentCommand[];
+  sentAborts: SentCommand[];
+  notify: () => void;
+};
+
 type FakeChildHarness = {
   child: ConversationChildProcess;
   stdinLines: string[];
@@ -31,9 +58,12 @@ type FakeChildHarness = {
   sentAborts: SentCommand[];
   signalsReceived: Array<{ pid: number; signal: NodeJS.Signals }>;
   stdinEnded: () => boolean;
+  isExited: () => boolean;
   emitStdout: (text: string | Buffer) => void;
   emitJson: (payload: Readonly<Record<string, unknown>>) => void;
   emitStderr: (text: string | Buffer) => void;
+  emitStdoutError: (error: Error) => void;
+  emitStderrError: (error: Error) => void;
   emitReady: (overrides?: Readonly<Record<string, unknown>>) => void;
   emitSettledStatus: (
     promptOrdinal: number,
@@ -52,6 +82,40 @@ type CreateFakeChildOptions = {
   autoExitCode?: number | null;
 };
 
+type FakeChildRuntimeState = {
+  readonly emitter: EventEmitter;
+  readonly stdin: PassThrough;
+  readonly stdout: PassThrough;
+  readonly stderr: PassThrough;
+  readonly pid: number;
+  readonly stdinLines: string[];
+  readonly sentCommands: SentCommand[];
+  readonly sentPrompts: SentCommand[];
+  readonly sentAborts: SentCommand[];
+  readonly signalsReceived: Array<{ pid: number; signal: NodeJS.Signals }>;
+  readonly commandWaiters: Array<{ count: number; resolve: () => void }>;
+  hasEndedStdin: boolean;
+  closed: boolean;
+  stdinBuffer: string;
+};
+
+type OpenWithHarnessOptions = {
+  harness: FakeChildHarness;
+  signal?: AbortSignal;
+  startupTimeoutMs?: number;
+  promptTimeoutMs?: number;
+  shutdownGraceMs?: number;
+  killGraceMs?: number;
+  correlation?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  onSpawn?: (
+    command: string,
+    args: readonly string[],
+    spawnOptions: Readonly<ConversationSpawnOptions>,
+  ) => void;
+  onKillGroup?: (pid: number, signal: NodeJS.Signals) => void;
+};
+
 /** Builds a valid synthetic `WorkspaceScope` for protocol unit tests. */
 function _createScope(): WorkspaceScope {
   return {
@@ -68,14 +132,8 @@ function _createScope(): WorkspaceScope {
 }
 
 /** Creates an assistant `message_end` event with configurable blocks/stop. */
-function _makeAssistantMessageEnd(
-  options: Readonly<{
-    text?: string;
-    thinking?: string;
-    stopReason?: string;
-    content?: unknown[];
-    errorMessage?: string;
-  }>,
+function _createAssistantMessageEnd(
+  options: Readonly<AssistantMessageEndOptions>,
 ): Record<string, unknown> {
   const defaultContent: unknown[] = [];
   if (options.thinking !== undefined) {
@@ -98,16 +156,8 @@ function _makeAssistantMessageEnd(
 }
 
 /** Creates an authentic `magpie-plan` `setStatus` UI request event. */
-function _makePlanStatusEvent(
-  options: Readonly<{
-    phase: "ready" | "settled";
-    promptOrdinal: number;
-    runId?: string;
-    correlation?: string;
-    cwd?: string;
-    statusKey?: string;
-    rawStatusText?: string | undefined;
-  }>,
+function _createPlanStatusEvent(
+  options: Readonly<PlanStatusEventOptions>,
 ): Record<string, unknown> {
   const statusText =
     "rawStatusText" in options
@@ -131,14 +181,7 @@ function _makePlanStatusEvent(
 
 /** Records one parsed stdin line into command buckets and notifies waiters. */
 function _recordStdinCommand(
-  options: Readonly<{
-    line: string;
-    stdinLines: string[];
-    sentCommands: SentCommand[];
-    sentPrompts: SentCommand[];
-    sentAborts: SentCommand[];
-    notify: () => void;
-  }>,
+  options: Readonly<RecordStdinCommandOptions>,
 ): void {
   const trimmed = options.line.trim();
   if (trimmed === "") {
@@ -156,167 +199,207 @@ function _recordStdinCommand(
   options.notify();
 }
 
-/** Creates an injectable fake `ChildProcess` with real Node pipes. */
-function _createFakeChild(
-  options: Readonly<CreateFakeChildOptions> = {},
-): FakeChildHarness {
-  const emitter = new EventEmitter();
-  const stdin = new PassThrough();
-  const stdout = new PassThrough();
-  const stderr = new PassThrough();
-  const pid = options.pid ?? 42_424;
-  const stdinLines: string[] = [];
-  const sentCommands: SentCommand[] = [];
-  const sentPrompts: SentCommand[] = [];
-  const sentAborts: SentCommand[] = [];
-  const signalsReceived: Array<{ pid: number; signal: NodeJS.Signals }> = [];
-  const commandWaiters: Array<{ count: number; resolve: () => void }> = [];
-  let hasEndedStdin = false;
-  let closed = false;
-  let stdinBuffer = "";
-
-  const notifyWaiters = (): void => {
-    const remaining = commandWaiters.filter((waiter) => {
-      if (sentCommands.length >= waiter.count) {
-        waiter.resolve();
-        return false;
-      }
-      return true;
-    });
-    commandWaiters.splice(0, commandWaiters.length, ...remaining);
-  };
-
-  const finishProcess = (
-    code: number | null,
-    signal: NodeJS.Signals | null = null,
-  ): void => {
-    if (closed) {
-      return;
+/** Resolves pending command-count waiters on `runtime`. */
+function _notifyCommandWaiters(runtime: FakeChildRuntimeState): void {
+  const remaining = runtime.commandWaiters.filter((waiter) => {
+    if (runtime.sentCommands.length >= waiter.count) {
+      waiter.resolve();
+      return false;
     }
-    closed = true;
-    stdout.end();
-    stderr.end();
-    queueMicrotask(() => {
-      emitter.emit("exit", code, signal);
-      emitter.emit("close", code, signal);
+    return true;
+  });
+  runtime.commandWaiters.splice(0, runtime.commandWaiters.length, ...remaining);
+}
+
+/** Terminates the fake child streams and emits `exit` then `close`. */
+function _finishFakeProcess(
+  options: Readonly<{
+    runtime: FakeChildRuntimeState;
+    code: number | null;
+    signal: NodeJS.Signals | null;
+  }>,
+): void {
+  const { runtime, code, signal } = options;
+  if (runtime.closed) {
+    return;
+  }
+  runtime.closed = true;
+  runtime.stdout.end();
+  runtime.stderr.end();
+  queueMicrotask(() => {
+    runtime.emitter.emit("exit", code, signal);
+    runtime.emitter.emit("close", code, signal);
+  });
+}
+
+/** Attaches JSONL parsing and EOF auto-exit listeners to fake child stdin. */
+function _attachFakeStdinListeners(
+  runtime: FakeChildRuntimeState,
+  harness: FakeChildHarness,
+): void {
+  const recordLine = (line: string): void => {
+    _recordStdinCommand({
+      line,
+      stdinLines: runtime.stdinLines,
+      sentCommands: runtime.sentCommands,
+      sentPrompts: runtime.sentPrompts,
+      sentAborts: runtime.sentAborts,
+      notify: () => {
+        _notifyCommandWaiters(runtime);
+      },
     });
   };
+  runtime.stdin.on("data", (chunk: Buffer) => {
+    runtime.stdinBuffer += chunk.toString("utf8");
+    const lines = runtime.stdinBuffer.split("\n");
+    runtime.stdinBuffer = lines.pop() ?? "";
+    lines.forEach(recordLine);
+  });
+  runtime.stdin.on("end", () => {
+    runtime.hasEndedStdin = true;
+    if (runtime.stdinBuffer.trim() !== "") {
+      recordLine(runtime.stdinBuffer);
+      runtime.stdinBuffer = "";
+    }
+    if (harness.autoExitOnStdinEnd) {
+      harness.finishProcess(harness.autoExitCode, null);
+    }
+  });
+}
 
-  const harness: FakeChildHarness = {
-    child: Object.assign(emitter, {
-      pid,
-      stdin,
-      stdout,
-      stderr,
-      kill: (signal?: NodeJS.Signals | number): boolean => {
-        const normalized: NodeJS.Signals =
-          typeof signal === "string" ? signal : "SIGTERM";
-        signalsReceived.push({ pid, signal: normalized });
-        return true;
-      },
-    }),
-    stdinLines,
-    sentCommands,
-    sentPrompts,
-    sentAborts,
-    signalsReceived,
-    stdinEnded: () => {
-      return hasEndedStdin;
-    },
+/** Creates initial mutable pipe and event state for a fake child harness. */
+function _createFakeChildRuntime(pid: number): FakeChildRuntimeState {
+  return {
+    emitter: new EventEmitter(),
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    pid,
+    stdinLines: [],
+    sentCommands: [],
+    sentPrompts: [],
+    sentAborts: [],
+    signalsReceived: [],
+    commandWaiters: [],
+    hasEndedStdin: false,
+    closed: false,
+    stdinBuffer: "",
+  };
+}
+
+/** Builds stdio data and error emitter methods for a fake child harness. */
+function _createFakeStreamEmitters(
+  runtime: FakeChildRuntimeState,
+): Pick<
+  FakeChildHarness,
+  | "emitStdout"
+  | "emitJson"
+  | "emitStderr"
+  | "emitStdoutError"
+  | "emitStderrError"
+> {
+  return {
     emitStdout: (text) => {
-      stdout.write(text);
+      runtime.stdout.write(text);
     },
     emitJson: (payload) => {
-      stdout.write(`${JSON.stringify(payload)}\n`);
+      runtime.stdout.write(`${JSON.stringify(payload)}\n`);
     },
     emitStderr: (text) => {
-      stderr.write(text);
+      runtime.stderr.write(text);
     },
+    emitStdoutError: (error) => {
+      runtime.stdout.emit("error", error);
+    },
+    emitStderrError: (error) => {
+      runtime.stderr.emit("error", error);
+    },
+  };
+}
+
+/** Builds planning status and exit emitter methods for a fake child harness. */
+function _createFakeLifecycleEmitters(
+  runtime: FakeChildRuntimeState,
+): Pick<
+  FakeChildHarness,
+  "emitReady" | "emitSettledStatus" | "finishProcess" | "emitSpawnError"
+> {
+  return {
     emitReady: (overrides = {}) => {
-      stdout.write(
+      runtime.stdout.write(
         `${JSON.stringify({
-          ..._makePlanStatusEvent({ phase: "ready", promptOrdinal: 0 }),
+          ..._createPlanStatusEvent({ phase: "ready", promptOrdinal: 0 }),
           ...overrides,
         })}\n`,
       );
     },
     emitSettledStatus: (promptOrdinal, overrides = {}) => {
-      stdout.write(
+      runtime.stdout.write(
         `${JSON.stringify({
-          ..._makePlanStatusEvent({ phase: "settled", promptOrdinal }),
+          ..._createPlanStatusEvent({ phase: "settled", promptOrdinal }),
           ...overrides,
         })}\n`,
       );
     },
-    finishProcess,
-    emitSpawnError: (error) => {
-      emitter.emit("error", error);
+    finishProcess: (code, signal = null) => {
+      _finishFakeProcess({ runtime, code, signal });
     },
+    emitSpawnError: (error) => {
+      runtime.emitter.emit("error", error);
+    },
+  };
+}
+
+/** Creates an injectable fake `ChildProcess` with real Node pipes. */
+function _createFakeChild(
+  options: Readonly<CreateFakeChildOptions> = {},
+): FakeChildHarness {
+  const runtime = _createFakeChildRuntime(options.pid ?? 42_424);
+  const child: ConversationChildProcess = Object.assign(runtime.emitter, {
+    pid: runtime.pid,
+    stdin: runtime.stdin,
+    stdout: runtime.stdout,
+    stderr: runtime.stderr,
+    kill: (signal?: NodeJS.Signals | number): boolean => {
+      const normalized: NodeJS.Signals =
+        typeof signal === "string" ? signal : "SIGTERM";
+      runtime.signalsReceived.push({ pid: runtime.pid, signal: normalized });
+      return true;
+    },
+  });
+  const harness: FakeChildHarness = {
+    child,
+    stdinLines: runtime.stdinLines,
+    sentCommands: runtime.sentCommands,
+    sentPrompts: runtime.sentPrompts,
+    sentAborts: runtime.sentAborts,
+    signalsReceived: runtime.signalsReceived,
+    stdinEnded: () => {
+      return runtime.hasEndedStdin;
+    },
+    isExited: () => {
+      return runtime.closed;
+    },
+    ..._createFakeStreamEmitters(runtime),
+    ..._createFakeLifecycleEmitters(runtime),
     waitForSentCommands: (count) => {
-      if (sentCommands.length >= count) {
+      if (runtime.sentCommands.length >= count) {
         return Promise.resolve();
       }
       return new Promise((resolvePromise) => {
-        commandWaiters.push({ count, resolve: resolvePromise });
+        runtime.commandWaiters.push({ count, resolve: resolvePromise });
       });
     },
     autoExitCode: options.autoExitCode ?? 0,
     autoExitOnStdinEnd: options.autoExitOnStdinEnd ?? true,
   };
-
-  stdin.on("data", (chunk: Buffer) => {
-    stdinBuffer += chunk.toString("utf8");
-    const lines = stdinBuffer.split("\n");
-    stdinBuffer = lines.pop() ?? "";
-    lines.forEach((line) => {
-      _recordStdinCommand({
-        line,
-        stdinLines,
-        sentCommands,
-        sentPrompts,
-        sentAborts,
-        notify: notifyWaiters,
-      });
-    });
-  });
-  stdin.on("end", () => {
-    hasEndedStdin = true;
-    if (stdinBuffer.trim() !== "") {
-      _recordStdinCommand({
-        line: stdinBuffer,
-        stdinLines,
-        sentCommands,
-        sentPrompts,
-        sentAborts,
-        notify: notifyWaiters,
-      });
-      stdinBuffer = "";
-    }
-    if (harness.autoExitOnStdinEnd) {
-      finishProcess(harness.autoExitCode, null);
-    }
-  });
+  _attachFakeStdinListeners(runtime, harness);
   return harness;
 }
 
 /** Opens a conversation against `harness` with short deterministic timeouts. */
 function _openWithHarness(
-  options: Readonly<{
-    harness: FakeChildHarness;
-    signal?: AbortSignal;
-    startupTimeoutMs?: number;
-    promptTimeoutMs?: number;
-    shutdownGraceMs?: number;
-    killGraceMs?: number;
-    correlation?: string;
-    env?: Readonly<Record<string, string | undefined>>;
-    onSpawn?: (
-      command: string,
-      args: readonly string[],
-      spawnOptions: Readonly<ConversationSpawnOptions>,
-    ) => void;
-    onKillGroup?: (pid: number, signal: NodeJS.Signals) => void;
-  }>,
+  options: Readonly<OpenWithHarnessOptions>,
 ): ReturnType<typeof openConversation> {
   return openConversation({
     entry: _ENTRY_PATH,
@@ -364,7 +447,7 @@ describe("planningConversation spawn, readiness, and framing", () => {
       },
     });
 
-    const readyLine = `${JSON.stringify(_makePlanStatusEvent({ phase: "ready", promptOrdinal: 0 }))}\n`;
+    const readyLine = `${JSON.stringify(_createPlanStatusEvent({ phase: "ready", promptOrdinal: 0 }))}\n`;
     const readyBytes = Buffer.from(readyLine, "utf8");
     harness.emitStdout(readyBytes.subarray(0, 17));
     harness.emitStdout(readyBytes.subarray(17, 43));
@@ -426,7 +509,7 @@ describe("planningConversation spawn, readiness, and framing", () => {
       },
     });
     harness.emitJson(
-      _makeAssistantMessageEnd({
+      _createAssistantMessageEnd({
         text: "Tool turn prose that must be ignored",
         stopReason: "toolUse",
       }),
@@ -438,7 +521,7 @@ describe("planningConversation spawn, readiness, and framing", () => {
     });
     const finalFrame = Buffer.from(
       `${JSON.stringify(
-        _makeAssistantMessageEnd({
+        _createAssistantMessageEnd({
           thinking: "Internal reasoning that must never be returned",
           text: '{"ok":true,"note":"café"}',
           stopReason: "stop",
@@ -476,7 +559,10 @@ describe("planningConversation spawn, readiness, and framing", () => {
     });
     harness.emitJson({ type: "turn_start" });
     harness.emitJson(
-      _makeAssistantMessageEnd({ text: '{"draft":true}', stopReason: "stop" }),
+      _createAssistantMessageEnd({
+        text: '{"draft":true}',
+        stopReason: "stop",
+      }),
     );
     harness.emitSettledStatus(2);
     harness.emitJson({ type: "agent_settled", aborted: false });
@@ -507,7 +593,7 @@ describe("planningConversation spawn, readiness, and framing", () => {
       promptOrdinal: 0,
     });
     harness.emitJson(
-      _makeAssistantMessageEnd({
+      _createAssistantMessageEnd({
         text: authenticStatusText,
         stopReason: "stop",
       }),
@@ -519,7 +605,7 @@ describe("planningConversation spawn, readiness, and framing", () => {
       message: authenticStatusText,
     });
     harness.emitJson(
-      _makePlanStatusEvent({
+      _createPlanStatusEvent({
         phase: "ready",
         promptOrdinal: 0,
         statusKey: "other-key",
@@ -533,21 +619,21 @@ describe("planningConversation spawn, readiness, and framing", () => {
       statusText: "ready · ollama/inkling-2-mini-128k · 1/1 · 10 GiB",
     });
     harness.emitJson(
-      _makePlanStatusEvent({
+      _createPlanStatusEvent({
         phase: "ready",
         promptOrdinal: 0,
         correlation: "00000000000000000000000000000000",
       }),
     );
     harness.emitJson(
-      _makePlanStatusEvent({
+      _createPlanStatusEvent({
         phase: "ready",
         promptOrdinal: 0,
         cwd: "/fake/workspace/other",
       }),
     );
     harness.emitJson(
-      _makePlanStatusEvent({
+      _createPlanStatusEvent({
         phase: "settled",
         promptOrdinal: 1,
       }),
@@ -558,7 +644,7 @@ describe("planningConversation spawn, readiness, and framing", () => {
     expect(harness.sentPrompts).toHaveLength(0);
   });
 
-  it("accepts initial unready runtime placeholder before authentic readiness and rejects failed preflight or post-ready runtime blocks with zero prompts", async () => {
+  it("accepts initial unready placeholder before waiting/ready and fails immediately on blocked transitions with zero prompts", async () => {
     const healthyHarness = _createFakeChild();
     const healthyOpen = _openWithHarness({ harness: healthyHarness });
     healthyHarness.emitJson({
@@ -567,6 +653,13 @@ describe("planningConversation spawn, readiness, and framing", () => {
       method: "setStatus",
       statusKey: MAGPIE_RUNTIME_STATUS_KEY,
       statusText: "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+    });
+    healthyHarness.emitJson({
+      type: "extension_ui_request",
+      id: "ui-waiting",
+      method: "setStatus",
+      statusKey: MAGPIE_RUNTIME_STATUS_KEY,
+      statusText: "waiting · ollama/inkling-2-mini-128k · ?/? · ? GiB",
     });
     healthyHarness.emitJson({
       type: "extension_ui_request",
@@ -582,36 +675,55 @@ describe("planningConversation spawn, readiness, and framing", () => {
     const preflightFailHarness = _createFakeChild();
     const preflightFailOpen = _openWithHarness({
       harness: preflightFailHarness,
-      startupTimeoutMs: 250,
+      startupTimeoutMs: 5_000,
     });
     preflightFailHarness.emitStderr("Ollama preflight failed\n");
     preflightFailHarness.finishProcess(1, null);
     await expect(preflightFailOpen).rejects.toThrow(/exited|readiness/i);
     expect(preflightFailHarness.sentPrompts).toHaveLength(0);
 
-    const postReadyBlockHarness = _createFakeChild();
-    const postReadyBlockOpen = _openWithHarness({
-      harness: postReadyBlockHarness,
-      startupTimeoutMs: 250,
-    });
-    postReadyBlockHarness.emitJson({
-      type: "extension_ui_request",
-      id: "ui-runtime-ready",
-      method: "setStatus",
-      statusKey: MAGPIE_RUNTIME_STATUS_KEY,
-      statusText: "ready · ollama/inkling-2-mini-128k · 1/1 · 10 GiB",
-    });
-    postReadyBlockHarness.emitJson({
-      type: "extension_ui_request",
-      id: "ui-blocked",
-      method: "setStatus",
-      statusKey: MAGPIE_RUNTIME_STATUS_KEY,
-      statusText: "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
-    });
-    await expect(postReadyBlockOpen).rejects.toThrow(
-      /blocked|preflight|runtime/i,
-    );
-    expect(postReadyBlockHarness.sentPrompts).toHaveLength(0);
+    // Real M3 failure sequences: blocked -> waiting -> blocked, double blocked,
+    // waiting -> blocked, and ready -> blocked must fail fast (never timeout).
+    const failureSequences: ReadonlyArray<readonly string[]> = [
+      [
+        "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+        "waiting · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+        "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+      ],
+      [
+        "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+        "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+      ],
+      [
+        "waiting · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+        "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+      ],
+      [
+        "ready · ollama/inkling-2-mini-128k · 1/1 · 10 GiB",
+        "blocked · ollama/inkling-2-mini-128k · ?/? · ? GiB",
+      ],
+    ];
+    await failureSequences.reduce<Promise<void>>(async (chain, sequence) => {
+      await chain;
+      const harness = _createFakeChild();
+      const startedAt = Date.now();
+      const openPromise = _openWithHarness({
+        harness,
+        startupTimeoutMs: 5_000,
+      });
+      sequence.forEach((statusText, index) => {
+        harness.emitJson({
+          type: "extension_ui_request",
+          id: `ui-seq-${index}`,
+          method: "setStatus",
+          statusKey: MAGPIE_RUNTIME_STATUS_KEY,
+          statusText,
+        });
+      });
+      await expect(openPromise).rejects.toThrow(/blocked|preflight|runtime/i);
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(harness.sentPrompts).toHaveLength(0);
+    }, Promise.resolve());
   });
 
   it("rejects startup timeout, escalates SIGTERM then SIGKILL to process group, and sends zero prompts", async () => {
@@ -688,7 +800,7 @@ describe("planningConversation settlement authentication and fault handling", ()
       data: { disposition: "started" },
     });
     staleHarness.emitJson(
-      _makeAssistantMessageEnd({ text: '{"stage":1}', stopReason: "stop" }),
+      _createAssistantMessageEnd({ text: '{"stage":1}', stopReason: "stop" }),
     );
     staleHarness.emitSettledStatus(1);
     staleHarness.emitJson({ type: "agent_settled", aborted: false });
@@ -712,30 +824,35 @@ describe("planningConversation settlement authentication and fault handling", ()
       promptOrdinal: 2,
     });
     staleHarness.emitJson(
-      _makeAssistantMessageEnd({ text: forgedSettled, stopReason: "stop" }),
+      _createAssistantMessageEnd({ text: forgedSettled, stopReason: "stop" }),
     );
     staleHarness.emitSettledStatus(1);
     staleHarness.emitJson({ type: "agent_settled", aborted: false });
     await expect(prompt2).rejects.toThrow(/settled|ordinal|status/i);
     await staleConv.close();
 
-    for (const disposition of ["queued", "handled"] as const) {
-      const dispHarness = _createFakeChild();
-      const dispOpen = _openWithHarness({ harness: dispHarness });
-      dispHarness.emitReady();
-      const dispConv = await dispOpen;
-      const pending = dispConv.prompt("Stage 1");
-      await dispHarness.waitForSentCommands(1);
-      dispHarness.emitJson({
-        id: dispHarness.sentPrompts[0]?.["id"],
-        type: "response",
-        command: "prompt",
-        success: true,
-        data: { disposition },
-      });
-      await expect(pending).rejects.toThrow(new RegExp(disposition, "i"));
-      await dispConv.close();
-    }
+    const rejectedDispositions = ["queued", "handled"] as const;
+    await rejectedDispositions.reduce<Promise<void>>(
+      async (chain, disposition) => {
+        await chain;
+        const dispHarness = _createFakeChild();
+        const dispOpen = _openWithHarness({ harness: dispHarness });
+        dispHarness.emitReady();
+        const dispConv = await dispOpen;
+        const pending = dispConv.prompt("Stage 1");
+        await dispHarness.waitForSentCommands(1);
+        dispHarness.emitJson({
+          id: dispHarness.sentPrompts[0]?.["id"],
+          type: "response",
+          command: "prompt",
+          success: true,
+          data: { disposition },
+        });
+        await expect(pending).rejects.toThrow(new RegExp(disposition, "i"));
+        await dispConv.close();
+      },
+      Promise.resolve(),
+    );
   });
 
   it("rejects aborted settlement, guard stops, non-stop reasons, and later-turn candidate resets", async () => {
@@ -753,7 +870,7 @@ describe("planningConversation settlement authentication and fault handling", ()
       data: { disposition: "started" },
     });
     abortedHarness.emitJson(
-      _makeAssistantMessageEnd({ text: '{"ok":true}', stopReason: "stop" }),
+      _createAssistantMessageEnd({ text: '{"ok":true}', stopReason: "stop" }),
     );
     abortedHarness.emitSettledStatus(1);
     abortedHarness.emitJson({ type: "agent_settled", aborted: true });
@@ -775,14 +892,14 @@ describe("planningConversation settlement authentication and fault handling", ()
     });
     guardStopHarness.emitJson({ type: "turn_start" });
     guardStopHarness.emitJson(
-      _makeAssistantMessageEnd({
+      _createAssistantMessageEnd({
         text: '{"earlier":true}',
         stopReason: "stop",
       }),
     );
     guardStopHarness.emitJson({ type: "turn_start" });
     guardStopHarness.emitJson(
-      _makeAssistantMessageEnd({
+      _createAssistantMessageEnd({
         text: "partial before guard stop",
         stopReason: "aborted",
       }),
@@ -827,7 +944,7 @@ describe("planningConversation settlement authentication and fault handling", ()
       data: { disposition: "started" },
     });
     oversizedTextHarness.emitJson(
-      _makeAssistantMessageEnd({
+      _createAssistantMessageEnd({
         text: "x".repeat(MAX_PLANNING_RESPONSE_BYTES + 1),
         stopReason: "stop",
       }),
@@ -913,7 +1030,7 @@ describe("planningConversation settlement authentication and fault handling", ()
       data: { disposition: "started" },
     });
     reasoningHarness.emitJson(
-      _makeAssistantMessageEnd({
+      _createAssistantMessageEnd({
         thinking: "Only reasoning block without text",
         stopReason: "stop",
       }),
@@ -930,8 +1047,6 @@ describe("planningConversation settlement authentication and fault handling", ()
     });
     await expect(errorOpen).rejects.toThrow(/spawn ENOENT/i);
     expect(errorHarness.sentPrompts).toHaveLength(0);
-    const depthCheck: PlanningDepth = "full";
-    expect(depthCheck).toBe("full");
   });
 
   it("rejects duplicate ready status, interactive dialogs, invalid JSON/UTF-8, concurrent prompts, idle crashes, and hung close escalation", async () => {
@@ -990,7 +1105,7 @@ describe("planningConversation settlement authentication and fault handling", ()
       data: { disposition: "started" },
     });
     serialHarness.emitJson(
-      _makeAssistantMessageEnd({ text: '{"ok":1}', stopReason: "stop" }),
+      _createAssistantMessageEnd({ text: '{"ok":1}', stopReason: "stop" }),
     );
     serialHarness.emitSettledStatus(1);
     serialHarness.emitJson({ type: "agent_settled", aborted: false });
@@ -1026,5 +1141,107 @@ describe("planningConversation settlement authentication and fault handling", ()
         return entry.signal;
       }),
     ).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  it("reaps child before prompt rejects on idle failure, handles stdout/stderr errors, and resets candidates on tool_execution_start or premature settled", async () => {
+    const idleAbortController = new AbortController();
+    const slowHarness = _createFakeChild({ autoExitOnStdinEnd: false });
+    const slowOpen = _openWithHarness({
+      harness: slowHarness,
+      signal: idleAbortController.signal,
+      shutdownGraceMs: 25,
+      killGraceMs: 25,
+      onKillGroup: (_pid, signal) => {
+        if (signal === "SIGTERM") {
+          slowHarness.finishProcess(null, "SIGTERM");
+        }
+      },
+    });
+    slowHarness.emitReady();
+    const slowConv = await slowOpen;
+    idleAbortController.abort();
+    await expect(slowConv.prompt("After idle abort")).rejects.toThrow(
+      /cancel|abort/i,
+    );
+    expect(slowHarness.isExited()).toBe(true);
+    expect(
+      slowHarness.signalsReceived.map((entry) => {
+        return entry.signal;
+      }),
+    ).toEqual(["SIGTERM"]);
+
+    const stdoutErrHarness = _createFakeChild();
+    const stdoutErrOpen = _openWithHarness({ harness: stdoutErrHarness });
+    stdoutErrHarness.emitReady();
+    const stdoutErrConv = await stdoutErrOpen;
+    const stdoutErrPrompt = stdoutErrConv.prompt("Stdout fails");
+    await stdoutErrHarness.waitForSentCommands(1);
+    stdoutErrHarness.emitStdoutError(new Error("stdout EIO"));
+    await expect(stdoutErrPrompt).rejects.toThrow(/stdout.*EIO/i);
+    await stdoutErrConv.close();
+
+    const stderrErrHarness = _createFakeChild();
+    const stderrErrOpen = _openWithHarness({ harness: stderrErrHarness });
+    stderrErrHarness.emitReady();
+    const stderrErrConv = await stderrErrOpen;
+    const stderrErrPrompt = stderrErrConv.prompt("Stderr fails");
+    await stderrErrHarness.waitForSentCommands(1);
+    stderrErrHarness.emitStderrError(new Error("stderr EIO"));
+    await expect(stderrErrPrompt).rejects.toThrow(/stderr.*EIO/i);
+    await stderrErrConv.close();
+
+    const toolResetHarness = _createFakeChild();
+    const toolResetOpen = _openWithHarness({ harness: toolResetHarness });
+    toolResetHarness.emitReady();
+    const toolResetConv = await toolResetOpen;
+    const toolResetPrompt = toolResetConv.prompt("Candidate cleared by tool");
+    await toolResetHarness.waitForSentCommands(1);
+    toolResetHarness.emitJson({
+      id: toolResetHarness.sentPrompts[0]?.["id"],
+      type: "response",
+      command: "prompt",
+      success: true,
+      data: { disposition: "started" },
+    });
+    toolResetHarness.emitJson(
+      _createAssistantMessageEnd({
+        text: '{"stale":true}',
+        stopReason: "stop",
+      }),
+    );
+    toolResetHarness.emitJson({
+      type: "tool_execution_start",
+      toolCallId: "read_mid",
+      toolName: "read",
+      args: { path: "src/date.ts" },
+    });
+    toolResetHarness.emitSettledStatus(1);
+    toolResetHarness.emitJson({ type: "agent_settled", aborted: false });
+    await expect(toolResetPrompt).rejects.toThrow(/final stop|text|response/i);
+    await toolResetConv.close();
+
+    const prematureSettledHarness = _createFakeChild();
+    const prematureSettledOpen = _openWithHarness({
+      harness: prematureSettledHarness,
+    });
+    prematureSettledHarness.emitReady();
+    const prematureSettledConv = await prematureSettledOpen;
+    const prematurePrompt = prematureSettledConv.prompt("Premature settled");
+    await prematureSettledHarness.waitForSentCommands(1);
+    prematureSettledHarness.emitJson({
+      id: prematureSettledHarness.sentPrompts[0]?.["id"],
+      type: "response",
+      command: "prompt",
+      success: true,
+      data: { disposition: "started" },
+    });
+    prematureSettledHarness.emitSettledStatus(1);
+    prematureSettledHarness.emitJson({ type: "turn_start" });
+    prematureSettledHarness.emitJson(
+      _createAssistantMessageEnd({ text: '{"late":true}', stopReason: "stop" }),
+    );
+    prematureSettledHarness.emitJson({ type: "agent_settled", aborted: false });
+    await expect(prematurePrompt).rejects.toThrow(/settled|status/i);
+    await prematureSettledConv.close();
   });
 });
