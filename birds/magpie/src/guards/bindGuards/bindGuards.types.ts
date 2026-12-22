@@ -9,6 +9,7 @@ import type {
 import type { ReportRuntimeError } from "../../runtime/bindSession/bindSession.ts";
 import type { ChildSession } from "../../runtime/session/session.ts";
 import type { capture } from "../checkpoint/capture.ts";
+import type { enumerateDetailed } from "../checkpoint/enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
 import type {
   Checkpoint,
   CheckpointDelta,
@@ -31,6 +32,7 @@ import type { Repetition } from "../repetition/createRepetition.ts";
 import type { authorize } from "../safety/authorize.ts";
 import type { Workspace } from "../safety/safety.types.ts";
 import type { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
+import type { makeWorkspacePathFromInput } from "../safety/workspacePathHelpers/workspacePathHelpers.ts";
 import type { createShell } from "../shell/createShell.ts";
 import type { ShellFailure, ShellGuard } from "../shell/shell.types.ts";
 import type { SessionAbortObserverEntry } from "./sessionAbortObserverHelpers.ts";
@@ -259,12 +261,47 @@ export type HandBackReport = {
   fix: string;
 };
 
+/** Launch-scoped planning policy configuration bound once per planning child. */
+export type PlanningGuardBinding = {
+  runId: string;
+  correlation: string;
+  launchCwd?: string;
+  verifyLaunchFlags?: () => { ok: true } | { ok: false; reason: string };
+  gitEnv?: Record<string, string>;
+  enumerateDetailedFn?: typeof enumerateDetailed;
+  makeWorkspacePathFromInputFn?: typeof makeWorkspacePathFromInput;
+};
+
+/** Mutable per-session planning policy runtime attached to `GuardToolContext`. */
+export type PlanningGuardRuntime = {
+  readonly runId: string;
+  readonly correlation: string;
+  readonly launchCwd: string | undefined;
+  readonly verifyLaunchFlags:
+    | (() => { ok: true } | { ok: false; reason: string })
+    | undefined;
+  readonly gitEnv: Record<string, string> | undefined;
+  readonly enumerateDetailedFn: typeof enumerateDetailed;
+  readonly makeWorkspacePathFromInputFn: typeof makeWorkspacePathFromInput;
+  readonly resolveRealCwdFn: (cwd: string) => Promise<string>;
+  isReady: () => boolean;
+  getWorkspace: () => Workspace | undefined;
+  markSessionStartAttempted: () => boolean;
+  activateReady: (workspace: Readonly<Workspace>) => void;
+  markFailed: (reason: string) => void;
+  getFailureReason: () => string | undefined;
+  registerRunPrompt: (run: Run) => number | undefined;
+  getRunPromptOrdinal: (run: Run) => number | undefined;
+  claimSettlementEmission: (run: Run) => number | undefined;
+};
+
 /** Dependencies for binding Magpie's run guards to a pi extension. */
 export type BindGuardsOptions = {
   pi: ExtensionAPI;
   session: ChildSession;
   packageDir?: string;
   readChecks?: ReadChecksFunction;
+  planning?: PlanningGuardBinding;
   reportError?: ReportRuntimeError;
   reportSuccess?: (message: string) => void;
   reportWarning?: (message: string) => void;
@@ -292,6 +329,7 @@ export type GuardToolContext = {
   captureFn: typeof capture;
   getActiveRun: () => Run | undefined;
   isDisposed: () => boolean;
+  planning?: PlanningGuardRuntime;
 };
 
 /** Options for evaluating one `tool_call` through all run guard gates. */

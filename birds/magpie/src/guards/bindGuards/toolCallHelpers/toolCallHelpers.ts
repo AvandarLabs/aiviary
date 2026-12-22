@@ -1,3 +1,4 @@
+import { admitPlanningRead } from "../../../planning/readPolicy.ts";
 import type {
   EvaluateToolCallOptions,
   ForwardToolResultOptions,
@@ -42,6 +43,9 @@ export async function evaluateToolCall(
   const repetitionBlock = checkSynchronousRepetition({ run, event });
   if (repetitionBlock !== undefined) {
     return repetitionBlock;
+  }
+  if (toolContext.planning !== undefined) {
+    return admitPlanningRead({ toolContext, event, ctx });
   }
   const isMutatingTool =
     event.toolName === "write" ||

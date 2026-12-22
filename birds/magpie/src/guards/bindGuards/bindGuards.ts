@@ -1,5 +1,11 @@
 import { Output } from "@avandar/aiviary-core";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  MAGPIE_PLAN_STATUS_KEY,
+  createPlanningGuardRuntime,
+  formatPlanningStatusText,
+  validatePlanningWorkspaceBoundary,
+} from "../../planning/readPolicy.ts";
 import { capture } from "../checkpoint/capture.ts";
 import { invalidateCompletionForTurnStart } from "../evidence/completion/completionHelpers.ts";
 import { openLedger } from "../evidence/ledger/ledgerHelpers.ts";
@@ -7,8 +13,17 @@ import { runChecks } from "../evidence/runChecks/runChecks.ts";
 import { authorize } from "../safety/authorize.ts";
 import { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import { createShell } from "../shell/createShell.ts";
-import type { BindGuardsOptions, Run } from "./bindGuards.types.ts";
+import type {
+  BindGuardsOptions,
+  PlanningGuardRuntime,
+  Run,
+} from "./bindGuards.types.ts";
 import { createRun } from "./createRun/createRun.ts";
+import {
+  abortContextSafely,
+  readContextCwd,
+  readContextMode,
+} from "./createRun/runTimerHelpers.ts";
 import {
   onBeforeSettleChecks,
   onSessionStartChecks,
@@ -77,6 +92,34 @@ function _abortUnfinishedRun(run: Run | undefined): void {
   run.evidence.ledger?.invalidatePublication();
 }
 
+/** Updates an already-active non-settling run across retries/continuations. */
+function _continueActiveRun(
+  options: Readonly<{
+    controller: GuardController;
+    activeRun: Run;
+    ctx: ExtensionContext;
+  }>,
+): void {
+  const { controller, activeRun, ctx } = options;
+  activeRun.setContext(ctx);
+  if (
+    controller.toolContext.planning !== undefined &&
+    !controller.toolContext.planning.isReady()
+  ) {
+    abortContextSafely(ctx);
+    return;
+  }
+  if (activeRun.getStopReason() === undefined && !isContextAborted(ctx)) {
+    const exhausted = findExhaustedBudget({
+      run: activeRun,
+      checkTurnLimit: true,
+    });
+    if (exhausted !== undefined) {
+      activeRun.stop(exhausted);
+    }
+  }
+}
+
 /** Starts a new run if none exists, or keeps the active run across retries. */
 function _onRunStartHook(
   options: Readonly<{ controller: GuardController; ctx: ExtensionContext }>,
@@ -86,28 +129,17 @@ function _onRunStartHook(
     return;
   }
   rememberControllerSessionManager({ controller, ctx });
+  const existing = controller.activeRun;
   if (
-    controller.activeRun !== undefined &&
-    !controller.activeRun.isSettled() &&
-    !controller.activeRun.isSettling()
+    existing !== undefined &&
+    !existing.isSettled() &&
+    !existing.isSettling()
   ) {
-    controller.activeRun.setContext(ctx);
-    if (
-      controller.activeRun.getStopReason() === undefined &&
-      !isContextAborted(ctx)
-    ) {
-      const exhausted = findExhaustedBudget({
-        run: controller.activeRun,
-        checkTurnLimit: true,
-      });
-      if (exhausted !== undefined) {
-        controller.activeRun.stop(exhausted);
-      }
-    }
+    _continueActiveRun({ controller, activeRun: existing, ctx });
     return;
   }
-  if (controller.activeRun?.isSettling()) {
-    _abortUnfinishedRun(controller.activeRun);
+  if (existing?.isSettling()) {
+    _abortUnfinishedRun(existing);
   }
   controller.settlingRuns.forEach((settlingRun) => {
     _abortUnfinishedRun(settlingRun);
@@ -120,6 +152,14 @@ function _onRunStartHook(
     createShellFn: controller.options.createShellFn ?? createShell,
   });
   controller.activeRun = run;
+  const planning = controller.toolContext.planning;
+  if (planning !== undefined) {
+    if (planning.isReady()) {
+      planning.registerRunPrompt(run);
+    } else {
+      abortContextSafely(ctx);
+    }
+  }
   _armWallDeadlineForRun({ controller, run });
 }
 
@@ -209,10 +249,295 @@ function _registerEvidenceLifecycleHooks(controller: GuardController): void {
   });
 }
 
+/** Fails planning policy closed and latches failure on the active session. */
+function _failPlanningPolicy(
+  options: Readonly<{
+    controller: GuardController;
+    planning: PlanningGuardRuntime;
+    reason: string;
+  }>,
+): void {
+  options.planning.markFailed(options.reason);
+  if (
+    options.controller.options.session.isCurrent() &&
+    options.controller.options.session.getFailure() === undefined
+  ) {
+    options.controller.options.session.fail({
+      available: false,
+      code: "planning-policy-failed",
+      message: options.reason,
+      fix: "Start a new planning invocation with `magpie --magpie-plan`.",
+    });
+  }
+}
+
+/** Verifies `planning.launchCwd` canonical path matches `workspaceCwd`. */
+async function _verifyPinnedPlanningLaunchCwd(
+  options: Readonly<{
+    controller: GuardController;
+    launchCwd: string | undefined;
+    workspaceCwd: string;
+  }>,
+): Promise<string | undefined> {
+  const { controller, launchCwd, workspaceCwd } = options;
+  if (launchCwd === undefined) {
+    return undefined;
+  }
+  if (launchCwd.trim() === "" || launchCwd.includes("\0")) {
+    return "Pinned planning launch cwd is invalid.";
+  }
+  const canonicalLaunchCwd = await controller.resolveRealCwdFn(launchCwd);
+  return canonicalLaunchCwd === workspaceCwd
+    ? undefined
+    : "Planning session cwd does not match pinned launch cwd.";
+}
+
+/** Validates planning mode, flags, and raw cwd/packageDir inputs upfront. */
+function _readPlanningStartupInputs(
+  options: Readonly<{
+    controller: GuardController;
+    planning: PlanningGuardRuntime;
+    ctx: ExtensionContext;
+  }>,
+):
+  | { ok: true; rawCwd: string; packageDir: string }
+  | { ok: false; reason: string } {
+  const { controller, planning, ctx } = options;
+  if (readContextMode(ctx) !== "rpc") {
+    return { ok: false, reason: "Planning mode requires RPC execution." };
+  }
+  const flagCheck = planning.verifyLaunchFlags?.();
+  if (flagCheck !== undefined && !flagCheck.ok) {
+    return flagCheck;
+  }
+  const rawCwd = readContextCwd(ctx);
+  const packageDir = controller.options.packageDir;
+  if (
+    rawCwd.trim() === "" ||
+    rawCwd.includes("\0") ||
+    packageDir === undefined ||
+    packageDir.trim() === "" ||
+    packageDir.includes("\0")
+  ) {
+    return {
+      ok: false,
+      reason: "Planning workspace cwd or isolated launch layout is missing.",
+    };
+  }
+  return { ok: true, rawCwd, packageDir };
+}
+
+/** Validates planning mode, flags, cwd, and workspace before emitting ready. */
+async function _resolvePlanningStartupWorkspace(
+  options: Readonly<{
+    controller: GuardController;
+    planning: PlanningGuardRuntime;
+    ctx: ExtensionContext;
+  }>,
+): Promise<
+  | { ok: true; workspace: Awaited<ReturnType<typeof createWorkspace>> }
+  | { ok: false; reason: string }
+> {
+  const inputs = _readPlanningStartupInputs(options);
+  if (!inputs.ok) {
+    return inputs;
+  }
+  try {
+    const workspace = await options.controller.toolContext.createWorkspaceFn({
+      cwd: inputs.rawCwd,
+      packageDir: inputs.packageDir,
+    });
+    const launchCwdError = await _verifyPinnedPlanningLaunchCwd({
+      controller: options.controller,
+      launchCwd: options.planning.launchCwd,
+      workspaceCwd: workspace.cwd,
+    });
+    const boundaryError =
+      launchCwdError ?? validatePlanningWorkspaceBoundary(workspace);
+    return boundaryError !== undefined
+      ? { ok: false, reason: boundaryError }
+      : { ok: true, workspace };
+  } catch {
+    return {
+      ok: false,
+      reason: "Failed to verify planning workspace boundaries.",
+    };
+  }
+}
+
+/** Activates planning policy and emits the single `ready` RPC status. */
+function _emitPlanningReadyStatus(
+  options: Readonly<{
+    controller: GuardController;
+    planning: PlanningGuardRuntime;
+    workspace: Awaited<ReturnType<typeof createWorkspace>>;
+    ctx: ExtensionContext;
+  }>,
+): void {
+  const { controller, planning, workspace, ctx } = options;
+  const stillHealthy =
+    isSessionActiveAndUnblocked(controller) &&
+    controller.options.session.isReady() &&
+    !isContextAborted(ctx) &&
+    readContextMode(ctx) === "rpc" &&
+    planning.getFailureReason() === undefined;
+  if (!stillHealthy) {
+    return;
+  }
+  if (typeof ctx.ui?.setStatus !== "function") {
+    _failPlanningPolicy({
+      controller,
+      planning,
+      reason: "Planning RPC status channel is unavailable.",
+    });
+    return;
+  }
+  planning.activateReady(workspace);
+  try {
+    const statusText = formatPlanningStatusText({
+      version: 1,
+      phase: "ready",
+      runId: planning.runId,
+      correlation: planning.correlation,
+      cwd: workspace.cwd,
+      promptOrdinal: 0,
+    });
+    ctx.ui.setStatus(MAGPIE_PLAN_STATUS_KEY, statusText);
+  } catch {
+    _failPlanningPolicy({
+      controller,
+      planning,
+      reason: "Failed to emit planning RPC readiness status.",
+    });
+  }
+}
+
+/** Reads `event.reason` safely from a `session_start` payload. */
+function _readSessionStartReason(event: unknown): unknown {
+  return typeof event === "object" && event !== null && "reason" in event
+    ? event.reason
+    : undefined;
+}
+
+/** Verifies initial `session_start` eligibility before workspace lookup. */
+function _checkPlanningStartPreconditions(
+  options: Readonly<{
+    controller: GuardController;
+    planning: PlanningGuardRuntime;
+    event: unknown;
+  }>,
+): boolean {
+  const { controller, planning, event } = options;
+  if (controller.isDisposed || !controller.options.session.isCurrent()) {
+    return false;
+  }
+  const reason = _readSessionStartReason(event);
+  const isReplacement =
+    !planning.markSessionStartAttempted() ||
+    (reason !== undefined && reason !== "startup");
+  if (isReplacement) {
+    _failPlanningPolicy({
+      controller,
+      planning,
+      reason: "Magpie refused session replacement in planning mode.",
+    });
+    return false;
+  }
+  if (
+    !isSessionActiveAndUnblocked(controller) ||
+    !controller.options.session.isReady()
+  ) {
+    planning.markFailed("Runtime is not ready for planning mode.");
+    return false;
+  }
+  return true;
+}
+
+/** Emits `magpie-plan` ready status once after M3 and workspace checks pass. */
+async function _onPlanningSessionStart(
+  options: Readonly<{
+    controller: GuardController;
+    planning: PlanningGuardRuntime;
+    event: unknown;
+    ctx: ExtensionContext;
+  }>,
+): Promise<void> {
+  const { controller, planning, event, ctx } = options;
+  rememberControllerSessionManager({ controller, ctx });
+  if (!_checkPlanningStartPreconditions({ controller, planning, event })) {
+    return;
+  }
+  const resolved = await _resolvePlanningStartupWorkspace({
+    controller,
+    planning,
+    ctx,
+  });
+  if (controller.isDisposed || !controller.options.session.isCurrent()) {
+    return;
+  }
+  if (!resolved.ok) {
+    _failPlanningPolicy({ controller, planning, reason: resolved.reason });
+    return;
+  }
+  _emitPlanningReadyStatus({
+    controller,
+    planning,
+    workspace: resolved.workspace,
+    ctx,
+  });
+}
+
+/** Registers planning-only lifecycle, abort-observer, and readiness hooks. */
+function _registerPlanningLifecycleHooks(controller: GuardController): void {
+  const planning = controller.toolContext.planning;
+  if (planning === undefined) {
+    return;
+  }
+  const { pi } = controller.options;
+  const observeAbort =
+    controller.options.observeSessionAbort ?? observeAgentSessionAbort;
+  const subscriptions: Array<(() => void) | undefined> = [
+    observeAbort({
+      getSessionManager: () => {
+        return controller.sessionManager;
+      },
+      onAbort: () => {
+        _onObservedSessionAbort(controller);
+      },
+    }),
+    pi.on("session_before_switch", () => {
+      _failPlanningPolicy({
+        controller,
+        planning,
+        reason: "Magpie refused session switching in planning mode.",
+      });
+      return { cancel: true };
+    }),
+    pi.on("session_start", (event, ctx) => {
+      return _onPlanningSessionStart({ controller, planning, event, ctx });
+    }),
+    pi.on("input", (_event, ctx) => {
+      if (
+        controller.isDisposed ||
+        !isSessionActiveAndUnblocked(controller) ||
+        !planning.isReady() ||
+        readContextMode(ctx) !== "rpc"
+      ) {
+        return { action: "handled" };
+      }
+      return undefined;
+    }),
+  ];
+  subscriptions.forEach((unsubscribe) => {
+    _trackHook({ controller, unsubscribe });
+  });
+}
+
 /** Registers run, turn, and settlement lifecycle hooks on `pi`. */
 function _registerRunLifecycleHooks(controller: GuardController): void {
   const { pi, readChecks } = controller.options;
   _registerEvidenceLifecycleHooks(controller);
+  _registerPlanningLifecycleHooks(controller);
   const subscriptions: Array<(() => void) | undefined> = [
     pi.on("before_agent_start", (_event, ctx) => {
       _onRunStartHook({ controller, ctx });
@@ -296,10 +621,42 @@ function _registerToolHooks(controller: GuardController): void {
   });
 }
 
+/** Builds the `GuardToolContext` passed to tool-call and tool-result hooks. */
+function _createGuardToolContext(
+  options: Readonly<{
+    bindOptions: BindGuardsOptions;
+    resolveRealCwdFn: (cwd: string) => Promise<string>;
+    getController: () => GuardController;
+  }>,
+): GuardController["toolContext"] {
+  const { bindOptions, resolveRealCwdFn, getController } = options;
+  return {
+    session: bindOptions.session,
+    packageDir: bindOptions.packageDir,
+    createWorkspaceFn: bindOptions.createWorkspaceFn ?? createWorkspace,
+    authorizeFn: bindOptions.authorizeFn ?? authorize,
+    captureFn: bindOptions.captureFn ?? capture,
+    getActiveRun: () => {
+      return getController().activeRun;
+    },
+    isDisposed: () => {
+      return getController().isDisposed;
+    },
+    planning:
+      bindOptions.planning !== undefined
+        ? createPlanningGuardRuntime({
+            binding: bindOptions.planning,
+            resolveRealCwdFn,
+          })
+        : undefined,
+  };
+}
+
 /** Builds the mutable `GuardController` wired to one bound `ChildSession`. */
 function _createGuardController(
   options: Readonly<BindGuardsOptions>,
 ): GuardController {
+  const resolveRealCwdFn = options.resolveRealCwdFn ?? getCanonicalPathFromCwd;
   const controller: GuardController = {
     options,
     clock: options.clock ?? createDefaultGuardClock(),
@@ -313,7 +670,7 @@ function _createGuardController(
       }),
     openLedgerFn: options.openLedgerFn ?? openLedger,
     runChecksFn: options.runChecksFn ?? runChecks,
-    resolveRealCwdFn: options.resolveRealCwdFn ?? getCanonicalPathFromCwd,
+    resolveRealCwdFn,
     unsubscribes: [],
     settlingRuns: new Set(),
     checksLoadPromise: undefined,
@@ -323,19 +680,13 @@ function _createGuardController(
     disposalPromise: undefined,
     isDisposed: false,
     onSessionAbort: undefined,
-    toolContext: {
-      session: options.session,
-      packageDir: options.packageDir,
-      createWorkspaceFn: options.createWorkspaceFn ?? createWorkspace,
-      authorizeFn: options.authorizeFn ?? authorize,
-      captureFn: options.captureFn ?? capture,
-      getActiveRun: () => {
-        return controller.activeRun;
+    toolContext: _createGuardToolContext({
+      bindOptions: options,
+      resolveRealCwdFn,
+      getController: () => {
+        return controller;
       },
-      isDisposed: () => {
-        return controller.isDisposed;
-      },
-    },
+    }),
   };
   return controller;
 }
@@ -348,6 +699,11 @@ function _createGuardController(
  * Called by `magpieModelLock` during extension startup.
  */
 export function bindGuards(options: Readonly<BindGuardsOptions>): void {
+  if (options.planning !== undefined && options.readChecks !== undefined) {
+    throw new Error(
+      "Magpie cannot bind planning mode together with evidence readChecks.",
+    );
+  }
   if (options.session.signal.aborted) {
     return;
   }

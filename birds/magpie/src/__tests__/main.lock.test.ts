@@ -1,10 +1,22 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import magpieModelLock from "../../extensions/magpieModelLock.ts";
 import { MAGPIE_MODEL } from "../model/MagpieModelHelpers/MagpieModelHelpers.ts";
+import {
+  createObservedShowPayload,
+  createObservedTagsPayload,
+  createSyntheticPsPayload,
+  createSyntheticResidentRow,
+} from "../runtime/__tests__/observations.ts";
 import { MAGPIE_RUNTIME_OWNER_SYMBOL } from "../runtime/bindSession/bindSession.ts";
 import { MAGPIE_RUNTIME_STATUS_KEY } from "../runtime/session/buildStatus.ts";
 
@@ -386,6 +398,605 @@ describe("magpieModelLock", () => {
         process.env["PI_PACKAGE_DIR"] = prevPackageDir;
       }
       rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+const _PLAN_RUN_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const _PLAN_NONCE = "fedcba9876543210fedcba9876543210";
+const _PLAN_TOKEN = `${_PLAN_RUN_ID}.${_PLAN_NONCE}`;
+const _PLAN_STATUS_KEY = "magpie-plan";
+
+type PlanningLockFixture = {
+  root: string;
+  cwd: string;
+  otherCwd: string;
+  packageDir: string;
+  sessionDir: string;
+  cleanup: () => void;
+};
+
+function _seedPlanningLockFixture(): PlanningLockFixture {
+  const rawRoot = mkdtempSync(join(tmpdir(), "magpie-plan-lock-"));
+  const root = realpathSync(rawRoot);
+  const cwd = join(root, "workspace");
+  const otherCwd = join(root, "other-workspace");
+  const birdHome = join(root, "bird-home");
+  const launchRoot = join(birdHome, "launch");
+  const packageDir = join(launchRoot, "package");
+  const sessionDir = join(birdHome, "sessions");
+  mkdirSync(join(cwd, "src"), { recursive: true });
+  mkdirSync(otherCwd, { recursive: true });
+  mkdirSync(packageDir, { recursive: true });
+  mkdirSync(join(launchRoot, "home"), { recursive: true });
+  mkdirSync(join(launchRoot, "tmp"), { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(
+    join(cwd, "src", "date.ts"),
+    "export function parseDate() { return null; }\n",
+  );
+  return {
+    root,
+    cwd,
+    otherCwd,
+    packageDir,
+    sessionDir,
+    cleanup: () => {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function _installHealthyOllamaFetch(): Array<{ url: string }> {
+  const wireRequests: Array<{ url: string }> = [];
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+    const pathname = new URL(String(input)).pathname;
+    wireRequests.push({ url: pathname });
+    if (pathname === "/api/tags") {
+      return new Response(JSON.stringify(createObservedTagsPayload()), {
+        status: 200,
+      });
+    }
+    if (pathname === "/api/show") {
+      return new Response(JSON.stringify(createObservedShowPayload()), {
+        status: 200,
+      });
+    }
+    if (pathname === "/api/ps") {
+      return new Response(
+        JSON.stringify(
+          createSyntheticPsPayload([
+            createSyntheticResidentRow({
+              expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+            }),
+          ]),
+        ),
+        {
+          status: 200,
+        },
+      );
+    }
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+  return wireRequests;
+}
+
+function _createPlanningLockMockPi(flags: Readonly<Record<string, unknown>>): {
+  pi: ExtensionAPI;
+  handlers: Map<string, MockHandler>;
+  registerFlag: ReturnType<typeof vi.fn>;
+  getFlag: ReturnType<typeof vi.fn>;
+} {
+  const { handlers, on } = _createMockEventRegistry();
+  const registerFlag = vi.fn();
+  const getFlag = vi.fn((name: string) => {
+    return flags[name];
+  });
+  const setModel = vi.fn(async () => {
+    return true;
+  });
+  // Third-party ExtensionAPI has dozens of methods unused by these hooks.
+  const pi = {
+    on,
+    setModel,
+    registerFlag,
+    getFlag,
+  } as unknown as ExtensionAPI;
+  return { pi, handlers, registerFlag, getFlag };
+}
+
+function _createPlanningLockContext(
+  options: Readonly<{
+    cwd: string;
+    sessionDir: string;
+    mode?: "rpc" | "tui" | "print" | "json";
+  }>,
+) {
+  const activeModel = _createPrescribedModel();
+  const setStatus = vi.fn();
+  const notify = vi.fn();
+  const abort = vi.fn();
+  return {
+    setStatus,
+    notify,
+    abort,
+    ctx: {
+      mode: options.mode ?? "rpc",
+      cwd: options.cwd,
+      hasUI: true,
+      model: activeModel,
+      scopedModels: [{ model: activeModel }],
+      sessionManager: {
+        getSessionDir: () => {
+          return options.sessionDir;
+        },
+      },
+      ui: {
+        notify,
+        setStatus,
+        confirm: vi.fn(async () => {
+          return false;
+        }),
+      },
+      abort,
+      hasPendingMessages: () => {
+        return false;
+      },
+    },
+  };
+}
+
+function _extractPlanStatusPayloads(
+  setStatus: ReturnType<typeof vi.fn>,
+): Array<Record<string, unknown>> {
+  return setStatus.mock.calls
+    .filter((call) => {
+      return call[0] === _PLAN_STATUS_KEY && typeof call[1] === "string";
+    })
+    .map((call) => {
+      return JSON.parse(call[1] as string) as Record<string, unknown>;
+    });
+}
+
+async function _withLockEnvironment(
+  options: Readonly<{
+    argv: readonly string[];
+    cwd: string;
+    packageDir: string;
+    healthyOllama?: boolean;
+  }>,
+  fn: (wireRequests: Array<{ url: string }>) => Promise<void>,
+): Promise<void> {
+  const prevArgv = process.argv;
+  const prevPackageDir = process.env["PI_PACKAGE_DIR"];
+  const prevExitCode = process.exitCode;
+  const prevFetch = globalThis.fetch;
+  const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(options.cwd);
+  const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => {
+    return true;
+  });
+  process.argv = [...options.argv];
+  process.env["PI_PACKAGE_DIR"] = options.packageDir;
+  _resetGlobalOwner();
+  const wireRequests =
+    options.healthyOllama === false
+      ? _installWireRequestRecorder()
+      : _installHealthyOllamaFetch();
+  try {
+    await fn(wireRequests);
+  } finally {
+    process.argv = prevArgv;
+    globalThis.fetch = prevFetch;
+    cwdSpy.mockRestore();
+    stderrSpy.mockRestore();
+    process.exitCode = prevExitCode;
+    _resetGlobalOwner();
+    if (prevPackageDir === undefined) {
+      delete process.env["PI_PACKAGE_DIR"];
+    } else {
+      process.env["PI_PACKAGE_DIR"] = prevPackageDir;
+    }
+  }
+}
+
+describe("magpieModelLock planning RPC pinning", () => {
+  it("pins fixed child argv suffix, confirms getFlag at session_start, emits ready/settled status, enforces read-only, and refuses replacement", async () => {
+    const fixture = _seedPlanningLockFixture();
+    try {
+      await _withLockEnvironment(
+        {
+          argv: [
+            "node",
+            "pi",
+            "--offline",
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--magpie-plan-rpc",
+            _PLAN_TOKEN,
+          ],
+          cwd: fixture.cwd,
+          packageDir: fixture.packageDir,
+        },
+        async (wireRequests) => {
+          const first = _createPlanningLockMockPi({
+            "magpie-plan-rpc": _PLAN_TOKEN,
+          });
+          magpieModelLock(first.pi);
+          expect(first.registerFlag).toHaveBeenCalledWith(
+            "magpie-plan-rpc",
+            expect.objectContaining({ type: "string" }),
+          );
+
+          const ctxHandle = _createPlanningLockContext({
+            cwd: fixture.cwd,
+            sessionDir: fixture.sessionDir,
+          });
+          await first.handlers.get("session_start")?.(
+            { type: "session_start", reason: "startup" },
+            ctxHandle.ctx,
+          );
+          expect(_extractPlanStatusPayloads(ctxHandle.setStatus)).toEqual([
+            {
+              version: 1,
+              phase: "ready",
+              runId: _PLAN_RUN_ID,
+              correlation: _PLAN_NONCE,
+              cwd: fixture.cwd,
+              promptOrdinal: 0,
+            },
+          ]);
+
+          await first.handlers.get("before_agent_start")?.(
+            { type: "before_agent_start" },
+            ctxHandle.ctx,
+          );
+          await first.handlers.get("turn_start")?.(
+            { type: "turn_start", turnIndex: 0, timestamp: 0 },
+            ctxHandle.ctx,
+          );
+          expect(
+            await first.handlers.get("tool_call")?.(
+              {
+                type: "tool_call",
+                toolCallId: "read-1",
+                toolName: "read",
+                input: { path: "src/date.ts" },
+              },
+              ctxHandle.ctx,
+            ),
+          ).toBeUndefined();
+          expect(
+            await first.handlers.get("tool_call")?.(
+              {
+                type: "tool_call",
+                toolCallId: "write-1",
+                toolName: "write",
+                input: { path: "src/date.ts", content: "x" },
+              },
+              ctxHandle.ctx,
+            ),
+          ).toMatchObject({ block: true });
+          await first.handlers.get("agent_settled")?.(
+            { type: "agent_settled", aborted: false },
+            ctxHandle.ctx,
+          );
+          expect(_extractPlanStatusPayloads(ctxHandle.setStatus)).toEqual([
+            {
+              version: 1,
+              phase: "ready",
+              runId: _PLAN_RUN_ID,
+              correlation: _PLAN_NONCE,
+              cwd: fixture.cwd,
+              promptOrdinal: 0,
+            },
+            {
+              version: 1,
+              phase: "settled",
+              runId: _PLAN_RUN_ID,
+              correlation: _PLAN_NONCE,
+              cwd: fixture.cwd,
+              promptOrdinal: 1,
+            },
+          ]);
+
+          await first.handlers.get("session_before_switch")?.(
+            { type: "session_before_switch", reason: "new" },
+            ctxHandle.ctx,
+          );
+          expect(
+            await first.handlers.get("input")?.(
+              { type: "input", text: "after switch", source: "rpc" },
+              ctxHandle.ctx,
+            ),
+          ).toEqual({ action: "handled" });
+
+          // Second magpieModelLock on same owner refuses replacement without ready signal.
+          const second = _createPlanningLockMockPi({
+            "magpie-plan-rpc": _PLAN_TOKEN,
+          });
+          magpieModelLock(second.pi);
+          const secondCtx = _createPlanningLockContext({
+            cwd: fixture.cwd,
+            sessionDir: fixture.sessionDir,
+          });
+          await second.handlers.get("session_start")?.(
+            { type: "session_start", reason: "reload" },
+            secondCtx.ctx,
+          );
+          expect(_extractPlanStatusPayloads(secondCtx.setStatus)).toHaveLength(
+            0,
+          );
+          expect(
+            await second.handlers.get("input")?.(
+              { type: "input", text: "after reload", source: "rpc" },
+              secondCtx.ctx,
+            ),
+          ).toEqual({ action: "handled" });
+          await _assertLatchedChatBlocked(wireRequests);
+          await second.handlers.get("session_shutdown")?.(
+            { type: "session_shutdown", reason: "quit" },
+            secondCtx.ctx,
+          );
+        },
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("ignores lookalike planning tokens after a real -- delimiter and keeps ordinary binding unchanged", async () => {
+    const fixture = _seedPlanningLockFixture();
+    try {
+      await _withLockEnvironment(
+        {
+          argv: [
+            "node",
+            "pi",
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--",
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--magpie-plan-rpc",
+            _PLAN_TOKEN,
+          ],
+          cwd: fixture.cwd,
+          packageDir: fixture.packageDir,
+        },
+        async () => {
+          const mock = _createPlanningLockMockPi({});
+          magpieModelLock(mock.pi);
+          const ctxHandle = _createPlanningLockContext({
+            cwd: fixture.cwd,
+            sessionDir: fixture.sessionDir,
+          });
+          await mock.handlers.get("session_start")?.(
+            { type: "session_start", reason: "startup" },
+            ctxHandle.ctx,
+          );
+          expect(_extractPlanStatusPayloads(ctxHandle.setStatus)).toHaveLength(
+            0,
+          );
+          expect(
+            await mock.handlers.get("input")?.(
+              { type: "input", text: "ordinary prompt", source: "rpc" },
+              ctxHandle.ctx,
+            ),
+          ).toEqual({ action: "continue" });
+          await mock.handlers.get("session_shutdown")?.(
+            { type: "session_shutdown", reason: "quit" },
+            ctxHandle.ctx,
+          );
+        },
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("refuses missing/malformed planning values, mixed check mode, and wrong cwd or mode without ready signal or coding fallback", async () => {
+    const fixture = _seedPlanningLockFixture();
+    const cases: Array<{
+      label: string;
+      argv: string[];
+      flags: Record<string, unknown>;
+      cwd: string;
+      mode: "rpc" | "tui" | "print" | "json";
+    }> = [
+      {
+        label: "missing value",
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+        ],
+        flags: {},
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "malformed value",
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+          "not-valid",
+        ],
+        flags: { "magpie-plan-rpc": "not-valid" },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "equals syntax instead of fixed suffix",
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          `--magpie-plan-rpc=${_PLAN_TOKEN}`,
+        ],
+        flags: { "magpie-plan-rpc": _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "missing --no-session in suffix",
+        argv: ["node", "pi", "--mode", "rpc", "--magpie-plan-rpc", _PLAN_TOKEN],
+        flags: { "magpie-plan-rpc": _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "extra trailing argument after fixed suffix",
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+          _PLAN_TOKEN,
+          "extra",
+        ],
+        flags: { "magpie-plan-rpc": _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "mixed check mode in argv",
+        argv: [
+          "node",
+          "pi",
+          "--magpie-checks",
+          '[{"id":"dates","command":"true"}]',
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+          _PLAN_TOKEN,
+        ],
+        flags: {
+          "magpie-checks": '[{"id":"dates","command":"true"}]',
+          "magpie-plan-rpc": _PLAN_TOKEN,
+        },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "mixed check mode via getFlag",
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+          _PLAN_TOKEN,
+        ],
+        flags: {
+          "magpie-checks": '[{"id":"dates","command":"true"}]',
+          "magpie-plan-rpc": _PLAN_TOKEN,
+        },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "missing getFlag confirmation at session_start",
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+          _PLAN_TOKEN,
+        ],
+        flags: {},
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "wrong cwd",
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+          _PLAN_TOKEN,
+        ],
+        flags: { "magpie-plan-rpc": _PLAN_TOKEN },
+        cwd: fixture.otherCwd,
+        mode: "rpc",
+      },
+      {
+        label: "wrong mode",
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+          _PLAN_TOKEN,
+        ],
+        flags: { "magpie-plan-rpc": _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "print",
+      },
+    ];
+    try {
+      for (const testCase of cases) {
+        await _withLockEnvironment(
+          {
+            argv: testCase.argv,
+            cwd: fixture.cwd,
+            packageDir: fixture.packageDir,
+          },
+          async (wireRequests) => {
+            const mock = _createPlanningLockMockPi(testCase.flags);
+            magpieModelLock(mock.pi);
+            const ctxHandle = _createPlanningLockContext({
+              cwd: testCase.cwd,
+              sessionDir: fixture.sessionDir,
+              mode: testCase.mode,
+            });
+            await mock.handlers.get("session_start")?.(
+              { type: "session_start", reason: "startup" },
+              ctxHandle.ctx,
+            );
+            expect(
+              _extractPlanStatusPayloads(ctxHandle.setStatus),
+              testCase.label,
+            ).toHaveLength(0);
+            expect(
+              await mock.handlers.get("input")?.(
+                { type: "input", text: "goal", source: "rpc" },
+                ctxHandle.ctx,
+              ),
+              testCase.label,
+            ).toEqual({ action: "handled" });
+            await _assertLatchedChatBlocked(wireRequests);
+            await mock.handlers.get("session_shutdown")?.(
+              { type: "session_shutdown", reason: "quit" },
+              ctxHandle.ctx,
+            );
+          },
+        );
+      }
+    } finally {
+      fixture.cleanup();
     }
   });
 });

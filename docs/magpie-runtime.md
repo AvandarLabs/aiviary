@@ -2673,3 +2673,63 @@ workspace, or executing project checks.
   must read and verify the approved plan and draft from disk, call
   `revalidatePlan()` against the current workspace and pinned tree digest (plus
   any pinned baseline and targets), and run its own fresh checks.
+
+### Planning Child Read-Only Policy and Authenticated RPC Signals
+
+`birds/magpie/extensions/magpieModelLock.ts`,
+`birds/magpie/src/guards/bindGuards/`, and
+`birds/magpie/src/planning/readPolicy.ts` enforce a read-only planning policy
+inside the isolated RPC child from startup through prompt settlement without
+touching ordinary M5 launches or falling back to coding on any failure.
+
+- **Process-owner pinning and internal `--magpie-plan-rpc` flag:** Immediately
+  after `bindSession()`, `magpieModelLock` registers the internal string flag
+  `magpie-plan-rpc` alongside `magpie-checks` and inspects `process.argv.slice(2)`
+  using pi 1.8.0's option-value grammar (`parsePlanningLaunchFromArgv()`).
+  Lookalike literal arguments after a real `--` delimiter or consumed as another
+  option's value are ignored so ordinary M5 binding stays unchanged. When
+  `--magpie-plan-rpc` appears as a flag before `--`, Magpie requires the exact
+  fixed suffix `--mode rpc --no-session --magpie-plan-rpc <runId>.<nonce>`
+  (32-hex `runId`, 16-to-64-hex `nonce`), pins planning mode once per process
+  `SessionOwner`, binds M4 once with `planning` and without `readChecks`
+  (mutually exclusive in `bindGuards()`), and confirms parsed `pi.getFlag()`
+  values at `session_start`. Missing or malformed values, `=` syntax, mixed
+  `--magpie-checks` mode, wrong `ctx.mode` or `ctx.cwd`, failed workspace
+  validation, `session_before_switch`, or session replacement/reload latch a
+  session failure immediately with zero `magpie-plan` ready signal and never
+  fall back to ordinary coding.
+- **Dedicated `magpie-plan` RPC status signals:** Planning children communicate
+  readiness and clean prompt settlement only through `ctx.ui.setStatus` on key
+  `magpie-plan` (`MAGPIE_PLAN_STATUS_KEY`), serialized as strict version-1 JSON
+  carrying `{ version: 1, phase, runId, correlation, cwd, promptOrdinal }`:
+
+| Signal phase | `promptOrdinal` | Required preconditions before emission                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------ | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"ready"`    | `0`             | Initial `startup` `session_start` only; M3 session current, ready, and unblocked; `ctx.mode === "rpc"`; parsed `pi.getFlag("magpie-plan-rpc")` matches pinned `<runId>.<nonce>` and `magpie-checks` is absent; `createWorkspace()` succeeds with valid Git discovery, non-overlapping home/root boundaries, and canonical `cwd` matching the pinned launch cwd; read-only policy activated. Emitted at most once per child.      |
+| `"settled"`  | `1, 2, ...`     | Guard-only `agent_settled` after M3 and M4 handlers and draining all in-flight work; strict `event.aborted === false`; no `aborted`, `error`, or `length` assistant stopReason; no guard stop, queued pending message, M3 failure, wall-time expiry, observed delayed `AgentSession.prototype.abort()`, or run/session replacement; intact canonical `cwd` and active planning policy. Emitted at most once per matching prompt. |
+
+- **Monotonic prompt ordinals:** Every newly started planning prompt receives
+  the next strictly increasing `promptOrdinal` (`1`, `2`, ...) while retries
+  and continuations before `agent_settled` keep the same run and ordinal. A
+  prior prompt's clean settlement status or read output footer can never
+  authenticate a subsequent model answer.
+- **Deny-by-default read admission (`admitPlanningRead()`):** In
+  `evaluateToolCall()`, planning mode branches after M3 runtime, M4 budget, and
+  synchronous repetition gates (before ordinary non-mutation return), preserving
+  M4's 60-minute wall-time, 100-turn, and 20-unchanged-tool-turn budgets
+  (including blocked calls and retries) and ordinary guard-stop diagnostics.
+  Every non-`read` tool (`write`, `edit`, `bash` including search commands,
+  `vcc_recall`, and unknown tools) is blocked immediately with zero
+  `authorize`, `capture`, ledger, check, or consent calls. Stock `read` calls
+  require plain-object input with only `path` and optional positive safe
+  integer `offset`/`limit`, a lexically safe relative path (rejecting `..`,
+  absolute paths, `@`, Unicode spaces, `file:` URLs, `~` home aliases,
+  protected components, and `node_modules`), exact membership in freshly
+  enumerated present eligible files (`enumerateDetailed()`), a safe real
+  component walk (rejecting symlink parents/leaves, hard links, directories,
+  FIFOs, ignored files, nested repos, and Git admin data), exact agreement with
+  `makeWorkspacePathFromInput(..., mode: "pi-read")` on containment, canonical
+  path, and `(dev, ino)` identity, and a post-wait identity and liveness
+  recheck (catching target swaps, cancellation, deadline expiry, and runtime
+  loss during waits). Any admission error is converted into an explicit
+  `{ block: true, reason }` without mutating `event.input`.

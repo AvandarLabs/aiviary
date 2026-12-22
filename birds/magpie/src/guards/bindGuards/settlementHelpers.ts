@@ -4,9 +4,21 @@ import type {
   ToolExecutionUpdateEvent,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
+import {
+  MAGPIE_PLAN_STATUS_KEY,
+  formatPlanningStatusText,
+} from "../../planning/readPolicy.ts";
+import { assertWorkspaceCwdIntact } from "../checkpoint/enumerateWorkspaceHelpers/enumeratePathHelpers.ts";
 import { recordAssistantStopReason } from "../evidence/completion/completionHelpers.ts";
-import type { Run } from "./bindGuards.types.ts";
-import { isRunReportable } from "./evidenceEligibilityHelpers.ts";
+import type { PlanningGuardRuntime, Run } from "./bindGuards.types.ts";
+import {
+  readContextCwd,
+  readContextMode,
+} from "./createRun/runTimerHelpers.ts";
+import {
+  isRunReportable,
+  stopIfWallExpired,
+} from "./evidenceEligibilityHelpers.ts";
 import { settleChecks } from "./evidenceHooksHelpers/evidenceHooksHelpers.ts";
 import {
   findExhaustedBudget,
@@ -199,11 +211,175 @@ async function _reportSettledGuardStop(
   }
 }
 
+type SettlePlanningGuardOptions = {
+  controller: GuardController;
+  run: Run;
+  event: AgentSettledEvent;
+  ctx: ExtensionContext;
+  mode: ExtensionContext["mode"] | undefined;
+  planning: PlanningGuardRuntime;
+};
+
+/** Checks synchronous M3/M4 conditions for clean planning settlement. */
+function _isPlanningSettlementCleanSync(
+  options: Readonly<SettlePlanningGuardOptions>,
+): boolean {
+  const { controller, run, event, ctx, mode, planning } = options;
+  const stopReason = run.evidence.completion.lastAssistantStopReason;
+  const hasFailedStopReason =
+    stopReason === "aborted" ||
+    stopReason === "error" ||
+    stopReason === "length";
+  return (
+    event.aborted === false &&
+    !hasFailedStopReason &&
+    !controller.isDisposed &&
+    controller.options.session.isCurrent() &&
+    controller.options.session.isReady() &&
+    !controller.options.session.isBlocked() &&
+    controller.options.session.getFailure() === undefined &&
+    controller.activeRun === run &&
+    !run.isDisposed() &&
+    run.getStopReason() === undefined &&
+    !run.getEvidenceSignal().aborted &&
+    !isContextAborted(ctx) &&
+    !isContextAborted(run.getContext()) &&
+    !hasPendingContextMessages(ctx) &&
+    run.remainingMs() > 0 &&
+    mode === "rpc" &&
+    readContextMode(ctx) === "rpc" &&
+    planning.isReady() &&
+    planning.getWorkspace() !== undefined &&
+    planning.getRunPromptOrdinal(run) !== undefined
+  );
+}
+
+/** Verifies live `ctx.cwd` and workspace root still match pinned planning cwd. */
+async function _verifyPlanningSettlementCwd(
+  options: Readonly<{
+    controller: GuardController;
+    ctx: ExtensionContext;
+    expectedCwd: string;
+    planning: PlanningGuardRuntime;
+  }>,
+): Promise<boolean> {
+  const { controller, ctx, expectedCwd, planning } = options;
+  const workspace = planning.getWorkspace();
+  const rawCwd = readContextCwd(ctx);
+  if (
+    workspace === undefined ||
+    workspace.cwd !== expectedCwd ||
+    rawCwd.trim() === "" ||
+    rawCwd.includes("\0")
+  ) {
+    return false;
+  }
+  try {
+    const liveCanonicalCwd = await controller.resolveRealCwdFn(rawCwd);
+    if (liveCanonicalCwd !== expectedCwd) {
+      return false;
+    }
+    await assertWorkspaceCwdIntact(workspace);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Emits the single clean `settled` planning status if all gates pass. */
+function _emitPlanningSettledStatusIfClean(
+  options: Readonly<SettlePlanningGuardOptions> & {
+    expectedWorkspaceCwd: string;
+  },
+): void {
+  const { run, ctx, planning, expectedWorkspaceCwd } = options;
+  const liveWorkspace = planning.getWorkspace();
+  if (
+    liveWorkspace === undefined ||
+    liveWorkspace.cwd !== expectedWorkspaceCwd ||
+    !_isPlanningSettlementCleanSync(options)
+  ) {
+    return;
+  }
+  const promptOrdinal = planning.claimSettlementEmission(run);
+  if (promptOrdinal === undefined) {
+    return;
+  }
+  try {
+    ctx.ui.setStatus(
+      MAGPIE_PLAN_STATUS_KEY,
+      formatPlanningStatusText({
+        version: 1,
+        phase: "settled",
+        runId: planning.runId,
+        correlation: planning.correlation,
+        cwd: liveWorkspace.cwd,
+        promptOrdinal,
+      }),
+    );
+  } catch {
+    // Ignore status errors on invalidated RPC contexts during teardown.
+  }
+}
+
+/** Settles a planning guard-only run and emits at most one clean status. */
+async function _settlePlanningGuardRun(
+  options: Readonly<SettlePlanningGuardOptions>,
+): Promise<void> {
+  const { controller, run, event, ctx, mode, planning } = options;
+  if (event.aborted !== false) {
+    run.abortEvidence();
+  }
+  await run.waitForInFlight();
+  const workspace = planning.getWorkspace();
+  const isCwdValid =
+    workspace !== undefined && _isPlanningSettlementCleanSync(options)
+      ? await _verifyPlanningSettlementCwd({
+          controller,
+          ctx,
+          expectedCwd: workspace.cwd,
+          planning,
+        })
+      : false;
+  stopIfWallExpired({
+    controller,
+    run,
+    eventAborted: event.aborted !== false,
+    ctx,
+  });
+  run.clearTimer();
+  const snapshot = run.freeze();
+  if (snapshot.stopReason !== undefined) {
+    if (isRunReportable({ controller, run })) {
+      await _reportSettledGuardStop({ controller, run, ctx, mode });
+    }
+    return;
+  }
+  if (isCwdValid && workspace !== undefined) {
+    _emitPlanningSettledStatusIfClean({
+      ...options,
+      expectedWorkspaceCwd: workspace.cwd,
+    });
+  }
+}
+
 /** Settles a run when evidence checks are not bound. */
 async function _settleGuardOnlyRun(
-  options: Readonly<SettledRunContextOptions>,
+  options: Readonly<SettleWithEvidenceGateOptions>,
 ): Promise<void> {
-  const { controller, run, ctx, mode } = options;
+  const { controller, run, event, ctx, mode } = options;
+  const planning = controller.toolContext.planning;
+  if (planning !== undefined) {
+    await _settlePlanningGuardRun({
+      controller,
+      run,
+      event,
+      ctx,
+      mode,
+      planning,
+    });
+    return;
+  }
   run.clearTimer();
   await run.waitForInFlight();
   const snapshot = run.freeze();
@@ -262,7 +438,7 @@ export async function onAgentSettledHook(
   const mode = run.getMode();
   try {
     if (controller.options.readChecks === undefined) {
-      await _settleGuardOnlyRun({ controller, run, ctx, mode });
+      await _settleGuardOnlyRun({ controller, run, event, ctx, mode });
       return;
     }
     await _settleWithEvidenceGate({ controller, run, event, ctx, mode });
