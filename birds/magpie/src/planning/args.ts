@@ -4,7 +4,6 @@ import {
   parseChecks,
   type Selection,
 } from "../guards/evidence/declarations/declarationsHelpers.ts";
-import { escapeForDisplay } from "../guards/safety/safetyConfirmHelpers.ts";
 import {
   MAX_PROSE_BYTES,
   PLANNING_DEPTH_SCHEMA,
@@ -95,7 +94,10 @@ type CollectedTokens = {
 };
 
 /** Creates a typed CLI argument error result. */
-function _errorResult(message: string, fix = _HELP_FIX): PlanningErrorResult {
+function _createErrorResult(
+  message: string,
+  fix = _HELP_FIX,
+): PlanningErrorResult {
   return { kind: "error", message, fix };
 }
 
@@ -159,13 +161,17 @@ Examples:
 /** Validates goal text against M6 nonblank well-formed 2 KiB prose bounds. */
 function _validateGoalText(goal: string): PlanningErrorResult | undefined {
   if (!isWellFormedUtf16(goal)) {
-    return _errorResult("Planning goal must be well-formed Unicode text.");
+    return _createErrorResult(
+      "Planning goal must be well-formed Unicode text.",
+    );
   }
   if (goal.trim().length === 0) {
-    return _errorResult("Planning goal must not be blank.");
+    return _createErrorResult("Planning goal must not be blank.");
   }
   if (Buffer.byteLength(goal, "utf8") > MAX_PROSE_BYTES) {
-    return _errorResult("Planning goal exceeds the 2,048 UTF-8 byte limit.");
+    return _createErrorResult(
+      "Planning goal exceeds the 2,048 UTF-8 byte limit.",
+    );
   }
   return undefined;
 }
@@ -179,14 +185,14 @@ function _validateRawAnswersSyntax(
     parsed = parseStrictJsonObject({ text: rawAnswers, label: "answers map" });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
-    return _errorResult(
+    return _createErrorResult(
       message,
       'Pass a JSON object mapping pending IDs to choices, e.g. --answers \'{"Q1":"B"}\'.',
     );
   }
   const entries = Object.entries(parsed);
   if (entries.length === 0) {
-    return _errorResult(
+    return _createErrorResult(
       "Answers map must include at least one pending question.",
       'Pass a nonempty map such as --answers \'{"Q1":"B"}\' or use --assume-defaults.',
     );
@@ -195,7 +201,7 @@ function _validateRawAnswersSyntax(
     return typeof value !== "string" || !isWellFormedUtf16(value);
   });
   if (hasInvalidValue) {
-    return _errorResult(
+    return _createErrorResult(
       "Answers must be a flat JSON object of well-formed string choices.",
       'Pass string choices such as --answers \'{"Q1":"B","Q2":"dismiss"}\'.',
     );
@@ -234,7 +240,7 @@ function _collectParsedTokens(
       return;
     }
     if (collected.seenOptions.has(token.name)) {
-      duplicateError = _errorResult(
+      duplicateError = _createErrorResult(
         `Duplicate option --${token.name} is not allowed.`,
       );
       return;
@@ -262,7 +268,7 @@ function _tokenizePlanningArgs(
     return _collectParsedTokens(parsed.tokens);
   } catch (error: unknown) {
     const rawMessage = error instanceof Error ? error.message : String(error);
-    return _errorResult(escapeForDisplay(rawMessage));
+    return _createErrorResult(rawMessage);
   }
 }
 
@@ -274,7 +280,7 @@ function _resolveResumeAction(
     return collected.seenOptions.has(name);
   });
   if (activeActions.length > 1) {
-    return _errorResult(
+    return _createErrorResult(
       "Use at most one resume action: --answers, --assume-defaults, --status, --approve, or --decline.",
     );
   }
@@ -298,7 +304,7 @@ function _resolveResumeAction(
   }
   const rawDigest = collected.stringValues.get("approve") ?? "";
   if (!SHA256_HEX_SCHEMA.safeParse(rawDigest).success) {
-    return _errorResult(
+    return _createErrorResult(
       "Approval requires an exact 64-character lowercase SHA-256 draft digest.",
       "Inspect the pending draft SHA-256 and pass --resume <id> --approve <64-hex>.",
     );
@@ -306,21 +312,21 @@ function _resolveResumeAction(
   return { kind: "approve", digest: rawDigest };
 }
 
-/** Validates and builds a `PlanningResumeRequest` from collected tokens. */
-function _buildResumeRequest(
+/** Validates and creates a `PlanningResumeRequest` from collected tokens. */
+function _createResumeRequest(
   collected: Readonly<CollectedTokens>,
 ): PlanningResumeRequest | PlanningErrorResult {
   const conflictingNewOption = _NEW_ONLY_OPTION_NAMES.find((name) => {
     return collected.seenOptions.has(name);
   });
   if (conflictingNewOption !== undefined || collected.sawTerminator) {
-    return _errorResult(
+    return _createErrorResult(
       "--resume cannot be combined with new-run goal, depth, check, or baseline options.",
     );
   }
   const runId = collected.stringValues.get("resume") ?? "";
   if (!PLAN_RUN_ID_PATTERN.test(runId)) {
-    return _errorResult(
+    return _createErrorResult(
       "Invalid --resume run ID: expected 32 lowercase hexadecimal characters.",
     );
   }
@@ -345,7 +351,7 @@ function _validateNewGoalAndDepth(
   const flagGoal = collected.stringValues.get("goal");
   const literalGoal = collected.postPositionals[0];
   if (flagGoal !== undefined && literalGoal !== undefined) {
-    return _errorResult(
+    return _createErrorResult(
       "Provide either --goal or one literal goal after --, not both.",
     );
   }
@@ -362,7 +368,7 @@ function _validateNewGoalAndDepth(
   }
   const parsedDepth = PLANNING_DEPTH_SCHEMA.safeParse(rawDepth);
   if (!parsedDepth.success) {
-    return _errorResult(
+    return _createErrorResult(
       "Invalid --depth value: expected standard or full.",
       "Pass --depth full or --depth standard.",
     );
@@ -378,14 +384,14 @@ function _validateNewChecksAndBaseline(
   | PlanningErrorResult {
   const selection = parseChecks(collected.stringValues.get("magpie-checks"));
   if (selection.kind === "invalid") {
-    return _errorResult(selection.reason, selection.fix);
+    return _createErrorResult(selection.reason, selection.fix);
   }
   const rawBaselineRun = collected.stringValues.get("baseline-run");
   if (rawBaselineRun === undefined) {
     return { selection, baselineRunId: undefined };
   }
   if (selection.kind !== "declared") {
-    return _errorResult(
+    return _createErrorResult(
       "--baseline-run requires matching --magpie-checks declarations.",
       'Pass --magpie-checks=\'[{"id":"dates","command":"pnpm test dates"}]\' alongside --baseline-run <id>.',
     );
@@ -397,18 +403,18 @@ function _validateNewChecksAndBaseline(
     });
     return { selection, baselineRunId };
   } catch {
-    return _errorResult(
+    return _createErrorResult(
       "Invalid --baseline-run ID: expected 16 to 64 lowercase hexadecimal characters.",
     );
   }
 }
 
-/** Validates and builds a `PlanningNewRequest` from collected tokens. */
-function _buildNewRequest(
+/** Validates and creates a `PlanningNewRequest` from collected tokens. */
+function _createNewRequest(
   collected: Readonly<CollectedTokens>,
 ): PlanningNewRequest | PlanningErrorResult {
   if (collected.seenOptions.has("approve")) {
-    return _errorResult(
+    return _createErrorResult(
       "Approval is not allowed during planning creation.",
       "Review the pending draft first, then pass --resume <id> --approve <64-hex>.",
     );
@@ -417,7 +423,9 @@ function _buildNewRequest(
     return collected.seenOptions.has(name);
   });
   if (orphanResumeOption !== undefined) {
-    return _errorResult(`--${orphanResumeOption} requires --resume <id>.`);
+    return _createErrorResult(
+      `--${orphanResumeOption} requires --resume <id>.`,
+    );
   }
   const goalAndDepth = _validateNewGoalAndDepth(collected);
   if ("kind" in goalAndDepth) {
@@ -444,23 +452,23 @@ function _validateStandaloneAndPositionals(
   if (collected.seenOptions.has("help")) {
     return collected.tokenCount === 1
       ? { kind: "help" }
-      : _errorResult("--help must be used alone after --magpie-plan.");
+      : _createErrorResult("--help must be used alone after --magpie-plan.");
   }
   if (collected.seenOptions.has("version")) {
     return collected.tokenCount === 1
       ? { kind: "version" }
-      : _errorResult("--version must be used alone after --magpie-plan.");
+      : _createErrorResult("--version must be used alone after --magpie-plan.");
   }
   if (collected.prePositionals.length > 0) {
-    return _errorResult(
+    return _createErrorResult(
       "Unexpected positional argument before --. Pass --goal <text> or -- <goal>.",
     );
   }
   if (collected.sawTerminator && collected.postPositionals.length === 0) {
-    return _errorResult("Expected one literal goal after --.");
+    return _createErrorResult("Expected one literal goal after --.");
   }
   if (collected.postPositionals.length > 1) {
-    return _errorResult("Expected at most one literal goal after --.");
+    return _createErrorResult("Expected at most one literal goal after --.");
   }
   return undefined;
 }
@@ -476,7 +484,7 @@ function _validateStandaloneAndPositionals(
 export function parsePlanningArgs(argv: readonly string[]): PlanningRequest {
   const first = argv[0];
   if (first !== undefined && first.startsWith(`${MAGPIE_PLAN_FLAG}=`)) {
-    return _errorResult("--magpie-plan does not accept an inline value.");
+    return _createErrorResult("--magpie-plan does not accept an inline value.");
   }
   const collected = _tokenizePlanningArgs(argv);
   if ("kind" in collected) {
@@ -487,6 +495,6 @@ export function parsePlanningArgs(argv: readonly string[]): PlanningRequest {
     return early;
   }
   return collected.seenOptions.has("resume")
-    ? _buildResumeRequest(collected)
-    : _buildNewRequest(collected);
+    ? _createResumeRequest(collected)
+    : _createNewRequest(collected);
 }

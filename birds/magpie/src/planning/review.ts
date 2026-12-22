@@ -54,20 +54,23 @@ export type ReviewAnswer = {
   source: ResolutionSource;
 };
 
+/** Historical M5 baseline record included in a review. */
+export type HistoricalReviewBaseline = {
+  status: "historical";
+  sourceId: string;
+  treeDigest: string;
+  startedAt: string;
+  endedAt: string;
+  rows: BaselineRow[];
+};
+
 /** Historical M5 baseline summary or explicit absence notice. */
 export type ReviewBaseline =
   | {
       status: "none";
       message: typeof NO_BASELINE_MESSAGE;
     }
-  | {
-      status: "historical";
-      sourceId: string;
-      treeDigest: string;
-      startedAt: string;
-      endedAt: string;
-      rows: BaselineRow[];
-    };
+  | HistoricalReviewBaseline;
 
 /** Observed workspace bounds, omission counts, and scan limitations. */
 export type ReviewScopeLimits = {
@@ -102,7 +105,7 @@ export type Review = {
   draftSha256?: string;
 };
 
-/** Structured single-JSON stdout payload emitted on successful planning runs. */
+/** Single-JSON stdout payload emitted on successful planning runs. */
 export type PlanningCliResult = {
   version: typeof PLANNING_RECORD_VERSION;
   runId: string;
@@ -114,8 +117,16 @@ export type PlanningCliResult = {
   review: Review;
 };
 
+/** Options for rendering one read-back `Review` to terminal stderr. */
+export type FormatReviewForTerminalOptions = {
+  review: Readonly<Review>;
+  runId: string;
+  state: PlanState;
+  nextCommand?: string;
+};
+
 /** Derives read-back assumptions from saved questions and resolutions. */
-function _buildAssumptionsFromProgress(
+function _createAssumptionsFromProgress(
   progress: Readonly<PlanProgressRecord>,
 ): PlanAssumption[] {
   const questionById = new Map<string, Question>();
@@ -149,8 +160,8 @@ function _buildAssumptionsFromProgress(
   });
 }
 
-/** Derives read-back `selectedApproach` for full-depth progress when answered. */
-function _buildSelectedApproachFromProgress(
+/** Derives read-back `selectedApproach` for full-depth progress when set. */
+function _createSelectedApproachFromProgress(
   progress: Readonly<PlanProgressRecord>,
 ): SelectedApproach | undefined {
   if (progress.inputs.depth !== "full") {
@@ -178,8 +189,8 @@ function _buildSelectedApproachFromProgress(
   };
 }
 
-/** Builds structured display citations directly from validated findings. */
-function _buildReviewFindings(findings: readonly Finding[]): ReviewFinding[] {
+/** Creates structured display citations directly from validated findings. */
+function _createReviewFindings(findings: readonly Finding[]): ReviewFinding[] {
   return findings.map((finding) => {
     return {
       observation: finding.observation,
@@ -191,8 +202,8 @@ function _buildReviewFindings(findings: readonly Finding[]): ReviewFinding[] {
   });
 }
 
-/** Joins saved resolutions with their full question and option descriptions. */
-function _buildReviewAnswers(
+/** Joins saved resolutions with their full question and option details. */
+function _createReviewAnswers(
   options: Readonly<{
     questions: readonly Question[];
     resolutions: readonly Resolution[];
@@ -225,7 +236,7 @@ function _buildReviewAnswers(
 }
 
 /** Projects optional historical M5 baseline data into a `ReviewBaseline`. */
-function _buildReviewBaseline(
+function _createReviewBaseline(
   baseline: Readonly<Baseline> | undefined,
 ): ReviewBaseline {
   if (baseline === undefined) {
@@ -248,7 +259,7 @@ function _buildReviewBaseline(
 }
 
 /** Clones validated draft spec, plan, targets, and coverage for `Review`. */
-function _buildDraftReviewFields(plan: Readonly<SavedPlan>): Partial<Review> {
+function _createDraftReviewFields(plan: Readonly<SavedPlan>): Partial<Review> {
   if (plan.draft === undefined) {
     return {};
   }
@@ -302,24 +313,24 @@ export function buildReview(plan: Readonly<SavedPlan>): Review {
       ? plan.draft.assumptions.map((entry) => {
           return { ...entry };
         })
-      : _buildAssumptionsFromProgress(plan.progress);
+      : _createAssumptionsFromProgress(plan.progress);
   const selectedApproach =
     plan.draft !== undefined
       ? plan.draft.selectedApproach !== undefined
         ? { ...plan.draft.selectedApproach }
         : undefined
-      : _buildSelectedApproachFromProgress(plan.progress);
+      : _createSelectedApproachFromProgress(plan.progress);
   return {
     goal: plan.draft !== undefined ? plan.draft.spec.goal : source.inputs.goal,
     depth: source.inputs.depth,
     assumptions,
-    findings: _buildReviewFindings(source.findings),
-    answers: _buildReviewAnswers({
+    findings: _createReviewFindings(source.findings),
+    answers: _createReviewAnswers({
       questions: source.questions,
       resolutions: source.resolutions,
     }),
     ...(selectedApproach !== undefined ? { selectedApproach } : {}),
-    baseline: _buildReviewBaseline(source.baseline),
+    baseline: _createReviewBaseline(source.baseline),
     checks: source.declarations.checks.map((check) => {
       return { id: check.id, command: check.command };
     }),
@@ -332,7 +343,7 @@ export function buildReview(plan: Readonly<SavedPlan>): Review {
       omissions: { ...source.tree.omissions },
       notes: [..._SCOPE_LIMIT_NOTES],
     },
-    ..._buildDraftReviewFields(plan),
+    ..._createDraftReviewFields(plan),
   };
 }
 
@@ -382,10 +393,10 @@ export function buildNextCommand(
 }
 
 /**
- * Builds the single version-1 stdout JSON payload for a verified `SavedPlan`,
+ * Creates the single version-1 stdout JSON payload for a verified `SavedPlan`,
  * including `receipt` strictly when `state === "approved"`.
  */
-export function buildPlanningResult(
+export function createPlanningResult(
   plan: Readonly<SavedPlan>,
 ): PlanningCliResult {
   const review = buildReview(plan);
@@ -497,7 +508,7 @@ function _formatDraftDetailLines(review: Readonly<Review>): string[] {
   ) {
     return [];
   }
-  const lines: string[] = ["Criteria:"];
+  const lines = ["Criteria:"];
   review.criteria.forEach((criterion) => {
     lines.push(`  - ${criterion.id}: ${escapeForDisplay(criterion.statement)}`);
   });
@@ -583,12 +594,7 @@ function _formatScopeAndFooterLines(
  * tasks, targets, declared checks, coverage, scope limits, and digest.
  */
 export function formatReviewForTerminal(
-  options: Readonly<{
-    review: Readonly<Review>;
-    runId: string;
-    state: PlanState;
-    nextCommand?: string;
-  }>,
+  options: Readonly<FormatReviewForTerminalOptions>,
 ): string {
   const { review, runId, state, nextCommand } = options;
   const lines = [

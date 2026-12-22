@@ -3,16 +3,16 @@ import { makeDeclarationDigestFromChecks } from "../guards/evidence/declarations
 import type { WorkspaceScope } from "../guards/safety/safety.types.ts";
 import { escapeForDisplay } from "../guards/safety/safetyConfirmHelpers.ts";
 import { resolveAnswers } from "./answers.ts";
-import { loadBaseline, type Baseline } from "./baseline.ts";
-import { verifyFindings } from "./citations.ts";
-import { openConversation, type Conversation } from "./conversation.ts";
-import { decidePlan, revalidatePlan } from "./decision.ts";
 import {
   buildPlanningHelp,
   parsePlanningArgs,
   type PlanningNewRequest,
   type PlanningResumeRequest,
 } from "./args.ts";
+import { loadBaseline, type Baseline } from "./baseline.ts";
+import { verifyFindings } from "./citations.ts";
+import { openConversation, type Conversation } from "./conversation.ts";
+import { decidePlan, revalidatePlan } from "./decision.ts";
 import {
   MAX_PROSE_BYTES,
   isWellFormedUtf16,
@@ -25,8 +25,8 @@ import {
 } from "./records.ts";
 import {
   buildNextCommand,
-  buildPlanningResult,
   buildReview,
+  createPlanningResult,
   formatFindingsForTerminal,
   formatQuestionsForTerminal,
   formatReviewForTerminal,
@@ -88,6 +88,118 @@ type NewPlanRunContext = {
   recordSavedRunId: (runId: string) => void;
 };
 
+type SavePromptedAnswerOptions = {
+  scope: WorkspaceScope;
+  plan: SavedPlan;
+  questionId: Question["id"];
+  picked: PromptMenuChoice;
+  signal: AbortSignal | undefined;
+};
+
+type RecordDecisionOptions = {
+  scope: WorkspaceScope;
+  plan: Readonly<SavedPlan>;
+  decision: "approved" | "declined";
+  digest: string;
+  source: "terminal" | "flag";
+  signal: AbortSignal | undefined;
+};
+
+type FinalizePendingDraftOptions = {
+  scope: WorkspaceScope;
+  plan: Readonly<SavedPlan>;
+  isInteractive: boolean;
+  signal: AbortSignal | undefined;
+};
+
+type DraftOnConversationOptions = {
+  scope: WorkspaceScope;
+  plan: Readonly<SavedPlan>;
+  conversation: Conversation;
+  signal: AbortSignal | undefined;
+};
+
+type DraftWithFreshConversationOptions = {
+  scope: WorkspaceScope;
+  plan: Readonly<SavedPlan>;
+  entry: string;
+  signal: AbortSignal | undefined;
+};
+
+type PinNewPlanWorkspaceOptions = {
+  request: Readonly<PlanningNewRequest>;
+  cwd: string;
+  home: string | undefined;
+  signal: AbortSignal | undefined;
+};
+
+type PinnedPlanWorkspace = {
+  scope: WorkspaceScope;
+  declarations: PlanDeclarations;
+  baseline: Baseline | undefined;
+  runId: string;
+  tree: TreeBinding;
+};
+
+type NewPlanHandlerOptions = {
+  request: Readonly<PlanningNewRequest>;
+  runOptions: Readonly<RunPlanningOptions>;
+  isInteractive: boolean;
+  recordSavedRunId: (runId: string) => void;
+};
+
+type RunFlagDecisionOptions = {
+  scope: WorkspaceScope;
+  plan: Readonly<SavedPlan>;
+  decision: "approved" | "declined";
+  digest: string | undefined;
+  signal: AbortSignal | undefined;
+};
+
+type ResumeDraftFinalizeOptions = {
+  scope: WorkspaceScope;
+  plan: Readonly<SavedPlan>;
+  runOptions: Readonly<RunPlanningOptions>;
+  isInteractive: boolean;
+};
+
+type RunResumeAnswersOptions = {
+  scope: WorkspaceScope;
+  plan: Readonly<SavedPlan>;
+  action: { kind: "answers"; rawAnswers: string } | { kind: "assume-defaults" };
+  runOptions: Readonly<RunPlanningOptions>;
+  isInteractive: boolean;
+};
+
+type ResolveUnansweredOptions = {
+  scope: WorkspaceScope;
+  plan: SavedPlan;
+  isInteractive: boolean;
+  signal: AbortSignal | undefined;
+};
+
+type RunResumeContinueOptions = {
+  scope: WorkspaceScope;
+  plan: SavedPlan;
+  runOptions: Readonly<RunPlanningOptions>;
+  isInteractive: boolean;
+};
+
+type DispatchResumeActionOptions = {
+  scope: WorkspaceScope;
+  plan: SavedPlan;
+  action: PlanningResumeRequest["action"];
+  runOptions: Readonly<RunPlanningOptions>;
+  isInteractive: boolean;
+};
+
+type RunResumePlanOptions = {
+  request: Readonly<PlanningResumeRequest>;
+  runOptions: Readonly<RunPlanningOptions>;
+  isInteractive: boolean;
+  recordSavedRunId: (runId: string) => void;
+};
+
 const _DEPTH_MENU_LABELS = [
   "full (default) - compare approaches, then up to 2 clarifications",
   "standard - up to 3 clarifications, skip approach comparison",
@@ -99,6 +211,9 @@ const _APPROVAL_MENU_LABELS = [
   "Decline",
 ] as const;
 
+const _NON_RESUMABLE_ERROR_PATTERN =
+  /Start a new planning run with --magpie-plan|drifted|already recorded|only --status|blocked after/i;
+
 /** Throws if `signal` has aborted before or between planning stages. */
 function _assertNotAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) {
@@ -106,9 +221,15 @@ function _assertNotAborted(signal: AbortSignal | undefined): void {
   }
 }
 
-/** Writes one single-line JSON result to stdout for a successful stage. */
-function _emitPlanningResult(plan: Readonly<SavedPlan>): void {
-  const payload = buildPlanningResult(plan);
+/** Writes one single-line JSON result to stdout unless aborted. */
+function _emitPlanningResult(
+  options: Readonly<{
+    plan: Readonly<SavedPlan>;
+    signal: AbortSignal | undefined;
+  }>,
+): void {
+  _assertNotAborted(options.signal);
+  const payload = createPlanningResult(options.plan);
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
@@ -168,8 +289,8 @@ function _buildExplorationPrompt(
   ].join("\n\n");
 }
 
-/** Builds controller-bound decision and assumption summaries for Stage 2. */
-function _buildStageTwoDecisionsData(progress: Readonly<PlanProgressRecord>): {
+/** Creates controller-bound decision and assumption summaries for Stage 2. */
+function _createStageTwoDecisionsData(progress: Readonly<PlanProgressRecord>): {
   decisions: Array<Record<string, unknown>>;
   assumptions: Array<Record<string, unknown>>;
   selectedApproach: Record<string, unknown> | undefined;
@@ -216,7 +337,7 @@ function _buildStageTwoDecisionsData(progress: Readonly<PlanProgressRecord>): {
 /** Builds the fixed Stage 2 joint spec and implementation plan prompt. */
 function _buildDraftPrompt(progress: Readonly<PlanProgressRecord>): string {
   const { decisions, assumptions, selectedApproach } =
-    _buildStageTwoDecisionsData(progress);
+    _createStageTwoDecisionsData(progress);
   const data = {
     goal: progress.inputs.goal,
     depth: progress.inputs.depth,
@@ -334,10 +455,14 @@ async function _resolveNewRunGoal(
         promptPromise,
         signal: options.signal,
         onAbortCleanup: () => {
+          if (process.stdin.isTTY === true) {
+            process.stdin.setRawMode?.(false);
+          }
           process.stdin.destroy();
         },
       })
     : await promptPromise;
+  _assertNotAborted(options.signal);
   if (
     !isWellFormedUtf16(goal) ||
     goal.trim().length === 0 ||
@@ -350,7 +475,7 @@ async function _resolveNewRunGoal(
   return goal;
 }
 
-/** Resolves missing depth (`full` first on terminal, default `full` off-TTY). */
+/** Resolves missing depth (`full` first on TTY, default `full` off-TTY). */
 async function _resolveNewRunDepth(
   options: Readonly<{
     given: PlanningDepth | undefined;
@@ -358,6 +483,7 @@ async function _resolveNewRunDepth(
     signal: AbortSignal | undefined;
   }>,
 ): Promise<PlanningDepth | undefined> {
+  _assertNotAborted(options.signal);
   if (options.given !== undefined) {
     return options.given;
   }
@@ -375,7 +501,7 @@ async function _resolveNewRunDepth(
   return choice === 0 ? "full" : "standard";
 }
 
-/** Orders options with `recommendedOptionId` first while retaining exact IDs. */
+/** Orders options with recommended first while retaining stable IDs. */
 function _orderQuestionOptions(question: Readonly<Question>): QuestionOption[] {
   return [
     ...question.options.filter((option) => {
@@ -387,7 +513,7 @@ function _orderQuestionOptions(question: Readonly<Question>): QuestionOption[] {
   ];
 }
 
-/** Prints escaped question context and asks one interactive choice on stderr. */
+/** Prints escaped question context and asks one choice on stderr. */
 async function _promptOneQuestion(
   options: Readonly<{
     question: Readonly<Question>;
@@ -429,6 +555,28 @@ async function _promptOneQuestion(
   return selectedIndex === undefined ? undefined : menuChoices[selectedIndex];
 }
 
+/** Persists one interactively chosen or dismissed answer immediately. */
+async function _savePromptedAnswer(
+  options: Readonly<SavePromptedAnswerOptions>,
+): Promise<SavedPlan> {
+  _assertNotAborted(options.signal);
+  const answerValue =
+    options.picked.kind === "dismiss" ? "dismiss" : options.picked.optionId;
+  const nextResolutions = resolveAnswers({
+    questions: options.plan.progress.questions,
+    resolutions: options.plan.progress.resolutions,
+    answers: JSON.stringify({ [options.questionId]: answerValue }),
+  });
+  return saveProgress({
+    scope: options.scope,
+    expected: options.plan,
+    progress: {
+      ...options.plan.progress,
+      resolutions: nextResolutions,
+    },
+  });
+}
+
 /** Prompts remaining questions sequentially, saving each choice immediately. */
 async function _promptRemainingQuestions(
   options: Readonly<{
@@ -444,6 +592,7 @@ async function _promptRemainingQuestions(
       if (state.cancelled) {
         return state;
       }
+      _assertNotAborted(options.signal);
       const picked = await _promptOneQuestion({
         question,
         signal: options.signal,
@@ -451,20 +600,12 @@ async function _promptRemainingQuestions(
       if (picked === undefined) {
         return { cancelled: true, plan: state.plan };
       }
-      const answerValue =
-        picked.kind === "dismiss" ? "dismiss" : picked.optionId;
-      const nextResolutions = resolveAnswers({
-        questions: state.plan.progress.questions,
-        resolutions: state.plan.progress.resolutions,
-        answers: JSON.stringify({ [question.id]: answerValue }),
-      });
-      const saved = await saveProgress({
+      const saved = await _savePromptedAnswer({
         scope: options.scope,
-        expected: state.plan,
-        progress: {
-          ...state.plan.progress,
-          resolutions: nextResolutions,
-        },
+        plan: state.plan,
+        questionId: question.id,
+        picked,
+        signal: options.signal,
       });
       return { cancelled: false, plan: saved };
     },
@@ -498,15 +639,9 @@ function _renderReadBackReview(plan: Readonly<SavedPlan>): void {
 
 /** Records an approved or declined decision, prints status, emits JSON. */
 async function _recordAndEmitDecision(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: Readonly<SavedPlan>;
-    decision: "approved" | "declined";
-    digest: string;
-    source: "terminal" | "flag";
-    signal: AbortSignal | undefined;
-  }>,
+  options: Readonly<RecordDecisionOptions>,
 ): Promise<number> {
+  _assertNotAborted(options.signal);
   const decided = await decidePlan({
     scope: options.scope,
     expected: options.plan,
@@ -515,6 +650,7 @@ async function _recordAndEmitDecision(
     source: options.source,
     signal: options.signal,
   });
+  _assertNotAborted(options.signal);
   if (options.decision === "approved") {
     Output.success(
       `Approved spec and plan for run ${decided.runId}. Receipt saved; no build started.`,
@@ -522,23 +658,19 @@ async function _recordAndEmitDecision(
   } else {
     Output.warning(`Declined spec and plan for run ${decided.runId}.`);
   }
-  _emitPlanningResult(decided);
+  _emitPlanningResult({ plan: decided, signal: options.signal });
   return 0;
 }
 
 /** Runs the single approval gate on terminals or stops pending off-terminal. */
 async function _finalizePendingDraft(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: Readonly<SavedPlan>;
-    isInteractive: boolean;
-    signal: AbortSignal | undefined;
-  }>,
+  options: Readonly<FinalizePendingDraftOptions>,
 ): Promise<number> {
   const { scope, plan, isInteractive, signal } = options;
+  _assertNotAborted(signal);
   _renderReadBackReview(plan);
   if (!isInteractive) {
-    _emitPlanningResult(plan);
+    _emitPlanningResult({ plan, signal });
     return 0;
   }
   const choice = await _selectOptionWithAbort({
@@ -555,8 +687,9 @@ async function _finalizePendingDraft(
     return 1;
   }
   if (choice === 0) {
+    _assertNotAborted(signal);
     Output.warning(`Draft left pending for run ${plan.runId}.`);
-    _emitPlanningResult(plan);
+    _emitPlanningResult({ plan, signal });
     return 0;
   }
   if (plan.draftSha256 === undefined) {
@@ -574,37 +707,34 @@ async function _finalizePendingDraft(
 
 /** Drafts Stage 2 on an active conversation, closes child, and publishes. */
 async function _draftAndPublishOnConversation(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: Readonly<SavedPlan>;
-    conversation: Conversation;
-  }>,
+  options: Readonly<DraftOnConversationOptions>,
 ): Promise<SavedPlan> {
+  _assertNotAborted(options.signal);
   Output.progress("Drafting spec and implementation plan...");
   const draftReply = await options.conversation.prompt(
     _buildDraftPrompt(options.plan.progress),
   );
+  _assertNotAborted(options.signal);
   const draft = parseDraft({
     text: draftReply.text,
     checkIds: _extractSafeCheckIds(options.plan.progress.declarations),
   });
   await options.conversation.close();
-  return publishDraft({
+  _assertNotAborted(options.signal);
+  const drafted = await publishDraft({
     scope: options.scope,
     expected: options.plan,
     draft,
   });
+  _assertNotAborted(options.signal);
+  return drafted;
 }
 
 /** Opens a fresh guarded child exclusively for Stage 2 drafting on resume. */
 async function _draftWithFreshConversation(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: Readonly<SavedPlan>;
-    entry: string;
-    signal: AbortSignal | undefined;
-  }>,
+  options: Readonly<DraftWithFreshConversationOptions>,
 ): Promise<SavedPlan> {
+  _assertNotAborted(options.signal);
   Output.progress("Opening read-only planning session for drafting...");
   const conversation = await openConversation({
     entry: options.entry,
@@ -617,6 +747,7 @@ async function _draftWithFreshConversation(
       scope: options.scope,
       plan: options.plan,
       conversation,
+      signal: options.signal,
     });
   } finally {
     await conversation.close().catch(() => {
@@ -625,11 +756,12 @@ async function _draftWithFreshConversation(
   }
 }
 
-/** Runs Stage 1 exploration, verifies citations, and builds initial state. */
+/** Runs Stage 1 exploration, verifies citations, and creates initial state. */
 async function _exploreInConversation(
   context: Readonly<NewPlanRunContext>,
   conversation: Conversation,
 ): Promise<PlanProgressInput> {
+  _assertNotAborted(context.signal);
   Output.progress("Exploring workspace in read-only planning session...");
   const exploreReply = await conversation.prompt(
     _buildExplorationPrompt({
@@ -640,6 +772,7 @@ async function _exploreInConversation(
       baseline: context.baseline,
     }),
   );
+  _assertNotAborted(context.signal);
   const exploration = parseExploration({
     text: exploreReply.text,
     depth: context.depth,
@@ -649,6 +782,7 @@ async function _exploreInConversation(
     findings: exploration.findings,
     reads: exploreReply.reads,
   });
+  _assertNotAborted(context.signal);
   return {
     runId: context.runId,
     inputs: { goal: context.goal, depth: context.depth },
@@ -681,7 +815,7 @@ async function _collectInteractiveAnswers(
   return outcome.plan;
 }
 
-/** Saves initial progress, closes conversation, renders, and emits pause. */
+/** Closes conversation, saves progress, renders review, and emits pause. */
 async function _pauseAfterExploration(
   options: Readonly<{
     context: Readonly<NewPlanRunContext>;
@@ -689,14 +823,17 @@ async function _pauseAfterExploration(
     conversation: Conversation;
   }>,
 ): Promise<number> {
-  await options.conversation.close();
+  const { context, initialProgress, conversation } = options;
+  await conversation.close();
+  _assertNotAborted(context.signal);
   const saved = await saveProgress({
-    scope: options.context.scope,
-    progress: options.initialProgress,
+    scope: context.scope,
+    progress: initialProgress,
   });
-  options.context.recordSavedRunId(saved.runId);
+  context.recordSavedRunId(saved.runId);
+  _assertNotAborted(context.signal);
   _renderReadBackReview(saved);
-  _emitPlanningResult(saved);
+  _emitPlanningResult({ plan: saved, signal: context.signal });
   return 0;
 }
 
@@ -709,11 +846,13 @@ async function _executeNewConversation(
   if (initialProgress.questions.length > 0 && !context.isInteractive) {
     return _pauseAfterExploration({ context, initialProgress, conversation });
   }
+  _assertNotAborted(context.signal);
   let currentPlan = await saveProgress({
     scope: context.scope,
     progress: initialProgress,
   });
   context.recordSavedRunId(currentPlan.runId);
+  _assertNotAborted(context.signal);
   process.stderr.write(
     formatFindingsForTerminal(buildReview(currentPlan).findings),
   );
@@ -732,6 +871,7 @@ async function _executeNewConversation(
     scope: context.scope,
     plan: currentPlan,
     conversation,
+    signal: context.signal,
   });
   return _finalizePendingDraft({
     scope: context.scope,
@@ -771,7 +911,7 @@ async function _resolveNewRunInputs(
 }
 
 /** Converts parsed check selection into pinned `PlanDeclarations`. */
-function _buildPlanDeclarations(
+function _createPlanDeclarations(
   selection: PlanningNewRequest["selection"],
 ): PlanDeclarations {
   return selection.kind === "declared"
@@ -784,24 +924,16 @@ function _buildPlanDeclarations(
 
 /** Pins workspace scope, declarations, optional baseline, and initial tree. */
 async function _pinNewPlanWorkspace(
-  options: Readonly<{
-    request: Readonly<PlanningNewRequest>;
-    cwd: string;
-    home: string | undefined;
-  }>,
-): Promise<{
-  scope: WorkspaceScope;
-  declarations: PlanDeclarations;
-  baseline: Baseline | undefined;
-  runId: string;
-  tree: TreeBinding;
-}> {
+  options: Readonly<PinNewPlanWorkspaceOptions>,
+): Promise<PinnedPlanWorkspace> {
+  _assertNotAborted(options.signal);
   const scope = await createPlanningScope({
     cwd: options.cwd,
     home: options.home,
     create: true,
   });
-  const declarations = _buildPlanDeclarations(options.request.selection);
+  _assertNotAborted(options.signal);
+  const declarations = _createPlanDeclarations(options.request.selection);
   const baseline =
     options.request.baselineRunId === undefined
       ? undefined
@@ -810,6 +942,7 @@ async function _pinNewPlanWorkspace(
           selection: options.request.selection,
           sourceId: options.request.baselineRunId,
         });
+  _assertNotAborted(options.signal);
   const runId = allocatePlanRunId();
   Output.progress("Scanning eligible workspace files...");
   const tree = await scanPlanTree({
@@ -817,17 +950,13 @@ async function _pinNewPlanWorkspace(
     runId,
     declarationDigest: declarations.declarationDigest,
   });
+  _assertNotAborted(options.signal);
   return { scope, declarations, baseline, runId, tree };
 }
 
 /** Validates goal, depth, scope, declarations, optional baseline, and tree. */
 async function _prepareNewPlanContext(
-  options: Readonly<{
-    request: Readonly<PlanningNewRequest>;
-    runOptions: Readonly<RunPlanningOptions>;
-    isInteractive: boolean;
-    recordSavedRunId: (runId: string) => void;
-  }>,
+  options: Readonly<NewPlanHandlerOptions>,
 ): Promise<NewPlanRunContext | undefined> {
   const { request, runOptions, isInteractive, recordSavedRunId } = options;
   const inputs = await _resolveNewRunInputs({
@@ -842,6 +971,7 @@ async function _prepareNewPlanContext(
     request,
     cwd: runOptions.cwd,
     home: runOptions.home,
+    signal: runOptions.signal,
   });
   return {
     ...inputs,
@@ -867,17 +997,13 @@ async function _loadOptionalBaseline(
 
 /** Handles a new planning run (`--magpie-plan` without `--resume`). */
 async function _runNewPlan(
-  options: Readonly<{
-    request: Readonly<PlanningNewRequest>;
-    runOptions: Readonly<RunPlanningOptions>;
-    isInteractive: boolean;
-    recordSavedRunId: (runId: string) => void;
-  }>,
+  options: Readonly<NewPlanHandlerOptions>,
 ): Promise<number> {
   const context = await _prepareNewPlanContext(options);
   if (context === undefined) {
     return 1;
   }
+  _assertNotAborted(context.signal);
   Output.progress("Opening read-only planning session...");
   const conversation = await openConversation({
     entry: context.entry,
@@ -905,13 +1031,7 @@ function _assertNotDecided(plan: Readonly<SavedPlan>): void {
 
 /** Handles offline `--approve <sha256>` or `--decline` resume actions. */
 async function _runFlagDecision(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: Readonly<SavedPlan>;
-    decision: "approved" | "declined";
-    digest: string | undefined;
-    signal: AbortSignal | undefined;
-  }>,
+  options: Readonly<RunFlagDecisionOptions>,
 ): Promise<number> {
   const { scope, plan, decision, digest, signal } = options;
   _assertNotDecided(plan);
@@ -932,12 +1052,7 @@ async function _runFlagDecision(
 
 /** Drafts via a fresh guarded child on resume and runs the review gate. */
 async function _draftAndFinalizeOnResume(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: Readonly<SavedPlan>;
-    runOptions: Readonly<RunPlanningOptions>;
-    isInteractive: boolean;
-  }>,
+  options: Readonly<ResumeDraftFinalizeOptions>,
 ): Promise<number> {
   const drafted = await _draftWithFreshConversation({
     scope: options.scope,
@@ -955,15 +1070,7 @@ async function _draftAndFinalizeOnResume(
 
 /** Handles `--answers` or `--assume-defaults` resume actions. */
 async function _runResumeAnswers(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: Readonly<SavedPlan>;
-    action:
-      | { kind: "answers"; rawAnswers: string }
-      | { kind: "assume-defaults" };
-    runOptions: Readonly<RunPlanningOptions>;
-    isInteractive: boolean;
-  }>,
+  options: Readonly<RunResumeAnswersOptions>,
 ): Promise<number> {
   const { scope, plan, action, runOptions, isInteractive } = options;
   _assertNotDecided(plan);
@@ -973,6 +1080,7 @@ async function _runResumeAnswers(
     );
   }
   await revalidatePlan({ scope, plan });
+  _assertNotAborted(runOptions.signal);
   const nextResolutions = resolveAnswers({
     questions: plan.progress.questions,
     resolutions: plan.progress.resolutions,
@@ -985,9 +1093,10 @@ async function _runResumeAnswers(
     expected: plan,
     progress: { ...plan.progress, resolutions: nextResolutions },
   });
+  _assertNotAborted(runOptions.signal);
   if (updated.progress.resolutions.length < updated.progress.questions.length) {
     _renderReadBackReview(updated);
-    _emitPlanningResult(updated);
+    _emitPlanningResult({ plan: updated, signal: runOptions.signal });
     return 0;
   }
   return _draftAndFinalizeOnResume({
@@ -1000,12 +1109,7 @@ async function _runResumeAnswers(
 
 /** Collects remaining interactive questions on bare `--resume <id>`. */
 async function _resolveUnansweredOnResume(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: SavedPlan;
-    isInteractive: boolean;
-    signal: AbortSignal | undefined;
-  }>,
+  options: Readonly<ResolveUnansweredOptions>,
 ): Promise<SavedPlan | undefined> {
   const { scope, plan, isInteractive, signal } = options;
   if (plan.progress.resolutions.length === plan.progress.questions.length) {
@@ -1016,22 +1120,19 @@ async function _resolveUnansweredOnResume(
       `Questions remain for run ${plan.runId}. Pass --answers, --assume-defaults, or --status.`,
     );
   }
+  _assertNotAborted(signal);
   _renderReadBackReview(plan);
   return _collectInteractiveAnswers({ scope, plan, signal });
 }
 
 /** Handles bare `--resume <id>` (interactive continuation or draft retry). */
 async function _runResumeContinue(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: SavedPlan;
-    runOptions: Readonly<RunPlanningOptions>;
-    isInteractive: boolean;
-  }>,
+  options: Readonly<RunResumeContinueOptions>,
 ): Promise<number> {
   const { scope, plan, runOptions, isInteractive } = options;
   _assertNotDecided(plan);
   await revalidatePlan({ scope, plan });
+  _assertNotAborted(runOptions.signal);
   if (plan.state === "pending") {
     if (!isInteractive) {
       throw new Error(
@@ -1064,18 +1165,13 @@ async function _runResumeContinue(
 
 /** Dispatches a validated `--resume <id>` action on a loaded `SavedPlan`. */
 async function _dispatchResumeAction(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    plan: SavedPlan;
-    action: PlanningResumeRequest["action"];
-    runOptions: Readonly<RunPlanningOptions>;
-    isInteractive: boolean;
-  }>,
+  options: Readonly<DispatchResumeActionOptions>,
 ): Promise<number> {
   const { scope, plan, action, runOptions, isInteractive } = options;
+  _assertNotAborted(runOptions.signal);
   if (action.kind === "status") {
     _renderReadBackReview(plan);
-    _emitPlanningResult(plan);
+    _emitPlanningResult({ plan, signal: runOptions.signal });
     return 0;
   }
   if (action.kind === "approve" || action.kind === "decline") {
@@ -1101,20 +1197,18 @@ async function _dispatchResumeAction(
 
 /** Handles all `--resume <id>` planning invocations. */
 async function _runResumePlan(
-  options: Readonly<{
-    request: Readonly<PlanningResumeRequest>;
-    runOptions: Readonly<RunPlanningOptions>;
-    isInteractive: boolean;
-    recordSavedRunId: (runId: string) => void;
-  }>,
+  options: Readonly<RunResumePlanOptions>,
 ): Promise<number> {
   const { request, runOptions, isInteractive, recordSavedRunId } = options;
+  _assertNotAborted(runOptions.signal);
   const scope = await createPlanningScope({
     cwd: runOptions.cwd,
     home: runOptions.home,
     create: false,
   });
+  _assertNotAborted(runOptions.signal);
   const plan = await readPlan({ scope, id: request.runId });
+  _assertNotAborted(runOptions.signal);
   if (plan.state === "questions" || plan.state === "pending") {
     recordSavedRunId(plan.runId);
   }
@@ -1132,11 +1226,14 @@ function _buildFailureFix(
   options: Readonly<{ message: string; resumableRunId: string | undefined }>,
 ): string {
   const { message, resumableRunId } = options;
-  if (
-    resumableRunId !== undefined &&
-    !/drifted|already recorded|only --status|blocked after/i.test(message)
-  ) {
-    return `Resume saved progress with: magpie --magpie-plan --resume ${resumableRunId}`;
+  if (resumableRunId !== undefined) {
+    if (message.includes("Supplied draft digest does not match")) {
+      return `Inspect the pending draft SHA-256 with: magpie --magpie-plan --resume ${resumableRunId} --status`;
+    }
+    if (!_NON_RESUMABLE_ERROR_PATTERN.test(message)) {
+      return `Resume saved progress with: magpie --magpie-plan --resume ${resumableRunId}`;
+    }
+    return "Start a new planning run with `magpie --magpie-plan`.";
   }
   if (message.includes("--magpie-plan") || message.includes("--goal")) {
     return "Resolve the issue above and retry with `magpie --magpie-plan`.";
@@ -1198,6 +1295,14 @@ async function _executeParsedRequest(
 export async function runPlanning(
   options: Readonly<RunPlanningOptions>,
 ): Promise<number> {
+  if (options.signal?.aborted) {
+    Output.error({
+      command: "magpie --magpie-plan",
+      message: "Planning run was interrupted.",
+      fix: "Start a new planning run with `magpie --magpie-plan`.",
+    });
+    return 1;
+  }
   const request = parsePlanningArgs(options.argv);
   if (request.kind === "error") {
     Output.error({
