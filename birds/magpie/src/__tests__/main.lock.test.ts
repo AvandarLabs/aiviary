@@ -1163,7 +1163,9 @@ describe("magpieModelLock planning RPC pinning", () => {
 
     try {
       // 1. Standard load order (magpieModelLock then readDirRedirect):
-      //    readDirRedirect skips registering tool_result in planning mode.
+      //    readDirRedirect gets its own extension-scoped pi whose getFlag
+      //    always returns undefined for magpie-plan-rpc; the real runtime
+      //    owner pin alone must suppress tool_result registration.
       await _withLockEnvironment(
         {
           argv: ["node", "pi", ..._PLAN_SUFFIX],
@@ -1171,14 +1173,14 @@ describe("magpieModelLock planning RPC pinning", () => {
           packageDir: fixture.packageDir,
         },
         async () => {
-          const mock = _createPlanningLockMockPi({
+          const lockMock = _createPlanningLockMockPi({
             [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN,
           });
-          magpieModelLock(mock.pi);
-          const countAfterLock = mock.getHandlerCount("tool_result");
-          readDirRedirect(mock.pi);
-          expect(mock.getHandlerCount("tool_result")).toBe(countAfterLock);
-          await mock.handlers.get("session_shutdown")?.(
+          const redirectMock = _createPlanningLockMockPi({});
+          magpieModelLock(lockMock.pi);
+          readDirRedirect(redirectMock.pi);
+          expect(redirectMock.getHandlerCount("tool_result")).toBe(0);
+          await lockMock.handlers.get("session_shutdown")?.(
             { type: "session_shutdown", reason: "quit" },
             _createPlanningLockContext({
               cwd: fixture.cwd,
@@ -1189,9 +1191,11 @@ describe("magpieModelLock planning RPC pinning", () => {
       );
 
       // 2. Reverse load order (readDirRedirect loaded before magpieModelLock):
-      //    swapping an admitted file to a directory causes pinnedReadTool to
-      //    throw and readDirRedirect returns undefined BEFORE reading input or
-      //    touching the filesystem.
+      //    readDirRedirect's extension-scoped getFlag ALWAYS returns undefined
+      //    for magpie-plan-rpc. Swapping an admitted file to a directory
+      //    causes pinnedReadTool to throw, and the real runtime owner pin
+      //    alone makes readDirRedirect return undefined BEFORE reading
+      //    event.input or touching the filesystem.
       await _withLockEnvironment(
         {
           argv: ["node", "pi", ..._PLAN_SUFFIX],
@@ -1199,15 +1203,14 @@ describe("magpieModelLock planning RPC pinning", () => {
           packageDir: fixture.packageDir,
         },
         async () => {
-          const redirectFlags: Record<string, unknown> = {};
-          const redirectMock = _createPlanningLockMockPi(redirectFlags);
+          const redirectMock = _createPlanningLockMockPi({});
           const lockMock = _createPlanningLockMockPi({
             [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN,
           });
           readDirRedirect(redirectMock.pi);
           expect(redirectMock.getHandlerCount("tool_result")).toBe(1);
           magpieModelLock(lockMock.pi);
-          redirectFlags[MAGPIE_PLAN_RPC_FLAG] = _PLAN_TOKEN;
+          expect(redirectMock.pi.getFlag(MAGPIE_PLAN_RPC_FLAG)).toBeUndefined();
           const ctxHandle = _createPlanningLockContext({
             cwd: fixture.cwd,
             sessionDir: fixture.sessionDir,
@@ -1320,7 +1323,8 @@ describe("magpieModelLock planning RPC pinning", () => {
         },
       );
 
-      // 3. Failed planning launch also keeps readDirRedirect inert.
+      // 3. Failed planning launch also keeps readDirRedirect inert via owner
+      //    pin alone (extension-scoped getFlag returns undefined).
       await _withLockEnvironment(
         {
           argv: ["node", "pi", "--mode", "rpc", "--magpie-plan-rpc", "bad"],
@@ -1328,14 +1332,14 @@ describe("magpieModelLock planning RPC pinning", () => {
           packageDir: fixture.packageDir,
         },
         async () => {
-          const mock = _createPlanningLockMockPi({
+          const lockMock = _createPlanningLockMockPi({
             [MAGPIE_PLAN_RPC_FLAG]: "bad",
           });
-          magpieModelLock(mock.pi);
-          const countAfterLock = mock.getHandlerCount("tool_result");
-          readDirRedirect(mock.pi);
-          expect(mock.getHandlerCount("tool_result")).toBe(countAfterLock);
-          await mock.handlers.get("session_shutdown")?.(
+          const redirectMock = _createPlanningLockMockPi({});
+          magpieModelLock(lockMock.pi);
+          readDirRedirect(redirectMock.pi);
+          expect(redirectMock.getHandlerCount("tool_result")).toBe(0);
+          await lockMock.handlers.get("session_shutdown")?.(
             { type: "session_shutdown", reason: "quit" },
             _createPlanningLockContext({
               cwd: fixture.cwd,
@@ -1354,17 +1358,17 @@ describe("magpieModelLock planning RPC pinning", () => {
           packageDir: fixture.packageDir,
         },
         async () => {
-          const mock = _createPlanningLockMockPi();
-          magpieModelLock(mock.pi);
-          const countAfterLock = mock.getHandlerCount("tool_result");
-          readDirRedirect(mock.pi);
-          expect(mock.getHandlerCount("tool_result")).toBe(countAfterLock + 1);
+          const lockMock = _createPlanningLockMockPi();
+          const redirectMock = _createPlanningLockMockPi({});
+          magpieModelLock(lockMock.pi);
+          readDirRedirect(redirectMock.pi);
+          expect(redirectMock.getHandlerCount("tool_result")).toBe(1);
           const ctxHandle = _createPlanningLockContext({
             cwd: fixture.cwd,
             sessionDir: fixture.sessionDir,
             mode: "json",
           });
-          const redirected = (await mock.handlers.get("tool_result")?.(
+          const redirected = (await redirectMock.handlers.get("tool_result")?.(
             {
               type: "tool_result",
               toolCallId: "ordinary-dir-read",
@@ -1385,7 +1389,7 @@ describe("magpieModelLock planning RPC pinning", () => {
             "secret-dir-entry.txt",
           );
           expect(redirected?.details?.readDirRedirect?.entries).toBe(1);
-          await mock.handlers.get("session_shutdown")?.(
+          await lockMock.handlers.get("session_shutdown")?.(
             { type: "session_shutdown", reason: "quit" },
             ctxHandle.ctx,
           );

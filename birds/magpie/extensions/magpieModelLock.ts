@@ -14,6 +14,7 @@ import {
   getProcessSessionOwner,
   retainProcessAdmissionGate,
 } from "../src/runtime/bindSession/bindSession.ts";
+import { MAGPIE_PLAN_PIN_SYMBOL } from "../src/runtime/bindSession/bindSession.constants.ts";
 import type {
   ChildSession,
   SessionOwner,
@@ -22,9 +23,6 @@ import type {
 const _MAGPIE_CHECKS_FLAG = "magpie-checks";
 const _MAGPIE_CHECKS_PIN_SYMBOL = Symbol.for(
   "avandar.magpie.checksLaunchPin.v1",
-);
-const _MAGPIE_PLAN_PIN_SYMBOL = Symbol.for(
-  "avandar.magpie.planningLaunchPin.v1",
 );
 
 type LaunchChecksPin = {
@@ -115,13 +113,13 @@ function _readPinnedChecks(
 
 /** Returns the process-wide planning pin store keyed by owner. */
 function _getPlanningPinStore(): WeakMap<SessionOwner, PlanningProcessPin> {
-  const existing: unknown = Reflect.get(globalThis, _MAGPIE_PLAN_PIN_SYMBOL);
+  const existing: unknown = Reflect.get(globalThis, MAGPIE_PLAN_PIN_SYMBOL);
   if (existing instanceof WeakMap) {
     // Runtime instanceof cannot prove WeakMap type params for this symbol.
     return existing as WeakMap<SessionOwner, PlanningProcessPin>;
   }
   const created = new WeakMap<SessionOwner, PlanningProcessPin>();
-  Reflect.set(globalThis, _MAGPIE_PLAN_PIN_SYMBOL, created);
+  Reflect.set(globalThis, MAGPIE_PLAN_PIN_SYMBOL, created);
   return created;
 }
 

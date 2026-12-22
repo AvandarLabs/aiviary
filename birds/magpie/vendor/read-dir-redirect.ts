@@ -5,31 +5,20 @@ import { readdirSync, statSync } from "fs";
 import { homedir } from "os";
 import { isAbsolute, join, resolve } from "path";
 import { fileURLToPath } from "url";
+import {
+	MAGPIE_PLAN_PIN_SYMBOL,
+	MAGPIE_RUNTIME_OWNER_SYMBOL,
+} from "../src/runtime/bindSession/bindSession.constants.ts";
 
 const DEFAULT_ENTRY_LIMIT = 200;
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-const MAGPIE_RUNTIME_OWNER_SYMBOL = Symbol.for(
-	"avandar.magpie.runtimeOwner.v1",
-);
-const MAGPIE_PLAN_PIN_SYMBOL = Symbol.for(
-	"avandar.magpie.planningLaunchPin.v1",
-);
 
 /**
  * Returns true when the current Magpie child is pinned to read-only planning
  * mode (or a failed planning launch), keeping directory redirect inert before
  * any input inspection or filesystem lookup.
  */
-function isPlanningRedirectDisabled(pi: ExtensionAPI): boolean {
-	if (typeof pi.getFlag === "function") {
-		try {
-			if (pi.getFlag("magpie-plan-rpc") !== undefined) {
-				return true;
-			}
-		} catch {
-			return true;
-		}
-	}
+function isPlanningRedirectDisabled(): boolean {
 	const owner: unknown = Reflect.get(globalThis, MAGPIE_RUNTIME_OWNER_SYMBOL);
 	if (owner === undefined) {
 		return false;
@@ -102,10 +91,10 @@ function listDirectory(absolute: string, limit: number): { lines: string[]; tota
  * directories with a listing.
  */
 export default function (pi: ExtensionAPI) {
-	if (isPlanningRedirectDisabled(pi)) return;
+	if (isPlanningRedirectDisabled()) return;
 
 	pi.on("tool_result", async (event, ctx) => {
-		if (isPlanningRedirectDisabled(pi)) return undefined;
+		if (isPlanningRedirectDisabled()) return undefined;
 		if (event.toolName !== "read") return undefined;
 
 		const input = event.input as { path?: unknown; file_path?: unknown } | undefined;

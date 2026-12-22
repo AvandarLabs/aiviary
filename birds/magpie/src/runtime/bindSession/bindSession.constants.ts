@@ -5,6 +5,11 @@ export const MAGPIE_RUNTIME_OWNER_SYMBOL = Symbol.for(
   "avandar.magpie.runtime.v1",
 );
 
+/** Global symbol storing the per-owner Magpie planning mode pin map. */
+export const MAGPIE_PLAN_PIN_SYMBOL = Symbol.for(
+  "avandar.magpie.planningLaunchPin.v1",
+);
+
 /** Symbol tagging a `SessionManager` constructor with Magpie's gate record. */
 export const SESSION_MANAGER_GATE_SYMBOL = Symbol.for(
   "avandar.magpie.sessionManagerGate.v1",

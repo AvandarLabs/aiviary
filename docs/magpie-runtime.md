@@ -2789,11 +2789,12 @@ touching ordinary M5 launches or falling back to coding on any failure.
   await any active handle I/O before closing the handle unconditionally in
   `finally` on every outcome. At the `tool_result` boundary, planning RPC child
   launches omit `birds/magpie/vendor/read-dir-redirect.ts` in `main.ts`
-  (`isPlanningRpcChildArgv()`), and `vendor/read-dir-redirect.ts` also checks
-  `pi.getFlag("magpie-plan-rpc")` and the process owner's planning pin before
-  registering its hook or inspecting `event.input` or disk, so a target swapped
-  to a directory cannot trigger a directory lookup or replace a pinned-read
-  execution error while ordinary coding sessions keep directory redirects.
+  (`isPlanningRpcChildArgv()`), and `vendor/read-dir-redirect.ts` also reads
+  the shared `MAGPIE_RUNTIME_OWNER_SYMBOL` and `MAGPIE_PLAN_PIN_SYMBOL` process
+  owner pin before registering its hook or inspecting `event.input` or disk, so
+  a target swapped to a directory cannot trigger a directory lookup or replace
+  a pinned-read execution error while ordinary coding sessions keep directory
+  redirects.
 
 ### Planning RPC Conversation Lifecycle, Failure Cleanup, and Grounded Citations
 
