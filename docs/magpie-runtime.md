@@ -2550,3 +2550,56 @@ progress observations, or ledgers.
   eligible working files at scan time only: they cannot freeze concurrent
   external writers, detect every transient edit-and-revert between scans, or
   certify ignored untracked files, dependencies, Git refs, or index state.
+
+### Historical M5 Baseline Loading and Revalidation
+
+`birds/magpie/src/planning/baseline.ts` (`loadBaseline()`) reads an explicitly
+named historical M5 run under `<birdHome>/guards/run-<id>` as read-only
+context for planning without executing checks, creating checkpoints or ledgers,
+calling M5 `isFresh()`, reconstructing a process-local ledger writer, or
+searching for a latest run.
+
+- **Explicit opt-in and private validation:** Omitting `sourceId` returns
+  `undefined` (while passing a saved pin without `sourceId` fails closed).
+  Supplying `sourceId` requires declared `--magpie-checks` and a 16-to-64
+  lowercase hex identifier directly beneath the validated `scope.birdHome`'s
+  `guards/` directory. `loadBaseline()` verifies owned `birdHome` and private
+  `0700` `guards/` and `run-<id>/` directories via `assertPrivateRealDirectory()`
+  before and after reading `manifest.json` and `ledger.jsonl` through
+  `readBoundedPrivateFile()` (`O_NOFOLLOW`, `0600`, single link, 16 MiB cap),
+  validating the manifest with `CHECKPOINT_MANIFEST_SCHEMA` and decoding lines
+  with `decodeLedgerLines()`.
+- **Independent Run matching and attempt-zero stability:** Expected `Run`
+  fields are constructed independently from the requested `sourceId`, canonical
+  `cwd` and decimal `(dev, ino)`, Git or plain `sourceMode`, validated
+  manifest identity, SHA-256, and omissions, and the caller's ordered checks
+  and `declarationDigest`, then checked with `validateLedgerRecordSequence()`
+  requiring a terminal `End` row. `assertCompleteStablePass()` (exposed from
+  `birds/magpie/src/guards/evidence/recordValidationHelpers.ts`) is applied
+  explicitly to baseline attempt `0` even when `End` is `unverified`,
+  requiring every declared check in order with ordinary exit codes (including
+  pre-existing nonzero exits), no `failureKind`, no `lost` spill, and one
+  constant known SHA-256 tree digest across `beforeDigest` and `afterDigest`.
+  All retained spills extracted via `extractRetainedSpills()` are verified on
+  disk with `verifyRetainedSpills()`.
+- **Attempt-zero tree comparison and artifact pinning:** `loadBaseline()`
+  rescans the live workspace via `scanPlanTree()` using the **source** run ID,
+  declaration digest, and validated manifest paths, and compares the fresh
+  digest strictly against baseline attempt `0`. A later verified green
+  completion on a different tree cannot substitute for attempt `0` and is
+  rejected even when current working files match that completion. Returned
+  `Baseline` data carries only `sourceId`, artifact pins (`guards/` and
+  `run-<id>/` directory identities plus `manifest.json` and `ledger.jsonl`
+  identities and SHA-256 digests), attempt-zero `treeDigest`, `startedAt`,
+  `endedAt`, and ordered `{ id, exitCode, recordedAt }` rows, excluding raw
+  check output, command bytes, spill paths, and completion verdicts. Passing
+  the saved pin back via `expected` repeats all identity, SHA-256, field,
+  spill, and tree checks so same-byte inode replacements, in-place edits,
+  directory swaps, or workspace drift fail closed.
+- **Historical baseline limits:** Historical M5 evidence is detached data, not
+  live M5 freshness certification: `isFresh()` remains exclusive to the
+  original process-local published writer, historical rows never certify M6
+  planning or M7 build completion, and tree comparisons inherit M4/M5
+  eligible-file exclusions, hard caps, and point-in-time scan limits (unable
+  to freeze external writers, detect every transient edit-and-revert, or
+  certify ignored untracked files, dependencies, Git refs, or index state).

@@ -90,8 +90,13 @@ function _assertOrderedCheckPrefix(
   }
 }
 
-/** Verifies one pass is complete and stable, returning its constant digest. */
-function _assertCompleteStablePass(
+/**
+ * Verifies one pass is complete, ordered, and stable on a single known tree
+ * digest with ordinary exits and no lost spills, returning that digest.
+ *
+ * Shared by `validateLedgerRecordSequence` and historical baseline validation.
+ */
+export function assertCompleteStablePass(
   options: Readonly<{
     passRows: readonly ResultRecord[];
     expectedRun: RunRecord;
@@ -178,13 +183,13 @@ function _assertPriorPassesCompleteAndStable(
   if (grouped.completions.length === 0) {
     return;
   }
-  _assertCompleteStablePass({
+  assertCompleteStablePass({
     passRows: grouped.baseline,
     expectedRun,
     label: "baseline",
   });
   grouped.completions.slice(0, -1).forEach((passRows, index) => {
-    _assertCompleteStablePass({
+    assertCompleteStablePass({
       passRows,
       expectedRun,
       label: `completion attempt ${index + 1}`,
@@ -212,7 +217,7 @@ function _assertEndConsistentWithPasses(
   if (finalCompletion === undefined) {
     throw new Error("Verified or failed ledger requires a completion pass.");
   }
-  const finalPassDigest = _assertCompleteStablePass({
+  const finalPassDigest = assertCompleteStablePass({
     passRows: finalCompletion,
     expectedRun,
     label: `completion attempt ${lastAttemptNumber}`,
