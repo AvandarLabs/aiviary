@@ -754,6 +754,38 @@ describe("resolveAnswers", () => {
       () => {
         resolveAnswers({
           questions: _baseQuestions,
+          resolutions: [],
+          answers: '{"Q1":"A","__proto__":"B"}',
+          assumeDefaults: false,
+        });
+      },
+      () => {
+        resolveAnswers({
+          questions: _baseQuestions,
+          resolutions: [],
+          answers: '{"Q1":"A","__proto__":123}',
+          assumeDefaults: false,
+        });
+      },
+      () => {
+        resolveAnswers({
+          questions: _baseQuestions,
+          resolutions: [],
+          answers: '{"Q1":"A","__proto__":{"a":1}}',
+          assumeDefaults: false,
+        });
+      },
+      () => {
+        resolveAnswers({
+          questions: _baseQuestions,
+          resolutions: [],
+          answers: '{"Q1":"A","\\u005f_proto__":"B"}',
+          assumeDefaults: false,
+        });
+      },
+      () => {
+        resolveAnswers({
+          questions: _baseQuestions,
           resolutions: prior,
           answers: '{"Q1":"B","Q2":"A"}',
           assumeDefaults: false,
@@ -1081,6 +1113,22 @@ describe("parseDraft and deriveCoverage", () => {
               action: "Omit C2.",
               files: ["src/date.ts"],
               links: [{ criterionId: "C1", checkId: "dates" }],
+            },
+          ],
+        },
+      }),
+      _createDraftPayload({
+        plan: {
+          tasks: [
+            {
+              id: "T1",
+              action: "Reference unknown criterion C3.",
+              files: ["src/date.ts"],
+              links: [
+                { criterionId: "C1", checkId: "dates" },
+                { criterionId: "C2", checkId: "dates" },
+                { criterionId: "C3", checkId: "dates" },
+              ],
             },
           ],
         },

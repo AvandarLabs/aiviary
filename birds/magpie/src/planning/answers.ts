@@ -46,8 +46,6 @@ export const RESOLUTION_SCHEMA = z.discriminatedUnion("source", [
   _ASSUMED_RESOLUTION_SCHEMA,
 ]);
 
-const _FLAT_ANSWER_MAP_SCHEMA = z.record(z.string(), z.string());
-
 /** Provenance distinguishing explicit user choices from assumed defaults. */
 export type ResolutionSource = z.infer<typeof RESOLUTION_SOURCE_SCHEMA>;
 
@@ -201,15 +199,14 @@ function _parseValidatedAnswerEntries(
     text: options.rawAnswers,
     label: "answers map",
   });
-  const flatMap = _FLAT_ANSWER_MAP_SCHEMA.safeParse(rawObject);
-  if (!flatMap.success) {
-    throw new Error("Answers must be a flat JSON object of string choices.");
-  }
-  const entries = Object.entries(flatMap.data);
+  const entries = Object.entries(rawObject);
   if (entries.length === 0) {
     throw new Error("Answers map must include at least one pending question.");
   }
   return entries.map(([questionId, rawChoice]) => {
+    if (typeof rawChoice !== "string") {
+      throw new Error("Answers must be a flat JSON object of string choices.");
+    }
     if (!isWellFormedUtf16(rawChoice)) {
       throw new Error(`Answer for ${questionId} must be well-formed Unicode.`);
     }
