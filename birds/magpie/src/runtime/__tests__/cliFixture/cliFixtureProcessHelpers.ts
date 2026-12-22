@@ -112,6 +112,7 @@ function _buildWrapperPreloadConfig(
     availableMemoryBytes: memoryUnavailable
       ? undefined
       : (runOptions.availableMemoryBytes ?? DEFAULT_AVAILABLE_MEMORY_BYTES),
+    failMagpieReloadMarkerPath: runOptions.failMagpieReloadMarkerPath,
   };
 }
 

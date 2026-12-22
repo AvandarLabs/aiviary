@@ -1,0 +1,1395 @@
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { isAbsolute } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { WALL_BUDGET_MS } from "../guards/bindGuards/bindGuards.types.ts";
+import type { WorkspaceScope } from "../guards/safety/safety.types.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY } from "../runtime/session/buildStatus.ts";
+import {
+  createVisibleReadTracker,
+  type VisibleRead,
+  type VisibleReadTracker,
+} from "./citations.ts";
+import {
+  MAGPIE_PLAN_STATUS_KEY,
+  PLAN_CORRELATION_PATTERN,
+  buildPlanningChildArgvSuffix,
+  parsePlanningStatusText,
+} from "./readPolicy.ts";
+import { MAX_PLANNING_RESPONSE_BYTES, isWellFormedUtf16 } from "./records.ts";
+import { PLAN_RUN_ID_PATTERN } from "./store.ts";
+
+export type { VisibleRead } from "./citations.ts";
+
+/** Max UTF-8 bytes allowed for one incoming RPC JSONL frame (4 MiB). */
+export const MAX_RPC_FRAME_BYTES = 4 * 1024 * 1024;
+
+/** Max milliseconds allowed for a planning RPC child to emit readiness (5m). */
+export const PLANNING_STARTUP_TIMEOUT_MS = 5 * 60_000;
+
+/** Maximum milliseconds allowed for one planning prompt to settle (M4 1h). */
+export const PLANNING_PROMPT_TIMEOUT_MS = WALL_BUDGET_MS;
+
+/** Grace window before escalating child shutdown to `SIGTERM` (5 seconds). */
+export const PLANNING_SHUTDOWN_GRACE_MS = 5_000;
+
+/** Grace window after `SIGTERM` before escalating to `SIGKILL` (5 seconds). */
+export const PLANNING_KILL_GRACE_MS = 5_000;
+
+const _MAX_RETAINED_STDERR_BYTES = 16_384;
+const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+const _ALLOWED_CHILD_ENV_KEYS: readonly string[] = [
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "COLUMNS",
+  "LINES",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "LC_MESSAGES",
+  "LC_COLLATE",
+  "TZ",
+  "PATH",
+  "SHELL",
+  "USER",
+  "LOGNAME",
+  "HOME",
+  "USERPROFILE",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+];
+const _FORBIDDEN_DIALOG_METHODS = new Set([
+  "confirm",
+  "select",
+  "input",
+  "editor",
+]);
+
+/** Authenticated assistant text and correlated stock `read` observations. */
+export type ConversationPromptResult = {
+  text: string;
+  reads: VisibleRead[];
+};
+
+/** One guarded planning RPC conversation for serial prompts and close. */
+export type Conversation = {
+  prompt: (message: string) => Promise<ConversationPromptResult>;
+  close: () => Promise<void>;
+};
+
+/** Exact spawn options passed when launching the planning RPC child. */
+export type ConversationSpawnOptions = {
+  cwd: string;
+  env: Record<string, string>;
+  detached: boolean;
+  shell: false;
+  stdio: ["pipe", "pipe", "pipe"];
+};
+
+/** Minimal child-process handle satisfied by `node:child_process` and mocks. */
+export type ConversationChildProcess = {
+  pid?: number;
+  stdin: Writable | null;
+  stdout: Readable | null;
+  stderr: Readable | null;
+  kill: (signal?: NodeJS.Signals | number) => boolean;
+  once: (event: string, listener: (...args: unknown[]) => void) => unknown;
+};
+
+/** Injectable process spawner defaulting to `node:child_process.spawn`. */
+export type ConversationSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: Readonly<ConversationSpawnOptions>,
+) => ConversationChildProcess;
+
+/** Options for opening one read-only guarded Magpie planning conversation. */
+export type OpenConversationOptions = {
+  entry: string;
+  scope: WorkspaceScope;
+  runId: string;
+  signal?: AbortSignal;
+  startupTimeoutMs?: number;
+  promptTimeoutMs?: number;
+  shutdownGraceMs?: number;
+  killGraceMs?: number;
+  env?: Readonly<Record<string, string | undefined>>;
+  generateCorrelation?: () => string;
+  spawnProcess?: ConversationSpawnFn;
+  killProcessGroup?: (pid: number, signal: NodeJS.Signals) => void;
+};
+
+type ResolvedConversationTimeouts = {
+  startupTimeoutMs: number;
+  promptTimeoutMs: number;
+  shutdownGraceMs: number;
+  killGraceMs: number;
+};
+
+type ProcessExitOutcome = {
+  code: number | undefined;
+  signal: NodeJS.Signals | undefined;
+  spawnError: Error | undefined;
+};
+
+type ActivePromptState = {
+  ordinal: number;
+  commandId: string;
+  responseReceived: boolean;
+  started: boolean;
+  candidateText: string | undefined;
+  candidateError: string | undefined;
+  settledStatusVerified: boolean;
+  settledStatusInvalid: boolean;
+  settledStatusCount: number;
+  readTracker: VisibleReadTracker;
+  timer: NodeJS.Timeout | undefined;
+  resolve: (result: ConversationPromptResult) => void;
+  reject: (error: Error) => void;
+};
+
+type StartupState = {
+  timer: NodeJS.Timeout | undefined;
+  resolve: () => void;
+  reject: (error: Error) => void;
+};
+
+type FrameBufferState = {
+  chunks: Buffer[];
+  pendingBytes: number;
+};
+
+type ConversationPhase = "starting" | "idle" | "prompting" | "closed";
+
+type ConversationState = {
+  readonly scope: WorkspaceScope;
+  readonly runId: string;
+  readonly correlation: string;
+  readonly child: ConversationChildProcess;
+  readonly isDetached: boolean;
+  readonly timeouts: ResolvedConversationTimeouts;
+  readonly signal: AbortSignal | undefined;
+  readonly killProcessGroup: (pid: number, signal: NodeJS.Signals) => void;
+  readonly abortCommandIds: Set<string>;
+  readonly frameBuffer: FrameBufferState;
+  readonly exitPromise: Promise<ProcessExitOutcome>;
+  phase: ConversationPhase;
+  sawRuntimeReady: boolean;
+  promptOrdinal: number;
+  abortCounter: number;
+  startup: StartupState | undefined;
+  activePrompt: ActivePromptState | undefined;
+  exitOutcome: ProcessExitOutcome | undefined;
+  teardownPromise: Promise<ProcessExitOutcome> | undefined;
+  closePromise: Promise<void> | undefined;
+  closingInitiated: boolean;
+  escalatedToSignal: boolean;
+  failedByOperation: boolean;
+  idleFailure: Error | undefined;
+  stderrTail: string;
+  onAbortSignal: (() => void) | undefined;
+};
+
+type CreateConversationStateOptions = {
+  openOptions: Readonly<OpenConversationOptions>;
+  correlation: string;
+  child: ConversationChildProcess;
+  isDetached: boolean;
+  timeouts: ResolvedConversationTimeouts;
+};
+
+/** Checks whether an unknown value is a non-null plain object. */
+function _isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Validates a positive safe millisecond timeout parameter. */
+function _assertPositiveTimeout(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${label} must be a positive integer.`);
+  }
+  return value;
+}
+
+/** Validates and defaults all timeout options for `openConversation`. */
+function _resolveConversationTimeouts(
+  options: Readonly<OpenConversationOptions>,
+): ResolvedConversationTimeouts {
+  return {
+    startupTimeoutMs: _assertPositiveTimeout(
+      options.startupTimeoutMs ?? PLANNING_STARTUP_TIMEOUT_MS,
+      "startupTimeoutMs",
+    ),
+    promptTimeoutMs: _assertPositiveTimeout(
+      options.promptTimeoutMs ?? PLANNING_PROMPT_TIMEOUT_MS,
+      "promptTimeoutMs",
+    ),
+    shutdownGraceMs: _assertPositiveTimeout(
+      options.shutdownGraceMs ?? PLANNING_SHUTDOWN_GRACE_MS,
+      "shutdownGraceMs",
+    ),
+    killGraceMs: _assertPositiveTimeout(
+      options.killGraceMs ?? PLANNING_KILL_GRACE_MS,
+      "killGraceMs",
+    ),
+  };
+}
+
+/** Validates required `openConversation` path, runId, and signal inputs. */
+function _assertValidOpenInputs(
+  options: Readonly<OpenConversationOptions>,
+): void {
+  if (options.signal?.aborted) {
+    throw new Error("Planning conversation was cancelled before launch.");
+  }
+  if (
+    typeof options.entry !== "string" ||
+    options.entry.trim() === "" ||
+    options.entry.includes("\0") ||
+    !isAbsolute(options.entry)
+  ) {
+    throw new Error(
+      "Planning conversation entry must be a clean absolute path.",
+    );
+  }
+  if (
+    !isAbsolute(options.scope.cwd) ||
+    options.scope.cwd.includes("\0") ||
+    !isAbsolute(options.scope.birdHome) ||
+    options.scope.birdHome.includes("\0")
+  ) {
+    throw new Error(
+      "Planning conversation scope requires canonical cwd and birdHome.",
+    );
+  }
+  if (!PLAN_RUN_ID_PATTERN.test(options.runId)) {
+    throw new Error("Planning conversation runId must be 32 lowercase hex.");
+  }
+}
+
+/** Builds a sterile child env copying only safe keys plus `MAGPIE_HOME`. */
+function _buildPlanningChildEnv(
+  options: Readonly<{
+    birdHome: string;
+    sourceEnv: Readonly<Record<string, string | undefined>>;
+  }>,
+): Record<string, string> {
+  const childEnv: Record<string, string> = {};
+  _ALLOWED_CHILD_ENV_KEYS.forEach((key) => {
+    const value = options.sourceEnv[key];
+    if (value !== undefined) {
+      childEnv[key] = value;
+    }
+  });
+  childEnv["MAGPIE_HOME"] = options.birdHome;
+  return childEnv;
+}
+
+/** Default POSIX process-group signaler ignoring `ESRCH`. */
+function _defaultKillProcessGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+  } catch (error: unknown) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "ESRCH"
+    ) {
+      return;
+    }
+    throw error;
+  }
+}
+
+/** Sends `signal` to the owned POSIX process group or falls back to `kill`. */
+function _signalOwnedChild(
+  state: Readonly<ConversationState>,
+  signal: NodeJS.Signals,
+): void {
+  const pid = state.child.pid;
+  if (state.isDetached && pid !== undefined && pid > 0) {
+    try {
+      state.killProcessGroup(pid, signal);
+      return;
+    } catch {
+      // Fall back to direct child signaling if group signaling fails.
+    }
+  }
+  try {
+    state.child.kill(signal);
+  } catch {
+    // Ignore errors when the process has already terminated.
+  }
+}
+
+/** Detaches the caller's `AbortSignal` listener when no longer needed. */
+function _detachAbortSignal(state: ConversationState): void {
+  if (state.signal !== undefined && state.onAbortSignal !== undefined) {
+    state.signal.removeEventListener("abort", state.onAbortSignal);
+    state.onAbortSignal = undefined;
+  }
+}
+
+/** Safely writes one JSONL command (`prompt` or `abort`) to child stdin. */
+function _writeJsonLineSafely(
+  state: Readonly<ConversationState>,
+  payload: Readonly<Record<string, unknown>>,
+): boolean {
+  const stdin = state.child.stdin;
+  if (stdin === null || stdin.destroyed || stdin.writableEnded) {
+    return false;
+  }
+  try {
+    stdin.write(`${JSON.stringify(payload)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Sends one cancellation `abort` RPC command if child stdin is open. */
+function _sendAbortCommand(state: ConversationState): void {
+  if (state.exitOutcome !== undefined) {
+    return;
+  }
+  state.abortCounter += 1;
+  const abortId = `plan-abort-${state.abortCounter}`;
+  state.abortCommandIds.add(abortId);
+  _writeJsonLineSafely(state, { id: abortId, type: "abort" });
+}
+
+/** Awaits child exit while escalating `SIGTERM` then `SIGKILL` on stall. */
+async function _awaitReapWithEscalation(
+  state: ConversationState,
+): Promise<ProcessExitOutcome> {
+  if (state.exitOutcome !== undefined) {
+    _detachAbortSignal(state);
+    return state.exitOutcome;
+  }
+  let killTimer: NodeJS.Timeout | undefined;
+  const termTimer = setTimeout(() => {
+    if (state.exitOutcome !== undefined) {
+      return;
+    }
+    state.escalatedToSignal = true;
+    _signalOwnedChild(state, "SIGTERM");
+    killTimer = setTimeout(() => {
+      if (state.exitOutcome !== undefined) {
+        return;
+      }
+      _signalOwnedChild(state, "SIGKILL");
+      state.child.stdin?.destroy();
+      state.child.stdout?.destroy();
+      state.child.stderr?.destroy();
+    }, state.timeouts.killGraceMs);
+    killTimer.unref?.();
+  }, state.timeouts.shutdownGraceMs);
+  termTimer.unref?.();
+  try {
+    return await state.exitPromise;
+  } finally {
+    clearTimeout(termTimer);
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer);
+    }
+    _detachAbortSignal(state);
+  }
+}
+
+/** Ends stdin, drains pipes, escalates SIGTERM->SIGKILL, and awaits reap. */
+function _teardownAndReap(
+  state: ConversationState,
+  options: Readonly<{ sendAbort: boolean }>,
+): Promise<ProcessExitOutcome> {
+  if (options.sendAbort && state.teardownPromise === undefined) {
+    _sendAbortCommand(state);
+  }
+  if (state.teardownPromise !== undefined) {
+    return state.teardownPromise;
+  }
+  state.closingInitiated = true;
+  if (state.startup?.timer !== undefined) {
+    clearTimeout(state.startup.timer);
+    state.startup.timer = undefined;
+  }
+  if (state.activePrompt?.timer !== undefined) {
+    clearTimeout(state.activePrompt.timer);
+    state.activePrompt.timer = undefined;
+  }
+  try {
+    state.child.stdin?.end();
+  } catch {
+    // Ignore broken stdin pipe during teardown.
+  }
+  state.child.stdout?.resume();
+  state.child.stderr?.resume();
+  state.teardownPromise = _awaitReapWithEscalation(state);
+  return state.teardownPromise;
+}
+
+/** Tears down and reaps the child before rejecting the active operation. */
+function _failConversation(
+  state: ConversationState,
+  error: Error,
+  options: Readonly<{ sendAbort: boolean }> = { sendAbort: true },
+): void {
+  if (state.phase === "starting" && state.startup !== undefined) {
+    const startup = state.startup;
+    state.startup = undefined;
+    state.phase = "closed";
+    state.failedByOperation = true;
+    void _teardownAndReap(state, options).finally(() => {
+      startup.reject(error);
+    });
+    return;
+  }
+  if (state.phase === "prompting" && state.activePrompt !== undefined) {
+    const activePrompt = state.activePrompt;
+    state.activePrompt = undefined;
+    state.phase = "closed";
+    state.failedByOperation = true;
+    void _teardownAndReap(state, options).finally(() => {
+      activePrompt.reject(error);
+    });
+    return;
+  }
+  if (state.phase === "idle") {
+    state.idleFailure ??= error;
+    state.phase = "closed";
+    void _teardownAndReap(state, options);
+  }
+}
+
+/** Appends a bounded stderr slice so stderr drains without unbounded memory. */
+function _appendBoundedStderr(state: ConversationState, chunk: Buffer): void {
+  const combined = `${state.stderrTail}${chunk.toString("utf8")}`;
+  if (Buffer.byteLength(combined, "utf8") <= _MAX_RETAINED_STDERR_BYTES) {
+    state.stderrTail = combined;
+    return;
+  }
+  state.stderrTail = combined.slice(-_MAX_RETAINED_STDERR_BYTES);
+}
+
+/** Completes startup once authentic `magpie-plan` ready (ordinal 0) arrives. */
+function _completeStartupIfReady(
+  state: ConversationState,
+  matchesReady: boolean,
+): void {
+  if (!matchesReady || state.startup === undefined) {
+    return;
+  }
+  const startup = state.startup;
+  if (startup.timer !== undefined) {
+    clearTimeout(startup.timer);
+    startup.timer = undefined;
+  }
+  state.startup = undefined;
+  state.phase = "idle";
+  startup.resolve();
+}
+
+/** Records one authenticated `settled` planning status on `activePrompt`. */
+function _recordSettledPlanningStatus(
+  activePrompt: ActivePromptState,
+  promptOrdinal: number,
+): void {
+  if (
+    activePrompt.started &&
+    promptOrdinal === activePrompt.ordinal &&
+    !activePrompt.settledStatusVerified &&
+    activePrompt.settledStatusCount === 0
+  ) {
+    activePrompt.settledStatusVerified = true;
+    activePrompt.settledStatusCount += 1;
+    return;
+  }
+  activePrompt.settledStatusInvalid = true;
+  activePrompt.settledStatusVerified = false;
+}
+
+/** Evaluates an authenticated `magpie-plan` `setStatus` UI request. */
+function _onPlanningStatusUpdate(
+  state: ConversationState,
+  statusText: unknown,
+): void {
+  const payload = parsePlanningStatusText(statusText);
+  const matchesMeta =
+    payload !== undefined &&
+    payload.runId === state.runId &&
+    payload.correlation === state.correlation &&
+    payload.cwd === state.scope.cwd;
+  if (state.phase === "starting") {
+    _completeStartupIfReady(
+      state,
+      matchesMeta && payload.phase === "ready" && payload.promptOrdinal === 0,
+    );
+    return;
+  }
+  if (payload?.phase === "ready") {
+    _failConversation(
+      state,
+      new Error("Unexpected duplicate planning readiness status."),
+    );
+    return;
+  }
+  if (
+    state.phase === "prompting" &&
+    state.activePrompt !== undefined &&
+    matchesMeta &&
+    payload.phase === "settled"
+  ) {
+    _recordSettledPlanningStatus(state.activePrompt, payload.promptOrdinal);
+  }
+}
+
+/** Tracks M3 `magpie-runtime` readiness and fails on post-ready blocks. */
+function _onRuntimeStatusUpdate(
+  state: ConversationState,
+  statusText: unknown,
+): void {
+  if (typeof statusText !== "string") {
+    return;
+  }
+  if (statusText.startsWith("ready ·")) {
+    state.sawRuntimeReady = true;
+    return;
+  }
+  if (
+    statusText.startsWith("blocked ·") &&
+    (state.phase !== "starting" || state.sawRuntimeReady)
+  ) {
+    _failConversation(
+      state,
+      new Error(
+        `Magpie planning runtime preflight or session blocked: ${statusText}`,
+      ),
+    );
+  }
+}
+
+/** Handles one `extension_ui_request` event from the RPC stream. */
+function _onExtensionUiRequest(
+  state: ConversationState,
+  event: Readonly<Record<string, unknown>>,
+): void {
+  const method = event["method"];
+  if (typeof method === "string" && _FORBIDDEN_DIALOG_METHODS.has(method)) {
+    _failConversation(
+      state,
+      new Error(
+        `Unexpected interactive RPC UI request (${method}) in planning mode.`,
+      ),
+    );
+    return;
+  }
+  if (method !== "setStatus") {
+    return;
+  }
+  if (event["statusKey"] === MAGPIE_RUNTIME_STATUS_KEY) {
+    _onRuntimeStatusUpdate(state, event["statusText"]);
+    return;
+  }
+  if (event["statusKey"] === MAGPIE_PLAN_STATUS_KEY) {
+    _onPlanningStatusUpdate(state, event["statusText"]);
+  }
+}
+
+/** Validates a correlated `prompt` RPC response for `activePrompt`. */
+function _acceptPromptResponse(
+  state: ConversationState,
+  activePrompt: ActivePromptState,
+  event: Readonly<Record<string, unknown>>,
+): void {
+  if (activePrompt.responseReceived) {
+    _failConversation(
+      state,
+      new Error("Received duplicate RPC response for active planning prompt."),
+    );
+    return;
+  }
+  activePrompt.responseReceived = true;
+  if (event["success"] !== true) {
+    const errorMessage =
+      typeof event["error"] === "string"
+        ? event["error"]
+        : "Prompt preflight failed.";
+    _failConversation(
+      state,
+      new Error(`Planning prompt rejected: ${errorMessage}`),
+    );
+    return;
+  }
+  const data = event["data"];
+  const disposition = _isPlainRecord(data) ? data["disposition"] : undefined;
+  if (disposition !== "started") {
+    _failConversation(
+      state,
+      new Error(
+        `Planning prompt was not started (disposition=${String(disposition)}).`,
+      ),
+    );
+    return;
+  }
+  activePrompt.started = true;
+}
+
+/** Validates an incoming RPC `response` line against the active prompt. */
+function _onRpcResponse(
+  state: ConversationState,
+  event: Readonly<Record<string, unknown>>,
+): void {
+  const id = event["id"];
+  if (
+    event["command"] === "abort" &&
+    typeof id === "string" &&
+    state.abortCommandIds.has(id)
+  ) {
+    return;
+  }
+  if (event["command"] === "parse" && event["success"] === false) {
+    _failConversation(
+      state,
+      new Error("Planning RPC child reported a protocol parse fault."),
+    );
+    return;
+  }
+  if (state.phase !== "prompting" || state.activePrompt === undefined) {
+    _failConversation(
+      state,
+      new Error("Received unexpected RPC response while no prompt was active."),
+    );
+    return;
+  }
+  if (id !== state.activePrompt.commandId || event["command"] !== "prompt") {
+    _failConversation(
+      state,
+      new Error("Received mismatched RPC command response during prompt."),
+    );
+    return;
+  }
+  _acceptPromptResponse(state, state.activePrompt, event);
+}
+
+/** Validates joined assistant text for nonblank well-formed 64 KiB bounds. */
+function _validateJoinedAssistantText(textBlocks: readonly string[]): {
+  text: string | undefined;
+  error: string | undefined;
+} {
+  if (textBlocks.length === 0) {
+    return {
+      text: undefined,
+      error: "Assistant finished without final text content.",
+    };
+  }
+  const joined = textBlocks.join("");
+  if (joined.trim().length === 0) {
+    return {
+      text: undefined,
+      error: "Assistant finished with blank final text content.",
+    };
+  }
+  if (!isWellFormedUtf16(joined)) {
+    return {
+      text: undefined,
+      error: "Assistant response contained malformed Unicode.",
+    };
+  }
+  if (Buffer.byteLength(joined, "utf8") > MAX_PLANNING_RESPONSE_BYTES) {
+    return {
+      text: undefined,
+      error: "Assistant response exceeded 64 KiB planning limit.",
+    };
+  }
+  return { text: joined, error: undefined };
+}
+
+/** Validates final assistant text blocks, ignoring reasoning blocks. */
+function _collectStrictAssistantText(content: readonly unknown[]): {
+  text: string | undefined;
+  error: string | undefined;
+} {
+  if (
+    content.some((block) => {
+      return _isPlainRecord(block) && block["type"] === "toolCall";
+    })
+  ) {
+    return { text: undefined, error: undefined };
+  }
+  const textBlocks: string[] = [];
+  const hasMalformedText = content.some((block) => {
+    if (!_isPlainRecord(block) || block["type"] !== "text") {
+      return false;
+    }
+    if (typeof block["text"] !== "string") {
+      return true;
+    }
+    textBlocks.push(block["text"]);
+    return false;
+  });
+  if (hasMalformedText) {
+    return {
+      text: undefined,
+      error: "Assistant message_end contained malformed text block.",
+    };
+  }
+  return _validateJoinedAssistantText(textBlocks);
+}
+
+/** Extracts final assistant text from a `message_end` event with `stop`. */
+function _extractFinalAssistantCandidate(
+  message: Readonly<Record<string, unknown>>,
+): { text: string | undefined; error: string | undefined } {
+  if (
+    message["stopReason"] !== "stop" ||
+    message["errorMessage"] !== undefined
+  ) {
+    return { text: undefined, error: undefined };
+  }
+  const content = message["content"];
+  if (!Array.isArray(content)) {
+    return {
+      text: undefined,
+      error: "Assistant message_end had malformed content.",
+    };
+  }
+  return _collectStrictAssistantText(content);
+}
+
+/** Processes assistant `message_end` and resets candidates on every turn. */
+function _onPromptTurnOrMessageEvent(
+  activePrompt: ActivePromptState,
+  event: Readonly<Record<string, unknown>>,
+): void {
+  const eventType = event["type"];
+  if (eventType === "turn_start") {
+    activePrompt.candidateText = undefined;
+    activePrompt.candidateError = undefined;
+    return;
+  }
+  if (eventType === "turn_end") {
+    const toolResults = event["toolResults"];
+    const message = event["message"];
+    const hasToolResults = Array.isArray(toolResults) && toolResults.length > 0;
+    const isNonStopAssistant =
+      _isPlainRecord(message) &&
+      message["role"] === "assistant" &&
+      message["stopReason"] !== "stop";
+    if (hasToolResults || isNonStopAssistant) {
+      activePrompt.candidateText = undefined;
+      activePrompt.candidateError = undefined;
+    }
+    return;
+  }
+  if (eventType === "message_end") {
+    const message = event["message"];
+    if (!_isPlainRecord(message) || message["role"] !== "assistant") {
+      return;
+    }
+    const extracted = _extractFinalAssistantCandidate(message);
+    activePrompt.candidateText = extracted.text;
+    activePrompt.candidateError = extracted.error;
+    return;
+  }
+  if (eventType === "tool_execution_start") {
+    activePrompt.readTracker.recordToolExecutionStart(event);
+    return;
+  }
+  if (eventType === "tool_execution_end") {
+    activePrompt.readTracker.recordToolExecutionEnd(event);
+  }
+}
+
+/** Finds the first settlement precondition violation or returns undefined. */
+function _findSettlementFailureReason(
+  activePrompt: Readonly<ActivePromptState>,
+  event: Readonly<Record<string, unknown>>,
+): string | undefined {
+  if (!activePrompt.started) {
+    return "Prompt settled before receiving started disposition.";
+  }
+  if (event["aborted"] !== false) {
+    return "Planning prompt settlement was aborted.";
+  }
+  if (
+    !activePrompt.settledStatusVerified ||
+    activePrompt.settledStatusInvalid ||
+    activePrompt.settledStatusCount !== 1
+  ) {
+    return `Planning prompt ${activePrompt.ordinal} settled without matching clean magpie-plan status.`;
+  }
+  if (
+    activePrompt.candidateError !== undefined ||
+    activePrompt.candidateText === undefined
+  ) {
+    return (
+      activePrompt.candidateError ??
+      "Planning prompt settled without a final stop assistant text response."
+    );
+  }
+  return undefined;
+}
+
+/** Validates complete authenticated settlement on `agent_settled`. */
+function _onAgentSettled(
+  state: ConversationState,
+  event: Readonly<Record<string, unknown>>,
+): void {
+  if (state.phase !== "prompting" || state.activePrompt === undefined) {
+    _failConversation(
+      state,
+      new Error("Received unexpected agent_settled without an active prompt."),
+    );
+    return;
+  }
+  const activePrompt = state.activePrompt;
+  const failureReason = _findSettlementFailureReason(activePrompt, event);
+  if (failureReason !== undefined || activePrompt.candidateText === undefined) {
+    _failConversation(
+      state,
+      new Error(failureReason ?? "Incomplete planning prompt settlement."),
+    );
+    return;
+  }
+  if (activePrompt.timer !== undefined) {
+    clearTimeout(activePrompt.timer);
+    activePrompt.timer = undefined;
+  }
+  const finalText = activePrompt.candidateText;
+  const finalReads = activePrompt.readTracker.getReads();
+  state.activePrompt = undefined;
+  state.phase = "idle";
+  activePrompt.resolve({ text: finalText, reads: finalReads });
+}
+
+/** Dispatches one parsed RPC JSON object to the state machine. */
+function _dispatchRpcEvent(
+  state: ConversationState,
+  event: Readonly<Record<string, unknown>>,
+): void {
+  if (state.phase === "closed") {
+    return;
+  }
+  const eventType = event["type"];
+  if (eventType === "extension_error") {
+    const message =
+      typeof event["error"] === "string"
+        ? event["error"]
+        : "Extension failed inside planning child.";
+    _failConversation(state, new Error(`Planning extension error: ${message}`));
+    return;
+  }
+  if (eventType === "extension_ui_request") {
+    _onExtensionUiRequest(state, event);
+    return;
+  }
+  if (eventType === "response") {
+    _onRpcResponse(state, event);
+    return;
+  }
+  if (eventType === "agent_settled") {
+    _onAgentSettled(state, event);
+    return;
+  }
+  if (
+    state.phase === "prompting" &&
+    state.activePrompt !== undefined &&
+    state.activePrompt.started
+  ) {
+    _onPromptTurnOrMessageEvent(state.activePrompt, event);
+  }
+}
+
+/** Decodes one byte-bounded frame buffer as strict UTF-8 JSON object. */
+function _processFrameBuffer(
+  state: ConversationState,
+  rawFrame: Buffer,
+): boolean {
+  const trimmedFrame =
+    rawFrame.byteLength > 0 && rawFrame[rawFrame.byteLength - 1] === 0x0d
+      ? rawFrame.subarray(0, rawFrame.byteLength - 1)
+      : rawFrame;
+  if (trimmedFrame.byteLength > MAX_RPC_FRAME_BYTES) {
+    _failConversation(
+      state,
+      new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
+    );
+    return false;
+  }
+  if (trimmedFrame.byteLength === 0) {
+    return true;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(_STRICT_UTF8_DECODER.decode(trimmedFrame));
+  } catch (error: unknown) {
+    _failConversation(
+      state,
+      new Error(
+        "Planning RPC stream emitted invalid UTF-8 or malformed JSON.",
+        {
+          cause: error,
+        },
+      ),
+    );
+    return false;
+  }
+  if (!_isPlainRecord(parsed)) {
+    _failConversation(
+      state,
+      new Error("Planning RPC stream emitted a non-object JSONL frame."),
+    );
+    return false;
+  }
+  _dispatchRpcEvent(state, parsed);
+  return state.phase !== "closed";
+}
+
+/** Appends or flushes one bounded piece against the 4 MiB pre-parse cap. */
+function _takeBoundedFrameOrFail(
+  state: ConversationState,
+  piece: Buffer,
+  isCompleteLine: boolean,
+): Buffer | undefined {
+  const nextBytes = state.frameBuffer.pendingBytes + piece.byteLength;
+  if (nextBytes > MAX_RPC_FRAME_BYTES + 1) {
+    _failConversation(
+      state,
+      new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
+    );
+    return undefined;
+  }
+  if (!isCompleteLine) {
+    state.frameBuffer.chunks.push(piece);
+    state.frameBuffer.pendingBytes = nextBytes;
+    return undefined;
+  }
+  const combined =
+    state.frameBuffer.chunks.length === 0
+      ? piece
+      : Buffer.concat([...state.frameBuffer.chunks, piece], nextBytes);
+  state.frameBuffer.chunks = [];
+  state.frameBuffer.pendingBytes = 0;
+  return combined;
+}
+
+/** Consumes one incoming stdout `Buffer` chunk with pre-parse 4 MiB cap. */
+function _consumeStdoutChunk(state: ConversationState, chunk: Buffer): void {
+  let offset = 0;
+  while (state.phase !== "closed" && offset < chunk.byteLength) {
+    const newlineIndex = chunk.indexOf(0x0a, offset);
+    if (newlineIndex === -1) {
+      _takeBoundedFrameOrFail(state, chunk.subarray(offset), false);
+      return;
+    }
+    const frame = _takeBoundedFrameOrFail(
+      state,
+      chunk.subarray(offset, newlineIndex),
+      true,
+    );
+    if (frame === undefined || !_processFrameBuffer(state, frame)) {
+      return;
+    }
+    offset = newlineIndex + 1;
+  }
+}
+
+/** Flushes trailing buffered bytes on stdout EOF and detects unexpected EOF. */
+function _onStdoutEnd(state: ConversationState): void {
+  if (state.phase === "closed") {
+    return;
+  }
+  if (state.frameBuffer.pendingBytes > 0) {
+    const trailing = Buffer.concat(
+      state.frameBuffer.chunks,
+      state.frameBuffer.pendingBytes,
+    );
+    state.frameBuffer.chunks = [];
+    state.frameBuffer.pendingBytes = 0;
+    if (!_processFrameBuffer(state, trailing)) {
+      return;
+    }
+  }
+  if (!state.closingInitiated) {
+    const message =
+      state.phase === "starting"
+        ? "Planning RPC child closed stdout before emitting planning readiness."
+        : "Planning RPC child closed stdout unexpectedly before settlement.";
+    _failConversation(state, new Error(message), { sendAbort: false });
+  }
+}
+
+/** Records terminal child exit or spawn error and fails active operations. */
+function _onChildExitOutcome(
+  options: Readonly<{
+    state: ConversationState;
+    outcome: ProcessExitOutcome;
+    resolveExit: (outcome: ProcessExitOutcome) => void;
+  }>,
+): void {
+  const { state, outcome, resolveExit } = options;
+  if (state.exitOutcome !== undefined) {
+    return;
+  }
+  state.exitOutcome = outcome;
+  resolveExit(outcome);
+  if (outcome.spawnError !== undefined) {
+    _failConversation(
+      state,
+      new Error(
+        `Planning RPC child process error: ${outcome.spawnError.message}`,
+        { cause: outcome.spawnError },
+      ),
+      { sendAbort: false },
+    );
+    return;
+  }
+  if (!state.closingInitiated) {
+    _failConversation(
+      state,
+      new Error(
+        `Planning RPC child exited unexpectedly before readiness or settlement (code=${String(outcome.code)}, signal=${String(outcome.signal)}).`,
+      ),
+      { sendAbort: false },
+    );
+  }
+}
+
+/** Attaches stdout JSONL framing, stderr draining, and exit/error listeners. */
+function _attachProcessListeners(
+  state: ConversationState,
+  resolveExit: (outcome: ProcessExitOutcome) => void,
+): void {
+  state.child.stdin?.on("error", () => {});
+  state.child.stderr?.on("data", (chunk: Buffer | string) => {
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    _appendBoundedStderr(state, buf);
+  });
+  state.child.stdout?.on("data", (chunk: Buffer | string) => {
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    _consumeStdoutChunk(state, buf);
+  });
+  state.child.stdout?.on("end", () => {
+    _onStdoutEnd(state);
+  });
+  state.child.once("error", (rawError) => {
+    const spawnError =
+      rawError instanceof Error ? rawError : new Error(String(rawError));
+    _onChildExitOutcome({
+      state,
+      outcome: { code: undefined, signal: undefined, spawnError },
+      resolveExit,
+    });
+  });
+  state.child.once("close", (rawCode, rawSignal) => {
+    const code = typeof rawCode === "number" ? rawCode : undefined;
+    const signal =
+      typeof rawSignal === "string" ? (rawSignal as NodeJS.Signals) : undefined;
+    _onChildExitOutcome({
+      state,
+      outcome: { code, signal, spawnError: undefined },
+      resolveExit,
+    });
+  });
+}
+
+/** Checks preconditions before sending a serial prompt on `state`. */
+function _validatePromptPreconditions(
+  state: ConversationState,
+  message: string,
+): Error | undefined {
+  if (
+    typeof message !== "string" ||
+    message.trim().length === 0 ||
+    !isWellFormedUtf16(message)
+  ) {
+    return new Error("Planning prompt message must be nonblank valid Unicode.");
+  }
+  if (state.idleFailure !== undefined) {
+    return state.idleFailure;
+  }
+  if (state.phase === "prompting") {
+    return new Error(
+      "Planning conversation allows only one active prompt at a time.",
+    );
+  }
+  if (state.phase !== "idle") {
+    return new Error(
+      "Planning conversation is closed and cannot accept prompts.",
+    );
+  }
+  if (state.signal?.aborted) {
+    const cancelError = new Error("Planning conversation was cancelled.");
+    _failConversation(state, cancelError);
+    return cancelError;
+  }
+  return undefined;
+}
+
+type CreateActivePromptStateOptions = {
+  state: ConversationState;
+  ordinal: number;
+  commandId: string;
+  resolve: (result: ConversationPromptResult) => void;
+  reject: (error: Error) => void;
+};
+
+/** Creates fresh per-prompt mutable tracking state with armed timeout. */
+function _createActivePromptState(
+  options: Readonly<CreateActivePromptStateOptions>,
+): ActivePromptState {
+  const timer = setTimeout(() => {
+    _failConversation(
+      options.state,
+      new Error(
+        `Planning prompt ${options.ordinal} timed out after ${options.state.timeouts.promptTimeoutMs} ms.`,
+      ),
+    );
+  }, options.state.timeouts.promptTimeoutMs);
+  timer.unref?.();
+  return {
+    ordinal: options.ordinal,
+    commandId: options.commandId,
+    responseReceived: false,
+    started: false,
+    candidateText: undefined,
+    candidateError: undefined,
+    settledStatusVerified: false,
+    settledStatusInvalid: false,
+    settledStatusCount: 0,
+    readTracker: createVisibleReadTracker(),
+    timer,
+    resolve: options.resolve,
+    reject: options.reject,
+  };
+}
+
+/** Sends one serial planning prompt and awaits authenticated settlement. */
+function _sendPlanningPrompt(
+  state: ConversationState,
+  message: string,
+): Promise<ConversationPromptResult> {
+  const preError = _validatePromptPreconditions(state, message);
+  if (preError !== undefined) {
+    return Promise.reject(preError);
+  }
+  state.promptOrdinal += 1;
+  const ordinal = state.promptOrdinal;
+  const commandId = `plan-prompt-${ordinal}`;
+  return new Promise<ConversationPromptResult>((resolve, reject) => {
+    state.activePrompt = _createActivePromptState({
+      state,
+      ordinal,
+      commandId,
+      resolve,
+      reject,
+    });
+    state.phase = "prompting";
+    if (
+      !_writeJsonLineSafely(state, { id: commandId, type: "prompt", message })
+    ) {
+      _failConversation(
+        state,
+        new Error("Failed to write prompt to planning RPC child stdin."),
+        { sendAbort: false },
+      );
+    }
+  });
+}
+
+/** Closes the planning RPC conversation idempotently and rejects bad exits. */
+function _closePlanningConversation(state: ConversationState): Promise<void> {
+  if (state.closePromise !== undefined) {
+    return state.closePromise;
+  }
+  state.closePromise = (async (): Promise<void> => {
+    if (state.phase === "prompting" && state.activePrompt !== undefined) {
+      const activePrompt = state.activePrompt;
+      state.activePrompt = undefined;
+      state.phase = "closed";
+      state.failedByOperation = true;
+      await _teardownAndReap(state, { sendAbort: true });
+      activePrompt.reject(
+        new Error("Planning conversation closed before prompt settled."),
+      );
+      return;
+    }
+    if (state.failedByOperation) {
+      await _teardownAndReap(state, { sendAbort: false });
+      return;
+    }
+    if (state.idleFailure !== undefined) {
+      await _teardownAndReap(state, { sendAbort: true });
+      throw state.idleFailure;
+    }
+    state.phase = "closed";
+    const outcome = await _teardownAndReap(state, { sendAbort: false });
+    if (outcome.spawnError !== undefined) {
+      throw new Error("Planning RPC child process errored during shutdown.", {
+        cause: outcome.spawnError,
+      });
+    }
+    if (
+      state.escalatedToSignal ||
+      outcome.signal !== undefined ||
+      outcome.code !== 0
+    ) {
+      throw new Error(
+        `Planning RPC child exited abnormally (code=${String(outcome.code)}, signal=${String(outcome.signal)}).`,
+      );
+    }
+  })();
+  return state.closePromise;
+}
+
+/** Creates initial mutable `ConversationState` for a newly spawned child. */
+function _createConversationState(
+  options: Readonly<CreateConversationStateOptions>,
+): {
+  state: ConversationState;
+  resolveExit: (outcome: ProcessExitOutcome) => void;
+} {
+  let resolveExit!: (outcome: ProcessExitOutcome) => void;
+  const exitPromise = new Promise<ProcessExitOutcome>((resolve) => {
+    resolveExit = resolve;
+  });
+  const state: ConversationState = {
+    scope: options.openOptions.scope,
+    runId: options.openOptions.runId,
+    correlation: options.correlation,
+    child: options.child,
+    isDetached: options.isDetached,
+    timeouts: options.timeouts,
+    signal: options.openOptions.signal,
+    killProcessGroup:
+      options.openOptions.killProcessGroup ?? _defaultKillProcessGroup,
+    abortCommandIds: new Set(),
+    frameBuffer: { chunks: [], pendingBytes: 0 },
+    exitPromise,
+    phase: "starting",
+    sawRuntimeReady: false,
+    promptOrdinal: 0,
+    abortCounter: 0,
+    startup: undefined,
+    activePrompt: undefined,
+    exitOutcome: undefined,
+    teardownPromise: undefined,
+    closePromise: undefined,
+    closingInitiated: false,
+    escalatedToSignal: false,
+    failedByOperation: false,
+    idleFailure: undefined,
+    stderrTail: "",
+    onAbortSignal: undefined,
+  };
+  return { state, resolveExit };
+}
+
+/** Arms startup timeout and abort listener, returning the readiness promise. */
+function _armStartupAndSignal(
+  state: ConversationState,
+  startupTimeoutMs: number,
+): Promise<void> {
+  const readyPromise = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      _failConversation(
+        state,
+        new Error(
+          `Planning RPC child timed out waiting for readiness after ${startupTimeoutMs} ms.`,
+        ),
+      );
+    }, startupTimeoutMs);
+    timer.unref?.();
+    state.startup = { timer, resolve, reject };
+  });
+  if (state.signal !== undefined) {
+    const onAbort = (): void => {
+      _failConversation(
+        state,
+        new Error("Planning conversation was cancelled."),
+      );
+    };
+    state.onAbortSignal = onAbort;
+    state.signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return readyPromise;
+}
+
+/** Spawns the isolated Magpie planning RPC child process with fixed argv. */
+function _spawnPlanningChildProcess(
+  options: Readonly<{
+    openOptions: Readonly<OpenConversationOptions>;
+    correlation: string;
+    isDetached: boolean;
+  }>,
+): ConversationChildProcess {
+  const { openOptions, correlation, isDetached } = options;
+  const args = [
+    openOptions.entry,
+    ...buildPlanningChildArgvSuffix({ runId: openOptions.runId, correlation }),
+  ];
+  const spawnOptions: ConversationSpawnOptions = {
+    cwd: openOptions.scope.cwd,
+    env: _buildPlanningChildEnv({
+      birdHome: openOptions.scope.birdHome,
+      sourceEnv: openOptions.env ?? process.env,
+    }),
+    detached: isDetached,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  };
+  const spawnFn: ConversationSpawnFn =
+    openOptions.spawnProcess ??
+    ((command, spawnArgs, spawnOpts) => {
+      return spawn(command, [...spawnArgs], spawnOpts);
+    });
+  return spawnFn(process.execPath, args, spawnOptions);
+}
+
+/**
+ * Spawns one isolated Magpie planning RPC child with Task 5's fixed argv
+ * suffix, fresh correlation nonce, canonical cwd/home, private pipes, and
+ * dedicated POSIX process group, waiting for authentic `magpie-plan` readiness
+ * before returning a serial `Conversation` handle.
+ */
+export async function openConversation(
+  options: Readonly<OpenConversationOptions>,
+): Promise<Conversation> {
+  _assertValidOpenInputs(options);
+  const timeouts = _resolveConversationTimeouts(options);
+  const correlation =
+    options.generateCorrelation?.() ?? randomBytes(16).toString("hex");
+  if (!PLAN_CORRELATION_PATTERN.test(correlation)) {
+    throw new Error("Generated planning correlation nonce is invalid.");
+  }
+  const isDetached = process.platform !== "win32";
+  const child = _spawnPlanningChildProcess({
+    openOptions: options,
+    correlation,
+    isDetached,
+  });
+  const { state, resolveExit } = _createConversationState({
+    openOptions: options,
+    correlation,
+    child,
+    isDetached,
+    timeouts,
+  });
+  const readyPromise = _armStartupAndSignal(state, timeouts.startupTimeoutMs);
+  _attachProcessListeners(state, resolveExit);
+  await readyPromise;
+  return {
+    prompt: (message: string) => {
+      return _sendPlanningPrompt(state, message);
+    },
+    close: () => {
+      return _closePlanningConversation(state);
+    },
+  };
+}

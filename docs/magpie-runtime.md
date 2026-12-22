@@ -2745,3 +2745,81 @@ touching ordinary M5 launches or falling back to coding on any failure.
   settling transitions, unready-started runs, and `ctx.cwd` drift during
   waits). Any admission error is converted into an explicit
   `{ block: true, reason }` without mutating `event.input`.
+
+### Planning RPC Conversation Lifecycle, Failure Cleanup, and Grounded Citations
+
+`birds/magpie/src/planning/conversation.ts` (`openConversation()`) and
+`birds/magpie/src/planning/citations.ts` (`createVisibleReadTracker()`,
+`verifyFindings()`) run the parent side of the guarded planning RPC session
+and authenticate both model settlement and cited workspace lines before any
+planning progress or draft is saved.
+
+- **Child launch, framing, and strict command allowlist:** `openConversation()`
+  validates canonical `scope.cwd`, `scope.birdHome`, clean absolute `entry`,
+  32-hex `runId`, and an unaborted `AbortSignal` before spawning
+  `process.execPath` with `[entry, "--mode", "rpc", "--no-session",
+"--magpie-plan-rpc", "<runId>.<nonce>"]` using a fresh 32-hex random
+  correlation nonce, sterile allowlisted environment plus `MAGPIE_HOME`,
+  private pipes (`["pipe", "pipe", "pipe"]`), `shell: false`, and a dedicated
+  POSIX process group (`detached: true` on POSIX). Only `prompt` and
+  cancellation `abort` commands are ever sent on stdin. Incoming stdout JSONL
+  is framed strictly on LF (`0x0a`, trimming optional trailing `\r`) with a
+  pre-parse 4 MiB byte cap (`MAX_RPC_FRAME_BYTES`) and fatal UTF-8 decoding;
+  stderr is drained continuously into a bounded 16 KiB tail so pipes never
+  stall.
+- **Readiness, settlement, and candidate reset semantics:** No prompt is ever
+  sent until an `extension_ui_request` with `method: "setStatus"`,
+  `statusKey: "magpie-plan"`, `phase: "ready"`, `promptOrdinal: 0`, and
+  matching `runId`, `correlation`, and `cwd` arrives within the 5-minute
+  startup timeout (`PLANNING_STARTUP_TIMEOUT_MS`). Initial unready
+  `magpie-runtime` placeholders before readiness are ignored, while post-ready
+  `magpie-runtime` `"blocked ·"` transitions, `extension_error`, interactive
+  UI dialog requests (`confirm`, `select`, `input`, `editor`), duplicate
+  `ready` signals, process errors, or premature EOF fail closed immediately.
+  Each serial `prompt()` is bounded to M4's 60-minute wall budget
+  (`PLANNING_PROMPT_TIMEOUT_MS = WALL_BUDGET_MS`) and requires all four
+  conditions without retry: a single correlated `response` with
+  `command: "prompt"`, `success: true`, and `data.disposition === "started"`
+  (rejecting `"queued"`, `"handled"`, and preflight errors), a final assistant
+  `message_end` with `stopReason: "stop"` carrying nonblank well-formed text
+  blocks within 64 KiB (`MAX_PLANNING_RESPONSE_BYTES`, ignoring `thinking`
+  blocks, `message_update` deltas, and tool-bearing turns), exactly one
+  matching `magpie-plan` `settled` status for the current monotonic
+  `promptOrdinal` (rejecting stale or duplicate ordinals), and an unaborted
+  `agent_settled` (`aborted === false`). Candidate text is reset between
+  prompts, on every `turn_start`, and on non-`"stop"` or tool-bearing
+  `turn_end` events.
+- **Failure cleanup and abnormal-exit reaping:** On any startup or prompt
+  failure, protocol fault, timeout, or `AbortSignal` cancellation,
+  `openConversation()` sends one cancellation `abort` command when stdin is
+  still writable, ends stdin, resumes and drains stdout/stderr, and awaits
+  child exit before rejecting the failed call. If the child does not exit
+  within 5 seconds (`PLANNING_SHUTDOWN_GRACE_MS`), Magpie sends `SIGTERM` to
+  the owned POSIX process group and escalates to `SIGKILL` (plus pipe
+  destruction) after 5 more seconds (`PLANNING_KILL_GRACE_MS`). `close()` is
+  idempotent, closes stdin and reaps the child with the same escalation
+  schedule, and rejects any abnormal child exit (nonzero exit code, signal
+  termination, spawn error, escalated kill, or unexpected idle crash) before
+  publishing a draft or progress record.
+- **Correlated stock reads and fresh citation verification:**
+  `createVisibleReadTracker()` pairs unique top-level stock `read`
+  `tool_execution_start` and `tool_execution_end` events by `toolCallId`,
+  exact lexically safe relative `path`, and 1-based `offset`/`limit`.
+  Duplicate call IDs poison and drop any retained entry; error results,
+  non-`read` tools, nested calls, images (any non-`text` content block or
+  `imageUnsupportedByModel`), directory redirects (`readDirRedirect`),
+  first-line byte-overflow notices, `[Showing lines ...]` truncation footers,
+  and `[N more lines in file...]` paging footers are excluded, and retained
+  in-memory data is capped (`MAX_RETAINED_READS = 256`,
+  `MAX_RETAINED_READ_BYTES = 4 MiB`, `MAX_SINGLE_READ_BYTES = 64 KiB`,
+  `MAX_SINGLE_READ_LINES = 2000`, `MAX_TRACKED_TOOL_CALLS = 1024`).
+  `verifyFindings()` validates workspace and `birdHome` intactness around a
+  live `enumerateDetailed()` check, reads each unique cited file fresh through
+  an `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` handle with pre/post stat and safe
+  parent-chain verification and fatal UTF-8 decoding, normalizes LF and CRLF
+  line endings identically to stock `read`, and requires every finding's
+  exact 1-based line to match both the latest covering `VisibleRead` and the
+  fresh file while containing the exact excerpt. Any invented, unread,
+  out-of-range, changed, truncated-away, or ineligible citation rejects with
+  an actionable `--magpie-plan` remedy, including an explicit failure when no
+  grounded finding survives.

@@ -94,6 +94,8 @@ export type RunCliOptions = {
   handlers?: Readonly<CliServerHandlers>;
   /** Reset resident state before this run (`"warm"` or `"cold"`). */
   initialResident?: "warm" | "cold";
+  /** Optional marker path causing child `magpieModelLock.ts` reads to fail. */
+  failMagpieReloadMarkerPath?: string;
   /** Bounded execution timeout in milliseconds (defaults to 20000 ms). */
   timeoutMs?: number;
 };
