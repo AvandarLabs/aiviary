@@ -79,6 +79,7 @@ export type ReviewScopeLimits = {
   treeDigest: string;
   eligiblePathCount: number;
   omittedListingCount: number;
+  excludedListingCount: number;
   omissions: Record<string, number>;
   notes: string[];
 };
@@ -338,8 +339,9 @@ export function buildReview(plan: Readonly<SavedPlan>): Review {
       sourceMode: source.tree.sourceMode,
       cwd: source.tree.cwd,
       treeDigest: source.tree.digest,
-      eligiblePathCount: source.tree.presentPaths.length,
+      eligiblePathCount: source.tree.pathListing.totalCount,
       omittedListingCount: source.tree.pathListing.omittedCount,
+      excludedListingCount: source.tree.pathListing.excludedCount,
       omissions: { ...source.tree.omissions },
       notes: [..._SCOPE_LIMIT_NOTES],
     },
@@ -574,7 +576,7 @@ function _formatScopeAndFooterLines(
     "Scope limits:",
     `  Workspace (${scopeLimits.sourceMode}): ${escapeForDisplay(scopeLimits.cwd)}`,
     `  Tree digest: ${scopeLimits.treeDigest}`,
-    `  Eligible files: ${scopeLimits.eligiblePathCount} (listing omitted: ${scopeLimits.omittedListingCount}, scan omissions: ${omissionSummary})`,
+    `  Eligible files: ${scopeLimits.eligiblePathCount} (listing omitted: ${scopeLimits.omittedListingCount}, lexical exclusions: ${scopeLimits.excludedListingCount}, scan omissions: ${omissionSummary})`,
     ...scopeLimits.notes.map((note) => {
       return `  - ${note}`;
     }),

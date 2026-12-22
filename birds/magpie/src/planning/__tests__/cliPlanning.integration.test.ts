@@ -1109,5 +1109,107 @@ describe("magpie --magpie-plan real CLI integration", () => {
     });
     expect(preAbortedHelp.code).toBe(1);
     expect(preAbortedHelp.stdout).toBe("");
+
+    // Interruption after the approval commit point (right before stdout emit):
+    // exits nonzero with empty stdout, reports durable approval, and directs to --status.
+    const draftFixture = await createTrackedFixture({
+      tracked: fixtures,
+      handlers: {
+        chat: createScriptedChatHandler([
+          createToolCallStep(
+            makeReadToolCallFromOptions({
+              id: "read_post_1",
+              path: "src/date.ts",
+            }),
+          ),
+          createTextReplyStep(_buildStandardZeroQuestionsJson()),
+          createTextReplyStep(
+            _buildDraftJson({
+              goal: "Reject impossible dates",
+              useDatesCheck: false,
+            }),
+          ),
+        ]),
+      },
+    });
+    await _seedDatesProject(draftFixture.project);
+    const pendingCli = await draftFixture.runCli({
+      args: [
+        "--magpie-plan",
+        "--goal",
+        "Reject impossible dates",
+        "--depth",
+        "standard",
+      ],
+    });
+    expect(pendingCli.code, pendingCli.stderr).toBe(0);
+    const pendingPayload = JSON.parse(pendingCli.stdout) as {
+      runId: string;
+      draftSha256: string;
+    };
+
+    const postCommitController = new AbortController();
+    const postStdoutChunks: string[] = [];
+    const postStderrChunks: string[] = [];
+    const postStdoutSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(((chunk: string | Uint8Array): boolean => {
+        postStdoutChunks.push(
+          typeof chunk === "string"
+            ? chunk
+            : Buffer.from(chunk).toString("utf8"),
+        );
+        return true;
+      }) as typeof process.stdout.write);
+    const postStderrSpy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(((chunk: string | Uint8Array): boolean => {
+        const text =
+          typeof chunk === "string"
+            ? chunk
+            : Buffer.from(chunk).toString("utf8");
+        postStderrChunks.push(text);
+        if (text.includes("Approved spec and plan")) {
+          postCommitController.abort();
+        }
+        return true;
+      }) as typeof process.stderr.write);
+    let postCommitExitCode = 0;
+    try {
+      postCommitExitCode = await runPlanning({
+        argv: [
+          "--resume",
+          pendingPayload.runId,
+          "--approve",
+          pendingPayload.draftSha256,
+          "--non-interactive",
+        ],
+        entry: MAGPIE_MAIN_PATH,
+        cwd: draftFixture.project,
+        home: draftFixture.birdHome,
+        version: "0.1.0",
+        signal: postCommitController.signal,
+      });
+    } finally {
+      postStdoutSpy.mockRestore();
+      postStderrSpy.mockRestore();
+    }
+    expect(postCommitExitCode).toBe(1);
+    expect(postStdoutChunks.join("")).toBe("");
+    const postStderr = postStderrChunks.join("");
+    expect(postStderr).toContain("approval");
+    expect(postStderr).toContain("durable");
+    expect(postStderr).toContain(`--resume ${pendingPayload.runId} --status`);
+
+    const statusAfterPostCommit = await draftFixture.runCli({
+      args: ["--magpie-plan", "--resume", pendingPayload.runId, "--status"],
+    });
+    expect(statusAfterPostCommit.code, statusAfterPostCommit.stderr).toBe(0);
+    const statusJson = JSON.parse(statusAfterPostCommit.stdout) as {
+      state: string;
+      receipt?: { draftSha256: string };
+    };
+    expect(statusJson.state).toBe("approved");
+    expect(statusJson.receipt?.draftSha256).toBe(pendingPayload.draftSha256);
   }, 60_000);
 });

@@ -68,6 +68,7 @@ export type PlanTreeGitBinding = {
 export type EligiblePathListing = {
   paths: string[];
   omittedCount: number;
+  excludedCount: number;
   totalCount: number;
   byteLength: number;
 };
@@ -150,9 +151,12 @@ function _toDecimalFileIdentity(
 }
 
 /**
- * Builds a deterministic UTF-16 code-unit sorted listing of whole eligible
- * names fitting within `maxBytes` UTF-8 bytes (default 16 KiB), reporting the
- * exact count of omitted names without ever truncating a filename.
+ * Builds a deterministic UTF-16 code-unit sorted listing of lexically readable
+ * whole eligible names fitting within `maxBytes` UTF-8 bytes (default 16 KiB).
+ *
+ * Filters names through `isSafePlanningRelativePath` before budgeting so
+ * unreadable names never consume listing space and are counted separately in
+ * `excludedCount` while `omittedCount` counts readable names past the byte cap.
  */
 export function buildEligiblePathListing(
   paths: readonly string[],
@@ -161,11 +165,15 @@ export function buildEligiblePathListing(
   if (!Number.isInteger(maxBytes) || maxBytes < 0) {
     throw new Error("Path listing byte limit must be a non-negative integer.");
   }
-  const uniqueSorted = Array.from(new Set(paths)).sort(_compareCodeUnits);
+  const uniquePaths = Array.from(new Set(paths));
+  const readableSorted = uniquePaths
+    .filter(isSafePlanningRelativePath)
+    .sort(_compareCodeUnits);
+  const excludedCount = uniquePaths.length - readableSorted.length;
   const included: string[] = [];
   let byteLength = 0;
   let stopped = false;
-  uniqueSorted.forEach((relativePath) => {
+  readableSorted.forEach((relativePath) => {
     if (stopped) {
       return;
     }
@@ -180,8 +188,9 @@ export function buildEligiblePathListing(
   });
   return {
     paths: included,
-    omittedCount: uniqueSorted.length - included.length,
-    totalCount: uniqueSorted.length,
+    omittedCount: readableSorted.length - included.length,
+    excludedCount,
+    totalCount: readableSorted.length,
     byteLength,
   };
 }

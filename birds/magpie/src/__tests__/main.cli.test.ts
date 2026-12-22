@@ -212,4 +212,119 @@ describe("Magpie's skill discovery", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   }, 20000);
+
+  it("lazy-loads planning modules so ordinary --version and --help invocations never import runPlanning or store", () => {
+    const mainPath = fileURLToPath(new URL("../main.ts", import.meta.url));
+    const runProbe = (args: string[]) => {
+      return spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+          import { registerHooks } from "node:module";
+          const loadedUrls = [];
+          registerHooks({
+            resolve(specifier, context, nextResolve) {
+              const resolved = nextResolve(specifier, context);
+              loadedUrls.push(resolved.url);
+              return resolved;
+            },
+          });
+          process.argv = ${JSON.stringify([process.execPath, mainPath, ...args])};
+          await import(${JSON.stringify(mainPath)});
+          process.stderr.write("LOADED_PLANNING=" + JSON.stringify(loadedUrls.filter((u) => u.includes("/planning/"))) + "\\n");
+          `,
+        ],
+        {
+          env: {
+            PATH: process.env["PATH"],
+            HOME: process.env["HOME"],
+          },
+          encoding: "utf8",
+          timeout: 15_000,
+          input: "",
+        },
+      );
+    };
+
+    const versionResult = runProbe(["--version"]);
+    expect(versionResult.status, versionResult.stderr).toBe(0);
+    expect(versionResult.stdout).toMatch(/^magpie \d+\.\d+\.\d+ \(pi .+\)\n$/);
+    const versionLoadedMatch = /LOADED_PLANNING=(\[.*\])/.exec(
+      versionResult.stderr,
+    );
+    expect(versionLoadedMatch).not.toBeNull();
+    const versionLoaded = JSON.parse(
+      versionLoadedMatch?.[1] ?? "[]",
+    ) as string[];
+    expect(
+      versionLoaded.some((url) => {
+        return (
+          url.endsWith("/planning/runPlanning.ts") ||
+          url.endsWith("/planning/store.ts") ||
+          url.endsWith("/planning/args.ts")
+        );
+      }),
+    ).toBe(false);
+
+    const helpResult = runProbe(["--help"]);
+    expect(helpResult.status, helpResult.stderr).toBe(0);
+    expect(helpResult.stdout).toContain("MAGPIE_HOME");
+    const helpLoadedMatch = /LOADED_PLANNING=(\[.*\])/.exec(helpResult.stderr);
+    expect(helpLoadedMatch).not.toBeNull();
+    const helpLoaded = JSON.parse(helpLoadedMatch?.[1] ?? "[]") as string[];
+    expect(
+      helpLoaded.some((url) => {
+        return (
+          url.endsWith("/planning/runPlanning.ts") ||
+          url.endsWith("/planning/store.ts") ||
+          url.endsWith("/planning/args.ts")
+        );
+      }),
+    ).toBe(false);
+
+    // Even importing `args.ts` directly must not eagerly load `store.ts`.
+    const argsPath = fileURLToPath(
+      new URL("../planning/args.ts", import.meta.url),
+    );
+    const argsProbe = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        `
+        import { registerHooks } from "node:module";
+        const loadedUrls = [];
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            const resolved = nextResolve(specifier, context);
+            loadedUrls.push(resolved.url);
+            return resolved;
+          },
+        });
+        await import(${JSON.stringify(argsPath)});
+        process.stderr.write("ARGS_LOADED=" + JSON.stringify(loadedUrls.filter((u) => u.includes("/planning/"))) + "\\n");
+        `,
+      ],
+      {
+        env: { PATH: process.env["PATH"], HOME: process.env["HOME"] },
+        encoding: "utf8",
+        timeout: 15_000,
+        input: "",
+      },
+    );
+    expect(argsProbe.status, argsProbe.stderr).toBe(0);
+    const argsLoadedMatch = /ARGS_LOADED=(\[.*\])/.exec(argsProbe.stderr);
+    expect(argsLoadedMatch).not.toBeNull();
+    const argsLoaded = JSON.parse(argsLoadedMatch?.[1] ?? "[]") as string[];
+    expect(
+      argsLoaded.some((url) => {
+        return (
+          url.endsWith("/planning/store.ts") ||
+          url.endsWith("/planning/runPlanning.ts")
+        );
+      }),
+    ).toBe(false);
+  }, 20000);
 });

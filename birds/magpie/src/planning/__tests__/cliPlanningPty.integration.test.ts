@@ -67,6 +67,7 @@ type PlanReviewScopeLimits = {
   treeDigest: string;
   eligiblePathCount: number;
   omittedListingCount: number;
+  excludedListingCount: number;
   omissions: Record<string, number>;
   notes: string[];
 };

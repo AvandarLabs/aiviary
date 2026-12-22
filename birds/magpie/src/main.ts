@@ -9,8 +9,10 @@ import {
   writeMagpieModelsConfig,
 } from "./model/MagpieModelHelpers/MagpieModelHelpers.ts";
 import { MAGPIE_MODEL } from "./model/prescription/prescription.ts";
-import { MAGPIE_PLAN_FLAG, isPlanningInvocation } from "./planning/args.ts";
-import { runPlanning } from "./planning/runPlanning.ts";
+import {
+  MAGPIE_PLAN_FLAG,
+  isPlanningInvocation,
+} from "./planning/invocation.ts";
 
 /**
  * `magpie`: Magpie, an isolated local-model pi harness.
@@ -51,6 +53,7 @@ if (isPlanningInvocation(rawArgv)) {
   process.on("SIGTERM", onSignal);
   process.on("SIGHUP", onSignal);
   try {
+    const { runPlanning } = await import("./planning/runPlanning.ts");
     const cwd = process.cwd();
     const planningArgv =
       rawArgv[0] === MAGPIE_PLAN_FLAG ? rawArgv.slice(1) : rawArgv;

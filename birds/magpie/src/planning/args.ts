@@ -4,17 +4,18 @@ import {
   parseChecks,
   type Selection,
 } from "../guards/evidence/declarations/declarationsHelpers.ts";
+import { MAGPIE_PLAN_FLAG } from "./invocation.ts";
 import {
   MAX_PROSE_BYTES,
   PLANNING_DEPTH_SCHEMA,
+  PLAN_RUN_ID_PATTERN,
+  SHA256_HEX_PATTERN,
   isWellFormedUtf16,
   parseStrictJsonObject,
   type PlanningDepth,
 } from "./records.ts";
-import { PLAN_RUN_ID_PATTERN, SHA256_HEX_SCHEMA } from "./store.ts";
 
-/** Leading CLI flag reserving the opt-in Magpie planning workflow. */
-export const MAGPIE_PLAN_FLAG = "--magpie-plan" as const;
+export { MAGPIE_PLAN_FLAG, isPlanningInvocation } from "./invocation.ts";
 
 const _HELP_FIX = "Run `magpie --magpie-plan --help` for planning options.";
 const _RESUME_ACTION_NAMES = [
@@ -99,18 +100,6 @@ function _createErrorResult(
   fix = _HELP_FIX,
 ): PlanningErrorResult {
   return { kind: "error", message, fix };
-}
-
-/**
- * Returns `true` when raw CLI arguments reserve leading `--magpie-plan`
- * (including malformed `--magpie-plan=...` so it never falls back to coding).
- */
-export function isPlanningInvocation(argv: readonly string[]): boolean {
-  const first = argv[0];
-  return (
-    first === MAGPIE_PLAN_FLAG ||
-    (first !== undefined && first.startsWith(`${MAGPIE_PLAN_FLAG}=`))
-  );
 }
 
 /**
@@ -303,7 +292,7 @@ function _resolveResumeAction(
     return syntaxError ?? { kind: "answers", rawAnswers };
   }
   const rawDigest = collected.stringValues.get("approve") ?? "";
-  if (!SHA256_HEX_SCHEMA.safeParse(rawDigest).success) {
+  if (!SHA256_HEX_PATTERN.test(rawDigest)) {
     return _createErrorResult(
       "Approval requires an exact 64-character lowercase SHA-256 draft digest.",
       "Inspect the pending draft SHA-256 and pass --resume <id> --approve <64-hex>.",

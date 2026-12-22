@@ -65,9 +65,12 @@ import {
   OPTION_ID_SCHEMA,
   PLANNING_DEPTH_SCHEMA,
   PLANNING_RECORD_VERSION,
+  PLAN_RUN_ID_PATTERN,
   QUESTION_ID_SCHEMA,
   QUESTION_SCHEMA,
+  SHA256_HEX_PATTERN,
   deriveCoverage,
+  isSafePlanningRelativePath,
   isWellFormedUtf16,
   type CoverageRow,
   type Draft,
@@ -85,8 +88,7 @@ import {
   type TreeBinding,
 } from "./workspace.ts";
 
-/** Strict 32-character lowercase hexadecimal planning run identifier regex. */
-export const PLAN_RUN_ID_PATTERN = /^[0-9a-f]{32}$/;
+export { PLAN_RUN_ID_PATTERN } from "./records.ts";
 
 /** Maximum byte size permitted for one private `progress.json` record (16 MiB). */
 export const MAX_PROGRESS_BYTES = 16 * 1024 * 1024;
@@ -112,7 +114,6 @@ export const LOCK_FILENAME = ".lock";
 /** Filename for the persistent marker retained after uncertain publication. */
 export const BLOCKING_MARKER_FILENAME = ".publication-blocked";
 
-const _SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const _JSON_TOKEN_PATTERN = /"(?:\\.|[^"\\])*"|[{}[\]:,]|[^\s{}[\]:,"]+/g;
 const _PRIVATE_DIR_MODE = 0o700;
 const _PRIVATE_FILE_MODE = 0o600;
@@ -178,7 +179,7 @@ const _VALID_RELATIVE_PATH_SCHEMA = z.string().refine((value) => {
 const _PLAN_RUN_ID_SCHEMA = z.string().regex(PLAN_RUN_ID_PATTERN);
 
 /** Strict Zod schema for a 64-hex lowercase SHA-256 digest. */
-export const SHA256_HEX_SCHEMA = z.string().regex(_SHA256_HEX_PATTERN);
+export const SHA256_HEX_SCHEMA = z.string().regex(SHA256_HEX_PATTERN);
 
 const _PINNED_FILE_REF_SCHEMA = z.strictObject({
   identity: DECIMAL_FILE_IDENTITY_SCHEMA,
@@ -232,8 +233,11 @@ const _OMISSIONS_SCHEMA = z
   .pipe(_OMISSIONS_RECORD_SCHEMA);
 
 const _ELIGIBLE_PATH_LISTING_SCHEMA = z.strictObject({
-  paths: z.array(_VALID_RELATIVE_PATH_SCHEMA).max(MAX_CHECKPOINT_FILES),
+  paths: z
+    .array(_VALID_RELATIVE_PATH_SCHEMA.refine(isSafePlanningRelativePath))
+    .max(MAX_CHECKPOINT_FILES),
   omittedCount: _NONNEGATIVE_SAFE_INT,
+  excludedCount: _NONNEGATIVE_SAFE_INT,
   totalCount: _NONNEGATIVE_SAFE_INT,
   byteLength: _NONNEGATIVE_SAFE_INT.max(MAX_PLAN_PATH_LISTING_BYTES),
 });
@@ -512,8 +516,21 @@ type PublishExclusivePlanFileOptions = {
   filePrefix: string;
   payload: Buffer;
   maxBytes: number;
+  signal?: AbortSignal;
   io: EffectivePlanStoreIo;
   beforeLink?: () => Promise<void> | void;
+};
+
+type SubmitExclusiveLinkOptions = {
+  scope: WorkspaceScope;
+  runId: string;
+  lock: HeldPlanLock;
+  tempPath: string;
+  targetPath: string;
+  filePrefix: string;
+  beforeLink?: () => Promise<void> | void;
+  signal?: AbortSignal;
+  io: EffectivePlanStoreIo;
 };
 
 type ReadPlanWithIoOptions = {
@@ -1926,9 +1943,54 @@ async function _replaceProgressAtomically(
 }
 
 /**
+ * Runs pre-link validations, samples `signal` synchronously inside temp-file
+ * cleanup protection, and submits the exclusive `link()` commit point.
+ */
+async function _validateAndSubmitExclusiveLink(
+  options: Readonly<SubmitExclusiveLinkOptions>,
+): Promise<void> {
+  let linkPromise: Promise<void>;
+  let submitted = false;
+  try {
+    await options.beforeLink?.();
+    await _assertHeldLockIntact({
+      scope: options.scope,
+      runId: options.runId,
+      lock: options.lock,
+      io: options.io,
+    });
+    if (options.signal?.aborted) {
+      throw new Error(
+        `Planning ${options.filePrefix} cancelled before publication.`,
+        { cause: options.signal.reason },
+      );
+    }
+    options.lock.markAmbiguous(`${options.filePrefix}-publish`);
+    submitted = true;
+    linkPromise = options.io.link(options.tempPath, options.targetPath);
+  } catch (error: unknown) {
+    if (!submitted) {
+      await _cleanupFailedTempFile({
+        handle: undefined,
+        tempPath: options.tempPath,
+        wasCreated: true,
+        lock: options.lock,
+        io: options.io,
+      });
+    }
+    throw error;
+  }
+  await linkPromise;
+}
+
+/**
  * Publishes an immutable private file (`draft.json` or `decision.json`)
  * exclusively under the held lock via synced temp file, `link`, `unlink`, and
  * directory sync without ever overwriting an existing target.
+ *
+ * The synchronous `link()` submission after final lock validation is the
+ * publication commit point: cancellations sampled before it clean up the temp
+ * file without creating the target or blocking marker.
  */
 export async function publishExclusivePlanFile(
   options: Readonly<PublishExclusivePlanFileOptions>,
@@ -1940,20 +2002,21 @@ export async function publishExclusivePlanFile(
     maxBytes: options.maxBytes,
     io: options.io,
   });
-  await _assertReadyBeforePublish({
-    scope: options.scope,
-    runId: options.runId,
-    lock: options.lock,
-    tempPath,
-    beforePublish: options.beforeLink,
-    io: options.io,
-  });
   const targetPath = join(
     options.lock.directories.runDirectory,
     options.fileName,
   );
-  options.lock.markAmbiguous(`${options.filePrefix}-publish`);
-  await options.io.link(tempPath, targetPath);
+  await _validateAndSubmitExclusiveLink({
+    scope: options.scope,
+    runId: options.runId,
+    lock: options.lock,
+    tempPath,
+    targetPath,
+    filePrefix: options.filePrefix,
+    beforeLink: options.beforeLink,
+    signal: options.signal,
+    io: options.io,
+  });
   await options.io.unlink(tempPath);
   return _syncAndVerifyPublishedFile({
     runDirectory: options.lock.directories.runDirectory,

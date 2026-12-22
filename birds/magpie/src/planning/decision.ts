@@ -270,6 +270,66 @@ function _assertDecisionReadBackMatches(
   }
 }
 
+/**
+ * Builds the post-commit interruption error naming the durable decision state
+ * and directing the caller to inspect it via `--status`.
+ */
+export function createPostCommitInterruptError(
+  plan: Readonly<SavedPlan>,
+  cause?: unknown,
+): Error {
+  const outcomeLabel = plan.state === "approved" ? "approval" : "decline";
+  const digestNote =
+    plan.draftSha256 === undefined ? "" : ` (draft ${plan.draftSha256})`;
+  return new Error(
+    `Planning ${outcomeLabel} was interrupted after publication became durable for run ${plan.runId}${digestNote}. Inspect saved state with: magpie --magpie-plan --resume ${plan.runId} --status`,
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+/** Reconciles unlocked disk state after a post-commit abort and throws. */
+async function _reconcileAndThrowPostCommitInterrupt(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    saved: Readonly<SavedPlan>;
+    signal: AbortSignal;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<never> {
+  const { scope, saved, signal, io } = options;
+  let reconciled: SavedPlan;
+  try {
+    reconciled = await readPlanWithIo({
+      scope,
+      id: saved.runId,
+      expectedPlansIdentity: toFileIdentity(
+        saved.directories.plansDirectoryIdentity,
+      ),
+      expectedRunIdentity: toFileIdentity(
+        saved.directories.runDirectoryIdentity,
+      ),
+      allowLock: false,
+      io,
+    });
+  } catch (error: unknown) {
+    throw new Error(
+      `Planning decision was interrupted after the publication commit point for run ${saved.runId}; failed to reconcile final state. Inspect with: magpie --magpie-plan --resume ${saved.runId} --status`,
+      { cause: error },
+    );
+  }
+  if (
+    reconciled.state !== saved.state ||
+    reconciled.draftSha256 !== saved.draftSha256 ||
+    !arePinnedFileRefsEqual(reconciled.files.decision, saved.files.decision)
+  ) {
+    throw new Error(
+      `Planning decision was interrupted after the publication commit point for run ${saved.runId}; durable state mismatch. Inspect with: magpie --magpie-plan --resume ${saved.runId} --status`,
+      { cause: signal.reason },
+    );
+  }
+  throw createPostCommitInterruptError(reconciled, signal.reason);
+}
+
 /** Publishes `decision.json` exclusively, rereads from disk, and verifies it. */
 async function _publishAndVerifyDecision(
   options: Readonly<{
@@ -290,6 +350,7 @@ async function _publishAndVerifyDecision(
     filePrefix: "decision",
     payload: _encodeDecisionRecord({ current, validated }),
     maxBytes: MAX_DECISION_BYTES,
+    signal,
     io,
     beforeLink: () => {
       return _assertReviewedFilesBeforeLink({
@@ -412,7 +473,7 @@ export async function decidePlan(
 ): Promise<SavedPlan> {
   const validated = _validateDecideInputs(options);
   const io = makeEffectivePlanStoreIo(options.io);
-  return withPlanRunLock({
+  const saved = await withPlanRunLock({
     scope: options.scope,
     runId: options.expected.runId,
     expectedPlansIdentity: toFileIdentity(
@@ -434,4 +495,13 @@ export async function decidePlan(
       });
     },
   });
+  if (options.signal?.aborted) {
+    await _reconcileAndThrowPostCommitInterrupt({
+      scope: options.scope,
+      saved,
+      signal: options.signal,
+      io,
+    });
+  }
+  return saved;
 }

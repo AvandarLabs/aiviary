@@ -832,6 +832,7 @@ describe("planning tree drift, retention, scope checks, bounds, and 16 KiB listi
     expect(small).toEqual({
       paths: ["B.ts", "_a.ts", "a.ts"],
       omittedCount: 0,
+      excludedCount: 0,
       totalCount: 3,
       byteLength: Buffer.byteLength("B.ts\n_a.ts\na.ts", "utf8"),
     });
@@ -862,14 +863,95 @@ describe("planning tree drift, retention, scope checks, bounds, and 16 KiB listi
     );
 
     // Exact boundary: 16,384 bytes fits; adding 1 more path (with newline) omits it.
-    const exactSingle = "a".repeat(MAX_PLAN_PATH_LISTING_BYTES);
-    const exactResult = buildEligiblePathListing([exactSingle, "z.ts"]);
+    const exactParts = [
+      ...Array.from({ length: 8 }, (_unused, index) => {
+        return `a${index}/${"x".repeat(1997)}`;
+      }),
+      `a8/${"x".repeat(373)}`,
+    ];
+    expect(Buffer.byteLength(exactParts.join("\n"), "utf8")).toBe(
+      MAX_PLAN_PATH_LISTING_BYTES,
+    );
+    const exactResult = buildEligiblePathListing([...exactParts, "z.ts"]);
     expect(exactResult).toEqual({
-      paths: [exactSingle],
+      paths: exactParts,
       omittedCount: 1,
-      totalCount: 2,
+      excludedCount: 0,
+      totalCount: 10,
       byteLength: MAX_PLAN_PATH_LISTING_BYTES,
     });
+  });
+
+  it("filters out lexically unreadable planning paths before budgeting 16 KiB while retaining them in scanPlanTree", async () => {
+    // Names rejected by `isSafePlanningRelativePath` are excluded before budgeting
+    // and never consume the model-visible byte allowance.
+    const hugeAtName = `@${"x".repeat(100)}.ts`;
+    const filtered = buildEligiblePathListing(
+      [
+        "@types.ts",
+        hugeAtName,
+        "~/home.ts",
+        "file:doc.ts",
+        "bad\u00A0space.ts",
+        "sub\\back.ts",
+        ".env",
+        "node_modules/pkg/index.js",
+        "a".repeat(2049),
+        "a.ts",
+        "z.ts",
+      ],
+      16,
+    );
+    expect(filtered).toEqual({
+      paths: ["a.ts", "z.ts"],
+      omittedCount: 0,
+      excludedCount: 9,
+      totalCount: 2,
+      byteLength: Buffer.byteLength("a.ts\nz.ts", "utf8"),
+    });
+
+    // Real Git repo with `@types.ts`: retained in `initialPaths`/`presentPaths`
+    // and digest-bound for drift detection, but excluded from `pathListing.paths`.
+    const fixture = await createCheckpointTempFixture();
+    await initCheckpointGitRepo(fixture.cwd);
+    await _writeDatesFixtureFile(fixture.cwd);
+    const atTypesPath = join(fixture.cwd, "@types.ts");
+    await writeFile(atTypesPath, "export type X = number;\n", "utf8");
+    await runCheckpointGit({
+      repositoryDirectory: fixture.cwd,
+      args: ["add", "src/date.ts", "@types.ts"],
+    });
+    await runCheckpointGit({
+      repositoryDirectory: fixture.cwd,
+      args: ["commit", "-m", "add @types.ts"],
+    });
+
+    const scope = await createPlanningScope({
+      cwd: fixture.cwd,
+      home: join(fixture.root, "at-types-home"),
+      create: true,
+    });
+    const firstScan = await scanPlanTree({
+      scope,
+      runId: _PLAN_RUN_ID,
+      declarationDigest: _EMPTY_DIGEST,
+    });
+    expect(firstScan.initialPaths).toContain("@types.ts");
+    expect(firstScan.presentPaths).toContain("@types.ts");
+    expect(firstScan.pathListing.paths).toEqual(["README.md", "src/date.ts"]);
+    expect(firstScan.pathListing.excludedCount).toBe(1);
+    expect(firstScan.pathListing.totalCount).toBe(2);
+    expect(firstScan.pathListing.omittedCount).toBe(0);
+
+    // Editing `@types.ts` still changes the retained tree digest.
+    await writeFile(atTypesPath, "export type X = string;\n", "utf8");
+    const editedScan = await scanPlanTree({
+      scope,
+      runId: _PLAN_RUN_ID,
+      declarationDigest: _EMPTY_DIGEST,
+      retainedPaths: firstScan.initialPaths,
+    });
+    expect(editedScan.digest).not.toBe(firstScan.digest);
   });
 });
 

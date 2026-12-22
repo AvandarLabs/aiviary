@@ -60,6 +60,7 @@ type FakeChildHarness = {
   stdinEnded: () => boolean;
   isExited: () => boolean;
   emitStdout: (text: string | Buffer) => void;
+  endStdout: () => void;
   emitJson: (payload: Readonly<Record<string, unknown>>) => void;
   emitStderr: (text: string | Buffer) => void;
   emitStdoutError: (error: Error) => void;
@@ -293,6 +294,7 @@ function _createFakeStreamEmitters(
 ): Pick<
   FakeChildHarness,
   | "emitStdout"
+  | "endStdout"
   | "emitJson"
   | "emitStderr"
   | "emitStdoutError"
@@ -301,6 +303,9 @@ function _createFakeStreamEmitters(
   return {
     emitStdout: (text) => {
       runtime.stdout.write(text);
+    },
+    endStdout: () => {
+      runtime.stdout.end();
     },
     emitJson: (payload) => {
       runtime.stdout.write(`${JSON.stringify(payload)}\n`);
@@ -1243,5 +1248,111 @@ describe("planningConversation settlement authentication and fault handling", ()
     prematureSettledHarness.emitJson({ type: "agent_settled", aborted: false });
     await expect(prematurePrompt).rejects.toThrow(/settled|status/i);
     await prematureSettledConv.close();
+  });
+
+  it("surfaces M3 pre-readiness stderr refusal after early stdout EOF, enforces startup stderr cap, escapes unsafe output, and falls back on unknown stderr", async () => {
+    // 1. Early stdout EOF (empty stdout) followed asynchronously by a final stderr
+    // chunk containing M3 refusal + remedy, then child exits 1 with zero prompts.
+    const eofRefusalHarness = _createFakeChild({ autoExitOnStdinEnd: false });
+    const eofRefusalOpen = _openWithHarness({
+      harness: eofRefusalHarness,
+      startupTimeoutMs: 2_000,
+    });
+    eofRefusalHarness.emitStderr(
+      "… Loading inkling-2-mini-128k into Ollama (one-time load)...\n",
+    );
+    eofRefusalHarness.endStdout();
+    setTimeout(() => {
+      eofRefusalHarness.emitStderr(
+        [
+          "\u001b[91m❌ magpie: Cannot cold-load inkling-2-mini-128k (initial check): observed 34100000000 bytes (31.76 GiB) available, required at least 34359738368 bytes (32.00 GiB).\u001b[39m",
+          "\u001b[93m  ⚠️ Check `ollama ps`, free local memory or wait for other work to finish, then relaunch Magpie.\u001b[39m",
+          "",
+        ].join("\n"),
+      );
+      eofRefusalHarness.finishProcess(1, null);
+    }, 15);
+    let eofError: Error | undefined;
+    try {
+      await eofRefusalOpen;
+    } catch (error: unknown) {
+      eofError = error instanceof Error ? error : new Error(String(error));
+    }
+    expect(eofError).toBeDefined();
+    expect(eofError?.message).toContain(
+      "Cannot cold-load inkling-2-mini-128k (initial check)",
+    );
+    expect(eofError?.message).toContain("32.00 GiB");
+    expect(eofError?.message).toContain("Check `ollama ps`");
+    expect(eofError?.message).not.toContain("\u001b");
+    expect(eofRefusalHarness.sentPrompts).toHaveLength(0);
+
+    // 2. Escapes raw control bytes and bidi overrides inside startup refusal lines.
+    const unsafeCharsHarness = _createFakeChild({ autoExitOnStdinEnd: false });
+    const unsafeCharsOpen = _openWithHarness({ harness: unsafeCharsHarness });
+    unsafeCharsHarness.emitStderr(
+      "❌ magpie: Refused \u001b]0;spoof\u0007\u202ereason\n  ⚠️ Fix \u0007now\n",
+    );
+    unsafeCharsHarness.finishProcess(1, null);
+    let unsafeError: Error | undefined;
+    try {
+      await unsafeCharsOpen;
+    } catch (error: unknown) {
+      unsafeError = error instanceof Error ? error : new Error(String(error));
+    }
+    expect(unsafeError).toBeDefined();
+    expect(unsafeError?.message).toContain("\\x1b]0;spoof\\x07\\u202ereason");
+    expect(unsafeError?.message).toContain("\\x07now");
+    const hasRawUnsafeControl = [...(unsafeError?.message ?? "")].some(
+      (character) => {
+        const code = character.codePointAt(0) ?? 0;
+        return code <= 0x1f || code === 0x202e;
+      },
+    );
+    expect(hasRawUnsafeControl).toBe(false);
+    expect(unsafeCharsHarness.sentPrompts).toHaveLength(0);
+
+    // 3. Startup stderr size cap: flooding past the cap prevents late markers
+    // beyond the cap from growing unboundedly and falls back cleanly.
+    const cappedHarness = _createFakeChild({ autoExitOnStdinEnd: false });
+    const cappedOpen = _openWithHarness({ harness: cappedHarness });
+    cappedHarness.emitStderr("z".repeat(16_384));
+    cappedHarness.emitStderr(
+      "\n❌ magpie: Late error beyond cap\n  ⚠️ Late remedy\n",
+    );
+    cappedHarness.finishProcess(1, null);
+    await expect(cappedOpen).rejects.toThrow(
+      /closed stdout before emitting planning readiness|exited unexpectedly before readiness/i,
+    );
+    expect(cappedHarness.sentPrompts).toHaveLength(0);
+
+    // 4. Empty stderr keeps generic fallback with zero prompts sent.
+    const emptyHarness = _createFakeChild({ autoExitOnStdinEnd: false });
+    const emptyOpen = _openWithHarness({ harness: emptyHarness });
+    emptyHarness.endStdout();
+    setTimeout(() => {
+      emptyHarness.finishProcess(1, null);
+    }, 10);
+    await expect(emptyOpen).rejects.toThrow(
+      /closed stdout before emitting planning readiness/i,
+    );
+    expect(emptyHarness.sentPrompts).toHaveLength(0);
+
+    // 5. Buffer is cleared once readiness arrives so post-ready stderr is ignored.
+    const postReadyHarness = _createFakeChild();
+    const postReadyOpen = _openWithHarness({ harness: postReadyHarness });
+    postReadyHarness.emitStderr("… Starting Magpie\n");
+    postReadyHarness.emitReady();
+    const postReadyConv = await postReadyOpen;
+    postReadyHarness.emitStderr(
+      "❌ magpie: Late post-ready stderr should not affect active prompt\n",
+    );
+    const pending = postReadyConv.prompt("After ready");
+    await postReadyHarness.waitForSentCommands(1);
+    postReadyHarness.finishProcess(1, null);
+    await expect(pending).rejects.toThrow(
+      /closed stdout unexpectedly before settlement|exited unexpectedly/i,
+    );
+    await postReadyConv.close();
   });
 });

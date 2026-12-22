@@ -1382,19 +1382,19 @@ function _assertMeasuredStageWireMetrics(
   }>,
 ): void {
   const { stage1, stage2 } = options;
-  expect(stage1.userMessageBytes).toBe(1_213);
-  expect(stage1.addedUserBytesVsOrdinary).toBe(1_199);
-  expect(stage1.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(327);
-  expect(stage1.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(329);
+  expect(stage1.userMessageBytes).toBe(1_497);
+  expect(stage1.addedUserBytesVsOrdinary).toBe(1_483);
+  expect(stage1.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(398);
+  expect(stage1.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(400);
   expect(stage1.observedInputTokens).toBeGreaterThan(stage1.estimatedTokens);
   expect(stage1.turns).toBe(2);
   expect(stage1.reads).toBe(1);
   expect(stage1.elapsedMs).toBeGreaterThanOrEqual(0);
 
-  expect(stage2.userMessageBytes).toBe(1_737);
-  expect(stage2.addedUserBytesVsOrdinary).toBe(1_723);
-  expect(stage2.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(478);
-  expect(stage2.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(480);
+  expect(stage2.userMessageBytes).toBe(1_945);
+  expect(stage2.addedUserBytesVsOrdinary).toBe(1_931);
+  expect(stage2.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(536);
+  expect(stage2.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(538);
   expect(stage2.observedInputTokens).toBe(stage2.estimatedTokens);
   expect(stage2.turns).toBe(1);
   expect(stage2.reads).toBe(0);

@@ -4,6 +4,7 @@ import { isAbsolute } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { WALL_BUDGET_MS } from "../guards/bindGuards/bindGuards.types.ts";
 import type { WorkspaceScope } from "../guards/safety/safety.types.ts";
+import { escapeForDisplay } from "../guards/safety/safetyConfirmHelpers.ts";
 import { MAGPIE_RUNTIME_STATUS_KEY } from "../runtime/session/buildStatus.ts";
 import {
   createVisibleReadTracker,
@@ -16,13 +17,19 @@ import {
   buildPlanningChildArgvSuffix,
   parsePlanningStatusText,
 } from "./readPolicy.ts";
-import { MAX_PLANNING_RESPONSE_BYTES, isWellFormedUtf16 } from "./records.ts";
-import { PLAN_RUN_ID_PATTERN } from "./store.ts";
+import {
+  MAX_PLANNING_RESPONSE_BYTES,
+  PLAN_RUN_ID_PATTERN,
+  isWellFormedUtf16,
+} from "./records.ts";
 
 export type { VisibleRead } from "./citations.ts";
 
 /** Max UTF-8 bytes allowed for one incoming RPC JSONL frame (4 MiB). */
 export const MAX_RPC_FRAME_BYTES = 4 * 1024 * 1024;
+
+/** Max child stderr bytes retained strictly before planning readiness (4 KiB). */
+export const MAX_STARTUP_STDERR_BYTES = 4_096;
 
 /** Max milliseconds allowed for a planning RPC child to emit readiness (5m). */
 export const PLANNING_STARTUP_TIMEOUT_MS = 5 * 60_000;
@@ -40,6 +47,16 @@ const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
   fatal: true,
   ignoreBOM: true,
 });
+const _LOSSY_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: false,
+  ignoreBOM: true,
+});
+const _ESC = String.fromCharCode(0x1b);
+const _ANSI_SGR_SUFFIX_PATTERN = /^\[[0-9;]*m/;
+const _CHILD_ERROR_PREFIX = "❌ magpie:";
+const _CHILD_REMEDY_PREFIX = "⚠️";
+const _MAX_STARTUP_REASON_CHARS = 512;
+const _MAX_STARTUP_REMEDY_CHARS = 512;
 const _TURN_ACTIVITY_EVENTS = new Set([
   "turn_start",
   "turn_end",
@@ -171,6 +188,13 @@ type FrameBufferState = {
   pendingBytes: number;
 };
 
+type StartupStderrState = {
+  active: boolean;
+  chunks: Buffer[];
+  capturedBytes: number;
+  truncated: boolean;
+};
+
 type ConversationPhase = "starting" | "idle" | "prompting" | "closed";
 
 type ConversationState = {
@@ -184,6 +208,7 @@ type ConversationState = {
   readonly killProcessGroup: (pid: number, signal: NodeJS.Signals) => void;
   readonly abortCommandIds: Set<string>;
   readonly frameBuffer: FrameBufferState;
+  readonly startupStderr: StartupStderrState;
   readonly exitPromise: Promise<ProcessExitOutcome>;
   phase: ConversationPhase;
   sawRuntimeStartupStatus: boolean;
@@ -439,6 +464,151 @@ function _teardownAndReap(
   return state.teardownPromise;
 }
 
+/** Creates initial bounded pre-readiness stderr capture state. */
+function _createInitialStartupStderrState(): StartupStderrState {
+  return {
+    active: true,
+    chunks: [],
+    capturedBytes: 0,
+    truncated: false,
+  };
+}
+
+/** Releases any retained pre-readiness stderr buffer bytes immediately. */
+function _clearStartupStderr(state: ConversationState): void {
+  state.startupStderr.active = false;
+  state.startupStderr.chunks = [];
+  state.startupStderr.capturedBytes = 0;
+  state.startupStderr.truncated = false;
+}
+
+/** Buffers child stderr strictly before readiness up to `MAX_STARTUP_STDERR_BYTES`. */
+function _recordStartupStderrChunk(
+  state: ConversationState,
+  chunk: Buffer,
+): void {
+  if (!state.startupStderr.active || chunk.byteLength === 0) {
+    return;
+  }
+  const remaining =
+    MAX_STARTUP_STDERR_BYTES - state.startupStderr.capturedBytes;
+  if (remaining <= 0) {
+    state.startupStderr.truncated = true;
+    return;
+  }
+  const slice =
+    chunk.byteLength <= remaining ? chunk : chunk.subarray(0, remaining);
+  if (chunk.byteLength > remaining) {
+    state.startupStderr.truncated = true;
+  }
+  state.startupStderr.chunks.push(slice);
+  state.startupStderr.capturedBytes += slice.byteLength;
+}
+
+/** Decodes buffered startup stderr lossily and clears the buffer immediately. */
+function _drainStartupStderr(state: ConversationState): string {
+  const rawBytes =
+    state.startupStderr.capturedBytes === 0
+      ? Buffer.alloc(0)
+      : Buffer.concat(
+          state.startupStderr.chunks,
+          state.startupStderr.capturedBytes,
+        );
+  _clearStartupStderr(state);
+  return _LOSSY_UTF8_DECODER.decode(rawBytes);
+}
+
+/** Bounds an escaped startup diagnostic segment to `maxChars` code units. */
+function _boundStartupText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  return `${text.slice(0, maxChars - 3)}...`;
+}
+
+/** Removes pure ANSI SGR color sequences while preserving non-SGR escapes. */
+function _stripAnsiSgr(line: string): string {
+  const parts = line.split(_ESC);
+  if (parts.length === 1) {
+    return line;
+  }
+  return parts
+    .map((part, index) => {
+      if (index === 0) {
+        return part;
+      }
+      const match = _ANSI_SGR_SUFFIX_PATTERN.exec(part);
+      return match === null ? `${_ESC}${part}` : part.slice(match[0].length);
+    })
+    .join("");
+}
+
+/** Extracts an escaped single-line M3/launcher refusal from startup stderr. */
+function _extractStartupRefusalDiagnostic(
+  rawStderr: string,
+): string | undefined {
+  if (rawStderr.trim() === "") {
+    return undefined;
+  }
+  const lines = rawStderr.split(/\r?\n/).map(_stripAnsiSgr);
+  let matchIndex = -1;
+  lines.forEach((line, index) => {
+    if (line.trimStart().startsWith(_CHILD_ERROR_PREFIX)) {
+      matchIndex = index;
+    }
+  });
+  if (matchIndex === -1) {
+    return undefined;
+  }
+  const errorLine = lines[matchIndex] ?? "";
+  const prefixOffset = errorLine.indexOf(_CHILD_ERROR_PREFIX);
+  const rawReason = errorLine
+    .slice(prefixOffset + _CHILD_ERROR_PREFIX.length)
+    .trim();
+  if (rawReason === "") {
+    return undefined;
+  }
+  const escapedReason = _boundStartupText(
+    escapeForDisplay(rawReason),
+    _MAX_STARTUP_REASON_CHARS,
+  );
+  const nextLine = (lines[matchIndex + 1] ?? "").trim();
+  const rawRemedy = nextLine.startsWith(_CHILD_REMEDY_PREFIX)
+    ? nextLine.slice(_CHILD_REMEDY_PREFIX.length).trim()
+    : "";
+  if (rawRemedy === "") {
+    return `Planning RPC child refused startup before readiness: ${escapedReason}`;
+  }
+  const escapedRemedy = _boundStartupText(
+    escapeForDisplay(rawRemedy),
+    _MAX_STARTUP_REMEDY_CHARS,
+  );
+  return `Planning RPC child refused startup before readiness: ${escapedReason} Remedy: ${escapedRemedy}`;
+}
+
+/** Reaps an early-exiting child, drains startup stderr, and rejects startup. */
+function _failStartupWithStderr(
+  options: Readonly<{
+    state: ConversationState;
+    fallbackMessage: string;
+    sendAbort: boolean;
+  }>,
+): void {
+  const { state, fallbackMessage, sendAbort } = options;
+  if (state.phase !== "starting" || state.startup === undefined) {
+    return;
+  }
+  const startup = state.startup;
+  state.startup = undefined;
+  state.phase = "closed";
+  state.failedByOperation = true;
+  void _teardownAndReap(state, { sendAbort }).finally(() => {
+    const rawStderr = _drainStartupStderr(state);
+    const refusal = _extractStartupRefusalDiagnostic(rawStderr);
+    startup.reject(new Error(refusal ?? fallbackMessage));
+  });
+}
+
 /** Tears down and reaps the child before rejecting the active operation. */
 function _failConversation(
   state: ConversationState,
@@ -450,6 +620,7 @@ function _failConversation(
     state.startup = undefined;
     state.phase = "closed";
     state.failedByOperation = true;
+    _clearStartupStderr(state);
     void _teardownAndReap(state, options).finally(() => {
       startup.reject(error);
     });
@@ -487,6 +658,7 @@ function _completeStartupIfReady(
   }
   state.startup = undefined;
   state.phase = "idle";
+  _clearStartupStderr(state);
   startup.resolve();
 }
 
@@ -1038,11 +1210,22 @@ function _onStdoutEnd(state: ConversationState): void {
     }
   }
   if (!state.closingInitiated) {
-    const message =
-      state.phase === "starting"
-        ? "Planning RPC child closed stdout before emitting planning readiness."
-        : "Planning RPC child closed stdout unexpectedly before settlement.";
-    _failConversation(state, new Error(message), { sendAbort: false });
+    if (state.phase === "starting") {
+      _failStartupWithStderr({
+        state,
+        fallbackMessage:
+          "Planning RPC child closed stdout before emitting planning readiness.",
+        sendAbort: false,
+      });
+      return;
+    }
+    _failConversation(
+      state,
+      new Error(
+        "Planning RPC child closed stdout unexpectedly before settlement.",
+      ),
+      { sendAbort: false },
+    );
   }
 }
 
@@ -1072,13 +1255,16 @@ function _onChildExitOutcome(
     return;
   }
   if (!state.closingInitiated) {
-    _failConversation(
-      state,
-      new Error(
-        `Planning RPC child exited unexpectedly before readiness or settlement (code=${String(outcome.code)}, signal=${String(outcome.signal)}).`,
-      ),
-      { sendAbort: false },
-    );
+    const fallbackMessage = `Planning RPC child exited unexpectedly before readiness or settlement (code=${String(outcome.code)}, signal=${String(outcome.signal)}).`;
+    if (state.phase === "starting") {
+      _failStartupWithStderr({
+        state,
+        fallbackMessage,
+        sendAbort: false,
+      });
+      return;
+    }
+    _failConversation(state, new Error(fallbackMessage), { sendAbort: false });
   }
 }
 
@@ -1108,7 +1294,11 @@ function _onChildStreamError(
 /** Attaches stdin/stdout/stderr listeners with safe draining and faults. */
 function _attachStdioListeners(state: ConversationState): void {
   state.child.stdin?.on("error", () => {});
-  state.child.stderr?.on("data", () => {});
+  state.child.stderr?.on("data", (chunk: Buffer | string) => {
+    const buffer =
+      typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    _recordStartupStderrChunk(state, buffer);
+  });
   state.child.stderr?.on("error", (rawError) => {
     _onChildStreamError({ state, streamName: "stderr", rawError });
   });
@@ -1327,6 +1517,7 @@ function _createConversationState(
       options.openOptions.killProcessGroup ?? _defaultKillProcessGroup,
     abortCommandIds: new Set(),
     frameBuffer: { chunks: [], pendingBytes: 0 },
+    startupStderr: _createInitialStartupStderrState(),
     exitPromise,
     phase: "starting",
     sawRuntimeStartupStatus: false,

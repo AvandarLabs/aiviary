@@ -2537,8 +2537,15 @@ progress observations, or ledgers.
   rescans catches same-size edits, mode changes, deletions, and edits or
   deletions of initially visible files hidden by later ignore rules.
 - **Bounded path listing and live target validation (`buildEligiblePathListing`, `assertPlanTargets`):**
-  Eligible present names are sorted by UTF-16 code units and capped at `16 KiB`
-  UTF-8 (`16,384` bytes) of whole filenames with an exact omitted-name count.
+  Present scan rows are filtered through the shared planning-read lexical
+  predicate (`isSafePlanningRelativePath`, rejecting leading `@` aliases,
+  `~/` home aliases, `file:` URLs, backslashes, Unicode spaces, and >2 KiB
+  names) before budgeting `16 KiB` UTF-8 (`16,384` bytes) of UTF-16-sorted
+  whole filenames, while all original rows remain in `initialPaths`,
+  `presentPaths`, and the retained tree digest. Unreadable names never consume
+  the listing byte allowance and are accounted for separately in
+  `pathListing.excludedCount` (and `review.scopeLimits.excludedListingCount`)
+  alongside `omittedCount` (readable names past `16 KiB`) and `totalCount`.
   `assertPlanTargets()` verifies existing file targets against live workspace
   eligibility and validates new target paths through safe real ancestors,
   rejecting symlinks, hard links, case-alias mismatches, protected components
@@ -2635,10 +2642,14 @@ workspace, or executing project checks.
   while `draft.json` and `decision.json` are published exclusively via `link`
   plus `unlink` and are never overwritten. Pre-publish failures (short writes,
   temp fsync failures, or cancellation before `link`) clean up temporary files
-  without altering prior state. Interrupted publications or uncertain
-  post-publish directory syncs retain `.publication-blocked`, causing all
-  subsequent reads and mutations for that run to fail closed with a new-run
-  remedy.
+  without altering prior state. `publishExclusivePlanFile()` accepts an
+  optional `AbortSignal`, performs a synchronous cancellation check inside its
+  temp-cleanup protection after the final lock validation and immediately
+  before marking the operation ambiguous and invoking `link()`, and defines
+  that synchronous `link()` submission as the publication commit point.
+  Interrupted publications or uncertain post-publish directory syncs retain
+  `.publication-blocked`, causing all subsequent reads and mutations for that
+  run to fail closed with a new-run remedy.
 - **Frozen draft pinning and single decision gate:** `saveProgress()` persists
   inputs, tree binding, declarations, optional baseline pin, cited findings,
   questions, and strictly advancing resolutions. Once all questions are
@@ -2650,10 +2661,16 @@ workspace, or executing project checks.
   Unreferenced drafts, altered bytes, and identical-byte replacement inodes
   fail closed. `decidePlan()` requires a pending draft matching the supplied
   full 64-hex digest, reopens and verifies the draft identity and bytes under
-  lock, checks `AbortSignal` cancellation, runs full revalidation immediately
-  before `link`, and publishes one version-1 `decision.json` recording `runId`,
-  `approved` or `declined`, `draftSha256`, workspace identity, `treeDigest`,
-  `decidedAt`, and `terminal` or `flag` source. Only an intact matching
+  lock, checks `AbortSignal` cancellation (including synchronously inside
+  `publishExclusivePlanFile()` right before the `link()` commit point), runs
+  full revalidation immediately before `link`, and publishes one version-1
+  `decision.json` recording `runId`, `approved` or `declined`, `draftSha256`,
+  workspace identity, `treeDigest`, `decidedAt`, and `terminal` or `flag`
+  source. If interrupted after the `link()` commit point (including right
+  before CLI stdout emission), `decidePlan()` and `runPlanning()` finish
+  releasing the lock, reconcile the durable on-disk decision, exit nonzero
+  with empty stdout, report the durable decision state, and direct the caller
+  to `magpie --magpie-plan --resume <id> --status`. Only an intact matching
   approved decision plus intact referenced draft yields an `ApprovalReceipt`.
 - **Retention and manual cleanup:** Planning records under
   `<MAGPIE_HOME>/plans/<id>/` contain workspace paths, cited excerpts, answers,
@@ -2765,10 +2782,17 @@ planning progress or draft is saved.
   cancellation `abort` commands are ever sent on stdin. Incoming stdout JSONL
   is framed strictly on LF (`0x0a`, trimming optional trailing `\r`) with a
   pre-parse 4 MiB byte cap (`MAX_RPC_FRAME_BYTES`, releasing any buffered
-  chunks immediately on overflow) and fatal UTF-8 decoding; stderr is drained
-  continuously without retaining an unbounded buffer, and unexpected `stdout`
-  or `stderr` stream errors fail closed instead of crashing the parent
-  process.
+  chunks immediately on overflow) and fatal UTF-8 decoding; child stderr
+  retains a bounded startup-only buffer (`MAX_STARTUP_STDERR_BYTES = 4,096`
+  bytes) that is cleared as soon as planning readiness arrives (and drained
+  without buffering thereafter), and unexpected `stdout` or `stderr` stream
+  errors fail closed instead of crashing the parent process. If the child
+  closes stdout or exits before emitting readiness, `openConversation()` reaps
+  the child, drains the startup stderr buffer (capturing late final chunks
+  that arrive after early stdout EOF), recognizes Magpie's `❌ magpie:` /
+  `⚠️` M3 refusal and remedy lines (preserving M3 admission thresholds), and
+  emits a single escaped diagnostic via `escapeForDisplay()` while keeping a
+  generic fallback for empty or unrecognized output.
 - **Readiness, settlement, and candidate reset semantics:** No prompt is ever
   sent until an `extension_ui_request` with `method: "setStatus"`,
   `statusKey: "magpie-plan"`, `phase: "ready"`, `promptOrdinal: 0`, and
@@ -2839,11 +2863,13 @@ planning progress or draft is saved.
 
 `birds/magpie/src/main.ts` reserves only a leading `--magpie-plan` (including
 malformed `--magpie-plan=...` forms so planning errors never fall back to
-ordinary coding) and delegates to `runPlanning()` in
-`birds/magpie/src/planning/runPlanning.ts`, leaving ordinary `runBird()`,
-brand, extension order, locked model, and isolation unchanged (including
-non-leading literals such as `magpie -- --magpie-plan` and child RPC
-launches).
+ordinary coding) through the zero-dependency selector in
+`birds/magpie/src/planning/invocation.ts` and dynamically imports
+`runPlanning()` from `birds/magpie/src/planning/runPlanning.ts` only inside
+the `--magpie-plan` branch, leaving ordinary `runBird()`, `--version`,
+`--help`, brand, extension order, locked model, and isolation unchanged without
+eagerly loading planning controllers or storage (including non-leading literals
+such as `magpie -- --magpie-plan` and child RPC launches).
 
 - **Strict argument grammar (`birds/magpie/src/planning/args.ts`):**
   `parsePlanningArgs()` uses strict `node:util` `parseArgs` tokens with one
@@ -2871,9 +2897,12 @@ launches).
   the controller pins the workspace tree with the declaration digest
   (`makeDeclarationDigestFromChecks([])` on omission), loads any explicit M5
   baseline, and opens one guarded read-only RPC child (`openConversation()`).
-  Stage 1 sends a fixed user prefix plus structured data containing goal,
-  depth, safe check IDs only (never raw command bytes), bounded eligible path
-  listing, omission counts, and optional safe baseline exit summaries. Cited
+  Stage 1 (`buildExplorationPrompt()`) sends a fixed user prefix with a
+  depth-appropriate valid JSON example (distinct option labels; `approach`
+  for `full` and `clarification` for `standard`) plus structured data
+  containing goal, depth, safe check IDs only (never raw command bytes),
+  bounded lexically readable path listing, omission/exclusion counts, and
+  optional safe baseline exit summaries. Cited
   findings are verified (`verifyFindings()`), revalidated, persisted, and shown
   before questions. Each question presents consequences, the recommendation
   first while preserving its stable option ID (so a recommended `B` shown first
@@ -2881,9 +2910,17 @@ launches).
   change condition, and a separate `Dismiss` option. Each accepted choice is
   persisted before advancing; cancellation exits nonzero with saved progress.
   Once all questions are resolved (including zero-question `standard` runs),
-  Stage 2 requests the joint spec and plan in the same conversation, closes and
-  reaps the child before publishing `draft.json`, and binds requested goal,
-  depth, selected approach, and assumptions in the controller. Resume opens a
+  Stage 2 (`buildDraftPrompt()`) requests the joint spec and plan in the same
+  conversation with a valid JSON example derived from `declaredCheckIds`
+  (showing `{"criterionId":"C1","manual":{"steps":"Inspect the result","expected":"The criterion holds"}}`
+  when empty and a real declared check ID plus the `manual` object alternative
+  when non-empty), closes and reaps the child before publishing `draft.json`,
+  and binds requested goal, depth, selected approach, and assumptions in the
+  controller. Schema rejections in `parseExploration()` and `parseDraft()`
+  surface bounded failing schema paths and expected verification-link
+  alternatives (`{ criterionId, checkId }` or
+  `{ criterionId, manual: { steps, expected } }`) rather than generic
+  `"Invalid input"` messages. Resume opens a
   fresh guarded child only when drafting is needed (retrying only Stage 2 after
   a failed draft); `--status`, partial `--answers`, `--decline`, and
   `--approve <64-hex>` require no running Ollama server or child RPC launch.
