@@ -269,7 +269,7 @@ export function runNodeProcess(
 function _buildPtyDriverPayload(
   options: Readonly<SpawnPtyProcessOptions>,
 ): string {
-  const env: Record<string, string | undefined> = {
+  const env = {
     TERM: "xterm-256color",
     ...options.env,
   };
@@ -329,7 +329,7 @@ export async function runNodeProcessInPty(
   const clearTimers = armProcessTimeout({
     child,
     isDetached,
-    timeoutMs: options.timeoutMs + 5_000,
+    timeoutMs: options.timeoutMs + 15_000,
     onTimeout: () => {
       timedOut = true;
     },

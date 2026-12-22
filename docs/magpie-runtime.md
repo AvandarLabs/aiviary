@@ -3009,7 +3009,7 @@ vcc_recall`, SHA-256
   - **Cold-load admission refusals (`11:12:34Z`, `11:13:10Z`):** Single-process
     `process.availableMemory()` hovered just above the `32.00 GiB`
     (`34,359,738,368` bytes) cold-load floor (`34,537,848,832` and
-    `34,470,379,520` bytes, only `~110-178 MiB` headroom). Launching parent and
+    `34,470,379,520` bytes, only `~105-170 MiB` headroom). Launching parent and
     child Node processes together pushed the child below the `32.00 GiB` floor,
     causing two unmodified cold-load attempts to fail closed in `536 ms` and
     `515 ms` (`exit 1`, empty stdout, empty `/api/ps`, zero files under

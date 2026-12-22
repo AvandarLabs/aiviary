@@ -14,6 +14,7 @@ import {
   makeReadToolCallFromOptions,
 } from "../../guards/__tests__/cliGuardsHelpers.ts";
 import type {
+  CliEndpointHandler,
   CliFixture,
   CliServerHandlers,
   RunCliResult,
@@ -32,33 +33,51 @@ type PlanReceipt = {
   source: "terminal" | "flag";
 };
 
+type PlanReviewAssumption = {
+  questionId: string;
+  optionId: string;
+  source: string;
+  reason: string;
+  changeCondition: string;
+};
+
+type PlanReviewFinding = {
+  observation: string;
+  path: string;
+  line: number;
+  excerpt: string;
+  citation: string;
+};
+
+type PlanReviewAnswer = {
+  questionId: string;
+  optionId: string;
+  source: string;
+};
+
+type PlanReviewApproach = {
+  questionId: string;
+  optionId: string;
+  source: string;
+};
+
+type PlanReviewScopeLimits = {
+  sourceMode: string;
+  cwd: string;
+  treeDigest: string;
+  eligiblePathCount: number;
+  omittedListingCount: number;
+  omissions: Record<string, number>;
+  notes: string[];
+};
+
 type PlanReview = {
   goal: string;
   depth: string;
-  assumptions: Array<{
-    questionId: string;
-    optionId: string;
-    source: string;
-    reason: string;
-    changeCondition: string;
-  }>;
-  findings: Array<{
-    observation: string;
-    path: string;
-    line: number;
-    excerpt: string;
-    citation: string;
-  }>;
-  answers: Array<{
-    questionId: string;
-    optionId: string;
-    source: string;
-  }>;
-  selectedApproach?: {
-    questionId: string;
-    optionId: string;
-    source: string;
-  };
+  assumptions: PlanReviewAssumption[];
+  findings: PlanReviewFinding[];
+  answers: PlanReviewAnswer[];
+  selectedApproach?: PlanReviewApproach;
   baseline: Record<string, unknown>;
   criteria?: Array<{ id: string; statement: string }>;
   exclusions?: string[];
@@ -66,15 +85,7 @@ type PlanReview = {
   targets?: string[];
   checks: Array<{ id: string; command: string }>;
   coverage?: Array<Record<string, unknown>>;
-  scopeLimits: {
-    sourceMode: string;
-    cwd: string;
-    treeDigest: string;
-    eligiblePathCount: number;
-    omittedListingCount: number;
-    omissions: Record<string, number>;
-    notes: string[];
-  };
+  scopeLimits: PlanReviewScopeLimits;
   draftSha256?: string;
 };
 
@@ -99,7 +110,7 @@ async function _seedDatesProject(project: string): Promise<void> {
   await writeFile(join(project, "src", "date.ts"), "return null\n", "utf8");
 }
 
-/** Builds the Q1 approach question recommending option B. */
+/** Creates the Q1 approach question recommending option B. */
 function _createApproachQuestion(): Record<string, unknown> {
   return {
     id: "Q1",
@@ -123,7 +134,7 @@ function _createApproachQuestion(): Record<string, unknown> {
   };
 }
 
-/** Builds the Q2 leap-year clarification question recommending option A. */
+/** Creates the Q2 leap-year clarification question recommending option A. */
 function _createLeapYearQuestion(): Record<string, unknown> {
   return {
     id: "Q2",
@@ -147,7 +158,7 @@ function _createLeapYearQuestion(): Record<string, unknown> {
   };
 }
 
-/** Builds a valid `full` exploration response recommending B on Q1. */
+/** Builds a valid `full` exploration JSON string recommending B on Q1. */
 function _buildFullExplorationJson(): string {
   return JSON.stringify({
     version: 1,
@@ -163,7 +174,7 @@ function _buildFullExplorationJson(): string {
   });
 }
 
-/** Builds a valid `standard` exploration response with zero questions. */
+/** Builds a valid `standard` exploration JSON string with zero questions. */
 function _buildStandardExplorationJson(): string {
   return JSON.stringify({
     version: 1,
@@ -179,7 +190,7 @@ function _buildStandardExplorationJson(): string {
   });
 }
 
-/** Builds a valid joint spec and implementation plan response. */
+/** Builds a valid joint spec and implementation plan JSON string. */
 function _buildDraftJson(useDatesCheck: boolean): string {
   const link = useDatesCheck
     ? { criterionId: "C1", checkId: "dates" }
@@ -215,7 +226,7 @@ function _buildDraftJson(useDatesCheck: boolean): string {
   });
 }
 
-/** Builds standard-depth read -> explore -> draft chat handlers. */
+/** Creates standard-depth read, explore, and draft chat handlers. */
 function _createStandardChatHandlers(
   options: Readonly<{ callId: string; useDatesCheck: boolean }>,
 ): CliServerHandlers {
@@ -292,18 +303,18 @@ function _assertLoopbackReachedNestedEngine(
   expect(planChildSpawns).toHaveLength(1);
   expect(piChildSpawns.length).toBeGreaterThanOrEqual(1);
   expect(
-    result.requests.some((req) => {
-      return req.path === "/api/tags";
+    result.requests.some((request) => {
+      return request.path === "/api/tags";
     }),
   ).toBe(true);
   expect(
-    result.requests.some((req) => {
-      return req.path === "/api/show";
+    result.requests.some((request) => {
+      return request.path === "/api/show";
     }),
   ).toBe(true);
   expect(
-    result.requests.some((req) => {
-      return req.path === "/api/ps";
+    result.requests.some((request) => {
+      return request.path === "/api/ps";
     }),
   ).toBe(true);
   expect(result.unexpectedRequests).toEqual([]);
@@ -568,16 +579,14 @@ async function _assertGateCancelLeavesPending(
 }
 
 /** Creates an SSE handler that signals `markerPath` and waits for close. */
-function _createInterruptibleChatHandler(markerPath: string) {
+function _createInterruptibleChatHandler(
+  markerPath: string,
+): CliEndpointHandler {
   return () => {
     return {
       status: 200,
       headers: { "content-type": "text/event-stream" },
-      stream: async (response: {
-        writeHead: (status: number, headers: Record<string, string>) => void;
-        write: (chunk: string) => void;
-        once: (event: string, listener: () => void) => void;
-      }) => {
+      stream: async (response) => {
         response.writeHead(200, {
           "content-type": "text/event-stream",
           "cache-control": "no-cache",
@@ -597,7 +606,7 @@ function _createInterruptibleChatHandler(markerPath: string) {
   };
 }
 
-/** Verifies `--non-interactive` on a PTY refuses missing goal and stays piped. */
+/** Checks `--non-interactive` on a PTY rejects missing goal & stays piped. */
 async function _assertNonInteractiveFullOnPty(
   fixture: Readonly<CliFixture>,
 ): Promise<void> {
@@ -636,7 +645,7 @@ async function _assertNonInteractiveFullOnPty(
   expect(fullPayload.review.depth).toBe("full");
 }
 
-/** Resumes `runId` on a PTY, finishes Q2, and presses Enter to leave pending. */
+/** Resumes `runId` on a PTY, finishes Q2, and presses Enter for pending. */
 async function _resumeAndLeavePendingOnPty(
   options: Readonly<{ fixture: Readonly<CliFixture>; runId: string }>,
 ): Promise<PlanCliPayload> {
@@ -730,7 +739,7 @@ describe("magpie --magpie-plan real PTY integration", () => {
     await _seedDatesProject(fixture.project);
     const runId = await _startFullAndCancelQuestionWithEscape(fixture);
 
-    const cancelledQ = await fixture.runCli({
+    const cancelledQuestion = await fixture.runCli({
       args: ["--magpie-plan", "--resume", runId],
       timeoutMs: 30_000,
       ollamaUnavailable: true,
@@ -738,9 +747,9 @@ describe("magpie --magpie-plan real PTY integration", () => {
         steps: [{ waitFor: "Dismiss (assume recommended A)", send: "q" }],
       },
     });
-    _assertCleanPtyTelemetry(cancelledQ);
-    expect(cancelledQ.code).not.toBe(0);
-    expect(cancelledQ.stdout).toBe("");
+    _assertCleanPtyTelemetry(cancelledQuestion);
+    expect(cancelledQuestion.code).not.toBe(0);
+    expect(cancelledQuestion.stdout).toBe("");
 
     const pendingPayload = await _resumeAndLeavePendingOnPty({
       fixture,
@@ -817,10 +826,13 @@ describe("magpie --magpie-plan real PTY integration", () => {
     _assertCleanPtyTelemetry(standardPending);
     expect(standardPending.code, standardPending.stderr).toBe(0);
     expect(standardPending.stderr).not.toContain("Approve this spec and plan");
-    const stdPayload = _parseSingleStdoutPayload(standardPending.stdout);
-    expect(stdPayload.state).toBe("pending");
-    expect(stdPayload.receipt).toBeUndefined();
-    await _assertStillPendingNoDecision({ fixture, runId: stdPayload.runId });
+    const standardPayload = _parseSingleStdoutPayload(standardPending.stdout);
+    expect(standardPayload.state).toBe("pending");
+    expect(standardPayload.receipt).toBeUndefined();
+    await _assertStillPendingNoDecision({
+      fixture,
+      runId: standardPayload.runId,
+    });
   }, 90_000);
 
   it("aborts cleanly on Ctrl-C during generation with no leaked child process and no coding session", async () => {

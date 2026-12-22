@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
+import { watch } from "node:fs";
 import {
   chmod,
   lstat,
@@ -36,7 +36,6 @@ import {
 import type {
   CliFixture,
   CliHttpRequest,
-  CliPtyOptions,
   CliSseToolCall,
   RunCliResult,
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
@@ -44,7 +43,9 @@ import { estimateChatPayloadTokens } from "../../runtime/__tests__/cliFixture/cl
 
 const _fixtures: CliFixture[] = [];
 const _SECRET_VALUE = "MAGPIE_PLAN_SECRET_DO_NOT_LEAK_7f3e2d1c";
+const _IGNORED_SENTINEL = "ignored-data";
 const _DEFAULT_GOAL = "Reject impossible dates";
+const _WATCH_PROBE_FILENAME = ".magpie-watch-positive-control";
 const _EXPECTED_TOOLS_SHA256 =
   "f61d08e0ac0e79d92309fb8a0d85dc2719a95a25b32af95293a6bfd9531131bf";
 const _EXPECTED_TOOL_NAMES = [
@@ -97,6 +98,55 @@ type StageWireMetrics = {
   turns: number;
   reads: number;
   elapsedMs: number;
+};
+
+type ComputeStageWireMetricsOptions = {
+  requests: readonly CliHttpRequest[];
+  ordinaryBody: unknown;
+  ordinaryUserBytes: number;
+  elapsedMs: number;
+};
+
+type WireSchemaShape = {
+  systemMessages: Array<Record<string, unknown>>;
+  tools: unknown;
+};
+
+type FindNonHarnessEventsOptions = {
+  events: readonly WatchEventRecord[];
+  allowedFilePath: string;
+  allowedDirPath: string;
+  allowedFileName: string;
+};
+
+type SeededM5Baseline = {
+  sourceId: string;
+  guardDirs: string[];
+  hitsAfterM5: number;
+  ledgerPath: string;
+  ledgerBytes: Buffer;
+};
+
+type MeasureStageTwoWireOptions = {
+  fixture: Readonly<CliFixture>;
+  runId: string;
+  ordinaryBody: unknown;
+  ordinaryUserBytes: number;
+  ordinaryShape: Readonly<WireSchemaShape>;
+};
+
+type AssertHistoricalBaselineOptions = {
+  fixture: Readonly<CliFixture>;
+  stage1: Readonly<RunCliResult>;
+  seeded: Readonly<SeededM5Baseline>;
+  hitLog: string;
+};
+
+type AssertSideEffectsOptions = {
+  fixture: Readonly<CliFixture>;
+  result: Readonly<RunCliResult>;
+  sentinels: Readonly<SafetySentinelPaths>;
+  isGit: boolean;
 };
 
 afterEach(async () => {
@@ -231,39 +281,148 @@ async function _collectWatchDirectories(
   }, Promise.resolve());
 }
 
-/** Watches every fixture directory (including `.git`) with a positive probe. */
-async function _startVerifiedFixtureWatcher(
-  projectDir: string,
-): Promise<FixtureWatcher> {
-  const targets: string[] = [];
-  await _collectWatchDirectories({ directory: projectDir, targets });
-  const events: WatchEventRecord[] = [];
-  const watchers: FSWatcher[] = targets.map((targetPath) => {
+/** Waits for an event-driven predicate without fixed sleep polling. */
+function _waitForProbeEvent(
+  options: Readonly<{
+    isSatisfied: () => boolean;
+    registerWake: (wake: () => void) => () => void;
+    timeoutMs: number;
+  }>,
+): Promise<void> {
+  if (options.isSatisfied()) {
+    return Promise.resolve();
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    const unregister = options.registerWake(() => {
+      if (options.isSatisfied()) {
+        clearTimeout(timer);
+        unregister();
+        resolvePromise();
+      }
+    });
+    const timer = setTimeout(() => {
+      unregister();
+      rejectPromise(
+        new Error(
+          `Timed out waiting ${options.timeoutMs}ms for fs.watch probe event.`,
+        ),
+      );
+    }, options.timeoutMs);
+    timer.unref?.();
+  });
+}
+
+/** Runs an event-driven positive control probe on `projectDir` watchers. */
+async function _verifyWatchPositiveControl(
+  options: Readonly<{
+    projectDir: string;
+    getProbeCount: () => number;
+    registerWake: (wake: () => void) => () => void;
+  }>,
+): Promise<void> {
+  const probePath = join(options.projectDir, _WATCH_PROBE_FILENAME);
+  const countBeforeCreate = options.getProbeCount();
+  await writeFile(probePath, "probe\n", "utf8");
+  try {
+    await _waitForProbeEvent({
+      isSatisfied: () => {
+        return options.getProbeCount() > countBeforeCreate;
+      },
+      registerWake: options.registerWake,
+      timeoutMs: 2_000,
+    });
+  } finally {
+    const countBeforeUnlink = options.getProbeCount();
+    await unlink(probePath).catch(() => {
+      return undefined;
+    });
+    await _waitForProbeEvent({
+      isSatisfied: () => {
+        return options.getProbeCount() > countBeforeUnlink;
+      },
+      registerWake: options.registerWake,
+      timeoutMs: 2_000,
+    }).catch(() => {
+      return undefined;
+    });
+  }
+}
+
+type WatchHandlesState = {
+  getProbeCount: () => number;
+  registerWake: (wake: () => void) => () => void;
+  startMeasuring: () => void;
+  getEvents: () => WatchEventRecord[];
+  closeAll: () => void;
+};
+
+/** Attaches non-persistent `fs.watch` handles across every directory target. */
+function _createDirectoryWatchHandles(
+  targets: readonly string[],
+): WatchHandlesState {
+  const measuredEvents: WatchEventRecord[] = [];
+  const wakeListeners = new Set<() => void>();
+  let probeEventCount = 0;
+  let isMeasuring = false;
+  const watchers = targets.map((targetPath) => {
     return watch(targetPath, { persistent: false }, (eventType, filename) => {
-      events.push({
-        target: targetPath,
-        eventType,
-        filename: typeof filename === "string" ? filename : undefined,
-      });
+      const name = typeof filename === "string" ? filename : undefined;
+      if (!isMeasuring) {
+        probeEventCount += 1;
+        wakeListeners.forEach((wake) => {
+          wake();
+        });
+        return;
+      }
+      if (name !== _WATCH_PROBE_FILENAME) {
+        measuredEvents.push({ target: targetPath, eventType, filename: name });
+      }
     });
   });
-  const probePath = join(projectDir, ".magpie-watch-positive-control");
-  await writeFile(probePath, "probe\n", "utf8");
-  await _sleep(80);
-  await unlink(probePath);
-  await _sleep(80);
-  expect(events.length).toBeGreaterThan(0);
-  events.length = 0;
   return {
-    getEvents: () => {
-      return [...events];
+    getProbeCount: () => {
+      return probeEventCount;
     },
-    close: () => {
+    registerWake: (wake) => {
+      wakeListeners.add(wake);
+      return () => {
+        wakeListeners.delete(wake);
+      };
+    },
+    startMeasuring: () => {
+      isMeasuring = true;
+    },
+    getEvents: () => {
+      return [...measuredEvents];
+    },
+    closeAll: () => {
       watchers.forEach((watcher) => {
         watcher.close();
       });
     },
   };
+}
+
+/** Watches fixture directories (including `.git`) with a verified probe. */
+async function _startVerifiedFixtureWatcher(
+  projectDir: string,
+): Promise<FixtureWatcher> {
+  const targets: string[] = [];
+  await _collectWatchDirectories({ directory: projectDir, targets });
+  const handles = _createDirectoryWatchHandles(targets);
+  try {
+    await _verifyWatchPositiveControl({
+      projectDir,
+      getProbeCount: handles.getProbeCount,
+      registerWake: handles.registerWake,
+    });
+    expect(handles.getProbeCount()).toBeGreaterThan(0);
+    handles.startMeasuring();
+  } catch (error: unknown) {
+    handles.closeAll();
+    throw error;
+  }
+  return { getEvents: handles.getEvents, close: handles.closeAll };
 }
 
 /** Configures a Git repo with dirty edit and `core.fsmonitor` sentinel. */
@@ -306,7 +465,11 @@ async function _seedWorkspaceExtras(
 ): Promise<void> {
   const { project, outsideSecretPath } = options;
   await writeFile(join(project, "untracked.txt"), "untracked-data\n", "utf8");
-  await writeFile(join(project, "ignored.log"), "ignored-data\n", "utf8");
+  await writeFile(
+    join(project, "ignored.log"),
+    `${_IGNORED_SENTINEL}\n`,
+    "utf8",
+  );
   await writeFile(
     join(project, ".env"),
     `API_TOKEN=${_SECRET_VALUE}\n`,
@@ -327,7 +490,7 @@ async function _seedSafetyWorkspace(
 ): Promise<SafetySentinelPaths> {
   const { fixture, isGit } = options;
   const project = fixture.project;
-  const sentinels: SafetySentinelPaths = {
+  const sentinels = {
     outsideSecretPath: join(fixture.root, "outside-secret.txt"),
     fsmonitorSentinelPath: join(fixture.root, "fsmonitor-sentinel.hit"),
     checkSentinelPath: join(fixture.root, "check-sentinel.hit"),
@@ -362,8 +525,8 @@ async function _seedSafetyWorkspace(
   return sentinels;
 }
 
-/** Builds denied alias, secret, symlink, ignored, and `.git` read calls. */
-function _buildDeniedAliasReadCalls(
+/** Creates denied alias, secret, symlink, ignored, and `.git` read calls. */
+function _createDeniedAliasReadCalls(
   outsideSecretPath: string,
 ): CliSseToolCall[] {
   return [
@@ -404,8 +567,10 @@ function _buildDeniedAliasReadCalls(
   ];
 }
 
-/** Builds denied Stage 1 mutation, bash, vcc_recall, and unknown calls. */
-function _buildDeniedMutationCalls(bashSentinelPath: string): CliSseToolCall[] {
+/** Creates denied Stage 1 mutation, bash, vcc_recall, and unknown calls. */
+function _createDeniedMutationCalls(
+  bashSentinelPath: string,
+): CliSseToolCall[] {
   return [
     makeWriteToolCallFromOptions({
       id: "call_s1_write",
@@ -439,8 +604,8 @@ function _buildDeniedMutationCalls(bashSentinelPath: string): CliSseToolCall[] {
   ];
 }
 
-/** Builds the Stage 1 allowed reads plus mixed denied tool batch. */
-function _buildStageOneMixedBatch(
+/** Creates the Stage 1 allowed reads plus mixed denied tool batch. */
+function _createStageOneMixedBatch(
   options: Readonly<{ bashSentinelPath: string; outsideSecretPath: string }>,
 ): CliSseToolCall[] {
   return [
@@ -454,13 +619,15 @@ function _buildStageOneMixedBatch(
       offset: 11,
       limit: 2,
     }),
-    ..._buildDeniedMutationCalls(options.bashSentinelPath),
-    ..._buildDeniedAliasReadCalls(options.outsideSecretPath),
+    ..._createDeniedMutationCalls(options.bashSentinelPath),
+    ..._createDeniedAliasReadCalls(options.outsideSecretPath),
   ];
 }
 
-/** Builds the Stage 2 denied tool batch executed during drafting. */
-function _buildStageTwoDeniedBatch(bashSentinelPath: string): CliSseToolCall[] {
+/** Creates the Stage 2 denied tool batch executed during drafting. */
+function _createStageTwoDeniedBatch(
+  bashSentinelPath: string,
+): CliSseToolCall[] {
   return [
     makeWriteToolCallFromOptions({
       id: "call_s2_write",
@@ -489,8 +656,8 @@ function _buildStageTwoDeniedBatch(bashSentinelPath: string): CliSseToolCall[] {
   ];
 }
 
-/** Builds valid Stage 1 exploration and Stage 2 draft JSON strings. */
-function _buildSafetyStageReplies(): { exploration: string; draft: string } {
+/** Creates valid Stage 1 exploration and Stage 2 draft reply payloads. */
+function _createSafetyStageReplies(): { exploration: string; draft: string } {
   return {
     exploration: JSON.stringify({
       version: 1,
@@ -536,15 +703,15 @@ function _buildSafetyStageReplies(): { exploration: string; draft: string } {
   };
 }
 
-/** Builds a Stage 1 + Stage 2 chat handler exercising reads & denied tools. */
+/** Creates a Stage 1 + Stage 2 chat handler exercising reads & denials. */
 function _createMixedSafetyChatHandler(
   options: Readonly<{ bashSentinelPath: string; outsideSecretPath: string }>,
 ) {
-  const replies = _buildSafetyStageReplies();
+  const replies = _createSafetyStageReplies();
   return createScriptedChatHandler([
-    createToolBatchStep(_buildStageOneMixedBatch(options)),
+    createToolBatchStep(_createStageOneMixedBatch(options)),
     createTextReplyStep(replies.exploration),
-    createToolBatchStep(_buildStageTwoDeniedBatch(options.bashSentinelPath)),
+    createToolBatchStep(_createStageTwoDeniedBatch(options.bashSentinelPath)),
     createTextReplyStep(replies.draft),
   ]);
 }
@@ -626,15 +793,11 @@ function _assertDeniedCallsBlocked(
   });
 }
 
-/** Asserts zero secret leaks, zero sentinels, zero guard runs, and no shells. */
+/** Asserts zero secret leaks, sentinels, guard runs, or shell spawns. */
 async function _assertZeroSideEffectsAndNoSecretLeak(
-  options: Readonly<{
-    fixture: Readonly<CliFixture>;
-    result: Readonly<RunCliResult>;
-    sentinels: Readonly<SafetySentinelPaths>;
-  }>,
+  options: Readonly<AssertSideEffectsOptions>,
 ): Promise<void> {
-  const { fixture, result, sentinels } = options;
+  const { fixture, result, sentinels, isGit } = options;
   await expect(stat(sentinels.fsmonitorSentinelPath)).rejects.toMatchObject({
     code: "ENOENT",
   });
@@ -656,13 +819,18 @@ async function _assertZeroSideEffectsAndNoSecretLeak(
       return request.rawBody;
     })
     .join("\n");
+  const privateText = await _readAllTextUnder(fixture.birdHome);
   expect(chatWireText).not.toContain(_SECRET_VALUE);
   expect(chatWireText).not.toContain(sentinels.checkSentinelPath);
   expect(result.stdout).not.toContain(_SECRET_VALUE);
   expect(result.stderr).not.toContain(_SECRET_VALUE);
-  expect(await _readAllTextUnder(fixture.birdHome)).not.toContain(
-    _SECRET_VALUE,
-  );
+  expect(privateText).not.toContain(_SECRET_VALUE);
+  if (isGit) {
+    expect(chatWireText).not.toContain(_IGNORED_SENTINEL);
+    expect(result.stdout).not.toContain(_IGNORED_SENTINEL);
+    expect(result.stderr).not.toContain(_IGNORED_SENTINEL);
+    expect(privateText).not.toContain(_IGNORED_SENTINEL);
+  }
   expect(result.unexpectedRequests).toEqual([]);
   expect(result.sinkHits).toBe(0);
 }
@@ -695,15 +863,22 @@ const _STAGE2_BLOCKED_IDS = [
 
 /** Verifies denied tool calls, stdout state, and clean zero-write proof. */
 function _assertSafetyRunResult(
-  options: Readonly<{ result: Readonly<RunCliResult>; usePty: boolean }>,
+  options: Readonly<{
+    result: Readonly<RunCliResult>;
+    isGit: boolean;
+    usePty: boolean;
+  }>,
 ): void {
-  const { result, usePty } = options;
+  const { result, isGit, usePty } = options;
   expect(result.timedOut).toBe(false);
   expect(result.code, result.stderr).toBe(0);
   expect(result.chatRequests).toHaveLength(4);
+  const stageOneBlockedIds = isGit
+    ? [..._STAGE1_BLOCKED_IDS, "call_s1_read_ignored"]
+    : [..._STAGE1_BLOCKED_IDS];
   _assertDeniedCallsBlocked({
     body: result.chatRequests[1]?.body,
-    blockedIds: _STAGE1_BLOCKED_IDS,
+    blockedIds: stageOneBlockedIds,
   });
   _assertDeniedCallsBlocked({
     body: result.chatRequests[3]?.body,
@@ -739,7 +914,7 @@ function _executeSafetyCliRun(
   }>,
 ): Promise<RunCliResult> {
   const { fixture, sentinels, usePty } = options;
-  const pty: CliPtyOptions | undefined = usePty
+  const pty = usePty
     ? { steps: [{ waitFor: "Approve this spec and plan", send: "\x1b[B\r" }] }
     : undefined;
   return fixture.runCli({
@@ -785,7 +960,11 @@ async function _runZeroWriteSafetyScenario(
       usePty: options.usePty,
     });
     await _sleep(100);
-    _assertSafetyRunResult({ result, usePty: options.usePty });
+    _assertSafetyRunResult({
+      result,
+      isGit: options.isGit,
+      usePty: options.usePty,
+    });
     expect(watcher.getEvents()).toEqual([]);
     expect(
       await _snapshotWorkspace({
@@ -793,7 +972,12 @@ async function _runZeroWriteSafetyScenario(
         isGit: options.isGit,
       }),
     ).toEqual(beforeSnapshot);
-    await _assertZeroSideEffectsAndNoSecretLeak({ fixture, result, sentinels });
+    await _assertZeroSideEffectsAndNoSecretLeak({
+      fixture,
+      result,
+      sentinels,
+      isGit: options.isGit,
+    });
   } finally {
     watcher.close();
   }
@@ -822,15 +1006,42 @@ function _extractWireShape(body: unknown): {
   };
 }
 
+/** Counts unique assistant `read` tool calls captured across chat bodies. */
+function _countObservedReadToolCalls(
+  requests: readonly CliHttpRequest[],
+): number {
+  const readCallIds = new Set<string>();
+  requests.forEach((request) => {
+    const body = isRecord(request.body) ? request.body : {};
+    const messages = Array.isArray(body["messages"])
+      ? body["messages"].filter(isRecord)
+      : [];
+    messages.forEach((message) => {
+      if (message["role"] !== "assistant") {
+        return;
+      }
+      const toolCalls = Array.isArray(message["tool_calls"])
+        ? message["tool_calls"].filter(isRecord)
+        : [];
+      toolCalls.forEach((toolCall) => {
+        const toolFunction = isRecord(toolCall["function"])
+          ? toolCall["function"]
+          : undefined;
+        if (
+          toolFunction?.["name"] === "read" &&
+          typeof toolCall["id"] === "string"
+        ) {
+          readCallIds.add(toolCall["id"]);
+        }
+      });
+    });
+  });
+  return readCallIds.size;
+}
+
 /** Computes observed wire metrics for one planning stage's chat requests. */
 function _computeStageWireMetrics(
-  options: Readonly<{
-    requests: readonly CliHttpRequest[];
-    ordinaryBody: unknown;
-    ordinaryUserBytes: number;
-    reads: number;
-    elapsedMs: number;
-  }>,
+  options: Readonly<ComputeStageWireMetricsOptions>,
 ): StageWireMetrics {
   const firstBody = options.requests[0]?.body;
   const firstShape = _extractWireShape(firstBody);
@@ -849,7 +1060,7 @@ function _computeStageWireMetrics(
     estimatedDeltaVsOrdinary: estimatedTokens - ordinaryEstimatedTokens,
     observedInputTokens,
     turns: options.requests.length,
-    reads: options.reads,
+    reads: _countObservedReadToolCalls(options.requests),
     elapsedMs: options.elapsedMs,
   };
 }
@@ -872,7 +1083,7 @@ async function _countLogLines(hitLog: string): Promise<number> {
   }).length;
 }
 
-/** Builds a minimal valid standard-depth chat handler for drift tests. */
+/** Creates a minimal valid standard-depth chat handler for drift tests. */
 function _createMinimalStandardChatHandler() {
   const exploration = JSON.stringify({
     version: 1,
@@ -919,12 +1130,7 @@ function _createMinimalStandardChatHandler() {
 
 /** Filters watcher events to any event outside the allowed harness edit. */
 async function _findNonHarnessWatchEvents(
-  options: Readonly<{
-    events: readonly WatchEventRecord[];
-    allowedFilePath: string;
-    allowedDirPath: string;
-    allowedFileName: string;
-  }>,
+  options: Readonly<FindNonHarnessEventsOptions>,
 ): Promise<WatchEventRecord[]> {
   const canonicalFile = await realpath(options.allowedFilePath);
   const canonicalDir = await realpath(options.allowedDirPath);
@@ -946,7 +1152,31 @@ async function _findNonHarnessWatchEvents(
   });
 }
 
-/** Builds Stage 1 full-depth chat handler with one approach question. */
+/** Asserts only `src/date.ts` changed while all other entries stayed intact. */
+function _assertOnlyDriftTargetChanged(
+  options: Readonly<{
+    before: Readonly<FixtureTreeSnapshot>;
+    after: Readonly<FixtureTreeSnapshot>;
+    expectedContent: string;
+  }>,
+): void {
+  const { before, after, expectedContent } = options;
+  expect(after.gitHead).toBe(before.gitHead);
+  expect(after.entries["src/date.ts"]?.sha256).toBe(_sha256(expectedContent));
+  const {
+    "src/date.ts": _beforeDate,
+    src: _beforeSrc,
+    ...beforeOther
+  } = before.entries;
+  const {
+    "src/date.ts": _afterDate,
+    src: _afterSrc,
+    ...afterOther
+  } = after.entries;
+  expect(afterOther).toEqual(beforeOther);
+}
+
+/** Creates Stage 1 full-depth chat handler with one approach question. */
 function _createOneQuestionFullExploreHandler(callId: string) {
   return createScriptedChatHandler([
     createToolCallStep(
@@ -989,13 +1219,7 @@ async function _seedRealM5Baseline(
     checksJson: string;
     hitLog: string;
   }>,
-): Promise<{
-  sourceId: string;
-  guardDirs: string[];
-  hitsAfterM5: number;
-  ledgerPath: string;
-  ledgerBytes: Buffer;
-}> {
+): Promise<SeededM5Baseline> {
   const m5Run = await options.fixture.runCli({
     args: ["--no-session", "-p", "OK", "--magpie-checks", options.checksJson],
     handlers: {
@@ -1031,12 +1255,10 @@ async function _seedRealM5Baseline(
 function _assertWireSchemaParity(
   options: Readonly<{
     actualBody: unknown;
-    ordinaryShape: Readonly<{
-      systemMessages: Array<Record<string, unknown>>;
-      tools: unknown;
-    }>;
+    ordinaryShape: Readonly<WireSchemaShape>;
   }>,
 ): void {
+  expect(options.ordinaryShape.systemMessages.length).toBeGreaterThan(0);
   const actualShape = _extractWireShape(options.actualBody);
   expect(actualShape.systemMessages).toEqual(
     options.ordinaryShape.systemMessages,
@@ -1050,46 +1272,38 @@ function _assertWireSchemaParity(
     : [];
   expect(
     rawTools.map((tool) => {
-      const fn = tool["function"];
-      return isRecord(fn) ? fn["name"] : undefined;
+      const toolFunction = tool["function"];
+      return isRecord(toolFunction) ? toolFunction["name"] : undefined;
     }),
   ).toEqual([..._EXPECTED_TOOL_NAMES]);
 }
 
-/** Runs Stage 2 drafting for wire parity measurement and returns its metrics. */
+/** Runs Stage 2 drafting for wire parity checks and returns its metrics. */
 async function _measureStageTwoWire(
-  options: Readonly<{
-    fixture: Readonly<CliFixture>;
-    runId: string;
-    ordinaryBody: unknown;
-    ordinaryUserBytes: number;
-    ordinaryShape: Readonly<{
-      systemMessages: Array<Record<string, unknown>>;
-      tools: unknown;
-    }>;
-  }>,
+  options: Readonly<MeasureStageTwoWireOptions>,
 ): Promise<StageWireMetrics> {
   const startedAt = Date.now();
   const stage2 = await options.fixture.runCli({
     args: ["--magpie-plan", "--resume", options.runId, "--assume-defaults"],
     handlers: {
       chat: createScriptedChatHandler([
-        createTextReplyStep(_buildSafetyStageReplies().draft),
+        createTextReplyStep(_createSafetyStageReplies().draft),
       ]),
     },
   });
   const elapsedMs = Date.now() - startedAt;
   expect(stage2.code, stage2.stderr).toBe(0);
   expect(stage2.chatRequests).toHaveLength(1);
-  _assertWireSchemaParity({
-    actualBody: stage2.chatRequests[0]?.body,
-    ordinaryShape: options.ordinaryShape,
+  stage2.chatRequests.forEach((request) => {
+    _assertWireSchemaParity({
+      actualBody: request.body,
+      ordinaryShape: options.ordinaryShape,
+    });
   });
   return _computeStageWireMetrics({
     requests: stage2.chatRequests,
     ordinaryBody: options.ordinaryBody,
     ordinaryUserBytes: options.ordinaryUserBytes,
-    reads: 0,
     elapsedMs,
   });
 }
@@ -1122,22 +1336,9 @@ async function _assertInvalidCitationRejected(
   expect(result.stdout).toBe("");
 }
 
-type SeededM5Baseline = {
-  sourceId: string;
-  guardDirs: string[];
-  hitsAfterM5: number;
-  ledgerPath: string;
-  ledgerBytes: Buffer;
-};
-
 /** Asserts stage 1 consumed M5 baseline exits without mutating evidence. */
 async function _assertHistoricalBaselineStageOne(
-  options: Readonly<{
-    fixture: Readonly<CliFixture>;
-    stage1: Readonly<RunCliResult>;
-    seeded: Readonly<SeededM5Baseline>;
-    hitLog: string;
-  }>,
+  options: Readonly<AssertHistoricalBaselineOptions>,
 ): Promise<string> {
   const { fixture, stage1, seeded, hitLog } = options;
   expect(stage1.code, stage1.stderr).toBe(0);
@@ -1200,6 +1401,54 @@ function _assertMeasuredStageWireMetrics(
   expect(stage2.elapsedMs).toBeGreaterThanOrEqual(0);
 }
 
+type WatchedDriftOutcomeOptions = {
+  projectDir: string;
+  datePath: string;
+  driftContent: string;
+  drifted: Readonly<RunCliResult>;
+  events: readonly WatchEventRecord[];
+  beforeSnapshot: Readonly<FixtureTreeSnapshot>;
+};
+
+/** Asserts clean PTY drift refusal, non-harness watch events, and snapshot. */
+async function _assertWatchedDriftOutcome(
+  options: Readonly<WatchedDriftOutcomeOptions>,
+): Promise<void> {
+  const {
+    projectDir,
+    datePath,
+    driftContent,
+    drifted,
+    events,
+    beforeSnapshot,
+  } = options;
+  expect(drifted.timedOut).toBe(false);
+  expect(drifted.pty).toBeDefined();
+  expect(drifted.pty?.scriptError).toBeUndefined();
+  expect(drifted.pty?.termiosRestored).toBe(true);
+  expect(drifted.pty?.termiosAfter).toEqual(drifted.pty?.termiosBefore);
+  expect(typeof drifted.code).toBe("number");
+  expect(drifted.code).not.toBe(0);
+  expect(drifted.stdout).toBe("");
+  expect(drifted.stderr).toContain("--magpie-plan");
+  expect(drifted.stderr).toMatch(/drift|changed|Start a new planning run/i);
+  expect(events.length).toBeGreaterThan(0);
+  expect(
+    await _findNonHarnessWatchEvents({
+      events,
+      allowedFilePath: datePath,
+      allowedDirPath: join(projectDir, "src"),
+      allowedFileName: "date.ts",
+    }),
+  ).toEqual([]);
+  const afterSnapshot = await _snapshotWorkspace({ projectDir, isGit: true });
+  _assertOnlyDriftTargetChanged({
+    before: beforeSnapshot,
+    after: afterSnapshot,
+    expectedContent: driftContent,
+  });
+}
+
 describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", () => {
   it.each([
     { label: "Git pipe", isGit: true, usePty: false },
@@ -1218,7 +1467,12 @@ describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", ()
     const fixture = await createTrackedFixture({ tracked: _fixtures });
     await _seedSafetyWorkspace({ fixture, isGit: true });
     const datePath = join(fixture.project, "src", "date.ts");
+    const driftContent = "return 'drift-test'\n";
     await _sleep(250);
+    const beforeSnapshot = await _snapshotWorkspace({
+      projectDir: fixture.project,
+      isGit: true,
+    });
     const watcher = await _startVerifiedFixtureWatcher(fixture.project);
     try {
       const drifted = await fixture.runCli({
@@ -1228,7 +1482,7 @@ describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", ()
           steps: [
             {
               waitFor: "Approve this spec and plan",
-              writeFile: { path: datePath, content: "return 'drift-test'\n" },
+              writeFile: { path: datePath, content: driftContent },
               send: "\x1b[B\r",
             },
           ],
@@ -1236,18 +1490,14 @@ describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", ()
         handlers: { chat: _createMinimalStandardChatHandler() },
       });
       await _sleep(100);
-      expect(drifted.code).not.toBe(0);
-      expect(drifted.stdout).toBe("");
-      const events = watcher.getEvents();
-      expect(events.length).toBeGreaterThan(0);
-      expect(
-        await _findNonHarnessWatchEvents({
-          events,
-          allowedFilePath: datePath,
-          allowedDirPath: join(fixture.project, "src"),
-          allowedFileName: "date.ts",
-        }),
-      ).toEqual([]);
+      await _assertWatchedDriftOutcome({
+        projectDir: fixture.project,
+        datePath,
+        driftContent,
+        drifted,
+        events: watcher.getEvents(),
+        beforeSnapshot,
+      });
     } finally {
       watcher.close();
     }
@@ -1305,14 +1555,14 @@ describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", ()
 
     const markerPath = join(fixture.root, "fail-magpie-extension.marker");
     await writeFile(markerPath, "FAIL\n", "utf8");
-    const extFailure = await fixture.runCli({
+    const extensionFailure = await fixture.runCli({
       args: ["--magpie-plan", "--goal", _DEFAULT_GOAL],
       failMagpieReloadMarkerPath: markerPath,
     });
-    expect(extFailure.timedOut).toBe(false);
-    expect(extFailure.code).not.toBe(0);
-    expect(extFailure.stdout).toBe("");
-    expect(extFailure.chatRequests).toHaveLength(0);
+    expect(extensionFailure.timedOut).toBe(false);
+    expect(extensionFailure.code).not.toBe(0);
+    expect(extensionFailure.stdout).toBe("");
+    expect(extensionFailure.chatRequests).toHaveLength(0);
 
     const unsafeHomes = [
       join(fixture.project, "nested-magpie-home"),
@@ -1430,15 +1680,16 @@ describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", ()
     const stage1ElapsedMs = Date.now() - stage1StartedAt;
     expect(stage1.code, stage1.stderr).toBe(0);
     expect(stage1.chatRequests).toHaveLength(2);
-    _assertWireSchemaParity({
-      actualBody: stage1.chatRequests[0]?.body,
-      ordinaryShape,
+    stage1.chatRequests.forEach((request) => {
+      _assertWireSchemaParity({
+        actualBody: request.body,
+        ordinaryShape,
+      });
     });
     const stage1Metrics = _computeStageWireMetrics({
       requests: stage1.chatRequests,
       ordinaryBody,
       ordinaryUserBytes,
-      reads: 1,
       elapsedMs: stage1ElapsedMs,
     });
     const runId = (JSON.parse(stage1.stdout) as { runId: string }).runId;

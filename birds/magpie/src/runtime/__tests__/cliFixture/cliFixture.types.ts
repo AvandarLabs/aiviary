@@ -88,8 +88,6 @@ export type CliPtyStep = {
   delayMs?: number;
   /** Optional UTF-8 text or terminal key sequence to write to the PTY. */
   send?: string;
-  /** Optional POSIX signal to send to the child foreground process group. */
-  signal?: "SIGINT" | "SIGTERM";
   /** Optional file mutation to perform while the PTY prompt is waiting. */
   writeFile?: Readonly<{ path: string; content: string }>;
 };
