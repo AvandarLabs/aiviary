@@ -1865,12 +1865,12 @@ magpie --magpie-checks='[{"id":"unit","command":"pnpm test"},{"id":"types","comm
 | Failed     | `Output.error` with safe failing IDs, exits, reason, attempts, repairs, tree, ledger, and fix                   | Marks `process.exitCode = 1` after exhausting permitted repairs                                         |
 | Unverified | `Output.warning` when `--magpie-checks` is omitted; `Output.error` for requested invalid/incomplete/stale gates | Omission preserves ordinary exit behavior; explicit empty, invalid, incomplete, or stale gates exit `1` |
 
-### Check Declaration Parsing (`birds/magpie/src/guards/evidence/declarations.ts`)
+### Check Declaration Parsing (`birds/magpie/src/guards/evidence/declarations/declarationsHelpers.ts`)
 
 `parseChecks(raw)` validates the caller's `--magpie-checks` value into an
 immutable `Selection` (`{ kind: "omitted" }`, `{ kind: "invalid", reason, fix }`,
 or `{ kind: "declared", checks, declarationDigest }`) and
-`buildDeclarationDigest(checks)` computes its canonical SHA-256 digest:
+`makeDeclarationDigestFromChecks(checks)` computes its canonical SHA-256 digest:
 
 - **Absence vs explicit rejection:** Only `raw === undefined` opts out as
   `"omitted"`. Explicit `"[]"`, blank or non-string inputs, malformed JSON,
@@ -1897,11 +1897,11 @@ or `{ kind: "declared", checks, declarationDigest }`) and
   `NODE_ENV=test pnpm test` and `CHECK_MODE=$MODE pnpm test`), and preserving
   compound assertions (such as `&&`, `||`, `;`, or pipelines), exact command
   bytes, leading or internal spaces, and declaration order.
-- **Declaration digest:** `buildDeclarationDigest(checks)` hashes UTF-8 JSON
+- **Declaration digest:** `makeDeclarationDigestFromChecks(checks)` hashes UTF-8 JSON
   of ordered `[id, command]` pairs with SHA-256 so reordering entries or
   changing command bytes changes the digest.
 
-### Read-Only Checkpoint Tree Identity (`birds/magpie/src/guards/checkpoint/treeIdentity.ts`)
+### Read-Only Checkpoint Tree Identity (`birds/magpie/src/guards/checkpoint/treeIdentity/createTreeIdentity.ts`)
 
 `createTreeIdentity(options)` is exposed on `Checkpoint.tree` by `capture()`,
 providing frozen `runId` (extracted from the validated `run-<hex>` directory
@@ -1941,13 +1941,13 @@ basename), captured `runDirectoryIdentity`, captured `manifestIdentity`
   or Git root swap, Git error, partial read, race, or file, byte, or
   retained-union overflow rejects `tree.scan()`.
 
-### Private Evidence Ledger and Validation (`birds/magpie/src/guards/evidence/{records,ledger}.ts`)
+### Private Evidence Ledger and Validation (`birds/magpie/src/guards/evidence/{recordsHelpers,ledger}/`)
 
 `openLedger(options)`, `readEvidence(expected)`, and `isFresh(expected)` persist
 and validate one run's durable check history inside its captured private
 checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
 `0700`/`0600` directory and file identity checks in
-`birds/magpie/src/guards/checkpoint/storageHelpers.ts`:
+`birds/magpie/src/guards/checkpoint/storageHelpers/`:
 
 - **Exclusive private append-only storage:** Before and after every write and
   read, Magpie validates the canonical owned `birdHome`, private `0700`
@@ -1960,7 +1960,7 @@ checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
   (`nlink === 1`), and expected byte count, appends and `fsync`s the opening
   `run` row before returning, and poisons and closes the handle on any error
   without truncating, replacing, or deleting prior history.
-- **Strict version-1 JSONL records (`records.ts`):** Every line is validated on
+- **Strict version-1 JSONL records (`recordsHelpers/recordsHelpers.ts`):** Every line is validated on
   both write and read with strict discriminated Zod objects (`version: 1`),
   strict UTF-8 decoding, newline termination, and a 128 KiB line cap:
   - `run`: first row recording `runId`, canonical `cwd`, decimal `cwdIdentity`
@@ -2050,11 +2050,11 @@ and recovery boundaries as M4 checkpoints and retained shell spills:
   rm -rf "$run_dir"
   ```
 
-### Serial Guarded Check Execution (`birds/magpie/src/guards/evidence/{runChecks,checkOutput}.ts`)
+### Serial Guarded Check Execution (`birds/magpie/src/guards/evidence/{runChecks/runChecks.ts,checkOutputHelpers.ts}`)
 
 `runChecks(options)` executes a declared check suite serially inside one run
 pass and records every result into the open `ledger.jsonl`, using internal
-output and spill helpers (`checkOutput.ts`, `checkResultHelpers.ts`):
+output and spill helpers (`checkOutputHelpers.ts`, `checkResultHelpers/`):
 
 - **Direct pi bash execution with M4 safety and timeouts:** For each check in
   declaration order, `runChecks()` verifies live ownership, M3 health, M4 stop,
@@ -2097,7 +2097,7 @@ output and spill helpers (`checkOutput.ts`, `checkResultHelpers.ts`):
   completion as `spill-lost`, preserving ordinary exit codes alongside spill
   status) and stops the pass as incomplete: a zero exit with a lost, altered,
   or replaced spill can never certify completion.
-- **Tree stability and sanitized 4 KiB output tails (`buildCheckTail`):**
+- **Tree stability and sanitized 4 KiB output tails (`makeCheckTailFromText`):**
   `runChecks()` scans the workspace immediately after every execution
   (including nonzero exits), records each row before advancing, continues
   across stable ordinary nonzero exits, and stops immediately on within-check
@@ -2118,9 +2118,9 @@ output and spill helpers (`checkOutput.ts`, `checkResultHelpers.ts`):
   project scripts during the run; no shell heuristic proves test coverage, and
   secrets must never appear in declared command argv or check output.
 
-### Completion Boundary and Bounded Repair Feedback (`birds/magpie/src/guards/evidence/{completion,feedback}.ts`)
+### Completion Boundary and Bounded Repair Feedback (`birds/magpie/src/guards/evidence/{completion/completionHelpers.ts,makeFeedbackFromFailures.ts}`)
 
-`onBeforeSettle(options)` and `buildFeedback(failures)` govern completion
+`onBeforeSettle(options)` and `makeFeedbackFromFailures(failures)` govern completion
 rechecking and bounded repair continuation within the existing M4 run:
 
 - **Boundary eligibility and mid-pass queue deferral:** `createCompletionState`
@@ -2156,12 +2156,12 @@ rechecking and bounded repair continuation within the existing M4 run:
   requesting turn `101`), while wall-time expiry before or during checks stops
   the run immediately. When repairs are exhausted, `terminalFailure` retains the
   last stable failure with no additional draft.
-- **4 KiB UTF-8 repair feedback draft (`buildFeedback`):** Each permitted repair
+- **4 KiB UTF-8 repair feedback draft (`makeFeedbackFromFailures`):** Each permitted repair
   returns `{ continue: true, entries: [...event.entries, draft] }` preserving
   prior boundary drafts and appending one string-content `custom_message`
   (`customType: "magpie-checks"`, `display: false`) even when initial
   `event.context.canContinue` is `false` (pi recomputes `canContinue` after
-  applying entries). `buildFeedback()` reserves framing, correction request,
+  applying entries). `makeFeedbackFromFailures()` reserves framing, correction request,
   untrusted-data label, every failing check ID and exit code, and `(no output)`
   or `[truncated]` markers first, then distributes remaining bytes within
   `4,096` UTF-8 bytes (`MAX_FEEDBACK_BYTES`) fairly across failing tails via
@@ -2169,7 +2169,7 @@ rechecking and bounded repair continuation within the existing M4 run:
   multibyte UTF-8 characters. Raw commands, absolute spill paths, and reasoning
   are excluded from repair context.
 
-### Run-Owned Evidence Gate Binding and Settlement (`birds/magpie/src/guards/bindGuards/{evidenceEligibilityHelpers,evidenceHooks,evidenceSettleHelpers,reportChecks,sessionAbortObserverHelpers}.ts`)
+### Run-Owned Evidence Gate Binding and Settlement (`birds/magpie/src/guards/bindGuards/{evidenceEligibilityHelpers.ts,evidenceHooksHelpers/,evidenceSettleHelpers/,reportChecks.ts,sessionAbortObserverHelpers.ts}`)
 
 `bindGuards()` activates M5 gate hooks whenever `readChecks`
 (`() => Promise<{ selection: Selection; launchCwd: string }>`) is supplied,
@@ -2177,8 +2177,8 @@ which `extensions/magpieModelLock.ts` always provides in production (a reader
 returning `omitted` still enables explicit omitted-check warnings).
 `evidenceEligibilityHelpers.ts` provides the single run-scoped ownership, M3
 health, M4 stop, wall-time expiry, abort, and canonical live `ctx.cwd` gate
-shared across `evidenceHooks.ts`, `evidenceSettleHelpers.ts`,
-`settlementHelpers.ts`, and `runChecks.ts`:
+shared across `evidenceHooksHelpers/`, `evidenceSettleHelpers/`,
+`settlementHelpers.ts`, and `runChecks/`:
 
 - **Hook ordering and single baseline per run:**
   1. `session_start`: awaits `readChecks` once per controller binding,

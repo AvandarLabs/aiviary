@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPrivateRunStorage } from "../../../checkpoint/storageHelpers.ts";
+import { createPrivateRunStorage } from "../../../checkpoint/storageHelpers/storageHelpers.ts";
 import { createWorkspace } from "../../../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import type { Workspace } from "../../../safety/safety.types.ts";
 

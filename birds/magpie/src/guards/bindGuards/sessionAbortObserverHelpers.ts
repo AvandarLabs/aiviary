@@ -49,7 +49,7 @@ function _readSessionManagerFromReceiver(session: unknown): unknown {
     return undefined;
   }
   try {
-    return (session as { sessionManager?: unknown }).sessionManager;
+    return Reflect.get(session, "sessionManager");
   } catch {
     return undefined;
   }
@@ -141,6 +141,7 @@ function _detachPrototypeObserverIfEmpty(
 export function observeAgentSessionAbort(
   entry: Readonly<SessionAbortObserverEntry>,
 ): () => void {
+  // AgentSession.prototype omits our private non-enumerable symbol slot.
   const prototypeTarget =
     AgentSession.prototype as unknown as ObservableSessionPrototype;
   const record = _ensurePrototypeObserver(prototypeTarget);

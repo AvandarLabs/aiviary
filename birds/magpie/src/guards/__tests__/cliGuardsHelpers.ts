@@ -16,7 +16,7 @@ import {
 import { createCliFixture } from "../../runtime/__tests__/cliFixture/createCliFixture.ts";
 import { createFollowUpTextResponse } from "../../runtime/__tests__/cliIntegritySseHelpers.ts";
 
-export { readCheckpointManifest } from "../checkpoint/storageHelpers.ts";
+export { readCheckpointManifest } from "../checkpoint/storageHelpers/manifestStorageHelpers.ts";
 
 /** Options for building a tool-call SSE response with valid input usage. */
 export type GuardToolTurnOptions = {

@@ -18,11 +18,11 @@ import { createWorkspace } from "../../safety/workspacePathHelpers/launchLayoutH
 import { capture } from "../capture.ts";
 import { MAX_CHECKPOINT_BYTES } from "../checkpoint.types.ts";
 import { inspectRegularFileAndHash } from "../fileCaptureHelpers.ts";
+import { readCheckpointManifest } from "../storageHelpers/manifestStorageHelpers.ts";
 import {
   createPrivateRunStorage,
   openExclusivePrivateBlob,
-  readCheckpointManifest,
-} from "../storageHelpers.ts";
+} from "../storageHelpers/storageHelpers.ts";
 import {
   cleanupCheckpointTestFixtures,
   createCheckpointTempFixture,

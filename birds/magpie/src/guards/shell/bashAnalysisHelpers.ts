@@ -241,7 +241,7 @@ export function analyzeBashResult(
 /**
  * Builds a modified tool result preserving error, usage, and schema fields.
  *
- * Called by `createShell` and `makeSanitizedLossOutcome` when rewriting results.
+ * Called by `createShell` and `makeSanitizedLossOutcome` for result rewrites.
  */
 export function makeModifiedToolResult(
   options: Readonly<BuildModifiedResultOptions>,

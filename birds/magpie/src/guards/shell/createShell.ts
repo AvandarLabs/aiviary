@@ -7,27 +7,9 @@ import { z } from "zod";
 import {
   analyzeBashResult,
   extractDetailsSpill,
-  findInvalidDetailsFooterPrefix,
   makeFailureFromCandidate,
-  makeModifiedToolResult,
-  makeSanitizedLossOutcome,
-  rewriteFooterInContent,
 } from "./bashAnalysisHelpers.ts";
-import type {
-  AnalyzedBashResult,
-  BashResultEvent,
-  ExtractedDetailsSpill,
-  ShellFinishOutcome,
-} from "./bashAnalysisHelpers.ts";
-import {
-  isPlainRecord,
-  makeLossDetailsFromDetails,
-  makeLossStructuredContentFromContent,
-  makeRetainedDetailsFromDetails,
-  makeRetainedStructuredContentFromContent,
-  matchFailedTerminalFooter,
-  matchSavedTerminalFooter,
-} from "./footerHelpers.ts";
+import { isPlainRecord } from "./footerHelpers.ts";
 import { retainSpill } from "./retainSpill/retainSpill.ts";
 import type {
   FinishShellOptions,
@@ -36,6 +18,11 @@ import type {
   ShellFailure,
   ShellGuard,
 } from "./shell.types.ts";
+import {
+  makeFinishOutcomeFromBashAnalysis,
+  mergePendingCallState,
+  type PendingCallSpill,
+} from "./shellSpillHelpers.ts";
 
 export { SPILL_LOSS_MESSAGE } from "./footerHelpers.ts";
 export type {
@@ -52,227 +39,6 @@ const _UPDATE_EVENT_SCHEMA = z.looseObject({
   toolCallId: z.string().min(1),
   partialResult: z.unknown(),
 });
-
-type PendingCallSpill =
-  | { status: "saved"; fullOutputPath: string }
-  | { status: "failed" }
-  | { status: "conflicted" };
-
-type OutcomeBuildOptions = {
-  event: BashResultEvent;
-  analysis: AnalyzedBashResult;
-  pendingCall: PendingCallSpill | undefined;
-  workspace: FinishShellOptions["workspace"];
-  directory: string;
-  retainSpillFunction: RetainSpillFunction;
-};
-
-/** Retains a validated `details.fullOutputPath` and updates all references. */
-async function _retainDetailsSpill(
-  options: Readonly<{
-    outcomeOptions: OutcomeBuildOptions;
-    sourcePath: string;
-  }>,
-): Promise<ShellFinishOutcome> {
-  const { outcomeOptions, sourcePath } = options;
-  const { event, analysis } = outcomeOptions;
-  const matchedSaved = matchSavedTerminalFooter({
-    body: analysis.body,
-    expectedPath: sourcePath,
-  });
-  try {
-    const retainedSpill = await outcomeOptions.retainSpillFunction({
-      source: sourcePath,
-      workspace: outcomeOptions.workspace,
-      directory: outcomeOptions.directory,
-    });
-    const retainedPath = retainedSpill.path;
-    return {
-      retainedSpill,
-      result: makeModifiedToolResult({
-        event,
-        content: rewriteFooterInContent({
-          event,
-          analysis,
-          prefixBeforeMessage: matchedSaved?.prefixBeforeMessage,
-          footerMessage: `Full output: ${retainedPath}`,
-        }),
-        details: makeRetainedDetailsFromDetails({
-          details: event.details,
-          retainedPath,
-        }),
-        structuredContent: makeRetainedStructuredContentFromContent({
-          structuredContent: event.structuredContent,
-          expectedPath: sourcePath,
-          retainedPath,
-        }),
-      }),
-    };
-  } catch {
-    return makeSanitizedLossOutcome({
-      event,
-      analysis,
-      prefixBeforeMessage: matchedSaved?.prefixBeforeMessage,
-    });
-  }
-}
-
-/** Handles normal or nonzero bash results carrying `details` spill metadata. */
-async function _buildDetailsSpillOutcome(
-  options: Readonly<OutcomeBuildOptions>,
-): Promise<ShellFinishOutcome> {
-  const { event, analysis } = options;
-  const { detailsSpill, structuredSpillPath } = analysis;
-  const hasStructuredConflict =
-    analysis.hasStructuredSpillKey &&
-    structuredSpillPath !== detailsSpill.pathValue;
-  if (
-    detailsSpill.hasErrorKey ||
-    detailsSpill.hasInvalidPath ||
-    detailsSpill.pathValue === undefined ||
-    hasStructuredConflict
-  ) {
-    return makeSanitizedLossOutcome({
-      event,
-      analysis,
-      prefixBeforeMessage: findInvalidDetailsFooterPrefix(analysis),
-    });
-  }
-  return _retainDetailsSpill({
-    outcomeOptions: options,
-    sourcePath: detailsSpill.pathValue,
-  });
-}
-
-/** Retains a same-call spill matched on a thrown timeout or abort footer. */
-async function _retainThrownSavedSpill(
-  options: Readonly<{
-    outcomeOptions: OutcomeBuildOptions;
-    sourcePath: string;
-    prefixBeforeMessage: string;
-  }>,
-): Promise<ShellFinishOutcome> {
-  const { outcomeOptions, sourcePath, prefixBeforeMessage } = options;
-  const { event, analysis } = outcomeOptions;
-  try {
-    const retainedSpill = await outcomeOptions.retainSpillFunction({
-      source: sourcePath,
-      workspace: outcomeOptions.workspace,
-      directory: outcomeOptions.directory,
-    });
-    const retainedPath = retainedSpill.path;
-    return {
-      retainedSpill,
-      result: makeModifiedToolResult({
-        event,
-        content: rewriteFooterInContent({
-          event,
-          analysis,
-          prefixBeforeMessage,
-          footerMessage: `Full output: ${retainedPath}`,
-        }),
-        details: makeRetainedDetailsFromDetails({
-          details: event.details,
-          retainedPath,
-        }),
-        structuredContent: event.structuredContent,
-      }),
-    };
-  } catch {
-    return makeSanitizedLossOutcome({
-      event,
-      analysis,
-      prefixBeforeMessage,
-    });
-  }
-}
-
-/** Handles thrown timeout/abort results using verified same-call metadata. */
-async function _buildThrownSpillOutcome(
-  options: Readonly<OutcomeBuildOptions>,
-): Promise<ShellFinishOutcome> {
-  const { event, analysis, pendingCall } = options;
-  if (pendingCall === undefined || pendingCall.status === "conflicted") {
-    return { result: undefined, retainedSpill: undefined };
-  }
-  if (pendingCall.status === "saved") {
-    const matchedSaved = matchSavedTerminalFooter({
-      body: analysis.body,
-      expectedPath: pendingCall.fullOutputPath,
-    });
-    if (matchedSaved !== undefined) {
-      return _retainThrownSavedSpill({
-        outcomeOptions: options,
-        sourcePath: pendingCall.fullOutputPath,
-        prefixBeforeMessage: matchedSaved.prefixBeforeMessage,
-      });
-    }
-  }
-  const matchedFailed = matchFailedTerminalFooter({ body: analysis.body });
-  return matchedFailed === undefined
-    ? { result: undefined, retainedSpill: undefined }
-    : makeSanitizedLossOutcome({
-        event,
-        analysis,
-        prefixBeforeMessage: matchedFailed.prefixBeforeMessage,
-      });
-}
-
-/** Routes one bash `tool_result` through validated spill retention rules. */
-async function _buildBashFinishOutcome(
-  options: Readonly<OutcomeBuildOptions>,
-): Promise<ShellFinishOutcome> {
-  const { analysis, event } = options;
-  if (analysis.detailsSpill.hasPathKey || analysis.detailsSpill.hasErrorKey) {
-    return _buildDetailsSpillOutcome(options);
-  }
-  if (analysis.isThrownTimeoutOrAbort) {
-    return _buildThrownSpillOutcome(options);
-  }
-  if (analysis.hasStructuredSpillKey) {
-    return {
-      retainedSpill: undefined,
-      result: makeModifiedToolResult({
-        event,
-        content: event.content,
-        details: makeLossDetailsFromDetails(event.details),
-        structuredContent: makeLossStructuredContentFromContent(
-          event.structuredContent,
-        ),
-      }),
-    };
-  }
-  return { result: undefined, retainedSpill: undefined };
-}
-
-/** Merges one extracted bash update into per-call pending spill state. */
-function _mergePendingCallState(
-  options: Readonly<{
-    previousSpill: PendingCallSpill | undefined;
-    detailsSpill: ExtractedDetailsSpill;
-  }>,
-): PendingCallSpill | undefined {
-  const { previousSpill, detailsSpill } = options;
-  if (detailsSpill.hasErrorKey || detailsSpill.hasInvalidPath) {
-    return { status: "failed" };
-  }
-  if (detailsSpill.pathValue === undefined) {
-    return previousSpill;
-  }
-  if (
-    previousSpill?.status === "failed" ||
-    previousSpill?.status === "conflicted"
-  ) {
-    return previousSpill;
-  }
-  if (
-    previousSpill?.status === "saved" &&
-    previousSpill.fullOutputPath !== detailsSpill.pathValue
-  ) {
-    return { status: "conflicted" };
-  }
-  return { status: "saved", fullOutputPath: detailsSpill.pathValue };
-}
 
 /** Updates per-call pending spill metadata from a bash execution update. */
 function _recordPendingUpdate(
@@ -293,7 +59,7 @@ function _recordPendingUpdate(
     parsedEvent.data.partialResult["details"],
   );
   const callId = parsedEvent.data.toolCallId;
-  const updatedState = _mergePendingCallState({
+  const updatedState = mergePendingCallState({
     previousSpill: options.pendingSpillsByCallId.get(callId),
     detailsSpill,
   });
@@ -322,7 +88,7 @@ async function _finalizeBashResult(
   const pendingCall = pendingSpillsByCallId.get(bashEvent.toolCallId);
   pendingSpillsByCallId.delete(bashEvent.toolCallId);
   const analysis = analyzeBashResult(bashEvent);
-  const outcome = await _buildBashFinishOutcome({
+  const outcome = await makeFinishOutcomeFromBashAnalysis({
     event: bashEvent,
     analysis,
     pendingCall,

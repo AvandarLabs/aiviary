@@ -4,7 +4,7 @@ import { Output, assertBirdSession } from "@avandar/aiviary-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { bindGuards } from "../src/guards/bindGuards/bindGuards.ts";
 import type { ReadChecksResult } from "../src/guards/bindGuards/bindGuards.types.ts";
-import { parseChecks } from "../src/guards/evidence/declarations.ts";
+import { parseChecks } from "../src/guards/evidence/declarations/declarationsHelpers.ts";
 import {
   bindSession,
   getProcessSessionOwner,
@@ -46,13 +46,13 @@ function _readInitialProcessCwd(): string {
 
 /** Returns the process-wide launch checks pin store keyed by owner. */
 function _getLaunchChecksPinStore(): WeakMap<SessionOwner, LaunchChecksPin> {
-  const store = globalThis as Record<PropertyKey, unknown>;
-  const existing = store[_MAGPIE_CHECKS_PIN_SYMBOL];
+  const existing: unknown = Reflect.get(globalThis, _MAGPIE_CHECKS_PIN_SYMBOL);
   if (existing instanceof WeakMap) {
+    // Runtime instanceof cannot prove WeakMap type params for this symbol.
     return existing as WeakMap<SessionOwner, LaunchChecksPin>;
   }
   const created = new WeakMap<SessionOwner, LaunchChecksPin>();
-  store[_MAGPIE_CHECKS_PIN_SYMBOL] = created;
+  Reflect.set(globalThis, _MAGPIE_CHECKS_PIN_SYMBOL, created);
   return created;
 }
 
@@ -72,7 +72,7 @@ function _ensureLaunchChecksPin(owner: SessionOwner): LaunchChecksPin {
 }
 
 /** Parses `--magpie-checks` once and canonicalizes the launch cwd. */
-async function _resolveLaunchChecks(
+async function _loadLaunchChecks(
   options: Readonly<{ pi: ExtensionAPI; rawLaunchCwd: string }>,
 ): Promise<ReadChecksResult> {
   const selection = parseChecks(options.pi.getFlag(_MAGPIE_CHECKS_FLAG));
@@ -90,7 +90,7 @@ function _readPinnedChecks(
   options: Readonly<{ pi: ExtensionAPI; pin: LaunchChecksPin }>,
 ): Promise<ReadChecksResult> {
   if (options.pin.resolvedPromise === undefined) {
-    options.pin.resolvedPromise = _resolveLaunchChecks({
+    options.pin.resolvedPromise = _loadLaunchChecks({
       pi: options.pi,
       rawLaunchCwd: options.pin.rawLaunchCwd,
     });

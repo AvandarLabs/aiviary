@@ -273,7 +273,7 @@ describe("createShell spill retention and footer rewriting", () => {
     );
   });
 
-  it("Minor #2: only tracks per-call retained spill metadata when trackRetainedSpills is opted in", async () => {
+  it("only tracks per-call retained spill metadata when trackRetainedSpills is opted in", async () => {
     const fixture = await createShellTempFixture();
     const defaultSpillPath = join(
       fixture.tempDirectory,

@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { CheckpointObservation } from "../../checkpoint/checkpoint.types.ts";
-import { createCompletionState } from "../../evidence/completion.ts";
+import { createCompletionState } from "../../evidence/completion/completionHelpers.ts";
 import { createObservations } from "../../repetition/createObservations/createObservations.ts";
 import { createRepetition } from "../../repetition/createRepetition.ts";
 import { createShell } from "../../shell/createShell.ts";
@@ -33,7 +33,7 @@ const _NOOP_APPEND_ENTRY: Pick<ExtensionAPI, "appendEntry"> = {
   appendEntry: () => {},
 };
 
-/** Creates initial per-run evidence state held beside M4 state on `Run`. */
+/** Creates initial per-run evidence state held beside guard state on `Run`. */
 function _createRunEvidenceState(): RunEvidenceState {
   return {
     completion: createCompletionState(),

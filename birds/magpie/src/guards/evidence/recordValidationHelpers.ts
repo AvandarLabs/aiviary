@@ -4,7 +4,7 @@ import {
   type LedgerRecord,
   type ResultRecord,
   type RunRecord,
-} from "./records.ts";
+} from "./recordsHelpers/recordsHelpers.ts";
 
 /** Structured, validated contents parsed from one complete run ledger. */
 export type ValidatedLedgerRecords = {

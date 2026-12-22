@@ -23,7 +23,7 @@ import {
   extractStrictNulEntries,
 } from "../enumerateWorkspaceHelpers/gitSubprocessHelpers.ts";
 import { openPlainDirectory } from "../enumerateWorkspaceHelpers/plainEnumerateHelpers.ts";
-import { readCheckpointManifest } from "../storageHelpers.ts";
+import { readCheckpointManifest } from "../storageHelpers/manifestStorageHelpers.ts";
 import {
   cleanupCheckpointTestFixtures,
   createCheckpointTempFixture,

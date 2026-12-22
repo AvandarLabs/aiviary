@@ -4,10 +4,10 @@ import type {
   ToolExecutionUpdateEvent,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { recordAssistantStopReason } from "../evidence/completion.ts";
+import { recordAssistantStopReason } from "../evidence/completion/completionHelpers.ts";
 import type { Run } from "./bindGuards.types.ts";
 import { isRunReportable } from "./evidenceEligibilityHelpers.ts";
-import { settleChecks } from "./evidenceHooks.ts";
+import { settleChecks } from "./evidenceHooksHelpers/evidenceHooksHelpers.ts";
 import {
   findExhaustedBudget,
   hasPendingContextMessages,
@@ -199,8 +199,8 @@ async function _reportSettledGuardStop(
   }
 }
 
-/** Settles a run when M5 evidence checks are not bound. */
-async function _settleM4OnlyRun(
+/** Settles a run when evidence checks are not bound. */
+async function _settleGuardOnlyRun(
   options: Readonly<SettledRunContextOptions>,
 ): Promise<void> {
   const { controller, run, ctx, mode } = options;
@@ -218,7 +218,7 @@ async function _settleM4OnlyRun(
   await _reportSettledGuardStop({ controller, run, ctx, mode });
 }
 
-/** Settles a run when M5 evidence checks are bound via `readChecks`. */
+/** Settles a run when evidence checks are bound via `readChecks`. */
 async function _settleWithEvidenceGate(
   options: Readonly<SettleWithEvidenceGateOptions>,
 ): Promise<void> {
@@ -237,7 +237,7 @@ async function _settleWithEvidenceGate(
 
 /**
  * Settles a run idempotently, keeping run ownership and the wall-time timer
- * active through final check verification before freezing M4 and reporting.
+ * active through final check verification before freezing guards and reporting.
  *
  * Called by `bindGuards` on `agent_settled`.
  */
@@ -262,7 +262,7 @@ export async function onAgentSettledHook(
   const mode = run.getMode();
   try {
     if (controller.options.readChecks === undefined) {
-      await _settleM4OnlyRun({ controller, run, ctx, mode });
+      await _settleGuardOnlyRun({ controller, run, ctx, mode });
       return;
     }
     await _settleWithEvidenceGate({ controller, run, event, ctx, mode });

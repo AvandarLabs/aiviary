@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MAGPIE_CHECKS_FIX_EXAMPLE } from "../evidence/declarations.ts";
-import type { CheckResult } from "../evidence/records.ts";
+import { MAGPIE_CHECKS_FIX_EXAMPLE } from "../evidence/declarations/declarationsHelpers.ts";
+import type { CheckResult } from "../evidence/recordsHelpers/recordsHelpers.ts";
 import type { Verdict } from "./bindGuards.types.ts";
 import {
   notifyUiSafely,
@@ -147,8 +147,8 @@ function _reportUnverifiedVerdict(
  * available interactive UI notifications without writing to stdout.
  *
  * Suppresses competing reports when disposed, unowned, or already reported by
- * M3 or M4, and invokes `onOneShotFailure` only for failed or requested
- * invalid, incomplete, or stale print/JSON gates.
+ * runtime health or guard stops, and invokes `onOneShotFailure` only for
+ * failed or requested invalid, incomplete, or stale print/JSON gates.
  */
 export function reportChecks(options: Readonly<ReportChecksOptions>): void {
   const { ctx, mode, verdict, controller } = options;

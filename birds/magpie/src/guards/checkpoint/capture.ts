@@ -20,14 +20,14 @@ import {
 } from "./rescanHelpers.ts";
 import {
   cleanupFailedRunDirectory,
+  publishManifestAtomically,
+} from "./storageHelpers/manifestStorageHelpers.ts";
+import {
   createPrivateRunStorage,
   openExclusivePrivateBlob,
-  publishManifestAtomically,
-} from "./storageHelpers.ts";
-import {
-  createRetainedPathTracker,
-  createTreeIdentity,
-} from "./treeIdentity.ts";
+} from "./storageHelpers/storageHelpers.ts";
+import { createRetainedPathTracker } from "./treeIdentity/createRetainedPathTracker.ts";
+import { createTreeIdentity } from "./treeIdentity/createTreeIdentity.ts";
 
 type CapturePathOptions = {
   workspace: Workspace;
@@ -345,7 +345,7 @@ export async function capture(
   const enumeration = await enumerateDetailed({ workspace });
   const storage = await createPrivateRunStorage({ workspace });
   try {
-    // Capture every blob before publishing manifest.json so failed runs stay clean.
+    // Capture every blob before publishing manifest.json on success.
     const { entries, baselineSnapshot } = await _captureAllEntries({
       workspace,
       enumeration,

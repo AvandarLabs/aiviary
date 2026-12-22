@@ -130,6 +130,7 @@ export function createFakeSafetyContext(
   options: Readonly<FakeSafetyContextOptions>,
 ): {
   ctx: ExtensionContext;
+  setCwd: (nextCwd: string) => void;
   confirm: ReturnType<
     typeof vi.fn<
       (
@@ -154,15 +155,22 @@ export function createFakeSafetyContext(
       }),
   );
   const ui = omitConfirm ? {} : { confirm };
-  // Test stub provides only the ExtensionContext fields consumed by `authorize`.
-  const ctx = {
+  // Stub provides only the ExtensionContext fields consumed by `authorize`.
+  const rawCtx = {
     cwd,
     mode,
     hasUI,
     signal,
     ui,
-  } as unknown as ExtensionContext;
-  return { ctx, confirm };
+  };
+  const ctx = rawCtx as unknown as ExtensionContext;
+  return {
+    ctx,
+    setCwd: (nextCwd: string) => {
+      rawCtx.cwd = nextCwd;
+    },
+    confirm,
+  };
 }
 
 /** Builds a write ToolCallEvent fixture. */
@@ -279,7 +287,7 @@ export function createSafetySuiteCleanup(): {
   };
 }
 
-/** Builds a mock `DescendantScanIo` returning fixed raw-byte directory entries. */
+/** Builds a mock `DescendantScanIo` returning fixed raw directory entries. */
 export function createFakeDescendantIo(
   options: Readonly<{
     entries: ReadonlyArray<{ name: Buffer; isDir: boolean }>;

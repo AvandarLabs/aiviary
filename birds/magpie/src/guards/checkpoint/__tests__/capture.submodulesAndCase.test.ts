@@ -18,7 +18,7 @@ import { enumerate } from "../enumerateWorkspaceHelpers/enumerateWorkspaceHelper
 import {
   publishManifestAtomically,
   readCheckpointManifest,
-} from "../storageHelpers.ts";
+} from "../storageHelpers/manifestStorageHelpers.ts";
 import {
   cleanupCheckpointTestFixtures,
   createCheckpointTempFixture,
@@ -229,7 +229,7 @@ describe("capture submodules, symlink parents, case renames, and incomparable fi
     expect(await symlinkCheckpoint.delta()).toBe("unknown");
   });
 
-  it("Minor #3: unlinks the temporary manifest when fileHandle.close rejects and preserves prior write errors", async () => {
+  it("unlinks the temporary manifest when fileHandle.close rejects and preserves prior write errors", async () => {
     const fixture = await createCheckpointTempFixture();
     await writeFile(join(fixture.cwd, "app.txt"), "v1\n", "utf8");
     const workspace = await createWorkspace({
@@ -264,7 +264,10 @@ describe("capture submodules, symlink parents, case renames, and incomparable fi
       caughtClose = error;
     }
     expect(caughtClose).toBeInstanceOf(Error);
-    expect((caughtClose as Error).cause).toBe(closeError);
+    if (!(caughtClose instanceof Error)) {
+      throw new Error("Expected Error when fileHandle.close rejects.");
+    }
+    expect(caughtClose.cause).toBe(closeError);
     expect(await readdir(closeFailDir)).toEqual([]);
 
     const syncFailDir = join(fixture.root, "sync-fail-run");
@@ -295,7 +298,10 @@ describe("capture submodules, symlink parents, case renames, and incomparable fi
       caughtSync = error;
     }
     expect(caughtSync).toBeInstanceOf(Error);
-    expect((caughtSync as Error).cause).toBe(syncError);
+    if (!(caughtSync instanceof Error)) {
+      throw new Error("Expected Error when fileHandle.sync rejects.");
+    }
+    expect(caughtSync.cause).toBe(syncError);
     expect(await readdir(syncFailDir)).toEqual([]);
   });
 });

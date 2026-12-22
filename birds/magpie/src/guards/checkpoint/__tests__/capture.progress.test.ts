@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createWorkspace } from "../../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import { capture } from "../capture.ts";
 import { enumerate } from "../enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
-import { readCheckpointManifest } from "../storageHelpers.ts";
+import { readCheckpointManifest } from "../storageHelpers/manifestStorageHelpers.ts";
 import {
   cleanupCheckpointTestFixtures,
   createCheckpointTempFixture,

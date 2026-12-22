@@ -88,7 +88,7 @@ export function isRunOwnedActive(
   );
 }
 
-/** Returns true when `run` is still owned and M3 allows reporting. */
+/** Returns true when `run` is still owned and runtime allows reporting. */
 export function isRunReportable(
   options: Readonly<{ controller: GuardController; run: Run }>,
 ): boolean {
@@ -119,7 +119,7 @@ export function stopIfWallExpired(
   return true;
 }
 
-/** Synchronously checks ownership, M3 health, M4 stop, abort, and budget. */
+/** Synchronously checks ownership, runtime health, stop, abort, and budget. */
 export function isRunLiveForEvidence(
   options: Readonly<LiveEvidenceCheckOptions>,
 ): boolean {

@@ -1,8 +1,8 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { openLedger } from "../evidence/ledger.ts";
-import type { runChecks } from "../evidence/runChecks.ts";
+import type { openLedger } from "../evidence/ledger/ledgerHelpers.ts";
+import type { runChecks } from "../evidence/runChecks/runChecks.ts";
 import { escapeForDisplay } from "../safety/safetyConfirmHelpers.ts";
 import {
   MAX_RUN_TURNS,
@@ -80,8 +80,8 @@ export function sanitizeDisplayText(rawText: string): string {
   return stripUnsafeControlCharacters(escapeForDisplay(rawText));
 }
 
-/** Resolves a lexical cwd to its canonical filesystem path. */
-export function resolveDefaultRealCwd(rawCwd: string): Promise<string> {
+/** Returns the canonical filesystem path for a lexical working directory. */
+export function getCanonicalPathFromCwd(rawCwd: string): Promise<string> {
   return realpath(resolve(rawCwd));
 }
 

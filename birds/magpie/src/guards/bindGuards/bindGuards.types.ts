@@ -14,14 +14,18 @@ import type {
   CheckpointDelta,
   CheckpointObservation,
 } from "../checkpoint/checkpoint.types.ts";
-import type { CompletionState } from "../evidence/completion.ts";
-import type { Selection } from "../evidence/declarations.ts";
-import type { EvidenceRun, Ledger, openLedger } from "../evidence/ledger.ts";
-import type { CheckResult } from "../evidence/records.ts";
+import type { CompletionState } from "../evidence/completion/completionHelpers.ts";
+import type { Selection } from "../evidence/declarations/declarationsHelpers.ts";
+import type {
+  EvidenceRun,
+  Ledger,
+  openLedger,
+} from "../evidence/ledger/ledgerHelpers.ts";
+import type { CheckResult } from "../evidence/recordsHelpers/recordsHelpers.ts";
 import type {
   CreateBashToolFunction,
   runChecks,
-} from "../evidence/runChecks.ts";
+} from "../evidence/runChecks/runChecks.ts";
 import type { GuardObservations } from "../repetition/createObservations/createObservations.ts";
 import type { Repetition } from "../repetition/createRepetition.ts";
 import type { authorize } from "../safety/authorize.ts";
@@ -147,7 +151,7 @@ export type SessionAbortObserver = (
   entry: Readonly<SessionAbortObserverEntry>,
 ) => () => void;
 
-/** Mutable per-run evidence state held beside M4 state on `Run`. */
+/** Mutable per-run evidence state held beside guard state on `Run`. */
 export type RunEvidenceState = {
   completion: CompletionState;
   abortController: AbortController;

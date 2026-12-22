@@ -1,9 +1,9 @@
 import { Output } from "@avandar/aiviary-core";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { capture } from "../checkpoint/capture.ts";
-import { invalidateCompletionForTurnStart } from "../evidence/completion.ts";
-import { openLedger } from "../evidence/ledger.ts";
-import { runChecks } from "../evidence/runChecks.ts";
+import { invalidateCompletionForTurnStart } from "../evidence/completion/completionHelpers.ts";
+import { openLedger } from "../evidence/ledger/ledgerHelpers.ts";
+import { runChecks } from "../evidence/runChecks/runChecks.ts";
 import { authorize } from "../safety/authorize.ts";
 import { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import { createShell } from "../shell/createShell.ts";
@@ -13,16 +13,16 @@ import {
   onBeforeSettleChecks,
   onSessionStartChecks,
   startChecks,
-} from "./evidenceHooks.ts";
+} from "./evidenceHooksHelpers/evidenceHooksHelpers.ts";
 import {
   createDefaultGuardClock,
   disposeController,
   disposeControllerAsync,
   findExhaustedBudget,
+  getCanonicalPathFromCwd,
   isContextAborted,
   isSessionActiveAndUnblocked,
   rememberControllerSessionManager,
-  resolveDefaultRealCwd,
   type GuardController,
 } from "./guardContextHelpers.ts";
 import {
@@ -66,6 +66,15 @@ function _armWallDeadlineForRun(
       run.stop("wall-time");
     },
   });
+}
+
+/** Aborts and invalidates one unfinished run, skipping frozen runs. */
+function _abortUnfinishedRun(run: Run | undefined): void {
+  if (run === undefined || run.isSettled()) {
+    return;
+  }
+  run.abortEvidence();
+  run.evidence.ledger?.invalidatePublication();
 }
 
 /** Starts a new run if none exists, or keeps the active run across retries. */
@@ -156,15 +165,6 @@ function _trackHook(
   }
 }
 
-/** Aborts and invalidates one unfinished run, skipping frozen runs. */
-function _abortUnfinishedRun(run: Run | undefined): void {
-  if (run === undefined || run.isSettled()) {
-    return;
-  }
-  run.abortEvidence();
-  run.evidence.ledger?.invalidatePublication();
-}
-
 /** Marks active and settling unfinished runs aborted on session abort. */
 function _onObservedSessionAbort(controller: GuardController): void {
   if (controller.isDisposed || !controller.options.session.isCurrent()) {
@@ -176,7 +176,7 @@ function _onObservedSessionAbort(controller: GuardController): void {
   });
 }
 
-/** Registers optional M5 evidence lifecycle hooks when `readChecks` exists. */
+/** Registers optional evidence lifecycle hooks when `readChecks` exists. */
 function _registerEvidenceLifecycleHooks(controller: GuardController): void {
   const { pi, readChecks } = controller.options;
   if (readChecks === undefined) {
@@ -213,83 +213,62 @@ function _registerEvidenceLifecycleHooks(controller: GuardController): void {
 function _registerRunLifecycleHooks(controller: GuardController): void {
   const { pi, readChecks } = controller.options;
   _registerEvidenceLifecycleHooks(controller);
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("before_agent_start", (_event, ctx) => {
+  const subscriptions: Array<(() => void) | undefined> = [
+    pi.on("before_agent_start", (_event, ctx) => {
       _onRunStartHook({ controller, ctx });
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("agent_start", (_event, ctx) => {
+    pi.on("agent_start", (_event, ctx) => {
       _onRunStartHook({ controller, ctx });
       return readChecks !== undefined ? startChecks(controller) : undefined;
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("turn_start", (_event, ctx) => {
+    pi.on("turn_start", (_event, ctx) => {
       _onTurnStartHook({ controller, ctx });
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("turn_end", (event, ctx) => {
+    pi.on("turn_end", (event, ctx) => {
       return onTurnEndHook({ controller, event, ctx });
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("agent_settled", (event, ctx) => {
+    pi.on("agent_settled", (event, ctx) => {
       return onAgentSettledHook({ controller, event, ctx });
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("session_shutdown", () => {
+    pi.on("session_shutdown", () => {
       return disposeControllerAsync(controller);
     }),
+  ];
+  subscriptions.forEach((unsubscribe) => {
+    _trackHook({ controller, unsubscribe });
   });
 }
 
 /** Registers assistant message stream scanning hooks on `pi`. */
 function _registerMessageHooks(controller: GuardController): void {
   const { pi } = controller.options;
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("message_start", (event, ctx) => {
-      if (controller.activeRun?.isSettling()) {
-        return;
+  const subscriptions: Array<(() => void) | undefined> = [
+    pi.on("message_start", (event, ctx) => {
+      if (!controller.activeRun?.isSettling()) {
+        onMessageStartHook({ controller, event, ctx });
       }
-      onMessageStartHook({ controller, event, ctx });
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("message_update", (event, ctx) => {
-      if (controller.activeRun?.isSettling()) {
-        return;
+    pi.on("message_update", (event, ctx) => {
+      if (!controller.activeRun?.isSettling()) {
+        onMessageUpdateHook({ controller, event, ctx });
       }
-      onMessageUpdateHook({ controller, event, ctx });
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("message_end", (event, ctx) => {
-      if (controller.activeRun?.isSettling()) {
-        return undefined;
-      }
-      return onMessageEndHook({ controller, event, ctx });
+    pi.on("message_end", (event, ctx) => {
+      return controller.activeRun?.isSettling()
+        ? undefined
+        : onMessageEndHook({ controller, event, ctx });
     }),
+  ];
+  subscriptions.forEach((unsubscribe) => {
+    _trackHook({ controller, unsubscribe });
   });
 }
 
 /** Registers tool call, execution update, and tool result hooks on `pi`. */
 function _registerToolHooks(controller: GuardController): void {
   const { pi } = controller.options;
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("tool_call", (event, ctx) => {
+  const subscriptions: Array<(() => void) | undefined> = [
+    pi.on("tool_call", (event, ctx) => {
       if (controller.activeRun?.isSettling()) {
         return {
           block: true,
@@ -302,45 +281,19 @@ function _registerToolHooks(controller: GuardController): void {
         ctx,
       });
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("tool_execution_update", (event) => {
+    pi.on("tool_execution_update", (event) => {
       onToolExecutionUpdateHook({ controller, event });
     }),
-  });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("tool_result", (event) => {
+    pi.on("tool_result", (event) => {
       return forwardToolResult({
         toolContext: controller.toolContext,
         event,
       });
     }),
+  ];
+  subscriptions.forEach((unsubscribe) => {
+    _trackHook({ controller, unsubscribe });
   });
-}
-
-/** Builds the `GuardToolContext` bound to `controller`'s active run. */
-function _createGuardToolContext(
-  options: Readonly<{
-    bindOptions: Readonly<BindGuardsOptions>;
-    getController: () => GuardController;
-  }>,
-): GuardController["toolContext"] {
-  const { bindOptions, getController } = options;
-  return {
-    session: bindOptions.session,
-    packageDir: bindOptions.packageDir,
-    createWorkspaceFn: bindOptions.createWorkspaceFn ?? createWorkspace,
-    authorizeFn: bindOptions.authorizeFn ?? authorize,
-    captureFn: bindOptions.captureFn ?? capture,
-    getActiveRun: () => {
-      return getController().activeRun;
-    },
-    isDisposed: () => {
-      return getController().isDisposed;
-    },
-  };
 }
 
 /** Builds the mutable `GuardController` wired to one bound `ChildSession`. */
@@ -360,7 +313,7 @@ function _createGuardController(
       }),
     openLedgerFn: options.openLedgerFn ?? openLedger,
     runChecksFn: options.runChecksFn ?? runChecks,
-    resolveRealCwdFn: options.resolveRealCwdFn ?? resolveDefaultRealCwd,
+    resolveRealCwdFn: options.resolveRealCwdFn ?? getCanonicalPathFromCwd,
     unsubscribes: [],
     settlingRuns: new Set(),
     checksLoadPromise: undefined,
@@ -370,12 +323,19 @@ function _createGuardController(
     disposalPromise: undefined,
     isDisposed: false,
     onSessionAbort: undefined,
-    toolContext: _createGuardToolContext({
-      bindOptions: options,
-      getController: () => {
-        return controller;
+    toolContext: {
+      session: options.session,
+      packageDir: options.packageDir,
+      createWorkspaceFn: options.createWorkspaceFn ?? createWorkspace,
+      authorizeFn: options.authorizeFn ?? authorize,
+      captureFn: options.captureFn ?? capture,
+      getActiveRun: () => {
+        return controller.activeRun;
       },
-    }),
+      isDisposed: () => {
+        return controller.isDisposed;
+      },
+    },
   };
   return controller;
 }
