@@ -325,10 +325,12 @@ function _buildExplorationExampleJson(depth: PlanningDepth): string {
 export function buildExplorationPrompt(
   options: Readonly<ExplorationPromptInputs>,
 ): string {
+  const questionFieldsRule =
+    "Every question (both approach and clarification) MUST include 2 or 3 distinct options ({id, label, consequences} for A, B, optional C), recommendedOptionId, recommendationReason, and changeCondition.";
   const depthRule =
     options.depth === "full"
-      ? 'Depth is "full": questions MUST start with Q1 having kind "approach" comparing 2 or 3 distinct options (A, B, optional C), followed by 0 to 2 "clarification" questions.'
-      : 'Depth is "standard": questions MUST contain 0 to 3 "clarification" questions and NO "approach" questions.';
+      ? `Depth is "full": questions MUST start with Q1 having kind "approach", followed by 0 to 2 "clarification" questions. ${questionFieldsRule}`
+      : `Depth is "standard": questions MUST contain 0 to 3 "clarification" questions and NO "approach" questions. ${questionFieldsRule}`;
   const data = {
     goal: options.goal,
     depth: options.depth,

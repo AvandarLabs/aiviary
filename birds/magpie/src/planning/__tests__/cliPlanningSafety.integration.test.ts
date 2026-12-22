@@ -55,6 +55,10 @@ const _EXPECTED_TOOL_NAMES = [
   "write",
   "vcc_recall",
 ] as const;
+const _TINY_PNG_RED = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+  "base64",
+);
 
 type TreeEntrySnapshot = {
   kind: "file" | "dir" | "symlink" | "other";
@@ -1382,10 +1386,10 @@ function _assertMeasuredStageWireMetrics(
   }>,
 ): void {
   const { stage1, stage2 } = options;
-  expect(stage1.userMessageBytes).toBe(1_497);
-  expect(stage1.addedUserBytesVsOrdinary).toBe(1_483);
-  expect(stage1.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(398);
-  expect(stage1.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(400);
+  expect(stage1.userMessageBytes).toBe(1_644);
+  expect(stage1.addedUserBytesVsOrdinary).toBe(1_630);
+  expect(stage1.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(435);
+  expect(stage1.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(437);
   expect(stage1.observedInputTokens).toBeGreaterThan(stage1.estimatedTokens);
   expect(stage1.turns).toBe(2);
   expect(stage1.reads).toBe(1);
@@ -1704,5 +1708,107 @@ describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", ()
       stage1: stage1Metrics,
       stage2: stage2Metrics,
     });
+  }, 60_000);
+
+  it("reads real text and PNG image files via handle-pinned stock read in a spawned planning child without mutating workspace", async () => {
+    const fixture = await createTrackedFixture({ tracked: _fixtures });
+    await mkdir(join(fixture.project, "src"), { recursive: true });
+    await mkdir(join(fixture.project, "assets"), { recursive: true });
+    await writeFile(
+      join(fixture.project, "src", "date.ts"),
+      "return null\n",
+      "utf8",
+    );
+    await writeFile(
+      join(fixture.project, "assets", "pixel.png"),
+      _TINY_PNG_RED,
+    );
+    const beforeSnapshot = await _snapshotWorkspace({
+      projectDir: fixture.project,
+      isGit: false,
+    });
+
+    const result = await fixture.runCli({
+      args: ["--magpie-plan", "--depth", "standard", "--goal", _DEFAULT_GOAL],
+      timeoutMs: 45_000,
+      handlers: {
+        chat: createScriptedChatHandler([
+          createToolBatchStep([
+            makeReadToolCallFromOptions({
+              id: "call_cli_pinned_text",
+              path: "src/date.ts",
+            }),
+            makeReadToolCallFromOptions({
+              id: "call_cli_pinned_png",
+              path: "assets/pixel.png",
+            }),
+          ]),
+          createTextReplyStep(
+            JSON.stringify({
+              version: 1,
+              findings: [
+                {
+                  observation: "Date parser returns null on line 1.",
+                  path: "src/date.ts",
+                  line: 1,
+                  excerpt: "return null",
+                },
+              ],
+              questions: [],
+            }),
+          ),
+          createTextReplyStep(
+            JSON.stringify({
+              version: 1,
+              spec: {
+                goal: _DEFAULT_GOAL,
+                criteria: [{ id: "C1", statement: "Reject Feb 30." }],
+                exclusions: ["No timezone parsing."],
+              },
+              plan: {
+                tasks: [
+                  {
+                    id: "T1",
+                    action: "Validate dates in src/date.ts.",
+                    files: ["src/date.ts"],
+                    links: [
+                      {
+                        criterionId: "C1",
+                        manual: {
+                          steps: "Inspect src/date.ts.",
+                          expected: "Invalid dates are rejected.",
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+          ),
+        ]),
+      },
+    });
+
+    expect(result.timedOut).toBe(false);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ state: "pending" });
+    const secondRequestRecord = isRecord(result.chatRequests[1]?.body)
+      ? result.chatRequests[1]?.body
+      : {};
+    const messages = Array.isArray(secondRequestRecord["messages"])
+      ? secondRequestRecord["messages"].filter(isRecord)
+      : [];
+    const imageToolMessage = messages.find((message) => {
+      return (
+        message["role"] === "tool" &&
+        message["tool_call_id"] === "call_cli_pinned_png"
+      );
+    });
+    expect(_readChatMessageText(imageToolMessage)).toContain(
+      "Read image file [image/png]",
+    );
+    expect(
+      await _snapshotWorkspace({ projectDir: fixture.project, isGit: false }),
+    ).toEqual(beforeSnapshot);
   }, 60_000);
 });

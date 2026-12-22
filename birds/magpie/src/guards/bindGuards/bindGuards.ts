@@ -1,5 +1,6 @@
 import { Output } from "@avandar/aiviary-core";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createPinnedPlanningReadTool } from "../../planning/pinnedReadTool.ts";
 import {
   MAGPIE_PLAN_STATUS_KEY,
   createPlanningGuardRuntime,
@@ -725,6 +726,26 @@ function _createGuardController(
   return controller;
 }
 
+/** Registers the handle-pinned stock `read` override in planning mode. */
+function _registerPlanningReadTool(controller: GuardController): void {
+  const planning = controller.toolContext.planning;
+  if (planning === undefined) {
+    return;
+  }
+  const { pi } = controller.options;
+  if (typeof pi.registerTool !== "function") {
+    throw new Error(
+      "Planning mode requires pi.registerTool to bind pinned read operations.",
+    );
+  }
+  pi.registerTool(
+    createPinnedPlanningReadTool({
+      toolContext: controller.toolContext,
+      fallbackCwd: planning.launchCwd,
+    }),
+  );
+}
+
 /**
  * Binds Magpie's run guards (safety, checkpoints, repetition detection, edit
  * observations, shell bounds, fixed budgets, and settlement hand-back) once
@@ -753,6 +774,7 @@ export function bindGuards(options: Readonly<BindGuardsOptions>): void {
     _registerRunLifecycleHooks(controller);
     _registerMessageHooks(controller);
     _registerToolHooks(controller);
+    _registerPlanningReadTool(controller);
   } catch (error: unknown) {
     disposeController(controller);
     throw error;

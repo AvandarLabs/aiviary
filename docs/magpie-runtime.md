@@ -2762,6 +2762,32 @@ touching ordinary M5 launches or falling back to coding on any failure.
   settling transitions, unready-started runs, and `ctx.cwd` drift during
   waits). Any admission error is converted into an explicit
   `{ block: true, reason }` without mutating `event.input`.
+- **Handle-pinned planning `read` execution (`birds/magpie/src/planning/pinnedReadTool.ts`):**
+  Only when `bindGuards()` binds planning mode (`options.planning !== undefined`),
+  Magpie registers a planning-only override for stock `read` via
+  `pi.registerTool(createPinnedPlanningReadTool(...))` (ordinary non-planning
+  launches never register a custom `read` override). The override clones pi
+  1.8.0's exact `createReadToolDefinition()` metadata (`name`, `label`,
+  `description`, `promptSnippet`, `promptGuidelines`, `parameters`,
+  `outputSchema`, `constrainedSampling`, and renderers) so system prompts and
+  ordered `tools` schemas stay byte-for-byte identical to ordinary Magpie.
+  When `admitPlanningRead()` admits a call, it records a one-shot per-run
+  admission ticket (`toolCallId`, validated arguments, segments, canonical
+  path, `(dev, ino)` identity, and pinned workspace). During `execute()`, the
+  planning `read` override consumes that ticket once (rejecting unadmitted,
+  replayed, or argument-tampered calls before touching disk), opens the
+  admitted canonical path once with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, and
+  verifies `fstat` regular-file type, `nlink === 1n`, bounded size
+  (`<= MAX_CHECKPOINT_BYTES`), `(dev, ino)` identity match, non-protection,
+  live `ctx.cwd`, bird home, safe parent chain, and strict workspace
+  containment before consuming any byte. Per-call `ReadOperations` (`access`,
+  in-memory image MIME sniffing from offset `0`, bounded positional
+  `readFile` for images, and bounded positional `createReadStream` for text)
+  read exclusively from that verified open handle, re-verify handle integrity
+  after reads (`nlink <= 1n` and unchanged `(dev, ino)`), delegate paging,
+  truncation, and image processing to stock `createReadToolDefinition()`, and
+  await any active handle I/O before closing the handle unconditionally in
+  `finally` on every outcome.
 
 ### Planning RPC Conversation Lifecycle, Failure Cleanup, and Grounded Citations
 
@@ -2899,10 +2925,13 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   baseline, and opens one guarded read-only RPC child (`openConversation()`).
   Stage 1 (`buildExplorationPrompt()`) sends a fixed user prefix with a
   depth-appropriate valid JSON example (distinct option labels; `approach`
-  for `full` and `clarification` for `standard`) plus structured data
-  containing goal, depth, safe check IDs only (never raw command bytes),
-  bounded lexically readable path listing, omission/exclusion counts, and
-  optional safe baseline exit summaries. Cited
+  for `full` and `clarification` for `standard`) and an explicit rule requiring
+  every question (both `approach` and `clarification`) to carry 2 or 3 distinct
+  options (`{id, label, consequences}` for `A`, `B`, optional `C`),
+  `recommendedOptionId`, `recommendationReason`, and `changeCondition`, plus
+  structured data containing goal, depth, safe check IDs only (never raw
+  command bytes), bounded lexically readable path listing, omission/exclusion
+  counts, and optional safe baseline exit summaries. Cited
   findings are verified (`verifyFindings()`), revalidated, persisted, and shown
   before questions. Each question presents consequences, the recommendation
   first while preserving its stable option ID (so a recommended `B` shown first
@@ -2951,16 +2980,18 @@ such as `magpie -- --magpie-plan` and child RPC launches).
 
 ### M6 Real-CLI, PTY, Wire Parity, and Supervised Live Verification
 
-Task 8 verified the planning workflow across real POSIX PTYs, piped invocations,
-controlled zero-write safety matrices, M2 wire parity, offline Harbor outer
-tests, and one supervised live canary against local Ollama `0.40.21`.
+Task 8 and Stage 4.1 verification proved the planning workflow across real
+POSIX PTYs, piped invocations, controlled zero-write safety matrices, handle-
+pinned planning `read` enforcement, M2 wire parity, offline Harbor outer
+tests, and an end-to-end supervised D27 live canary against local Ollama
+`0.40.21`.
 
-- **Tested base revision and toolchain:** Base HEAD
-  `5bab57adad3c19a2d84648fe946f6c8c354e23d3` on `feat/magpie-m6`; Node
+- **Tested base revision and toolchain:** Stage 4.1 base HEAD
+  `48dc1b71ccbe2d7c016cb096957ec07753a86264` on `feat/magpie-m6`; Node
   `v24.19.0`, pnpm `10.30.3`, `@avandar/magpie` `0.1.0`, pinned
   `@earendil-works/pi-coding-agent` `1.8.0`, Ollama server `0.40.21` (CLI
-  client `0.40.25`), Homebrew Python `3.15.3`, Harbor `0.30.0`, FastAPI
-  `0.168.3` (offline via `UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z`).
+  client `0.40.25`), offline `uv` Python `3.14.10`, Harbor `0.30.0`, FastAPI
+  `0.168.3` (`UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z`).
 - **Real-PTY harness and terminal parity (`drivePlanningPty.py`,
   `cliPlanningPty.integration.test.ts`, 7 tests):** `cliFixtureProcessHelpers.ts`
   and `cliFixture.types.ts` add an optional test-side `pty` script on
@@ -2993,10 +3024,15 @@ tests, and one supervised live canary against local Ollama `0.40.21`.
   - Ctrl-C (`SIGINT`) during active SSE generation leaving zero leaked child
     processes, zero coding sessions, zero guard runs, and restored termios,
     plus bounded timeout reaping on an idle waiting prompt.
-- **Zero-write safety, M5 baseline history, and wire parity
-  (`cliPlanningSafety.integration.test.ts`, 9 tests):** Exercises both Git and
+- **Zero-write safety, handle-pinned reads, M5 baseline history, and wire
+  parity (`cliPlanningSafety.integration.test.ts`, 10 tests;
+  `bindGuards.planning.test.ts`, 10 tests):** Exercises both Git and
   plain fixtures across BOTH pipe and real-PTY runs (`Git pipe`, `Git PTY`,
   `plain pipe`, `plain PTY`) with real paged reads (`offset: 11, limit: 2`),
+  real text and PNG image reads via the handle-pinned planning `read` override
+  (rejecting open-time symlink, hardlink, inode, parent-directory, and FIFO
+  swaps, serving mid-read path swaps exclusively from the verified handle, and
+  closing handles on every text and image outcome),
   mixed denied tools in both Stage 1 and Stage 2 (`write`, `edit`, mutating and
   search `bash`, `vcc_recall`, unknown tools), alias/secret read attempts
   (`.env`, `.env.local`, `..`, absolute, `@`, `~`, `file://`, Unicode NBSP,
@@ -3021,72 +3057,75 @@ vcc_recall`, SHA-256
   `f61d08e0ac0e79d92309fb8a0d85dc2719a95a25b32af95293a6bfd9531131bf`), keeping
   M2 wire goldens and `birds/magpie-legacy` parity unchanged:
 
-| Launch / stage (same `cwd`, `src/date.ts` fixture) | User-message UTF-8 bytes | Added user bytes vs ordinary | `estimateChatPayloadTokens` (req 0 / delta vs ordinary) | Observed input tokens (all turns) | Turns | Reads | Elapsed (controlled fixture) |
-| -------------------------------------------------- | -----------------------: | ---------------------------: | ------------------------------------------------------: | --------------------------------: | ----: | ----: | ---------------------------: |
-| Ordinary (`"Reply with OK."`)                      |                     `14` |                         `+0` |                                            `2,053 / +0` |                           `2,053` |   `1` |   `0` |                   `1,969 ms` |
-| Planning Stage 1 (`full`, 1 declared check ID)     |                  `1,213` |                     `+1,199` |                                          `2,381 / +328` |                           `4,820` |   `2` |   `1` |                   `2,333 ms` |
-| Planning Stage 2 (`--resume --assume-defaults`)    |                  `1,737` |                     `+1,723` |                                          `2,532 / +479` |                           `2,532` |   `1` |   `0` |                   `2,428 ms` |
+| Launch / stage (same `cwd`, `src/date.ts` fixture) | User-message UTF-8 bytes | Added user bytes vs ordinary | `estimateChatPayloadTokens` (delta vs ordinary) | Turns | Reads |
+| -------------------------------------------------- | -----------------------: | ---------------------------: | ----------------------------------------------: | ----: | ----: |
+| Ordinary (`"Reply with OK."`)                      |                     `14` |                         `+0` |                                            `+0` |   `1` |   `0` |
+| Planning Stage 1 (`full`, 1 declared check ID)     |                  `1,644` |                     `+1,630` |                                  `+435 .. +437` |   `2` |   `1` |
+| Planning Stage 2 (`--resume --assume-defaults`)    |                  `1,945` |                     `+1,931` |                                  `+536 .. +538` |   `1` |   `0` |
 
 - **Serial verification suite totals:** Focused Magpie planning/guard/evidence
   run (`src/planning bindGuards.planning cliGuardsSafety cliEvidence`) passed
-  `16` files / `140` tests; M2 baseline wire parity (`baseline.wire.test.ts`)
+  `16` files / `148` tests; M2 baseline wire parity (`baseline.wire.test.ts`)
   passed `3` tests; full serial `pnpm check` passed format check, lint (`0`
-  warnings/`0` errors), all type-checks, `1,207` workspace tests (`100` core,
-  `4` crow, `1,086` magpie, `17` magpie-legacy), and `353` script tests;
+  warnings/`0` errors), all type-checks, `1,216` workspace tests (`100` core,
+  `4` crow, `1,095` magpie, `17` magpie-legacy), and `353` script tests;
   offline Harbor `0.30.0` outer suite (`fastapi 0.168.3`,
   `UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z`) passed `11` tests.
-- **Supervised D27 live canary (`2026-12-22`, `11:12:34Z` to `11:17:34Z`):**
-  Ran against local Ollama `0.40.21` (`5` installed tags unchanged, prescribed
-  `inkling-2-mini-128k:latest` digest
+- **Supervised D27 live canary (`2026-12-22`, `14:02:20Z` to `14:05:21Z`):**
+  Ran unmodified against local Ollama `0.40.21` (`5` installed tags unchanged,
+  prescribed `inkling-2-mini-128k:latest` digest
   `fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0`,
   `20,188,097,699` installed bytes, `inkling2_loop`/`nvfp4`/`mlx`,
-  `num_ctx 131072`, `thinking.default = "high"`, initially empty `/api/ps` and
-  `82%` system-wide free memory) in a disposable plain folder and private
-  `MAGPIE_HOME` (removed after exit):
-  - **Cold-load admission refusals (`11:12:34Z`, `11:13:10Z`):** Single-process
-    `process.availableMemory()` hovered just above the `32.00 GiB`
-    (`34,359,738,368` bytes) cold-load floor (`34,537,848,832` and
-    `34,470,379,520` bytes, only `~105-170 MiB` headroom). Launching parent and
-    child Node processes together pushed the child below the `32.00 GiB` floor,
-    causing two unmodified cold-load attempts to fail closed in `536 ms` and
-    `515 ms` (`exit 1`, empty stdout, empty `/api/ps`, zero files under
-    `<MAGPIE_HOME>`, `cmp` confirmed unchanged `date.ts`).
-  - **Finite warm-lease acquisition and Stage 1 exploration (`11:14:03Z` to
-    `11:15:08Z`):** After verifying empty residency, `81%` free memory, and
-    safe headroom, a single-process child launch acquired the prescribed sole
-    warm lease (`22,117,539,568` bytes, `100% GPU`, `context_length: 131072`,
-    `runner: "mlx"`, finite `10m` lease left to expire naturally) and emitted
-    the live `magpie-runtime` + `magpie-plan` `ready` status sequence. The
-    unmodified CLI Stage 1 run (`--depth full --non-interactive`) then exited
-    `0` in `37,409 ms`, returning `runId` `6c3924fd3450b01bc524794633193536`,
-    grounding the unpredictable UUID comment on `date.ts:1` byte-for-byte,
-    generating a 3-option `Q1` approach comparison plus `Q2` clarification, and
-    saving `0700`/`0600` `progress.json`.
-  - **Stage 2 defaults, status, and observed live model-output gap (`11:15:18Z`
-    to `11:17:34Z`):** `--resume 6c3924fd3450b01bc524794633193536
---assume-defaults` persisted both `defaulted` resolutions (verified via
-    offline `--status`, `exit 0`), then live Stage 2 drafting exited `1` in
-    `67,181 ms` with `Invalid draft response: Invalid input` and published no
-    `draft.json`. Retrying Stage 2 via `--resume
-6c3924fd3450b01bc524794633193536` reproduced the same fail-closed rejection
-    in `58,978 ms` with zero `draft.json` or `decision.json`. Post-canary
-    inspection verified `cmp` byte-equality of `date.ts`, sole directory entry,
-    unchanged mode `644`, private `0700`/`0600` retention with zero `guards/`
-    or `sessions/`, zero leaked processes, and sole finite warm residency
-    (`24,871,682,544` bytes, `100% GPU`, `131072`, `mlx`, `47%` free memory),
-    after which the disposable scratch directory was removed.
-- **Recorded gaps, privacy, exclusions, scan limits, and M7 requirements:**
-  - **Observed gaps:** (1) When available memory sits within `~200 MiB` above
-    the `32.00 GiB` floor, running parent and child Node processes together can
-    cross the child cold-load threshold, and `openConversation()` currently
-    drains child stderr without surfacing the child's specific M3 cold-load
-    refusal message; (2) live `inkling-2-mini-128k` Stage 2 responses failed
-    strict `parseDraft()` validation (`Invalid draft response: Invalid input`)
-    when `declaredCheckIds` was empty (where `_buildDraftPrompt` omits a
-    concrete `"manual":{"steps":"...","expected":"..."}` JSON example and Zod
-    union errors omit the failing path), so live `--approve` was blocked
-    fail-closed while flag/PTY approval and receipt integrity remain proven by
-    controlled real-CLI suites.
+  `num_ctx 131072`, `thinking.default = "high"`, initially empty `/api/ps`,
+  `40,167,686,144` bytes / `37.41 GiB` available, `80%` system-wide free
+  memory) in a disposable plain folder and private `MAGPIE_HOME` (removed after
+  exit):
+  - **Cold-load Stage 1 exploration (`14:02:20Z` to `14:03:02Z`, `41,114 ms`):**
+    Passed M3 cold-load admission straight from empty `/api/ps` without any
+    pre-warm (acquiring sole `100% GPU` MLX `131072` warm lease of
+    `23,820,037,396` bytes, finite `10m` expiry), exited `0` with `runId`
+    `4a814dade21e6b66513cf7495cafa3c6`, grounded the unpredictable UUID comment
+    on `date.ts:1` byte-for-byte
+    (`3F59CCD8-EA68-4E2F-B952-8E1D49B29F27`), and produced a 3-option `Q1`
+    approach comparison (`A`/`B`/`C`) plus a 2-option `Q2` clarification
+    (`A`/`B`) with consequences, recommendations, reasons, and change
+    conditions.
+  - **Stage 2 drafting with zero declared checks (`14:03:17Z` to `14:04:59Z`,
+    `101,833 ms`):** `--resume 4a814dade21e6b66513cf7495cafa3c6
+--assume-defaults` persisted both `defaulted` assumptions (`Q1 -> A`,
+    `Q2 -> A`), exited `0` (`state: "pending"`), and published `draft.json`
+    with 4 criteria (`C1`-`C4`), 2 explicit exclusions, 3 tasks (`T1`-`T3`)
+    targeting `date.ts`, and 8 valid `manual` coverage links
+    (`verified: false`). Independent `shasum -a 256 draft.json` returned
+    `0a80a64061b6b10e0dd616f8ab7a87c8fa169f1d465790a5937d6e086e555130`,
+    matching `draftSha256` byte-for-byte.
+  - **Explicit digest-bound approval and offline `--status` (`14:05:21Z`):**
+    `--resume 4a814dade21e6b66513cf7495cafa3c6 --approve
+0a80a64061b6b10e0dd616f8ab7a87c8fa169f1d465790a5937d6e086e555130` exited
+    `0` in `359 ms` (`state: "approved"`, `source: "flag"`, no build started).
+    Offline `--resume 4a814dade21e6b66513cf7495cafa3c6 --status` exited `0` in
+    `234 ms`, matching `--approve` stdout JSON and on-disk `decision.json`
+    identically. Post-canary inspection verified `cmp` byte-equality of
+    `date.ts`, sole directory entry, unchanged mode `644`, private
+    `0700`/`0600` retention (`progress.json`, `draft.json`, `decision.json`)
+    with zero `guards/` or `sessions/`, zero leaked processes, and sole finite
+    warm residency (`24,410,100,268` bytes, `100% GPU`, `131072`, `mlx`, `45%`
+    free memory, left to expire naturally), after which the disposable scratch
+    directory was removed.
+- **Resolved gaps, privacy, exclusions, scan limits, and M7 requirements:**
+  - **Resolved Stage 4.1 gaps:** Pre-readiness M3 startup refusals now surface
+    sanitized child refusal and remedy lines from bounded startup stderr (I4);
+    Stage 1 and Stage 2 prompts now supply valid depth- and check-appropriate
+    examples plus explicit required fields on both `approach` and
+    `clarification` questions while parsers surface bounded failing schema
+    paths (I3); exclusive decision publication enforces a synchronous
+    cancellation check at the `link()` commit point (I1); and planning-only
+    stock `read` execution reads exclusively from verified `O_NOFOLLOW`
+    regular-file handles (I2). Remaining operational note: when host available
+    memory hovers within `~200 MiB` above the `32.00 GiB` cold-load floor,
+    spawning parent and child Node processes together can still trip M3's
+    fail-closed cold-load admission (now explained clearly on stderr without
+    lowering the admission threshold).
   - **Privacy and manual retention:** Planning records under
     `<MAGPIE_HOME>/plans/<id>/` (`0700` dirs, `0600` single-link files) store
     workspace paths, excerpts, answers, specs, plans, and receipts without raw

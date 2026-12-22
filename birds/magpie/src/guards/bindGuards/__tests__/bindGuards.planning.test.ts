@@ -1,16 +1,23 @@
 import { execFile } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
 import {
   link,
   mkdir,
+  open,
   realpath,
   rename,
   symlink,
   unlink,
   writeFile,
+  type FileHandle,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import {
+  createReadToolDefinition,
+  type ExtensionToolContext,
+  type ToolCallEvent,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAGPIE_PLAN_STATUS_KEY,
@@ -47,6 +54,116 @@ import {
 const _execFileAsync = promisify(execFile);
 const _RUN_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const _CORRELATION = "0123456789abcdef0123456789abcdef";
+const _TINY_PNG_RED = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+  "base64",
+);
+const _TINY_PNG_BLUE = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAASUVORK5CYII=",
+  "base64",
+);
+
+type TrackedOpenRecord = {
+  path: string;
+  flags: number | string | undefined;
+  closeCount: number;
+};
+
+type TrackedOpenSpy = {
+  openReadFileFn: typeof open;
+  records: TrackedOpenRecord[];
+};
+
+/** Wraps real `open` to assert `O_NOFOLLOW`, track closes, and hook reads. */
+function _createTrackedOpenSpy(
+  options: Readonly<{
+    onFirstHandleRead?: () => Promise<void>;
+    onSecondHandleRead?: () => Promise<void>;
+  }> = {},
+): TrackedOpenSpy {
+  const records: TrackedOpenRecord[] = [];
+  const openReadFileFn = (async (
+    pathArg: Parameters<typeof open>[0],
+    flagsArg?: Parameters<typeof open>[1],
+    modeArg?: Parameters<typeof open>[2],
+  ): Promise<FileHandle> => {
+    const record: TrackedOpenRecord = {
+      path: String(pathArg),
+      flags: flagsArg,
+      closeCount: 0,
+    };
+    records.push(record);
+    const realHandle = await open(pathArg, flagsArg, modeArg);
+    const originalClose = realHandle.close.bind(realHandle);
+    const originalRead = realHandle.read.bind(realHandle);
+    let readCalls = 0;
+    const trackedHandle = new Proxy(realHandle, {
+      get: (target, property, receiver) => {
+        if (property === "close") {
+          return async () => {
+            record.closeCount += 1;
+            return originalClose();
+          };
+        }
+        if (property === "read") {
+          return async (...args: unknown[]) => {
+            readCalls += 1;
+            const readResult = await (
+              originalRead as (...callArgs: unknown[]) => Promise<unknown>
+            )(...args);
+            if (readCalls === 1 && options.onFirstHandleRead !== undefined) {
+              await options.onFirstHandleRead();
+            }
+            if (readCalls === 2 && options.onSecondHandleRead !== undefined) {
+              await options.onSecondHandleRead();
+            }
+            return readResult;
+          };
+        }
+        const value: unknown = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return trackedHandle;
+  }) as typeof open;
+  return { openReadFileFn, records };
+}
+
+/** Casts a guard test context object to `ExtensionToolContext` for reads. */
+function _asToolContext(ctx: Record<string, unknown>): ExtensionToolContext {
+  return ctx as unknown as ExtensionToolContext;
+}
+
+/** Admits a `read` tool call and executes the registered planning `read`. */
+async function _admitAndExecutePlanningRead(
+  options: Readonly<{
+    harness: GuardTestHarness;
+    toolCallId: string;
+    input: { path: string; offset?: number; limit?: number };
+    signal?: AbortSignal;
+  }>,
+): Promise<unknown> {
+  const admission = await options.harness.ext.emit(
+    "tool_call",
+    {
+      type: "tool_call",
+      toolCallId: options.toolCallId,
+      toolName: "read",
+      input: options.input,
+    },
+    options.harness.ctxHandle.ctx,
+  );
+  expect(admission).toBeUndefined();
+  const readTool = options.harness.ext.registeredTools.get("read");
+  expect(readTool).toBeDefined();
+  return readTool!.execute(
+    options.toolCallId,
+    options.input,
+    options.signal,
+    undefined,
+    _asToolContext(options.harness.ctxHandle.ctx),
+  );
+}
 
 const suite = createGuardSuiteTracker();
 
@@ -1225,5 +1342,472 @@ describe("bindGuards planning read-only policy and settlement", () => {
         },
       });
     }).toThrow(/planning|readChecks|check/i);
+  });
+
+  it("registers a stock-identical read override only in planning mode and fails closed if registerTool is unavailable", async () => {
+    const fixture = await _createDateWorkspaceFixture({ git: false });
+    const ordinaryHarness = await createGuardTestHarness({
+      cwd: fixture.cwd,
+      bindOverrides: { packageDir: fixture.packageDir },
+    });
+    suite.trackSession(ordinaryHarness.session);
+    expect(ordinaryHarness.ext.registerTool).not.toHaveBeenCalled();
+
+    const planningBundle = await _createPlanningHarness({ fixture });
+    expect(planningBundle.harness.ext.registerTool).toHaveBeenCalledTimes(1);
+    const registeredRead =
+      planningBundle.harness.ext.registeredTools.get("read");
+    const stockRead = createReadToolDefinition(fixture.cwd);
+    expect(registeredRead).toBeDefined();
+    expect(registeredRead?.name).toBe(stockRead.name);
+    expect(registeredRead?.label).toBe(stockRead.label);
+    expect(registeredRead?.description).toBe(stockRead.description);
+    expect(registeredRead?.promptSnippet).toBe(stockRead.promptSnippet);
+    expect(registeredRead?.promptGuidelines).toEqual(
+      stockRead.promptGuidelines,
+    );
+    expect(registeredRead?.parameters).toEqual(stockRead.parameters);
+    expect(registeredRead?.outputSchema).toEqual(stockRead.outputSchema);
+    expect(registeredRead?.constrainedSampling).toEqual(
+      stockRead.constrainedSampling,
+    );
+
+    const { session } = await createReadyGuardSession();
+    suite.trackSession(session);
+    const extWithoutRegister = createGuardTestExtension();
+    Reflect.deleteProperty(extWithoutRegister.pi, "registerTool");
+    expect(() => {
+      bindGuards({
+        pi: extWithoutRegister.pi,
+        session,
+        packageDir: fixture.packageDir,
+        planning: {
+          runId: _RUN_ID,
+          correlation: _CORRELATION,
+          launchCwd: fixture.cwd,
+        },
+      });
+    }).toThrow(/registerTool/i);
+  });
+
+  it("serves text reads exclusively from one verified O_NOFOLLOW handle, rejects open-time swaps, and closes handles on all outcomes", async () => {
+    const fixture = await _createDateWorkspaceFixture({ git: false });
+    const outsideSecret = join(fixture.outsideDir, "secret.txt");
+    await writeFile(outsideSecret, "OUTSIDE_SECRET_DO_NOT_READ\n", "utf8");
+    const pagedLines = Array.from({ length: 12 }, (_unused, index) => {
+      return `line-${index + 1}`;
+    }).join("\n");
+    await writeFile(join(fixture.cwd, "src", "paged.ts"), `${pagedLines}\n`);
+    await writeFile(join(fixture.cwd, "src", "empty.ts"), "", "utf8");
+
+    const openSpy = _createTrackedOpenSpy();
+    const bundle = await _createPlanningHarness({
+      fixture,
+      planningOverrides: { openReadFileFn: openSpy.openReadFileFn },
+    });
+    const { harness } = bundle;
+    await _startPromptTurn(harness, 0);
+
+    // 1. Normal paged text read uses one O_NOFOLLOW open and closes once.
+    const pagedResult = (await _admitAndExecutePlanningRead({
+      harness,
+      toolCallId: "pin-text-paged",
+      input: { path: "src/paged.ts", offset: 4, limit: 2 },
+    })) as { content: Array<{ type: string; text?: string }> };
+    expect(pagedResult.content[0]?.text).toContain("line-4\nline-5");
+    expect(pagedResult.content[0]?.text).toContain("Use offset=6 to continue.");
+    expect(openSpy.records).toHaveLength(1);
+    expect(Number(openSpy.records[0]?.flags) & fsConstants.O_NOFOLLOW).toBe(
+      fsConstants.O_NOFOLLOW,
+    );
+    expect(openSpy.records[0]?.closeCount).toBe(1);
+
+    // 2. Empty regular file succeeds and closes once.
+    const emptyResult = (await _admitAndExecutePlanningRead({
+      harness,
+      toolCallId: "pin-text-empty",
+      input: { path: "src/empty.ts" },
+    })) as { content: Array<{ type: string; text?: string }> };
+    expect(emptyResult.content[0]?.text).toBe("");
+    expect(openSpy.records[1]?.closeCount).toBe(1);
+
+    // 3. Offset beyond EOF rejects with stock error and still closes handle.
+    await expect(
+      _admitAndExecutePlanningRead({
+        harness,
+        toolCallId: "pin-text-oob",
+        input: { path: "src/date.ts", offset: 99 },
+      }),
+    ).rejects.toThrow(/Offset 99 is beyond end of file/i);
+    expect(openSpy.records[2]?.closeCount).toBe(1);
+
+    // 4. Pre-aborted and mid-read aborted signals reject and close handles.
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      _admitAndExecutePlanningRead({
+        harness,
+        toolCallId: "pin-text-aborted",
+        input: { path: "src/date.ts" },
+        signal: aborted.signal,
+      }),
+    ).rejects.toThrow(/aborted/i);
+
+    const midAbortController = new AbortController();
+    const midAbortSpy = _createTrackedOpenSpy({
+      onFirstHandleRead: async () => {
+        midAbortController.abort();
+      },
+    });
+    const midAbortBundle = await _createPlanningHarness({
+      fixture,
+      planningOverrides: { openReadFileFn: midAbortSpy.openReadFileFn },
+    });
+    await _startPromptTurn(midAbortBundle.harness, 0);
+    await expect(
+      _admitAndExecutePlanningRead({
+        harness: midAbortBundle.harness,
+        toolCallId: "pin-text-mid-abort",
+        input: { path: "src/paged.ts" },
+        signal: midAbortController.signal,
+      }),
+    ).rejects.toThrow(/aborted/i);
+    expect(midAbortSpy.records).toHaveLength(1);
+    expect(midAbortSpy.records[0]?.closeCount).toBe(1);
+
+    // 5. Unadmitted, replayed, and argument-tampered calls fail without open.
+    const opensBeforeBypass = openSpy.records.length;
+    const readTool = harness.ext.registeredTools.get("read")!;
+    await expect(
+      readTool.execute(
+        "never-admitted",
+        { path: "src/date.ts" },
+        undefined,
+        undefined,
+        _asToolContext(harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+    await expect(
+      readTool.execute(
+        "pin-text-paged",
+        { path: "src/paged.ts", offset: 4, limit: 2 },
+        undefined,
+        undefined,
+        _asToolContext(harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+    expect(
+      await harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "tamper-id",
+          toolName: "read",
+          input: { path: "src/date.ts", offset: 1, limit: 1 },
+        },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    await expect(
+      readTool.execute(
+        "tamper-id",
+        { path: "src/paged.ts", offset: 1, limit: 1 },
+        undefined,
+        undefined,
+        _asToolContext(harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+    expect(openSpy.records).toHaveLength(opensBeforeBypass);
+
+    // 6. Symlink swap AFTER admission fails at O_NOFOLLOW open.
+    const datePath = join(fixture.cwd, "src", "date.ts");
+    expect(
+      await harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "swap-open-symlink",
+          toolName: "read",
+          input: { path: "src/date.ts", offset: 1, limit: 2 },
+        },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    await unlink(datePath);
+    await symlink(outsideSecret, datePath);
+    await expect(
+      readTool.execute(
+        "swap-open-symlink",
+        { path: "src/date.ts", offset: 1, limit: 2 },
+        undefined,
+        undefined,
+        _asToolContext(harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+
+    // 7. Hardlink added AFTER admission fails fstat nlink===1 and closes handle.
+    await unlink(datePath);
+    await writeFile(datePath, "export function parseDate() { return null; }\n");
+    expect(
+      await harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "swap-open-hardlink",
+          toolName: "read",
+          input: { path: "src/date.ts", offset: 1, limit: 3 },
+        },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    const hardAlias = join(fixture.outsideDir, "hard-alias.ts");
+    await link(datePath, hardAlias);
+    const hardlinkOpenIndex = openSpy.records.length;
+    await expect(
+      readTool.execute(
+        "swap-open-hardlink",
+        { path: "src/date.ts", offset: 1, limit: 3 },
+        undefined,
+        undefined,
+        _asToolContext(harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+    expect(openSpy.records[hardlinkOpenIndex]?.closeCount).toBe(1);
+    await unlink(hardAlias);
+
+    // 8. Inode swap AFTER admission fails fstat identity check and closes handle.
+    expect(
+      await harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "swap-open-inode",
+          toolName: "read",
+          input: { path: "src/date.ts", offset: 1, limit: 4 },
+        },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    const swappedFile = join(fixture.cwd, "src", "swapped.tmp");
+    await writeFile(swappedFile, "SWAPPED_INODE_SECRET\n", "utf8");
+    await rename(swappedFile, datePath);
+    const inodeOpenIndex = openSpy.records.length;
+    await expect(
+      readTool.execute(
+        "swap-open-inode",
+        { path: "src/date.ts", offset: 1, limit: 4 },
+        undefined,
+        undefined,
+        _asToolContext(harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+    expect(openSpy.records[inodeOpenIndex]?.closeCount).toBe(1);
+
+    // 9. Parent-directory symlink swap AFTER admission fails containment check.
+    await writeFile(datePath, "export function parseDate() { return null; }\n");
+    expect(
+      await harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "swap-parent-dir",
+          toolName: "read",
+          input: { path: "src/date.ts", offset: 1, limit: 5 },
+        },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    const movedSrc = join(fixture.outsideDir, "moved-src");
+    await rename(join(fixture.cwd, "src"), movedSrc);
+    await symlink(movedSrc, join(fixture.cwd, "src"));
+    await expect(
+      readTool.execute(
+        "swap-parent-dir",
+        { path: "src/date.ts", offset: 1, limit: 5 },
+        undefined,
+        undefined,
+        _asToolContext(harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+    await unlink(join(fixture.cwd, "src"));
+    await rename(movedSrc, join(fixture.cwd, "src"));
+
+    // 10. FIFO swap AFTER admission fails fstat regular-file check without hang.
+    expect(
+      await harness.ext.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId: "swap-open-fifo",
+          toolName: "read",
+          input: { path: "src/date.ts", offset: 1, limit: 6 },
+        },
+        harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    await unlink(datePath);
+    await _execFileAsync("mkfifo", [datePath]);
+    const fifoOpenIndex = openSpy.records.length;
+    await expect(
+      readTool.execute(
+        "swap-open-fifo",
+        { path: "src/date.ts", offset: 1, limit: 6 },
+        undefined,
+        undefined,
+        _asToolContext(harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+    if (openSpy.records[fifoOpenIndex] !== undefined) {
+      expect(openSpy.records[fifoOpenIndex]?.closeCount).toBe(1);
+    }
+    await unlink(datePath);
+    await writeFile(datePath, "ORIGINAL_VERIFIED_BYTES\n", "utf8");
+
+    // 11. Path swap AFTER sniff read still serves ONLY verified handle bytes.
+    const midReadSpy = _createTrackedOpenSpy({
+      onFirstHandleRead: async () => {
+        await unlink(datePath);
+        await symlink(outsideSecret, datePath);
+      },
+    });
+    const midReadBundle = await _createPlanningHarness({
+      fixture,
+      planningOverrides: { openReadFileFn: midReadSpy.openReadFileFn },
+    });
+    await _startPromptTurn(midReadBundle.harness, 0);
+    const served = (await _admitAndExecutePlanningRead({
+      harness: midReadBundle.harness,
+      toolCallId: "mid-read-text-swap",
+      input: { path: "src/date.ts" },
+    })) as { content: Array<{ type: string; text?: string }> };
+    expect(served.content[0]?.text).toBe("ORIGINAL_VERIFIED_BYTES\n");
+    expect(served.content[0]?.text).not.toContain("OUTSIDE_SECRET");
+    expect(midReadSpy.records).toHaveLength(1);
+    expect(midReadSpy.records[0]?.closeCount).toBe(1);
+    _expectZeroSideEffectCalls(bundle);
+  });
+
+  it("enforces verified handle reads for images, rejects image swaps, and closes handles on all image outcomes", async () => {
+    const fixture = await _createDateWorkspaceFixture({ git: false });
+    await mkdir(join(fixture.cwd, "assets"), { recursive: true });
+    const pngPath = join(fixture.cwd, "assets", "pixel.png");
+    const corruptPngPath = join(fixture.cwd, "assets", "corrupt.png");
+    await writeFile(pngPath, _TINY_PNG_RED);
+    // Valid PNG signature + IHDR prefix so MIME sniffs image/png, then garbage.
+    await writeFile(corruptPngPath, _TINY_PNG_RED.subarray(0, 24));
+
+    // 1. Valid image read: single O_NOFOLLOW open, stock image blocks, closed.
+    const openSpy = _createTrackedOpenSpy();
+    const bundle = await _createPlanningHarness({
+      fixture,
+      planningOverrides: { openReadFileFn: openSpy.openReadFileFn },
+    });
+    await _startPromptTurn(bundle.harness, 0);
+    const imageResult = (await _admitAndExecutePlanningRead({
+      harness: bundle.harness,
+      toolCallId: "pin-img-valid",
+      input: { path: "assets/pixel.png" },
+    })) as {
+      content: Array<{
+        type: string;
+        text?: string;
+        mimeType?: string;
+        data?: string;
+      }>;
+      details?: { imageUnsupportedByModel?: string };
+    };
+    expect(imageResult.content[0]?.text).toContain(
+      "Read image file [image/png]",
+    );
+    expect(imageResult.content[1]?.type).toBe("image");
+    expect(imageResult.content[1]?.mimeType).toBe("image/png");
+    expect(imageResult.details?.imageUnsupportedByModel).toBeDefined();
+    expect(openSpy.records).toHaveLength(1);
+    expect(Number(openSpy.records[0]?.flags) & fsConstants.O_NOFOLLOW).toBe(
+      fsConstants.O_NOFOLLOW,
+    );
+    expect(openSpy.records[0]?.closeCount).toBe(1);
+
+    // 2. Corrupt image still verifies handle and closes once cleanly.
+    const corruptResult = (await _admitAndExecutePlanningRead({
+      harness: bundle.harness,
+      toolCallId: "pin-img-corrupt",
+      input: { path: "assets/corrupt.png" },
+    })) as { content: Array<{ type: string; text?: string }> };
+    expect(corruptResult.content[0]?.text).toContain(
+      "Read image file [image/png]",
+    );
+    expect(openSpy.records[1]?.closeCount).toBe(1);
+
+    // 3. Inode swap to another image after admission fails before read & closes.
+    const readTool = bundle.harness.ext.registeredTools.get("read")!;
+    expect(
+      await bundle.harness.ext.emit(
+        "tool_call",
+        makeReadToolCallFromPath("pin-img-swap", "assets/pixel.png"),
+        bundle.harness.ctxHandle.ctx,
+      ),
+    ).toBeUndefined();
+    const swappedPng = join(fixture.cwd, "assets", "blue.tmp");
+    await writeFile(swappedPng, _TINY_PNG_BLUE);
+    await rename(swappedPng, pngPath);
+    const swapIdx = openSpy.records.length;
+    await expect(
+      readTool.execute(
+        "pin-img-swap",
+        { path: "assets/pixel.png" },
+        undefined,
+        undefined,
+        _asToolContext(bundle.harness.ctxHandle.ctx),
+      ),
+    ).rejects.toThrow(/Blocked planning read/i);
+    expect(openSpy.records[swapIdx]?.closeCount).toBe(1);
+
+    // 4. Swap on disk AFTER MIME sniff serves ONLY original handle image bytes.
+    await writeFile(pngPath, _TINY_PNG_RED);
+    const midImageSpy = _createTrackedOpenSpy({
+      onFirstHandleRead: async () => {
+        const blueTmp = join(fixture.cwd, "assets", "blue-mid.tmp");
+        await writeFile(blueTmp, _TINY_PNG_BLUE);
+        await rename(blueTmp, pngPath);
+      },
+    });
+    const midImageBundle = await _createPlanningHarness({
+      fixture,
+      planningOverrides: { openReadFileFn: midImageSpy.openReadFileFn },
+    });
+    await _startPromptTurn(midImageBundle.harness, 0);
+    const midImageResult = (await _admitAndExecutePlanningRead({
+      harness: midImageBundle.harness,
+      toolCallId: "pin-img-mid-swap",
+      input: { path: "assets/pixel.png" },
+    })) as { content: Array<{ type: string; data?: string }> };
+    expect(midImageResult.content[1]?.data).toBe(imageResult.content[1]?.data);
+    expect(midImageSpy.records).toHaveLength(1);
+    expect(midImageSpy.records[0]?.closeCount).toBe(1);
+
+    // 5. Hardlink added during image read fails post-read fstat & closes handle.
+    await writeFile(pngPath, _TINY_PNG_RED);
+    const hardImgAlias = join(fixture.outsideDir, "hard-pixel.png");
+    const hardlinkMidSpy = _createTrackedOpenSpy({
+      onFirstHandleRead: async () => {
+        await link(pngPath, hardImgAlias);
+      },
+    });
+    const hardlinkMidBundle = await _createPlanningHarness({
+      fixture,
+      planningOverrides: { openReadFileFn: hardlinkMidSpy.openReadFileFn },
+    });
+    await _startPromptTurn(hardlinkMidBundle.harness, 0);
+    await expect(
+      _admitAndExecutePlanningRead({
+        harness: hardlinkMidBundle.harness,
+        toolCallId: "pin-img-mid-hardlink",
+        input: { path: "assets/pixel.png" },
+      }),
+    ).rejects.toThrow(/Blocked planning read/i);
+    expect(hardlinkMidSpy.records).toHaveLength(1);
+    expect(hardlinkMidSpy.records[0]?.closeCount).toBe(1);
+    await unlink(hardImgAlias).catch(() => {});
   });
 });

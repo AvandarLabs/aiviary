@@ -1,3 +1,4 @@
+import type { open } from "node:fs/promises";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -30,7 +31,7 @@ import type {
 import type { GuardObservations } from "../repetition/createObservations/createObservations.ts";
 import type { Repetition } from "../repetition/createRepetition.ts";
 import type { authorize } from "../safety/authorize.ts";
-import type { Workspace } from "../safety/safety.types.ts";
+import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
 import type { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import type { makeWorkspacePathFromInput } from "../safety/workspacePathHelpers/workspacePathHelpers.ts";
 import type { createShell } from "../shell/createShell.ts";
@@ -261,6 +262,17 @@ export type HandBackReport = {
   fix: string;
 };
 
+/** Verified file admission recorded by `admitPlanningRead` for one call. */
+export type AdmittedPlanningRead = {
+  rawPath: string;
+  offset: number | undefined;
+  limit: number | undefined;
+  segments: string[];
+  canonicalPath: string;
+  identity: FileIdentity;
+  workspace: Workspace;
+};
+
 /** Launch-scoped planning policy configuration bound once per child. */
 export type PlanningGuardBinding = {
   runId: string;
@@ -270,6 +282,7 @@ export type PlanningGuardBinding = {
   gitEnv?: Record<string, string>;
   enumerateDetailedFn?: typeof enumerateDetailed;
   makeWorkspacePathFromInputFn?: typeof makeWorkspacePathFromInput;
+  openReadFileFn?: typeof open;
 };
 
 /** Mutable per-session planning runtime attached to `GuardToolContext`. */
@@ -283,6 +296,7 @@ export type PlanningGuardRuntime = {
   readonly gitEnv: Record<string, string> | undefined;
   readonly enumerateDetailedFn: typeof enumerateDetailed;
   readonly makeWorkspacePathFromInputFn: typeof makeWorkspacePathFromInput;
+  readonly openReadFileFn: typeof open;
   readonly resolveRealCwdFn: (cwd: string) => Promise<string>;
   isReady: () => boolean;
   getWorkspace: () => Workspace | undefined;
@@ -293,6 +307,16 @@ export type PlanningGuardRuntime = {
   registerRunPrompt: (run: Run) => number | undefined;
   getRunPromptOrdinal: (run: Run) => number | undefined;
   claimSettlementEmission: (run: Run) => number | undefined;
+  recordAdmittedRead: (
+    options: Readonly<{
+      run: Run;
+      toolCallId: string;
+      admission: Readonly<AdmittedPlanningRead>;
+    }>,
+  ) => boolean;
+  consumeAdmittedRead: (
+    options: Readonly<{ run: Run; toolCallId: string }>,
+  ) => AdmittedPlanningRead | undefined;
 };
 
 /** Dependencies for binding Magpie's run guards to a pi extension. */

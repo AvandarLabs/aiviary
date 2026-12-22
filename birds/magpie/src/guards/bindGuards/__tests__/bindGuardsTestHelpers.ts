@@ -1,6 +1,7 @@
 import type {
   ExtensionContext,
   ToolCallEvent,
+  ToolDefinition,
   ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
@@ -25,11 +26,13 @@ export {
   type CreateStubCheckpointOptions,
 } from "./bindGuardsCheckpointTestHelpers.ts";
 
-/** Extended fake extension harness capturing `appendEntry` observations. */
+/** Extended fake extension harness capturing `appendEntry` and tools. */
 export type GuardTestExtension = ReturnType<typeof createFakeExtension> & {
   appendEntry: ReturnType<
     typeof vi.fn<(customType: string, data?: unknown) => void>
   >;
+  registerTool: ReturnType<typeof vi.fn<(tool: ToolDefinition) => void>>;
+  registeredTools: Map<string, ToolDefinition>;
 };
 
 /** Extended fake context harness with `cwd`, `hasUI`, `confirm`, and queue. */
@@ -110,12 +113,17 @@ function _isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-/** Builds a fake `ExtensionAPI` adding `appendEntry` to the runtime fake. */
+/** Builds a fake `ExtensionAPI` adding `appendEntry` and `registerTool`. */
 export function createGuardTestExtension(): GuardTestExtension {
   const base = createFakeExtension();
   const appendEntry = vi.fn<(customType: string, data?: unknown) => void>();
+  const registeredTools = new Map<string, ToolDefinition>();
+  const registerTool = vi.fn<(tool: ToolDefinition) => void>((tool) => {
+    registeredTools.set(tool.name, tool);
+  });
   base.pi.appendEntry = appendEntry;
-  return { ...base, appendEntry };
+  base.pi.registerTool = registerTool as typeof base.pi.registerTool;
+  return { ...base, appendEntry, registerTool, registeredTools };
 }
 
 /** Builds a fake `ExtensionContext` on top of `createFakeContext`. */

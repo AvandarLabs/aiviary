@@ -498,10 +498,12 @@ function _createPlanningLockMockPi(flags: Readonly<Record<string, unknown>>): {
   pi: ExtensionAPI;
   handlers: Map<string, MockHandler>;
   registerFlag: ReturnType<typeof vi.fn>;
+  registerTool: ReturnType<typeof vi.fn>;
   getFlag: ReturnType<typeof vi.fn>;
 } {
   const { handlers, on } = _createMockEventRegistry();
   const registerFlag = vi.fn();
+  const registerTool = vi.fn();
   const getFlag = vi.fn((name: string) => {
     return flags[name];
   });
@@ -513,9 +515,10 @@ function _createPlanningLockMockPi(flags: Readonly<Record<string, unknown>>): {
     on,
     setModel,
     registerFlag,
+    registerTool,
     getFlag,
   } as unknown as ExtensionAPI;
-  return { pi, handlers, registerFlag, getFlag };
+  return { pi, handlers, registerFlag, registerTool, getFlag };
 }
 
 function _createPlanningLockContext(
@@ -656,6 +659,9 @@ describe("magpieModelLock planning RPC pinning", () => {
           expect(first.registerFlag).toHaveBeenCalledWith(
             MAGPIE_PLAN_RPC_FLAG,
             expect.objectContaining({ type: "string" }),
+          );
+          expect(first.registerTool).toHaveBeenCalledWith(
+            expect.objectContaining({ name: "read" }),
           );
 
           const ctxHandle = _createPlanningLockContext({

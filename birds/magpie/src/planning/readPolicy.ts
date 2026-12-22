@@ -1,5 +1,5 @@
 import type { BigIntStats } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, open, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import type {
   ExtensionContext,
@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import type {
+  AdmittedPlanningRead,
   EvaluateToolCallOptions,
   GuardToolCallOutcome,
   GuardToolContext,
@@ -626,6 +627,8 @@ type PlanningRuntimeState = {
   nextPromptOrdinal: number;
   readonly runOrdinals: WeakMap<Run, number>;
   readonly emittedRuns: WeakSet<Run>;
+  readonly admittedReads: WeakMap<Run, Map<string, AdmittedPlanningRead>>;
+  readonly seenReadCallIds: WeakMap<Run, Set<string>>;
 };
 
 /** Builds readiness and workspace-activation methods for planning runtime. */
@@ -695,11 +698,71 @@ function _createPlanningOrdinalMethods(
     },
     claimSettlementEmission: (run) => {
       const ordinal = state.runOrdinals.get(run);
+      state.admittedReads.delete(run);
       if (ordinal === undefined || state.emittedRuns.has(run)) {
         return undefined;
       }
       state.emittedRuns.add(run);
       return ordinal;
+    },
+  };
+}
+
+/** Records one unique per-run read admission ticket in `state`. */
+function _recordRunAdmittedRead(
+  options: Readonly<{
+    state: PlanningRuntimeState;
+    run: Run;
+    toolCallId: string;
+    admission: Readonly<AdmittedPlanningRead>;
+  }>,
+): boolean {
+  const { state, run, toolCallId, admission } = options;
+  if (
+    state.failureReason !== undefined ||
+    state.activeWorkspace === undefined ||
+    state.activeWorkspace !== admission.workspace ||
+    state.runOrdinals.get(run) === undefined ||
+    toolCallId.trim() === ""
+  ) {
+    return false;
+  }
+  const seen = state.seenReadCallIds.get(run) ?? new Set<string>();
+  state.seenReadCallIds.set(run, seen);
+  const pending =
+    state.admittedReads.get(run) ?? new Map<string, AdmittedPlanningRead>();
+  if (seen.has(toolCallId)) {
+    pending.delete(toolCallId);
+    return false;
+  }
+  seen.add(toolCallId);
+  state.admittedReads.set(run, pending);
+  pending.set(toolCallId, { ...admission, segments: [...admission.segments] });
+  return true;
+}
+
+/** Builds per-run one-shot read admission ticket storage methods. */
+function _createPlanningAdmissionMethods(
+  state: PlanningRuntimeState,
+): Pick<PlanningGuardRuntime, "recordAdmittedRead" | "consumeAdmittedRead"> {
+  return {
+    recordAdmittedRead: ({ run, toolCallId, admission }) => {
+      return _recordRunAdmittedRead({ state, run, toolCallId, admission });
+    },
+    consumeAdmittedRead: ({ run, toolCallId }) => {
+      if (
+        state.failureReason !== undefined ||
+        state.activeWorkspace === undefined ||
+        state.runOrdinals.get(run) === undefined
+      ) {
+        return undefined;
+      }
+      const pending = state.admittedReads.get(run);
+      const entry = pending?.get(toolCallId);
+      pending?.delete(toolCallId);
+      return entry !== undefined && entry.workspace === state.activeWorkspace
+        ? entry
+        : undefined;
     },
   };
 }
@@ -724,6 +787,8 @@ export function createPlanningGuardRuntime(
     nextPromptOrdinal: 0,
     runOrdinals: new WeakMap(),
     emittedRuns: new WeakSet(),
+    admittedReads: new WeakMap(),
+    seenReadCallIds: new WeakMap(),
   };
   return {
     runId: binding.runId,
@@ -734,9 +799,11 @@ export function createPlanningGuardRuntime(
     enumerateDetailedFn: binding.enumerateDetailedFn ?? enumerateDetailed,
     makeWorkspacePathFromInputFn:
       binding.makeWorkspacePathFromInputFn ?? makeWorkspacePathFromInput,
+    openReadFileFn: binding.openReadFileFn ?? open,
     resolveRealCwdFn,
     ..._createPlanningStateMethods(state),
     ..._createPlanningOrdinalMethods(state),
+    ..._createPlanningAdmissionMethods(state),
   };
 }
 
@@ -769,15 +836,27 @@ function _asAllowedReadRecord(
     : { ok: true, record };
 }
 
+type ValidatedStockReadInput = {
+  rawPath: string;
+  offset: number | undefined;
+  limit: number | undefined;
+};
+
 /** Validates stock `read` input shape, paging integers, and lexical path. */
 function _validateStockReadInput(
   event: Readonly<ToolCallEvent>,
-): { ok: true; rawPath: string } | { ok: false; reason: string } {
+): ({ ok: true } & ValidatedStockReadInput) | { ok: false; reason: string } {
   if (event.toolName !== "read") {
     return {
       ok: false,
       reason:
         "Magpie planning mode allows only stock read of eligible workspace files.",
+    };
+  }
+  if (typeof event.toolCallId !== "string" || event.toolCallId.trim() === "") {
+    return {
+      ok: false,
+      reason: "Blocked planning read: toolCallId is missing.",
     };
   }
   const inputRecord = _asAllowedReadRecord(event.input);
@@ -792,11 +871,17 @@ function _validateStockReadInput(
         "Blocked planning read: path must be a safe workspace-relative file path.",
     };
   }
+  const rawOffset = inputRecord.record["offset"];
+  const rawLimit = inputRecord.record["limit"];
   const validPaging =
-    _isValidReadPagingValue(inputRecord.record["offset"]) &&
-    _isValidReadPagingValue(inputRecord.record["limit"]);
+    _isValidReadPagingValue(rawOffset) && _isValidReadPagingValue(rawLimit);
   return validPaging
-    ? { ok: true, rawPath }
+    ? {
+        ok: true,
+        rawPath,
+        offset: rawOffset as number | undefined,
+        limit: rawLimit as number | undefined,
+      }
     : {
         ok: false,
         reason:
@@ -804,7 +889,8 @@ function _validateStockReadInput(
       };
 }
 
-type CheckPlanningLivenessOptions = {
+/** Options for checking live planning session and run health. */
+export type CheckPlanningLivenessOptions = {
   toolContext: GuardToolContext;
   run: Run;
   ctx: ExtensionContext;
@@ -812,8 +898,11 @@ type CheckPlanningLivenessOptions = {
   expectedWorkspace: Workspace;
 };
 
-/** Checks ownership, runtime, settling, cancel, budget, and policy state. */
-function _checkPlanningLiveness(
+/**
+ * Checks ownership, runtime, settling, cancel, budget, and planning policy
+ * state, returning a block outcome when execution must not proceed.
+ */
+export function checkPlanningLiveness(
   options: Readonly<CheckPlanningLivenessOptions>,
 ): ToolCallEventResult | undefined {
   const { toolContext, run, ctx, planning, expectedWorkspace } = options;
@@ -850,7 +939,7 @@ function _checkPlanningLiveness(
 }
 
 /** Verifies `workspace.birdHome` canonical path and inode identity. */
-async function _assertBirdHomeIntact(
+export async function assertBirdHomeIntact(
   workspace: Readonly<Workspace>,
 ): Promise<void> {
   const canonicalHome = await getSafeRealDirectoryFromPath({
@@ -896,11 +985,11 @@ async function _assertPlanningScopeLive(
     sourceMode,
     gitEnv: planning.gitEnv,
   });
-  await _assertBirdHomeIntact(workspace);
+  await assertBirdHomeIntact(workspace);
 }
 
 /** Verifies one existing parent directory during safe component walking. */
-async function _assertSafeReadParent(
+export async function assertSafeReadParent(
   options: Readonly<{
     workspace: Workspace;
     parentPath: string;
@@ -952,7 +1041,7 @@ async function _walkPlanningParents(
       return undefined;
     }
     const nextPath = join(currentPath, segment);
-    await _assertSafeReadParent({
+    await assertSafeReadParent({
       workspace,
       parentPath: nextPath,
       nestedRepoChecker,
@@ -967,7 +1056,7 @@ async function _walkPlanningParents(
 }
 
 /** Checks whether a canonical leaf lies strictly inside `workspace.cwd`. */
-function _isStrictLeafInsideWorkspace(
+export function isStrictLeafInsideWorkspace(
   options: Readonly<{
     workspace: Workspace;
     leafPath: string;
@@ -1025,7 +1114,7 @@ async function _inspectSafeReadLeaf(
     };
   }
   const canonicalPath = await realpath(leafPath);
-  return _isStrictLeafInsideWorkspace({ workspace, leafPath, canonicalPath })
+  return isStrictLeafInsideWorkspace({ workspace, leafPath, canonicalPath })
     ? { ok: true, canonicalPath, identity }
     : {
         ok: false,
@@ -1097,7 +1186,7 @@ async function _verifyPostWaitFileIdentity(
     return "Blocked planning read: working directory drifted during admission.";
   }
   await assertWorkspaceCwdIntact(workspace);
-  await _assertBirdHomeIntact(workspace);
+  await assertBirdHomeIntact(workspace);
   const liveStats = await lstat(expectedPath, { bigint: true });
   const liveCanonical = await realpath(expectedPath);
   const unchanged =
@@ -1121,7 +1210,10 @@ type RunPlanningAdmissionOptions = {
   ctx: ExtensionContext;
   planning: PlanningGuardRuntime;
   workspace: Workspace;
+  toolCallId: string;
   rawPath: string;
+  offset: number | undefined;
+  limit: number | undefined;
 };
 
 /** Blocks with `safetyBlocks` increment when the run is still live. */
@@ -1173,7 +1265,11 @@ async function _verifyEnumeratedPresentPath(
 type VerifyLeafRecheckOptions = {
   workspace: Workspace;
   ctx: ExtensionContext;
+  toolCallId: string;
   rawPath: string;
+  offset: number | undefined;
+  limit: number | undefined;
+  segments: string[];
   expectedPath: string;
   expectedIdentity: FileIdentity;
   planning: PlanningGuardRuntime;
@@ -1181,7 +1277,7 @@ type VerifyLeafRecheckOptions = {
   checkLiveness: () => ToolCallEventResult | undefined;
 };
 
-/** Runs `pi-read` agreement and post-wait identity recheck for `leaf`. */
+/** Runs `pi-read` agreement, post-wait recheck, and pins admission ticket. */
 async function _verifyLeafResolutionAndRecheck(
   options: Readonly<VerifyLeafRecheckOptions>,
 ): Promise<GuardToolCallOutcome> {
@@ -1199,9 +1295,28 @@ async function _verifyLeafResolutionAndRecheck(
   if (afterFinal !== undefined) {
     return afterFinal;
   }
-  return postWaitError !== undefined
-    ? _recordPolicyBlock({ run, reason: postWaitError })
-    : undefined;
+  if (postWaitError !== undefined) {
+    return _recordPolicyBlock({ run, reason: postWaitError });
+  }
+  const recorded = options.planning.recordAdmittedRead({
+    run,
+    toolCallId: options.toolCallId,
+    admission: {
+      rawPath: options.rawPath,
+      offset: options.offset,
+      limit: options.limit,
+      segments: options.segments,
+      canonicalPath: options.expectedPath,
+      identity: options.expectedIdentity,
+      workspace: options.workspace,
+    },
+  });
+  return recorded
+    ? undefined
+    : _recordPolicyBlock({
+        run,
+        reason: "Blocked planning read: duplicate or inactive read admission.",
+      });
 }
 
 /** Runs component walk, `pi-read` agreement, and final post-wait check. */
@@ -1233,7 +1348,11 @@ async function _verifyWalkAndIdentity(
   return _verifyLeafResolutionAndRecheck({
     workspace,
     ctx,
+    toolCallId: options.toolCallId,
     rawPath,
+    offset: options.offset,
+    limit: options.limit,
+    segments,
     expectedPath: leaf.canonicalPath,
     expectedIdentity: leaf.identity,
     planning,
@@ -1305,7 +1424,7 @@ function _resolveReadyPlanningContext(
     };
   }
   const checkLiveness = (): ToolCallEventResult | undefined => {
-    return _checkPlanningLiveness({
+    return checkPlanningLiveness({
       toolContext,
       run,
       ctx,
@@ -1345,7 +1464,10 @@ export async function admitPlanningRead(
     ctx: options.ctx,
     planning: ready.planning,
     workspace: ready.workspace,
+    toolCallId: options.event.toolCallId,
     rawPath: parsedInput.rawPath,
+    offset: parsedInput.offset,
+    limit: parsedInput.limit,
     checkLiveness: ready.checkLiveness,
   });
 }

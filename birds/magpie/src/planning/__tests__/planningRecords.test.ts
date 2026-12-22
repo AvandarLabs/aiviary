@@ -1468,6 +1468,9 @@ describe("parseDraft and deriveCoverage", () => {
     expect(parsedFullExample.questions[0]?.options[0]?.label).not.toBe(
       parsedFullExample.questions[0]?.options[1]?.label,
     );
+    expect(fullPrompt).toContain(
+      "Every question (both approach and clarification) MUST include 2 or 3 distinct options ({id, label, consequences} for A, B, optional C), recommendedOptionId, recommendationReason, and changeCondition.",
+    );
 
     // Stage 1: standard depth example passes parseExploration("standard") with no approach question.
     const standardPrompt = buildExplorationPrompt({
@@ -1490,6 +1493,8 @@ describe("parseDraft and deriveCoverage", () => {
         return question.kind === "clarification";
       }),
     ).toBe(true);
+    expect(standardPrompt).toContain("recommendedOptionId");
+    expect(standardPrompt).toContain("changeCondition");
 
     // Stage 2: empty declared checks produces a valid manual link example.
     const baseProgress: PlanProgressRecord = {
