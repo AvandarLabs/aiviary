@@ -2409,3 +2409,18 @@ canary against local Ollama `0.40.21`.
   destructively live; the live canary proves the ordinary 0-repair edit path on
   a warm lease. Full cold-load admission remains evidenced by M3 live checks
   and controlled CLI preflight suites.
+
+## M5 integration verification at 4e97245
+
+The integrated milestone was checked at `4e97245a9d8a6cee561a9e17c051b930389e0108`.
+Fresh Node 24.19.0 serial `pnpm check` passed 1,091 workspace tests and 353
+script tests. The separate offline Harbor 0.30.0 suite passed 11 tests with
+`UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z` to address host cache drift.
+
+A fresh real CLI cold-load canary ran a failing baseline check, edited a
+disposable file, and passed the completion check. Its private ledger recorded
+the matching verified tree digest; an ordinary unchecked invocation separately
+reported an unverified outcome. Controlled CLI and ledger fixtures covered
+repair, failure and freshness, including changed declarations and same-size
+working-file edits. Earlier controller live results and the cold refusal above
+remain historical evidence at their stated revisions.

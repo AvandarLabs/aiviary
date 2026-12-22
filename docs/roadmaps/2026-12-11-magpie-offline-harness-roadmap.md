@@ -13,7 +13,7 @@
 | M2  | Freeze the baseline and establish evaluations | -             | M1         | -                   | Complete |
 | M3  | Single-model runtime                          | -             | M2         | M4                  | Complete |
 | M4  | Guards and budgets                            | -             | M2         | M3                  | Complete |
-| M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Pending  |
+| M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Complete |
 | M6  | Planning workflow                             | -             | M5         | -                   | Pending  |
 | M7  | Delivery workflow                             | -             | M6         | -                   | Pending  |
 | M8  | Serial read-only scouts                       | -             | M3, M6     | -                   | Pending  |
@@ -115,7 +115,7 @@ M9 -> M10
   - A failing check returns its output to the work session within a bounded retry policy.
   - A result without meaningful checks is labeled unverified and is never represented as a verified success.
   - Earlier passing evidence cannot certify a changed workspace.
-- **Readiness & verification:** M3 supplies trustworthy runtime state, and M4 supplies checkpoints and bounded failure handling.
+- **Readiness & verification:** M3 supplies trustworthy runtime state, and M4 supplies checkpoints and bounded failure handling. See [M5 integration verification](../magpie-runtime.md#m5-integration-verification-at-4e97245) for fresh checks and retained earlier evidence.
 - **Deferred to milestone spec:** Ledger persistence, check declaration format, retry limits, and output excerpts.
 
 ## M6: Planning Workflow
