@@ -21,6 +21,7 @@ import {
   findExhaustedBudget,
   isContextAborted,
   isSessionActiveAndUnblocked,
+  rememberControllerSessionManager,
   resolveDefaultRealCwd,
   type GuardController,
 } from "./guardContextHelpers.ts";
@@ -29,6 +30,7 @@ import {
   onMessageStartHook,
   onMessageUpdateHook,
 } from "./messageHookHelpers.ts";
+import { observeAgentSessionAbort } from "./sessionAbortObserverHelpers.ts";
 import {
   onAgentSettledHook,
   onToolExecutionUpdateHook,
@@ -55,7 +57,10 @@ function _armWallDeadlineForRun(
       ) {
         return;
       }
-      if (isContextAborted(run.getContext())) {
+      if (
+        isContextAborted(run.getContext()) ||
+        run.getEvidenceSignal().aborted
+      ) {
         return;
       }
       run.stop("wall-time");
@@ -71,6 +76,7 @@ function _onRunStartHook(
   if (!isSessionActiveAndUnblocked(controller)) {
     return;
   }
+  rememberControllerSessionManager({ controller, ctx });
   if (
     controller.activeRun !== undefined &&
     !controller.activeRun.isSettled() &&
@@ -124,14 +130,11 @@ function _onTurnStartHook(
   ) {
     return;
   }
+  rememberControllerSessionManager({ controller, ctx });
   run.setContext(ctx);
   run.repetition.startMessage();
   run.resetAssistantMessageMatch();
   invalidateCompletionForTurnStart(run.evidence.completion);
-  if (run.evidence.provisionalFinalization !== undefined) {
-    run.evidence.ledger?.invalidatePublication();
-    run.evidence.provisionalFinalization = undefined;
-  }
   if (run.getStopReason() !== undefined || isContextAborted(ctx)) {
     return;
   }
@@ -155,16 +158,44 @@ function _trackHook(
   }
 }
 
+/** Marks active and settling runs aborted when pi's session aborts. */
+function _onObservedSessionAbort(controller: GuardController): void {
+  if (controller.isDisposed || !controller.options.session.isCurrent()) {
+    return;
+  }
+  if (controller.activeRun !== undefined) {
+    controller.activeRun.abortEvidence();
+    controller.activeRun.evidence.ledger?.invalidatePublication();
+  }
+  controller.settlingRuns.forEach((settlingRun) => {
+    settlingRun.abortEvidence();
+    settlingRun.evidence.ledger?.invalidatePublication();
+  });
+}
+
 /** Registers optional M5 evidence lifecycle hooks when `readChecks` exists. */
 function _registerEvidenceLifecycleHooks(controller: GuardController): void {
   const { pi, readChecks } = controller.options;
   if (readChecks === undefined) {
     return;
   }
+  const observeAbort =
+    controller.options.observeSessionAbort ?? observeAgentSessionAbort;
   _trackHook({
     controller,
-    unsubscribe: pi.on("session_start", () => {
-      return onSessionStartChecks(controller);
+    unsubscribe: observeAbort({
+      getSessionManager: () => {
+        return controller.sessionManager;
+      },
+      onAbort: () => {
+        _onObservedSessionAbort(controller);
+      },
+    }),
+  });
+  _trackHook({
+    controller,
+    unsubscribe: pi.on("session_start", (_event, ctx) => {
+      return onSessionStartChecks({ controller, ctx });
     }),
   });
   _trackHook({
@@ -332,6 +363,7 @@ function _createGuardController(
     checksLoadPromise: undefined,
     checksBinding: undefined,
     activeRun: undefined,
+    sessionManager: undefined,
     disposalPromise: undefined,
     isDisposed: false,
     onSessionAbort: undefined,

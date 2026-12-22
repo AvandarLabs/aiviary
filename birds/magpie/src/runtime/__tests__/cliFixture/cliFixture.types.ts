@@ -137,10 +137,13 @@ export type CliFixture = {
 /** Parsed JSON event emitted on stdout by a Magpie RPC child session. */
 export type RpcDriverEvent = Record<string, unknown>;
 
-/** Deterministic preload barrier pausing ledger read-back in child RPC runs. */
+/** Deterministic preload barrier pausing verification waits in RPC runs. */
 export type FinalVerifyBarrier = {
   enteredPath: string;
   releasePath: string;
+  stage?: "post-end-acceptance" | "pre-settle-cwd";
+  birdHome?: string;
+  projectPath?: string;
 };
 
 /** Options for launching a managed Magpie `--mode rpc` child session. */

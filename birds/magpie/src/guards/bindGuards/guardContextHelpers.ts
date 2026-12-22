@@ -14,6 +14,7 @@ import {
   type Run,
   type StopReason,
 } from "./bindGuards.types.ts";
+import { readContextSessionManager } from "./sessionAbortObserverHelpers.ts";
 
 /** Options for safely emitting one interactive UI notification. */
 export type NotifyUiOptions = {
@@ -40,6 +41,7 @@ export type GuardController = {
   checksLoadPromise: Promise<LoadedChecksBinding> | undefined;
   checksBinding: LoadedChecksBinding | undefined;
   activeRun: Run | undefined;
+  sessionManager: unknown;
   disposalPromise: Promise<void> | undefined;
   isDisposed: boolean;
   onSessionAbort: (() => void) | undefined;
@@ -105,6 +107,19 @@ export function createDefaultGuardClock(): GuardClock {
       }
     },
   };
+}
+
+/** Safely remembers the live `ctx.sessionManager` bound to `controller`. */
+export function rememberControllerSessionManager(
+  options: Readonly<{
+    controller: GuardController;
+    ctx: ExtensionContext | undefined;
+  }>,
+): void {
+  const sessionManager = readContextSessionManager(options.ctx);
+  if (sessionManager !== undefined) {
+    options.controller.sessionManager = sessionManager;
+  }
 }
 
 /** Safely checks whether `ctx.signal` is aborted. */
@@ -233,6 +248,7 @@ export function disposeController(controller: GuardController): void {
     runsToDispose.add(controller.activeRun);
     controller.activeRun = undefined;
   }
+  controller.sessionManager = undefined;
   controller.settlingRuns.clear();
   controller.unsubscribes.splice(0).forEach((unsubscribe) => {
     try {

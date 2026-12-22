@@ -2521,4 +2521,109 @@ describe("evidence ledger validation and freshness", () => {
       /identity/i,
     );
   });
+
+  it("verifyPublishedArtifacts rejects persistent same-length in-place content mutation of manifest, ledger, and retained spill", async () => {
+    const selection = _declareChecks([{ id: "unit", command: "pnpm test" }]);
+
+    const flipOneByteInPlacePreservingTimes = async (
+      filePath: string,
+    ): Promise<void> => {
+      const beforeStats = await lstat(filePath);
+      const original = await readFile(filePath);
+      const handle = await open(filePath, "r+");
+      try {
+        const replacement = Buffer.from([original[0] === 0x7b ? 0x20 : 0x7b]);
+        await handle.write(replacement, 0, 1, 0);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await utimes(filePath, beforeStats.atime, beforeStats.mtime);
+    };
+
+    const createFinishedWithSpill = async () => {
+      const fixture = await createCheckpointTempFixture();
+      await writeFile(join(fixture.cwd, "app.txt"), "v1\n", "utf8");
+      const workspace = await createWorkspace({
+        cwd: fixture.cwd,
+        packageDir: fixture.packageDir,
+      });
+      const checkpoint = await capture(workspace);
+      const digest = await checkpoint.tree.scan(selection.declarationDigest);
+      const spillsDir = join(checkpoint.directory, "spills");
+      await mkdir(spillsDir, { mode: 0o700 });
+      const spillRel = "spills/bash-33445566778899003344556677889900.log";
+      const spillAbs = join(checkpoint.directory, spillRel);
+      const spillBytes = Buffer.from("same-length spill body\n", "utf8");
+      await writeFile(spillAbs, spillBytes, { mode: 0o600 });
+      await chmod(spillAbs, 0o600);
+      const spillStats = await lstat(spillAbs, { bigint: true });
+      const ledger = await openLedger({
+        selection,
+        workspace,
+        checkpoint,
+        startedAt: _RUN_STARTED_AT,
+      });
+      await ledger.append(
+        _makeOrdinaryResult({
+          phase: "baseline",
+          attempt: 0,
+          id: "unit",
+          digest,
+          exitCode: 0,
+        }),
+      );
+      await ledger.append(
+        _makeOrdinaryResult({
+          phase: "completion",
+          attempt: 1,
+          id: "unit",
+          digest,
+          exitCode: 0,
+          truncated: true,
+          spill: {
+            status: "retained",
+            path: spillRel,
+            identity: {
+              dev: spillStats.dev.toString(10),
+              ino: spillStats.ino.toString(10),
+            },
+            byteLength: spillBytes.byteLength,
+            sha256: createHash("sha256").update(spillBytes).digest("hex"),
+          },
+        }),
+      );
+      await ledger.finish({
+        verdict: "verified",
+        reason: "All checks passed.",
+        finalAttempt: 1,
+        repairs: 0,
+        finalDigest: digest,
+        endedAt: _RUN_ENDED_AT,
+      });
+      return {
+        ledger,
+        manifestPath: join(checkpoint.directory, "manifest.json"),
+        spillPath: spillAbs,
+      };
+    };
+
+    const ledgerCase = await createFinishedWithSpill();
+    await flipOneByteInPlacePreservingTimes(ledgerCase.ledger.path);
+    await expect(ledgerCase.ledger.verifyPublishedArtifacts()).rejects.toThrow(
+      /SHA-256|digest/i,
+    );
+
+    const manifestCase = await createFinishedWithSpill();
+    await flipOneByteInPlacePreservingTimes(manifestCase.manifestPath);
+    await expect(
+      manifestCase.ledger.verifyPublishedArtifacts(),
+    ).rejects.toThrow(/SHA-256|digest/i);
+
+    const spillCase = await createFinishedWithSpill();
+    await flipOneByteInPlacePreservingTimes(spillCase.spillPath);
+    await expect(spillCase.ledger.verifyPublishedArtifacts()).rejects.toThrow(
+      /SHA-256|digest/i,
+    );
+  });
 });

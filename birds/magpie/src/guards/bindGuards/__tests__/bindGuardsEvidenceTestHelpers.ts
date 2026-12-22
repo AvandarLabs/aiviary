@@ -27,9 +27,10 @@ import {
 /** Named awaited operation that the shared provisional fixture can hold. */
 export type HeldEvidenceOperation =
   | "none"
-  | "pre-settle-scan"
+  | "pre-end-scan"
   | "settlement-scan"
-  | "ledger-finish";
+  | "ledger-finish"
+  | "verify-artifacts";
 
 /** Lifecycle stage reached by `setupDeclaredRunFixture` before returning. */
 export type FixtureTargetStage =
@@ -72,8 +73,10 @@ export type DeclaredRunFixture = {
   holdEntered: ReturnType<typeof createDeferred<void>>;
   holdScanRelease: ReturnType<typeof createDeferred<string>>;
   holdFinishRelease: ReturnType<typeof createDeferred<void>>;
+  holdArtifactsRelease: ReturnType<typeof createDeferred<void>>;
   closeSpy: ReturnType<typeof vi.fn<() => Promise<void>>>;
   finishSpy: ReturnType<typeof vi.fn<Ledger["finish"]>>;
+  invalidatePublicationSpy: ReturnType<typeof vi.fn<() => void>>;
   runChecksSpy: ReturnType<
     typeof vi.fn<(passOptions: Readonly<PassOptions>) => Promise<Pass>>
   >;
@@ -85,8 +88,10 @@ type LedgerWrapperState = {
   holdOperation: HeldEvidenceOperation;
   holdEntered: ReturnType<typeof createDeferred<void>>;
   holdFinishRelease: ReturnType<typeof createDeferred<void>>;
+  holdArtifactsRelease: ReturnType<typeof createDeferred<void>>;
   closeSpy: ReturnType<typeof vi.fn<() => Promise<void>>>;
   finishSpy: ReturnType<typeof vi.fn<Ledger["finish"]>>;
+  invalidatePublicationSpy: ReturnType<typeof vi.fn<() => void>>;
   openedLedgers: Ledger[];
   syncCalls: number;
   inFinish: boolean;
@@ -111,6 +116,7 @@ type BuildDeclaredRunFixtureResultOptions = {
   holdEntered: ReturnType<typeof createDeferred<void>>;
   holdScanRelease: ReturnType<typeof createDeferred<string>>;
   holdFinishRelease: ReturnType<typeof createDeferred<void>>;
+  holdArtifactsRelease: ReturnType<typeof createDeferred<void>>;
   runChecksSpy: DeclaredRunFixture["runChecksSpy"];
   getLastCompletionDigest: () => string;
 };
@@ -250,9 +256,18 @@ function _createWrappedOpenLedger(state: LedgerWrapperState) {
         }
         return realLedger.finish(end);
       },
-      verifyPublishedArtifacts: realLedger.verifyPublishedArtifacts,
+      verifyPublishedArtifacts: async () => {
+        if (ledgerIndex === 0 && state.holdOperation === "verify-artifacts") {
+          state.holdEntered.resolve();
+          await state.holdArtifactsRelease.promise;
+        }
+        return realLedger.verifyPublishedArtifacts();
+      },
       acceptPublication: realLedger.acceptPublication,
-      invalidatePublication: realLedger.invalidatePublication,
+      invalidatePublication: () => {
+        state.invalidatePublicationSpy();
+        realLedger.invalidatePublication();
+      },
       close: async () => {
         state.closeSpy();
         return realLedger.close();
@@ -347,7 +362,7 @@ function _resolveHoldScanIndex(
     advanceTo: FixtureTargetStage;
   }>,
 ): number | undefined {
-  if (options.holdOperation === "pre-settle-scan") {
+  if (options.holdOperation === "pre-end-scan") {
     return options.advanceTo === "exhausted_red" ? 5 : 3;
   }
   if (options.holdOperation === "settlement-scan") {
@@ -367,23 +382,33 @@ function _createFixtureControls(
   holdEntered: ReturnType<typeof createDeferred<void>>;
   holdScanRelease: ReturnType<typeof createDeferred<string>>;
   holdFinishRelease: ReturnType<typeof createDeferred<void>>;
+  holdArtifactsRelease: ReturnType<typeof createDeferred<void>>;
 } {
   const holdEntered = createDeferred<void>();
   const holdScanRelease = createDeferred<string>();
   const holdFinishRelease = createDeferred<void>();
+  const holdArtifactsRelease = createDeferred<void>();
   const ledgerState: LedgerWrapperState = {
     failSyncOnCount: options.failSyncOnCount,
     holdOperation: options.holdOperation,
     holdEntered,
     holdFinishRelease,
+    holdArtifactsRelease,
     closeSpy: vi.fn<() => Promise<void>>(),
     finishSpy: vi.fn<Ledger["finish"]>(),
+    invalidatePublicationSpy: vi.fn<() => void>(),
     openedLedgers: [],
     syncCalls: 0,
     inFinish: false,
     ledgerReadOpensDuringFinish: 0,
   };
-  return { ledgerState, holdEntered, holdScanRelease, holdFinishRelease };
+  return {
+    ledgerState,
+    holdEntered,
+    holdScanRelease,
+    holdFinishRelease,
+    holdArtifactsRelease,
+  };
 }
 
 /** Projects internal fixture controls into the public `DeclaredRunFixture`. */
@@ -409,8 +434,10 @@ function _buildDeclaredRunFixtureResult(
     holdEntered: options.holdEntered,
     holdScanRelease: options.holdScanRelease,
     holdFinishRelease: options.holdFinishRelease,
+    holdArtifactsRelease: options.holdArtifactsRelease,
     closeSpy: options.ledgerState.closeSpy,
     finishSpy: options.ledgerState.finishSpy,
+    invalidatePublicationSpy: options.ledgerState.invalidatePublicationSpy,
     runChecksSpy: options.runChecksSpy,
     getLedgerReadOpensDuringFinish: () => {
       return options.ledgerState.ledgerReadOpensDuringFinish;
@@ -479,8 +506,9 @@ function _buildFixtureBindOverrides(
 
 /**
  * Sets up a real temp workspace, capture, open ledger, and wired `bindGuards`
- * harness parameterized by held operation (`pre-settle-scan`,
- * `settlement-scan`, `ledger-finish`, or `none`) and lifecycle stage.
+ * harness parameterized by held operation (`pre-end-scan`,
+ * `settlement-scan`, `ledger-finish`, `verify-artifacts`, or `none`) and
+ * lifecycle stage.
  */
 export async function setupDeclaredRunFixture(
   options: Readonly<SetupDeclaredRunOptions>,

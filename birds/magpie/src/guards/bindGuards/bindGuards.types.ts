@@ -17,7 +17,7 @@ import type {
 import type { CompletionState } from "../evidence/completion.ts";
 import type { Selection } from "../evidence/declarations.ts";
 import type { EvidenceRun, Ledger, openLedger } from "../evidence/ledger.ts";
-import type { CheckResult, End } from "../evidence/records.ts";
+import type { CheckResult } from "../evidence/records.ts";
 import type {
   CreateBashToolFunction,
   runChecks,
@@ -29,6 +29,7 @@ import type { Workspace } from "../safety/safety.types.ts";
 import type { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import type { createShell } from "../shell/createShell.ts";
 import type { ShellFailure, ShellGuard } from "../shell/shell.types.ts";
+import type { SessionAbortObserverEntry } from "./sessionAbortObserverHelpers.ts";
 
 /** Maximum wall-clock duration allowed for one Magpie run (60 minutes). */
 export const WALL_BUDGET_MS = 3_600_000;
@@ -141,27 +142,10 @@ export type RunEvidenceBaselineFailure = {
   results: CheckResult[];
 };
 
-/** Provisional terminal finalization outcome from `agent_before_settle`. */
-export type ProvisionalFinalization =
-  | {
-      status: "ready";
-      kind: "verified" | "failed";
-      attempt: number;
-      end: End;
-      successVerdict: Verdict;
-      failureResults: CheckResult[];
-      evidenceRun: EvidenceRun;
-      ledger: Ledger;
-    }
-  | {
-      status: "failed";
-      kind: "verified" | "failed";
-      attempt: number;
-      endWritten: boolean;
-      reason: string;
-      observedDigest: string;
-      results: CheckResult[];
-    };
+/** Async observer subscription for pi `AgentSession.prototype.abort`. */
+export type SessionAbortObserver = (
+  entry: Readonly<SessionAbortObserverEntry>,
+) => () => void;
 
 /** Mutable per-run evidence state held beside M4 state on `Run`. */
 export type RunEvidenceState = {
@@ -178,7 +162,6 @@ export type RunEvidenceState = {
   baselineFailure: RunEvidenceBaselineFailure | undefined;
   cwdDriftFailure: string | undefined;
   lastRecordedCompletionAttempt: number;
-  provisionalFinalization: ProvisionalFinalization | undefined;
 };
 
 /** Final run-level evidence verdict computed once at `agent_settled`. */
@@ -293,6 +276,7 @@ export type BindGuardsOptions = {
   runChecksFn?: typeof runChecks;
   createBashToolFn?: CreateBashToolFunction;
   resolveRealCwdFn?: (cwd: string) => Promise<string>;
+  observeSessionAbort?: SessionAbortObserver;
 };
 
 /** Internal dependencies passed to tool-call and tool-result guard helpers. */

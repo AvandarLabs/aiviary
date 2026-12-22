@@ -14,6 +14,7 @@ import {
   isContextAborted,
   isSessionActiveAndUnblocked,
   notifyHandBackSafely,
+  rememberControllerSessionManager,
   type GuardController,
 } from "./guardContextHelpers.ts";
 import { makeHandBackFromRun } from "./makeHandBackFromRun.ts";
@@ -112,6 +113,7 @@ export async function onTurnEndHook(
   ) {
     return;
   }
+  rememberControllerSessionManager({ controller, ctx });
   run.setContext(ctx);
   recordAssistantStopReason({
     state: run.evidence.completion,
@@ -255,6 +257,7 @@ export async function onAgentSettledHook(
     return;
   }
   controller.settlingRuns.add(run);
+  rememberControllerSessionManager({ controller, ctx });
   run.setContext(ctx);
   const mode = run.getMode();
   try {

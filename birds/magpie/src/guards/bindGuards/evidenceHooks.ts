@@ -11,11 +11,7 @@ import {
   type Selection,
 } from "../evidence/declarations.ts";
 import type { EvidenceRun, Ledger } from "../evidence/ledger.ts";
-import {
-  isKnownTreeDigest,
-  type CheckPhase,
-  type CheckResult,
-} from "../evidence/records.ts";
+import type { CheckPhase, CheckResult } from "../evidence/records.ts";
 import type { Pass, PassOptions } from "../evidence/runChecks.ts";
 import type { Workspace } from "../safety/safety.types.ts";
 import type { LoadedChecksBinding, Run, Verdict } from "./bindGuards.types.ts";
@@ -30,15 +26,12 @@ import {
   verifyLiveRunCwd,
 } from "./evidenceEligibilityHelpers.ts";
 import {
-  buildTargetFinalizationPlan,
-  finishAndValidateEnd,
   isCheckReportSuppressed,
   settleDeclaredChecksRun,
-  type PreSettleTarget,
 } from "./evidenceSettleHelpers.ts";
 import {
-  hasPendingContextMessages,
   isSessionActiveAndUnblocked,
+  rememberControllerSessionManager,
   type GuardController,
 } from "./guardContextHelpers.ts";
 
@@ -126,28 +119,11 @@ type CheckCompletionGateOptions = {
   results?: readonly CheckResult[];
 };
 
-type RecordPreSettleFailureOptions = {
-  run: Run;
-  target: Readonly<PreSettleTarget>;
-  endWritten: boolean;
-  reason: string;
-  observedDigest: string;
-};
-
 type RunCompletionPassOptions = {
   controller: GuardController;
   run: Run;
   ctx: ExtensionContext;
   attempt: number;
-};
-
-type PreSettleFinalizationOptions = {
-  controller: GuardController;
-  run: Run;
-  ctx: ExtensionContext;
-  binding: Readonly<LoadedChecksBinding>;
-  selection: DeclaredSelection;
-  target: PreSettleTarget;
 };
 
 type SettleNonDeclaredOptions = {
@@ -828,246 +804,6 @@ async function _runCompletionCheckPass(
   );
 }
 
-/** Extracts the provisional green or exhausted-red target after completion. */
-function _getPreSettleTarget(run: Run): PreSettleTarget | undefined {
-  const { evidenceRun, ledger, completion } = run.evidence;
-  if (evidenceRun === undefined || ledger === undefined) {
-    return undefined;
-  }
-  if (completion.candidate !== undefined) {
-    return {
-      kind: "verified",
-      attempt: completion.candidate.attempt,
-      expectedDigest: completion.candidate.digest,
-      candidate: completion.candidate,
-      evidenceRun,
-      ledger,
-    };
-  }
-  if (completion.terminalFailure?.kind === "failed") {
-    return {
-      kind: "failed",
-      attempt: completion.terminalFailure.attempt,
-      expectedDigest: completion.terminalFailure.digest,
-      failure: completion.terminalFailure,
-      evidenceRun,
-      ledger,
-    };
-  }
-  return undefined;
-}
-
-/** Extracts check results associated with a pre-settlement target. */
-function _getTargetResults(target: Readonly<PreSettleTarget>): CheckResult[] {
-  return target.kind === "verified"
-    ? [...target.candidate.results]
-    : [...target.failure.failures];
-}
-
-/** Discards provisional boundary state if new work queued mid-verification. */
-function _discardIfPendingWorkQueued(
-  options: Readonly<{ run: Run; ctx: ExtensionContext }>,
-): boolean {
-  if (!hasPendingContextMessages(options.ctx)) {
-    return false;
-  }
-  options.run.evidence.completion.candidate = undefined;
-  options.run.evidence.completion.terminalFailure = undefined;
-  options.run.evidence.provisionalFinalization = undefined;
-  return true;
-}
-
-/** Records a failed `provisionalFinalization` outcome for `target`. */
-function _recordPreSettleFailure(
-  options: Readonly<RecordPreSettleFailureOptions>,
-): void {
-  options.run.evidence.provisionalFinalization = {
-    status: "failed",
-    kind: options.target.kind,
-    attempt: options.target.attempt,
-    endWritten: options.endWritten,
-    reason: options.reason,
-    observedDigest: options.observedDigest,
-    results: _getTargetResults(options.target),
-  };
-}
-
-/** Verifies live run gate during `agent_before_settle`, recording cwd drift. */
-async function _verifyPreSettleGate(
-  options: Readonly<PreSettleFinalizationOptions & { endWritten: boolean }>,
-): Promise<boolean> {
-  const { controller, run, ctx, binding, target, endWritten } = options;
-  const gate = await checkLiveRunGate({
-    controller,
-    run,
-    binding,
-    expectedWorkspaceCwd: target.evidenceRun.workspace.cwd,
-    ctx,
-    stopOnWallExpiry: true,
-  });
-  if (_discardIfPendingWorkQueued({ run, ctx })) {
-    if (endWritten) {
-      target.ledger.invalidatePublication();
-    }
-    return false;
-  }
-  if (gate.ok) {
-    return true;
-  }
-  if (endWritten) {
-    target.ledger.invalidatePublication();
-  }
-  if (gate.kind === "cwd-drift") {
-    run.evidence.cwdDriftFailure = gate.reason;
-    _recordPreSettleFailure({
-      run,
-      target,
-      endWritten,
-      reason: gate.reason,
-      observedDigest: "unknown",
-    });
-  }
-  return false;
-}
-
-/** Performs one safe read-only tree scan for pre-settlement verification. */
-async function _scanPreSettleDigest(
-  options: Readonly<{
-    evidenceRun: EvidenceRun;
-    selection: DeclaredSelection;
-  }>,
-): Promise<string | undefined> {
-  try {
-    const rawDigest = await options.evidenceRun.checkpoint.tree.scan(
-      options.selection.declarationDigest,
-    );
-    return isKnownTreeDigest(rawDigest) ? rawDigest : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Validates accumulated ledger integrity before the pre-settlement scan. */
-async function _verifyPendingLedgerPreSettle(
-  options: Readonly<PreSettleFinalizationOptions>,
-): Promise<boolean> {
-  const { controller, run, ctx, target } = options;
-  try {
-    await target.ledger.verifyPending();
-    return (
-      isRunLiveForEvidence({ controller, run, ctx, stopOnWallExpiry: true }) &&
-      !_discardIfPendingWorkQueued({ run, ctx })
-    );
-  } catch {
-    if (
-      isRunOwnedActive({ controller, run }) &&
-      !_discardIfPendingWorkQueued({ run, ctx })
-    ) {
-      _recordPreSettleFailure({
-        run,
-        target,
-        endWritten: false,
-        reason: "Accumulated check evidence failed integrity validation.",
-        observedDigest: "unknown",
-      });
-    }
-    return false;
-  }
-}
-
-/** Persists a provisional `End` inside cancellable `agent_before_settle`. */
-async function _persistProvisionalTargetEnd(
-  options: Readonly<PreSettleFinalizationOptions & { finalDigest: string }>,
-): Promise<void> {
-  const { controller, run, ctx, selection, target, finalDigest } = options;
-  const plan = buildTargetFinalizationPlan({
-    controller,
-    selection,
-    target,
-    finalDigest,
-    repairs: run.evidence.completion.repairs,
-  });
-  const persisted = await finishAndValidateEnd({
-    run,
-    ledger: target.ledger,
-    selection,
-    end: plan.end,
-  });
-  if (_discardIfPendingWorkQueued({ run, ctx })) {
-    target.ledger.invalidatePublication();
-    return;
-  }
-  if (!persisted) {
-    if (isRunOwnedActive({ controller, run })) {
-      _recordPreSettleFailure({
-        run,
-        target,
-        endWritten: true,
-        reason: plan.failureReason,
-        observedDigest: "unknown",
-      });
-    }
-    return;
-  }
-  if (!(await _verifyPreSettleGate({ ...options, endWritten: true }))) {
-    return;
-  }
-  run.evidence.provisionalFinalization = {
-    status: "ready",
-    kind: target.kind,
-    attempt: target.attempt,
-    end: plan.end,
-    successVerdict: plan.successVerdict,
-    failureResults: plan.failureResults,
-    evidenceRun: target.evidenceRun,
-    ledger: target.ledger,
-  };
-}
-
-/** Runs pending verification, tree scan, and provisional End before settle. */
-async function _runPreSettleFinalization(
-  options: Readonly<PreSettleFinalizationOptions>,
-): Promise<void> {
-  const { run, selection, target } = options;
-  if (!(await _verifyPreSettleGate({ ...options, endWritten: false }))) {
-    return;
-  }
-  if (!(await _verifyPendingLedgerPreSettle(options))) {
-    return;
-  }
-  const scannedDigest = await _scanPreSettleDigest({
-    evidenceRun: target.evidenceRun,
-    selection,
-  });
-  if (!(await _verifyPreSettleGate({ ...options, endWritten: false }))) {
-    return;
-  }
-  if (scannedDigest === undefined) {
-    _recordPreSettleFailure({
-      run,
-      target,
-      endWritten: false,
-      reason: "Final workspace tree scan failed at settlement.",
-      observedDigest: "unknown",
-    });
-    return;
-  }
-  if (scannedDigest !== target.expectedDigest) {
-    _recordPreSettleFailure({
-      run,
-      target,
-      endWritten: false,
-      reason: "Workspace files changed after completion checks ran.",
-      observedDigest: scannedDigest,
-    });
-    return;
-  }
-  await _persistProvisionalTargetEnd({
-    ...options,
-    finalDigest: scannedDigest,
-  });
-}
-
 /** Returns true when `run` is ready to evaluate completion checks. */
 function _isReadyForBeforeSettle(
   options: Readonly<{ controller: GuardController; run: Run }>,
@@ -1131,11 +867,16 @@ function _settleNonDeclaredSelection(
  * Never throws through pi; failures retain an invalid selection state.
  */
 export async function onSessionStartChecks(
-  controller: GuardController,
+  options: Readonly<{
+    controller: GuardController;
+    ctx?: ExtensionContext;
+  }>,
 ): Promise<void> {
+  const { controller, ctx } = options;
   if (controller.isDisposed || !controller.options.session.isCurrent()) {
     return;
   }
+  rememberControllerSessionManager({ controller, ctx });
   try {
     await ensureChecksLoaded(controller);
   } catch {
@@ -1184,37 +925,11 @@ export async function startChecks(controller: GuardController): Promise<void> {
   }
 }
 
-/** Runs tracked pre-settlement finalization when a target exists. */
-async function _maybeRunPreSettleFinalization(
-  options: Readonly<{
-    controller: GuardController;
-    run: Run;
-    ctx: ExtensionContext;
-  }>,
-): Promise<void> {
-  const { controller, run, ctx } = options;
-  const target = _getPreSettleTarget(run);
-  const binding = controller.checksBinding;
-  if (target === undefined || binding?.selection.kind !== "declared") {
-    return;
-  }
-  await run.trackInFlight(
-    _runPreSettleFinalization({
-      controller,
-      run,
-      ctx,
-      binding,
-      selection: binding.selection,
-      target,
-    }),
-  );
-}
-
 /**
- * Runs declared completion checks, bounded repair continuation, and
- * cancellable pre-settlement evidence/tree verification and provisional End
- * persistence at pi's `agent_before_settle` boundary, catching unexpected
- * errors as unverified.
+ * Runs declared completion checks and bounded repair continuation at pi's
+ * `agent_before_settle` boundary while keeping the run's ledger writable for
+ * any follow-up or repair turn pi still schedules, catching unexpected errors
+ * as unverified.
  */
 export async function onBeforeSettleChecks(
   options: Readonly<{
@@ -1224,13 +939,13 @@ export async function onBeforeSettleChecks(
   }>,
 ): Promise<AgentBeforeSettleEventResult | undefined> {
   const { controller, event, ctx } = options;
+  rememberControllerSessionManager({ controller, ctx });
   const run = controller.activeRun;
   if (run === undefined || !_isReadyForBeforeSettle({ controller, run })) {
     return undefined;
   }
-  run.evidence.provisionalFinalization = undefined;
   try {
-    const reply = await onBeforeSettle({
+    return await onBeforeSettle({
       event,
       ctx,
       run,
@@ -1246,15 +961,9 @@ export async function onBeforeSettleChecks(
         return _runCompletionCheckPass({ controller, run, ctx, attempt });
       },
     });
-    if (reply !== undefined) {
-      return reply;
-    }
-    await _maybeRunPreSettleFinalization({ controller, run, ctx });
-    return undefined;
   } catch {
     run.evidence.ledger?.invalidatePublication();
     run.evidence.completion.candidate = undefined;
-    run.evidence.provisionalFinalization = undefined;
     run.evidence.completion.terminalFailure = {
       kind: "incomplete",
       attempt: run.evidence.completion.attempts,

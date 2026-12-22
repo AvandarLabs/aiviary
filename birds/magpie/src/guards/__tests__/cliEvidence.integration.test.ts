@@ -448,19 +448,31 @@ type AbortedFreshCheckOptions = {
   birdHome: string;
   freshId: string;
   freshMessage: string;
+  expectAbortedCompletion?: boolean;
 };
 
 /** Asserts aborted run stays unverified and a fresh prompt verifies cleanly. */
 async function _assertAbortedPassAndVerifyFreshPrompt(
   options: Readonly<AbortedFreshCheckOptions>,
 ): Promise<void> {
-  const { rpc, birdHome, freshId, freshMessage } = options;
+  const { rpc, birdHome, freshId, freshMessage, expectAbortedCompletion } =
+    options;
   const firstDirs = await listGuardRunDirectories(birdHome);
   expect(firstDirs).toHaveLength(1);
   const firstDir = firstDirs[0] ?? "";
   const firstRows = await readLedgerRows(firstDir);
-  expect(_extractResultExits(firstRows)).toEqual([0, 0]);
-  expect(_findEndRows(firstRows)).toHaveLength(1);
+  if (expectAbortedCompletion) {
+    expect(_findResultRows(firstRows)).toEqual([
+      expect.objectContaining({ phase: "baseline", exitCode: 0 }),
+      expect.objectContaining({ phase: "completion", failureKind: "aborted" }),
+    ]);
+    expect(_findEndRows(firstRows)).toEqual([
+      expect.objectContaining({ type: "end", verdict: "unverified" }),
+    ]);
+  } else {
+    expect(_extractResultExits(firstRows)).toEqual([0, 0]);
+    expect(_findEndRows(firstRows)).toHaveLength(1);
+  }
   expect(rpc.getStderr()).toContain("Checks unverified:");
   expect(rpc.getStderr()).not.toContain("Verified 1 declared check");
 
@@ -473,7 +485,7 @@ async function _assertAbortedPassAndVerifyFreshPrompt(
   });
 }
 
-/** Drives RPC abort after entering completion/final verification wait. */
+/** Drives RPC abort after entering completion check in agent_before_settle. */
 async function _runRpcFinalVerificationAbortAndFreshPrompt(
   options: Readonly<RpcFinalVerifyAbortOptions>,
 ): Promise<void> {
@@ -486,25 +498,29 @@ async function _runRpcFinalVerificationAbortAndFreshPrompt(
     message: "Finish cleanly so final verification runs.",
   });
   await _waitForFileExists({ filePath: completionEnteredFile });
-  const abortPromise = rpc.sendCommand({
-    id: "abort-during-final-verify",
-    type: "abort",
-  });
-  // Let pi process abort inside agent_before_settle, then release exit 0.
-  await _waitMs(250);
-  await writeFile(completionReleaseFile, "RELEASE\n", "utf8");
-  expect((await abortPromise)["success"]).toBe(true);
+  // RPC abort immediately cancels the running completion check subprocess.
+  expect(
+    (
+      await rpc.sendCommand({
+        id: "abort-during-final-verify",
+        type: "abort",
+      })
+    )["success"],
+  ).toBe(true);
   await promptPromise;
   const settledEvent = await rpc.waitForEvent({
     predicate: isAgentSettled,
     fromIndex: cursor,
   });
   expect(settledEvent["aborted"]).toBe(true);
+  // Allow the subsequent fresh prompt's completion check to exit 0 promptly.
+  await writeFile(completionReleaseFile, "RELEASE\n", "utf8");
   await _assertAbortedPassAndVerifyFreshPrompt({
     rpc,
     birdHome,
     freshId: "p-fresh-after-final-verify-abort",
     freshMessage: "Fresh prompt after final verification abort.",
+    expectAbortedCompletion: true,
   });
 }
 
@@ -515,7 +531,7 @@ type RpcBarrierAbortOptions = {
   barrierReleaseFile: string;
 };
 
-/** Drives RPC abort from a barrier after completion rows hit ledger.jsonl. */
+/** Drives RPC abort from the last acceptance wait inside agent_settled. */
 async function _runRpcPostCompletionBarrierAbortAndFreshPrompt(
   options: Readonly<RpcBarrierAbortOptions>,
 ): Promise<void> {
@@ -528,36 +544,115 @@ async function _runRpcPostCompletionBarrierAbortAndFreshPrompt(
   });
   await _waitForFileExists({ filePath: barrierEnteredFile });
 
-  // Prove the completion check already flushed its result row to ledger.jsonl.
+  // Prove completion rows and End hit ledger.jsonl before final acceptance.
   const dirsAtBarrier = await listGuardRunDirectories(birdHome);
   expect(dirsAtBarrier).toHaveLength(1);
   const rowsAtBarrier = await readLedgerRows(dirsAtBarrier[0] ?? "");
   expect(_extractResultExits(rowsAtBarrier)).toEqual([0, 0]);
-  expect(
-    _findResultRows(rowsAtBarrier).map((row) => {
-      return row["phase"];
-    }),
-  ).toEqual(["baseline", "completion"]);
+  expect(_findEndRows(rowsAtBarrier)).toHaveLength(1);
 
-  const abortPromise = rpc.sendCommand({
-    id: "abort-at-final-verify-barrier",
+  const abortResponse = await rpc.sendCommand({
+    id: "abort-at-last-verify-wait",
     type: "abort",
   });
-  await _waitMs(250);
+  expect(abortResponse["success"]).toBe(true);
+  // Prove child still processes RPC commands while the final wait is held.
+  const stateResponse = await rpc.sendCommand({
+    id: "state-while-last-verify-held",
+    type: "get_state",
+  });
+  expect(stateResponse["success"]).toBe(true);
+
   await writeFile(barrierReleaseFile, "RELEASE\n", "utf8");
-  expect((await abortPromise)["success"]).toBe(true);
   await promptPromise;
-  const settledEvent = await rpc.waitForEvent({
+  await rpc.waitForEvent({
     predicate: isAgentSettled,
     fromIndex: cursor,
   });
-  expect(settledEvent["aborted"]).toBe(true);
+  expect(rpc.getStderr()).toContain("aborted");
   await _assertAbortedPassAndVerifyFreshPrompt({
     rpc,
     birdHome,
     freshId: "p-fresh-after-barrier-abort",
     freshMessage: "Fresh prompt after final-verification barrier abort.",
   });
+}
+
+type RpcQueuedFollowUpOptions = {
+  rpc: RpcSessionDriver;
+  birdHome: string;
+  barrierEnteredFile: string;
+  barrierReleaseFile: string;
+  getChatCalls: () => number;
+};
+
+/** Asserts follow-up turn 2 recorded attempt 2 and End in the same ledger. */
+async function _assertQueuedFollowUpSameLedger(
+  options: Readonly<{ birdHome: string; stderr: string }>,
+): Promise<void> {
+  const finalDirs = await listGuardRunDirectories(options.birdHome);
+  expect(finalDirs).toHaveLength(1);
+  const finalRows = await readLedgerRows(finalDirs[0] ?? "");
+  expect(
+    _findResultRows(finalRows).map((row) => {
+      return [row["phase"], row["attempt"], row["exitCode"]];
+    }),
+  ).toEqual([
+    ["baseline", 0, 0],
+    ["completion", 1, 0],
+    ["completion", 2, 0],
+  ]);
+  expect(_findEndRows(finalRows)).toEqual([
+    expect.objectContaining({
+      type: "end",
+      verdict: "verified",
+      finalAttempt: 2,
+      repairs: 0,
+    }),
+  ]);
+  expect(options.stderr).toContain("Verified 1 declared check");
+  expect(options.stderr).not.toContain("Checks unverified:");
+}
+
+/** Queues RPC follow_up during pre-settlement check and verifies ledger. */
+async function _runRpcPreSettleQueuedFollowUp(
+  options: Readonly<RpcQueuedFollowUpOptions>,
+): Promise<void> {
+  const { rpc, birdHome, barrierEnteredFile, barrierReleaseFile } = options;
+  const cursor = rpc.getEvents().length;
+  const promptPromise = rpc.sendCommand({
+    id: "p-followup-turn-1",
+    type: "prompt",
+    message: "Complete turn 1 before a queued follow-up arrives.",
+  });
+  await _waitForFileExists({ filePath: barrierEnteredFile });
+
+  // Prove completion attempt 1 hit ledger.jsonl with NO End row latched yet.
+  const dirsAtBarrier = await listGuardRunDirectories(birdHome);
+  expect(dirsAtBarrier).toHaveLength(1);
+  const rowsAtBarrier = await readLedgerRows(dirsAtBarrier[0] ?? "");
+  expect(_extractResultExits(rowsAtBarrier)).toEqual([0, 0]);
+  expect(_findEndRows(rowsAtBarrier)).toEqual([]);
+
+  const followUpReply = await rpc.sendCommand({
+    id: "follow-up-during-pre-settle",
+    type: "follow_up",
+    message: "Now complete turn 2 in the same run.",
+  });
+  expect(followUpReply).toMatchObject({
+    success: true,
+    data: { disposition: "queued" },
+  });
+
+  await writeFile(barrierReleaseFile, "RELEASE\n", "utf8");
+  await promptPromise;
+  const settledEvent = await rpc.waitForEvent({
+    predicate: isAgentSettled,
+    fromIndex: cursor,
+  });
+  expect(settledEvent["aborted"]).toBe(false);
+  expect(options.getChatCalls()).toBe(2);
+  await _assertQueuedFollowUpSameLedger({ birdHome, stderr: rpc.getStderr() });
 }
 
 type RpcPromptConfirmsOptions = {
@@ -1423,7 +1518,7 @@ describe("Magpie real-CLI M5 evidence gate and ledger", () => {
     });
   }, 60_000);
 
-  it("I1: defeats a provisional green pass when real RPC abort arrives at a deterministic barrier after completion rows are written", async () => {
+  it("I1: defeats a provisional green pass when real RPC abort arrives during the last acceptance wait inside agent_settled", async () => {
     const fixture = await createTrackedFixture({
       tracked: fixtures,
       handlers: {
@@ -1445,6 +1540,7 @@ describe("Magpie real-CLI M5 evidence gate and ledger", () => {
       fixture,
       extraArgs: [`--magpie-checks=${checks}`],
       finalVerifyBarrier: {
+        stage: "post-end-acceptance",
         enteredPath: barrierEnteredFile,
         releasePath: barrierReleaseFile,
       },
@@ -1454,6 +1550,53 @@ describe("Magpie real-CLI M5 evidence gate and ledger", () => {
           birdHome: fixture.birdHome,
           barrierEnteredFile,
           barrierReleaseFile,
+        });
+      },
+    });
+  }, 60_000);
+
+  it("Review3 #2: keeps the run ledger writable when RPC follow_up is queued during pre-settlement verification and records attempt 2 cleanly", async () => {
+    let chatCalls = 0;
+    const fixture = await createTrackedFixture({
+      tracked: fixtures,
+      handlers: {
+        chat: createScriptedChatHandler([
+          (request) => {
+            chatCalls += 1;
+            return createTextReplyStep("TURN_1_COMPLETE")(request);
+          },
+          (request) => {
+            chatCalls += 1;
+            return createTextReplyStep("TURN_2_FOLLOWUP_COMPLETE")(request);
+          },
+        ]),
+      },
+    });
+    await writeFile(join(fixture.project, "status.txt"), "AFTER\n", "utf8");
+    const barrierDir = join(fixture.root, "rpc-followup-barrier-coord");
+    await mkdir(barrierDir, { recursive: true });
+    const barrierEnteredFile = join(barrierDir, "followup.entered");
+    const barrierReleaseFile = join(barrierDir, "followup.release");
+    const checks = JSON.stringify([
+      { id: "status", command: "grep -qx AFTER status.txt" },
+    ]);
+    await withRpcDriver({
+      fixture,
+      extraArgs: [`--magpie-checks=${checks}`],
+      finalVerifyBarrier: {
+        stage: "pre-settle-cwd",
+        enteredPath: barrierEnteredFile,
+        releasePath: barrierReleaseFile,
+      },
+      run: (rpc) => {
+        return _runRpcPreSettleQueuedFollowUp({
+          rpc,
+          birdHome: fixture.birdHome,
+          barrierEnteredFile,
+          barrierReleaseFile,
+          getChatCalls: () => {
+            return chatCalls;
+          },
         });
       },
     });

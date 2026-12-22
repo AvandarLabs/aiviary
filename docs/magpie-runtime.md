@@ -2000,10 +2000,12 @@ checkpoint directory (`<birdHome>/guards/run-<id>/ledger.jsonl`), reusing shared
   `ledger.verifyPending()` validates the private run directory chain, open
   ledger handle, `manifest.json`, and all accumulated retained spills before
   any terminal `End` row is written; `ledger.verifyPublishedArtifacts()`
-  confirms at acceptance that the private run directory chain, `manifest.json`,
-  `ledger.jsonl`, and every retained spill still exist with their exact
-  verified `(dev, ino)` identities, `0600` modes, single links, and byte
-  counts; and `ledger.invalidatePublication()` immediately and permanently
+  confirms at acceptance via `O_NOFOLLOW | O_NONBLOCK` streaming reads that the
+  private run directory chain, `manifest.json`, `ledger.jsonl`, and every
+  retained spill still exist with their exact verified `(dev, ino)` identities,
+  owner, `0600` modes, single links, byte lengths, and SHA-256 content digests
+  (rejecting persistent same-length in-place mutation as well as loss or
+  replacement); and `ledger.invalidatePublication()` immediately and permanently
   prevents `acceptPublication()` and marks a run's ledger ineligible for
   `isFresh()` whenever publication loses ownership, expires, aborts, drifts,
   loses artifacts, or fails (including after provisional `End` bytes were
@@ -2167,7 +2169,7 @@ rechecking and bounded repair continuation within the existing M4 run:
   multibyte UTF-8 characters. Raw commands, absolute spill paths, and reasoning
   are excluded from repair context.
 
-### Run-Owned Evidence Gate Binding and Settlement (`birds/magpie/src/guards/bindGuards/{evidenceEligibilityHelpers,evidenceHooks,evidenceSettleHelpers,reportChecks}.ts`)
+### Run-Owned Evidence Gate Binding and Settlement (`birds/magpie/src/guards/bindGuards/{evidenceEligibilityHelpers,evidenceHooks,evidenceSettleHelpers,reportChecks,sessionAbortObserverHelpers}.ts`)
 
 `bindGuards()` activates M5 gate hooks whenever `readChecks`
 (`() => Promise<{ selection: Selection; launchCwd: string }>`) is supplied,
@@ -2203,75 +2205,78 @@ shared across `evidenceHooks.ts`, `evidenceSettleHelpers.ts`,
      same memoized checkpoint. Invalid input, alien cwd, or
      unavailable/unstable baselines abort the run before work.
   4. `turn_start` and `turn_end`: `turn_start` invalidates any provisional
-     candidate, provisional finalization state (and publication eligibility),
-     and prior assistant stop reason while preserving attempt and repair
+     candidate, terminal failure, and prior assistant stop reason while keeping
+     the run's ledger open and writable and preserving attempt and repair
      counts; `turn_end` records the assistant message's `stopReason`.
   5. `agent_before_settle` (`onBeforeSettleChecks`): verifies the live run and
      canonical `launchCwd` before and after completion checks (and on every
-     check admission via `verifyCwd`), delegates to `onBeforeSettle()` with the
-     combined session, run-owned, and context abort signals, and whenever a
-     non-continuing boundary yields a provisional green candidate or an
-     exhausted red pass runs the heavy final verification and provisional
-     persistence work (`ledger.verifyPending()` for accumulated
-     dirs/handle/manifest/spills, a fresh read-only `checkpoint.tree.scan()`,
-     and single-pass provisional `ledger.finish(end)` write, `fsync`, and
-     read-back without calling `acceptPublication()`) inside pi's
-     still-cancellable `agent_before_settle` boundary (where pi still has
-     `_isAgentRunActive` and `_isBeforeSettle` set so an RPC `abort` sets
-     `_agentRunAbortRequested` and delivers `agent_settled` with
-     `aborted: true`).
+     check admission via `verifyCwd`) and delegates to `onBeforeSettle()` with
+     the combined session, run-owned, and context abort signals. It never calls
+     `ledger.finish()` or closes the ledger inside `agent_before_settle`,
+     keeping the single run's ledger writable across every boundary at which pi
+     can still continue (including repairs and queued `follow_up` messages).
   6. `agent_settled` (`onAgentSettledHook` -> `settleChecks` -> `reportChecks`):
      replaces early run detachment and timer clearing with an idempotent
      settling guard (`run.beginSettling()`) while blocking stray `tool_call`
      and ignoring `message_*` events during settlement, aborts in-flight check
      execution immediately when `event.aborted === true`, and drains
-     `run.waitForInFlight()`. If `event.aborted === true`, ownership is lost,
-     wall time expired, M4 stopped, or M3 blocked/failed, settlement calls
-     `ledger.invalidatePublication()` (preventing `acceptPublication()` if
-     provisional `End` was already written, or writing an `unverified` `End` if
-     not yet attempted) and reports unverified (or suppresses when M3, M4, or
-     supersession owns reporting). Otherwise, for a ready provisional
-     finalization (green candidate or exhausted red), settlement keeps
-     ownership and the wall-time timer live through a live post-End acceptance
-     check verifying live cwd, a matching final `checkpoint.tree.scan()`, and
-     `ledger.verifyPublishedArtifacts()` (confirming the private directory
-     chain, `manifest.json`, `ledger.jsonl`, and every retained spill still
-     exist with their exact verified `(dev, ino)` identity and byte count right
-     at acceptance). Only after all live checks pass does Magpie synchronously
-     freeze the run, check suppression, call `ledger.acceptPublication()` (for
-     `verified`), and report the terminal verdict. If cwd drift, tree drift,
-     artifact loss, expiry, abort, or ownership loss occurs before acceptance
-     (including pre-settlement cwd drift on an exhausted red pass, which
-     preserves the failed check IDs and nonzero exits in the unverified
+     `run.waitForInFlight()`. If `event.aborted === true`, an observed
+     `session.abort()` fired, ownership is lost, wall time expired, M4 stopped,
+     or M3 blocked/failed, settlement calls `ledger.invalidatePublication()`,
+     writes a single `unverified` `End` when the ledger is still writable, and
+     reports unverified (or suppresses when M3, M4, or supersession owns
+     reporting). Otherwise, for a live verified candidate or exhausted red
+     target, settlement keeps ownership and the wall-time timer live through
+     pre-End live cwd verification, `ledger.verifyPending()`, a pre-End
+     `checkpoint.tree.scan()` and post-scan cwd check, the run's single
+     `ledger.finish(end)` write/fsync/read-back (without setting `published`),
+     a post-End live cwd and matching `checkpoint.tree.scan()` check capturing
+     the verified live context and raw cwd, and streaming SHA-256
+     `ledger.verifyPublishedArtifacts()` across the private directory chain,
+     `manifest.json`, `ledger.jsonl`, and every retained spill. Immediately
+     after `verifyPublishedArtifacts()` returns, Magpie synchronously verifies
+     ownership, M3 health, M4 stop state, wall-time budget, abort state, and
+     that `run.getContext()` and its raw `cwd` are still identical to the
+     verified live context and raw cwd, then synchronously freezes the run,
+     checks suppression, calls `ledger.acceptPublication()` (for `verified`),
+     and reports the terminal verdict. If cwd drift, tree drift, artifact loss
+     or same-length content mutation, expiry, abort, or ownership loss occurs
+     before acceptance (including pre-End cwd drift on an exhausted red pass,
+     which preserves the failed check IDs and nonzero exits in the unverified
      hand-back), Magpie calls `ledger.invalidatePublication()`, never appends a
      second `End`, honors M4 stop precedence when wall time expired, and
      reports at most once before closing the ledger and releasing run
      references.
 - **Cancellation, Escape timing, and boundary draft semantics:**
-  - In pinned pi `1.8.0`, `agent_settled` runs after pi marks the run inactive
-    and samples `_agentRunAbortRequested`, whereas `agent_before_settle` runs
-    while the run is still active and `abort()` records cancellation for
-    `agent_settled`. Running completion checks, accumulated evidence validation
-    (`verifyPending()`), pre-End tree scanning, and provisional
-    `ledger.finish(end)` persistence and read-back inside `agent_before_settle`
-    while gating synchronous `ledger.acceptPublication()` on `agent_settled`
-    (`aborted === false`, live ownership, unexpired deadline, M3 health,
-    matching post-End cwd/tree scan, and `verifyPublishedArtifacts()`) ensures
-    an RPC `abort` issued after completion rows are written and final
-    verification has started defeats a provisional pass as `unverified`.
-  - At `agent_before_settle`, pi's low-level agent loop has already ended so
-    `ctx.signal` can be absent. Pressing Escape may therefore wait for bounded
-    check work (clamped to 120 seconds or remaining wall time), whereas
+  - `bindGuards()` attaches a non-stacking observer to
+    `AgentSession.prototype.abort` matched to the bound session's
+    `sessionManager` (restoring the original method once all observers
+    unsubscribe on disposal). Any `session.abort()` call for the active session
+    immediately aborts `run.getEvidenceSignal()` and calls
+    `ledger.invalidatePublication()`, cancelling active check subprocesses in
+    `agent_before_settle` and remaining observable through the final
+    verification scan and `verifyPublishedArtifacts()` acceptance wait in
+    `agent_settled`.
+  - In pinned pi `1.8.0`, pi clears `_isAgentRunActive` and snapshots
+    `_agentRunAbortRequested` before emitting `agent_settled`. Consequently,
+    `agent_settled` event payloads carry pi's pre-settlement `aborted` snapshot
+    and TUI's `onEscape` checks `isStreaming` (so Escape invokes
+    `session.abort()` during baseline, turns, and `agent_before_settle`, while
     wall-time expiry, M4 stops, M3 refusals, session replacement, and
-    `session_shutdown` interrupt execution immediately through the run-owned
-    and session abort signals.
+    `session_shutdown` interrupt at any stage), whereas RPC `{ type: "abort" }`
+    and direct `session.abort()` calls still invoke
+    `AgentSession.prototype.abort` during `agent_settled` and defeat a
+    provisional pass as `unverified` up until synchronous
+    `ledger.acceptPublication()` runs.
   - Pi suppresses continuation on abort, yet it can still commit boundary
     entry drafts returned by `agent_before_settle`. Provisional passes and
     provisional `finish()` read-backs never authorize success or `isFresh()` on
-    their own: only final `agent_settled` with `aborted === false`, live
-    ownership, unexpired budget, matching post-End cwd/tree scan, intact
-    private evidence artifacts, and synchronous `ledger.acceptPublication()`
-    produces `verified`.
+    their own: only final `agent_settled` with no abort, live ownership,
+    unexpired budget, matching post-End cwd/tree scan, intact SHA-256-verified
+    private evidence artifacts, unchanged synchronous live context and raw cwd,
+    and synchronous `ledger.acceptPublication()` produces `verified`. Changes
+    occurring after the final filesystem observation remain subject to ordinary
+    filesystem sampling limits.
   - On replacement or `session_shutdown`, `disposeController()` cancels timers
     and check signals immediately, invalidates publication eligibility on any
     unsettled run, unsubscribes hooks, synchronously invokes `ledger.close()`
@@ -2336,7 +2341,7 @@ canary against local Ollama `0.40.21`.
 | Short output (`unit`, exit `1`, 1 stderr line) |                     `177` |                        `+234` |                                `2,124 / 2,065 / +59` |
 | Clipped output (`noisy`, exit `2`, 300 lines)  |                   `4,096` |                      `+4,331` |                             `3,148 / 2,065 / +1,083` |
 
-- **Real-CLI integration suite (`cliEvidence.integration.test.ts`, 20 tests):**
+- **Real-CLI integration suite (`cliEvidence.integration.test.ts`, 21 tests):**
   Proves red baseline flushed before first chat -> false claim -> edit -> green
   repair (`3` chat requests, exits `[1, 0, 1, 0, 0, 0]`, `1` verified `end`,
   exit `0`, exact edited bytes, private `0700`/`0600` retention under
@@ -2352,12 +2357,15 @@ canary against local Ollama `0.40.21`.
   unrecovered `length` stop, M3 refusal and M4 stop precedence, controlled RPC
   baseline check cancellation killing its process group without delayed writes
   followed by a fresh prompt and distinct verified ledger, real RPC
-  cancellation issued during a completion command and from a deterministic
-  post-completion barrier after completion rows are written and final
-  publication read-back has started defeating a provisional green pass as
-  `unverified` while keeping the session usable for a fresh verified prompt,
-  RPC session replacement cwd refusal with pinned launch cwd, and
-  non-destructive headless/RPC M4 consent.
+  cancellation issued during a completion command and during the last
+  post-End `verifyPublishedArtifacts()` acceptance wait inside `agent_settled`
+  (confirming `get_state` is processed while the wait is held, stderr never
+  reports `Verified`, and a fresh prompt verifies cleanly in a distinct
+  ledger), RPC `follow_up` queued during pre-settlement verification (returning
+  `disposition: "queued"`, running turn 2, recording completion attempt 2 in
+  the same ledger, and writing a single verified `end`), RPC session
+  replacement cwd refusal with pinned launch cwd, and non-destructive
+  headless/RPC M4 consent.
 - **Supervised D27 live canary (`2026-12-21`, `20:43:15Z` to `20:44:32Z`):**
   Ran against local Ollama `0.40.21` (`5` installed tags unchanged, zero
   foreign residents) in a disposable scratch plain `cwd` and `MAGPIE_HOME`

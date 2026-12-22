@@ -13,7 +13,12 @@ export const ALIEN_CWD_REASON =
 
 /** Result of resolving and comparing the live context cwd to launch cwd. */
 export type CwdCheckOutcome =
-  | { ok: true; canonicalCwd: string }
+  | {
+      ok: true;
+      canonicalCwd: string;
+      verifiedCtx: ExtensionContext;
+      verifiedRawCwd: string;
+    }
   | { ok: false; reason: string };
 
 /** Result of evaluating ownership, liveness, deadline, and live cwd. */
@@ -104,6 +109,7 @@ export function stopIfWallExpired(
     run.remainingMs() > 0 ||
     run.getStopReason() !== undefined ||
     eventAborted ||
+    run.getEvidenceSignal().aborted ||
     isContextAborted(ctx ?? run.getContext()) ||
     !isSessionActiveAndUnblocked(controller)
   ) {
@@ -150,8 +156,11 @@ export function isRunLiveForEvidence(
 /** Reads the live raw cwd and rejects missing, NUL, or mismatched values. */
 function _readConsistentRawCwd(
   options: Readonly<{ run: Run; ctx?: ExtensionContext }>,
-): { ok: true; rawCwd: string } | { ok: false; reason: string } {
-  const liveRawCwd = readContextCwd(options.run.getContext());
+):
+  | { ok: true; rawCwd: string; liveCtx: ExtensionContext }
+  | { ok: false; reason: string } {
+  const liveCtx = options.run.getContext();
+  const liveRawCwd = readContextCwd(liveCtx);
   const rawCwd =
     options.ctx !== undefined ? readContextCwd(options.ctx) : liveRawCwd;
   if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
@@ -160,10 +169,57 @@ function _readConsistentRawCwd(
       reason: "Current working directory is unavailable for declared checks.",
     };
   }
-  if (options.ctx !== undefined && liveRawCwd !== "" && liveRawCwd !== rawCwd) {
+  if (
+    liveCtx === undefined ||
+    (options.ctx !== undefined && liveRawCwd !== "" && liveRawCwd !== rawCwd)
+  ) {
     return { ok: false, reason: ALIEN_CWD_REASON };
   }
-  return { ok: true, rawCwd };
+  return { ok: true, rawCwd, liveCtx };
+}
+
+/**
+ * Synchronously checks whether the run's live context or raw `ctx.cwd`
+ * drifted from a previously verified `(verifiedCtx, verifiedRawCwd)` pair.
+ */
+export function hasVerifiedCwdDrifted(
+  options: Readonly<{
+    run: Run;
+    verifiedCtx: ExtensionContext;
+    verifiedRawCwd: string;
+  }>,
+): boolean {
+  const liveCtx = options.run.getContext();
+  return (
+    liveCtx !== options.verifiedCtx ||
+    readContextCwd(liveCtx) !== options.verifiedRawCwd
+  );
+}
+
+/** Validates that `binding` and optional `expectedWorkspaceCwd` match. */
+function _checkPinnedLaunchBinding(
+  options: Readonly<{
+    binding: Readonly<LoadedChecksBinding>;
+    expectedWorkspaceCwd?: string;
+  }>,
+): string | undefined {
+  const { binding, expectedWorkspaceCwd } = options;
+  if (
+    binding.launchCwdError !== undefined ||
+    binding.canonicalLaunchCwd === undefined
+  ) {
+    return (
+      binding.launchCwdError ??
+      "Launch working directory could not be verified."
+    );
+  }
+  if (
+    expectedWorkspaceCwd !== undefined &&
+    expectedWorkspaceCwd !== binding.canonicalLaunchCwd
+  ) {
+    return ALIEN_CWD_REASON;
+  }
+  return undefined;
 }
 
 /** Resolves live context cwd and verifies it remains pinned to launch cwd. */
@@ -171,22 +227,12 @@ export async function verifyLiveRunCwd(
   options: Readonly<VerifyLiveCwdOptions>,
 ): Promise<CwdCheckOutcome> {
   const { controller, run, binding, expectedWorkspaceCwd, ctx } = options;
-  if (
-    binding.launchCwdError !== undefined ||
-    binding.canonicalLaunchCwd === undefined
-  ) {
-    return {
-      ok: false,
-      reason:
-        binding.launchCwdError ??
-        "Launch working directory could not be verified.",
-    };
-  }
-  if (
-    expectedWorkspaceCwd !== undefined &&
-    expectedWorkspaceCwd !== binding.canonicalLaunchCwd
-  ) {
-    return { ok: false, reason: ALIEN_CWD_REASON };
+  const bindingError = _checkPinnedLaunchBinding({
+    binding,
+    expectedWorkspaceCwd,
+  });
+  if (bindingError !== undefined) {
+    return { ok: false, reason: bindingError };
   }
   const initialCwd = _readConsistentRawCwd({ run, ctx });
   if (!initialCwd.ok) {
@@ -195,11 +241,20 @@ export async function verifyLiveRunCwd(
   try {
     const canonicalCwd = await controller.resolveRealCwdFn(initialCwd.rawCwd);
     const postCwd = _readConsistentRawCwd({ run, ctx });
-    if (!postCwd.ok || postCwd.rawCwd !== initialCwd.rawCwd) {
+    if (
+      !postCwd.ok ||
+      postCwd.liveCtx !== initialCwd.liveCtx ||
+      postCwd.rawCwd !== initialCwd.rawCwd
+    ) {
       return { ok: false, reason: ALIEN_CWD_REASON };
     }
     return canonicalCwd === binding.canonicalLaunchCwd
-      ? { ok: true, canonicalCwd }
+      ? {
+          ok: true,
+          canonicalCwd,
+          verifiedCtx: postCwd.liveCtx,
+          verifiedRawCwd: postCwd.rawCwd,
+        }
       : { ok: false, reason: ALIEN_CWD_REASON };
   } catch {
     return {

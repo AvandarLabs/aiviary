@@ -185,14 +185,60 @@ function installExtensionReloadHook(config, rawExistsSync) {
 }`;
 }
 
-/** Builds child fs hook pausing ledger finish read-back for RPC abort tests. */
-function _buildPreloadFinalVerifyBarrierHook(): string {
+/** Builds shared preload barrier helper functions for child fs hooks. */
+function _buildPreloadBarrierHelpers(): string {
   return `
-function installFinalVerifyBarrierHook(config, rawExistsSync, rawReadFileSync, rawWriteFileSync) {
-  if (config.role !== "child" || !config.finalVerifyBarrier) {
+async function waitForBarrierRelease(enteredPath, releasePath, rawExistsSync, rawWriteFileSync) {
+  rawWriteFileSync(enteredPath, "ENTERED\\n", "utf8");
+  const started = Date.now();
+  while (!rawExistsSync(releasePath) && Date.now() - started < 15000) {
+    await new Promise((resolveTick) => { setTimeout(resolveTick, 25); });
+  }
+}
+function hasPreSettleCompletionWithoutEnd(birdHome, rawExistsSync, rawReadFileSync) {
+  try {
+    const guardsDir = resolve(birdHome, "guards");
+    if (!rawExistsSync(guardsDir)) { return false; }
+    return fs.readdirSync(guardsDir).some((entry) => {
+      const ledgerPath = resolve(guardsDir, entry, "ledger.jsonl");
+      if (!rawExistsSync(ledgerPath)) { return false; }
+      const content = rawReadFileSync(ledgerPath, "utf8");
+      return content.includes('"phase":"completion"') && !content.includes('"type":"end"');
+    });
+  } catch {
+    return false;
+  }
+}`;
+}
+
+/** Builds child fs hook pausing verification waits for RPC lifecycle tests. */
+function _buildPreloadFinalVerifyBarrierHook(): string {
+  return `${_buildPreloadBarrierHelpers()}
+function installPreSettleCwdBarrier(barrier, rawExistsSync, rawReadFileSync, rawWriteFileSync, rawRealpathSync) {
+  let triggered = false;
+  const targetProject = typeof barrier.projectPath === "string" ? rawRealpathSync(barrier.projectPath) : "";
+  const origRealpath = fsPromises.realpath;
+  const wrappedRealpath = async function wrappedRealpath(filePath, ...rest) {
+    const asString = typeof filePath === "string" ? filePath : filePath instanceof URL ? filePath.pathname : "";
+    let resolvedPath = "";
+    try { resolvedPath = rawRealpathSync(asString); } catch {}
+    if (!triggered && resolvedPath === targetProject && typeof barrier.birdHome === "string" && hasPreSettleCompletionWithoutEnd(barrier.birdHome, rawExistsSync, rawReadFileSync)) {
+      triggered = true;
+      await waitForBarrierRelease(barrier.enteredPath, barrier.releasePath, rawExistsSync, rawWriteFileSync);
+    }
+    return origRealpath.call(this, filePath, ...rest);
+  };
+  fsPromises.realpath = wrappedRealpath;
+  fs.promises.realpath = wrappedRealpath;
+}
+function installFinalVerifyBarrierHook(config, rawExistsSync, rawReadFileSync, rawWriteFileSync, rawRealpathSync) {
+  if (config.role !== "child" || !config.finalVerifyBarrier) { return; }
+  const barrier = config.finalVerifyBarrier;
+  if (barrier.stage === "pre-settle-cwd") {
+    installPreSettleCwdBarrier(barrier, rawExistsSync, rawReadFileSync, rawWriteFileSync, rawRealpathSync);
     return;
   }
-  const { enteredPath, releasePath } = config.finalVerifyBarrier;
+  let readBackOpenCount = 0;
   let triggered = false;
   const origOpen = fsPromises.open;
   const wrappedOpen = async function wrappedOpen(filePath, flags, ...rest) {
@@ -202,11 +248,10 @@ function installFinalVerifyBarrierHook(config, rawExistsSync, rawReadFileSync, r
       try {
         const content = rawReadFileSync(asString, "utf8");
         if (content.includes('"phase":"completion"') && content.includes('"type":"end"')) {
-          triggered = true;
-          rawWriteFileSync(enteredPath, "ENTERED\\n", "utf8");
-          const started = Date.now();
-          while (!rawExistsSync(releasePath) && Date.now() - started < 15000) {
-            await new Promise((resolveTick) => { setTimeout(resolveTick, 25); });
+          readBackOpenCount += 1;
+          if (readBackOpenCount === 2) {
+            triggered = true;
+            await waitForBarrierRelease(barrier.enteredPath, barrier.releasePath, rawExistsSync, rawWriteFileSync);
           }
         }
       } catch {}
@@ -245,7 +290,7 @@ if (config !== undefined && typeof config.logPath === "string") {
     }
   }
   installExtensionReloadHook(config, rawExistsSync);
-  installFinalVerifyBarrierHook(config, rawExistsSync, rawReadFileSync, rawWriteFileSync);
+  installFinalVerifyBarrierHook(config, rawExistsSync, rawReadFileSync, rawWriteFileSync, rawRealpathSync);
   installProcessHooks(emit, rawRealpathSync, selfExecPath, childUrl.href);
   installNetworkHooks(config);
   syncBuiltinESMExports();

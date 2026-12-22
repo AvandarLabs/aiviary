@@ -3,14 +3,19 @@ import {
   chmod,
   lstat,
   mkdir,
+  open,
   readFile,
   realpath,
   rename,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import {
+  AgentSession,
+  type ToolCallEvent,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createDeferred,
@@ -1201,30 +1206,17 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "print",
-      advanceTo: "agent_start",
       holdOperation: "ledger-finish",
     });
-    await emitTurnWithTools({
-      ext: run.harness.ext,
-      ctx: run.harness.ctxHandle.ctx,
-      turnIndex: 0,
-      toolResultCount: 0,
-      messageStopReason: "stop",
-    });
-    const beforeSettlePromise = run.harness.ext.emit(
-      "agent_before_settle",
-      makeBeforeSettleEvent(),
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
     vi.advanceTimersByTime(WALL_BUDGET_MS);
     run.holdFinishRelease.resolve();
-    await beforeSettlePromise;
-    await run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
-      run.harness.ctxHandle.ctx,
-    );
+    await settlePromise;
 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
@@ -1244,19 +1236,11 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "print",
-      advanceTo: "agent_start",
       holdOperation: "ledger-finish",
     });
-    await emitTurnWithTools({
-      ext: run.harness.ext,
-      ctx: run.harness.ctxHandle.ctx,
-      turnIndex: 0,
-      toolResultCount: 0,
-      messageStopReason: "stop",
-    });
-    const beforeSettlePromise = run.harness.ext.emit(
-      "agent_before_settle",
-      makeBeforeSettleEvent(),
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
@@ -1266,12 +1250,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       "utf8",
     );
     run.holdFinishRelease.resolve();
-    await beforeSettlePromise;
-    await run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
-      run.harness.ctxHandle.ctx,
-    );
+    await settlePromise;
 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
@@ -1419,41 +1398,53 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect(await isFresh(run.getLedger().ref)).toBe(false);
   });
 
-  it("I1: runs pre-settlement final tree scan and provisional finish inside agent_before_settle and defeats provisional pass when agent_settled arrives aborted", async () => {
+  it("I1: AgentSession.prototype.abort during held pre-End scan writes unverified End, defeats certification, and restores prototype on shutdown", async () => {
+    const originalAbort = AgentSession.prototype.abort;
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "rpc",
-      advanceTo: "agent_start",
-      holdOperation: "pre-settle-scan",
+      holdOperation: "pre-end-scan",
     });
-    await emitTurnWithTools({
-      ext: run.harness.ext,
-      ctx: run.harness.ctxHandle.ctx,
-      turnIndex: 0,
-      toolResultCount: 0,
-      messageStopReason: "stop",
-    });
+    expect(run.finishSpy).not.toHaveBeenCalled();
+    expect(await isFresh(run.getLedger().ref)).toBe(false);
 
-    const beforeSettlePromise = run.harness.ext.emit(
-      "agent_before_settle",
-      makeBeforeSettleEvent(),
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
+    const fakeSession = Object.assign(Object.create(AgentSession.prototype), {
+      sessionManager: run.harness.ctxHandle.ctx["sessionManager"],
+      _isAgentRunActive: false,
+      _isBeforeSettle: false,
+      abortRetry: () => {},
+      abortCompaction: () => {},
+      abortBranchSummary: () => {},
+      agent: { abort: () => {} },
+      waitForIdle: async () => {},
+    }) as AgentSession;
+    await fakeSession.abort();
+
     run.holdScanRelease.resolve(run.getLastCompletionDigest());
-    await beforeSettlePromise;
+    await settlePromise;
+    expect(run.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(run.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(run.harness.reportError.mock.calls[0]?.[0].message).toContain(
+      "aborted",
+    );
     expect(run.finishSpy).toHaveBeenCalledTimes(1);
+    expect((await readEvidence(run.getLedger().ref)).verdict).toBe(
+      "unverified",
+    );
     expect(await isFresh(run.getLedger().ref)).toBe(false);
 
     await run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: true },
+      "session_shutdown",
+      { type: "session_shutdown", reason: "quit" },
       run.harness.ctxHandle.ctx,
     );
-    expect(run.harness.reportSuccess).not.toHaveBeenCalled();
-    expect(run.harness.reportError).toHaveBeenCalledTimes(1);
-    expect(run.finishSpy).toHaveBeenCalledTimes(1);
-    expect(await isFresh(run.getLedger().ref)).toBe(false);
+    expect(AgentSession.prototype.abort).toBe(originalAbort);
   });
 
   it("I1: tampered manifest before agent_before_settle fails pre-settlement validation without writing a verified End", async () => {
@@ -1520,7 +1511,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect((await readEvidence(run.getLedger().ref)).verdict).toBe("failed");
   });
 
-  it("I6b: editing a file during pre-settlement scan of exhausted red publishes unverified with observed digest and exit 1", async () => {
+  it("I6b: editing a file during pre-End scan of exhausted red publishes unverified with observed digest and exit 1", async () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "json",
@@ -1530,35 +1521,12 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       ],
       baselineExits: [0, 3],
       completionExits: [0, 3],
-      advanceTo: "agent_start",
-      holdOperation: "pre-settle-scan",
-      holdScanIndex: 5,
+      advanceTo: "exhausted_red",
+      holdOperation: "pre-end-scan",
     });
-    await [0, 1].reduce<Promise<void>>(async (previousTurn, turnIndex) => {
-      await previousTurn;
-      await emitTurnWithTools({
-        ext: run.harness.ext,
-        ctx: run.harness.ctxHandle.ctx,
-        turnIndex,
-        toolResultCount: 0,
-        messageStopReason: "stop",
-      });
-      await run.harness.ext.emit(
-        "agent_before_settle",
-        makeBeforeSettleEvent(),
-        run.harness.ctxHandle.ctx,
-      );
-    }, Promise.resolve());
-    await emitTurnWithTools({
-      ext: run.harness.ext,
-      ctx: run.harness.ctxHandle.ctx,
-      turnIndex: 2,
-      toolResultCount: 0,
-      messageStopReason: "stop",
-    });
-    const beforeSettlePromise = run.harness.ext.emit(
-      "agent_before_settle",
-      makeBeforeSettleEvent(),
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
@@ -1572,12 +1540,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       .getLedger()
       .ref.checkpoint.tree.scan(run.selection.declarationDigest);
     run.holdScanRelease.resolve(driftedDigest);
-    await beforeSettlePromise;
-    await run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
-      run.harness.ctxHandle.ctx,
-    );
+    await settlePromise;
 
     const saved = await readEvidence(run.getLedger().ref);
     expect(saved.verdict).toBe("unverified");
@@ -1641,34 +1604,12 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       ],
       baselineExits: [0, 3],
       completionExits: [0, 3],
-      advanceTo: "agent_start",
+      advanceTo: "exhausted_red",
       holdOperation: "ledger-finish",
     });
-    await [0, 1].reduce<Promise<void>>(async (previousTurn, turnIndex) => {
-      await previousTurn;
-      await emitTurnWithTools({
-        ext: run.harness.ext,
-        ctx: run.harness.ctxHandle.ctx,
-        turnIndex,
-        toolResultCount: 0,
-        messageStopReason: "stop",
-      });
-      await run.harness.ext.emit(
-        "agent_before_settle",
-        makeBeforeSettleEvent(),
-        run.harness.ctxHandle.ctx,
-      );
-    }, Promise.resolve());
-    await emitTurnWithTools({
-      ext: run.harness.ext,
-      ctx: run.harness.ctxHandle.ctx,
-      turnIndex: 2,
-      toolResultCount: 0,
-      messageStopReason: "stop",
-    });
-    const beforeSettlePromise = run.harness.ext.emit(
-      "agent_before_settle",
-      makeBeforeSettleEvent(),
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
@@ -1678,12 +1619,7 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       "utf8",
     );
     run.holdFinishRelease.resolve();
-    await beforeSettlePromise;
-    await run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
-      run.harness.ctxHandle.ctx,
-    );
+    await settlePromise;
 
     expect(run.harness.reportSuccess).not.toHaveBeenCalled();
     expect(run.harness.reportError).toHaveBeenCalledTimes(1);
@@ -1904,7 +1840,308 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
     expect(await isFresh(manifestSwapRun.getLedger().ref)).toBe(false);
   });
 
-  it("Minor #1 (I6): preserves exhausted-red check IDs and nonzero exits when cwd drifts during pre-settlement verification", async () => {
+  it("Review3 #3: persistent same-length in-place mutation of ledger, manifest, or retained spill during post-End wait defeats verified reporting and sets exit 1", async () => {
+    const mutateSameLengthInPlace = async (filePath: string): Promise<void> => {
+      const before = await lstat(filePath);
+      const original = await readFile(filePath);
+      const handle = await open(filePath, "r+");
+      try {
+        const replacement = Buffer.from([original[0] === 0x7b ? 0x20 : 0x7b]);
+        await handle.write(replacement, 0, 1, 0);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await utimes(filePath, before.atime, before.mtime);
+    };
+
+    // 1. Same-length in-place ledger.jsonl mutation during post-End scan.
+    const ledgerMutRun = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "settlement-scan",
+    });
+    const ledgerMutSettle = ledgerMutRun.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      ledgerMutRun.harness.ctxHandle.ctx,
+    );
+    await ledgerMutRun.holdEntered.promise;
+    await mutateSameLengthInPlace(ledgerMutRun.getLedger().path);
+    ledgerMutRun.holdScanRelease.resolve(
+      ledgerMutRun.getLastCompletionDigest(),
+    );
+    await ledgerMutSettle;
+    expect(ledgerMutRun.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(ledgerMutRun.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(ledgerMutRun.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(await isFresh(ledgerMutRun.getLedger().ref)).toBe(false);
+
+    // 2. Same-length in-place manifest.json mutation during post-End scan.
+    const manifestMutRun = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "settlement-scan",
+    });
+    const manifestMutSettle = manifestMutRun.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      manifestMutRun.harness.ctxHandle.ctx,
+    );
+    await manifestMutRun.holdEntered.promise;
+    await mutateSameLengthInPlace(
+      join(
+        manifestMutRun.getLedger().ref.checkpoint.directory,
+        "manifest.json",
+      ),
+    );
+    manifestMutRun.holdScanRelease.resolve(
+      manifestMutRun.getLastCompletionDigest(),
+    );
+    await manifestMutSettle;
+    expect(manifestMutRun.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(manifestMutRun.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(manifestMutRun.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(await isFresh(manifestMutRun.getLedger().ref)).toBe(false);
+
+    // 3. Same-length in-place retained spill mutation during post-End scan.
+    let spillAbsPath = "";
+    let spillDigest = "";
+    const spillMutRun = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "settlement-scan",
+      bindOverrides: {
+        runChecksFn: async (passOptions) => {
+          const digest = await passOptions.run.checkpoint.tree.scan(
+            passOptions.run.selection.declarationDigest,
+          );
+          if (passOptions.phase === "baseline") {
+            const row = {
+              phase: "baseline" as const,
+              attempt: 0,
+              id: "unit",
+              recordedAt: new Date().toISOString(),
+              durationMs: 10,
+              beforeDigest: digest,
+              afterDigest: digest,
+              exitCode: 1,
+              tail: "fail",
+              truncated: false,
+              spill: { status: "none" as const },
+            };
+            await passOptions.ledger.append(row);
+            return {
+              complete: true,
+              phase: "baseline",
+              attempt: 0,
+              digest,
+              results: [row],
+            };
+          }
+          spillDigest = digest;
+          const spillsDir = join(
+            passOptions.run.checkpoint.directory,
+            "spills",
+          );
+          await mkdir(spillsDir, { mode: 0o700, recursive: true });
+          const spillRel = "spills/bash-99998888777766665555444433332222.log";
+          spillAbsPath = join(passOptions.run.checkpoint.directory, spillRel);
+          const spillBytes = Buffer.from("verified spill payload\n", "utf8");
+          await writeFile(spillAbsPath, spillBytes, { mode: 0o600 });
+          await chmod(spillAbsPath, 0o600);
+          const spillStats = await lstat(spillAbsPath, { bigint: true });
+          const row = {
+            phase: "completion" as const,
+            attempt: passOptions.attempt,
+            id: "unit",
+            recordedAt: new Date().toISOString(),
+            durationMs: 12,
+            beforeDigest: digest,
+            afterDigest: digest,
+            exitCode: 0,
+            tail: "ok",
+            truncated: true,
+            spill: {
+              status: "retained" as const,
+              path: spillRel,
+              identity: {
+                dev: spillStats.dev.toString(10),
+                ino: spillStats.ino.toString(10),
+              },
+              byteLength: spillBytes.byteLength,
+              sha256: createHash("sha256").update(spillBytes).digest("hex"),
+            },
+          };
+          await passOptions.ledger.append(row);
+          return {
+            complete: true,
+            phase: "completion",
+            attempt: passOptions.attempt,
+            digest,
+            results: [row],
+          };
+        },
+      },
+    });
+    const spillMutSettle = spillMutRun.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      spillMutRun.harness.ctxHandle.ctx,
+    );
+    await spillMutRun.holdEntered.promise;
+    await mutateSameLengthInPlace(spillAbsPath);
+    spillMutRun.holdScanRelease.resolve(spillDigest);
+    await spillMutSettle;
+    expect(spillMutRun.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(spillMutRun.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(spillMutRun.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(await isFresh(spillMutRun.getLedger().ref)).toBe(false);
+  });
+
+  it("Review3 #2: keeps ledger writable across agent_before_settle so a follow-up turn records completion attempt 2 in the same ledger", async () => {
+    const run = await setupDeclaredRunFixture({
+      suite,
+      mode: "rpc",
+      advanceTo: "provisional_green",
+    });
+    // End must NOT be written or latched during agent_before_settle.
+    expect(run.finishSpy).not.toHaveBeenCalled();
+
+    await emitTurnWithTools({
+      ext: run.harness.ext,
+      ctx: run.harness.ctxHandle.ctx,
+      turnIndex: 1,
+      toolResultCount: 0,
+      messageStopReason: "stop",
+    });
+    await run.harness.ext.emit(
+      "agent_before_settle",
+      makeBeforeSettleEvent(),
+      run.harness.ctxHandle.ctx,
+    );
+    expect(run.finishSpy).not.toHaveBeenCalled();
+
+    await run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
+    expect(run.finishSpy).toHaveBeenCalledTimes(1);
+    expect(run.harness.reportSuccess).toHaveBeenCalledTimes(1);
+    expect(run.harness.reportError).not.toHaveBeenCalled();
+    const saved = await readEvidence(run.getLedger().ref);
+    expect(saved.verdict).toBe("verified");
+    expect(saved.completions).toHaveLength(2);
+    expect(saved.end.finalAttempt).toBe(2);
+    expect(saved.end.repairs).toBe(0);
+    expect(await isFresh(run.getLedger().ref)).toBe(true);
+  });
+
+  it("Review3 #4: mutating ctx.cwd while verifyPublishedArtifacts is held defeats verified reporting and invalidates publication", async () => {
+    const run = await setupDeclaredRunFixture({
+      suite,
+      mode: "print",
+      holdOperation: "verify-artifacts",
+    });
+    const alienDir = join(run.fixture.outsideDir, "artifact-wait-alien");
+    await mkdir(alienDir, { recursive: true });
+
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
+    await run.holdEntered.promise;
+    run.harness.ctxHandle.ctx["cwd"] = alienDir;
+    run.holdArtifactsRelease.resolve();
+    await settlePromise;
+
+    expect(run.invalidatePublicationSpy).toHaveBeenCalled();
+    expect(run.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(run.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(run.harness.reportError.mock.calls[0]?.[0].message).toContain(
+      "launch working directory",
+    );
+    expect(run.harness.onOneShotFailure).toHaveBeenCalledTimes(1);
+    expect(await isFresh(run.getLedger().ref)).toBe(false);
+  });
+
+  it("Review3 #1: AgentSession.prototype.abort during held verifyPublishedArtifacts defeats verified reporting even when agent_settled carries aborted:false", async () => {
+    const run = await setupDeclaredRunFixture({
+      suite,
+      mode: "rpc",
+      holdOperation: "verify-artifacts",
+    });
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
+    await run.holdEntered.promise;
+
+    const fakeSession = Object.assign(Object.create(AgentSession.prototype), {
+      sessionManager: run.harness.ctxHandle.ctx["sessionManager"],
+      _isAgentRunActive: false,
+      _isBeforeSettle: false,
+      abortRetry: () => {},
+      abortCompaction: () => {},
+      abortBranchSummary: () => {},
+      agent: { abort: () => {} },
+      waitForIdle: async () => {},
+    }) as AgentSession;
+    await fakeSession.abort();
+
+    run.holdArtifactsRelease.resolve();
+    await settlePromise;
+
+    expect(run.invalidatePublicationSpy).toHaveBeenCalled();
+    expect(run.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(run.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(run.harness.reportError.mock.calls[0]?.[0].message).toContain(
+      "aborted",
+    );
+    expect(await isFresh(run.getLedger().ref)).toBe(false);
+  });
+
+  it("Review3 #1b: AgentSession.prototype.abort during held post-End settlement-scan defeats verified reporting and invalidates isFresh", async () => {
+    const run = await setupDeclaredRunFixture({
+      suite,
+      mode: "rpc",
+      holdOperation: "settlement-scan",
+    });
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
+    await run.holdEntered.promise;
+
+    const fakeSession = Object.assign(Object.create(AgentSession.prototype), {
+      sessionManager: run.harness.ctxHandle.ctx["sessionManager"],
+      _isAgentRunActive: false,
+      _isBeforeSettle: false,
+      abortRetry: () => {},
+      abortCompaction: () => {},
+      abortBranchSummary: () => {},
+      agent: { abort: () => {} },
+      waitForIdle: async () => {},
+    }) as AgentSession;
+    await fakeSession.abort();
+
+    run.holdScanRelease.resolve(run.getLastCompletionDigest());
+    await settlePromise;
+
+    expect(run.invalidatePublicationSpy).toHaveBeenCalled();
+    expect(run.harness.reportSuccess).not.toHaveBeenCalled();
+    expect(run.harness.reportError).toHaveBeenCalledTimes(1);
+    expect(run.harness.reportError.mock.calls[0]?.[0].message).toContain(
+      "aborted",
+    );
+    expect(await isFresh(run.getLedger().ref)).toBe(false);
+  });
+
+  it("Minor #1 (I6): preserves exhausted-red check IDs and nonzero exits when cwd drifts during pre-End settlement scan", async () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "json",
@@ -1914,49 +2151,21 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       ],
       baselineExits: [0, 3],
       completionExits: [0, 3],
-      advanceTo: "agent_start",
-      holdOperation: "pre-settle-scan",
-      holdScanIndex: 5,
+      advanceTo: "exhausted_red",
+      holdOperation: "pre-end-scan",
     });
     const alienDir = join(run.fixture.outsideDir, "pre-settle-red-alien");
     await mkdir(alienDir, { recursive: true });
-    await [0, 1].reduce<Promise<void>>(async (previousTurn, turnIndex) => {
-      await previousTurn;
-      await emitTurnWithTools({
-        ext: run.harness.ext,
-        ctx: run.harness.ctxHandle.ctx,
-        turnIndex,
-        toolResultCount: 0,
-        messageStopReason: "stop",
-      });
-      await run.harness.ext.emit(
-        "agent_before_settle",
-        makeBeforeSettleEvent(),
-        run.harness.ctxHandle.ctx,
-      );
-    }, Promise.resolve());
-    await emitTurnWithTools({
-      ext: run.harness.ext,
-      ctx: run.harness.ctxHandle.ctx,
-      turnIndex: 2,
-      toolResultCount: 0,
-      messageStopReason: "stop",
-    });
-    const beforeSettlePromise = run.harness.ext.emit(
-      "agent_before_settle",
-      makeBeforeSettleEvent(),
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
     run.harness.ctxHandle.ctx["cwd"] = alienDir;
     run.holdScanRelease.resolve(run.getLastCompletionDigest());
-    await beforeSettlePromise;
+    await settlePromise;
 
-    await run.harness.ext.emit(
-      "agent_settled",
-      { type: "agent_settled", aborted: false },
-      run.harness.ctxHandle.ctx,
-    );
     const saved = await readEvidence(run.getLedger().ref);
     expect(saved.verdict).toBe("unverified");
     expect(saved.finalDigest).toBe("unknown");
@@ -2373,19 +2582,11 @@ describe("bindGuards M5 lifecycle, precedence, reporting, and teardown", () => {
     const run = await setupDeclaredRunFixture({
       suite,
       mode: "rpc",
-      advanceTo: "agent_start",
       holdOperation: "ledger-finish",
     });
-    await emitTurnWithTools({
-      ext: run.harness.ext,
-      ctx: run.harness.ctxHandle.ctx,
-      turnIndex: 0,
-      toolResultCount: 0,
-      messageStopReason: "stop",
-    });
-    const beforeSettlePromise = run.harness.ext.emit(
-      "agent_before_settle",
-      makeBeforeSettleEvent(),
+    const settlePromise = run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
       run.harness.ctxHandle.ctx,
     );
     await run.holdEntered.promise;
@@ -2404,7 +2605,7 @@ describe("bindGuards M5 lifecycle, precedence, reporting, and teardown", () => {
     expect(shutdownResolved).toBe(false);
 
     run.holdFinishRelease.resolve();
-    await Promise.all([shutdownPromise, beforeSettlePromise]);
+    await Promise.all([shutdownPromise, settlePromise]);
     expect(shutdownResolved).toBe(true);
     expect(run.getLedgerReadOpensDuringFinish()).toBeLessThanOrEqual(1);
     expect(await isFresh(run.getLedger().ref)).toBe(false);

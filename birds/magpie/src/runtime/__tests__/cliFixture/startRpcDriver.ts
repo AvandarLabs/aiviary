@@ -54,7 +54,11 @@ async function _buildRpcPreloadHref(
     failMagpieReloadMarkerPath: options.failMagpieReloadMarkerPath,
     finalVerifyBarrier:
       options.finalVerifyBarrier !== undefined
-        ? { ...options.finalVerifyBarrier }
+        ? {
+            birdHome: fixture.birdHome,
+            projectPath: fixture.project,
+            ...options.finalVerifyBarrier,
+          }
         : undefined,
   });
 }

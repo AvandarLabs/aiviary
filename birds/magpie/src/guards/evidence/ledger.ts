@@ -21,7 +21,7 @@ import {
   readAndVerifyManifest,
   readBoundedPrivateFile,
   verifyOpenLedgerHandle,
-  verifyPublishedArtifactStats,
+  verifyPublishedArtifacts,
   verifyRetainedSpills,
   writeAllHandleBytes,
   type EffectiveLedgerIo,
@@ -611,7 +611,7 @@ async function _verifyPublishedArtifacts(
   ) {
     throw new Error("Evidence ledger is not provisionally verified.");
   }
-  await verifyPublishedArtifactStats({
+  await verifyPublishedArtifacts({
     workspace: state.ref.workspace,
     checkpoint: state.ref.checkpoint,
     expectedGuardsIdentity: state.guardsDirectoryIdentity,
@@ -619,6 +619,7 @@ async function _verifyPublishedArtifacts(
     ledgerPath: state.ledgerPath,
     ledgerIdentity: state.ref.ledgerIdentity,
     ledgerByteLength: state.bytesWritten,
+    ledgerSha256: state.hasher.copy().digest("hex"),
     results: state.results,
     expectedSpillsIdentity: state.spillsDirectoryIdentity,
     io: state.io,

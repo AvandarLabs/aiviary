@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -104,17 +104,36 @@ type VerifyOneRetainedSpillOptions = {
   io: EffectiveLedgerIo;
 };
 
-type VerifyOpenSpillHandleOptions = {
-  spillHandle: FileHandle;
-  spillPath: string;
+type StreamHashChunksOptions = {
+  fileHandle: FileHandle;
+  expectedSize: bigint;
+  label: string;
+  chunkBuffer: Buffer;
+  hasher: Hash;
+  totalRead: bigint;
+};
+
+type VerifyOpenStreamedHandleOptions = {
+  fileHandle: FileHandle;
+  filePath: string;
+  label: string;
   expectedIdentity: Readonly<FileIdentity>;
   expectedSize: bigint;
   expectedSha256: string;
   io: EffectiveLedgerIo;
 };
 
-/** Inputs for verifying published private evidence files still exist intact. */
-export type VerifyPublishedArtifactStatsOptions = {
+type VerifyStreamedPrivateFileOptions = {
+  filePath: string;
+  label: string;
+  expectedIdentity: Readonly<FileIdentity>;
+  expectedSize: bigint;
+  expectedSha256: string;
+  io: EffectiveLedgerIo;
+};
+
+/** Inputs for verifying published private evidence files and digests. */
+export type VerifyPublishedArtifactsOptions = {
   workspace: Workspace;
   checkpoint: Checkpoint;
   expectedGuardsIdentity: Readonly<FileIdentity>;
@@ -122,6 +141,7 @@ export type VerifyPublishedArtifactStatsOptions = {
   ledgerPath: string;
   ledgerIdentity: Readonly<FileIdentity>;
   ledgerByteLength: bigint;
+  ledgerSha256: string;
   results: ReadonlyArray<Readonly<{ spill: CheckSpillStatus }>>;
   expectedSpillsIdentity?: Readonly<FileIdentity>;
   io: EffectiveLedgerIo;
@@ -377,64 +397,101 @@ export async function readAndVerifyManifest(
   return BigInt(rawBytes.byteLength);
 }
 
-/** Streams an open spill handle in 64 KiB chunks and computes SHA-256. */
-async function _streamHashSpillHandle(
-  options: Readonly<{ fileHandle: FileHandle; expectedSize: bigint }>,
+/** Streams an open handle in 64 KiB chunks, rejecting any size drift. */
+async function _streamHashHandleChunks(
+  options: Readonly<StreamHashChunksOptions>,
 ): Promise<string> {
-  const chunkBuffer = Buffer.allocUnsafe(_READ_CHUNK_BYTES);
-  const hasher = createHash("sha256");
-  let totalRead = 0n;
-  for (;;) {
-    const { bytesRead } = await options.fileHandle.read(
-      chunkBuffer,
-      0,
-      _READ_CHUNK_BYTES,
-      null,
-    );
-    if (bytesRead === 0) {
-      if (totalRead !== options.expectedSize) {
-        throw new Error(
-          "Retained spill shrank concurrently during verification.",
-        );
-      }
-      return hasher.digest("hex");
-    }
-    totalRead += BigInt(bytesRead);
-    if (totalRead > options.expectedSize) {
+  const { bytesRead } = await options.fileHandle.read(
+    options.chunkBuffer,
+    0,
+    _READ_CHUNK_BYTES,
+    null,
+  );
+  if (bytesRead === 0) {
+    if (options.totalRead !== options.expectedSize) {
       throw new Error(
-        "Retained spill exceeded expected byte count during verification.",
+        `${options.label} shrank concurrently during verification.`,
       );
     }
-    hasher.update(chunkBuffer.subarray(0, bytesRead));
+    return options.hasher.digest("hex");
   }
+  const nextTotal = options.totalRead + BigInt(bytesRead);
+  if (nextTotal > options.expectedSize) {
+    throw new Error(
+      `${options.label} exceeded expected byte count during verification.`,
+    );
+  }
+  options.hasher.update(options.chunkBuffer.subarray(0, bytesRead));
+  return _streamHashHandleChunks({
+    ...options,
+    totalRead: nextTotal,
+  });
 }
 
-/** Verifies open spill handle stats, streamed SHA-256, and post-read stats. */
-async function _verifyOpenSpillHandle(
-  options: Readonly<VerifyOpenSpillHandleOptions>,
+/** Verifies open handle stats, streamed SHA-256, and post-read stats. */
+async function _verifyOpenStreamedHandle(
+  options: Readonly<VerifyOpenStreamedHandleOptions>,
 ): Promise<void> {
-  const openedStats = await options.spillHandle.stat({ bigint: true });
+  const openedStats = await options.fileHandle.stat({ bigint: true });
   assertPrivateRegularFileStats({
     stats: openedStats,
-    label: "retained spill handle",
+    label: `${options.label} handle`,
     expectedIdentity: options.expectedIdentity,
     expectedSize: options.expectedSize,
   });
-  const actualSha256 = await _streamHashSpillHandle({
-    fileHandle: options.spillHandle,
+  const actualSha256 = await _streamHashHandleChunks({
+    fileHandle: options.fileHandle,
     expectedSize: options.expectedSize,
+    label: options.label,
+    chunkBuffer: Buffer.allocUnsafe(_READ_CHUNK_BYTES),
+    hasher: createHash("sha256"),
+    totalRead: 0n,
   });
   if (actualSha256 !== options.expectedSha256) {
-    throw new Error("Retained spill SHA-256 digest does not match record.");
+    throw new Error(`${options.label} SHA-256 digest does not match record.`);
   }
   await _verifyHandleAndPathStats({
-    filePath: options.spillPath,
-    fileHandle: options.spillHandle,
-    label: "retained spill",
+    filePath: options.filePath,
+    fileHandle: options.fileHandle,
+    label: options.label,
     identity: options.expectedIdentity,
     expectedSize: options.expectedSize,
     io: options.io,
   });
+}
+
+/** Verifies a private `0600` file via `O_NOFOLLOW | O_NONBLOCK` and SHA-256. */
+async function _verifyStreamedPrivateFile(
+  options: Readonly<VerifyStreamedPrivateFileOptions>,
+): Promise<void> {
+  if (!_SHA256_HEX_PATTERN.test(options.expectedSha256)) {
+    throw new Error(`${options.label} SHA-256 reference is invalid.`);
+  }
+  const pathStats = await options.io.lstat(options.filePath, { bigint: true });
+  assertPrivateRegularFileStats({
+    stats: pathStats,
+    label: options.label,
+    expectedIdentity: options.expectedIdentity,
+    expectedSize: options.expectedSize,
+  });
+  const openFlags =
+    fsConstants.O_RDONLY |
+    fsConstants.O_NOFOLLOW |
+    (fsConstants.O_NONBLOCK ?? 0);
+  const fileHandle = await options.io.open(options.filePath, openFlags);
+  try {
+    await _verifyOpenStreamedHandle({
+      fileHandle,
+      filePath: options.filePath,
+      label: options.label,
+      expectedIdentity: options.expectedIdentity,
+      expectedSize: options.expectedSize,
+      expectedSha256: options.expectedSha256,
+      io: options.io,
+    });
+  } finally {
+    await fileHandle.close();
+  }
 }
 
 /** Validates and resolves one `RetainedSpillRef` into path, inode, size. */
@@ -475,30 +532,14 @@ async function _verifyOneRetainedSpill(
   const { spill, io } = options;
   const { spillPath, expectedIdentity, expectedSize } =
     _resolveSpillVerificationTarget(options);
-  const pathStats = await io.lstat(spillPath, { bigint: true });
-  assertPrivateRegularFileStats({
-    stats: pathStats,
+  await _verifyStreamedPrivateFile({
+    filePath: spillPath,
     label: "retained spill",
     expectedIdentity,
     expectedSize,
+    expectedSha256: spill.sha256,
+    io,
   });
-  const openFlags =
-    fsConstants.O_RDONLY |
-    fsConstants.O_NOFOLLOW |
-    (fsConstants.O_NONBLOCK ?? 0);
-  const spillHandle = await io.open(spillPath, openFlags);
-  try {
-    await _verifyOpenSpillHandle({
-      spillHandle,
-      spillPath,
-      expectedIdentity,
-      expectedSize,
-      expectedSha256: spill.sha256,
-      io,
-    });
-  } finally {
-    await spillHandle.close();
-  }
 }
 
 /** Deduplicates identical spill integrity refs while preserving conflicts. */
@@ -547,20 +588,23 @@ export function extractRetainedSpills(
   });
 }
 
+type VerifyRetainedSpillsOptions = {
+  runDirectory: string;
+  spills: readonly RetainedSpillRef[];
+  expectedSpillsIdentity?: Readonly<FileIdentity>;
+  io: EffectiveLedgerIo;
+};
+
 /**
  * Verifies every retained spill reference exists as an intact private `0600`
  * regular file inside a private `0700` `spills/` dir matching exact `(dev,
  * ino)`, byte length, and streaming SHA-256 digest, returning the verified
  * `spills/` directory identity when at least one spill is present.
  *
- * Shared directly by pass completion and ledger read-back validation.
+ * Shared directly by pass completion, ledger read-back, and acceptance checks.
  */
 export async function verifyRetainedSpills(
-  options: Readonly<{
-    runDirectory: string;
-    spills: readonly RetainedSpillRef[];
-    io: EffectiveLedgerIo;
-  }>,
+  options: Readonly<VerifyRetainedSpillsOptions>,
 ): Promise<FileIdentity | undefined> {
   const uniqueSpills = _deduplicateSpillRefs(options.spills);
   if (uniqueSpills.length === 0) {
@@ -570,6 +614,7 @@ export async function verifyRetainedSpills(
   const spillsIdentity = await assertPrivateRealDirectory({
     directoryPath: spillsDirectory,
     label: "spills directory",
+    expectedIdentity: options.expectedSpillsIdentity,
     io: options.io,
   });
   await uniqueSpills.reduce<Promise<void>>((previous, spill) => {
@@ -591,60 +636,15 @@ export async function verifyRetainedSpills(
   return spillsIdentity;
 }
 
-/** Verifies private spill files still match exact `(dev, ino)` and size. */
-async function _verifyPublishedSpillStats(
-  options: Readonly<{
-    runDirectory: string;
-    spills: readonly RetainedSpillRef[];
-    expectedSpillsIdentity: Readonly<FileIdentity> | undefined;
-    io: EffectiveLedgerIo;
-  }>,
-): Promise<void> {
-  const uniqueSpills = _deduplicateSpillRefs(options.spills);
-  if (uniqueSpills.length === 0) {
-    return;
-  }
-  const spillsDirectory = join(options.runDirectory, "spills");
-  const spillsIdentity = await assertPrivateRealDirectory({
-    directoryPath: spillsDirectory,
-    label: "spills directory",
-    expectedIdentity: options.expectedSpillsIdentity,
-    io: options.io,
-  });
-  await uniqueSpills.reduce<Promise<void>>((previous, spill) => {
-    return previous.then(async () => {
-      const { spillPath, expectedIdentity, expectedSize } =
-        _resolveSpillVerificationTarget({
-          runDirectory: options.runDirectory,
-          spillsDirectory,
-          spill,
-        });
-      const stats = await options.io.lstat(spillPath, { bigint: true });
-      assertPrivateRegularFileStats({
-        stats,
-        label: "retained spill",
-        expectedIdentity,
-        expectedSize,
-      });
-    });
-  }, Promise.resolve());
-  await assertPrivateRealDirectory({
-    directoryPath: spillsDirectory,
-    label: "spills directory",
-    expectedIdentity: spillsIdentity,
-    io: options.io,
-  });
-}
-
 /**
  * Confirms the private run directory chain, `manifest.json`, `ledger.jsonl`,
- * and every retained spill file still exist at acceptance with their exact
- * verified `(dev, ino)` identities, `0600` modes, single links, and sizes.
+ * and every retained spill file still match their exact verified `(dev, ino)`
+ * identities, `0600` modes, single links, sizes, and streamed SHA-256 digests.
  *
  * Called by `Ledger.verifyPublishedArtifacts()` right before owner acceptance.
  */
-export async function verifyPublishedArtifactStats(
-  options: Readonly<VerifyPublishedArtifactStatsOptions>,
+export async function verifyPublishedArtifacts(
+  options: Readonly<VerifyPublishedArtifactsOptions>,
 ): Promise<void> {
   const runDirectory = options.checkpoint.directory;
   await assertValidatedPrivateRunDirectory({
@@ -655,24 +655,24 @@ export async function verifyPublishedArtifactStats(
     io: options.io,
   });
   const manifestPath = join(runDirectory, MANIFEST_RELATIVE_PATH);
-  const [manifestStats, ledgerStats] = await Promise.all([
-    options.io.lstat(manifestPath, { bigint: true }),
-    options.io.lstat(options.ledgerPath, { bigint: true }),
-  ]);
-  assertPrivateRegularFileStats({
-    stats: manifestStats,
+  await _verifyStreamedPrivateFile({
+    filePath: manifestPath,
     label: "checkpoint manifest",
     expectedIdentity: options.checkpoint.tree.manifestIdentity,
     expectedSize: options.manifestByteLength,
+    expectedSha256: options.checkpoint.tree.manifestSha256,
+    io: options.io,
   });
-  assertPrivateRegularFileStats({
-    stats: ledgerStats,
+  await _verifyStreamedPrivateFile({
+    filePath: options.ledgerPath,
     label: "evidence ledger",
     expectedIdentity: options.ledgerIdentity,
     expectedSize: options.ledgerByteLength,
+    expectedSha256: options.ledgerSha256,
+    io: options.io,
   });
   const spills = extractRetainedSpills(options.results);
-  await _verifyPublishedSpillStats({
+  await verifyRetainedSpills({
     runDirectory,
     spills,
     expectedSpillsIdentity: options.expectedSpillsIdentity,
