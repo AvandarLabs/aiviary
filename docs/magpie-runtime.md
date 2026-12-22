@@ -2603,3 +2603,73 @@ searching for a latest run.
   eligible-file exclusions, hard caps, and point-in-time scan limits (unable
   to freeze external writers, detect every transient edit-and-revert, or
   certify ignored untracked files, dependencies, Git refs, or index state).
+
+### Private Planning Storage, Single Decision Gate, Retention, and M7 Revalidation
+
+`birds/magpie/src/planning/store.ts` (`allocatePlanRunId()`, `readPlan()`,
+`saveProgress()`, `publishDraft()`) and
+`birds/magpie/src/planning/decision.ts` (`revalidatePlan()`, `decidePlan()`)
+persist resumable planning state and one digest-bound decision privately under
+`<MAGPIE_HOME>/plans/<id>/` without creating checkpoints, modifying the
+workspace, or executing project checks.
+
+- **Private layout, strict bounds, and serialization:** Run identifiers are
+  allocated via `generateStorageHexId()` before the first workspace scan and
+  enforced as strict 32-character lowercase hex lookups (`^[0-9a-f]{32}$`),
+  rejecting traversal, prefixes, and non-32-hex IDs before touching disk.
+  `<MAGPIE_HOME>/plans/` and `<MAGPIE_HOME>/plans/<id>/` must remain owned
+  real canonical `0700` directories verified before and after I/O, and
+  `progress.json` (`16 MiB` cap), `draft.json` (`16 MiB` cap), and
+  `decision.json` (`16 KiB` cap) must remain owned `0600` single-link regular
+  files read through `O_NOFOLLOW` handles (`readBoundedPrivateFile()`). Strict
+  version-1 Zod schemas reject unknown fields, keeping raw RPC streams,
+  reasoning, and check output out of stored records.
+- **Exclusive locking, atomic publication, and blocking markers:** Mutating
+  operations acquire an exclusive per-run `.lock` (`O_CREAT | O_EXCL | O_NOFOLLOW`,
+  `0600`), refuse contention and stale locks without ever stealing a lock, and
+  reread on-disk state inside the lock to match `expected` directory
+  identities, file identities, and raw-byte SHA-256 digests. All writes go to
+  exclusive same-directory temporary files verified for full byte writes and
+  fsynced before atomic publication, followed by directory fsync and read-back
+  verification: only `progress.json` is atomically replaced via `rename`,
+  while `draft.json` and `decision.json` are published exclusively via `link`
+  plus `unlink` and are never overwritten. Pre-publish failures (short writes,
+  temp fsync failures, or cancellation before `link`) clean up temporary files
+  without altering prior state. Interrupted publications or uncertain
+  post-publish directory syncs retain `.publication-blocked`, causing all
+  subsequent reads and mutations for that run to fail closed with a new-run
+  remedy.
+- **Frozen draft pinning and single decision gate:** `saveProgress()` persists
+  inputs, tree binding, declarations, optional baseline pin, cited findings,
+  questions, and strictly advancing resolutions. Once all questions are
+  resolved, `publishDraft()` revalidates cwd, retained tree, live targets, and
+  optional baseline under lock, freezes those records with controller-bound
+  goal, `selectedApproach`, `assumptions`, `spec`, and `plan` into `draft.json`,
+  pins `draft.json`'s `(dev, ino)` identity and exact UTF-8 SHA-256 in
+  `progress.json`, and derives review data from verified read-back bytes.
+  Unreferenced drafts, altered bytes, and identical-byte replacement inodes
+  fail closed. `decidePlan()` requires a pending draft matching the supplied
+  full 64-hex digest, reopens and verifies the draft identity and bytes under
+  lock, checks `AbortSignal` cancellation, runs full revalidation immediately
+  before `link`, and publishes one version-1 `decision.json` recording `runId`,
+  `approved` or `declined`, `draftSha256`, workspace identity, `treeDigest`,
+  `decidedAt`, and `terminal` or `flag` source. Only an intact matching
+  approved decision plus intact referenced draft yields an `ApprovalReceipt`.
+- **Retention and manual cleanup:** Planning records under
+  `<MAGPIE_HOME>/plans/<id>/` contain workspace paths, cited excerpts, answers,
+  specs, plans, and receipts and are retained privately until manual cleanup.
+  Magpie never auto-prunes planning runs or unlocks stale locks; remove
+  finished, blocked, or abandoned runs manually by deleting
+  `<MAGPIE_HOME>/plans/<id>/` once no longer needed.
+- **Drift history and M7 revalidation contract:** Any workspace drift
+  (including edits to initially visible files later hidden by ignore rules),
+  crossed cwd, target ineligibility, or lost historical baseline invalidates
+  in-progress saves, draft publication, and pending decisions with a new-run
+  remedy (`--magpie-plan`). If the workspace drifts after a decision was
+  already published, `readPlan()` preserves the prior `approved` or `declined`
+  record as read-only history without overwriting it, while `revalidatePlan()`
+  rejects it so a drifted receipt grants no current authorization. M7 build
+  execution must never trust a stored receipt alone: before starting work, M7
+  must read and verify the approved plan and draft from disk, call
+  `revalidatePlan()` against the current workspace and pinned tree digest (plus
+  any pinned baseline and targets), and run its own fresh checks.

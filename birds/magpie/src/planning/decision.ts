@@ -1,0 +1,344 @@
+import type { WorkspaceScope } from "../guards/safety/safety.types.ts";
+import { PLANNING_RECORD_VERSION } from "./records.ts";
+import {
+  DECISION_FILENAME,
+  DECISION_KIND_SCHEMA,
+  DECISION_SOURCE_SCHEMA,
+  MAX_DECISION_BYTES,
+  PLAN_DECISION_RECORD_SCHEMA,
+  SHA256_HEX_SCHEMA,
+  assertMatchesExpectedPlan,
+  assertScopeMatchesPlanCwd,
+  buildDecisionWorkspaceFromTree,
+  collectDraftTargetFiles,
+  makeEffectivePlanStoreIo,
+  publishExclusivePlanFile,
+  readPlanWithIo,
+  resolvePlanTimestamp,
+  revalidateWorkspaceAndBaseline,
+  toFileIdentity,
+  withPlanRunLock,
+  type DecisionKind,
+  type DecisionSource,
+  type EffectivePlanStoreIo,
+  type HeldPlanLock,
+  type PlanDecisionRecord,
+  type PlanStoreIo,
+  type SavedPlan,
+} from "./store.ts";
+
+const _NEW_RUN_REMEDY = "Start a new planning run with --magpie-plan.";
+
+/** Options accepted by `revalidatePlan`. */
+export type RevalidatePlanOptions = {
+  scope: WorkspaceScope;
+  plan: Readonly<SavedPlan>;
+  io?: Readonly<PlanStoreIo>;
+  gitEnv?: Record<string, string>;
+};
+
+/** Options accepted by `decidePlan`. */
+export type DecidePlanOptions = {
+  scope: WorkspaceScope;
+  expected: Readonly<SavedPlan>;
+  decision: DecisionKind;
+  digest: string;
+  source: DecisionSource;
+  signal?: AbortSignal;
+  now?: () => string;
+  io?: Readonly<PlanStoreIo>;
+  gitEnv?: Record<string, string>;
+};
+
+type ValidatedDecideInputs = {
+  decision: DecisionKind;
+  digest: string;
+  source: DecisionSource;
+  decidedAt: string;
+};
+
+type DecideUnderLockOptions = {
+  scope: WorkspaceScope;
+  expected: Readonly<SavedPlan>;
+  validated: Readonly<ValidatedDecideInputs>;
+  signal: AbortSignal | undefined;
+  lock: HeldPlanLock;
+  io: EffectivePlanStoreIo;
+  gitEnv?: Record<string, string>;
+};
+
+/** Throws a clear cancellation error when `signal` has aborted. */
+function _assertNotAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw new Error("Planning decision cancelled before publication.", {
+      cause: signal.reason,
+    });
+  }
+}
+
+/** Verifies `expected` is a pending draft whose pinned hash matches `digest`. */
+function _assertExpectedPendingMatchesDigest(
+  options: Readonly<{ expected: Readonly<SavedPlan>; digest: string }>,
+): void {
+  const { expected, digest } = options;
+  if (expected.state === "questions") {
+    throw new Error(
+      "Cannot record a decision before a draft has been published.",
+    );
+  }
+  if (expected.state === "approved" || expected.state === "declined") {
+    throw new Error(
+      `Decision already recorded for planning run ${expected.runId}. ${_NEW_RUN_REMEDY}`,
+    );
+  }
+  if (
+    expected.draft === undefined ||
+    expected.files.draft === undefined ||
+    expected.progress.draftPin === undefined
+  ) {
+    throw new Error(
+      `Pending planning run ${expected.runId} is missing its pinned draft. ${_NEW_RUN_REMEDY}`,
+    );
+  }
+  if (
+    digest !== expected.files.draft.sha256 ||
+    digest !== expected.progress.draftPin.sha256
+  ) {
+    throw new Error(
+      `Supplied draft digest does not match reviewed draft for run ${expected.runId}. ${_NEW_RUN_REMEDY}`,
+    );
+  }
+}
+
+/** Validates decision inputs, cwd binding, and pending-draft expectations. */
+function _validateDecideInputs(
+  options: Readonly<DecidePlanOptions>,
+): ValidatedDecideInputs {
+  _assertNotAborted(options.signal);
+  const decision = DECISION_KIND_SCHEMA.parse(options.decision);
+  const source = DECISION_SOURCE_SCHEMA.parse(options.source);
+  const digestResult = SHA256_HEX_SCHEMA.safeParse(options.digest);
+  if (!digestResult.success) {
+    throw new Error(
+      `Invalid draft digest: expected a 64-character lowercase SHA-256 hex digest. ${_NEW_RUN_REMEDY}`,
+    );
+  }
+  _assertExpectedPendingMatchesDigest({
+    expected: options.expected,
+    digest: digestResult.data,
+  });
+  assertScopeMatchesPlanCwd({
+    scope: options.scope,
+    tree: options.expected.progress.tree,
+  });
+  return {
+    decision,
+    digest: digestResult.data,
+    source,
+    decidedAt: resolvePlanTimestamp(options.now),
+  };
+}
+
+/** Builds and encodes the strict version-1 `decision.json` payload. */
+function _encodeDecisionRecord(
+  options: Readonly<{
+    current: Readonly<SavedPlan>;
+    validated: Readonly<ValidatedDecideInputs>;
+  }>,
+): Buffer {
+  const { current, validated } = options;
+  const record: PlanDecisionRecord = PLAN_DECISION_RECORD_SCHEMA.parse({
+    version: PLANNING_RECORD_VERSION,
+    runId: current.runId,
+    decision: validated.decision,
+    draftSha256: validated.digest,
+    workspace: buildDecisionWorkspaceFromTree(current.progress.tree),
+    treeDigest: current.progress.tree.digest,
+    decidedAt: validated.decidedAt,
+    source: validated.source,
+  });
+  const payload = Buffer.from(`${JSON.stringify(record)}\n`, "utf8");
+  if (payload.byteLength > MAX_DECISION_BYTES) {
+    throw new Error("Planning decision record exceeds 16 KiB byte cap.");
+  }
+  return payload;
+}
+
+/** Rereads disk state under lock and confirms pending draft identity+digest. */
+async function _loadVerifiedPendingUnderLock(
+  options: Readonly<DecideUnderLockOptions>,
+): Promise<SavedPlan & { draft: NonNullable<SavedPlan["draft"]> }> {
+  const { scope, expected, validated, signal, lock, io } = options;
+  _assertNotAborted(signal);
+  const current = await readPlanWithIo({
+    scope,
+    id: expected.runId,
+    expectedPlansIdentity: lock.directories.plansDirectoryIdentity,
+    expectedRunIdentity: lock.directories.runDirectoryIdentity,
+    io,
+  });
+  assertMatchesExpectedPlan({ current, expected });
+  if (
+    current.state !== "pending" ||
+    current.draft === undefined ||
+    current.files.draft === undefined ||
+    current.files.decision !== undefined
+  ) {
+    throw new Error(
+      `Planning run ${current.runId} is no longer a pending draft. ${_NEW_RUN_REMEDY}`,
+    );
+  }
+  if (current.files.draft.sha256 !== validated.digest) {
+    throw new Error(
+      `Reopened draft digest no longer matches reviewed digest. ${_NEW_RUN_REMEDY}`,
+    );
+  }
+  return { ...current, draft: current.draft };
+}
+
+/** Publishes `decision.json` exclusively, rereads from disk, and verifies it. */
+async function _publishAndVerifyDecision(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    current: Readonly<SavedPlan>;
+    validated: Readonly<ValidatedDecideInputs>;
+    signal: AbortSignal | undefined;
+    lock: HeldPlanLock;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<SavedPlan> {
+  const { scope, current, validated, signal, lock, io } = options;
+  const published = await publishExclusivePlanFile({
+    scope,
+    runId: current.runId,
+    lock,
+    fileName: DECISION_FILENAME,
+    filePrefix: "decision",
+    payload: _encodeDecisionRecord({ current, validated }),
+    maxBytes: MAX_DECISION_BYTES,
+    io,
+    beforeLink: () => {
+      _assertNotAborted(signal);
+    },
+  });
+  const saved = await readPlanWithIo({
+    scope,
+    id: current.runId,
+    expectedPlansIdentity: lock.directories.plansDirectoryIdentity,
+    expectedRunIdentity: lock.directories.runDirectoryIdentity,
+    io,
+  });
+  if (
+    saved.state !== validated.decision ||
+    saved.files.decision?.sha256 !== published.sha256 ||
+    saved.files.decision?.identity.ino !==
+      published.identity.ino.toString(10) ||
+    saved.draftSha256 !== validated.digest
+  ) {
+    throw new Error("Read-back decision record failed verification.");
+  }
+  lock.clearAmbiguous();
+  return saved;
+}
+
+/** Rereads, revalidates, checks cancellation, and publishes one decision. */
+async function _decideUnderLock(
+  options: Readonly<DecideUnderLockOptions>,
+): Promise<SavedPlan> {
+  const current = await _loadVerifiedPendingUnderLock(options);
+  _assertNotAborted(options.signal);
+  await revalidateWorkspaceAndBaseline({
+    scope: options.scope,
+    runId: current.runId,
+    tree: current.progress.tree,
+    declarations: current.progress.declarations,
+    baseline: current.progress.baseline,
+    targetFiles: collectDraftTargetFiles(current.draft),
+    io: options.io,
+    gitEnv: options.gitEnv,
+  });
+  _assertNotAborted(options.signal);
+  return _publishAndVerifyDecision({
+    scope: options.scope,
+    current,
+    validated: options.validated,
+    signal: options.signal,
+    lock: options.lock,
+    io: options.io,
+  });
+}
+
+/**
+ * Revalidates a saved planning run's on-disk integrity, workspace cwd, live
+ * retained tree digest, draft file targets (when drafted), and optional pinned
+ * historical M5 baseline.
+ *
+ * Fails closed with a new-run remedy on any drift, tampering, or lost history.
+ */
+export async function revalidatePlan(
+  options: Readonly<RevalidatePlanOptions>,
+): Promise<void> {
+  const io = makeEffectivePlanStoreIo(options.io);
+  const current = await readPlanWithIo({
+    scope: options.scope,
+    id: options.plan.runId,
+    expectedPlansIdentity: toFileIdentity(
+      options.plan.directories.plansDirectoryIdentity,
+    ),
+    expectedRunIdentity: toFileIdentity(
+      options.plan.directories.runDirectoryIdentity,
+    ),
+    io,
+  });
+  assertMatchesExpectedPlan({ current, expected: options.plan });
+  await revalidateWorkspaceAndBaseline({
+    scope: options.scope,
+    runId: current.runId,
+    tree: current.progress.tree,
+    declarations: current.progress.declarations,
+    baseline: current.progress.baseline,
+    targetFiles:
+      current.draft === undefined
+        ? undefined
+        : collectDraftTargetFiles(current.draft),
+    io,
+    gitEnv: options.gitEnv,
+  });
+}
+
+/**
+ * Serializes a single digest-bound approval or decline decision under the
+ * per-run exclusive lock.
+ *
+ * Reopens the reviewed draft identity and bytes, checks cancellation, rescans
+ * the retained workspace, targets, and optional baseline immediately before
+ * exclusive `decision.json` publication, and returns the read-back `SavedPlan`.
+ */
+export async function decidePlan(
+  options: Readonly<DecidePlanOptions>,
+): Promise<SavedPlan> {
+  const validated = _validateDecideInputs(options);
+  const io = makeEffectivePlanStoreIo(options.io);
+  return withPlanRunLock({
+    scope: options.scope,
+    runId: options.expected.runId,
+    expectedPlansIdentity: toFileIdentity(
+      options.expected.directories.plansDirectoryIdentity,
+    ),
+    expectedRunIdentity: toFileIdentity(
+      options.expected.directories.runDirectoryIdentity,
+    ),
+    io,
+    operation: (lock) => {
+      return _decideUnderLock({
+        scope: options.scope,
+        expected: options.expected,
+        validated,
+        signal: options.signal,
+        lock,
+        io,
+        gitEnv: options.gitEnv,
+      });
+    },
+  });
+}
