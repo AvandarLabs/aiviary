@@ -2424,3 +2424,72 @@ reported an unverified outcome. Controlled CLI and ledger fixtures covered
 repair, failure and freshness, including changed declarations and same-size
 working-file edits. Earlier controller live results and the cold refusal above
 remain historical evidence at their stated revisions.
+
+## M6 Planning Records, Depth Boundaries, and Verification Linkage
+
+`birds/magpie/src/planning/records.ts` and
+`birds/magpie/src/planning/answers.ts` validate M6 planning stage responses,
+question resolutions, and criterion-to-task verification coverage without
+mutating caller inputs or trusting model-supplied approval or command fields.
+
+### Strict Framing and Depth Boundaries
+
+Both planning stages (`parseExploration` and `parseDraft`) require a single
+strict version-1 JSON object within `64 KiB` UTF-8 (`65,536` bytes),
+well-formed UTF-16 Unicode (rejecting raw and JSON-escaped unpaired
+surrogates), zero duplicate decoded JSON object keys, no leading or trailing
+prose, and no extra fields (such as `approved` or `command`). Nonblank prose
+fields are capped at `2 KiB` UTF-8 (`2,048` bytes), and question option labels
+are capped at `120` Unicode characters.
+
+| Depth      | Exploration findings                                                      | Question sequence (`Q1..Q3`)                                                       |
+| ---------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `standard` | 1 to 16 findings (`observation`, safe relative `path`, `line`, `excerpt`) | 0 to 3 `clarification` questions; `approach` comparisons are rejected.             |
+| `full`     | 1 to 16 findings (`observation`, safe relative `path`, `line`, `excerpt`) | `Q1` must be an `approach` comparison, followed by 0 to 2 `clarification` entries. |
+
+Each question carries sequential `Q1..Q3` IDs without gaps or duplicates,
+2 or 3 sequentially labeled options (`A`, `B`, optional `C`) with distinct
+labels and `consequences`, a valid `recommendedOptionId` matching one of its
+options, `recommendationReason`, and `changeCondition`.
+
+### Atomic Choice Resolution and Assumption Provenance
+
+`resolveAnswers()` accepts the validated question list, optional prior
+resolutions, and either a raw JSON flat answer map (`answers`) or
+`assumeDefaults: true` (rejecting mixed modes and empty/no-op updates):
+
+- **Atomic map validation:** Decodes and checks for duplicate JSON keys before
+  `JSON.parse` collapses them (including Unicode-escaped keys such as
+  `\u00511`), then validates every entry against pending questions and valid
+  option IDs (or `"dismiss"`) before applying any change.
+- **Stable IDs and explicit provenance:** Input questions and prior resolutions
+  are never mutated, and the returned `Resolution[]` is ordered by `Q1..Qn`.
+  Direct option picks record `source: "explicit"`. Only `"dismiss"`
+  (`source: "dismissed"`) or `assumeDefaults: true` (`source: "defaulted"`)
+  assumes the question's `recommendedOptionId` (for example, a recommended `B`
+  remains `optionId: "B"` on dismissal or default) while retaining the
+  question's `reason` and `changeCondition`.
+
+### Criterion, Task, and Verification Linkage
+
+`parseDraft()` validates `{ version: 1, spec, plan }` against the caller's
+declared `checkIds`:
+
+- **Spec and plan bounds:** `spec` requires a nonblank `goal`, 1 to 32 ordered
+  criteria (`C1..C32`) with unique statements, and 1 to 32 unique nonblank
+  `exclusions`. `plan` requires 1 to 32 ordered tasks (`T1..T32`), each with a
+  concrete `action`, a nonempty list of unique lexically safe workspace-relative
+  `files` (rejecting traversal, aliases, absolute or `file:` paths, Unicode
+  spaces, protected components, and `node_modules`), and nonempty `links`
+  (rejecting orphan tasks).
+- **Verification links:** Each task link pairs one known `criterionId` with
+  either one caller-declared `checkId` (rejecting undeclared IDs and copied
+  command strings) or a `manual` verification object (`steps` and `expected`).
+  Duplicate links within the same task are rejected, while many-to-many links
+  across tasks and criteria (or multiple distinct methods on one task) are
+  permitted. Every criterion in `spec.criteria` must be covered by at least one
+  task link.
+- **Coverage derivation:** `deriveCoverage()` derives ordered `CoverageRow[]`
+  entries from validated links in criterion order (`C1..Cn`), then task order
+  (`T1..Tn`), then link order within each task, keeping manual methods
+  explicitly unverified (`verified: false`).
