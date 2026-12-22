@@ -13,10 +13,10 @@ import {
   arePinnedFileRefsEqual,
   assertMatchesExpectedPlan,
   assertPlanFileAbsent,
-  assertPrivatePlanFileIdentityOnDisk,
+  assertPrivatePlanFileOnDisk,
   assertScopeMatchesPlanCwd,
-  buildDecisionWorkspaceFromTree,
   collectDraftTargetFiles,
+  createDecisionWorkspaceFromTree,
   makeEffectivePlanStoreIo,
   publishExclusivePlanFile,
   readPlanWithIo,
@@ -159,7 +159,7 @@ function _encodeDecisionRecord(
     runId: current.runId,
     decision: validated.decision,
     draftSha256: validated.digest,
-    workspace: buildDecisionWorkspaceFromTree(current.progress.tree),
+    workspace: createDecisionWorkspaceFromTree(current.progress.tree),
     treeDigest: current.progress.tree.digest,
     decidedAt: validated.decidedAt,
     source: validated.source,
@@ -220,13 +220,13 @@ async function _assertReviewedFilesBeforeLink(
       `Pending planning run ${options.current.runId} lacks a pinned draft. ${_NEW_RUN_REMEDY}`,
     );
   }
-  await assertPrivatePlanFileIdentityOnDisk({
+  await assertPrivatePlanFileOnDisk({
     filePath: join(options.runDirectory, PROGRESS_FILENAME),
     label: "planning progress",
     expectedIdentity: options.current.files.progress.identity,
     io: options.io,
   });
-  await assertPrivatePlanFileIdentityOnDisk({
+  await assertPrivatePlanFileOnDisk({
     filePath: join(options.runDirectory, DRAFT_FILENAME),
     label: "planning draft",
     expectedIdentity: draftFileRef.identity,
@@ -309,7 +309,6 @@ async function _publishAndVerifyDecision(
     io,
   });
   _assertDecisionReadBackMatches({ saved, current, validated, published });
-  lock.clearAmbiguous();
   return saved;
 }
 
@@ -340,6 +339,30 @@ async function _decideUnderLock(
   });
 }
 
+/** Reads an unlocked plan from disk and confirms it matches `expected`. */
+async function _readAndMatchUnlockedPlan(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    expected: Readonly<SavedPlan>;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<SavedPlan> {
+  const current = await readPlanWithIo({
+    scope: options.scope,
+    id: options.expected.runId,
+    expectedPlansIdentity: toFileIdentity(
+      options.expected.directories.plansDirectoryIdentity,
+    ),
+    expectedRunIdentity: toFileIdentity(
+      options.expected.directories.runDirectoryIdentity,
+    ),
+    allowLock: false,
+    io: options.io,
+  });
+  assertMatchesExpectedPlan({ current, expected: options.expected });
+  return current;
+}
+
 /**
  * Revalidates a saved planning run's on-disk integrity, workspace cwd, live
  * retained tree digest, draft file targets (when drafted), and optional pinned
@@ -351,19 +374,11 @@ export async function revalidatePlan(
   options: Readonly<RevalidatePlanOptions>,
 ): Promise<void> {
   const io = makeEffectivePlanStoreIo(options.io);
-  const current = await readPlanWithIo({
+  const current = await _readAndMatchUnlockedPlan({
     scope: options.scope,
-    id: options.plan.runId,
-    expectedPlansIdentity: toFileIdentity(
-      options.plan.directories.plansDirectoryIdentity,
-    ),
-    expectedRunIdentity: toFileIdentity(
-      options.plan.directories.runDirectoryIdentity,
-    ),
-    allowLock: false,
+    expected: options.plan,
     io,
   });
-  assertMatchesExpectedPlan({ current, expected: options.plan });
   await revalidateWorkspaceAndBaseline({
     scope: options.scope,
     runId: current.runId,
@@ -376,6 +391,11 @@ export async function revalidatePlan(
         : collectDraftTargetFiles(current.draft),
     io,
     gitEnv: options.gitEnv,
+  });
+  await _readAndMatchUnlockedPlan({
+    scope: options.scope,
+    expected: options.plan,
+    io,
   });
 }
 

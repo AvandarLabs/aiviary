@@ -69,7 +69,6 @@ import {
   QUESTION_SCHEMA,
   deriveCoverage,
   isWellFormedUtf16,
-  parseStrictJsonObject,
   type CoverageRow,
   type Draft,
   type Finding,
@@ -114,10 +113,15 @@ export const LOCK_FILENAME = ".lock";
 export const BLOCKING_MARKER_FILENAME = ".publication-blocked";
 
 const _SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const _JSON_TOKEN_PATTERN = /"(?:\\.|[^"\\])*"|[{}[\]:,]|[^\s{}[\]:,"]+/g;
 const _PRIVATE_DIR_MODE = 0o700;
 const _PRIVATE_FILE_MODE = 0o600;
 const _MAX_OMISSION_KEYS = 64;
 const _NEW_RUN_REMEDY = "Start a new planning run with --magpie-plan.";
+
+type JsonContainerState =
+  | { kind: "object"; expectKey: boolean; keys: Set<string> }
+  | { kind: "array" };
 
 const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
   fatal: true,
@@ -171,20 +175,17 @@ const _VALID_RELATIVE_PATH_SCHEMA = z.string().refine((value) => {
   }
 });
 
-/** Strict Zod schema for a 32-hex Magpie planning run identifier. */
-export const PLAN_RUN_ID_SCHEMA = z.string().regex(PLAN_RUN_ID_PATTERN);
+const _PLAN_RUN_ID_SCHEMA = z.string().regex(PLAN_RUN_ID_PATTERN);
 
 /** Strict Zod schema for a 64-hex lowercase SHA-256 digest. */
 export const SHA256_HEX_SCHEMA = z.string().regex(_SHA256_HEX_PATTERN);
 
-/** Strict Zod schema for a pinned private file identity and SHA-256 digest. */
-export const PINNED_FILE_REF_SCHEMA = z.strictObject({
+const _PINNED_FILE_REF_SCHEMA = z.strictObject({
   identity: DECIMAL_FILE_IDENTITY_SCHEMA,
   sha256: SHA256_HEX_SCHEMA,
 });
 
-/** Strict Zod schema for controller-bound planning inputs (`goal`, `depth`). */
-export const PLAN_INPUTS_SCHEMA = z.strictObject({
+const _PLAN_INPUTS_SCHEMA = z.strictObject({
   goal: _PROSE_SCHEMA,
   depth: PLANNING_DEPTH_SCHEMA,
 });
@@ -194,8 +195,7 @@ const _PLAN_CHECK_SCHEMA = z.strictObject({
   command: z.string(),
 });
 
-/** Strict Zod schema for pinned caller check declarations and digest. */
-export const PLAN_DECLARATIONS_SCHEMA = z.strictObject({
+const _PLAN_DECLARATIONS_SCHEMA = z.strictObject({
   checks: z.array(_PLAN_CHECK_SCHEMA).max(MAX_DECLARED_CHECKS),
   declarationDigest: SHA256_HEX_SCHEMA,
 });
@@ -208,7 +208,7 @@ const _PLAN_TREE_GIT_BINDING_SCHEMA: z.ZodType<PlanTreeGitBinding> =
     identities: z.array(DECIMAL_FILE_IDENTITY_SCHEMA).min(1).max(2),
   });
 
-const _OMISSIONS_SCHEMA = z
+const _OMISSIONS_RECORD_SCHEMA = z
   .record(
     z.string().min(1).max(64).refine(isWellFormedUtf16),
     _NONNEGATIVE_SAFE_INT,
@@ -217,6 +217,20 @@ const _OMISSIONS_SCHEMA = z
     return Object.keys(record).length <= _MAX_OMISSION_KEYS;
   });
 
+const _OMISSIONS_SCHEMA = z
+  .unknown()
+  .refine((value) => {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value) &&
+      !Object.hasOwn(value, "__proto__") &&
+      !Object.hasOwn(value, "constructor") &&
+      !Object.hasOwn(value, "prototype")
+    );
+  }, "Omissions must be a plain object without forbidden keys.")
+  .pipe(_OMISSIONS_RECORD_SCHEMA);
+
 const _ELIGIBLE_PATH_LISTING_SCHEMA = z.strictObject({
   paths: z.array(_VALID_RELATIVE_PATH_SCHEMA).max(MAX_CHECKPOINT_FILES),
   omittedCount: _NONNEGATIVE_SAFE_INT,
@@ -224,9 +238,8 @@ const _ELIGIBLE_PATH_LISTING_SCHEMA = z.strictObject({
   byteLength: _NONNEGATIVE_SAFE_INT.max(MAX_PLAN_PATH_LISTING_BYTES),
 });
 
-/** Strict Zod schema for a persisted workspace `TreeBinding`. */
-export const TREE_BINDING_SCHEMA = z.strictObject({
-  runId: PLAN_RUN_ID_SCHEMA,
+const _TREE_BINDING_SCHEMA = z.strictObject({
+  runId: _PLAN_RUN_ID_SCHEMA,
   cwd: _CLEAN_ABSOLUTE_PATH_SCHEMA,
   cwdIdentity: DECIMAL_FILE_IDENTITY_SCHEMA,
   sourceMode: z.enum(["git", "plain"]),
@@ -239,8 +252,7 @@ export const TREE_BINDING_SCHEMA = z.strictObject({
   pathListing: _ELIGIBLE_PATH_LISTING_SCHEMA,
 });
 
-/** Strict Zod schema for controller-bound approach choice in full depth. */
-export const SELECTED_APPROACH_SCHEMA = z.strictObject({
+const _SELECTED_APPROACH_SCHEMA = z.strictObject({
   questionId: z.literal("Q1"),
   optionId: OPTION_ID_SCHEMA,
   label: _OPTION_LABEL_SCHEMA,
@@ -248,8 +260,7 @@ export const SELECTED_APPROACH_SCHEMA = z.strictObject({
   source: RESOLUTION_SOURCE_SCHEMA,
 });
 
-/** Strict Zod schema for one frozen dismissed or defaulted assumption. */
-export const PLAN_ASSUMPTION_SCHEMA = z.strictObject({
+const _PLAN_ASSUMPTION_SCHEMA = z.strictObject({
   questionId: QUESTION_ID_SCHEMA,
   kind: z.enum(["approach", "clarification"]),
   prompt: _PROSE_SCHEMA,
@@ -261,50 +272,38 @@ export const PLAN_ASSUMPTION_SCHEMA = z.strictObject({
   changeCondition: _PROSE_SCHEMA,
 });
 
-/** Strict Zod schema for a version-1 `progress.json` record. */
-export const PLAN_PROGRESS_RECORD_SCHEMA = z.strictObject({
-  version: z.literal(PLANNING_RECORD_VERSION),
-  runId: PLAN_RUN_ID_SCHEMA,
-  createdAt: z.string().refine(isValidIsoTimestamp),
-  updatedAt: z.string().refine(isValidIsoTimestamp),
-  inputs: PLAN_INPUTS_SCHEMA,
-  tree: TREE_BINDING_SCHEMA,
-  declarations: PLAN_DECLARATIONS_SCHEMA,
+const _PROGRESS_SHARED_FIELDS = {
+  runId: _PLAN_RUN_ID_SCHEMA,
+  inputs: _PLAN_INPUTS_SCHEMA,
+  tree: _TREE_BINDING_SCHEMA,
+  declarations: _PLAN_DECLARATIONS_SCHEMA,
   baseline: BASELINE_SCHEMA.optional(),
   findings: z.array(FINDING_SCHEMA).min(1).max(MAX_FINDINGS),
   questions: z.array(QUESTION_SCHEMA).max(MAX_QUESTIONS),
   resolutions: z.array(RESOLUTION_SCHEMA).max(MAX_QUESTIONS),
-  draftPin: PINNED_FILE_REF_SCHEMA.optional(),
+};
+
+const _PLAN_PROGRESS_RECORD_SCHEMA = z.strictObject({
+  version: z.literal(PLANNING_RECORD_VERSION),
+  createdAt: z.string().refine(isValidIsoTimestamp),
+  updatedAt: z.string().refine(isValidIsoTimestamp),
+  ..._PROGRESS_SHARED_FIELDS,
+  draftPin: _PINNED_FILE_REF_SCHEMA.optional(),
 });
 
 const _PLAN_PROGRESS_INPUT_SCHEMA = z.strictObject({
   version: z.literal(PLANNING_RECORD_VERSION).optional(),
-  runId: PLAN_RUN_ID_SCHEMA,
   createdAt: z.string().refine(isValidIsoTimestamp).optional(),
   updatedAt: z.string().refine(isValidIsoTimestamp).optional(),
-  inputs: PLAN_INPUTS_SCHEMA,
-  tree: TREE_BINDING_SCHEMA,
-  declarations: PLAN_DECLARATIONS_SCHEMA,
-  baseline: BASELINE_SCHEMA.optional(),
-  findings: z.array(FINDING_SCHEMA).min(1).max(MAX_FINDINGS),
-  questions: z.array(QUESTION_SCHEMA).max(MAX_QUESTIONS),
-  resolutions: z.array(RESOLUTION_SCHEMA).max(MAX_QUESTIONS),
+  ..._PROGRESS_SHARED_FIELDS,
 });
 
-/** Strict Zod schema for a version-1 immutable `draft.json` record. */
-export const FROZEN_DRAFT_RECORD_SCHEMA = z.strictObject({
+const _FROZEN_DRAFT_RECORD_SCHEMA = z.strictObject({
   version: z.literal(PLANNING_RECORD_VERSION),
-  runId: PLAN_RUN_ID_SCHEMA,
   publishedAt: z.string().refine(isValidIsoTimestamp),
-  inputs: PLAN_INPUTS_SCHEMA,
-  tree: TREE_BINDING_SCHEMA,
-  declarations: PLAN_DECLARATIONS_SCHEMA,
-  baseline: BASELINE_SCHEMA.optional(),
-  findings: z.array(FINDING_SCHEMA).min(1).max(MAX_FINDINGS),
-  questions: z.array(QUESTION_SCHEMA).max(MAX_QUESTIONS),
-  resolutions: z.array(RESOLUTION_SCHEMA).max(MAX_QUESTIONS),
-  selectedApproach: SELECTED_APPROACH_SCHEMA.optional(),
-  assumptions: z.array(PLAN_ASSUMPTION_SCHEMA).max(MAX_QUESTIONS),
+  ..._PROGRESS_SHARED_FIELDS,
+  selectedApproach: _SELECTED_APPROACH_SCHEMA.optional(),
+  assumptions: z.array(_PLAN_ASSUMPTION_SCHEMA).max(MAX_QUESTIONS),
   spec: DRAFT_SCHEMA.shape.spec,
   plan: DRAFT_SCHEMA.shape.plan,
 });
@@ -312,11 +311,10 @@ export const FROZEN_DRAFT_RECORD_SCHEMA = z.strictObject({
 /** Strict Zod schema for the two terminal planning decisions. */
 export const DECISION_KIND_SCHEMA = z.enum(["approved", "declined"]);
 
-/** Strict Zod schema for how a decision was submitted (`terminal` or `flag`). */
+/** Strict Zod schema for decision channel (`terminal` or `flag`). */
 export const DECISION_SOURCE_SCHEMA = z.enum(["terminal", "flag"]);
 
-/** Strict Zod schema for the workspace identity recorded in `decision.json`. */
-export const DECISION_WORKSPACE_SCHEMA = z.strictObject({
+const _DECISION_WORKSPACE_SCHEMA = z.strictObject({
   cwd: _CLEAN_ABSOLUTE_PATH_SCHEMA,
   cwdIdentity: DECIMAL_FILE_IDENTITY_SCHEMA,
   sourceMode: z.enum(["git", "plain"]),
@@ -326,10 +324,10 @@ export const DECISION_WORKSPACE_SCHEMA = z.strictObject({
 /** Strict Zod schema for a version-1 exclusive `decision.json` record. */
 export const PLAN_DECISION_RECORD_SCHEMA = z.strictObject({
   version: z.literal(PLANNING_RECORD_VERSION),
-  runId: PLAN_RUN_ID_SCHEMA,
+  runId: _PLAN_RUN_ID_SCHEMA,
   decision: DECISION_KIND_SCHEMA,
   draftSha256: SHA256_HEX_SCHEMA,
-  workspace: DECISION_WORKSPACE_SCHEMA,
+  workspace: _DECISION_WORKSPACE_SCHEMA,
   treeDigest: SHA256_HEX_SCHEMA,
   decidedAt: z.string().refine(isValidIsoTimestamp),
   source: DECISION_SOURCE_SCHEMA,
@@ -339,25 +337,25 @@ export const PLAN_DECISION_RECORD_SCHEMA = z.strictObject({
 export type PlanState = "questions" | "pending" | "approved" | "declined";
 
 /** Pinned `(dev, ino)` identity and SHA-256 hash of one private plan file. */
-export type PinnedFileRef = z.infer<typeof PINNED_FILE_REF_SCHEMA>;
+export type PinnedFileRef = z.infer<typeof _PINNED_FILE_REF_SCHEMA>;
 
 /** Controller-bound goal and planning depth for a run. */
-export type PlanInputs = z.infer<typeof PLAN_INPUTS_SCHEMA>;
+export type PlanInputs = z.infer<typeof _PLAN_INPUTS_SCHEMA>;
 
-/** Pinned caller check declarations and canonical SHA-256 declaration digest. */
+/** Pinned caller check declarations and SHA-256 declaration digest. */
 export type PlanDeclarations = {
   checks: Check[];
   declarationDigest: string;
 };
 
 /** Controller-derived approach selection bound into a full-depth draft. */
-export type SelectedApproach = z.infer<typeof SELECTED_APPROACH_SCHEMA>;
+export type SelectedApproach = z.infer<typeof _SELECTED_APPROACH_SCHEMA>;
 
 /** Controller-derived assumption provenance frozen into a draft. */
-export type PlanAssumption = z.infer<typeof PLAN_ASSUMPTION_SCHEMA>;
+export type PlanAssumption = z.infer<typeof _PLAN_ASSUMPTION_SCHEMA>;
 
 /** Validated version-1 `progress.json` record stored on disk. */
-export type PlanProgressRecord = z.infer<typeof PLAN_PROGRESS_RECORD_SCHEMA>;
+export type PlanProgressRecord = z.infer<typeof _PLAN_PROGRESS_RECORD_SCHEMA>;
 
 /** Persisted `TreeBinding` allowing omitted or `undefined` `git` metadata. */
 export type StoredTreeBinding = Omit<TreeBinding, "git"> & {
@@ -380,7 +378,7 @@ export type PlanProgressInput = {
 };
 
 /** Validated version-1 frozen `draft.json` record stored on disk. */
-export type FrozenDraftRecord = z.infer<typeof FROZEN_DRAFT_RECORD_SCHEMA>;
+export type FrozenDraftRecord = z.infer<typeof _FROZEN_DRAFT_RECORD_SCHEMA>;
 
 /** Terminal planning decision kind (`approved` or `declined`). */
 export type DecisionKind = z.infer<typeof DECISION_KIND_SCHEMA>;
@@ -389,7 +387,7 @@ export type DecisionKind = z.infer<typeof DECISION_KIND_SCHEMA>;
 export type DecisionSource = z.infer<typeof DECISION_SOURCE_SCHEMA>;
 
 /** Workspace scope identity pinned into a `decision.json` record. */
-export type DecisionWorkspace = z.infer<typeof DECISION_WORKSPACE_SCHEMA>;
+export type DecisionWorkspace = z.infer<typeof _DECISION_WORKSPACE_SCHEMA>;
 
 /** Validated version-1 `decision.json` record stored on disk. */
 export type PlanDecisionRecord = z.infer<typeof PLAN_DECISION_RECORD_SCHEMA>;
@@ -446,8 +444,7 @@ export type EffectivePlanStoreIo = {
   rmdir: typeof rmdir;
 };
 
-/** Verified private `<birdHome>/plans/<runId>` directory chain. */
-export type VerifiedPlanDirectories = {
+type VerifiedPlanDirectories = {
   birdHome: string;
   plansDirectory: string;
   plansDirectoryIdentity: FileIdentity;
@@ -461,7 +458,6 @@ export type HeldPlanLock = {
   lockPath: string;
   lockIdentity: FileIdentity;
   markAmbiguous: (stage: string) => void;
-  clearAmbiguous: () => void;
 };
 
 /** Options accepted by `readPlan`. */
@@ -491,8 +487,7 @@ export type PublishDraftOptions = {
   gitEnv?: Record<string, string>;
 };
 
-/** Options accepted by `assertPlanDirectoryChain`. */
-export type PlanDirectoryChainOptions = {
+type PlanDirectoryChainOptions = {
   scope: WorkspaceScope;
   runId: string;
   expectedPlansIdentity?: Readonly<FileIdentity>;
@@ -500,8 +495,7 @@ export type PlanDirectoryChainOptions = {
   io: EffectivePlanStoreIo;
 };
 
-/** Options accepted by `withPlanRunLock`. */
-export type WithPlanRunLockOptions<TResult> = {
+type WithPlanRunLockOptions<TResult> = {
   scope: WorkspaceScope;
   runId: string;
   expectedPlansIdentity?: Readonly<FileIdentity>;
@@ -510,8 +504,7 @@ export type WithPlanRunLockOptions<TResult> = {
   operation: (lock: HeldPlanLock) => Promise<TResult>;
 };
 
-/** Options accepted by `publishExclusivePlanFile`. */
-export type PublishExclusivePlanFileOptions = {
+type PublishExclusivePlanFileOptions = {
   scope: WorkspaceScope;
   runId: string;
   lock: HeldPlanLock;
@@ -523,8 +516,7 @@ export type PublishExclusivePlanFileOptions = {
   beforeLink?: () => Promise<void> | void;
 };
 
-/** Options accepted by `readPlanWithIo`. */
-export type ReadPlanWithIoOptions = {
+type ReadPlanWithIoOptions = {
   scope: WorkspaceScope;
   id: string;
   expectedPlansIdentity?: Readonly<FileIdentity>;
@@ -533,8 +525,7 @@ export type ReadPlanWithIoOptions = {
   io: EffectivePlanStoreIo;
 };
 
-/** Options accepted by `revalidateWorkspaceAndBaseline`. */
-export type RevalidateWorkspaceOptions = {
+type RevalidateWorkspaceOptions = {
   scope: WorkspaceScope;
   runId: string;
   tree: Readonly<StoredTreeBinding>;
@@ -622,11 +613,11 @@ type LockedOperationErrorOptions = {
 
 /** Allocates a fresh 32-hex planning run ID before the first tree scan. */
 export function allocatePlanRunId(): string {
-  return assertValidPlanRunId(generateStorageHexId());
+  return _assertValidPlanRunId(generateStorageHexId());
 }
 
 /** Validates that `id` is strictly 32 lowercase hex characters. */
-export function assertValidPlanRunId(id: string): string {
+function _assertValidPlanRunId(id: string): string {
   if (!PLAN_RUN_ID_PATTERN.test(id)) {
     throw new Error("Invalid planning run identifier: expected 32 hex chars.");
   }
@@ -651,7 +642,7 @@ export function makeEffectivePlanStoreIo(
 }
 
 /** Encodes a `FileIdentity` into JSON-safe decimal string fields. */
-export function toDecimalFileIdentity(
+function _toDecimalFileIdentity(
   identity: Readonly<FileIdentity>,
 ): DecimalFileIdentity {
   return {
@@ -679,8 +670,8 @@ export function resolvePlanTimestamp(now?: () => string): string {
   return timestamp;
 }
 
-/** Converts pinned `PlanDeclarations` into an M5 `Selection` after validation. */
-export function declarationsToSelection(
+/** Converts pinned `PlanDeclarations` into an M5 `Selection`. */
+function _declarationsToSelection(
   declarations: Readonly<PlanDeclarations>,
 ): Selection {
   const expectedDigest = makeDeclarationDigestFromChecks(declarations.checks);
@@ -719,7 +710,7 @@ function _assertSortedUniquePaths(
 
 /** Verifies `TreeBinding` invariants including scope mode and path listing. */
 function _assertValidTreeBinding(
-  tree: Readonly<z.infer<typeof TREE_BINDING_SCHEMA>>,
+  tree: Readonly<z.infer<typeof _TREE_BINDING_SCHEMA>>,
 ): void {
   if (
     (tree.sourceMode === "git" && tree.git === undefined) ||
@@ -860,7 +851,7 @@ function _assertProgressSemantics(
     throw new Error("Planning progress runId does not match run directory.");
   }
   _assertValidTreeBinding(progress.tree);
-  declarationsToSelection(progress.declarations);
+  _declarationsToSelection(progress.declarations);
   if (
     progress.declarations.declarationDigest !== progress.tree.declarationDigest
   ) {
@@ -981,31 +972,33 @@ function _validateDraftAgainstChecks(
   return validated;
 }
 
+type SharedFrozenSnapshotSource = {
+  runId: string;
+  inputs: PlanInputs;
+  tree: StoredTreeBinding;
+  declarations: PlanDeclarations;
+  baseline?: Baseline;
+  findings: Finding[];
+  questions: Question[];
+  resolutions: Resolution[];
+  selectedApproach?: SelectedApproach;
+  assumptions: PlanAssumption[];
+};
+
 /** Builds a canonical comparison snapshot of progress/draft shared fields. */
 function _buildSharedFrozenSnapshot(
-  source: Readonly<{
-    runId: string;
-    inputs: PlanInputs;
-    tree: StoredTreeBinding;
-    declarations: PlanDeclarations;
-    baseline?: Baseline;
-    findings: Finding[];
-    questions: Question[];
-    resolutions: Resolution[];
-    selectedApproach?: SelectedApproach;
-    assumptions: PlanAssumption[];
-  }>,
+  source: Readonly<SharedFrozenSnapshotSource>,
 ): string {
   return JSON.stringify({
     runId: source.runId,
     inputs: source.inputs,
     tree: source.tree,
     declarations: source.declarations,
-    baseline: source.baseline ?? null,
+    baseline: source.baseline,
     findings: source.findings,
     questions: source.questions,
     resolutions: source.resolutions,
-    selectedApproach: source.selectedApproach ?? null,
+    selectedApproach: source.selectedApproach,
     assumptions: source.assumptions,
   });
 }
@@ -1039,8 +1032,8 @@ function _assertFrozenDraftMatchesProgress(
   }
 }
 
-/** Builds expected `DecisionWorkspace` from a `StoredTreeBinding`. */
-export function buildDecisionWorkspaceFromTree(
+/** Creates expected `DecisionWorkspace` from a `StoredTreeBinding`. */
+export function createDecisionWorkspaceFromTree(
   tree: Readonly<StoredTreeBinding>,
 ): DecisionWorkspace {
   return {
@@ -1084,7 +1077,7 @@ function _assertDecisionMatchesPlan(
       "Decision record treeDigest does not match pinned workspace tree.",
     );
   }
-  const expectedWorkspace = buildDecisionWorkspaceFromTree(progress.tree);
+  const expectedWorkspace = createDecisionWorkspaceFromTree(progress.tree);
   if (
     JSON.stringify(decision.workspace) !== JSON.stringify(expectedWorkspace)
   ) {
@@ -1133,10 +1126,10 @@ async function _assertOwnedBirdHome(
 }
 
 /** Validates `<birdHome>/plans/<runId>` as private `0700` real directories. */
-export async function assertPlanDirectoryChain(
+async function _assertPlanDirectoryChain(
   options: Readonly<PlanDirectoryChainOptions>,
 ): Promise<VerifiedPlanDirectories> {
-  const runId = assertValidPlanRunId(options.runId);
+  const runId = _assertValidPlanRunId(options.runId);
   const birdHome = await _assertOwnedBirdHome({
     scope: options.scope,
     io: options.io,
@@ -1264,7 +1257,7 @@ async function _writeBlockingMarkerFile(
     payload: Buffer;
     io: EffectivePlanStoreIo;
   }>,
-): Promise<void> {
+): Promise<boolean> {
   const flags =
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW;
   let handle: FileHandle | undefined;
@@ -1278,49 +1271,17 @@ async function _writeBlockingMarkerFile(
       stats: await handle.stat({ bigint: true }),
       label: "planning blocking marker",
     });
-    await handle.write(options.payload, 0, options.payload.byteLength);
-    await handle.sync().catch(() => {
-      return undefined;
-    });
+    await _writeAllTempBytes({ fileHandle: handle, payload: options.payload });
+    await handle.sync();
+    return true;
   } catch {
-    // Caller checks verified directory chain and marker stats below.
+    return false;
   } finally {
     if (handle !== undefined) {
       await handle.close().catch(() => {
         return undefined;
       });
     }
-  }
-}
-
-/** Confirms parent dir chain and `.publication-blocked` file stats are intact. */
-async function _isBlockingMarkerVerifiedOnDisk(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    directories: VerifiedPlanDirectories;
-    runId: string;
-    markerPath: string;
-    io: EffectivePlanStoreIo;
-  }>,
-): Promise<boolean> {
-  try {
-    await assertPlanDirectoryChain({
-      scope: options.scope,
-      runId: options.runId,
-      expectedPlansIdentity: options.directories.plansDirectoryIdentity,
-      expectedRunIdentity: options.directories.runDirectoryIdentity,
-      io: options.io,
-    });
-    const markerStats = await options.io.lstat(options.markerPath, {
-      bigint: true,
-    });
-    assertPrivateRegularFileStats({
-      stats: markerStats,
-      label: "planning blocking marker",
-    });
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -1349,7 +1310,7 @@ async function _isPlanDirectoryChainIntact(
   }>,
 ): Promise<boolean> {
   try {
-    await assertPlanDirectoryChain({
+    await _assertPlanDirectoryChain({
       scope: options.scope,
       runId: options.runId,
       expectedPlansIdentity: options.directories.plansDirectoryIdentity,
@@ -1362,7 +1323,44 @@ async function _isPlanDirectoryChainIntact(
   }
 }
 
-/** Verifies the parent directory chain and records `.publication-blocked`. */
+/** Syncs `runDirectory` and confirms `.publication-blocked` is intact. */
+async function _syncAndVerifyBlockingMarker(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    directories: VerifiedPlanDirectories;
+    runId: string;
+    markerPath: string;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<boolean> {
+  try {
+    await _syncPrivateDirectory({
+      directoryPath: options.directories.runDirectory,
+      expectedIdentity: options.directories.runDirectoryIdentity,
+      label: "plan run directory",
+      io: options.io,
+    });
+  } catch {
+    return false;
+  }
+  if (!(await _isPlanDirectoryChainIntact(options))) {
+    return false;
+  }
+  try {
+    const markerStats = await options.io.lstat(options.markerPath, {
+      bigint: true,
+    });
+    assertPrivateRegularFileStats({
+      stats: markerStats,
+      label: "planning blocking marker",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Verifies parent dir chain, writes, and fsyncs `.publication-blocked`. */
 async function _recordBlockingMarker(
   options: Readonly<{
     scope: WorkspaceScope;
@@ -1379,7 +1377,7 @@ async function _recordBlockingMarker(
     options.directories.runDirectory,
     BLOCKING_MARKER_FILENAME,
   );
-  await _writeBlockingMarkerFile({
+  const wroteAndSynced = await _writeBlockingMarkerFile({
     markerPath,
     payload: _buildBlockingMarkerPayload({
       runId: options.runId,
@@ -1387,21 +1385,10 @@ async function _recordBlockingMarker(
     }),
     io: options.io,
   });
-  await _syncPrivateDirectory({
-    directoryPath: options.directories.runDirectory,
-    expectedIdentity: options.directories.runDirectoryIdentity,
-    label: "plan run directory",
-    io: options.io,
-  }).catch(() => {
-    return undefined;
-  });
-  return _isBlockingMarkerVerifiedOnDisk({
-    scope: options.scope,
-    directories: options.directories,
-    runId: options.runId,
-    markerPath,
-    io: options.io,
-  });
+  if (!wroteAndSynced) {
+    return false;
+  }
+  return _syncAndVerifyBlockingMarker({ ...options, markerPath });
 }
 
 /** Verifies `.lock` and the parent directory chain match held identities. */
@@ -1413,7 +1400,7 @@ async function _assertHeldLockIntact(
     io: EffectivePlanStoreIo;
   }>,
 ): Promise<void> {
-  await assertPlanDirectoryChain({
+  await _assertPlanDirectoryChain({
     scope: options.scope,
     runId: options.runId,
     expectedPlansIdentity: options.lock.directories.plansDirectoryIdentity,
@@ -1590,9 +1577,6 @@ function _createHeldPlanLock(
       options.ambiguous.isAmbiguous = true;
       options.ambiguous.stage = stage;
     },
-    clearAmbiguous: () => {
-      options.ambiguous.isAmbiguous = false;
-    },
   };
 }
 
@@ -1635,7 +1619,7 @@ async function _executeUnderHeldLock<TResult>(
 export async function withPlanRunLock<TResult>(
   options: Readonly<WithPlanRunLockOptions<TResult>>,
 ): Promise<TResult> {
-  const directories = await assertPlanDirectoryChain({
+  const directories = await _assertPlanDirectoryChain({
     scope: options.scope,
     runId: options.runId,
     expectedPlansIdentity: options.expectedPlansIdentity,
@@ -1982,13 +1966,56 @@ export async function publishExclusivePlanFile(
   });
 }
 
-/** Decodes strict UTF-8 JSON bytes into a plain object. */
+/** Rejects duplicate or forbidden (`__proto__`) keys in validated JSON text. */
+function _assertSafeJsonObjectKeys(text: string): void {
+  const stack: JsonContainerState[] = [];
+  Array.from(text.matchAll(_JSON_TOKEN_PATTERN)).forEach((match) => {
+    const token = match[0];
+    if (token === "{") {
+      stack.push({ kind: "object", expectKey: true, keys: new Set() });
+      return;
+    }
+    if (token === "[") {
+      stack.push({ kind: "array" });
+      return;
+    }
+    if (token === "}" || token === "]") {
+      stack.pop();
+      return;
+    }
+    const current = stack[stack.length - 1];
+    if (current === undefined || current.kind !== "object") {
+      return;
+    }
+    if (token === ",") {
+      current.expectKey = true;
+      return;
+    }
+    if (token === ":") {
+      current.expectKey = false;
+      return;
+    }
+    if (current.expectKey && token.startsWith('"')) {
+      const decodedKey: unknown = JSON.parse(token);
+      if (
+        typeof decodedKey !== "string" ||
+        !isWellFormedUtf16(decodedKey) ||
+        decodedKey === "__proto__" ||
+        current.keys.has(decodedKey)
+      ) {
+        throw new Error(
+          "JSON object contains a duplicate, invalid, or forbidden key.",
+        );
+      }
+      current.keys.add(decodedKey);
+      current.expectKey = false;
+    }
+  });
+}
+
+/** Decodes strict UTF-8 JSON bytes into a plain object without duplicate keys. */
 function _decodeStrictJsonObject(
-  options: Readonly<{
-    rawBytes: Buffer;
-    label: string;
-    checkDuplicateKeys: boolean;
-  }>,
+  options: Readonly<{ rawBytes: Buffer; label: string }>,
 ): Record<string, unknown> {
   const text = (() => {
     try {
@@ -2002,9 +2029,6 @@ function _decodeStrictJsonObject(
   if (!isWellFormedUtf16(text)) {
     throw new Error(`Invalid ${options.label}: unpaired UTF-16 surrogate.`);
   }
-  if (options.checkDuplicateKeys) {
-    return parseStrictJsonObject({ text, label: options.label });
-  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -2016,11 +2040,12 @@ function _decodeStrictJsonObject(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error(`Invalid ${options.label}: expected a JSON object.`);
   }
+  _assertSafeJsonObjectKeys(text);
   return parsed as Record<string, unknown>;
 }
 
 /** Asserts that `filePath` does not exist on disk without following links. */
-async function _assertFileAbsent(
+export async function assertPlanFileAbsent(
   options: Readonly<{
     filePath: string;
     label: string;
@@ -2088,9 +2113,8 @@ function _decodeAndVerifyDraftBytes(
   const rawObject = _decodeStrictJsonObject({
     rawBytes: options.rawBytes,
     label: "planning draft",
-    checkDuplicateKeys: false,
   });
-  const draft = FROZEN_DRAFT_RECORD_SCHEMA.parse(rawObject);
+  const draft = _FROZEN_DRAFT_RECORD_SCHEMA.parse(rawObject);
   _assertFrozenDraftMatchesProgress({ progress: options.progress, draft });
   const coverage = deriveCoverage({
     version: PLANNING_RECORD_VERSION,
@@ -2100,7 +2124,7 @@ function _decodeAndVerifyDraftBytes(
   return {
     draft,
     fileRef: {
-      identity: toDecimalFileIdentity(options.identity),
+      identity: _toDecimalFileIdentity(options.identity),
       sha256: options.sha256,
     },
     byteLength: BigInt(options.rawBytes.byteLength),
@@ -2118,7 +2142,7 @@ async function _readAndVerifyDraft(
 ): Promise<VerifiedDraftRead | undefined> {
   const draftPath = join(options.runDirectory, DRAFT_FILENAME);
   if (options.progress.draftPin === undefined) {
-    await _assertFileAbsent({
+    await assertPlanFileAbsent({
       filePath: draftPath,
       label: "draft.json",
       io: options.io,
@@ -2156,7 +2180,7 @@ async function _readAndVerifyDecision(
 ): Promise<VerifiedDecisionRead | undefined> {
   const decisionPath = join(options.runDirectory, DECISION_FILENAME);
   if (options.draftPin === undefined) {
-    await _assertFileAbsent({
+    await assertPlanFileAbsent({
       filePath: decisionPath,
       label: "decision.json",
       io: options.io,
@@ -2175,7 +2199,6 @@ async function _readAndVerifyDecision(
   const rawObject = _decodeStrictJsonObject({
     rawBytes,
     label: "planning decision",
-    checkDuplicateKeys: true,
   });
   const decision = PLAN_DECISION_RECORD_SCHEMA.parse(rawObject);
   _assertDecisionMatchesPlan({
@@ -2185,20 +2208,21 @@ async function _readAndVerifyDecision(
   });
   return {
     decision,
-    fileRef: { identity: toDecimalFileIdentity(identity), sha256 },
+    fileRef: { identity: _toDecimalFileIdentity(identity), sha256 },
     byteLength: BigInt(rawBytes.byteLength),
   };
 }
 
 /**
- * Verifies one private plan file's path stats still match `expectedIdentity`
- * (`0600`, regular file, single link, owned).
+ * Verifies one private plan file's path stats match `expectedIdentity`
+ * (and optional `expectedSize`) as a `0600` single-link regular file.
  */
-export async function assertPrivatePlanFileIdentityOnDisk(
+export async function assertPrivatePlanFileOnDisk(
   options: Readonly<{
     filePath: string;
     label: string;
     expectedIdentity: Readonly<DecimalFileIdentity>;
+    expectedSize?: bigint;
     io: EffectivePlanStoreIo;
   }>,
 ): Promise<void> {
@@ -2207,36 +2231,7 @@ export async function assertPrivatePlanFileIdentityOnDisk(
     stats,
     label: options.label,
     expectedIdentity: toFileIdentity(options.expectedIdentity),
-  });
-}
-
-/** Asserts that `filePath` is absent on disk without following links. */
-export async function assertPlanFileAbsent(
-  options: Readonly<{
-    filePath: string;
-    label: string;
-    io: EffectivePlanStoreIo;
-  }>,
-): Promise<void> {
-  await _assertFileAbsent(options);
-}
-
-/** Verifies one private plan file's path stats match pinned identity/size. */
-async function _assertPrivatePathStillMatches(
-  options: Readonly<{
-    filePath: string;
-    label: string;
-    fileRef: PinnedFileRef;
-    byteLength: bigint;
-    io: EffectivePlanStoreIo;
-  }>,
-): Promise<void> {
-  const stats = await options.io.lstat(options.filePath, { bigint: true });
-  assertPrivateRegularFileStats({
-    stats,
-    label: options.label,
-    expectedIdentity: toFileIdentity(options.fileRef.identity),
-    expectedSize: options.byteLength,
+    expectedSize: options.expectedSize,
   });
 }
 
@@ -2251,7 +2246,7 @@ async function _assertRunDirectoryClean(
     io: EffectivePlanStoreIo;
   }>,
 ): Promise<VerifiedPlanDirectories> {
-  const directories = await assertPlanDirectoryChain({
+  const directories = await _assertPlanDirectoryChain({
     scope: options.scope,
     runId: options.runId,
     expectedPlansIdentity: options.expectedPlansIdentity,
@@ -2284,28 +2279,28 @@ async function _assertPostReadIntegrity(
     allowLock: options.allowLock,
     io: options.io,
   });
-  await _assertPrivatePathStillMatches({
+  await assertPrivatePlanFileOnDisk({
     filePath: join(options.directories.runDirectory, PROGRESS_FILENAME),
     label: "planning progress",
-    fileRef: options.progressRef,
-    byteLength: options.progressBytes,
+    expectedIdentity: options.progressRef.identity,
+    expectedSize: options.progressBytes,
     io: options.io,
   });
   if (options.draftResult !== undefined) {
-    await _assertPrivatePathStillMatches({
+    await assertPrivatePlanFileOnDisk({
       filePath: join(options.directories.runDirectory, DRAFT_FILENAME),
       label: "planning draft",
-      fileRef: options.draftResult.fileRef,
-      byteLength: options.draftResult.byteLength,
+      expectedIdentity: options.draftResult.fileRef.identity,
+      expectedSize: options.draftResult.byteLength,
       io: options.io,
     });
   }
   if (options.decisionResult !== undefined) {
-    await _assertPrivatePathStillMatches({
+    await assertPrivatePlanFileOnDisk({
       filePath: join(options.directories.runDirectory, DECISION_FILENAME),
       label: "planning decision",
-      fileRef: options.decisionResult.fileRef,
-      byteLength: options.decisionResult.byteLength,
+      expectedIdentity: options.decisionResult.fileRef.identity,
+      expectedSize: options.decisionResult.byteLength,
       io: options.io,
     });
   }
@@ -2348,10 +2343,10 @@ function _assembleSavedPlan(
     runId: options.runId,
     state,
     directories: {
-      plansDirectoryIdentity: toDecimalFileIdentity(
+      plansDirectoryIdentity: _toDecimalFileIdentity(
         options.directories.plansDirectoryIdentity,
       ),
-      runDirectoryIdentity: toDecimalFileIdentity(
+      runDirectoryIdentity: _toDecimalFileIdentity(
         options.directories.runDirectoryIdentity,
       ),
     },
@@ -2399,15 +2394,14 @@ async function _readValidatedProgressFile(
   const rawProgress = _decodeStrictJsonObject({
     rawBytes: progressRead.rawBytes,
     label: "planning progress",
-    checkDuplicateKeys: false,
   });
-  const progress = PLAN_PROGRESS_RECORD_SCHEMA.parse(rawProgress);
+  const progress = _PLAN_PROGRESS_RECORD_SCHEMA.parse(rawProgress);
   _assertProgressSemantics({ progress, expectedRunId: options.runId });
   assertScopeMatchesPlanCwd({ scope: options.scope, tree: progress.tree });
   return {
     progress,
     progressRef: {
-      identity: toDecimalFileIdentity(progressRead.identity),
+      identity: _toDecimalFileIdentity(progressRead.identity),
       sha256: progressRead.sha256,
     },
     progressBytes: BigInt(progressRead.rawBytes.byteLength),
@@ -2443,7 +2437,7 @@ async function _readOptionalDraftAndDecision(
 export async function readPlanWithIo(
   options: Readonly<ReadPlanWithIoOptions>,
 ): Promise<SavedPlan> {
-  const runId = assertValidPlanRunId(options.id);
+  const runId = _assertValidPlanRunId(options.id);
   const allowLock = options.allowLock ?? false;
   const directories = await _assertRunDirectoryClean({
     scope: options.scope,
@@ -2503,7 +2497,7 @@ export function toPinnedFileRef(
   published: Readonly<{ identity: FileIdentity; sha256: string }>,
 ): PinnedFileRef {
   return {
-    identity: toDecimalFileIdentity(published.identity),
+    identity: _toDecimalFileIdentity(published.identity),
     sha256: published.sha256,
   };
 }
@@ -2582,7 +2576,7 @@ function _assertScopeMatchesSavedTree(
       topLevel: scope.git.topLevel,
       gitDir: scope.git.gitDir,
       gitCommonDir: scope.git.gitCommonDir,
-      identities: scope.gitIdentities.map(toDecimalFileIdentity),
+      identities: scope.gitIdentities.map(_toDecimalFileIdentity),
     };
     if (JSON.stringify(liveGit) !== JSON.stringify(tree.git)) {
       throw new Error(
@@ -2606,7 +2600,7 @@ async function _revalidateOptionalBaseline(
   if (options.baseline === undefined) {
     return;
   }
-  const selection = declarationsToSelection(options.declarations);
+  const selection = _declarationsToSelection(options.declarations);
   try {
     await loadBaseline({
       scope: options.scope,
@@ -2647,7 +2641,13 @@ export async function revalidateWorkspaceAndBaseline(
     retainedPaths: options.tree.initialPaths,
     gitEnv: options.gitEnv,
   });
-  if (freshTree.digest !== options.tree.digest) {
+  if (
+    freshTree.digest !== options.tree.digest ||
+    JSON.stringify(freshTree.initialPaths) !==
+      JSON.stringify(options.tree.initialPaths) ||
+    JSON.stringify(freshTree.presentPaths) !==
+      JSON.stringify(options.tree.presentPaths)
+  ) {
     throw new Error(
       `Workspace tree drifted from pinned planning digest. ${_NEW_RUN_REMEDY}`,
     );
@@ -2748,7 +2748,7 @@ function _serializeImmutableProgressFields(
     inputs: record.inputs,
     tree: record.tree,
     declarations: record.declarations,
-    baseline: record.baseline ?? null,
+    baseline: record.baseline,
     findings: record.findings,
     questions: record.questions,
   });
@@ -2796,7 +2796,7 @@ function _assertProgressUpdateValid(
 
 /** Serializes a validated `PlanProgressRecord` and checks its 16 MiB cap. */
 function _encodeProgressRecord(record: Readonly<PlanProgressRecord>): Buffer {
-  const validated = PLAN_PROGRESS_RECORD_SCHEMA.parse(record);
+  const validated = _PLAN_PROGRESS_RECORD_SCHEMA.parse(record);
   const payload = Buffer.from(`${JSON.stringify(validated)}\n`, "utf8");
   if (payload.byteLength > MAX_PROGRESS_BYTES) {
     throw new Error("Planning progress record exceeds 16 MiB byte cap.");
@@ -2824,7 +2824,7 @@ async function _cleanupEmptyCreatedRunDirectory(
   }
 }
 
-/** Publishes `progress.json`, rereads from disk, and clears ambiguity state. */
+/** Publishes `progress.json`, rereads from disk, and verifies state+identity. */
 async function _publishAndReadBackProgress(
   options: Readonly<{
     scope: WorkspaceScope;
@@ -2852,7 +2852,6 @@ async function _publishAndReadBackProgress(
   ) {
     throw new Error("Read-back progress state, identity, or SHA-256 mismatch.");
   }
-  options.lock.clearAmbiguous();
   return saved;
 }
 
@@ -2903,8 +2902,8 @@ async function _createNewPlanRun(
   }
 }
 
-/** Builds a validated `PlanProgressRecord` from parsed input and timestamps. */
-function _buildProgressRecord(
+/** Creates a validated `PlanProgressRecord` from parsed input and clocks. */
+function _createProgressRecord(
   options: Readonly<{
     parsedInput: Readonly<z.infer<typeof _PLAN_PROGRESS_INPUT_SCHEMA>>;
     createdAt: string;
@@ -2912,7 +2911,7 @@ function _buildProgressRecord(
   }>,
 ): PlanProgressRecord {
   const { parsedInput, createdAt, updatedAt } = options;
-  return PLAN_PROGRESS_RECORD_SCHEMA.parse({
+  return _PLAN_PROGRESS_RECORD_SCHEMA.parse({
     version: PLANNING_RECORD_VERSION,
     runId: parsedInput.runId,
     createdAt,
@@ -2992,7 +2991,7 @@ async function _saveInitialProgress(
     gitEnv?: Record<string, string>;
   }>,
 ): Promise<SavedPlan> {
-  const record = _buildProgressRecord({
+  const record = _createProgressRecord({
     parsedInput: options.parsedInput,
     createdAt: options.parsedInput.createdAt ?? options.timestamp,
     updatedAt: options.timestamp,
@@ -3034,7 +3033,11 @@ export async function saveProgress(
       `Cannot update progress for run ${expected.runId} in state ${expected.state}. ${_NEW_RUN_REMEDY}`,
     );
   }
-  const nextRecord = _buildProgressRecord({
+  assertScopeMatchesPlanCwd({
+    scope: options.scope,
+    tree: expected.progress.tree,
+  });
+  const nextRecord = _createProgressRecord({
     parsedInput,
     createdAt: expected.progress.createdAt,
     updatedAt: timestamp,
@@ -3067,8 +3070,8 @@ export function collectDraftTargetFiles(
   );
 }
 
-/** Builds a validated controller-bound `FrozenDraftRecord` from progress+draft. */
-function _buildFrozenDraftRecord(
+/** Creates a validated controller-bound `FrozenDraftRecord`. */
+function _createFrozenDraftRecord(
   options: Readonly<{
     progress: Readonly<PlanProgressRecord>;
     draft: Readonly<Draft>;
@@ -3078,7 +3081,7 @@ function _buildFrozenDraftRecord(
   const { progress, draft, publishedAt } = options;
   const selectedApproach = _deriveSelectedApproach(progress);
   const assumptions = _deriveAssumptions(progress);
-  return FROZEN_DRAFT_RECORD_SCHEMA.parse({
+  return _FROZEN_DRAFT_RECORD_SCHEMA.parse({
     version: PLANNING_RECORD_VERSION,
     runId: progress.runId,
     publishedAt,
@@ -3154,7 +3157,7 @@ async function _pinPublishedDraftAndReadBack(
 ): Promise<SavedPlan> {
   const { scope, current, publishedDraft, publishedAt, lock, io } = options;
   lock.markAmbiguous("draft-pin-update");
-  const pinnedProgress = PLAN_PROGRESS_RECORD_SCHEMA.parse({
+  const pinnedProgress = _PLAN_PROGRESS_RECORD_SCHEMA.parse({
     ...current.progress,
     updatedAt: publishedAt,
     draftPin: toPinnedFileRef(publishedDraft),
@@ -3179,7 +3182,6 @@ async function _pinPublishedDraftAndReadBack(
     publishedProgress,
     publishedDraft,
   });
-  lock.clearAmbiguous();
   return saved;
 }
 
@@ -3219,7 +3221,7 @@ async function _assertCleanBeforeDraftLink(
     io: EffectivePlanStoreIo;
   }>,
 ): Promise<void> {
-  await assertPrivatePlanFileIdentityOnDisk({
+  await assertPrivatePlanFileOnDisk({
     filePath: join(options.runDirectory, PROGRESS_FILENAME),
     label: "planning progress",
     expectedIdentity: options.current.files.progress.identity,
@@ -3237,7 +3239,7 @@ async function _publishDraftUnderLock(
   options: Readonly<PublishDraftUnderLockOptions>,
 ): Promise<SavedPlan> {
   const current = await _loadAndRevalidateForDraftPublish(options);
-  const frozenDraft = _buildFrozenDraftRecord({
+  const frozenDraft = _createFrozenDraftRecord({
     progress: current.progress,
     draft: options.validatedDraft,
     publishedAt: options.publishedAt,
@@ -3279,6 +3281,7 @@ export async function publishDraft(
 ): Promise<SavedPlan> {
   const { scope, expected, draft, gitEnv } = options;
   _assertEligibleForDraftPublication(expected);
+  assertScopeMatchesPlanCwd({ scope, tree: expected.progress.tree });
   const validatedDraft = _validateDraftAgainstChecks({
     draft,
     checks: expected.progress.declarations.checks,

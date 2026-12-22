@@ -1915,4 +1915,208 @@ describe("spec review regressions: mid-window swaps, leftover locks, and symlink
     ).toBe(false);
     expect(await readdir(externalTargetDir)).toEqual([]);
   });
+
+  it("blocks the run instead of leaving an unblocked receipt when .lock disappears right before lock release", async () => {
+    const harness = await _createPlanHarness();
+    const pending = await _createPendingPlan({ scope: harness.scope });
+    const runDir = join(harness.home, "plans", pending.runId);
+    const lockPath = join(runDir, LOCK_FILENAME);
+    let removedLockBeforeRelease = false;
+    let sawDecisionReadBack = false;
+    const vanishLockIo: PlanStoreIo = {
+      open: async (filePath, flags, mode) => {
+        if (String(filePath).endsWith(DECISION_FILENAME)) {
+          sawDecisionReadBack = true;
+        }
+        return open(filePath, flags, mode);
+      },
+      lstat: (async (filePath, options) => {
+        if (
+          sawDecisionReadBack &&
+          !removedLockBeforeRelease &&
+          String(filePath) === lockPath
+        ) {
+          removedLockBeforeRelease = true;
+          await unlink(lockPath);
+        }
+        return lstat(filePath, options);
+      }) as typeof lstat,
+    };
+    await expect(
+      decidePlan({
+        scope: harness.scope,
+        expected: pending,
+        decision: "approved",
+        digest: pending.draftSha256 ?? "",
+        source: "flag",
+        io: vanishLockIo,
+      }),
+    ).rejects.toThrow(/blocked|--magpie-plan/i);
+    expect(removedLockBeforeRelease).toBe(true);
+    expect(await _pathExists(join(runDir, BLOCKING_MARKER_FILENAME))).toBe(
+      true,
+    );
+    await expect(
+      readPlan({ scope: harness.scope, id: pending.runId }),
+    ).rejects.toThrow(/blocked|--magpie-plan/i);
+  });
+
+  it("rejects crossed-cwd saveProgress updates and publishDraft before touching .lock", async () => {
+    const harness = await _createPlanHarness();
+    const initial = await _createInitialProgress({ scope: harness.scope });
+    const created = await saveProgress({
+      scope: harness.scope,
+      progress: initial,
+    });
+    const allResolved = resolveAnswers({
+      questions: created.progress.questions,
+      answers: JSON.stringify({ Q1: "B", Q2: "A" }),
+    });
+    const answered = await saveProgress({
+      scope: harness.scope,
+      expected: created,
+      progress: { ...created.progress, resolutions: allResolved },
+    });
+
+    const otherFixture = await createCheckpointTempFixture();
+    await _writeDatesFile(otherFixture.cwd);
+    const crossedScope = await createPlanningScope({
+      cwd: otherFixture.cwd,
+      home: harness.home,
+      create: false,
+    });
+
+    const openedPaths: string[] = [];
+    const spyIo: PlanStoreIo = {
+      open: async (filePath, flags, mode) => {
+        openedPaths.push(String(filePath));
+        return open(filePath, flags, mode);
+      },
+    };
+    const partialAnswers = resolveAnswers({
+      questions: created.progress.questions,
+      answers: JSON.stringify({ Q1: "B" }),
+    });
+    await expect(
+      saveProgress({
+        scope: crossedScope,
+        expected: created,
+        progress: { ...created.progress, resolutions: partialAnswers },
+        io: spyIo,
+      }),
+    ).rejects.toThrow(/cwd|workspace|--magpie-plan/i);
+    await expect(
+      publishDraft({
+        scope: crossedScope,
+        expected: answered,
+        draft: _makeDraftFixture(),
+        io: spyIo,
+      }),
+    ).rejects.toThrow(/cwd|workspace|--magpie-plan/i);
+    expect(openedPaths).toEqual([]);
+  });
+
+  it("rejects forged presentPaths on revalidation, __proto__ in omissions, duplicate keys in progress, and mid-scan blocking in revalidatePlan", async () => {
+    const harness = await _createPlanHarness();
+    const initial = await _createInitialProgress({ scope: harness.scope });
+
+    // Forged empty presentPaths/pathListing alongside valid initialPaths+digest.
+    await expect(
+      saveProgress({
+        scope: harness.scope,
+        progress: {
+          ...initial,
+          tree: {
+            ...initial.tree,
+            presentPaths: [],
+            pathListing: {
+              paths: [],
+              omittedCount: 0,
+              totalCount: 0,
+              byteLength: 0,
+            },
+          },
+        },
+      }),
+    ).rejects.toThrow(/drift|--magpie-plan/i);
+
+    // Own "__proto__" key in omissions rejected both in-memory and on disk.
+    const protoOmissions = JSON.parse('{"__proto__":1}') as Record<
+      string,
+      number
+    >;
+    await expect(
+      saveProgress({
+        scope: harness.scope,
+        progress: {
+          ...initial,
+          tree: { ...initial.tree, omissions: protoOmissions },
+        },
+      }),
+    ).rejects.toThrow(/omissions|forbidden|invalid/i);
+
+    const created = await saveProgress({
+      scope: harness.scope,
+      progress: initial,
+    });
+    const runDir = join(harness.home, "plans", created.runId);
+    const progressPath = join(runDir, PROGRESS_FILENAME);
+    const validProgressText = await readFile(progressPath, "utf8");
+
+    const protoOnDiskText = validProgressText.replace(
+      '"omissions":{}',
+      '"omissions":{"__proto__":1}',
+    );
+    expect(protoOnDiskText).not.toBe(validProgressText);
+    await writeFile(progressPath, protoOnDiskText, { mode: 0o600 });
+    await chmod(progressPath, 0o600);
+    await expect(
+      readPlan({ scope: harness.scope, id: created.runId }),
+    ).rejects.toThrow(/duplicate|forbidden|omissions/i);
+
+    // Duplicate top-level key in progress.json rejected on readPlan.
+    const duplicateKeyText = validProgressText.replace(
+      '{"version":1,',
+      '{"version":1,"version":1,',
+    );
+    await writeFile(progressPath, duplicateKeyText, { mode: 0o600 });
+    await chmod(progressPath, 0o600);
+    await expect(
+      readPlan({ scope: harness.scope, id: created.runId }),
+    ).rejects.toThrow(/duplicate|forbidden/i);
+
+    await writeFile(progressPath, validProgressText, { mode: 0o600 });
+    await chmod(progressPath, 0o600);
+
+    // Mid-scan blocking marker placed after initial read is caught by revalidatePlan.
+    const reloaded = await readPlan({
+      scope: harness.scope,
+      id: created.runId,
+    });
+    let plantedAfterFirstRead = false;
+    let progressLstatCount = 0;
+    const midScanBlockIo: PlanStoreIo = {
+      lstat: (async (filePath, options) => {
+        const result = await lstat(filePath, options);
+        if (String(filePath) === progressPath) {
+          progressLstatCount += 1;
+          if (!plantedAfterFirstRead && progressLstatCount === 3) {
+            plantedAfterFirstRead = true;
+            const markerPath = join(runDir, BLOCKING_MARKER_FILENAME);
+            await writeFile(markerPath, '{"version":1}\n', { mode: 0o600 });
+            await chmod(markerPath, 0o600);
+          }
+        }
+        return result;
+      }) as typeof lstat,
+    };
+    await expect(
+      revalidatePlan({
+        scope: harness.scope,
+        plan: reloaded,
+        io: midScanBlockIo,
+      }),
+    ).rejects.toThrow(/blocked|--magpie-plan/i);
+    expect(plantedAfterFirstRead).toBe(true);
+  });
 });
