@@ -1297,6 +1297,13 @@ async function _measureStageTwoWire(
   });
   const elapsedMs = Date.now() - startedAt;
   expect(stage2.code, stage2.stderr).toBe(0);
+  expect(
+    stage2.spawns.some((record) => {
+      return record.args.some((argument) => {
+        return argument.endsWith("vendor/read-dir-redirect.ts");
+      });
+    }),
+  ).toBe(false);
   expect(stage2.chatRequests).toHaveLength(1);
   stage2.chatRequests.forEach((request) => {
     _assertWireSchemaParity({
@@ -1658,6 +1665,14 @@ describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", ()
       input: "Reply with OK.\n",
     });
     expect(ordinary.code, ordinary.stderr).toBe(0);
+    const hasReadDirExtension = (spawns: RunCliResult["spawns"]): boolean => {
+      return spawns.some((record) => {
+        return record.args.some((argument) => {
+          return argument.endsWith("vendor/read-dir-redirect.ts");
+        });
+      });
+    };
+    expect(hasReadDirExtension(ordinary.spawns)).toBe(true);
     const ordinaryBody = ordinary.chatRequests[0]?.body;
     const ordinaryShape = _extractWireShape(ordinaryBody);
     const ordinaryUserBytes = Buffer.byteLength(
@@ -1683,6 +1698,7 @@ describe("magpie --magpie-plan zero-write safety, baseline, and wire parity", ()
     });
     const stage1ElapsedMs = Date.now() - stage1StartedAt;
     expect(stage1.code, stage1.stderr).toBe(0);
+    expect(hasReadDirExtension(stage1.spawns)).toBe(false);
     expect(stage1.chatRequests).toHaveLength(2);
     stage1.chatRequests.forEach((request) => {
       _assertWireSchemaParity({

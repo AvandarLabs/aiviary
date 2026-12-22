@@ -3,13 +3,20 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type {
+  ExtensionAPI,
+  ExtensionToolContext,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import magpieModelLock from "../../extensions/magpieModelLock.ts";
+import readDirRedirect from "../../vendor/read-dir-redirect.ts";
 import { MAGPIE_MODEL } from "../model/MagpieModelHelpers/MagpieModelHelpers.ts";
 import {
   MAGPIE_PLAN_RPC_FLAG,
@@ -82,6 +89,7 @@ async function _dispatchMockEvent(options: {
 
 function _createMockEventRegistry(): {
   handlers: Map<string, MockHandler>;
+  getHandlerCount: (event: string) => number;
   on: (event: string, handler: MockHandler) => () => void;
 } {
   const handlerLists = new Map<string, MockHandler[]>();
@@ -115,7 +123,10 @@ function _createMockEventRegistry(): {
       }
     };
   };
-  return { handlers, on };
+  const getHandlerCount = (event: string): number => {
+    return handlerLists.get(event)?.length ?? 0;
+  };
+  return { handlers, getHandlerCount, on };
 }
 
 function _createMockPi(setModel: (model: unknown) => Promise<boolean>): {
@@ -494,16 +505,23 @@ function _installHealthyOllamaFetch(): Array<{ url: string }> {
   return wireRequests;
 }
 
-function _createPlanningLockMockPi(flags: Readonly<Record<string, unknown>>): {
+function _createPlanningLockMockPi(
+  flags: Readonly<Record<string, unknown>> = {},
+): {
   pi: ExtensionAPI;
   handlers: Map<string, MockHandler>;
+  getHandlerCount: (event: string) => number;
+  registeredTools: Map<string, ToolDefinition>;
   registerFlag: ReturnType<typeof vi.fn>;
   registerTool: ReturnType<typeof vi.fn>;
   getFlag: ReturnType<typeof vi.fn>;
 } {
-  const { handlers, on } = _createMockEventRegistry();
+  const { handlers, getHandlerCount, on } = _createMockEventRegistry();
   const registerFlag = vi.fn();
-  const registerTool = vi.fn();
+  const registeredTools = new Map<string, ToolDefinition>();
+  const registerTool = vi.fn((tool: ToolDefinition) => {
+    registeredTools.set(tool.name, tool);
+  });
   const getFlag = vi.fn((name: string) => {
     return flags[name];
   });
@@ -518,7 +536,15 @@ function _createPlanningLockMockPi(flags: Readonly<Record<string, unknown>>): {
     registerTool,
     getFlag,
   } as unknown as ExtensionAPI;
-  return { pi, handlers, registerFlag, registerTool, getFlag };
+  return {
+    pi,
+    handlers,
+    getHandlerCount,
+    registeredTools,
+    registerFlag,
+    registerTool,
+    getFlag,
+  };
 }
 
 function _createPlanningLockContext(
@@ -1122,6 +1148,249 @@ describe("magpieModelLock planning RPC pinning", () => {
           },
         );
       }, Promise.resolve());
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("keeps read-dir-redirect inert at the planning result-hook boundary before filesystem lookups while preserving ordinary redirects", async () => {
+    const fixture = _seedPlanningLockFixture();
+    const swapTarget = join(fixture.cwd, "src", "swap-target.ts");
+    const outsideDir = join(fixture.root, "outside-secret-dir");
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, "outside-secret-entry.txt"), "secret\n");
+    writeFileSync(swapTarget, "export const original = 1;\n");
+
+    try {
+      // 1. Standard load order (magpieModelLock then readDirRedirect):
+      //    readDirRedirect skips registering tool_result in planning mode.
+      await _withLockEnvironment(
+        {
+          argv: ["node", "pi", ..._PLAN_SUFFIX],
+          cwd: fixture.cwd,
+          packageDir: fixture.packageDir,
+        },
+        async () => {
+          const mock = _createPlanningLockMockPi({
+            [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN,
+          });
+          magpieModelLock(mock.pi);
+          const countAfterLock = mock.getHandlerCount("tool_result");
+          readDirRedirect(mock.pi);
+          expect(mock.getHandlerCount("tool_result")).toBe(countAfterLock);
+          await mock.handlers.get("session_shutdown")?.(
+            { type: "session_shutdown", reason: "quit" },
+            _createPlanningLockContext({
+              cwd: fixture.cwd,
+              sessionDir: fixture.sessionDir,
+            }).ctx,
+          );
+        },
+      );
+
+      // 2. Reverse load order (readDirRedirect loaded before magpieModelLock):
+      //    swapping an admitted file to a directory causes pinnedReadTool to
+      //    throw and readDirRedirect returns undefined BEFORE reading input or
+      //    touching the filesystem.
+      await _withLockEnvironment(
+        {
+          argv: ["node", "pi", ..._PLAN_SUFFIX],
+          cwd: fixture.cwd,
+          packageDir: fixture.packageDir,
+        },
+        async () => {
+          const redirectFlags: Record<string, unknown> = {};
+          const redirectMock = _createPlanningLockMockPi(redirectFlags);
+          const lockMock = _createPlanningLockMockPi({
+            [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN,
+          });
+          readDirRedirect(redirectMock.pi);
+          expect(redirectMock.getHandlerCount("tool_result")).toBe(1);
+          magpieModelLock(lockMock.pi);
+          redirectFlags[MAGPIE_PLAN_RPC_FLAG] = _PLAN_TOKEN;
+          const ctxHandle = _createPlanningLockContext({
+            cwd: fixture.cwd,
+            sessionDir: fixture.sessionDir,
+          });
+          await lockMock.handlers.get("session_start")?.(
+            { type: "session_start", reason: "startup" },
+            ctxHandle.ctx,
+          );
+          await lockMock.handlers.get("before_agent_start")?.(
+            { type: "before_agent_start" },
+            ctxHandle.ctx,
+          );
+          await lockMock.handlers.get("agent_start")?.(
+            { type: "agent_start" },
+            ctxHandle.ctx,
+          );
+          await lockMock.handlers.get("turn_start")?.(
+            { type: "turn_start", turnIndex: 0, timestamp: 0 },
+            ctxHandle.ctx,
+          );
+
+          // Admit regular file, then swap target to a symlinked directory.
+          expect(
+            await lockMock.handlers.get("tool_call")?.(
+              {
+                type: "tool_call",
+                toolCallId: "plan-swap-dir-1",
+                toolName: "read",
+                input: { path: "src/swap-target.ts" },
+              },
+              ctxHandle.ctx,
+            ),
+          ).toBeUndefined();
+          unlinkSync(swapTarget);
+          symlinkSync(outsideDir, swapTarget);
+
+          const pinnedRead = lockMock.registeredTools.get("read");
+          expect(pinnedRead).toBeDefined();
+          let executionError: unknown;
+          try {
+            await pinnedRead!.execute(
+              "plan-swap-dir-1",
+              { path: "src/swap-target.ts" },
+              undefined,
+              undefined,
+              ctxHandle.ctx as unknown as ExtensionToolContext,
+            );
+          } catch (error: unknown) {
+            executionError = error;
+          }
+          expect(executionError).toBeInstanceOf(Error);
+          expect((executionError as Error).message).toMatch(
+            /Blocked planning read/i,
+          );
+
+          // Result hook must not even access event.input or touch disk.
+          let inputReads = 0;
+          const trappedErrorEvent = {
+            type: "tool_result",
+            toolCallId: "plan-swap-dir-1",
+            toolName: "read",
+            get input() {
+              inputReads += 1;
+              return { path: "src/swap-target.ts" };
+            },
+            content: [
+              { type: "text", text: (executionError as Error).message },
+            ],
+            details: undefined,
+            isError: true,
+          };
+          expect(
+            await redirectMock.handlers.get("tool_result")?.(
+              trappedErrorEvent,
+              ctxHandle.ctx,
+            ),
+          ).toBeUndefined();
+          expect(inputReads).toBe(0);
+          expect(ctxHandle.notify).not.toHaveBeenCalled();
+
+          // Also inert on a real directory swap after a successful read result.
+          unlinkSync(swapTarget);
+          mkdirSync(swapTarget);
+          writeFileSync(join(swapTarget, "secret-dir-entry.txt"), "hidden\n");
+          const successSwappedEvent = {
+            type: "tool_result",
+            toolCallId: "plan-swap-dir-2",
+            toolName: "read",
+            get input() {
+              inputReads += 1;
+              return { path: "src/swap-target.ts" };
+            },
+            content: [{ type: "text", text: "export const original = 1;\n" }],
+            details: undefined,
+            isError: false,
+          };
+          expect(
+            await redirectMock.handlers.get("tool_result")?.(
+              successSwappedEvent,
+              ctxHandle.ctx,
+            ),
+          ).toBeUndefined();
+          expect(inputReads).toBe(0);
+          expect(ctxHandle.notify).not.toHaveBeenCalled();
+
+          await lockMock.handlers.get("session_shutdown")?.(
+            { type: "session_shutdown", reason: "quit" },
+            ctxHandle.ctx,
+          );
+        },
+      );
+
+      // 3. Failed planning launch also keeps readDirRedirect inert.
+      await _withLockEnvironment(
+        {
+          argv: ["node", "pi", "--mode", "rpc", "--magpie-plan-rpc", "bad"],
+          cwd: fixture.cwd,
+          packageDir: fixture.packageDir,
+        },
+        async () => {
+          const mock = _createPlanningLockMockPi({
+            [MAGPIE_PLAN_RPC_FLAG]: "bad",
+          });
+          magpieModelLock(mock.pi);
+          const countAfterLock = mock.getHandlerCount("tool_result");
+          readDirRedirect(mock.pi);
+          expect(mock.getHandlerCount("tool_result")).toBe(countAfterLock);
+          await mock.handlers.get("session_shutdown")?.(
+            { type: "session_shutdown", reason: "quit" },
+            _createPlanningLockContext({
+              cwd: fixture.cwd,
+              sessionDir: fixture.sessionDir,
+            }).ctx,
+          );
+        },
+      );
+
+      // 4. Ordinary mode (including literal `-- --magpie-plan-rpc` lookalike)
+      //    retains directory listing redirect behavior.
+      await _withLockEnvironment(
+        {
+          argv: ["node", "pi", "--", "--magpie-plan-rpc", _PLAN_TOKEN],
+          cwd: fixture.cwd,
+          packageDir: fixture.packageDir,
+        },
+        async () => {
+          const mock = _createPlanningLockMockPi();
+          magpieModelLock(mock.pi);
+          const countAfterLock = mock.getHandlerCount("tool_result");
+          readDirRedirect(mock.pi);
+          expect(mock.getHandlerCount("tool_result")).toBe(countAfterLock + 1);
+          const ctxHandle = _createPlanningLockContext({
+            cwd: fixture.cwd,
+            sessionDir: fixture.sessionDir,
+            mode: "json",
+          });
+          const redirected = (await mock.handlers.get("tool_result")?.(
+            {
+              type: "tool_result",
+              toolCallId: "ordinary-dir-read",
+              toolName: "read",
+              input: { path: "src/swap-target.ts" },
+              content: [{ type: "text", text: "EISDIR" }],
+              details: undefined,
+              isError: true,
+            },
+            ctxHandle.ctx,
+          )) as {
+            content?: Array<{ text?: string }>;
+            details?: { readDirRedirect?: { entries: number } };
+            isError?: boolean;
+          };
+          expect(redirected?.isError).toBe(false);
+          expect(redirected?.content?.[0]?.text).toContain(
+            "secret-dir-entry.txt",
+          );
+          expect(redirected?.details?.readDirRedirect?.entries).toBe(1);
+          await mock.handlers.get("session_shutdown")?.(
+            { type: "session_shutdown", reason: "quit" },
+            ctxHandle.ctx,
+          );
+        },
+      );
     } finally {
       fixture.cleanup();
     }

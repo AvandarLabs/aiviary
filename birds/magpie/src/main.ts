@@ -12,6 +12,7 @@ import { MAGPIE_MODEL } from "./model/prescription/prescription.ts";
 import {
   MAGPIE_PLAN_FLAG,
   isPlanningInvocation,
+  isPlanningRpcChildArgv,
 } from "./planning/invocation.ts";
 
 /**
@@ -80,16 +81,23 @@ if (isPlanningInvocation(rawArgv)) {
     onWarning: Output.warning,
   };
 
+  const extensionPaths = isPlanningRpcChildArgv(rawArgv)
+    ? [
+        join(packageDir, "extensions", "magpieModelLock.ts"),
+        fileURLToPath(import.meta.resolve("@sting8k/pi-vcc")),
+      ]
+    : [
+        join(packageDir, "extensions", "magpieModelLock.ts"),
+        join(packageDir, "vendor", "read-dir-redirect.ts"),
+        fileURLToPath(import.meta.resolve("@sting8k/pi-vcc")),
+      ];
+
   process.exitCode = await runBird(
     {
       brand: MAGPIE_BRAND,
       packageDir,
       version,
-      extensionPaths: [
-        join(packageDir, "extensions", "magpieModelLock.ts"),
-        join(packageDir, "vendor", "read-dir-redirect.ts"),
-        fileURLToPath(import.meta.resolve("@sting8k/pi-vcc")),
-      ],
+      extensionPaths,
       lockedModel: {
         provider: MAGPIE_MODEL.provider,
         id: MAGPIE_MODEL.id,
