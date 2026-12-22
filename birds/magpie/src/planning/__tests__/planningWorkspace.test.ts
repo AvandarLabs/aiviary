@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   chmod,
   link,
@@ -5,6 +6,7 @@ import {
   mkdir,
   readFile,
   rename,
+  rm,
   symlink,
   truncate,
   unlink,
@@ -476,6 +478,54 @@ describe("createPlanningScope home isolation and validation", () => {
         create: false,
       }),
     ).rejects.toThrow(/symlink/i);
+  });
+
+  it("allows non-existent homes directly under verified macOS system links (/tmp, /var) on lookup and creation", async () => {
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const fixture = await createCheckpointTempFixture();
+    await _writeDatesFixtureFile(fixture.cwd);
+    const uniqueName = `magpie-darwin-scope-test-${randomUUID()}`;
+    const tmpHomeAlias = `/tmp/${uniqueName}`;
+    const canonicalTmpHome = `/private/tmp/${uniqueName}`;
+    const varHomeAlias = `/var/${uniqueName}`;
+    const canonicalVarHome = `/private/var/${uniqueName}`;
+
+    try {
+      const lookupTmpScope = await createPlanningScope({
+        cwd: fixture.cwd,
+        home: tmpHomeAlias,
+        create: false,
+      });
+      expect(lookupTmpScope.birdHome).toBe(canonicalTmpHome);
+      expect(lookupTmpScope.birdHomeIdentity).toBeUndefined();
+      expect(await _pathExists(canonicalTmpHome)).toBe(false);
+
+      const lookupVarScope = await createPlanningScope({
+        cwd: fixture.cwd,
+        home: varHomeAlias,
+        create: false,
+      });
+      expect(lookupVarScope.birdHome).toBe(canonicalVarHome);
+      expect(lookupVarScope.birdHomeIdentity).toBeUndefined();
+      expect(await _pathExists(canonicalVarHome)).toBe(false);
+
+      const createdTmpScope = await createPlanningScope({
+        cwd: fixture.cwd,
+        home: tmpHomeAlias,
+        create: true,
+      });
+      expect(createdTmpScope.birdHome).toBe(canonicalTmpHome);
+      const createdStats = await lstat(canonicalTmpHome, { bigint: true });
+      expect(Number(createdStats.mode & 0o777n)).toBe(0o700);
+      expect(createdTmpScope.birdHomeIdentity).toEqual({
+        dev: createdStats.dev,
+        ino: createdStats.ino,
+      });
+    } finally {
+      await rm(canonicalTmpHome, { recursive: true, force: true });
+    }
   });
 });
 

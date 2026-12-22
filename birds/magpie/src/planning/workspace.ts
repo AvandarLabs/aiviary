@@ -1,5 +1,5 @@
 import type { BigIntStats } from "node:fs";
-import { lstat, mkdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, normalize, parse, sep } from "node:path";
 import { resolveBirdHome } from "@avandar/aiviary-core";
 import { MAGPIE_BRAND } from "../brand.ts";
@@ -321,6 +321,38 @@ async function _collectPrefixIdentities(
   });
 }
 
+/** Resolves expected dir identity, dereferencing verified Darwin links only. */
+async function _resolveExpectedPrefixIdentity(
+  options: Readonly<{
+    found: ExistingPrefixScan;
+    canonicalExistingPrefix: string;
+  }>,
+): Promise<FileIdentity> {
+  const { found, canonicalExistingPrefix } = options;
+  const recordedIdentity: FileIdentity = {
+    dev: found.deepestExistingStats.dev,
+    ino: found.deepestExistingStats.ino,
+  };
+  if (
+    !found.deepestExistingStats.isSymbolicLink() ||
+    canonicalExistingPrefix === found.deepestExistingPath
+  ) {
+    return recordedIdentity;
+  }
+  const linkStats = await lstat(found.deepestExistingPath, { bigint: true });
+  if (
+    !linkStats.isSymbolicLink() ||
+    !areIdentitiesEqual({
+      left: { dev: linkStats.dev, ino: linkStats.ino },
+      right: recordedIdentity,
+    })
+  ) {
+    throw new Error("birdHome existing prefix changed during validation.");
+  }
+  const targetStats = await stat(found.deepestExistingPath, { bigint: true });
+  return { dev: targetStats.dev, ino: targetStats.ino };
+}
+
 /** Re-verifies canonical existing prefix stats and ownership when present. */
 async function _verifyCanonicalExistingPrefix(
   options: Readonly<{ found: ExistingPrefixScan }>,
@@ -336,18 +368,15 @@ async function _verifyCanonicalExistingPrefix(
           path: found.deepestExistingPath,
           label: "birdHome",
         });
-  const liveStats = await lstat(canonicalExistingPrefix, { bigint: true });
+  const [liveStats, expectedIdentity] = await Promise.all([
+    lstat(canonicalExistingPrefix, { bigint: true }),
+    _resolveExpectedPrefixIdentity({ found, canonicalExistingPrefix }),
+  ]);
   const liveIdentity: FileIdentity = { dev: liveStats.dev, ino: liveStats.ino };
   if (
     liveStats.isSymbolicLink() ||
     !liveStats.isDirectory() ||
-    !areIdentitiesEqual({
-      left: liveIdentity,
-      right: {
-        dev: found.deepestExistingStats.dev,
-        ino: found.deepestExistingStats.ino,
-      },
-    })
+    !areIdentitiesEqual({ left: liveIdentity, right: expectedIdentity })
   ) {
     throw new Error("birdHome existing prefix changed during validation.");
   }
