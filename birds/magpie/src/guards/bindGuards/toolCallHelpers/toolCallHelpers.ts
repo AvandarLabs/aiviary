@@ -1,4 +1,4 @@
-import { admitPlanningRead } from "../../../planning/readPolicy.ts";
+import { admitPlanningRead } from "../../../planning/readPolicy/readPolicyHelpers.ts";
 import type {
   EvaluateToolCallOptions,
   ForwardToolResultOptions,

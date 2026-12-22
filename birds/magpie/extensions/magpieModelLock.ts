@@ -8,7 +8,7 @@ import { parseChecks } from "../src/guards/evidence/declarations/declarationsHel
 import {
   MAGPIE_PLAN_RPC_FLAG,
   parsePlanningLaunchFromArgv,
-} from "../src/planning/readPolicy.ts";
+} from "../src/planning/readPolicy/readPolicyArgvHelpers.ts";
 import {
   bindSession,
   getProcessSessionOwner,
@@ -200,7 +200,7 @@ function _bindPlanningGuards(
   });
 }
 
-/** Binds ordinary M5 evidence guards for a non-planning child process. */
+/** Binds ordinary evidence guards for a non-planning child process. */
 function _bindOrdinaryGuards(
   options: Readonly<{
     pi: ExtensionAPI;
@@ -224,7 +224,7 @@ function _bindOrdinaryGuards(
   });
 }
 
-/** Pins planning or ordinary mode once per owner and binds M4 accordingly. */
+/** Pins planning or ordinary mode once per owner and binds guards. */
 function _bindModeGuards(
   options: Readonly<{
     pi: ExtensionAPI;

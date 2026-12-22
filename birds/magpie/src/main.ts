@@ -13,7 +13,7 @@ import {
   MAGPIE_PLAN_FLAG,
   isPlanningInvocation,
   isPlanningRpcChildArgv,
-} from "./planning/invocation.ts";
+} from "./planning/invocationHelpers.ts";
 
 /**
  * `magpie`: Magpie, an isolated local-model pi harness.
@@ -31,7 +31,7 @@ const { version } = JSON.parse(
 const rawArgv = process.argv.slice(2);
 
 /** Passes `MAGPIE_HOME` through safely so planning rejects `..` and NUL. */
-function _resolvePlanningHomeArg(
+function _buildPlanningHomeArg(
   env: Readonly<Record<string, string | undefined>>,
   cwd: string,
 ): string | undefined {
@@ -54,7 +54,8 @@ if (isPlanningInvocation(rawArgv)) {
   process.on("SIGTERM", onSignal);
   process.on("SIGHUP", onSignal);
   try {
-    const { runPlanning } = await import("./planning/runPlanning.ts");
+    const { runPlanning } =
+      await import("./planning/runPlanning/runPlanning.ts");
     const cwd = process.cwd();
     const planningArgv =
       rawArgv[0] === MAGPIE_PLAN_FLAG ? rawArgv.slice(1) : rawArgv;
@@ -62,7 +63,7 @@ if (isPlanningInvocation(rawArgv)) {
       argv: planningArgv,
       entry: entryPath,
       cwd,
-      home: _resolvePlanningHomeArg(process.env, cwd),
+      home: _buildPlanningHomeArg(process.env, cwd),
       env: process.env,
       version,
       signal: controller.signal,

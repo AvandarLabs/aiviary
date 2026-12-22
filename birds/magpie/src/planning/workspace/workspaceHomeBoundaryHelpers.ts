@@ -121,6 +121,31 @@ function _hasBoundaryIdentityOverlap(
   return hasNested || hasInverse;
 }
 
+/** Checks whether `candidateCanonicalHome` overlaps any boundary root path. */
+function _hasBoundaryPathOverlap(
+  options: Readonly<{
+    roots: readonly string[];
+    candidateCanonicalHome: string;
+    isCaseInsensitive: boolean;
+  }>,
+): boolean {
+  const { roots, candidateCanonicalHome, isCaseInsensitive } = options;
+  return roots.some((boundaryRoot) => {
+    return (
+      isPathWithin({
+        parent: boundaryRoot,
+        child: candidateCanonicalHome,
+        isCaseInsensitive,
+      }) ||
+      isPathWithin({
+        parent: candidateCanonicalHome,
+        child: boundaryRoot,
+        isCaseInsensitive,
+      })
+    );
+  });
+}
+
 /** Rejects bidirectional path and identity overlaps between home and roots. */
 export async function assertNoRootOverlap(
   options: Readonly<{
@@ -137,21 +162,13 @@ export async function assertNoRootOverlap(
   const isCaseInsensitive =
     options.cwdScope.isCaseInsensitive || homeCaseInsensitive;
   const boundaries = await _collectProtectedBoundaryRoots(options.cwdScope);
-  const hasPathOverlap = boundaries.roots.some((boundaryRoot) => {
-    return (
-      isPathWithin({
-        parent: boundaryRoot,
-        child: options.candidateCanonicalHome,
-        isCaseInsensitive,
-      }) ||
-      isPathWithin({
-        parent: options.candidateCanonicalHome,
-        child: boundaryRoot,
-        isCaseInsensitive,
-      })
-    );
-  });
-  if (hasPathOverlap) {
+  if (
+    _hasBoundaryPathOverlap({
+      roots: boundaries.roots,
+      candidateCanonicalHome: options.candidateCanonicalHome,
+      isCaseInsensitive,
+    })
+  ) {
     throw new Error(
       "Bird home must not overlap workspace cwd, repository, or Git admin roots.",
     );

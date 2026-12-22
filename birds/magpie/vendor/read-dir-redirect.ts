@@ -18,7 +18,7 @@ const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
  * mode (or a failed planning launch), keeping directory redirect inert before
  * any input inspection or filesystem lookup.
  */
-function isPlanningRedirectDisabled(): boolean {
+function _isPlanningRedirectDisabled(): boolean {
 	const owner: unknown = Reflect.get(globalThis, MAGPIE_RUNTIME_OWNER_SYMBOL);
 	if (owner === undefined) {
 		return false;
@@ -34,7 +34,8 @@ function isPlanningRedirectDisabled(): boolean {
 	return (
 		typeof pin !== "object" ||
 		pin === null ||
-		(pin as { kind?: unknown }).kind !== "ordinary"
+		!("kind" in pin) ||
+		pin.kind !== "ordinary"
 	);
 }
 
@@ -91,10 +92,14 @@ function listDirectory(absolute: string, limit: number): { lines: string[]; tota
  * directories with a listing.
  */
 export default function (pi: ExtensionAPI) {
-	if (isPlanningRedirectDisabled()) return;
+	if (_isPlanningRedirectDisabled()) {
+		return;
+	}
 
 	pi.on("tool_result", async (event, ctx) => {
-		if (isPlanningRedirectDisabled()) return undefined;
+		if (_isPlanningRedirectDisabled()) {
+			return undefined;
+		}
 		if (event.toolName !== "read") return undefined;
 
 		const input = event.input as { path?: unknown; file_path?: unknown } | undefined;

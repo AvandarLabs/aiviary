@@ -290,11 +290,11 @@ supervised live verification evidence on Ollama `0.40.21`.
 malformed `--magpie-plan=...` forms so planning errors never fall back to
 ordinary coding) while keeping ordinary `runBird()` launches, brand, extension
 order, locked model, and per-bird isolation unchanged. Planning runs entirely
-within `birds/magpie/src/planning/` (`args.ts`, `runPlanning.ts`, `review.ts`,
-`records.ts`, `answers.ts`, `workspace.ts`, `baseline.ts`, `store.ts`,
-`decision.ts`, `readPolicy.ts`, `conversation.ts`, and `citations.ts`) without
-modifying `@avandar/aiviary-core`, `birds/magpie-legacy`, or sealed M2
-baselines:
+within `birds/magpie/src/planning/` (`invocationHelpers.ts`, `args/`,
+`runPlanning/`, `review/`, `records/`, `applyAnswers/`, `workspace/`,
+`baseline/`, `store/`, `decision/`, `readPolicy/`, `pinnedReadTool/`,
+`conversation/`, `citations/`, and `sharedHelpers/`) without modifying
+`@avandar/aiviary-core`, `birds/magpie-legacy`, or sealed M2 baselines:
 
 - **Commands and states:** New runs (`--goal` or one literal after `--`,
   optional `--depth standard|full`, unchanged M5 `--magpie-checks`, optional
@@ -314,9 +314,11 @@ baselines:
 --magpie-plan-rpc <runId>.<nonce>`) and no user argv forwarding; the child
   pins deny-by-default read-only tool admission (`admitPlanningRead()`), keeps
   the prescribed `ollama/inkling-2-mini-128k` system prompt and tools
-  unchanged, and emits authenticated `magpie-plan` readiness and settlement
-  statuses. The parent closes and reaps the child on pause, failure, and before
-  publishing any draft.
+  unchanged, omits `vendor/read-dir-redirect.ts` from `extensionPaths` on
+  planning RPC child launches (in addition to `vendor/read-dir-redirect.ts`
+  self-disabling in planning mode), and emits authenticated `magpie-plan`
+  readiness and settlement statuses. The parent closes and reaps the child on
+  pause, failure, and before publishing any draft.
 - **M7 handoff boundary:** Planning never mutates the workspace, executes
   project checks, unlocks editing tools, or starts a build. Approving a pending
   draft writes one exclusive digest-bound `decision.json` receipt and exits;

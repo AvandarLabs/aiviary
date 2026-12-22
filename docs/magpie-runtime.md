@@ -2427,8 +2427,8 @@ remain historical evidence at their stated revisions.
 
 ## M6 Planning Records, Depth Boundaries, and Verification Linkage
 
-`birds/magpie/src/planning/records.ts` and
-`birds/magpie/src/planning/answers.ts` validate M6 planning stage responses,
+`birds/magpie/src/planning/records/` and
+`birds/magpie/src/planning/applyAnswers/applyAnswers.ts` validate M6 planning stage responses,
 question resolutions, and criterion-to-task verification coverage without
 mutating caller inputs or trusting model-supplied approval or command fields.
 
@@ -2496,7 +2496,7 @@ declared `checkIds`:
 
 ### Read-Only Planning Workspace Scope, Tree Binding, and Target Validation
 
-`birds/magpie/src/planning/workspace.ts` pins an eligible Git or plain
+`birds/magpie/src/planning/workspace/` pins an eligible Git or plain
 workspace for parent-side planning, revalidation, and historical baseline
 checks without starting a private child launch or writing M4/M5 checkpoints,
 progress observations, or ledgers.
@@ -2560,7 +2560,7 @@ progress observations, or ledgers.
 
 ### Historical M5 Baseline Loading and Revalidation
 
-`birds/magpie/src/planning/baseline.ts` (`loadBaseline()`) reads an explicitly
+`birds/magpie/src/planning/baseline/loadBaseline.ts` (`loadBaseline()`) reads an explicitly
 named historical M5 run under `<birdHome>/guards/run-<id>` as read-only
 context for planning without executing checks, creating checkpoints or ledgers,
 calling M5 `isFresh()`, reconstructing a process-local ledger writer, or
@@ -2613,9 +2613,9 @@ searching for a latest run.
 
 ### Private Planning Storage, Single Decision Gate, Retention, and M7 Revalidation
 
-`birds/magpie/src/planning/store.ts` (`allocatePlanRunId()`, `readPlan()`,
+`birds/magpie/src/planning/store/` (`allocatePlanRunId()`, `readPlan()`,
 `saveProgress()`, `publishDraft()`) and
-`birds/magpie/src/planning/decision.ts` (`revalidatePlan()`, `decidePlan()`)
+`birds/magpie/src/planning/decision/` (`revalidatePlan()`, `decidePlan()`)
 persist resumable planning state and one digest-bound decision privately under
 `<MAGPIE_HOME>/plans/<id>/` without creating checkpoints, modifying the
 workspace, or executing project checks.
@@ -2695,7 +2695,7 @@ workspace, or executing project checks.
 
 `birds/magpie/extensions/magpieModelLock.ts`,
 `birds/magpie/src/guards/bindGuards/`, and
-`birds/magpie/src/planning/readPolicy.ts` enforce a read-only planning policy
+`birds/magpie/src/planning/readPolicy/` enforce a read-only planning policy
 inside the isolated RPC child from startup through prompt settlement without
 touching ordinary M5 launches or falling back to coding on any failure.
 
@@ -2762,7 +2762,7 @@ touching ordinary M5 launches or falling back to coding on any failure.
   settling transitions, unready-started runs, and `ctx.cwd` drift during
   waits). Any admission error is converted into an explicit
   `{ block: true, reason }` without mutating `event.input`.
-- **Handle-pinned planning `read` execution (`birds/magpie/src/planning/pinnedReadTool.ts`):**
+- **Handle-pinned planning `read` execution (`birds/magpie/src/planning/pinnedReadTool/`):**
   Only when `bindGuards()` binds planning mode (`options.planning !== undefined`),
   Magpie registers a planning-only override for stock `read` via
   `pi.registerTool(createPinnedPlanningReadTool(...))` (ordinary non-planning
@@ -2798,8 +2798,8 @@ touching ordinary M5 launches or falling back to coding on any failure.
 
 ### Planning RPC Conversation Lifecycle, Failure Cleanup, and Grounded Citations
 
-`birds/magpie/src/planning/conversation.ts` (`openConversation()`) and
-`birds/magpie/src/planning/citations.ts` (`createVisibleReadTracker()`,
+`birds/magpie/src/planning/conversation/openConversation.ts` (`openConversation()`) and
+`birds/magpie/src/planning/citations/citationsHelpers.ts` (`createVisibleReadTracker()`,
 `verifyFindings()`) run the parent side of the guarded planning RPC session
 and authenticate both model settlement and cited workspace lines before any
 planning progress or draft is saved.
@@ -2897,14 +2897,14 @@ planning progress or draft is saved.
 `birds/magpie/src/main.ts` reserves only a leading `--magpie-plan` (including
 malformed `--magpie-plan=...` forms so planning errors never fall back to
 ordinary coding) through the zero-dependency selector in
-`birds/magpie/src/planning/invocation.ts` and dynamically imports
-`runPlanning()` from `birds/magpie/src/planning/runPlanning.ts` only inside
+`birds/magpie/src/planning/invocationHelpers.ts` and dynamically imports
+`runPlanning()` from `birds/magpie/src/planning/runPlanning/runPlanning.ts` only inside
 the `--magpie-plan` branch, leaving ordinary `runBird()`, `--version`,
 `--help`, brand, extension order, locked model, and isolation unchanged without
 eagerly loading planning controllers or storage (including non-leading literals
 such as `magpie -- --magpie-plan` and child RPC launches).
 
-- **Strict argument grammar (`birds/magpie/src/planning/args.ts`):**
+- **Strict argument grammar (`birds/magpie/src/planning/args/`):**
   `parsePlanningArgs()` uses strict `node:util` `parseArgs` tokens with one
   shared `buildPlanningHelp()` builder and standalone `-h`/`--help` and
   `-v`/`--version` paths (zero network, zero spawns, zero directory creation).
@@ -2918,7 +2918,7 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   `--agent-dir`, etc.), generic pi approval (`-a`, bare `--approve`), approval
   during creation or answering, and malformed flags fail before doing any work,
   and planning arguments are never forwarded to pi.
-- **Terminal and pipe parity (`birds/magpie/src/planning/runPlanning.ts`):**
+- **Terminal and pipe parity (`birds/magpie/src/planning/runPlanning/`):**
   Interactive prompting activates only when stdin and stderr are both terminals
   and `--non-interactive` is unset. Core `askIfMissing()` asks for an omitted
   goal and `selectOption()` prompts for omitted depth (`full` first),
@@ -2960,7 +2960,7 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   fresh guarded child only when drafting is needed (retrying only Stage 2 after
   a failed draft); `--status`, partial `--answers`, `--decline`, and
   `--approve <64-hex>` require no running Ollama server or child RPC launch.
-- **Unified read-back review and stdout/stderr contract (`birds/magpie/src/planning/review.ts`):**
+- **Unified read-back review and stdout/stderr contract (`birds/magpie/src/planning/review/`):**
   `buildReview()` derives terminal and stdout JSON reviews from read-back
   disk state, displaying assumptions first, followed by findings and generated
   citations, answers, historical baseline results or

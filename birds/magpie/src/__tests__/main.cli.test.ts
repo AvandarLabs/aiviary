@@ -261,9 +261,9 @@ describe("Magpie's skill discovery", () => {
     expect(
       versionLoaded.some((url) => {
         return (
-          url.endsWith("/planning/runPlanning.ts") ||
-          url.endsWith("/planning/store.ts") ||
-          url.endsWith("/planning/args.ts")
+          url.includes("/planning/runPlanning/") ||
+          url.includes("/planning/store/") ||
+          url.includes("/planning/args/")
         );
       }),
     ).toBe(false);
@@ -277,16 +277,16 @@ describe("Magpie's skill discovery", () => {
     expect(
       helpLoaded.some((url) => {
         return (
-          url.endsWith("/planning/runPlanning.ts") ||
-          url.endsWith("/planning/store.ts") ||
-          url.endsWith("/planning/args.ts")
+          url.includes("/planning/runPlanning/") ||
+          url.includes("/planning/store/") ||
+          url.includes("/planning/args/")
         );
       }),
     ).toBe(false);
 
-    // Even importing `args.ts` directly must not eagerly load `store.ts`.
+    // Even importing `argsHelpers.ts` directly must not eagerly load `store/`.
     const argsPath = fileURLToPath(
-      new URL("../planning/args.ts", import.meta.url),
+      new URL("../planning/args/argsHelpers.ts", import.meta.url),
     );
     const argsProbe = spawnSync(
       process.execPath,
@@ -321,8 +321,8 @@ describe("Magpie's skill discovery", () => {
     expect(
       argsLoaded.some((url) => {
         return (
-          url.endsWith("/planning/store.ts") ||
-          url.endsWith("/planning/runPlanning.ts")
+          url.includes("/planning/store/") ||
+          url.includes("/planning/runPlanning/")
         );
       }),
     ).toBe(false);

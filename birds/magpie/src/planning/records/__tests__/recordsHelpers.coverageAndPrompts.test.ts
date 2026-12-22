@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { makeDeclarationDigestFromChecks } from "../../../guards/evidence/declarations/declarationsHelpers.ts";
-import { buildDraftPrompt, buildExplorationPrompt } from "../../runPlanning.ts";
+import {
+  buildDraftPrompt,
+  buildExplorationPrompt,
+} from "../../runPlanning/runPlanningPromptHelpers.ts";
 import type { PlanProgressRecord } from "../../store/store.types.ts";
 import type { TreeBinding } from "../../workspace/workspace.types.ts";
 import {
