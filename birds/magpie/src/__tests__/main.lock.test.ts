@@ -12,6 +12,13 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import magpieModelLock from "../../extensions/magpieModelLock.ts";
 import { MAGPIE_MODEL } from "../model/MagpieModelHelpers/MagpieModelHelpers.ts";
 import {
+  MAGPIE_PLAN_RPC_FLAG,
+  MAGPIE_PLAN_STATUS_KEY,
+  buildPlanningChildArgvSuffix,
+  buildPlanningRpcFlagValue,
+  parsePlanningStatusText,
+} from "../planning/readPolicy.ts";
+import {
   createObservedShowPayload,
   createObservedTagsPayload,
   createSyntheticPsPayload,
@@ -404,8 +411,14 @@ describe("magpieModelLock", () => {
 
 const _PLAN_RUN_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const _PLAN_NONCE = "fedcba9876543210fedcba9876543210";
-const _PLAN_TOKEN = `${_PLAN_RUN_ID}.${_PLAN_NONCE}`;
-const _PLAN_STATUS_KEY = "magpie-plan";
+const _PLAN_TOKEN = buildPlanningRpcFlagValue({
+  runId: _PLAN_RUN_ID,
+  correlation: _PLAN_NONCE,
+});
+const _PLAN_SUFFIX = buildPlanningChildArgvSuffix({
+  runId: _PLAN_RUN_ID,
+  correlation: _PLAN_NONCE,
+});
 
 type PlanningLockFixture = {
   root: string;
@@ -551,10 +564,12 @@ function _extractPlanStatusPayloads(
 ): Array<Record<string, unknown>> {
   return setStatus.mock.calls
     .filter((call) => {
-      return call[0] === _PLAN_STATUS_KEY && typeof call[1] === "string";
+      return call[0] === MAGPIE_PLAN_STATUS_KEY && typeof call[1] === "string";
     })
     .map((call) => {
-      return JSON.parse(call[1] as string) as Record<string, unknown>;
+      const parsed = parsePlanningStatusText(call[1]);
+      expect(parsed).toBeDefined();
+      return parsed as Record<string, unknown>;
     });
 }
 
@@ -608,23 +623,38 @@ describe("magpieModelLock planning RPC pinning", () => {
           argv: [
             "node",
             "pi",
+            "--extension",
+            "/tmp/ext.ts",
+            "--append-system-prompt",
+            "/tmp/SYSTEM.md",
+            "--theme",
+            "/tmp/magpie.json",
+            "--use-theme",
+            "magpie",
             "--offline",
-            "--mode",
-            "rpc",
-            "--no-session",
-            "--magpie-plan-rpc",
-            _PLAN_TOKEN,
+            "--no-approve",
+            "--no-skills",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-context-files",
+            "--model",
+            `${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}`,
+            "--models",
+            `${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}`,
+            ..._PLAN_SUFFIX,
           ],
           cwd: fixture.cwd,
           packageDir: fixture.packageDir,
         },
         async (wireRequests) => {
           const first = _createPlanningLockMockPi({
-            "magpie-plan-rpc": _PLAN_TOKEN,
+            [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN,
           });
           magpieModelLock(first.pi);
           expect(first.registerFlag).toHaveBeenCalledWith(
-            "magpie-plan-rpc",
+            MAGPIE_PLAN_RPC_FLAG,
             expect.objectContaining({ type: "string" }),
           );
 
@@ -677,6 +707,20 @@ describe("magpieModelLock planning RPC pinning", () => {
               ctxHandle.ctx,
             ),
           ).toMatchObject({ block: true });
+          await first.handlers.get("turn_end")?.(
+            {
+              type: "turn_end",
+              turnIndex: 0,
+              message: { role: "assistant", content: [], stopReason: "stop" },
+              toolResults: [],
+              messageEntryId: "m-0",
+              toolResultEntryIds: [],
+              entries: [],
+              continue: false,
+              outcome: "completed",
+            },
+            ctxHandle.ctx,
+          );
           await first.handlers.get("agent_settled")?.(
             { type: "agent_settled", aborted: false },
             ctxHandle.ctx,
@@ -711,7 +755,7 @@ describe("magpieModelLock planning RPC pinning", () => {
             ),
           ).toEqual({ action: "handled" });
 
-          // Second magpieModelLock on same owner refuses replacement without ready signal.
+          // Second magpieModelLock on same owner refuses replacement cleanly.
           const second = _createPlanningLockMockPi({
             "magpie-plan-rpc": _PLAN_TOKEN,
           });
@@ -942,22 +986,99 @@ describe("magpieModelLock planning RPC pinning", () => {
       },
       {
         label: "wrong mode",
-        argv: [
-          "node",
-          "pi",
-          "--mode",
-          "rpc",
-          "--no-session",
-          "--magpie-plan-rpc",
-          _PLAN_TOKEN,
-        ],
-        flags: { "magpie-plan-rpc": _PLAN_TOKEN },
+        argv: ["node", "pi", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
         cwd: fixture.cwd,
         mode: "print",
       },
+      {
+        label: "forbidden --skill prefix flag",
+        argv: ["node", "pi", "--skill", "./evil/SKILL.md", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --system-prompt prefix flag",
+        argv: ["node", "pi", "--system-prompt", "override", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --session-dir prefix flag",
+        argv: ["node", "pi", "--session-dir", "/tmp/s", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --agent-dir prefix flag",
+        argv: ["node", "pi", "--agent-dir", "/tmp/a", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --api-key prefix flag",
+        argv: ["node", "pi", "--api-key", "secret", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --tools prefix flag",
+        argv: ["node", "pi", "--tools", "bash,write", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --export prefix flag",
+        argv: ["node", "pi", "--export", "out.html", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --approve prefix flag",
+        argv: ["node", "pi", "--approve", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "equals-syntax prefix flag",
+        argv: ["node", "pi", "--extension=foo.ts", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --help prefix flag",
+        argv: ["node", "pi", "--help", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "forbidden --list-models prefix flag",
+        argv: ["node", "pi", "--list-models", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
+      {
+        label: "unknown short prefix flag",
+        argv: ["node", "pi", "-x", ..._PLAN_SUFFIX],
+        flags: { [MAGPIE_PLAN_RPC_FLAG]: _PLAN_TOKEN },
+        cwd: fixture.cwd,
+        mode: "rpc",
+      },
     ];
     try {
-      for (const testCase of cases) {
+      await cases.reduce<Promise<void>>(async (previous, testCase) => {
+        await previous;
         await _withLockEnvironment(
           {
             argv: testCase.argv,
@@ -994,7 +1115,7 @@ describe("magpieModelLock planning RPC pinning", () => {
             );
           },
         );
-      }
+      }, Promise.resolve());
     } finally {
       fixture.cleanup();
     }

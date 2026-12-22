@@ -365,14 +365,16 @@ async function _resolvePlanningStartupWorkspace(
   }
 }
 
+type EmitPlanningReadyStatusOptions = {
+  controller: GuardController;
+  planning: PlanningGuardRuntime;
+  workspace: Awaited<ReturnType<typeof createWorkspace>>;
+  ctx: ExtensionContext;
+};
+
 /** Activates planning policy and emits the single `ready` RPC status. */
 function _emitPlanningReadyStatus(
-  options: Readonly<{
-    controller: GuardController;
-    planning: PlanningGuardRuntime;
-    workspace: Awaited<ReturnType<typeof createWorkspace>>;
-    ctx: ExtensionContext;
-  }>,
+  options: Readonly<EmitPlanningReadyStatusOptions>,
 ): void {
   const { controller, planning, workspace, ctx } = options;
   const stillHealthy =
@@ -453,14 +455,16 @@ function _checkPlanningStartPreconditions(
   return true;
 }
 
+type PlanningSessionStartOptions = {
+  controller: GuardController;
+  planning: PlanningGuardRuntime;
+  event: unknown;
+  ctx: ExtensionContext;
+};
+
 /** Emits `magpie-plan` ready status once after M3 and workspace checks pass. */
 async function _onPlanningSessionStart(
-  options: Readonly<{
-    controller: GuardController;
-    planning: PlanningGuardRuntime;
-    event: unknown;
-    ctx: ExtensionContext;
-  }>,
+  options: Readonly<PlanningSessionStartOptions>,
 ): Promise<void> {
   const { controller, planning, event, ctx } = options;
   rememberControllerSessionManager({ controller, ctx });
@@ -485,6 +489,36 @@ async function _onPlanningSessionStart(
     workspace: resolved.workspace,
     ctx,
   });
+}
+
+/** Refuses direct `user_bash` in planning mode and latches failure. */
+function _onPlanningUserBash(
+  options: Readonly<{
+    controller: GuardController;
+    planning: PlanningGuardRuntime;
+  }>,
+): {
+  result: {
+    output: string;
+    exitCode: number;
+    cancelled: boolean;
+    truncated: boolean;
+  };
+} {
+  const reason = "Magpie refused direct bash execution in planning mode.";
+  _failPlanningPolicy({
+    controller: options.controller,
+    planning: options.planning,
+    reason,
+  });
+  return {
+    result: {
+      output: reason,
+      exitCode: 1,
+      cancelled: true,
+      truncated: false,
+    },
+  };
 }
 
 /** Registers planning-only lifecycle, abort-observer, and readiness hooks. */
@@ -513,19 +547,19 @@ function _registerPlanningLifecycleHooks(controller: GuardController): void {
       });
       return { cancel: true };
     }),
+    pi.on("user_bash", () => {
+      return _onPlanningUserBash({ controller, planning });
+    }),
     pi.on("session_start", (event, ctx) => {
       return _onPlanningSessionStart({ controller, planning, event, ctx });
     }),
     pi.on("input", (_event, ctx) => {
-      if (
-        controller.isDisposed ||
-        !isSessionActiveAndUnblocked(controller) ||
-        !planning.isReady() ||
-        readContextMode(ctx) !== "rpc"
-      ) {
-        return { action: "handled" };
-      }
-      return undefined;
+      const canPrompt =
+        !controller.isDisposed &&
+        isSessionActiveAndUnblocked(controller) &&
+        planning.isReady() &&
+        readContextMode(ctx) === "rpc";
+      return canPrompt ? undefined : { action: "handled" };
     }),
   ];
   subscriptions.forEach((unsubscribe) => {

@@ -12,6 +12,11 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  MAGPIE_PLAN_STATUS_KEY,
+  parsePlanningStatusText,
+  type PlanningStatusPayload,
+} from "../../../planning/readPolicy.ts";
 import { createDeferred } from "../../../runtime/bindSession/__tests__/bindSessionHarnessHelpers.ts";
 import { enumerateDetailed } from "../../checkpoint/enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
 import {
@@ -40,7 +45,6 @@ import {
 } from "./bindGuardsTestHelpers.ts";
 
 const _execFileAsync = promisify(execFile);
-const _PLAN_STATUS_KEY = "magpie-plan";
 const _RUN_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const _CORRELATION = "0123456789abcdef0123456789abcdef";
 
@@ -50,36 +54,66 @@ afterEach(async () => {
   await suite.cleanupAll();
 });
 
+type PlanningSideEffectSpies = {
+  authorizeFn: ReturnType<
+    typeof vi.fn<NonNullable<BindGuardsOptions["authorizeFn"]>>
+  >;
+  captureFn: ReturnType<
+    typeof vi.fn<NonNullable<BindGuardsOptions["captureFn"]>>
+  >;
+  openLedgerFn: ReturnType<
+    typeof vi.fn<NonNullable<BindGuardsOptions["openLedgerFn"]>>
+  >;
+  runChecksFn: ReturnType<
+    typeof vi.fn<NonNullable<BindGuardsOptions["runChecksFn"]>>
+  >;
+};
+
 type PlanningHarnessBundle = {
   fixture: SafetyTempFixture;
   harness: GuardTestHarness;
-  spies: {
-    authorizeFn: ReturnType<typeof vi.fn>;
-    captureFn: ReturnType<typeof vi.fn>;
-    openLedgerFn: ReturnType<typeof vi.fn>;
-    runChecksFn: ReturnType<typeof vi.fn>;
-  };
+  spies: PlanningSideEffectSpies;
 };
 
-type ParsedPlanStatus = {
-  version: number;
-  phase: string;
-  runId: string;
-  correlation: string;
-  cwd: string;
-  promptOrdinal: number;
+type CreatePlanningHarnessOptions = {
+  fixture: SafetyTempFixture;
+  mode?: "rpc" | "tui" | "print" | "json";
+  startSession?: boolean;
+  emitSessionStart?: boolean;
+  signal?: AbortSignal;
+  planningOverrides?: Partial<PlanningGuardBinding>;
+  bindOverrides?: Partial<BindGuardsOptions>;
 };
 
-/** Extracts and parses all emitted `magpie-plan` RPC status payloads. */
+type ToolOutcomeRecord = {
+  block?: boolean;
+  reason?: string;
+  terminate?: boolean;
+};
+
+/** Runs an async callback serially over `items` in order. */
+async function _runSerially<TItem>(
+  items: readonly TItem[],
+  step: (item: TItem, index: number) => Promise<void>,
+): Promise<void> {
+  await items.reduce<Promise<void>>(async (previous, item, index) => {
+    await previous;
+    await step(item, index);
+  }, Promise.resolve());
+}
+
+/** Extracts and validates all emitted `magpie-plan` RPC status payloads. */
 function _getPlanStatuses(
   harness: Readonly<GuardTestHarness>,
-): ParsedPlanStatus[] {
+): PlanningStatusPayload[] {
   return harness.ctxHandle.setStatus.mock.calls
     .filter((call) => {
-      return call[0] === _PLAN_STATUS_KEY && typeof call[1] === "string";
+      return call[0] === MAGPIE_PLAN_STATUS_KEY && typeof call[1] === "string";
     })
     .map((call) => {
-      return JSON.parse(call[1] as string) as ParsedPlanStatus;
+      const parsed = parsePlanningStatusText(call[1]);
+      expect(parsed).toBeDefined();
+      return parsed as PlanningStatusPayload;
     });
 }
 
@@ -105,30 +139,29 @@ async function _createDateWorkspaceFixture(
   return fixture;
 }
 
+/** Creates spies that fail if any non-planning side effect runs. */
+function _createForbiddenSideEffectSpies(): PlanningSideEffectSpies {
+  return {
+    authorizeFn: vi.fn(async () => {
+      return { block: false as const };
+    }),
+    captureFn: vi.fn(async () => {
+      throw new Error("captureFn must never run in planning mode");
+    }),
+    openLedgerFn: vi.fn(async () => {
+      throw new Error("openLedgerFn must never run in planning mode");
+    }),
+    runChecksFn: vi.fn(async () => {
+      throw new Error("runChecksFn must never run in planning mode");
+    }),
+  };
+}
+
 /** Builds a wired planning `GuardTestHarness` with zero-side-effect spies. */
 async function _createPlanningHarness(
-  options: Readonly<{
-    fixture: SafetyTempFixture;
-    mode?: "rpc" | "tui" | "print" | "json";
-    startSession?: boolean;
-    emitSessionStart?: boolean;
-    signal?: AbortSignal;
-    planningOverrides?: Partial<PlanningGuardBinding>;
-    bindOverrides?: Partial<BindGuardsOptions>;
-  }>,
+  options: Readonly<CreatePlanningHarnessOptions>,
 ): Promise<PlanningHarnessBundle> {
-  const authorizeFn = vi.fn(async () => {
-    return { block: false as const };
-  });
-  const captureFn = vi.fn(async () => {
-    throw new Error("captureFn must never run in planning mode");
-  });
-  const openLedgerFn = vi.fn(async () => {
-    throw new Error("openLedgerFn must never run in planning mode");
-  });
-  const runChecksFn = vi.fn(async () => {
-    throw new Error("runChecksFn must never run in planning mode");
-  });
+  const spies = _createForbiddenSideEffectSpies();
   const planning: PlanningGuardBinding = {
     runId: _RUN_ID,
     correlation: _CORRELATION,
@@ -143,10 +176,7 @@ async function _createPlanningHarness(
     startSession: options.startSession ?? true,
     bindOverrides: {
       packageDir: options.fixture.packageDir,
-      authorizeFn,
-      captureFn,
-      openLedgerFn,
-      runChecksFn,
+      ...spies,
       planning,
       ...options.bindOverrides,
     },
@@ -159,11 +189,7 @@ async function _createPlanningHarness(
       harness.ctxHandle.ctx,
     );
   }
-  return {
-    fixture: options.fixture,
-    harness,
-    spies: { authorizeFn, captureFn, openLedgerFn, runChecksFn },
-  };
+  return { fixture: options.fixture, harness, spies };
 }
 
 /** Asserts that no mutation, checkpoint, ledger, check, or consent ran. */
@@ -177,7 +203,7 @@ function _expectZeroSideEffectCalls(
   expect(bundle.harness.ctxHandle.confirm).not.toHaveBeenCalled();
 }
 
-/** Starts one prompt turn via `before_agent_start`, `agent_start`, `turn_start`. */
+/** Starts one prompt turn via start hooks and `turn_start`. */
 async function _startPromptTurn(
   harness: Readonly<GuardTestHarness>,
   turnIndex = 0,
@@ -199,8 +225,42 @@ async function _startPromptTurn(
   );
 }
 
+/** Emits a `turn_end` event with the given assistant `stopReason`. */
+async function _emitAssistantTurnEnd(
+  options: Readonly<{
+    harness: GuardTestHarness;
+    turnIndex?: number;
+    stopReason?: "stop" | "toolUse" | "aborted" | "error" | "length";
+    toolResultCount?: number;
+  }>,
+): Promise<void> {
+  const {
+    harness,
+    turnIndex = 0,
+    stopReason = "stop",
+    toolResultCount = 0,
+  } = options;
+  await harness.ext.emit(
+    "turn_end",
+    {
+      type: "turn_end",
+      turnIndex,
+      message: { role: "assistant", content: [], stopReason },
+      toolResults: Array.from({ length: toolResultCount }, () => {
+        return { role: "toolResult" };
+      }),
+      messageEntryId: `msg-${turnIndex}`,
+      toolResultEntryIds: [],
+      entries: [],
+      continue: false,
+      outcome: "completed",
+    },
+    harness.ctxHandle.ctx,
+  );
+}
+
 /** Creates a mixed batch of write, edit, bash, and unknown tool calls. */
-function _makeMixedDeniedBatch(prefix: string): ToolCallEvent[] {
+function _createMixedDeniedBatch(prefix: string): ToolCallEvent[] {
   return [
     {
       type: "tool_call",
@@ -229,23 +289,20 @@ function _makeMixedDeniedBatch(prefix: string): ToolCallEvent[] {
   ];
 }
 
-/** Emits a list of tool calls and casts each outcome to a block record. */
+/** Emits tool calls sequentially and collects each outcome record. */
 async function _emitToolCalls(
   harness: Readonly<GuardTestHarness>,
   calls: readonly ToolCallEvent[],
-): Promise<
-  Array<{ block?: boolean; reason?: string; terminate?: boolean } | undefined>
-> {
-  const results: Array<
-    { block?: boolean; reason?: string; terminate?: boolean } | undefined
-  > = [];
-  for (const call of calls) {
-    results.push(
-      (await harness.ext.emit("tool_call", call, harness.ctxHandle.ctx)) as
-        | { block?: boolean; reason?: string; terminate?: boolean }
-        | undefined,
-    );
-  }
+): Promise<Array<ToolOutcomeRecord | undefined>> {
+  const results: Array<ToolOutcomeRecord | undefined> = [];
+  await _runSerially(calls, async (call) => {
+    const outcome = (await harness.ext.emit(
+      "tool_call",
+      call,
+      harness.ctxHandle.ctx,
+    )) as ToolOutcomeRecord | undefined;
+    results.push(outcome);
+  });
   return results;
 }
 
@@ -302,7 +359,10 @@ describe("bindGuards planning read-only policy and settlement", () => {
     ]);
 
     await _startPromptTurn(harness, 0);
-    const blocked1 = await _emitToolCalls(harness, _makeMixedDeniedBatch("p1"));
+    const blocked1 = await _emitToolCalls(
+      harness,
+      _createMixedDeniedBatch("p1"),
+    );
     expect(
       blocked1.map((result) => {
         return result?.block;
@@ -359,7 +419,7 @@ describe("bindGuards planning read-only policy and settlement", () => {
     );
     const blockedCont = await _emitToolCalls(
       harness,
-      _makeMixedDeniedBatch("p1-cont"),
+      _createMixedDeniedBatch("p1-cont"),
     );
     expect(
       blockedCont.map((result) => {
@@ -373,7 +433,7 @@ describe("bindGuards planning read-only policy and settlement", () => {
         harness.ctxHandle.ctx,
       ),
     ).toBeUndefined();
-
+    await _emitAssistantTurnEnd({ harness, turnIndex: 1, stopReason: "stop" });
     await harness.ext.emit(
       "agent_settled",
       { type: "agent_settled", aborted: false },
@@ -382,7 +442,10 @@ describe("bindGuards planning read-only policy and settlement", () => {
 
     // Second prompt stays read-only and advances promptOrdinal to 2.
     await _startPromptTurn(harness, 0);
-    const blocked2 = await _emitToolCalls(harness, _makeMixedDeniedBatch("p2"));
+    const blocked2 = await _emitToolCalls(
+      harness,
+      _createMixedDeniedBatch("p2"),
+    );
     expect(
       blocked2.map((result) => {
         return result?.block;
@@ -395,6 +458,7 @@ describe("bindGuards planning read-only policy and settlement", () => {
         harness.ctxHandle.ctx,
       ),
     ).toBeUndefined();
+    await _emitAssistantTurnEnd({ harness, turnIndex: 0, stopReason: "stop" });
     await harness.ext.emit(
       "agent_settled",
       { type: "agent_settled", aborted: false },
@@ -466,17 +530,17 @@ describe("bindGuards planning read-only policy and settlement", () => {
       ".git/HEAD",
       ".git/config",
     ];
-    for (const [index, badPath] of deniedPaths.entries()) {
+    await _runSerially(deniedPaths, async (badPath, index) => {
       const outcome = (await harness.ext.emit(
         "tool_call",
         makeReadToolCallFromPath(`bad-path-${index}`, badPath),
         harness.ctxHandle.ctx,
-      )) as { block?: boolean; reason?: string } | undefined;
+      )) as ToolOutcomeRecord | undefined;
       expect(outcome?.block, `Expected path to be blocked: ${badPath}`).toBe(
         true,
       );
       expect(typeof outcome?.reason).toBe("string");
-    }
+    });
 
     const badPagingInputs: Array<Record<string, unknown>> = [
       { path: "src/date.ts", offset: 0 },
@@ -490,7 +554,7 @@ describe("bindGuards planning read-only policy and settlement", () => {
       { path: "src/date.ts", offset: "1" },
       { path: "src/date.ts", file_path: "src/date.ts" },
     ];
-    for (const [index, input] of badPagingInputs.entries()) {
+    await _runSerially(badPagingInputs, async (input, index) => {
       const outcome = (await harness.ext.emit(
         "tool_call",
         {
@@ -500,9 +564,9 @@ describe("bindGuards planning read-only policy and settlement", () => {
           input,
         },
         harness.ctxHandle.ctx,
-      )) as { block?: boolean } | undefined;
+      )) as ToolOutcomeRecord | undefined;
       expect(outcome?.block).toBe(true);
-    }
+    });
 
     expect(
       await harness.ext.emit(
@@ -560,7 +624,7 @@ describe("bindGuards planning read-only policy and settlement", () => {
       "tool_call",
       makeReadToolCallFromPath("swap-symlink", "src/date.ts"),
       harness.ctxHandle.ctx,
-    )) as { block?: boolean; reason?: string } | undefined;
+    )) as ToolOutcomeRecord | undefined;
     expect(symlinkSwapOutcome?.block).toBe(true);
 
     // Restore regular file and test inode swap after pi-read resolution.
@@ -575,7 +639,7 @@ describe("bindGuards planning read-only policy and settlement", () => {
       "tool_call",
       makeReadToolCallFromPath("swap-inode", "src/date.ts"),
       harness.ctxHandle.ctx,
-    )) as { block?: boolean; reason?: string } | undefined;
+    )) as ToolOutcomeRecord | undefined;
     expect(inodeSwapOutcome?.block).toBe(true);
 
     // Unexpected errors must return explicit block, never throw.
@@ -584,13 +648,13 @@ describe("bindGuards planning read-only policy and settlement", () => {
       "tool_call",
       makeReadToolCallFromPath("throw-err", "src/date.ts"),
       harness.ctxHandle.ctx,
-    )) as { block?: boolean; reason?: string } | undefined;
+    )) as ToolOutcomeRecord | undefined;
     expect(throwOutcome?.block).toBe(true);
     expect(typeof throwOutcome?.reason).toBe("string");
     _expectZeroSideEffectCalls(bundle);
   });
 
-  it("rechecks cancellation, wall-time deadline, and session liveness after admission waits", async () => {
+  it("rechecks cancellation, deadline, liveness, settling, unready-started runs, and post-wait ctx.cwd drift", async () => {
     const fixture = await _createDateWorkspaceFixture({ git: false });
 
     // Cancellation during wait.
@@ -670,6 +734,76 @@ describe("bindGuards planning read-only policy and settlement", () => {
     });
     livenessDeferred.resolve();
     expect(await pendingLive).toMatchObject({ block: true });
+
+    // Settling started while read admission is still awaiting enumeration.
+    const settlingDeferred = createDeferred<void>();
+    const settlingBundle = await _createPlanningHarness({
+      fixture,
+      planningOverrides: {
+        enumerateDetailedFn: async (enumOptions) => {
+          const result = await enumerateDetailed(enumOptions);
+          await settlingDeferred.promise;
+          return result;
+        },
+      },
+    });
+    await _startPromptTurn(settlingBundle.harness, 0);
+    const pendingWhileSettling = settlingBundle.harness.ext.emit(
+      "tool_call",
+      makeReadToolCallFromPath("wait-settling", "src/date.ts"),
+      settlingBundle.harness.ctxHandle.ctx,
+    );
+    const settlingPromise = settlingBundle.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      settlingBundle.harness.ctxHandle.ctx,
+    );
+    settlingDeferred.resolve();
+    expect(await pendingWhileSettling).toMatchObject({ block: true });
+    await settlingPromise;
+
+    // Unready-started run stays blocked even if session_start activates later.
+    const lateReadyBundle = await _createPlanningHarness({
+      fixture,
+      emitSessionStart: false,
+    });
+    await _startPromptTurn(lateReadyBundle.harness, 0);
+    await lateReadyBundle.harness.ext.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      lateReadyBundle.harness.ctxHandle.ctx,
+    );
+    expect(
+      await lateReadyBundle.harness.ext.emit(
+        "tool_call",
+        makeReadToolCallFromPath("late-ready-read", "src/date.ts"),
+        lateReadyBundle.harness.ctxHandle.ctx,
+      ),
+    ).toMatchObject({ block: true });
+
+    // Mutating ctx.cwd during makeWorkspacePathFromInput blocks admission.
+    const driftCtxRef: { ctx?: Record<string, unknown> } = {};
+    const cwdDriftBundle = await _createPlanningHarness({
+      fixture,
+      planningOverrides: {
+        makeWorkspacePathFromInputFn: async (pathOptions) => {
+          const result = await makeWorkspacePathFromInput(pathOptions);
+          if (driftCtxRef.ctx !== undefined) {
+            driftCtxRef.ctx["cwd"] = fixture.outsideDir;
+          }
+          return result;
+        },
+      },
+    });
+    driftCtxRef.ctx = cwdDriftBundle.harness.ctxHandle.ctx;
+    await _startPromptTurn(cwdDriftBundle.harness, 0);
+    expect(
+      await cwdDriftBundle.harness.ext.emit(
+        "tool_call",
+        makeReadToolCallFromPath("post-wait-cwd-drift", "src/date.ts"),
+        cwdDriftBundle.harness.ctxHandle.ctx,
+      ),
+    ).toMatchObject({ block: true });
   });
 
   it("preserves 60m wall-time, 100-turn, and 20-unchanged-tool-turn budgets including blocked calls and retries while preserving ordinary diagnostics", async () => {
@@ -687,21 +821,26 @@ describe("bindGuards planning read-only policy and settlement", () => {
       { type: "agent_start" },
       unchangedBundle.harness.ctxHandle.ctx,
     );
-    for (let turn = 0; turn < 10; turn += 1) {
-      await emitTurnWithTools({
-        ext: unchangedBundle.harness.ext,
-        ctx: unchangedBundle.harness.ctxHandle.ctx,
-        turnIndex: turn,
-        toolCalls: [
-          {
-            type: "tool_call",
-            toolCallId: `blk-${turn}`,
-            toolName: "bash",
-            input: { command: `echo blocked-${turn}` },
-          },
-        ],
-      });
-    }
+    await _runSerially(
+      Array.from({ length: 10 }, (_unused, index) => {
+        return index;
+      }),
+      async (turn) => {
+        await emitTurnWithTools({
+          ext: unchangedBundle.harness.ext,
+          ctx: unchangedBundle.harness.ctxHandle.ctx,
+          turnIndex: turn,
+          toolCalls: [
+            {
+              type: "tool_call",
+              toolCallId: `blk-${turn}`,
+              toolName: "bash",
+              input: { command: `echo blocked-${turn}` },
+            },
+          ],
+        });
+      },
+    );
     await unchangedBundle.harness.ext.emit(
       "agent_end",
       { type: "agent_end", messages: [] },
@@ -712,21 +851,26 @@ describe("bindGuards planning read-only policy and settlement", () => {
       { type: "agent_start" },
       unchangedBundle.harness.ctxHandle.ctx,
     );
-    for (let turn = 10; turn < MAX_UNCHANGED_TURNS; turn += 1) {
-      await emitTurnWithTools({
-        ext: unchangedBundle.harness.ext,
-        ctx: unchangedBundle.harness.ctxHandle.ctx,
-        turnIndex: turn,
-        toolCalls: [
-          {
-            type: "tool_call",
-            toolCallId: `w-${turn}`,
-            toolName: "write",
-            input: { path: `f-${turn}.txt`, content: "no" },
-          },
-        ],
-      });
-    }
+    await _runSerially(
+      Array.from({ length: MAX_UNCHANGED_TURNS - 10 }, (_unused, offset) => {
+        return offset + 10;
+      }),
+      async (turn) => {
+        await emitTurnWithTools({
+          ext: unchangedBundle.harness.ext,
+          ctx: unchangedBundle.harness.ctxHandle.ctx,
+          turnIndex: turn,
+          toolCalls: [
+            {
+              type: "tool_call",
+              toolCallId: `w-${turn}`,
+              toolName: "write",
+              input: { path: `f-${turn}.txt`, content: "no" },
+            },
+          ],
+        });
+      },
+    );
     expect(unchangedBundle.harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
     await unchangedBundle.harness.ext.emit(
       "agent_settled",
@@ -746,14 +890,19 @@ describe("bindGuards planning read-only policy and settlement", () => {
       { type: "before_agent_start" },
       turnsBundle.harness.ctxHandle.ctx,
     );
-    for (let turn = 0; turn < MAX_RUN_TURNS; turn += 1) {
-      await emitTurnWithTools({
-        ext: turnsBundle.harness.ext,
-        ctx: turnsBundle.harness.ctxHandle.ctx,
-        turnIndex: turn,
-        toolResultCount: 0,
-      });
-    }
+    await _runSerially(
+      Array.from({ length: MAX_RUN_TURNS }, (_unused, index) => {
+        return index;
+      }),
+      async (turn) => {
+        await emitTurnWithTools({
+          ext: turnsBundle.harness.ext,
+          ctx: turnsBundle.harness.ctxHandle.ctx,
+          turnIndex: turn,
+          toolResultCount: 0,
+        });
+      },
+    );
     await turnsBundle.harness.ext.emit(
       "turn_start",
       { type: "turn_start", turnIndex: MAX_RUN_TURNS, timestamp: 0 },
@@ -791,8 +940,48 @@ describe("bindGuards planning read-only policy and settlement", () => {
     expect(_getPlanStatuses(wallBundle.harness)).toHaveLength(1);
   });
 
-  it("refuses clean settlement on delayed abort, queued messages, failure, expiry, replacement, or missing readiness", async () => {
+  it("refuses clean settlement on non-stop outcomes, dangling turn_start, delayed abort, queue, failure, replacement, or missing readiness", async () => {
     const fixture = await _createDateWorkspaceFixture({ git: false });
+
+    // Non-"stop" assistant outcomes and dangling turn_start must not settle.
+    const stopBundle = await _createPlanningHarness({ fixture });
+    const rejectedStopReasons = [
+      "toolUse",
+      "length",
+      "error",
+      "aborted",
+    ] as const;
+    await _runSerially(rejectedStopReasons, async (stopReason) => {
+      await _startPromptTurn(stopBundle.harness, 0);
+      await _emitAssistantTurnEnd({
+        harness: stopBundle.harness,
+        turnIndex: 0,
+        stopReason,
+      });
+      await stopBundle.harness.ext.emit(
+        "agent_settled",
+        { type: "agent_settled", aborted: false },
+        stopBundle.harness.ctxHandle.ctx,
+      );
+    });
+    // Dangling turn_start after a prior turn_end with stopReason "stop".
+    await _startPromptTurn(stopBundle.harness, 0);
+    await _emitAssistantTurnEnd({
+      harness: stopBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
+    await stopBundle.harness.ext.emit(
+      "turn_start",
+      { type: "turn_start", turnIndex: 1, timestamp: 0 },
+      stopBundle.harness.ctxHandle.ctx,
+    );
+    await stopBundle.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      stopBundle.harness.ctxHandle.ctx,
+    );
+    expect(_getPlanStatuses(stopBundle.harness)).toHaveLength(1);
 
     // Delayed abort observed during settlement drain.
     let triggerObservedAbort: (() => void) | undefined;
@@ -815,6 +1004,11 @@ describe("bindGuards planning read-only policy and settlement", () => {
     });
     expect(_getPlanStatuses(delayedBundle.harness)).toHaveLength(1);
     await _startPromptTurn(delayedBundle.harness, 0);
+    await _emitAssistantTurnEnd({
+      harness: delayedBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
     pauseSettlementCwd = true;
     const settlingPromise = delayedBundle.harness.ext.emit(
       "agent_settled",
@@ -826,7 +1020,7 @@ describe("bindGuards planning read-only policy and settlement", () => {
     await settlingPromise;
     expect(_getPlanStatuses(delayedBundle.harness)).toHaveLength(1);
 
-    // Replacement during settlement prevents old prompt from emitting while next prompt gets ordinal 2.
+    // Replacement during settlement suppresses old prompt; next gets ordinal 2.
     let pauseReplaceCwd = false;
     const replaceDeferred = createDeferred<string>();
     const replaceBundle = await _createPlanningHarness({
@@ -842,6 +1036,11 @@ describe("bindGuards planning read-only policy and settlement", () => {
       },
     });
     await _startPromptTurn(replaceBundle.harness, 0);
+    await _emitAssistantTurnEnd({
+      harness: replaceBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
     pauseReplaceCwd = true;
     const firstSettle = replaceBundle.harness.ext.emit(
       "agent_settled",
@@ -849,6 +1048,11 @@ describe("bindGuards planning read-only policy and settlement", () => {
       replaceBundle.harness.ctxHandle.ctx,
     );
     await _startPromptTurn(replaceBundle.harness, 0);
+    await _emitAssistantTurnEnd({
+      harness: replaceBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
     replaceDeferred.resolve(fixture.cwd);
     await firstSettle;
     expect(_getPlanStatuses(replaceBundle.harness)).toHaveLength(1);
@@ -862,9 +1066,14 @@ describe("bindGuards planning read-only policy and settlement", () => {
       expect.objectContaining({ phase: "settled", promptOrdinal: 2 }),
     ]);
 
-    // Prior clean settlement cannot authenticate a subsequent failed/aborted/queued prompt.
+    // Prior clean settlement never authenticates later failed/queued prompts.
     const queueBundle = await _createPlanningHarness({ fixture });
     await _startPromptTurn(queueBundle.harness, 0);
+    await _emitAssistantTurnEnd({
+      harness: queueBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
     await queueBundle.harness.ext.emit(
       "agent_settled",
       { type: "agent_settled", aborted: false },
@@ -876,6 +1085,11 @@ describe("bindGuards planning read-only policy and settlement", () => {
     ]);
 
     await _startPromptTurn(queueBundle.harness, 0);
+    await _emitAssistantTurnEnd({
+      harness: queueBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
     queueBundle.harness.ctxHandle.setPendingMessages(true);
     await queueBundle.harness.ext.emit(
       "agent_settled",
@@ -886,6 +1100,11 @@ describe("bindGuards planning read-only policy and settlement", () => {
 
     queueBundle.harness.ctxHandle.setPendingMessages(false);
     await _startPromptTurn(queueBundle.harness, 0);
+    await _emitAssistantTurnEnd({
+      harness: queueBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
     await queueBundle.harness.ext.emit(
       "agent_settled",
       { type: "agent_settled", aborted: undefined },
@@ -895,6 +1114,11 @@ describe("bindGuards planning read-only policy and settlement", () => {
 
     // M3 failure during prompt prevents clean settlement.
     await _startPromptTurn(queueBundle.harness, 0);
+    await _emitAssistantTurnEnd({
+      harness: queueBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
     queueBundle.harness.session.fail({
       available: false,
       code: "input-unverified",
@@ -908,7 +1132,25 @@ describe("bindGuards planning read-only policy and settlement", () => {
     );
     expect(_getPlanStatuses(queueBundle.harness)).toHaveLength(2);
 
-    // Missing readiness: no session_start -> no ready status, read blocked, no settled status.
+    // Direct user_bash is refused and latches planning failure.
+    const bashBundle = await _createPlanningHarness({ fixture });
+    expect(
+      await bashBundle.harness.ext.emit(
+        "user_bash",
+        {
+          type: "user_bash",
+          command: "echo hi",
+          excludeFromContext: false,
+          cwd: fixture.cwd,
+        },
+        bashBundle.harness.ctxHandle.ctx,
+      ),
+    ).toMatchObject({
+      result: { cancelled: true, exitCode: 1 },
+    });
+    expect(bashBundle.harness.session.getFailure()).toBeDefined();
+
+    // Missing readiness blocks input/reads and emits no planning status.
     const unreadyBundle = await _createPlanningHarness({
       fixture,
       emitSessionStart: false,
@@ -929,6 +1171,11 @@ describe("bindGuards planning read-only policy and settlement", () => {
         unreadyBundle.harness.ctxHandle.ctx,
       ),
     ).toMatchObject({ block: true });
+    await _emitAssistantTurnEnd({
+      harness: unreadyBundle.harness,
+      turnIndex: 0,
+      stopReason: "stop",
+    });
     await unreadyBundle.harness.ext.emit(
       "agent_settled",
       { type: "agent_settled", aborted: false },
@@ -942,6 +1189,20 @@ describe("bindGuards planning read-only policy and settlement", () => {
       startSession: false,
     });
     expect(_getPlanStatuses(coldM3Bundle.harness)).toHaveLength(0);
+
+    // Status codec rejects relative cwd paths.
+    expect(
+      parsePlanningStatusText(
+        JSON.stringify({
+          version: 1,
+          phase: "ready",
+          runId: _RUN_ID,
+          correlation: _CORRELATION,
+          cwd: "relative/path",
+          promptOrdinal: 0,
+        }),
+      ),
+    ).toBeUndefined();
   });
 
   it("rejects binding planning mode together with readChecks", async () => {

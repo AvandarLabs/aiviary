@@ -2690,23 +2690,33 @@ touching ordinary M5 launches or falling back to coding on any failure.
   option's value are ignored so ordinary M5 binding stays unchanged. When
   `--magpie-plan-rpc` appears as a flag before `--`, Magpie requires the exact
   fixed suffix `--mode rpc --no-session --magpie-plan-rpc <runId>.<nonce>`
-  (32-hex `runId`, 16-to-64-hex `nonce`), pins planning mode once per process
-  `SessionOwner`, binds M4 once with `planning` and without `readChecks`
-  (mutually exclusive in `bindGuards()`), and confirms parsed `pi.getFlag()`
-  values at `session_start`. Missing or malformed values, `=` syntax, mixed
-  `--magpie-checks` mode, wrong `ctx.mode` or `ctx.cwd`, failed workspace
-  validation, `session_before_switch`, or session replacement/reload latch a
-  session failure immediately with zero `magpie-plan` ready signal and never
-  fall back to ordinary coding.
+  (32-hex `runId`, 16-to-64-hex `nonce`), restricts all preceding prefix flags
+  to an explicit allowlist of the isolated launcher's exact flags without `=`
+  syntax (`--extension`, `--append-system-prompt`, `--theme`, `--use-theme`,
+  `--offline`, `--no-approve`, `--no-skills`, `--no-extensions`, `--no-mcp`,
+  `--no-prompt-templates`, `--no-themes`, `--no-context-files`, `--model`,
+  `--models`), pins planning mode once per process `SessionOwner`, binds M4
+  once with `planning` and without `readChecks` (mutually exclusive in
+  `bindGuards()`), and confirms parsed `pi.getFlag()` values at
+  `session_start`. Missing or malformed values, `=` syntax, forbidden prefix
+  flags (such as `--skill`, `--system-prompt`, `--session-dir`, `--tools`,
+  `--export`, or `--approve`), mixed `--magpie-checks` mode, wrong `ctx.mode`
+  or `ctx.cwd`, failed workspace validation, direct `user_bash` execution,
+  `session_before_switch` (`new`, `fork`, or non-M3-cancelled switches; under
+  `--no-session`, `resume` is cancelled first by M3's `onSessionBeforeSwitch`
+  before planning hooks run), or session replacement/reload latch a session
+  failure immediately with zero `magpie-plan` ready signal and never fall back
+  to ordinary coding.
 - **Dedicated `magpie-plan` RPC status signals:** Planning children communicate
   readiness and clean prompt settlement only through `ctx.ui.setStatus` on key
   `magpie-plan` (`MAGPIE_PLAN_STATUS_KEY`), serialized as strict version-1 JSON
-  carrying `{ version: 1, phase, runId, correlation, cwd, promptOrdinal }`:
+  carrying `{ version: 1, phase, runId, correlation, cwd, promptOrdinal }` (with
+  an absolute `cwd`):
 
-| Signal phase | `promptOrdinal` | Required preconditions before emission                                                                                                                                                                                                                                                                                                                                                                                           |
-| ------------ | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"ready"`    | `0`             | Initial `startup` `session_start` only; M3 session current, ready, and unblocked; `ctx.mode === "rpc"`; parsed `pi.getFlag("magpie-plan-rpc")` matches pinned `<runId>.<nonce>` and `magpie-checks` is absent; `createWorkspace()` succeeds with valid Git discovery, non-overlapping home/root boundaries, and canonical `cwd` matching the pinned launch cwd; read-only policy activated. Emitted at most once per child.      |
-| `"settled"`  | `1, 2, ...`     | Guard-only `agent_settled` after M3 and M4 handlers and draining all in-flight work; strict `event.aborted === false`; no `aborted`, `error`, or `length` assistant stopReason; no guard stop, queued pending message, M3 failure, wall-time expiry, observed delayed `AgentSession.prototype.abort()`, or run/session replacement; intact canonical `cwd` and active planning policy. Emitted at most once per matching prompt. |
+| Signal phase | `promptOrdinal` | Required preconditions before emission                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------ | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"ready"`    | `0`             | Initial `startup` `session_start` only; M3 session current, ready, and unblocked; `ctx.mode === "rpc"`; parsed `pi.getFlag("magpie-plan-rpc")` matches pinned `<runId>.<nonce>` and `magpie-checks` is absent; `createWorkspace()` succeeds with valid Git discovery, non-overlapping home/root boundaries, and canonical `cwd` matching the pinned launch cwd; read-only policy activated. Emitted at most once per child.                                                                                                                                             |
+| `"settled"`  | `1, 2, ...`     | Guard-only `agent_settled` after M3 and M4 handlers and draining all in-flight work; strict `event.aborted === false`; final assistant `turn_end` completed with exact `lastAssistantStopReason === "stop"` (rejecting `"toolUse"`, `"length"`, `"error"`, `"aborted"`, and dangling `turn_start` without `turn_end`); no guard stop, queued pending message, M3 failure, wall-time expiry, observed delayed `AgentSession.prototype.abort()`, or run/session replacement; intact canonical `cwd` and active planning policy. Emitted at most once per matching prompt. |
 
 - **Monotonic prompt ordinals:** Every newly started planning prompt receives
   the next strictly increasing `promptOrdinal` (`1`, `2`, ...) while retries
@@ -2729,7 +2739,9 @@ touching ordinary M5 launches or falling back to coding on any failure.
   component walk (rejecting symlink parents/leaves, hard links, directories,
   FIFOs, ignored files, nested repos, and Git admin data), exact agreement with
   `makeWorkspacePathFromInput(..., mode: "pi-read")` on containment, canonical
-  path, and `(dev, ino)` identity, and a post-wait identity and liveness
-  recheck (catching target swaps, cancellation, deadline expiry, and runtime
-  loss during waits). Any admission error is converted into an explicit
+  path, and `(dev, ino)` identity, and a post-wait recheck of live `ctx.cwd`,
+  bird-home identity, leaf identity, `run.isSettling()`, registered prompt
+  ordinal, cancellation, deadline, and runtime liveness (catching target swaps,
+  settling transitions, unready-started runs, and `ctx.cwd` drift during
+  waits). Any admission error is converted into an explicit
   `{ block: true, reason }` without mutating `event.input`.

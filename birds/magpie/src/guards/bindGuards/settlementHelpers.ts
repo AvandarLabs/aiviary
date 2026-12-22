@@ -220,19 +220,21 @@ type SettlePlanningGuardOptions = {
   planning: PlanningGuardRuntime;
 };
 
+type VerifyPlanningSettlementCwdOptions = {
+  controller: GuardController;
+  ctx: ExtensionContext;
+  expectedCwd: string;
+  planning: PlanningGuardRuntime;
+};
+
 /** Checks synchronous M3/M4 conditions for clean planning settlement. */
 function _isPlanningSettlementCleanSync(
   options: Readonly<SettlePlanningGuardOptions>,
 ): boolean {
   const { controller, run, event, ctx, mode, planning } = options;
-  const stopReason = run.evidence.completion.lastAssistantStopReason;
-  const hasFailedStopReason =
-    stopReason === "aborted" ||
-    stopReason === "error" ||
-    stopReason === "length";
   return (
     event.aborted === false &&
-    !hasFailedStopReason &&
+    run.evidence.completion.lastAssistantStopReason === "stop" &&
     !controller.isDisposed &&
     controller.options.session.isCurrent() &&
     controller.options.session.isReady() &&
@@ -254,14 +256,9 @@ function _isPlanningSettlementCleanSync(
   );
 }
 
-/** Verifies live `ctx.cwd` and workspace root still match pinned planning cwd. */
+/** Verifies live `ctx.cwd` and workspace root still match pinned cwd. */
 async function _verifyPlanningSettlementCwd(
-  options: Readonly<{
-    controller: GuardController;
-    ctx: ExtensionContext;
-    expectedCwd: string;
-    planning: PlanningGuardRuntime;
-  }>,
+  options: Readonly<VerifyPlanningSettlementCwdOptions>,
 ): Promise<boolean> {
   const { controller, ctx, expectedCwd, planning } = options;
   const workspace = planning.getWorkspace();

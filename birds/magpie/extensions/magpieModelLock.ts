@@ -125,7 +125,7 @@ function _getPlanningPinStore(): WeakMap<SessionOwner, PlanningProcessPin> {
   return created;
 }
 
-/** Confirms parsed pi flags at `session_start` match the pinned planning token. */
+/** Confirms parsed pi flags at `session_start` match the pinned token. */
 function _verifyPinnedPlanningFlags(
   options: Readonly<{ pi: ExtensionAPI; expectedToken: string }>,
 ): { ok: true } | { ok: false; reason: string } {
@@ -145,14 +145,16 @@ function _verifyPinnedPlanningFlags(
   return { ok: true };
 }
 
+type FailPlanningLaunchOptions = {
+  owner: SessionOwner;
+  session: ChildSession;
+  code: string;
+  reason: string;
+};
+
 /** Latches a planning launch or replacement failure without coding fallback. */
 function _failPlanningLaunch(
-  options: Readonly<{
-    owner: SessionOwner;
-    session: ChildSession;
-    code: string;
-    reason: string;
-  }>,
+  options: Readonly<FailPlanningLaunchOptions>,
 ): void {
   _getPlanningPinStore().set(options.owner, {
     kind: "failed",
@@ -166,16 +168,18 @@ function _failPlanningLaunch(
   });
 }
 
+type BindPlanningGuardsOptions = {
+  pi: ExtensionAPI;
+  owner: SessionOwner;
+  session: ChildSession;
+  runId: string;
+  correlation: string;
+  token: string;
+};
+
 /** Binds guard-only planning mode once for a pinned planning child. */
 function _bindPlanningGuards(
-  options: Readonly<{
-    pi: ExtensionAPI;
-    owner: SessionOwner;
-    session: ChildSession;
-    runId: string;
-    correlation: string;
-    token: string;
-  }>,
+  options: Readonly<BindPlanningGuardsOptions>,
 ): void {
   const { pi, owner, session, runId, correlation, token } = options;
   _getPlanningPinStore().set(owner, { kind: "planning", token });

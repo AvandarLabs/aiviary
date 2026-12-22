@@ -1,6 +1,6 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type {
   ExtensionContext,
   ToolCallEvent,
@@ -84,15 +84,15 @@ export type CreatePlanningGuardRuntimeOptions = {
   resolveRealCwdFn: (cwd: string) => Promise<string>;
 };
 
-type ScannedArgvToken =
-  | {
-      kind: "flag";
-      flag: string;
-      rawArg: string;
-      value: string | undefined;
-      hasEquals: boolean;
-    }
-  | { kind: "other"; rawArg: string };
+type ScannedFlagToken = {
+  kind: "flag";
+  flag: string;
+  rawArg: string;
+  value: string | undefined;
+  hasEquals: boolean;
+};
+
+type ScannedArgvToken = ScannedFlagToken | { kind: "other"; rawArg: string };
 
 type ArgvScanSummary = {
   tokens: ScannedArgvToken[];
@@ -170,17 +170,24 @@ const _KNOWN_BOOLEAN_FLAGS = new Set([
   "--offline",
 ]);
 
-const _CONFLICTING_PLAN_FLAGS = new Set([
-  "--mode",
-  "--print",
-  "-p",
-  "--session",
-  "--session-id",
-  "-c",
-  "--continue",
-  "-r",
-  "--resume",
-  "--fork",
+const _ALLOWED_PLAN_PREFIX_VALUE_FLAGS = new Set([
+  "--extension",
+  "--append-system-prompt",
+  "--theme",
+  "--use-theme",
+  "--model",
+  "--models",
+]);
+
+const _ALLOWED_PLAN_PREFIX_BOOLEAN_FLAGS = new Set([
+  "--offline",
+  "--no-approve",
+  "--no-skills",
+  "--no-extensions",
+  "--no-mcp",
+  "--no-prompt-templates",
+  "--no-themes",
+  "--no-context-files",
 ]);
 
 const _PLANNING_STATUS_SCHEMA = z
@@ -193,7 +200,7 @@ const _PLANNING_STATUS_SCHEMA = z
       .string()
       .min(1)
       .refine((value) => {
-        return !value.includes("\0");
+        return !value.includes("\0") && isAbsolute(value);
       }),
     promptOrdinal: z.number().int().nonnegative().safe(),
   })
@@ -265,16 +272,19 @@ export function parsePlanningRpcFlagValue(
   return { runId, correlation, token: rawValue };
 }
 
-/** Builds one scanned CLI flag token with its consumed argument count. */
-function _makeFlagToken(
-  options: Readonly<{
-    flag: string;
-    rawArg: string;
-    value: string | undefined;
-    hasEquals: boolean;
-    consumed: number;
-  }>,
-): { token: ScannedArgvToken; consumed: number } {
+type CreateFlagTokenOptions = {
+  flag: string;
+  rawArg: string;
+  value: string | undefined;
+  hasEquals: boolean;
+  consumed: number;
+};
+
+/** Creates one scanned CLI flag token with its consumed argument count. */
+function _createFlagToken(options: Readonly<CreateFlagTokenOptions>): {
+  token: ScannedArgvToken;
+  consumed: number;
+} {
   return {
     token: {
       kind: "flag",
@@ -296,7 +306,7 @@ function _consumePiFlag(
   const next = argv[index + 1];
   const equalsIndex = arg.startsWith("--") ? arg.indexOf("=") : -1;
   if (equalsIndex !== -1) {
-    return _makeFlagToken({
+    return _createFlagToken({
       flag: arg.slice(0, equalsIndex),
       rawArg: arg,
       value: arg.slice(equalsIndex + 1),
@@ -305,7 +315,7 @@ function _consumePiFlag(
     });
   }
   if (_KNOWN_BOOLEAN_FLAGS.has(arg)) {
-    return _makeFlagToken({
+    return _createFlagToken({
       flag: arg,
       rawArg: arg,
       value: undefined,
@@ -314,7 +324,7 @@ function _consumePiFlag(
     });
   }
   if (_UNCONDITIONAL_VALUE_FLAGS.has(arg)) {
-    return _makeFlagToken({
+    return _createFlagToken({
       flag: arg,
       rawArg: arg,
       value: next,
@@ -378,23 +388,25 @@ function _scanArgvBeforeDelimiter(argv: readonly string[]): ArgvScanSummary {
   return { tokens, sawDelimiter };
 }
 
-/** Checks that earlier prefix tokens contain no conflicting mode/session args. */
+/** Checks prefix tokens match the isolated launcher's exact allowlist. */
 function _hasInvalidPlanningPrefix(
   prefixTokens: readonly ScannedArgvToken[],
 ): boolean {
   return prefixTokens.some((token) => {
-    if (token.kind !== "flag") {
+    if (token.kind !== "flag" || token.hasEquals) {
       return true;
     }
-    return (
-      _CONFLICTING_PLAN_FLAGS.has(token.flag) ||
-      token.flag === _MAGPIE_CHECKS_CLI_FLAG ||
-      token.flag === _MAGPIE_PLAN_RPC_CLI_FLAG
-    );
+    if (_ALLOWED_PLAN_PREFIX_BOOLEAN_FLAGS.has(token.flag)) {
+      return token.value !== undefined;
+    }
+    if (_ALLOWED_PLAN_PREFIX_VALUE_FLAGS.has(token.flag)) {
+      return token.value === undefined;
+    }
+    return true;
   });
 }
 
-/** Extracts the raw token when the last three tokens match the fixed suffix. */
+/** Extracts the raw token when the last three tokens match the suffix. */
 function _extractSuffixToken(
   tokens: readonly ScannedArgvToken[],
 ): string | undefined {
@@ -415,7 +427,7 @@ function _extractSuffixToken(
   return isFixedSuffix ? planToken.value : undefined;
 }
 
-/** Validates the exact `--mode rpc --no-session --magpie-plan-rpc <tok>` end. */
+/** Validates the exact `--mode rpc --no-session --magpie-plan-rpc` end. */
 function _validatePlanningSuffix(
   options: Readonly<{
     argv: readonly string[];
@@ -446,7 +458,7 @@ function _validatePlanningSuffix(
     return {
       kind: "invalid",
       reason:
-        "Planning RPC launch must end with an unambiguous fixed suffix and no conflicting mode, check, or session flags.",
+        "Planning RPC launch allows only isolated launcher flags before the fixed planning suffix.",
     };
   }
   const parsedToken = parsePlanningRpcFlagValue(rawToken);
@@ -792,20 +804,28 @@ function _validateStockReadInput(
       };
 }
 
-/** Checks ownership, runtime health, stop, cancel, budget, and policy state. */
+type CheckPlanningLivenessOptions = {
+  toolContext: GuardToolContext;
+  run: Run;
+  ctx: ExtensionContext;
+  planning: PlanningGuardRuntime;
+  expectedWorkspace: Workspace;
+};
+
+/** Checks ownership, runtime, settling, cancel, budget, and policy state. */
 function _checkPlanningLiveness(
-  options: Readonly<{
-    toolContext: GuardToolContext;
-    run: Run;
-    ctx: ExtensionContext;
-    planning: PlanningGuardRuntime;
-    expectedWorkspace: Workspace;
-  }>,
+  options: Readonly<CheckPlanningLivenessOptions>,
 ): ToolCallEventResult | undefined {
   const { toolContext, run, ctx, planning, expectedWorkspace } = options;
   const afterWait = revalidateAfterWait({ toolContext, run, ctx });
   if (afterWait !== undefined) {
     return afterWait;
+  }
+  if (run.isSettling()) {
+    return {
+      block: true,
+      reason: "Magpie blocked tool execution while the run is settling.",
+    };
   }
   if (run.getEvidenceSignal().aborted) {
     return { block: true, reason: "Blocked: run was cancelled." };
@@ -816,7 +836,11 @@ function _checkPlanningLiveness(
       reason: "Blocked: planning mode requires RPC execution.",
     };
   }
-  if (!planning.isReady() || planning.getWorkspace() !== expectedWorkspace) {
+  if (
+    !planning.isReady() ||
+    planning.getWorkspace() !== expectedWorkspace ||
+    planning.getRunPromptOrdinal(run) === undefined
+  ) {
     return {
       block: true,
       reason: "Blocked: planning read-only policy is inactive.",
@@ -825,29 +849,10 @@ function _checkPlanningLiveness(
   return undefined;
 }
 
-/** Verifies live `ctx.cwd`, Git/plain scope, and bird-home identity. */
-async function _assertPlanningScopeLive(
-  options: Readonly<{
-    workspace: Workspace;
-    ctx: ExtensionContext;
-    planning: PlanningGuardRuntime;
-  }>,
+/** Verifies `workspace.birdHome` canonical path and inode identity. */
+async function _assertBirdHomeIntact(
+  workspace: Readonly<Workspace>,
 ): Promise<void> {
-  const { workspace, ctx, planning } = options;
-  const rawCwd = readContextCwd(ctx);
-  if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
-    throw new Error("Working directory is unavailable for planning read.");
-  }
-  const canonicalCwd = await planning.resolveRealCwdFn(rawCwd);
-  if (canonicalCwd !== workspace.cwd) {
-    throw new Error("Working directory drifted from pinned planning root.");
-  }
-  const sourceMode = workspace.git.status === "repo" ? "git" : "plain";
-  await assertCapturedScopeIntact({
-    workspace,
-    sourceMode,
-    gitEnv: planning.gitEnv,
-  });
   const canonicalHome = await getSafeRealDirectoryFromPath({
     path: workspace.birdHome,
     label: "birdHome",
@@ -866,6 +871,32 @@ async function _assertPlanningScopeLive(
   ) {
     throw new Error("Bird home identity drifted.");
   }
+}
+
+/** Verifies live `ctx.cwd`, Git/plain scope, and bird-home identity. */
+async function _assertPlanningScopeLive(
+  options: Readonly<{
+    workspace: Workspace;
+    ctx: ExtensionContext;
+    planning: PlanningGuardRuntime;
+  }>,
+): Promise<void> {
+  const { workspace, ctx, planning } = options;
+  const rawCwd = readContextCwd(ctx);
+  if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
+    throw new Error("Working directory is unavailable for planning read.");
+  }
+  const canonicalCwd = await planning.resolveRealCwdFn(rawCwd);
+  if (canonicalCwd !== workspace.cwd || readContextCwd(ctx) !== rawCwd) {
+    throw new Error("Working directory drifted from pinned planning root.");
+  }
+  const sourceMode = workspace.git.status === "repo" ? "git" : "plain";
+  await assertCapturedScopeIntact({
+    workspace,
+    sourceMode,
+    gitEnv: planning.gitEnv,
+  });
+  await _assertBirdHomeIntact(workspace);
 }
 
 /** Verifies one existing parent directory during safe component walking. */
@@ -899,14 +930,16 @@ async function _assertSafeReadParent(
   }
 }
 
+type WalkPlanningParentsOptions = {
+  workspace: Workspace;
+  parentSegments: readonly string[];
+  nestedRepoChecker: NestedRepoChecker;
+  checkLiveness: () => ToolCallEventResult | undefined;
+};
+
 /** Walks parent segments sequentially, rechecking liveness after every step. */
 async function _walkPlanningParents(
-  options: Readonly<{
-    workspace: Workspace;
-    parentSegments: readonly string[];
-    nestedRepoChecker: NestedRepoChecker;
-    checkLiveness: () => ToolCallEventResult | undefined;
-  }>,
+  options: Readonly<WalkPlanningParentsOptions>,
 ): Promise<ToolCallEventResult | undefined> {
   const { workspace, parentSegments, nestedRepoChecker, checkLiveness } =
     options;
@@ -933,7 +966,7 @@ async function _walkPlanningParents(
   return stepParent(0, workspace.cwd);
 }
 
-/** Checks whether a canonical leaf path lies strictly inside `workspace.cwd`. */
+/** Checks whether a canonical leaf lies strictly inside `workspace.cwd`. */
 function _isStrictLeafInsideWorkspace(
   options: Readonly<{
     workspace: Workspace;
@@ -958,7 +991,7 @@ function _isStrictLeafInsideWorkspace(
   );
 }
 
-/** Validates leaf `lstat`, `realpath`, protection, and workspace containment. */
+/** Validates leaf `lstat`, `realpath`, protection, and containment. */
 async function _inspectSafeReadLeaf(
   options: Readonly<{ workspace: Workspace; leafPath: string }>,
 ): Promise<
@@ -1001,15 +1034,17 @@ async function _inspectSafeReadLeaf(
       };
 }
 
-/** Verifies `makeWorkspacePathFromInput` in `pi-read` mode agrees completely. */
+type VerifyPiReadAgreementOptions = {
+  workspace: Workspace;
+  rawPath: string;
+  expectedPath: string;
+  expectedIdentity: FileIdentity;
+  planning: PlanningGuardRuntime;
+};
+
+/** Verifies `makeWorkspacePathFromInput` in `pi-read` mode agrees fully. */
 async function _verifyPiReadAgreement(
-  options: Readonly<{
-    workspace: Workspace;
-    rawPath: string;
-    expectedPath: string;
-    expectedIdentity: FileIdentity;
-    planning: PlanningGuardRuntime;
-  }>,
+  options: Readonly<VerifyPiReadAgreementOptions>,
 ): Promise<string | undefined> {
   const { workspace, rawPath, expectedPath, expectedIdentity, planning } =
     options;
@@ -1040,19 +1075,33 @@ async function _verifyPiReadAgreement(
     : "Blocked planning read: pi-read resolution disagreed on file identity or containment.";
 }
 
-/** Rechecks current regular-file identity and cwd after all admission waits. */
+type VerifyPostWaitFileIdentityOptions = {
+  workspace: Workspace;
+  ctx: ExtensionContext;
+  planning: PlanningGuardRuntime;
+  expectedPath: string;
+  expectedIdentity: FileIdentity;
+};
+
+/** Rechecks live `ctx.cwd`, bird home, and leaf identity after all waits. */
 async function _verifyPostWaitFileIdentity(
-  options: Readonly<{
-    workspace: Workspace;
-    expectedPath: string;
-    expectedIdentity: FileIdentity;
-  }>,
+  options: Readonly<VerifyPostWaitFileIdentityOptions>,
 ): Promise<string | undefined> {
-  const { workspace, expectedPath, expectedIdentity } = options;
+  const { workspace, ctx, planning, expectedPath, expectedIdentity } = options;
+  const rawCwd = readContextCwd(ctx);
+  if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
+    return "Blocked planning read: working directory became unavailable.";
+  }
+  const canonicalCwd = await planning.resolveRealCwdFn(rawCwd);
+  if (canonicalCwd !== workspace.cwd) {
+    return "Blocked planning read: working directory drifted during admission.";
+  }
   await assertWorkspaceCwdIntact(workspace);
+  await _assertBirdHomeIntact(workspace);
   const liveStats = await lstat(expectedPath, { bigint: true });
   const liveCanonical = await realpath(expectedPath);
   const unchanged =
+    readContextCwd(ctx) === rawCwd &&
     !liveStats.isSymbolicLink() &&
     liveStats.isFile() &&
     liveStats.nlink === 1n &&
@@ -1123,6 +1172,7 @@ async function _verifyEnumeratedPresentPath(
 
 type VerifyLeafRecheckOptions = {
   workspace: Workspace;
+  ctx: ExtensionContext;
   rawPath: string;
   expectedPath: string;
   expectedIdentity: FileIdentity;
@@ -1154,13 +1204,13 @@ async function _verifyLeafResolutionAndRecheck(
     : undefined;
 }
 
-/** Runs component walk, `pi-read` agreement, and final post-wait identity check. */
+/** Runs component walk, `pi-read` agreement, and final post-wait check. */
 async function _verifyWalkAndIdentity(
   options: Readonly<RunPlanningAdmissionOptions> & {
     checkLiveness: () => ToolCallEventResult | undefined;
   },
 ): Promise<GuardToolCallOutcome> {
-  const { workspace, planning, rawPath, run, checkLiveness } = options;
+  const { workspace, ctx, planning, rawPath, run, checkLiveness } = options;
   const segments = validateRelativePathSegments(rawPath);
   const parentBlock = await _walkPlanningParents({
     workspace,
@@ -1182,6 +1232,7 @@ async function _verifyWalkAndIdentity(
   }
   return _verifyLeafResolutionAndRecheck({
     workspace,
+    ctx,
     rawPath,
     expectedPath: leaf.canonicalPath,
     expectedIdentity: leaf.identity,
@@ -1191,7 +1242,7 @@ async function _verifyWalkAndIdentity(
   });
 }
 
-/** Executes tracked async planning read checks with explicit fail-closed catch. */
+/** Executes tracked async planning read checks with fail-closed catch. */
 async function _runTrackedPlanningReadChecks(
   options: Readonly<RunPlanningAdmissionOptions> & {
     checkLiveness: () => ToolCallEventResult | undefined;

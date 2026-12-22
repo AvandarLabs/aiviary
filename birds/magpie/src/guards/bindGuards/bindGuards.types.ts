@@ -261,7 +261,7 @@ export type HandBackReport = {
   fix: string;
 };
 
-/** Launch-scoped planning policy configuration bound once per planning child. */
+/** Launch-scoped planning policy configuration bound once per child. */
 export type PlanningGuardBinding = {
   runId: string;
   correlation: string;
@@ -272,7 +272,7 @@ export type PlanningGuardBinding = {
   makeWorkspacePathFromInputFn?: typeof makeWorkspacePathFromInput;
 };
 
-/** Mutable per-session planning policy runtime attached to `GuardToolContext`. */
+/** Mutable per-session planning runtime attached to `GuardToolContext`. */
 export type PlanningGuardRuntime = {
   readonly runId: string;
   readonly correlation: string;
