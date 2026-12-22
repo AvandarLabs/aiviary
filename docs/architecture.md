@@ -281,8 +281,48 @@ detector reuses only its pure text helpers from
 `e251d0bb5b650b30b395b61cd8de901533b3944a` without registering its handlers).
 See [`docs/magpie-runtime.md`](magpie-runtime.md) for the complete M3
 single-model runtime contract, M4 guard binding and budgets, M5 evidence gate
-and ledger contract, internal module boundaries, and supervised live
-verification evidence on Ollama `0.40.21`.
+and ledger contract, M6 planning workflow, internal module boundaries, and
+supervised live verification evidence on Ollama `0.40.21`.
+
+### Opt-in Magpie planning workflow (`--magpie-plan`)
+
+`birds/magpie/src/main.ts` reserves only a leading `--magpie-plan` (including
+malformed `--magpie-plan=...` forms so planning errors never fall back to
+ordinary coding) while keeping ordinary `runBird()` launches, brand, extension
+order, locked model, and per-bird isolation unchanged. Planning runs entirely
+within `birds/magpie/src/planning/` (`args.ts`, `runPlanning.ts`, `review.ts`,
+`records.ts`, `answers.ts`, `workspace.ts`, `baseline.ts`, `store.ts`,
+`decision.ts`, `readPolicy.ts`, `conversation.ts`, and `citations.ts`) without
+modifying `@avandar/aiviary-core`, `birds/magpie-legacy`, or sealed M2
+baselines:
+
+- **Commands and states:** New runs (`--goal` or one literal after `--`,
+  optional `--depth standard|full`, unchanged M5 `--magpie-checks`, optional
+  `--baseline-run <id>`) and resume actions (`--resume <id>` with at most one
+  of `--answers`, `--assume-defaults`, `--status`, `--approve <64-hex>`, or
+  `--decline`, plus `--non-interactive`, standalone `--help`/`--version`)
+  transition strictly through `questions` -> `pending` -> `approved` or
+  `declined`. Only `--status` is permitted after a decision, and `--status`,
+  partial `--answers`, `--decline`, and `--approve` run offline with zero model
+  calls.
+- **Read-only parent/child isolation:** The parent owns terminal prompts
+  (`askIfMissing`, `selectOption`, `Output`, and `escapeForDisplay`), stdout
+  single-JSON output, private state under `<MAGPIE_HOME>/plans/<id>/` (`0700`
+  dirs, `0600` files), read-only workspace pinning, and detached historical M5
+  baseline validation. When model generation is needed, it spawns Magpie itself
+  with fixed internal RPC arguments (`--mode rpc --no-session
+--magpie-plan-rpc <runId>.<nonce>`) and no user argv forwarding; the child
+  pins deny-by-default read-only tool admission (`admitPlanningRead()`), keeps
+  the prescribed `ollama/inkling-2-mini-128k` system prompt and tools
+  unchanged, and emits authenticated `magpie-plan` readiness and settlement
+  statuses. The parent closes and reaps the child on pause, failure, and before
+  publishing any draft.
+- **M7 handoff boundary:** Planning never mutates the workspace, executes
+  project checks, unlocks editing tools, or starts a build. Approving a pending
+  draft writes one exclusive digest-bound `decision.json` receipt and exits;
+  M7 build execution must independently verify and revalidate the approved
+  receipt, frozen draft, targets, and current workspace tree before running its
+  own checks.
 
 ### Ordinary opt-in vs frozen baseline vs evaluation-only paths
 

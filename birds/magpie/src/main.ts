@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Output, runBird } from "@avandar/aiviary-core";
 import { MAGPIE_BRAND } from "./brand.ts";
@@ -9,6 +9,8 @@ import {
   writeMagpieModelsConfig,
 } from "./model/MagpieModelHelpers/MagpieModelHelpers.ts";
 import { MAGPIE_MODEL } from "./model/prescription/prescription.ts";
+import { MAGPIE_PLAN_FLAG, isPlanningInvocation } from "./planning/args.ts";
+import { runPlanning } from "./planning/runPlanning.ts";
 
 /**
  * `magpie`: Magpie, an isolated local-model pi harness.
@@ -18,39 +20,84 @@ import { MAGPIE_MODEL } from "./model/prescription/prescription.ts";
  * its pinned guards and compactor. `@avandar/aiviary-core` launches pi inside
  * a fresh private view without reading or merging persistent configuration.
  */
-const packageDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+const entryPath = fileURLToPath(import.meta.url);
+const packageDir = join(dirname(entryPath), "..");
 const { version } = JSON.parse(
   readFileSync(join(packageDir, "package.json"), "utf8"),
 ) as { version: string };
-const checkModelDependencies = {
-  now: Date.now,
-  availableMemory: () => {
-    return process.availableMemory();
-  },
-  onProgress: Output.progress,
-  onWarning: Output.warning,
-};
+const rawArgv = process.argv.slice(2);
 
-process.exitCode = await runBird(
-  {
-    brand: MAGPIE_BRAND,
-    packageDir,
-    version,
-    extensionPaths: [
-      join(packageDir, "extensions", "magpieModelLock.ts"),
-      join(packageDir, "vendor", "read-dir-redirect.ts"),
-      fileURLToPath(import.meta.resolve("@sting8k/pi-vcc")),
-    ],
-    lockedModel: {
-      provider: MAGPIE_MODEL.provider,
-      id: MAGPIE_MODEL.id,
+/** Passes `MAGPIE_HOME` through safely so planning rejects `..` and NUL. */
+function _resolvePlanningHomeArg(
+  env: Readonly<Record<string, string | undefined>>,
+  cwd: string,
+): string | undefined {
+  const rawHome = env["MAGPIE_HOME"];
+  if (rawHome === undefined || rawHome === "") {
+    return undefined;
+  }
+  if (rawHome.includes("\0") || rawHome.split(/[/\\]/).includes("..")) {
+    return rawHome;
+  }
+  return resolve(cwd, rawHome);
+}
+
+if (isPlanningInvocation(rawArgv)) {
+  const controller = new AbortController();
+  const onSignal = (): void => {
+    controller.abort();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  process.on("SIGHUP", onSignal);
+  try {
+    const cwd = process.cwd();
+    const planningArgv =
+      rawArgv[0] === MAGPIE_PLAN_FLAG ? rawArgv.slice(1) : rawArgv;
+    process.exitCode = await runPlanning({
+      argv: planningArgv,
+      entry: entryPath,
+      cwd,
+      home: _resolvePlanningHomeArg(process.env, cwd),
+      version,
+      signal: controller.signal,
+    });
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    process.off("SIGHUP", onSignal);
+  }
+} else {
+  const checkModelDependencies = {
+    now: Date.now,
+    availableMemory: () => {
+      return process.availableMemory();
     },
-    isolation: {
-      writeModels: writeMagpieModelsConfig,
-      checkModel: () => {
-        return checkMagpieModel(fetch, checkModelDependencies);
+    onProgress: Output.progress,
+    onWarning: Output.warning,
+  };
+
+  process.exitCode = await runBird(
+    {
+      brand: MAGPIE_BRAND,
+      packageDir,
+      version,
+      extensionPaths: [
+        join(packageDir, "extensions", "magpieModelLock.ts"),
+        join(packageDir, "vendor", "read-dir-redirect.ts"),
+        fileURLToPath(import.meta.resolve("@sting8k/pi-vcc")),
+      ],
+      lockedModel: {
+        provider: MAGPIE_MODEL.provider,
+        id: MAGPIE_MODEL.id,
+      },
+      isolation: {
+        writeModels: writeMagpieModelsConfig,
+        checkModel: () => {
+          return checkMagpieModel(fetch, checkModelDependencies);
+        },
       },
     },
-  },
-  process.argv.slice(2),
-);
+    rawArgv,
+  );
+}

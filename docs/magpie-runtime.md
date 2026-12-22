@@ -2834,3 +2834,80 @@ planning progress or draft is saved.
   truncated-away, or ineligible citation rejects with an actionable
   `--magpie-plan` remedy, including an explicit failure when no grounded
   finding survives.
+
+### Opt-In Planning CLI, Review Rendering, and Single Approval Gate
+
+`birds/magpie/src/main.ts` reserves only a leading `--magpie-plan` (including
+malformed `--magpie-plan=...` forms so planning errors never fall back to
+ordinary coding) and delegates to `runPlanning()` in
+`birds/magpie/src/planning/runPlanning.ts`, leaving ordinary `runBird()`,
+brand, extension order, locked model, and isolation unchanged (including
+non-leading literals such as `magpie -- --magpie-plan` and child RPC
+launches).
+
+- **Strict argument grammar (`birds/magpie/src/planning/args.ts`):**
+  `parsePlanningArgs()` uses strict `node:util` `parseArgs` tokens with one
+  shared `buildPlanningHelp()` builder and standalone `-h`/`--help` and
+  `-v`/`--version` paths (zero network, zero spawns, zero directory creation).
+  New runs accept `--goal <text>` or one literal argument after a real `--`
+  (allowing flag-like goals), optional `--depth standard|full`, M5's unchanged
+  `parseChecks()` on `--magpie-checks`, and optional `--baseline-run <id>`
+  requiring matching check declarations. Resume runs accept `--resume <32-hex>`
+  and at most one of `--answers <json>`, `--assume-defaults`, `--status`,
+  `--approve <64-hex>`, or `--decline`. Both modes accept `--non-interactive`.
+  Duplicate, unknown, conflicting, override (`--model`, `--skill`,
+  `--agent-dir`, etc.), generic pi approval (`-a`, bare `--approve`), approval
+  during creation or answering, and malformed flags fail before doing any work,
+  and planning arguments are never forwarded to pi.
+- **Terminal and pipe parity (`birds/magpie/src/planning/runPlanning.ts`):**
+  Interactive prompting activates only when stdin and stderr are both terminals
+  and `--non-interactive` is unset. Core `askIfMissing()` asks for an omitted
+  goal and `selectOption()` prompts for omitted depth (`full` first),
+  questions, and the single approval gate. Off-terminal (or with
+  `--non-interactive`), omitted depth defaults to `full`, an omitted goal fails
+  with a `--goal` example without waiting on stdin, and unanswered questions or
+  pending drafts return cleanly without blocking.
+- **Two-stage read-only conversation and offline transitions:** For a new run,
+  the controller pins the workspace tree with the declaration digest
+  (`makeDeclarationDigestFromChecks([])` on omission), loads any explicit M5
+  baseline, and opens one guarded read-only RPC child (`openConversation()`).
+  Stage 1 sends a fixed user prefix plus structured data containing goal,
+  depth, safe check IDs only (never raw command bytes), bounded eligible path
+  listing, omission counts, and optional safe baseline exit summaries. Cited
+  findings are verified (`verifyFindings()`), revalidated, persisted, and shown
+  before questions. Each question presents consequences, the recommendation
+  first while preserving its stable option ID (so a recommended `B` shown first
+  retains ID `B` through explicit selection, dismissal, and resume), reason,
+  change condition, and a separate `Dismiss` option. Each accepted choice is
+  persisted before advancing; cancellation exits nonzero with saved progress.
+  Once all questions are resolved (including zero-question `standard` runs),
+  Stage 2 requests the joint spec and plan in the same conversation, closes and
+  reaps the child before publishing `draft.json`, and binds requested goal,
+  depth, selected approach, and assumptions in the controller. Resume opens a
+  fresh guarded child only when drafting is needed (retrying only Stage 2 after
+  a failed draft); `--status`, partial `--answers`, `--decline`, and
+  `--approve <64-hex>` require no running Ollama server or child RPC launch.
+- **Unified read-back review and stdout/stderr contract (`birds/magpie/src/planning/review.ts`):**
+  `buildReview()` derives terminal and stdout JSON reviews from read-back
+  disk state, displaying assumptions first, followed by findings and generated
+  citations, answers, historical baseline results or
+  `"No baseline supplied. Checks unverified."`, criteria, exclusions, tasks,
+  file targets, exact declared checks, derived criterion coverage, scope
+  limits, and draft SHA-256 on stderr. Every untrusted display string (control
+  bytes, ANSI escapes, bidi controls in option labels, findings, checks, and
+  filenames) passes through `escapeForDisplay()`, and progress, warnings, and
+  remedies (naming any resumable `--resume <id>`) go through core `Output`.
+  Successful stages and status emit exactly one version-1 JSON object on stdout
+  (`{ version: 1, runId, state, review }`, adding `questions`/`nextCommand`
+  when needed, `draftSha256` when drafted, and `receipt` strictly when
+  `state === "approved"`) and exit `0`; failures and cancellations exit nonzero
+  with empty stdout.
+- **States and M7 boundary:** The terminal approval gate starts on
+  `"Leave pending"`, followed by `"Approve this spec and plan"` and
+  `"Decline"`; an `undefined` cancellation never approves or dismisses.
+  Off-terminal runs stop `pending` until a later explicit `--approve <64-hex>`
+  or `--decline`. Once `approved` or `declined`, only `--status` is permitted
+  (preserving prior decisions as read-only history on later workspace drift).
+  Approval saves `<MAGPIE_HOME>/plans/<id>/decision.json` and stops without
+  unlocking tools or starting builds; M7 must read, verify, and revalidate the
+  approved receipt, draft, and live tree before executing its own checks.
