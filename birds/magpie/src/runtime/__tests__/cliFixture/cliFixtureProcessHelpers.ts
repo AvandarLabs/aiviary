@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import {
   DEFAULT_AVAILABLE_MEMORY_BYTES,
   DEFAULT_TIMEOUT_MS,
@@ -9,6 +11,7 @@ import {
 } from "./cliFixture.constants.ts";
 import type {
   ArmProcessTimeoutOptions,
+  CliPtyOptions,
   FixtureRuntime,
   PreloadConfig,
   RunCliOptions,
@@ -21,6 +24,38 @@ import {
   readSpawnRecords,
 } from "./cliFixturePreloadHelpers.ts";
 import { resetServerState } from "./cliFixtureServerHelpers.ts";
+
+const _PTY_DRIVER_PATH = fileURLToPath(
+  new URL("../../../planning/__tests__/drivePlanningPty.py", import.meta.url),
+);
+
+const _TERMIOS_FLAGS_SCHEMA = z.object({
+  iflag: z.number().int(),
+  oflag: z.number().int(),
+  cflag: z.number().int(),
+  lflag: z.number().int(),
+});
+
+const _PTY_DRIVER_RESULT_SCHEMA = z.object({
+  code: z.number().int().nullable(),
+  signal: z.string().nullable(),
+  timedOut: z.boolean(),
+  stdout: z.string(),
+  stderr: z.string(),
+  termiosBefore: _TERMIOS_FLAGS_SCHEMA,
+  termiosAfter: _TERMIOS_FLAGS_SCHEMA,
+  termiosRestored: z.boolean(),
+  stepsCompleted: z.number().int().nonnegative(),
+  scriptError: z.string().nullable(),
+});
+
+type SpawnPtyProcessOptions = {
+  args: readonly string[];
+  cwd: string;
+  env: Readonly<Record<string, string | undefined>>;
+  pty: Readonly<CliPtyOptions>;
+  timeoutMs: number;
+};
 
 type WrapperPreloadConfigOptions = {
   logPath: string;
@@ -230,6 +265,121 @@ export function runNodeProcess(
   return outcomePromise;
 }
 
+/** Builds JSON payload sent over stdin to `drivePlanningPty.py`. */
+function _buildPtyDriverPayload(
+  options: Readonly<SpawnPtyProcessOptions>,
+): string {
+  const env: Record<string, string | undefined> = {
+    TERM: "xterm-256color",
+    ...options.env,
+  };
+  return JSON.stringify({
+    argv: [process.execPath, ...options.args],
+    cwd: options.cwd,
+    env,
+    timeoutMs: options.timeoutMs,
+    rows: options.pty.rows ?? 30,
+    cols: options.pty.cols ?? 120,
+    steps: options.pty.steps,
+  });
+}
+
+/** Validates and converts `drivePlanningPty.py` JSON output into an outcome. */
+function _parsePtyDriverOutcome(
+  driverOutcome: Readonly<SpawnProcessOutcome>,
+): SpawnProcessOutcome {
+  if (driverOutcome.timedOut || driverOutcome.code !== 0) {
+    throw new Error(
+      `drivePlanningPty.py failed (code=${String(driverOutcome.code)}, timedOut=${String(driverOutcome.timedOut)}): ${driverOutcome.stderr}`,
+    );
+  }
+  const parsed = _PTY_DRIVER_RESULT_SCHEMA.parse(
+    JSON.parse(driverOutcome.stdout),
+  );
+  return {
+    code: parsed.code ?? undefined,
+    signal: (parsed.signal as NodeJS.Signals | null) ?? undefined,
+    timedOut: parsed.timedOut,
+    stdout: parsed.stdout,
+    stderr: parsed.stderr,
+    pty: {
+      termiosBefore: parsed.termiosBefore,
+      termiosAfter: parsed.termiosAfter,
+      termiosRestored: parsed.termiosRestored,
+      stepsCompleted: parsed.stepsCompleted,
+      ...(parsed.scriptError !== null
+        ? { scriptError: parsed.scriptError }
+        : {}),
+    },
+  };
+}
+
+/** Runs an async Node child process inside a real POSIX PTY via Python 3. */
+export async function runNodeProcessInPty(
+  options: Readonly<SpawnPtyProcessOptions>,
+): Promise<SpawnProcessOutcome> {
+  const isDetached = process.platform !== "win32";
+  const child = spawn("python3", ["-B", _PTY_DRIVER_PATH], {
+    cwd: options.cwd,
+    env: { PATH: process.env["PATH"] },
+    detached: isDetached,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let timedOut = false;
+  const clearTimers = armProcessTimeout({
+    child,
+    isDetached,
+    timeoutMs: options.timeoutMs + 5_000,
+    onTimeout: () => {
+      timedOut = true;
+    },
+  });
+  child.stdin.on("error", () => {});
+  const outcomePromise = _awaitSpawnOutcome({
+    child,
+    clearTimers,
+    hasTimedOut: () => {
+      return timedOut;
+    },
+  });
+  child.stdin.end(_buildPtyDriverPayload(options));
+  return _parsePtyDriverOutcome(await outcomePromise);
+}
+
+/** Dispatches one controlled CLI invocation over pipe or real PTY. */
+function _dispatchCliTransport(
+  options: Readonly<{
+    runtime: Readonly<FixtureRuntime>;
+    runOptions: Readonly<RunCliOptions>;
+    importHref: string;
+  }>,
+): Promise<SpawnProcessOutcome> {
+  const { runtime, runOptions, importHref } = options;
+  const nodeArgs = [
+    "--import",
+    importHref,
+    MAGPIE_MAIN_PATH,
+    ...runOptions.args,
+  ];
+  const childEnv = _buildCliRunEnv({ runtime, envOverrides: runOptions.env });
+  const timeoutMs = runOptions.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  return runOptions.pty !== undefined
+    ? runNodeProcessInPty({
+        args: nodeArgs,
+        cwd: runtime.project,
+        env: childEnv,
+        pty: runOptions.pty,
+        timeoutMs,
+      })
+    : runNodeProcess({
+        args: nodeArgs,
+        cwd: runtime.project,
+        env: childEnv,
+        input: runOptions.input,
+        timeoutMs,
+      });
+}
+
 /** Executes one controlled Magpie CLI run against `runtime`. */
 export async function executeCliRun(
   options: Readonly<{
@@ -256,12 +406,10 @@ export async function executeCliRun(
       runOptions,
     }),
   );
-  const outcome = await runNodeProcess({
-    args: ["--import", importHref, MAGPIE_MAIN_PATH, ...runOptions.args],
-    cwd: runtime.project,
-    env: _buildCliRunEnv({ runtime, envOverrides: runOptions.env }),
-    input: runOptions.input,
-    timeoutMs: runOptions.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+  const outcome = await _dispatchCliTransport({
+    runtime,
+    runOptions,
+    importHref,
   });
   const spawns = await readSpawnRecords(logPath);
   return {

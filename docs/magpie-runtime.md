@@ -2911,3 +2911,160 @@ launches).
   Approval saves `<MAGPIE_HOME>/plans/<id>/decision.json` and stops without
   unlocking tools or starting builds; M7 must read, verify, and revalidate the
   approved receipt, draft, and live tree before executing its own checks.
+
+### M6 Real-CLI, PTY, Wire Parity, and Supervised Live Verification
+
+Task 8 verified the planning workflow across real POSIX PTYs, piped invocations,
+controlled zero-write safety matrices, M2 wire parity, offline Harbor outer
+tests, and one supervised live canary against local Ollama `0.40.21`.
+
+- **Tested base revision and toolchain:** Base HEAD
+  `5bab57adad3c19a2d84648fe946f6c8c354e23d3` on `feat/magpie-m6`; Node
+  `v24.19.0`, pnpm `10.30.3`, `@avandar/magpie` `0.1.0`, pinned
+  `@earendil-works/pi-coding-agent` `1.8.0`, Ollama server `0.40.21` (CLI
+  client `0.40.25`), Homebrew Python `3.15.3`, Harbor `0.30.0`, FastAPI
+  `0.168.3` (offline via `UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z`).
+- **Real-PTY harness and terminal parity (`drivePlanningPty.py`,
+  `cliPlanningPty.integration.test.ts`, 7 tests):** `cliFixtureProcessHelpers.ts`
+  and `cliFixture.types.ts` add an optional test-side `pty` script on
+  `RunCliOptions` (keeping production free of test switches) driven by
+  `python3 -B birds/magpie/src/planning/__tests__/drivePlanningPty.py` via
+  `pty.openpty()`, `subprocess.Popen` with the exact same Node preload argv,
+  slave bound to stdin/stderr and stdout piped separately, bounded reads,
+  termios flag comparison before and after exit, and POSIX process-group
+  reaping on timeout. The suite proves:
+  - Omitted goal prompt, `full` depth selection, dismissal of recommended `B`
+    retaining ID `B` through dismissal and resume, explicit selection of
+    `"Approve this spec and plan"`, `timedOut: false`, single parseable stdout
+    JSON, saved `draft.json` SHA-256 and `decision.json` (`source: "terminal"`),
+    offline `--status`, loopback reachability to the nested launcher and pinned
+    pi with positive sink-control verification and zero unexpected network,
+    termios restoration, and semantic review deep-equality against equivalent
+    pipe/flag runs (`source: "flag"`) excluding run-specific `treeDigest` and
+    `draftSha256`.
+  - `standard` depth selection and explicit `"Decline"` (`state: "declined"`,
+    no receipt, `source: "terminal"`) matching equivalent piped reviews.
+  - Question cancellation via Escape and `q` preserving dismissed `B` across
+    resume, Enter on `"Leave pending"` leaving the draft pending with zero
+    `decision.json`, and gate cancellation via `q` and Ctrl-C leaving no
+    approval.
+  - Deliberate external edit of `src/date.ts` while the PTY approval gate
+    waits, refusing approval with drift diagnostics and no `decision.json`.
+  - `--non-interactive` forced on a real PTY (failing missing goal immediately,
+    defaulting `full` to `questions`, and stopping `standard` at `pending`
+    without prompting).
+  - Ctrl-C (`SIGINT`) during active SSE generation leaving zero leaked child
+    processes, zero coding sessions, zero guard runs, and restored termios,
+    plus bounded timeout reaping on an idle waiting prompt.
+- **Zero-write safety, M5 baseline history, and wire parity
+  (`cliPlanningSafety.integration.test.ts`, 9 tests):** Exercises both Git and
+  plain fixtures across BOTH pipe and real-PTY runs (`Git pipe`, `Git PTY`,
+  `plain pipe`, `plain PTY`) with real paged reads (`offset: 11, limit: 2`),
+  mixed denied tools in both Stage 1 and Stage 2 (`write`, `edit`, mutating and
+  search `bash`, `vcc_recall`, unknown tools), alias/secret read attempts
+  (`.env`, `.env.local`, `..`, absolute, `@`, `~`, `file://`, Unicode NBSP,
+  symlinks, `.gitignore`d files, `.git/HEAD`), invalid out-of-range and
+  fabricated citations, a `core.fsmonitor` hook sentinel, and a mutating
+  declared `--magpie-checks` sentinel. Independent pre/post snapshots (bytes,
+  modes, inodes, `mtimeNs`/`ctimeNs`, directory entries, `.git/index`, `HEAD`,
+  refs, and `git status`) and `fs.watch` across every fixture directory
+  including `.git` metadata (verified with a positive control probe before
+  measurement, and allowing only the harness edit in watched PTY drift) prove
+  zero writes, zero check/monitor/shell/build executions, zero new guard runs,
+  and zero leaked secrets. Also verifies zero chat requests on extension load
+  failure (`failMagpieReloadMarkerPath`) and unsafe `MAGPIE_HOME` (nested in
+  workspace or `.git`), real M5 baseline consumption showing historical green
+  and red exits (`0`, `1`) in JSON and stderr without re-running checks, and
+  refusal when the pinned M5 ledger mutates between stages.
+- **Wire parity and measured stage overhead (`cliPlanningSafety.integration.test.ts`):**
+  Comparing an ordinary `--mode json --print --no-session` launch against both
+  planning stages in the exact same `cwd` confirms **identical** system
+  messages and **identical** ordered `tools` schemas (`read, bash, edit, write,
+vcc_recall`, SHA-256
+  `f61d08e0ac0e79d92309fb8a0d85dc2719a95a25b32af95293a6bfd9531131bf`), keeping
+  M2 wire goldens and `birds/magpie-legacy` parity unchanged:
+
+| Launch / stage (same `cwd`, `src/date.ts` fixture) | User-message UTF-8 bytes | Added user bytes vs ordinary | `estimateChatPayloadTokens` (req 0 / delta vs ordinary) | Observed input tokens (all turns) | Turns | Reads | Elapsed (controlled fixture) |
+| -------------------------------------------------- | -----------------------: | ---------------------------: | ------------------------------------------------------: | --------------------------------: | ----: | ----: | ---------------------------: |
+| Ordinary (`"Reply with OK."`)                      |                     `14` |                         `+0` |                                            `2,053 / +0` |                           `2,053` |   `1` |   `0` |                   `1,969 ms` |
+| Planning Stage 1 (`full`, 1 declared check ID)     |                  `1,213` |                     `+1,199` |                                          `2,381 / +328` |                           `4,820` |   `2` |   `1` |                   `2,333 ms` |
+| Planning Stage 2 (`--resume --assume-defaults`)    |                  `1,737` |                     `+1,723` |                                          `2,532 / +479` |                           `2,532` |   `1` |   `0` |                   `2,428 ms` |
+
+- **Serial verification suite totals:** Focused Magpie planning/guard/evidence
+  run (`src/planning bindGuards.planning cliGuardsSafety cliEvidence`) passed
+  `16` files / `140` tests; M2 baseline wire parity (`baseline.wire.test.ts`)
+  passed `3` tests; full serial `pnpm check` passed format check, lint (`0`
+  warnings/`0` errors), all type-checks, `1,207` workspace tests (`100` core,
+  `4` crow, `1,086` magpie, `17` magpie-legacy), and `353` script tests;
+  offline Harbor `0.30.0` outer suite (`fastapi 0.168.3`,
+  `UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z`) passed `11` tests.
+- **Supervised D27 live canary (`2026-12-22`, `11:12:34Z` to `11:17:34Z`):**
+  Ran against local Ollama `0.40.21` (`5` installed tags unchanged, prescribed
+  `inkling-2-mini-128k:latest` digest
+  `fdc42efcde0fbc720c6ce1a76d3edab8d2b40e04db215f6500ba3e33315310b0`,
+  `20,188,097,699` installed bytes, `inkling2_loop`/`nvfp4`/`mlx`,
+  `num_ctx 131072`, `thinking.default = "high"`, initially empty `/api/ps` and
+  `82%` system-wide free memory) in a disposable plain folder and private
+  `MAGPIE_HOME` (removed after exit):
+  - **Cold-load admission refusals (`11:12:34Z`, `11:13:10Z`):** Single-process
+    `process.availableMemory()` hovered just above the `32.00 GiB`
+    (`34,359,738,368` bytes) cold-load floor (`34,537,848,832` and
+    `34,470,379,520` bytes, only `~110-178 MiB` headroom). Launching parent and
+    child Node processes together pushed the child below the `32.00 GiB` floor,
+    causing two unmodified cold-load attempts to fail closed in `536 ms` and
+    `515 ms` (`exit 1`, empty stdout, empty `/api/ps`, zero files under
+    `<MAGPIE_HOME>`, `cmp` confirmed unchanged `date.ts`).
+  - **Finite warm-lease acquisition and Stage 1 exploration (`11:14:03Z` to
+    `11:15:08Z`):** After verifying empty residency, `81%` free memory, and
+    safe headroom, a single-process child launch acquired the prescribed sole
+    warm lease (`22,117,539,568` bytes, `100% GPU`, `context_length: 131072`,
+    `runner: "mlx"`, finite `10m` lease left to expire naturally) and emitted
+    the live `magpie-runtime` + `magpie-plan` `ready` status sequence. The
+    unmodified CLI Stage 1 run (`--depth full --non-interactive`) then exited
+    `0` in `37,409 ms`, returning `runId` `6c3924fd3450b01bc524794633193536`,
+    grounding the unpredictable UUID comment on `date.ts:1` byte-for-byte,
+    generating a 3-option `Q1` approach comparison plus `Q2` clarification, and
+    saving `0700`/`0600` `progress.json`.
+  - **Stage 2 defaults, status, and observed live model-output gap (`11:15:18Z`
+    to `11:17:34Z`):** `--resume 6c3924fd3450b01bc524794633193536
+--assume-defaults` persisted both `defaulted` resolutions (verified via
+    offline `--status`, `exit 0`), then live Stage 2 drafting exited `1` in
+    `67,181 ms` with `Invalid draft response: Invalid input` and published no
+    `draft.json`. Retrying Stage 2 via `--resume
+6c3924fd3450b01bc524794633193536` reproduced the same fail-closed rejection
+    in `58,978 ms` with zero `draft.json` or `decision.json`. Post-canary
+    inspection verified `cmp` byte-equality of `date.ts`, sole directory entry,
+    unchanged mode `644`, private `0700`/`0600` retention with zero `guards/`
+    or `sessions/`, zero leaked processes, and sole finite warm residency
+    (`24,871,682,544` bytes, `100% GPU`, `131072`, `mlx`, `47%` free memory),
+    after which the disposable scratch directory was removed.
+- **Recorded gaps, privacy, exclusions, scan limits, and M7 requirements:**
+  - **Observed gaps:** (1) When available memory sits within `~200 MiB` above
+    the `32.00 GiB` floor, running parent and child Node processes together can
+    cross the child cold-load threshold, and `openConversation()` currently
+    drains child stderr without surfacing the child's specific M3 cold-load
+    refusal message; (2) live `inkling-2-mini-128k` Stage 2 responses failed
+    strict `parseDraft()` validation (`Invalid draft response: Invalid input`)
+    when `declaredCheckIds` was empty (where `_buildDraftPrompt` omits a
+    concrete `"manual":{"steps":"...","expected":"..."}` JSON example and Zod
+    union errors omit the failing path), so live `--approve` was blocked
+    fail-closed while flag/PTY approval and receipt integrity remain proven by
+    controlled real-CLI suites.
+  - **Privacy and manual retention:** Planning records under
+    `<MAGPIE_HOME>/plans/<id>/` (`0700` dirs, `0600` single-link files) store
+    workspace paths, excerpts, answers, specs, plans, and receipts without raw
+    RPC streams, reasoning, or check output, and stay on disk until deleted
+    manually.
+  - **Excluded paths and scan limits:** Planning excludes ignored paths,
+    protected paths (`.git`, `.env`, `.env.*`, `.ssh`, `.gnupg`, `.aws`),
+    symlinks, hard links, special files, `node_modules`, and nested or bare Git
+    repositories, enforces 10,000-file / 100 MiB / 16 KiB listing bounds, and
+    operates on point-in-time scans that cannot freeze concurrent external
+    writers, detect every transient edit-and-revert between scans, or certify
+    ignored files, dependencies, Git refs, or index state.
+  - **M7 required fresh checks:** M6 never runs project checks or starts a
+    build. Before modifying code or claiming completion, M7 must independently
+    read and verify `draft.json` and `decision.json`, call `revalidatePlan()`
+    against the live workspace, pinned tree digest, targets, and optional
+    baseline, and execute its own fresh project checks rather than relying on
+    a stored M6 receipt or historical M5 baseline.

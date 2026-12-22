@@ -78,10 +78,54 @@ export type CreateCliFixtureOptions = {
   handlers?: Readonly<CliServerHandlers>;
 };
 
+/** One scripted step for driving a real PTY test interaction. */
+export type CliPtyStep = {
+  /** Optional ANSI-stripped stderr substring to wait for before acting. */
+  waitFor?: string;
+  /** Optional file path to wait for before executing this step's action. */
+  waitForFile?: string;
+  /** Optional delay in milliseconds before executing this step's action. */
+  delayMs?: number;
+  /** Optional UTF-8 text or terminal key sequence to write to the PTY. */
+  send?: string;
+  /** Optional POSIX signal to send to the child foreground process group. */
+  signal?: "SIGINT" | "SIGTERM";
+  /** Optional file mutation to perform while the PTY prompt is waiting. */
+  writeFile?: Readonly<{ path: string; content: string }>;
+};
+
+/** Real-PTY runner options attached to `RunCliOptions` for terminal tests. */
+export type CliPtyOptions = {
+  steps: readonly CliPtyStep[];
+  /** Optional PTY window rows (defaults to 30). */
+  rows?: number;
+  /** Optional PTY window columns (defaults to 120). */
+  cols?: number;
+};
+
+/** Snapshot of POSIX termios flag integers before or after a PTY run. */
+export type CliTermiosFlags = {
+  iflag: number;
+  oflag: number;
+  cflag: number;
+  lflag: number;
+};
+
+/** Terminal flag restoration telemetry returned for PTY CLI runs. */
+export type CliPtyTelemetry = {
+  termiosBefore: CliTermiosFlags;
+  termiosAfter: CliTermiosFlags;
+  termiosRestored: boolean;
+  stepsCompleted: number;
+  scriptError?: string;
+};
+
 /** Options for one `runCli()` execution against the fixture. */
 export type RunCliOptions = {
   args: readonly string[];
   input?: string;
+  /** Optional scripted real-PTY interaction driving stdin/stderr on a TTY. */
+  pty?: Readonly<CliPtyOptions>;
   env?: Readonly<Record<string, string | undefined>>;
   /**
    * Controlled `process.availableMemory()` return value in the preload.
@@ -107,6 +151,7 @@ export type RunCliResult = {
   timedOut: boolean;
   stdout: string;
   stderr: string;
+  pty?: CliPtyTelemetry;
   spawns: CliSpawnRecord[];
   requests: CliHttpRequest[];
   chatRequests: CliHttpRequest[];
@@ -250,6 +295,7 @@ export type SpawnProcessOutcome = {
   timedOut: boolean;
   stdout: string;
   stderr: string;
+  pty?: CliPtyTelemetry;
 };
 
 /** Internal runtime state bound to a live `CliFixture` instance. */
