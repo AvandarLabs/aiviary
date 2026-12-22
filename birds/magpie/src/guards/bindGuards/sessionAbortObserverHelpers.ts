@@ -17,6 +17,7 @@ type SessionAbortFunction = (this: unknown, ...args: unknown[]) => unknown;
 
 type SessionAbortObserverRecord = {
   originalAbort: SessionAbortFunction;
+  wrapper: SessionAbortFunction;
   observers: Set<SessionAbortObserverEntry>;
 };
 
@@ -88,17 +89,20 @@ function _ensurePrototypeObserver(
   if (typeof originalAbort !== "function") {
     return undefined;
   }
-  const record: SessionAbortObserverRecord = {
-    originalAbort,
-    observers: new Set(),
-  };
-  prototypeTarget.abort = function observedAgentSessionAbort(
+  const observers = new Set<SessionAbortObserverEntry>();
+  const wrapper: SessionAbortFunction = function observedAgentSessionAbort(
     this: unknown,
     ...args: unknown[]
   ): unknown {
     _notifyMatchingObservers({ session: this, record });
     return Reflect.apply(record.originalAbort, this, args);
   };
+  const record: SessionAbortObserverRecord = {
+    originalAbort,
+    wrapper,
+    observers,
+  };
+  prototypeTarget.abort = wrapper;
   Object.defineProperty(prototypeTarget, _SESSION_ABORT_OBSERVER_SYMBOL, {
     value: record,
     enumerable: false,
@@ -107,7 +111,7 @@ function _ensurePrototypeObserver(
   return record;
 }
 
-/** Restores `prototypeTarget.abort` once the last observer unsubscribes. */
+/** Restores `prototypeTarget.abort` only if Magpie still owns the slot. */
 function _detachPrototypeObserverIfEmpty(
   options: Readonly<{
     prototypeTarget: ObservableSessionPrototype;
@@ -117,7 +121,8 @@ function _detachPrototypeObserverIfEmpty(
   const { prototypeTarget, record } = options;
   if (
     record.observers.size > 0 ||
-    prototypeTarget[_SESSION_ABORT_OBSERVER_SYMBOL] !== record
+    prototypeTarget[_SESSION_ABORT_OBSERVER_SYMBOL] !== record ||
+    prototypeTarget.abort !== record.wrapper
   ) {
     return;
   }

@@ -98,12 +98,10 @@ function _onRunStartHook(
     return;
   }
   if (controller.activeRun?.isSettling()) {
-    controller.activeRun.evidence.ledger?.invalidatePublication();
-    controller.activeRun.abortEvidence();
+    _abortUnfinishedRun(controller.activeRun);
   }
   controller.settlingRuns.forEach((settlingRun) => {
-    settlingRun.evidence.ledger?.invalidatePublication();
-    settlingRun.abortEvidence();
+    _abortUnfinishedRun(settlingRun);
   });
   const run = createRun({
     ctx,
@@ -158,18 +156,23 @@ function _trackHook(
   }
 }
 
-/** Marks active and settling runs aborted when pi's session aborts. */
+/** Aborts and invalidates one unfinished run, skipping frozen runs. */
+function _abortUnfinishedRun(run: Run | undefined): void {
+  if (run === undefined || run.isSettled()) {
+    return;
+  }
+  run.abortEvidence();
+  run.evidence.ledger?.invalidatePublication();
+}
+
+/** Marks active and settling unfinished runs aborted on session abort. */
 function _onObservedSessionAbort(controller: GuardController): void {
   if (controller.isDisposed || !controller.options.session.isCurrent()) {
     return;
   }
-  if (controller.activeRun !== undefined) {
-    controller.activeRun.abortEvidence();
-    controller.activeRun.evidence.ledger?.invalidatePublication();
-  }
+  _abortUnfinishedRun(controller.activeRun);
   controller.settlingRuns.forEach((settlingRun) => {
-    settlingRun.abortEvidence();
-    settlingRun.evidence.ledger?.invalidatePublication();
+    _abortUnfinishedRun(settlingRun);
   });
 }
 

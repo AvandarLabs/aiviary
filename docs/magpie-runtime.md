@@ -2251,9 +2251,12 @@ shared across `evidenceHooks.ts`, `evidenceSettleHelpers.ts`,
   - `bindGuards()` attaches a non-stacking observer to
     `AgentSession.prototype.abort` matched to the bound session's
     `sessionManager` (restoring the original method once all observers
-    unsubscribe on disposal). Any `session.abort()` call for the active session
+    unsubscribe when Magpie still owns the prototype slot, or preserving any
+    later extension wrapper and reusing the installed record on
+    re-subscription). Any `session.abort()` call for the active session
     immediately aborts `run.getEvidenceSignal()` and calls
-    `ledger.invalidatePublication()`, cancelling active check subprocesses in
+    `ledger.invalidatePublication()` on unfinished runs (ignoring runs that
+    have already frozen and accepted publication), cancelling active check subprocesses in
     `agent_before_settle` and remaining observable through the final
     verification scan and `verifyPublishedArtifacts()` acceptance wait in
     `agent_settled`.

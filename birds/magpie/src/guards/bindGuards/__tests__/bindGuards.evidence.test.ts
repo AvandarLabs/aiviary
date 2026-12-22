@@ -42,6 +42,7 @@ import { createSafetyTempFixture } from "../../safety/__tests__/safetyTestHelper
 import { authorize } from "../../safety/authorize.ts";
 import { createWorkspace } from "../../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import { WALL_BUDGET_MS } from "../bindGuards.types.ts";
+import { observeAgentSessionAbort } from "../sessionAbortObserverHelpers.ts";
 import {
   makeBeforeSettleEvent,
   mustDeclareChecks,
@@ -2139,6 +2140,169 @@ describe("bindGuards M5 settlement liveness, cancellation, and final scans (C1, 
       "aborted",
     );
     expect(await isFresh(run.getLedger().ref)).toBe(false);
+  });
+
+  it("Review4 #1: matching session abort right after synchronous acceptance does not invalidate a frozen verified run", async () => {
+    let accepted = false;
+    let postAcceptAbortDone: Promise<unknown> | undefined;
+    let openedLedger: Awaited<ReturnType<typeof openLedger>> | undefined;
+    const invalidateSpy = vi.fn<() => void>();
+    const run = await setupDeclaredRunFixture({
+      suite,
+      mode: "rpc",
+      bindOverrides: {
+        openLedgerFn: async (runOptions) => {
+          const realLedger = await openLedger(runOptions);
+          openedLedger = realLedger;
+          return {
+            ...realLedger,
+            acceptPublication: () => {
+              const result = realLedger.acceptPublication();
+              accepted = result;
+              if (result) {
+                queueMicrotask(() => {
+                  const fakeSession = Object.assign(
+                    Object.create(AgentSession.prototype),
+                    {
+                      sessionManager:
+                        run.harness.ctxHandle.ctx["sessionManager"],
+                      _isAgentRunActive: false,
+                      _isBeforeSettle: false,
+                      abortRetry: () => {},
+                      abortCompaction: () => {},
+                      abortBranchSummary: () => {},
+                      agent: { abort: () => {} },
+                      waitForIdle: async () => {},
+                    },
+                  ) as AgentSession;
+                  postAcceptAbortDone = fakeSession.abort();
+                });
+              }
+              return result;
+            },
+            invalidatePublication: () => {
+              invalidateSpy();
+              realLedger.invalidatePublication();
+            },
+          };
+        },
+      },
+    });
+
+    await run.harness.ext.emit(
+      "agent_settled",
+      { type: "agent_settled", aborted: false },
+      run.harness.ctxHandle.ctx,
+    );
+    expect(postAcceptAbortDone).toBeDefined();
+    await postAcceptAbortDone;
+
+    expect(accepted).toBe(true);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    expect(run.harness.reportSuccess).toHaveBeenCalledTimes(1);
+    expect(run.harness.reportError).not.toHaveBeenCalled();
+    expect(await isFresh(openedLedger!.ref)).toBe(true);
+  });
+
+  it("Review4 Minor #1: observeAgentSessionAbort preserves later delegating wrappers on teardown and reuses the record on re-subscription", async () => {
+    const originalAbort = AgentSession.prototype.abort;
+    const observerSymbol = Symbol.for("avandar.magpie.sessionAbortObserver.v1");
+    const sessionManager = { id: "foreign-wrapper-sm" };
+    const makeFakeSession = (): AgentSession => {
+      return Object.assign(Object.create(AgentSession.prototype), {
+        sessionManager,
+        _isAgentRunActive: false,
+        _isBeforeSettle: false,
+        abortRetry: () => {},
+        abortCompaction: () => {},
+        abortBranchSummary: () => {},
+        agent: { abort: () => {} },
+        waitForIdle: async () => {},
+      }) as AgentSession;
+    };
+
+    try {
+      let observerACalls = 0;
+      let observerBCalls = 0;
+      let observerCCalls = 0;
+      let foreignCalls = 0;
+
+      const unsubA = observeAgentSessionAbort({
+        getSessionManager: () => {
+          return sessionManager;
+        },
+        onAbort: () => {
+          observerACalls += 1;
+        },
+      });
+      const installedWrapper = AgentSession.prototype.abort;
+      expect(installedWrapper).not.toBe(originalAbort);
+
+      const unsubB = observeAgentSessionAbort({
+        getSessionManager: () => {
+          return sessionManager;
+        },
+        onAbort: () => {
+          observerBCalls += 1;
+        },
+      });
+      expect(AgentSession.prototype.abort).toBe(installedWrapper);
+
+      // Another extension wraps AgentSession.prototype.abort after Magpie.
+      const foreignWrapper = function foreignDelegatedAbort(
+        this: AgentSession,
+      ): Promise<void> {
+        foreignCalls += 1;
+        return installedWrapper.call(this);
+      };
+      AgentSession.prototype.abort = foreignWrapper;
+
+      // Final unsubscribe must leave the foreign wrapper intact.
+      unsubA();
+      unsubB();
+      expect(AgentSession.prototype.abort).toBe(foreignWrapper);
+
+      await makeFakeSession().abort();
+      expect(foreignCalls).toBe(1);
+      expect(observerACalls).toBe(0);
+      expect(observerBCalls).toBe(0);
+
+      // Re-subscription reuses existing record without stacking wrappers.
+      const unsubC = observeAgentSessionAbort({
+        getSessionManager: () => {
+          return sessionManager;
+        },
+        onAbort: () => {
+          observerCCalls += 1;
+        },
+      });
+      expect(AgentSession.prototype.abort).toBe(foreignWrapper);
+
+      await makeFakeSession().abort();
+      expect(foreignCalls).toBe(2);
+      expect(observerCCalls).toBe(1);
+
+      unsubC();
+      expect(AgentSession.prototype.abort).toBe(foreignWrapper);
+
+      await makeFakeSession().abort();
+      expect(foreignCalls).toBe(3);
+      expect(observerCCalls).toBe(1);
+
+      // Once foreign wrapper yields slot back, final unsubscribe restores it.
+      AgentSession.prototype.abort = installedWrapper;
+      const unsubD = observeAgentSessionAbort({
+        getSessionManager: () => {
+          return sessionManager;
+        },
+        onAbort: () => {},
+      });
+      unsubD();
+      expect(AgentSession.prototype.abort).toBe(originalAbort);
+    } finally {
+      AgentSession.prototype.abort = originalAbort;
+      Reflect.deleteProperty(AgentSession.prototype, observerSymbol);
+    }
   });
 
   it("Minor #1 (I6): preserves exhausted-red check IDs and nonzero exits when cwd drifts during pre-End settlement scan", async () => {
