@@ -63,6 +63,7 @@ if (isPlanningInvocation(rawArgv)) {
       entry: entryPath,
       cwd,
       home: _resolvePlanningHomeArg(process.env, cwd),
+      env: process.env,
       version,
       signal: controller.signal,
     });

@@ -55,8 +55,8 @@ import {
 } from "../../guards/evidence/recordsHelpers/recordsHelpers.ts";
 import { createWorkspace } from "../../guards/safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
-import { loadBaseline } from "../baseline.ts";
-import { createPlanningScope } from "../workspace.ts";
+import { loadBaseline } from "../baseline/loadBaseline.ts";
+import { createPlanningScope } from "../workspace/workspaceHelpers.ts";
 
 const cliFixtures: CliFixture[] = [];
 

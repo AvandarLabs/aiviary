@@ -1,0 +1,135 @@
+import { z } from "zod";
+import {
+  MAX_DECLARED_CHECKS,
+  makeDeclarationDigestFromChecks,
+  parseChecks,
+  type Selection,
+} from "../../guards/evidence/declarations/declarationsHelpers.ts";
+import {
+  isValidIsoTimestamp,
+  type DeclaredSelection,
+} from "../../guards/evidence/recordsHelpers/recordsHelpers.ts";
+import {
+  DECIMAL_FILE_IDENTITY_SCHEMA,
+  toFileIdentity,
+} from "../sharedHelpers/fileIdentityHelpers.ts";
+import type {
+  Baseline,
+  BaselineArtifacts,
+  BaselinePin,
+  BaselineRow,
+  ParsedExpectedPin,
+  PinnedBaselineFile,
+} from "./baseline.types.ts";
+
+const _RUN_ID_PATTERN = /^[0-9a-f]{16,64}$/;
+const _CHECK_ID_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
+const _SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+const _NONNEGATIVE_SAFE_INT = z
+  .number()
+  .int()
+  .nonnegative()
+  .safe()
+  .refine((value) => {
+    return !Object.is(value, -0);
+  });
+
+/** Strict Zod schema for one pinned private evidence-ledger artifact file. */
+export const PINNED_BASELINE_FILE_SCHEMA: z.ZodType<PinnedBaselineFile> =
+  z.strictObject({
+    identity: DECIMAL_FILE_IDENTITY_SCHEMA,
+    sha256: z.string().regex(_SHA256_HEX_PATTERN),
+  });
+
+/** Strict Zod schema for one historical attempt-zero check result row. */
+export const BASELINE_ROW_SCHEMA: z.ZodType<BaselineRow> = z.strictObject({
+  id: z.string().regex(_CHECK_ID_PATTERN),
+  exitCode: _NONNEGATIVE_SAFE_INT,
+  recordedAt: z.string().refine(isValidIsoTimestamp),
+});
+
+/** Strict Zod schema for pinned private evidence-ledger baseline artifacts. */
+export const BASELINE_ARTIFACTS_SCHEMA: z.ZodType<BaselineArtifacts> =
+  z.strictObject({
+    guardsDirectoryIdentity: DECIMAL_FILE_IDENTITY_SCHEMA,
+    runDirectoryIdentity: DECIMAL_FILE_IDENTITY_SCHEMA,
+    manifest: PINNED_BASELINE_FILE_SCHEMA,
+    ledger: PINNED_BASELINE_FILE_SCHEMA,
+  });
+
+/** Strict Zod schema for validated historical evidence-ledger baseline data. */
+export const BASELINE_SCHEMA: z.ZodType<Baseline> = z.strictObject({
+  sourceId: z.string().regex(_RUN_ID_PATTERN),
+  treeDigest: z.string().regex(_SHA256_HEX_PATTERN),
+  startedAt: z.string().refine(isValidIsoTimestamp),
+  endedAt: z.string().refine(isValidIsoTimestamp),
+  artifacts: BASELINE_ARTIFACTS_SCHEMA,
+  rows: z.array(BASELINE_ROW_SCHEMA).min(1).max(MAX_DECLARED_CHECKS),
+});
+
+const _BASELINE_PIN_SCHEMA = z.strictObject({
+  sourceId: z.string().regex(_RUN_ID_PATTERN),
+  treeDigest: z.string().regex(_SHA256_HEX_PATTERN).optional(),
+  startedAt: z.string().refine(isValidIsoTimestamp).optional(),
+  endedAt: z.string().refine(isValidIsoTimestamp).optional(),
+  artifacts: z.strictObject({
+    guardsDirectoryIdentity: DECIMAL_FILE_IDENTITY_SCHEMA.optional(),
+    runDirectoryIdentity: DECIMAL_FILE_IDENTITY_SCHEMA.optional(),
+    manifest: PINNED_BASELINE_FILE_SCHEMA,
+    ledger: PINNED_BASELINE_FILE_SCHEMA,
+  }),
+  rows: z.array(BASELINE_ROW_SCHEMA).min(1).max(MAX_DECLARED_CHECKS).optional(),
+});
+
+/** Validates that `selection` is declared and matches its own digest. */
+export function assertDeclaredSelection(
+  selection: Readonly<Selection>,
+): DeclaredSelection {
+  if (selection.kind !== "declared") {
+    throw new Error("Historical baseline requires declared --magpie-checks.");
+  }
+  const reparsed = parseChecks(JSON.stringify(selection.checks));
+  if (
+    reparsed.kind !== "declared" ||
+    reparsed.declarationDigest !== selection.declarationDigest ||
+    makeDeclarationDigestFromChecks(selection.checks) !==
+      selection.declarationDigest
+  ) {
+    throw new Error("Declared check selection failed integrity validation.");
+  }
+  return selection;
+}
+
+/** Validates and normalizes an optional saved `BaselinePin` for reload. */
+export function parseExpectedPin(
+  options: Readonly<{ expected: Readonly<BaselinePin>; sourceId: string }>,
+): ParsedExpectedPin {
+  const parsed = _BASELINE_PIN_SCHEMA.parse(options.expected);
+  if (parsed.sourceId !== options.sourceId) {
+    throw new Error("Pinned baseline sourceId does not match requested ID.");
+  }
+  return {
+    sourceId: parsed.sourceId,
+    treeDigest: parsed.treeDigest,
+    startedAt: parsed.startedAt,
+    endedAt: parsed.endedAt,
+    guardsDirectoryIdentity:
+      parsed.artifacts.guardsDirectoryIdentity === undefined
+        ? undefined
+        : toFileIdentity(parsed.artifacts.guardsDirectoryIdentity),
+    runDirectoryIdentity:
+      parsed.artifacts.runDirectoryIdentity === undefined
+        ? undefined
+        : toFileIdentity(parsed.artifacts.runDirectoryIdentity),
+    manifest: {
+      identity: toFileIdentity(parsed.artifacts.manifest.identity),
+      sha256: parsed.artifacts.manifest.sha256,
+    },
+    ledger: {
+      identity: toFileIdentity(parsed.artifacts.ledger.identity),
+      sha256: parsed.artifacts.ledger.sha256,
+    },
+    rows: parsed.rows,
+  };
+}

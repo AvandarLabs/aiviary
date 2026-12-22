@@ -5,15 +5,17 @@ import {
   type Selection,
 } from "../guards/evidence/declarations/declarationsHelpers.ts";
 import { MAGPIE_PLAN_FLAG } from "./invocation.ts";
+import type { PlanningDepth } from "./records/records.types.ts";
 import {
   MAX_PROSE_BYTES,
-  PLANNING_DEPTH_SCHEMA,
   PLAN_RUN_ID_PATTERN,
   SHA256_HEX_PATTERN,
+} from "./records/recordsPathHelpers.ts";
+import { PLANNING_DEPTH_SCHEMA } from "./records/recordsSchemaHelpers.ts";
+import {
   isWellFormedUtf16,
   parseStrictJsonObject,
-  type PlanningDepth,
-} from "./records.ts";
+} from "./sharedHelpers/jsonObjectHelpers.ts";
 
 export { MAGPIE_PLAN_FLAG, isPlanningInvocation } from "./invocation.ts";
 

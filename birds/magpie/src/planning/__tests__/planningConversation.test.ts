@@ -13,7 +13,7 @@ import {
   MAGPIE_PLAN_STATUS_KEY,
   formatPlanningStatusText,
 } from "../readPolicy.ts";
-import { MAX_PLANNING_RESPONSE_BYTES } from "../records.ts";
+import { MAX_PLANNING_RESPONSE_BYTES } from "../records/recordsPathHelpers.ts";
 
 const _ENTRY_PATH = "/fake/aiviary/birds/magpie/src/main.ts";
 const _RUN_ID = "0123456789abcdef0123456789abcdef";

@@ -14,8 +14,8 @@ import {
 import { MAGPIE_MAIN_PATH } from "../../runtime/__tests__/cliFixture/cliFixture.constants.ts";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import { runPlanning } from "../runPlanning.ts";
-import { readPlan } from "../store.ts";
-import { createPlanningScope } from "../workspace.ts";
+import { readPlan } from "../store/storeHelpers.ts";
+import { createPlanningScope } from "../workspace/workspaceHelpers.ts";
 
 const fixtures: CliFixture[] = [];
 

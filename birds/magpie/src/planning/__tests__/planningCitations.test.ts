@@ -12,8 +12,8 @@ import {
   verifyFindings,
   type VisibleRead,
 } from "../citations.ts";
-import type { Finding } from "../records.ts";
-import { createPlanningScope } from "../workspace.ts";
+import type { Finding } from "../records/records.types.ts";
+import { createPlanningScope } from "../workspace/workspaceHelpers.ts";
 
 afterEach(cleanupCheckpointTestFixtures);
 

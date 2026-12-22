@@ -2,31 +2,30 @@ import { Output, askIfMissing, selectOption } from "@avandar/aiviary-core";
 import { makeDeclarationDigestFromChecks } from "../guards/evidence/declarations/declarationsHelpers.ts";
 import type { WorkspaceScope } from "../guards/safety/safety.types.ts";
 import { escapeForDisplay } from "../guards/safety/safetyConfirmHelpers.ts";
-import { resolveAnswers } from "./answers.ts";
+import { applyAnswers } from "./applyAnswers/applyAnswers.ts";
 import {
   buildPlanningHelp,
   parsePlanningArgs,
   type PlanningNewRequest,
   type PlanningResumeRequest,
 } from "./args.ts";
-import { loadBaseline, type Baseline } from "./baseline.ts";
+import { loadBaseline, type Baseline } from "./baseline/loadBaseline.ts";
 import { verifyFindings } from "./citations.ts";
 import { openConversation, type Conversation } from "./conversation.ts";
 import {
   createPostCommitInterruptError,
   decidePlan,
   revalidatePlan,
-} from "./decision.ts";
+} from "./decision/decisionHelpers.ts";
 import {
-  MAX_PROSE_BYTES,
-  isWellFormedUtf16,
   parseDraft,
   parseExploration,
   type OptionId,
   type PlanningDepth,
   type Question,
   type QuestionOption,
-} from "./records.ts";
+} from "./records/recordsHelpers.ts";
+import { MAX_PROSE_BYTES } from "./records/recordsPathHelpers.ts";
 import {
   buildNextCommand,
   buildReview,
@@ -36,6 +35,7 @@ import {
   formatReviewForTerminal,
   getOutstandingQuestions,
 } from "./review.ts";
+import { isWellFormedUtf16 } from "./sharedHelpers/jsonObjectHelpers.ts";
 import {
   allocatePlanRunId,
   publishDraft,
@@ -45,12 +45,12 @@ import {
   type PlanProgressInput,
   type PlanProgressRecord,
   type SavedPlan,
-} from "./store.ts";
+} from "./store/storeHelpers.ts";
 import {
   createPlanningScope,
   scanPlanTree,
   type TreeBinding,
-} from "./workspace.ts";
+} from "./workspace/workspaceHelpers.ts";
 
 /** Options accepted by `runPlanning` for one Magpie planning invocation. */
 export type RunPlanningOptions = {
@@ -58,6 +58,7 @@ export type RunPlanningOptions = {
   entry: string;
   cwd: string;
   home?: string;
+  env?: Readonly<Record<string, string | undefined>>;
   version: string;
   signal?: AbortSignal;
 };
@@ -135,6 +136,7 @@ type PinNewPlanWorkspaceOptions = {
   request: Readonly<PlanningNewRequest>;
   cwd: string;
   home: string | undefined;
+  env: Readonly<Record<string, string | undefined>> | undefined;
   signal: AbortSignal | undefined;
 };
 
@@ -670,7 +672,7 @@ async function _savePromptedAnswer(
   _assertNotAborted(options.signal);
   const answerValue =
     options.picked.kind === "dismiss" ? "dismiss" : options.picked.optionId;
-  const nextResolutions = resolveAnswers({
+  const nextResolutions = applyAnswers({
     questions: options.plan.progress.questions,
     resolutions: options.plan.progress.resolutions,
     answers: JSON.stringify({ [options.questionId]: answerValue }),
@@ -1043,6 +1045,7 @@ async function _pinNewPlanWorkspace(
   const scope = await createPlanningScope({
     cwd: options.cwd,
     home: options.home,
+    env: options.env,
     create: true,
   });
   _assertNotAborted(options.signal);
@@ -1084,6 +1087,7 @@ async function _prepareNewPlanContext(
     request,
     cwd: runOptions.cwd,
     home: runOptions.home,
+    env: runOptions.env,
     signal: runOptions.signal,
   });
   return {
@@ -1194,7 +1198,7 @@ async function _runResumeAnswers(
   }
   await revalidatePlan({ scope, plan });
   _assertNotAborted(runOptions.signal);
-  const nextResolutions = resolveAnswers({
+  const nextResolutions = applyAnswers({
     questions: plan.progress.questions,
     resolutions: plan.progress.resolutions,
     ...(action.kind === "answers"
@@ -1317,6 +1321,7 @@ async function _runResumePlan(
   const scope = await createPlanningScope({
     cwd: runOptions.cwd,
     home: runOptions.home,
+    env: runOptions.env,
     create: false,
   });
   _assertNotAborted(runOptions.signal);

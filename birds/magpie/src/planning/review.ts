@@ -1,27 +1,33 @@
 import type { Check } from "../guards/evidence/declarations/declarationsHelpers.ts";
 import { escapeForDisplay } from "../guards/safety/safetyConfirmHelpers.ts";
-import type { Resolution, ResolutionSource } from "./answers.ts";
-import type { Baseline, BaselineRow } from "./baseline.ts";
+import type {
+  Resolution,
+  ResolutionSource,
+} from "./applyAnswers/applyAnswers.ts";
+import type { Baseline, BaselineRow } from "./baseline/baseline.types.ts";
+import type {
+  CoverageRow,
+  Criterion,
+  Finding,
+  OptionId,
+  PlanTask,
+  PlanningDepth,
+  Question,
+  QuestionId,
+} from "./records/records.types.ts";
+import { PLANNING_RECORD_VERSION } from "./records/recordsPathHelpers.ts";
 import {
-  PLANNING_RECORD_VERSION,
-  type CoverageRow,
-  type Criterion,
-  type Finding,
-  type OptionId,
-  type PlanTask,
-  type PlanningDepth,
-  type Question,
-  type QuestionId,
-} from "./records.ts";
-import {
-  collectDraftTargetFiles,
-  type ApprovalReceipt,
+  createAssumptionsFromProgress,
+  createSelectedApproachFromProgress,
   type PlanAssumption,
-  type PlanProgressRecord,
-  type PlanState,
-  type SavedPlan,
   type SelectedApproach,
-} from "./store.ts";
+} from "./sharedHelpers/progressDerivationHelpers.ts";
+import type {
+  ApprovalReceipt,
+  PlanState,
+  SavedPlan,
+} from "./store/store.types.ts";
+import { collectDraftTargetFiles } from "./store/storeDraftDecisionSemanticsHelpers.ts";
 
 /** Exact message displayed when no historical M5 baseline was supplied. */
 export const NO_BASELINE_MESSAGE =
@@ -125,70 +131,6 @@ export type FormatReviewForTerminalOptions = {
   state: PlanState;
   nextCommand?: string;
 };
-
-/** Derives read-back assumptions from saved questions and resolutions. */
-function _createAssumptionsFromProgress(
-  progress: Readonly<PlanProgressRecord>,
-): PlanAssumption[] {
-  const questionById = new Map<string, Question>();
-  progress.questions.forEach((question) => {
-    questionById.set(question.id, question);
-  });
-  return progress.resolutions.flatMap((resolution) => {
-    if (resolution.source === "explicit") {
-      return [];
-    }
-    const question = questionById.get(resolution.questionId);
-    const option = question?.options.find((entry) => {
-      return entry.id === resolution.optionId;
-    });
-    if (question === undefined || option === undefined) {
-      return [];
-    }
-    return [
-      {
-        questionId: question.id,
-        kind: question.kind,
-        prompt: question.prompt,
-        optionId: option.id,
-        label: option.label,
-        consequences: option.consequences,
-        source: resolution.source,
-        reason: resolution.reason,
-        changeCondition: resolution.changeCondition,
-      },
-    ];
-  });
-}
-
-/** Derives read-back `selectedApproach` for full-depth progress when set. */
-function _createSelectedApproachFromProgress(
-  progress: Readonly<PlanProgressRecord>,
-): SelectedApproach | undefined {
-  if (progress.inputs.depth !== "full") {
-    return undefined;
-  }
-  const question = progress.questions[0];
-  const resolution = progress.resolutions.find((entry) => {
-    return entry.questionId === "Q1";
-  });
-  if (question === undefined || resolution === undefined) {
-    return undefined;
-  }
-  const option = question.options.find((entry) => {
-    return entry.id === resolution.optionId;
-  });
-  if (option === undefined) {
-    return undefined;
-  }
-  return {
-    questionId: "Q1",
-    optionId: option.id,
-    label: option.label,
-    consequences: option.consequences,
-    source: resolution.source,
-  };
-}
 
 /** Creates structured display citations directly from validated findings. */
 function _createReviewFindings(findings: readonly Finding[]): ReviewFinding[] {
@@ -314,13 +256,13 @@ export function buildReview(plan: Readonly<SavedPlan>): Review {
       ? plan.draft.assumptions.map((entry) => {
           return { ...entry };
         })
-      : _createAssumptionsFromProgress(plan.progress);
+      : createAssumptionsFromProgress({ progress: plan.progress });
   const selectedApproach =
     plan.draft !== undefined
       ? plan.draft.selectedApproach !== undefined
         ? { ...plan.draft.selectedApproach }
         : undefined
-      : _createSelectedApproachFromProgress(plan.progress);
+      : createSelectedApproachFromProgress({ progress: plan.progress });
   return {
     goal: plan.draft !== undefined ? plan.draft.spec.goal : source.inputs.goal,
     depth: source.inputs.depth,

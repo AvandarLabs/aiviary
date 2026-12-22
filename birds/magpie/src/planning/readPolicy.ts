@@ -29,7 +29,7 @@ import {
   type NestedRepoChecker,
 } from "../guards/checkpoint/enumerateWorkspaceHelpers/enumeratePathHelpers.ts";
 import { enumerateDetailed } from "../guards/checkpoint/enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
-import { assertCapturedScopeIntact } from "../guards/checkpoint/treeIdentity/createTreeIdentity.ts";
+import { assertCapturedScopeIntact } from "../guards/checkpoint/treeIdentity/treeIdentityHelpers.ts";
 import { getSafeRealDirectoryFromPath } from "../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
 import {
   areIdentitiesEqual,
@@ -38,8 +38,10 @@ import {
 } from "../guards/safety/pathsWalkHelpers/pathLexicalHelpers.ts";
 import type { FileIdentity, Workspace } from "../guards/safety/safety.types.ts";
 import { makeWorkspacePathFromInput } from "../guards/safety/workspacePathHelpers/workspacePathHelpers.ts";
-import { isSafePlanningRelativePath } from "./records.ts";
-import { PLAN_RUN_ID_PATTERN } from "./store.ts";
+import {
+  PLAN_RUN_ID_PATTERN,
+  isSafePlanningRelativePath,
+} from "./records/recordsPathHelpers.ts";
 
 /** Internal pi extension string flag carrying `<runId>.<nonce>`. */
 export const MAGPIE_PLAN_RPC_FLAG = "magpie-plan-rpc" as const;

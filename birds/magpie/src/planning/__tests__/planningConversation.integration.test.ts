@@ -36,7 +36,7 @@ import {
   parsePlanningStatusText,
   type PlanningStatusPayload,
 } from "../readPolicy.ts";
-import { createPlanningScope } from "../workspace.ts";
+import { createPlanningScope } from "../workspace/workspaceHelpers.ts";
 
 const fixtures: CliFixture[] = [];
 

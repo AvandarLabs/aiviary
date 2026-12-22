@@ -1,15 +1,19 @@
 import { z } from "zod";
+import type { OptionId, Question } from "../records/records.types.ts";
 import {
+  MAX_PLANNING_RESPONSE_BYTES,
   MAX_PROSE_BYTES,
   MAX_QUESTIONS,
+} from "../records/recordsPathHelpers.ts";
+import {
   OPTION_ID_SCHEMA,
   QUESTION_ID_SCHEMA,
   QUESTION_SCHEMA,
+} from "../records/recordsSchemaHelpers.ts";
+import {
   isWellFormedUtf16,
   parseStrictJsonObject,
-  type OptionId,
-  type Question,
-} from "./records.ts";
+} from "../sharedHelpers/jsonObjectHelpers.ts";
 
 const _ASSUMPTION_PROSE_SCHEMA = z.string().refine((value) => {
   return (
@@ -52,8 +56,8 @@ export type ResolutionSource = z.infer<typeof RESOLUTION_SOURCE_SCHEMA>;
 /** One validated question resolution preserving option ID and provenance. */
 export type Resolution = z.infer<typeof RESOLUTION_SCHEMA>;
 
-/** Options accepted by `resolveAnswers`. */
-export type ResolveAnswersOptions = {
+/** Options accepted by `applyAnswers`. */
+export type ApplyAnswersOptions = {
   questions: readonly Question[];
   resolutions?: readonly Resolution[];
   answers?: string;
@@ -198,6 +202,7 @@ function _parseValidatedAnswerEntries(
   const rawObject = parseStrictJsonObject({
     text: options.rawAnswers,
     label: "answers map",
+    maxBytes: MAX_PLANNING_RESPONSE_BYTES,
   });
   const entries = Object.entries(rawObject);
   if (entries.length === 0) {
@@ -279,8 +284,8 @@ function _applyValidatedAnswers(
  * recommended B on dismissal or default), and returns resolutions in question
  * order.
  */
-export function resolveAnswers(
-  options: Readonly<ResolveAnswersOptions>,
+export function applyAnswers(
+  options: Readonly<ApplyAnswersOptions>,
 ): Resolution[] {
   const questionById = _indexValidatedQuestions(options.questions);
   const resolvedById = _indexExistingResolutions({

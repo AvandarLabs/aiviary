@@ -13,19 +13,16 @@ import {
 } from "../guards/checkpoint/enumerateWorkspaceHelpers/enumeratePathHelpers.ts";
 import { enumerateDetailed } from "../guards/checkpoint/enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
 import { assertSafeParentChain } from "../guards/checkpoint/fileCaptureHelpers.ts";
-import { assertCapturedScopeIntact } from "../guards/checkpoint/treeIdentity/createTreeIdentity.ts";
-import { getSafeRealDirectoryFromPath } from "../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
-import { areIdentitiesEqual } from "../guards/safety/pathsWalkHelpers/pathLexicalHelpers.ts";
+import { assertCapturedScopeIntact } from "../guards/checkpoint/treeIdentity/treeIdentityHelpers.ts";
 import type {
   FileIdentity,
   WorkspaceScope,
 } from "../guards/safety/safety.types.ts";
-import {
-  FINDING_SCHEMA,
-  isSafePlanningRelativePath,
-  isWellFormedUtf16,
-  type Finding,
-} from "./records.ts";
+import type { Finding } from "./records/records.types.ts";
+import { isSafePlanningRelativePath } from "./records/recordsPathHelpers.ts";
+import { FINDING_SCHEMA } from "./records/recordsSchemaHelpers.ts";
+import { assertBirdHomeIntactIfPresent } from "./sharedHelpers/birdHomeHelpers.ts";
+import { isWellFormedUtf16 } from "./sharedHelpers/jsonObjectHelpers.ts";
 
 /** Maximum number of `VisibleRead` entries retained per planning prompt. */
 export const MAX_RETAINED_READS = 256;
@@ -658,33 +655,6 @@ export function createVisibleReadTracker(
   };
 }
 
-/** Verifies `scope.birdHomeIdentity` has not drifted when present. */
-async function _assertBirdHomeIntactIfPresent(
-  scope: Readonly<WorkspaceScope>,
-): Promise<void> {
-  if (scope.birdHomeIdentity === undefined) {
-    return;
-  }
-  const canonicalHome = await getSafeRealDirectoryFromPath({
-    path: scope.birdHome,
-    label: "birdHome",
-  });
-  if (canonicalHome !== scope.birdHome) {
-    throw new Error("Unsafe birdHome: canonical path drifted.");
-  }
-  const stats = await lstat(canonicalHome, { bigint: true });
-  if (
-    stats.isSymbolicLink() ||
-    !stats.isDirectory() ||
-    !areIdentitiesEqual({
-      left: { dev: stats.dev, ino: stats.ino },
-      right: scope.birdHomeIdentity,
-    })
-  ) {
-    throw new Error("Unsafe birdHome: directory identity drifted.");
-  }
-}
-
 /** Verifies two regular-file stat snapshots describe the same file. */
 function _areRegularStatsMatching(
   beforeStats: BigIntStats,
@@ -1075,7 +1045,7 @@ export async function verifyFindings(
   const sourceMode = scope.git.status === "repo" ? "git" : "plain";
   await assertWorkspaceCwdIntact(scope);
   await assertCapturedScopeIntact({ workspace: scope, sourceMode, gitEnv });
-  await _assertBirdHomeIntactIfPresent(scope);
+  await assertBirdHomeIntactIfPresent(scope);
   const enumeration = await enumerateDetailed({ workspace: scope, gitEnv });
   const presentEligiblePaths = new Set<string>(
     enumeration.paths.filter((relativePath) => {
@@ -1096,7 +1066,7 @@ export async function verifyFindings(
     nestedRepoChecker: createNestedRepoChecker(gitEnv),
   });
   await assertCapturedScopeIntact({ workspace: scope, sourceMode, gitEnv });
-  await _assertBirdHomeIntactIfPresent(scope);
+  await assertBirdHomeIntactIfPresent(scope);
   _assertAllFindingsVerified({
     findings: validatedFindings,
     validReads: _filterValidUniqueReads(reads),

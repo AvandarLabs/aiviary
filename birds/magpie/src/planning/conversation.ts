@@ -20,8 +20,8 @@ import {
 import {
   MAX_PLANNING_RESPONSE_BYTES,
   PLAN_RUN_ID_PATTERN,
-  isWellFormedUtf16,
-} from "./records.ts";
+} from "./records/recordsPathHelpers.ts";
+import { isWellFormedUtf16 } from "./sharedHelpers/jsonObjectHelpers.ts";
 
 export type { VisibleRead } from "./citations.ts";
 
