@@ -520,7 +520,7 @@ export type PublishExclusivePlanFileOptions = {
   payload: Buffer;
   maxBytes: number;
   io: EffectivePlanStoreIo;
-  beforeLink?: () => void;
+  beforeLink?: () => Promise<void> | void;
 };
 
 /** Options accepted by `readPlanWithIo`. */
@@ -529,6 +529,7 @@ export type ReadPlanWithIoOptions = {
   id: string;
   expectedPlansIdentity?: Readonly<FileIdentity>;
   expectedRunIdentity?: Readonly<FileIdentity>;
+  allowLock?: boolean;
   io: EffectivePlanStoreIo;
 };
 
@@ -578,6 +579,7 @@ type PostReadIntegrityOptions = {
   progressBytes: bigint;
   draftResult: VerifiedDraftRead | undefined;
   decisionResult: VerifiedDecisionRead | undefined;
+  allowLock: boolean;
   io: EffectivePlanStoreIo;
 };
 
@@ -1255,7 +1257,7 @@ async function _syncPrivateDirectory(
   }
 }
 
-/** Best-effort opens, writes, and syncs the `.publication-blocked` marker. */
+/** Best-effort opens, verifies, writes, and syncs `.publication-blocked`. */
 async function _writeBlockingMarkerFile(
   options: Readonly<{
     markerPath: string;
@@ -1272,12 +1274,16 @@ async function _writeBlockingMarkerFile(
       flags,
       _PRIVATE_FILE_MODE,
     );
+    assertPrivateRegularFileStats({
+      stats: await handle.stat({ bigint: true }),
+      label: "planning blocking marker",
+    });
     await handle.write(options.payload, 0, options.payload.byteLength);
     await handle.sync().catch(() => {
       return undefined;
     });
   } catch {
-    // Caller checks marker existence even when write or sync fails.
+    // Caller checks verified directory chain and marker stats below.
   } finally {
     if (handle !== undefined) {
       await handle.close().catch(() => {
@@ -1287,20 +1293,42 @@ async function _writeBlockingMarkerFile(
   }
 }
 
-/** Records `.publication-blocked` and confirms it exists on disk. */
-async function _recordBlockingMarker(
+/** Confirms parent dir chain and `.publication-blocked` file stats are intact. */
+async function _isBlockingMarkerVerifiedOnDisk(
   options: Readonly<{
+    scope: WorkspaceScope;
     directories: VerifiedPlanDirectories;
     runId: string;
-    stage: string;
+    markerPath: string;
     io: EffectivePlanStoreIo;
   }>,
 ): Promise<boolean> {
-  const markerPath = join(
-    options.directories.runDirectory,
-    BLOCKING_MARKER_FILENAME,
-  );
-  const payload = Buffer.from(
+  try {
+    await assertPlanDirectoryChain({
+      scope: options.scope,
+      runId: options.runId,
+      expectedPlansIdentity: options.directories.plansDirectoryIdentity,
+      expectedRunIdentity: options.directories.runDirectoryIdentity,
+      io: options.io,
+    });
+    const markerStats = await options.io.lstat(options.markerPath, {
+      bigint: true,
+    });
+    assertPrivateRegularFileStats({
+      stats: markerStats,
+      label: "planning blocking marker",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Encodes the JSON payload written into `.publication-blocked`. */
+function _buildBlockingMarkerPayload(
+  options: Readonly<{ runId: string; stage: string }>,
+): Buffer {
+  return Buffer.from(
     `${JSON.stringify({
       version: PLANNING_RECORD_VERSION,
       runId: options.runId,
@@ -1309,7 +1337,56 @@ async function _recordBlockingMarker(
     })}\n`,
     "utf8",
   );
-  await _writeBlockingMarkerFile({ markerPath, payload, io: options.io });
+}
+
+/** Verifies `directories` still match expected identities without throwing. */
+async function _isPlanDirectoryChainIntact(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    directories: VerifiedPlanDirectories;
+    runId: string;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<boolean> {
+  try {
+    await assertPlanDirectoryChain({
+      scope: options.scope,
+      runId: options.runId,
+      expectedPlansIdentity: options.directories.plansDirectoryIdentity,
+      expectedRunIdentity: options.directories.runDirectoryIdentity,
+      io: options.io,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Verifies the parent directory chain and records `.publication-blocked`. */
+async function _recordBlockingMarker(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    directories: VerifiedPlanDirectories;
+    runId: string;
+    stage: string;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<boolean> {
+  if (!(await _isPlanDirectoryChainIntact(options))) {
+    return false;
+  }
+  const markerPath = join(
+    options.directories.runDirectory,
+    BLOCKING_MARKER_FILENAME,
+  );
+  await _writeBlockingMarkerFile({
+    markerPath,
+    payload: _buildBlockingMarkerPayload({
+      runId: options.runId,
+      stage: options.stage,
+    }),
+    io: options.io,
+  });
   await _syncPrivateDirectory({
     directoryPath: options.directories.runDirectory,
     expectedIdentity: options.directories.runDirectoryIdentity,
@@ -1318,12 +1395,13 @@ async function _recordBlockingMarker(
   }).catch(() => {
     return undefined;
   });
-  try {
-    await options.io.lstat(markerPath, { bigint: true });
-    return true;
-  } catch {
-    return false;
-  }
+  return _isBlockingMarkerVerifiedOnDisk({
+    scope: options.scope,
+    directories: options.directories,
+    runId: options.runId,
+    markerPath,
+    io: options.io,
+  });
 }
 
 /** Verifies `.lock` and the parent directory chain match held identities. */
@@ -1353,27 +1431,27 @@ async function _assertHeldLockIntact(
   });
 }
 
-/** Verifies no leftover temporary or blocking files exist under `.lock`. */
-async function _assertNoInterruptedArtifactsUnderLock(
+/** Verifies no leftover lock, temporary, blocking, or unexpected files exist. */
+async function _assertCleanRunDirectoryEntries(
   options: Readonly<{
     runDirectory: string;
     runId: string;
+    allowLock: boolean;
     io: EffectivePlanStoreIo;
   }>,
 ): Promise<void> {
   const entries = await options.io.readdir(options.runDirectory);
-  const allowedEntries = new Set<string>([
-    LOCK_FILENAME,
-    PROGRESS_FILENAME,
-    DRAFT_FILENAME,
-    DECISION_FILENAME,
-  ]);
+  const allowedEntries = new Set<string>(
+    options.allowLock
+      ? [LOCK_FILENAME, PROGRESS_FILENAME, DRAFT_FILENAME, DECISION_FILENAME]
+      : [PROGRESS_FILENAME, DRAFT_FILENAME, DECISION_FILENAME],
+  );
   const unexpected = entries.find((entry) => {
     return !allowedEntries.has(entry);
   });
   if (unexpected !== undefined) {
     throw new Error(
-      `Planning run ${options.runId} contains unexpected or interrupted artifact ${unexpected}. ${_NEW_RUN_REMEDY}`,
+      `Planning run ${options.runId} contains blocking, lock, or interrupted artifact ${unexpected}. ${_NEW_RUN_REMEDY}`,
     );
   }
 }
@@ -1473,6 +1551,7 @@ async function _handleLockedOperationError(
   const { scope, runId, lock, ambiguous, io, error } = options;
   if (ambiguous.isAmbiguous) {
     const markerRecorded = await _recordBlockingMarker({
+      scope,
       directories: lock.directories,
       runId,
       stage: ambiguous.stage,
@@ -1533,9 +1612,10 @@ async function _executeUnderHeldLock<TResult>(
     lock: options.lock,
     io: options.io,
   });
-  await _assertNoInterruptedArtifactsUnderLock({
+  await _assertCleanRunDirectoryEntries({
     runDirectory: options.lock.directories.runDirectory,
     runId: options.runId,
+    allowLock: true,
     io: options.io,
   });
   const result = await options.operation(options.lock);
@@ -1796,12 +1876,12 @@ async function _assertReadyBeforePublish(
     runId: string;
     lock: HeldPlanLock;
     tempPath: string;
-    beforePublish?: () => void;
+    beforePublish?: () => Promise<void> | void;
     io: EffectivePlanStoreIo;
   }>,
 ): Promise<void> {
   try {
-    options.beforePublish?.();
+    await options.beforePublish?.();
     await _assertHeldLockIntact({
       scope: options.scope,
       runId: options.runId,
@@ -2110,6 +2190,37 @@ async function _readAndVerifyDecision(
   };
 }
 
+/**
+ * Verifies one private plan file's path stats still match `expectedIdentity`
+ * (`0600`, regular file, single link, owned).
+ */
+export async function assertPrivatePlanFileIdentityOnDisk(
+  options: Readonly<{
+    filePath: string;
+    label: string;
+    expectedIdentity: Readonly<DecimalFileIdentity>;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<void> {
+  const stats = await options.io.lstat(options.filePath, { bigint: true });
+  assertPrivateRegularFileStats({
+    stats,
+    label: options.label,
+    expectedIdentity: toFileIdentity(options.expectedIdentity),
+  });
+}
+
+/** Asserts that `filePath` is absent on disk without following links. */
+export async function assertPlanFileAbsent(
+  options: Readonly<{
+    filePath: string;
+    label: string;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<void> {
+  await _assertFileAbsent(options);
+}
+
 /** Verifies one private plan file's path stats match pinned identity/size. */
 async function _assertPrivatePathStillMatches(
   options: Readonly<{
@@ -2129,20 +2240,48 @@ async function _assertPrivatePathStillMatches(
   });
 }
 
-/** Rechecks private dirs, marker absence, and file path stats after reading. */
-async function _assertPostReadIntegrity(
-  options: Readonly<PostReadIntegrityOptions>,
-): Promise<void> {
+/** Verifies directory chain, marker absence, and clean directory entries. */
+async function _assertRunDirectoryClean(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    runId: string;
+    expectedPlansIdentity?: Readonly<FileIdentity>;
+    expectedRunIdentity?: Readonly<FileIdentity>;
+    allowLock: boolean;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<VerifiedPlanDirectories> {
+  const directories = await assertPlanDirectoryChain({
+    scope: options.scope,
+    runId: options.runId,
+    expectedPlansIdentity: options.expectedPlansIdentity,
+    expectedRunIdentity: options.expectedRunIdentity,
+    io: options.io,
+  });
   await _assertNoBlockingMarker({
-    runDirectory: options.directories.runDirectory,
+    runDirectory: directories.runDirectory,
     runId: options.runId,
     io: options.io,
   });
-  await assertPlanDirectoryChain({
+  await _assertCleanRunDirectoryEntries({
+    runDirectory: directories.runDirectory,
+    runId: options.runId,
+    allowLock: options.allowLock,
+    io: options.io,
+  });
+  return directories;
+}
+
+/** Rechecks private dirs, clean entries, and file path stats after reading. */
+async function _assertPostReadIntegrity(
+  options: Readonly<PostReadIntegrityOptions>,
+): Promise<void> {
+  await _assertRunDirectoryClean({
     scope: options.scope,
     runId: options.runId,
     expectedPlansIdentity: options.directories.plansDirectoryIdentity,
     expectedRunIdentity: options.directories.runDirectoryIdentity,
+    allowLock: options.allowLock,
     io: options.io,
   });
   await _assertPrivatePathStillMatches({
@@ -2305,16 +2444,13 @@ export async function readPlanWithIo(
   options: Readonly<ReadPlanWithIoOptions>,
 ): Promise<SavedPlan> {
   const runId = assertValidPlanRunId(options.id);
-  const directories = await assertPlanDirectoryChain({
+  const allowLock = options.allowLock ?? false;
+  const directories = await _assertRunDirectoryClean({
     scope: options.scope,
     runId,
     expectedPlansIdentity: options.expectedPlansIdentity,
     expectedRunIdentity: options.expectedRunIdentity,
-    io: options.io,
-  });
-  await _assertNoBlockingMarker({
-    runDirectory: directories.runDirectory,
-    runId,
+    allowLock,
     io: options.io,
   });
   const { progress, progressRef, progressBytes } =
@@ -2340,6 +2476,7 @@ export async function readPlanWithIo(
   await _assertPostReadIntegrity({
     scope: options.scope,
     progressBytes,
+    allowLock,
     io: options.io,
     ...readSummary,
   });
@@ -2356,12 +2493,23 @@ export async function readPlan(
   return readPlanWithIo({
     scope: options.scope,
     id: options.id,
+    allowLock: false,
     io: makeEffectivePlanStoreIo(options.io),
   });
 }
 
-/** Compares two optional `PinnedFileRef` values by exact identity and SHA-256. */
-function _arePinnedFileRefsEqual(
+/** Encodes a published `{ identity, sha256 }` into a `PinnedFileRef`. */
+export function toPinnedFileRef(
+  published: Readonly<{ identity: FileIdentity; sha256: string }>,
+): PinnedFileRef {
+  return {
+    identity: toDecimalFileIdentity(published.identity),
+    sha256: published.sha256,
+  };
+}
+
+/** Compares two optional `PinnedFileRef` values by exact `(dev, ino, sha256)`. */
+export function arePinnedFileRefsEqual(
   left: Readonly<PinnedFileRef> | undefined,
   right: Readonly<PinnedFileRef> | undefined,
 ): boolean {
@@ -2396,9 +2544,9 @@ export function assertMatchesExpectedPlan(
     current.directories.runDirectoryIdentity.ino ===
       expected.directories.runDirectoryIdentity.ino;
   const filesMatch =
-    _arePinnedFileRefsEqual(current.files.progress, expected.files.progress) &&
-    _arePinnedFileRefsEqual(current.files.draft, expected.files.draft) &&
-    _arePinnedFileRefsEqual(current.files.decision, expected.files.decision);
+    arePinnedFileRefsEqual(current.files.progress, expected.files.progress) &&
+    arePinnedFileRefsEqual(current.files.draft, expected.files.draft) &&
+    arePinnedFileRefsEqual(current.files.decision, expected.files.decision);
   if (
     current.runId !== expected.runId ||
     current.state !== expected.state ||
@@ -2692,13 +2840,17 @@ async function _publishAndReadBackProgress(
     id: options.runId,
     expectedPlansIdentity: options.lock.directories.plansDirectoryIdentity,
     expectedRunIdentity: options.lock.directories.runDirectoryIdentity,
+    allowLock: true,
     io: options.io,
   });
   if (
-    saved.files.progress.sha256 !== published.sha256 ||
-    saved.files.progress.identity.ino !== published.identity.ino.toString(10)
+    saved.state !== "questions" ||
+    saved.files.draft !== undefined ||
+    saved.files.decision !== undefined ||
+    saved.receipt !== undefined ||
+    !arePinnedFileRefsEqual(saved.files.progress, toPinnedFileRef(published))
   ) {
-    throw new Error("Read-back progress identity or SHA-256 mismatch.");
+    throw new Error("Read-back progress state, identity, or SHA-256 mismatch.");
   }
   options.lock.clearAmbiguous();
   return saved;
@@ -2787,6 +2939,7 @@ async function _runProgressUpdateUnderLock(
     id: expected.runId,
     expectedPlansIdentity: lock.directories.plansDirectoryIdentity,
     expectedRunIdentity: lock.directories.runDirectoryIdentity,
+    allowLock: true,
     io,
   });
   assertMatchesExpectedPlan({ current, expected });
@@ -2961,6 +3114,33 @@ function _assertEligibleForDraftPublication(plan: Readonly<SavedPlan>): void {
   }
 }
 
+/** Verifies read-back `SavedPlan` after `publishDraft` is pending and exact. */
+function _assertPublishedDraftReadBackMatches(
+  options: Readonly<{
+    saved: Readonly<SavedPlan>;
+    publishedProgress: Readonly<{ identity: FileIdentity; sha256: string }>;
+    publishedDraft: Readonly<{ identity: FileIdentity; sha256: string }>;
+  }>,
+): void {
+  const { saved, publishedProgress, publishedDraft } = options;
+  if (
+    saved.state !== "pending" ||
+    saved.files.decision !== undefined ||
+    saved.decision !== undefined ||
+    saved.receipt !== undefined ||
+    saved.draftSha256 !== publishedDraft.sha256 ||
+    !arePinnedFileRefsEqual(
+      saved.files.progress,
+      toPinnedFileRef(publishedProgress),
+    ) ||
+    !arePinnedFileRefsEqual(saved.files.draft, toPinnedFileRef(publishedDraft))
+  ) {
+    throw new Error(
+      "Read-back frozen draft state, identity, or SHA-256 mismatch.",
+    );
+  }
+}
+
 /** Pins a freshly published `draft.json` inside `progress.json` and rereads. */
 async function _pinPublishedDraftAndReadBack(
   options: Readonly<{
@@ -2977,12 +3157,9 @@ async function _pinPublishedDraftAndReadBack(
   const pinnedProgress = PLAN_PROGRESS_RECORD_SCHEMA.parse({
     ...current.progress,
     updatedAt: publishedAt,
-    draftPin: {
-      identity: toDecimalFileIdentity(publishedDraft.identity),
-      sha256: publishedDraft.sha256,
-    },
+    draftPin: toPinnedFileRef(publishedDraft),
   });
-  await _replaceProgressAtomically({
+  const publishedProgress = await _replaceProgressAtomically({
     scope,
     runId: current.runId,
     lock,
@@ -2994,14 +3171,14 @@ async function _pinPublishedDraftAndReadBack(
     id: current.runId,
     expectedPlansIdentity: lock.directories.plansDirectoryIdentity,
     expectedRunIdentity: lock.directories.runDirectoryIdentity,
+    allowLock: true,
     io,
   });
-  if (
-    saved.draftSha256 !== publishedDraft.sha256 ||
-    saved.files.draft?.identity.ino !== publishedDraft.identity.ino.toString(10)
-  ) {
-    throw new Error("Read-back frozen draft identity or SHA-256 mismatch.");
-  }
+  _assertPublishedDraftReadBackMatches({
+    saved,
+    publishedProgress,
+    publishedDraft,
+  });
   lock.clearAmbiguous();
   return saved;
 }
@@ -3016,6 +3193,7 @@ async function _loadAndRevalidateForDraftPublish(
     id: expected.runId,
     expectedPlansIdentity: lock.directories.plansDirectoryIdentity,
     expectedRunIdentity: lock.directories.runDirectoryIdentity,
+    allowLock: true,
     io,
   });
   assertMatchesExpectedPlan({ current, expected });
@@ -3031,6 +3209,27 @@ async function _loadAndRevalidateForDraftPublish(
     gitEnv,
   });
   return current;
+}
+
+/** Verifies progress identity and absent decision right before draft `link`. */
+async function _assertCleanBeforeDraftLink(
+  options: Readonly<{
+    runDirectory: string;
+    current: Readonly<SavedPlan>;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<void> {
+  await assertPrivatePlanFileIdentityOnDisk({
+    filePath: join(options.runDirectory, PROGRESS_FILENAME),
+    label: "planning progress",
+    expectedIdentity: options.current.files.progress.identity,
+    io: options.io,
+  });
+  await assertPlanFileAbsent({
+    filePath: join(options.runDirectory, DECISION_FILENAME),
+    label: "decision.json",
+    io: options.io,
+  });
 }
 
 /** Publishes `draft.json` exclusively, pins it in `progress.json`, and rereads. */
@@ -3052,6 +3251,13 @@ async function _publishDraftUnderLock(
     payload: Buffer.from(`${JSON.stringify(frozenDraft)}\n`, "utf8"),
     maxBytes: MAX_DRAFT_BYTES,
     io: options.io,
+    beforeLink: () => {
+      return _assertCleanBeforeDraftLink({
+        runDirectory: options.lock.directories.runDirectory,
+        current,
+        io: options.io,
+      });
+    },
   });
   return _pinPublishedDraftAndReadBack({
     scope: options.scope,

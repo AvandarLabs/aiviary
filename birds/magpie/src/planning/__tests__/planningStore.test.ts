@@ -1632,3 +1632,287 @@ describe("revalidation, decision gate, drift history, abort, and restart", () =>
     ).rejects.toThrow(/directory|target/i);
   });
 });
+
+/** Replaces `draft.json` with identical bytes at a fresh inode and updates `progress.json`. */
+async function _swapDraftToIdenticalReplacementInode(
+  options: Readonly<{
+    root: string;
+    runDir: string;
+    pending: Readonly<SavedPlan>;
+    tag: string;
+  }>,
+): Promise<void> {
+  const draftPath = join(options.runDir, DRAFT_FILENAME);
+  const progressPath = join(options.runDir, PROGRESS_FILENAME);
+  const originalDraftBytes = await readFile(draftPath);
+  const cloneDraftPath = join(options.root, `clone-draft-${options.tag}.json`);
+  await writeFile(cloneDraftPath, originalDraftBytes, { mode: 0o600 });
+  await chmod(cloneDraftPath, 0o600);
+  await rename(cloneDraftPath, draftPath);
+  const newDraftStats = await lstat(draftPath, { bigint: true });
+  const updatedProgress = {
+    ...options.pending.progress,
+    draftPin: {
+      identity: {
+        dev: newDraftStats.dev.toString(10),
+        ino: newDraftStats.ino.toString(10),
+      },
+      sha256: options.pending.draftSha256,
+    },
+  };
+  const cloneProgressPath = join(
+    options.root,
+    `clone-progress-${options.tag}.json`,
+  );
+  await writeFile(cloneProgressPath, `${JSON.stringify(updatedProgress)}\n`, {
+    mode: 0o600,
+  });
+  await chmod(cloneProgressPath, 0o600);
+  await rename(cloneProgressPath, progressPath);
+}
+
+describe("spec review regressions: mid-window swaps, leftover locks, and symlink marker safety", () => {
+  it("rejects mid-revalidation and post-link identical replacement draft+progress swaps in decidePlan", async () => {
+    const harness = await _createPlanHarness();
+
+    // 1. Pre-link swap during temp decision write (after revalidation, before link).
+    const preLinkPending = await _createPendingPlan({ scope: harness.scope });
+    const preLinkRunDir = join(harness.home, "plans", preLinkPending.runId);
+    let didPreLinkSwap = false;
+    const preLinkSwapIo: PlanStoreIo = {
+      open: async (filePath, flags, mode) => {
+        const handle = await open(filePath, flags, mode);
+        if (!didPreLinkSwap && String(filePath).includes(".decision-")) {
+          didPreLinkSwap = true;
+          await _swapDraftToIdenticalReplacementInode({
+            root: harness.root,
+            runDir: preLinkRunDir,
+            pending: preLinkPending,
+            tag: "prelink",
+          });
+        }
+        return handle;
+      },
+    };
+    await expect(
+      decidePlan({
+        scope: harness.scope,
+        expected: preLinkPending,
+        decision: "approved",
+        digest: preLinkPending.draftSha256 ?? "",
+        source: "flag",
+        io: preLinkSwapIo,
+      }),
+    ).rejects.toThrow(/identity|mismatch/i);
+    expect(await _pathExists(join(preLinkRunDir, DECISION_FILENAME))).toBe(
+      false,
+    );
+
+    // 2. Post-link swap right before read-back verification fails closed and blocks run.
+    const postLinkPending = await _createPendingPlan({ scope: harness.scope });
+    const postLinkRunDir = join(harness.home, "plans", postLinkPending.runId);
+    let didPostLinkSwap = false;
+    const postLinkSwapIo: PlanStoreIo = {
+      unlink: async (filePath) => {
+        await unlink(filePath);
+        if (!didPostLinkSwap && String(filePath).includes(".decision-")) {
+          didPostLinkSwap = true;
+          await _swapDraftToIdenticalReplacementInode({
+            root: harness.root,
+            runDir: postLinkRunDir,
+            pending: postLinkPending,
+            tag: "postlink",
+          });
+        }
+      },
+    };
+    await expect(
+      decidePlan({
+        scope: harness.scope,
+        expected: postLinkPending,
+        decision: "approved",
+        digest: postLinkPending.draftSha256 ?? "",
+        source: "flag",
+        io: postLinkSwapIo,
+      }),
+    ).rejects.toThrow(/blocked|verification|identity/i);
+    expect(
+      await _pathExists(join(postLinkRunDir, BLOCKING_MARKER_FILENAME)),
+    ).toBe(true);
+    await expect(
+      readPlan({ scope: harness.scope, id: postLinkPending.runId }),
+    ).rejects.toThrow(/blocked|--magpie-plan/i);
+  });
+
+  it("rejects an externally planted decision.json during publishDraft read-back", async () => {
+    const harness = await _createPlanHarness();
+    const initial = await _createInitialProgress({
+      scope: harness.scope,
+      depth: "standard",
+      declarations: _EMPTY_DECLARATIONS,
+    });
+    const created = await saveProgress({
+      scope: harness.scope,
+      progress: initial,
+    });
+    const runDir = join(harness.home, "plans", created.runId);
+    let plantedDecision = false;
+    const plantDecisionIo: PlanStoreIo = {
+      rename: async (oldPath, newPath) => {
+        await rename(oldPath, newPath);
+        if (!plantedDecision && String(newPath).endsWith(PROGRESS_FILENAME)) {
+          plantedDecision = true;
+          const draftSha256 = await _hashFileBytes(
+            join(runDir, DRAFT_FILENAME),
+          );
+          const planted = {
+            version: 1,
+            runId: created.runId,
+            decision: "approved",
+            draftSha256,
+            workspace: {
+              cwd: created.progress.tree.cwd,
+              cwdIdentity: created.progress.tree.cwdIdentity,
+              sourceMode: "plain",
+            },
+            treeDigest: created.progress.tree.digest,
+            decidedAt: _FIXED_NOW,
+            source: "flag",
+          };
+          const decisionPath = join(runDir, DECISION_FILENAME);
+          await writeFile(decisionPath, `${JSON.stringify(planted)}\n`, {
+            mode: 0o600,
+          });
+          await chmod(decisionPath, 0o600);
+        }
+      },
+    };
+    await expect(
+      publishDraft({
+        scope: harness.scope,
+        expected: created,
+        draft: _makeDraftFixture({ useDeclaredCheck: false }),
+        io: plantDecisionIo,
+      }),
+    ).rejects.toThrow(/blocked|state|mismatch/i);
+    expect(await _pathExists(join(runDir, BLOCKING_MARKER_FILENAME))).toBe(
+      true,
+    );
+    await expect(
+      readPlan({ scope: harness.scope, id: created.runId }),
+    ).rejects.toThrow(/blocked|--magpie-plan/i);
+  });
+
+  it("fails closed in unlocked readPlan on leftover .lock or .tmp artifacts including failed-marker fallback", async () => {
+    const harness = await _createPlanHarness();
+    const pending = await _createPendingPlan({ scope: harness.scope });
+    const runDir = join(harness.home, "plans", pending.runId);
+
+    // Post-publish dir sync fails AND blocking marker creation also fails,
+    // leaving .lock on disk alongside the unsynced decision.json.
+    const failedSyncAndMarkerIo: PlanStoreIo = {
+      open: async (filePath, flags, mode) => {
+        const target = String(filePath);
+        if (target.endsWith(BLOCKING_MARKER_FILENAME)) {
+          throw new Error("Simulated EIO creating blocking marker");
+        }
+        const handle = await open(filePath, flags, mode);
+        if (target !== runDir) {
+          return handle;
+        }
+        return _wrapFileHandle({
+          handle,
+          onSync: async () => {
+            throw new Error("Simulated dir fsync EIO");
+          },
+        });
+      },
+    };
+    await expect(
+      decidePlan({
+        scope: harness.scope,
+        expected: pending,
+        decision: "approved",
+        digest: pending.draftSha256 ?? "",
+        source: "flag",
+        io: failedSyncAndMarkerIo,
+      }),
+    ).rejects.toThrow(/blocked|sync/i);
+    expect(await _pathExists(join(runDir, DECISION_FILENAME))).toBe(true);
+    expect(await _pathExists(join(runDir, BLOCKING_MARKER_FILENAME))).toBe(
+      false,
+    );
+    expect(await _pathExists(join(runDir, LOCK_FILENAME))).toBe(true);
+
+    // Unlocked readPlan and revalidatePlan MUST fail closed on leftover .lock.
+    await expect(
+      readPlan({ scope: harness.scope, id: pending.runId }),
+    ).rejects.toThrow(/lock|interrupted|--magpie-plan/i);
+    await expect(
+      revalidatePlan({ scope: harness.scope, plan: pending }),
+    ).rejects.toThrow(/lock|interrupted|--magpie-plan/i);
+
+    // On a clean approved run, any leftover .tmp or stale .lock fails readPlan closed.
+    const cleanPending = await _createPendingPlan({ scope: harness.scope });
+    const cleanApproved = await decidePlan({
+      scope: harness.scope,
+      expected: cleanPending,
+      decision: "approved",
+      digest: cleanPending.draftSha256 ?? "",
+      source: "flag",
+    });
+    expect(cleanApproved.receipt?.decision).toBe("approved");
+    const cleanRunDir = join(harness.home, "plans", cleanApproved.runId);
+    const orphanTempPath = join(
+      cleanRunDir,
+      ".decision-0123456789abcdef0123456789abcdef.tmp",
+    );
+    await writeFile(orphanTempPath, "{}\n", { mode: 0o600 });
+    await chmod(orphanTempPath, 0o600);
+    await expect(
+      readPlan({ scope: harness.scope, id: cleanApproved.runId }),
+    ).rejects.toThrow(/interrupted|artifact|--magpie-plan/i);
+    await unlink(orphanTempPath);
+    expect(
+      (await readPlan({ scope: harness.scope, id: cleanApproved.runId }))
+        .receipt,
+    ).toEqual(cleanApproved.receipt);
+  });
+
+  it("refuses to write .publication-blocked through a symlinked parent swap", async () => {
+    const harness = await _createPlanHarness();
+    const pending = await _createPendingPlan({ scope: harness.scope });
+    const runDir = join(harness.home, "plans", pending.runId);
+    const movedRunDir = join(harness.root, "moved-real-run-dir");
+    const externalTargetDir = join(harness.root, "external-symlink-target");
+    await mkdir(externalTargetDir, { mode: 0o700 });
+
+    let swappedToSymlink = false;
+    const symlinkSwapIo: PlanStoreIo = {
+      unlink: async (filePath) => {
+        await unlink(filePath);
+        if (!swappedToSymlink && String(filePath).includes(".decision-")) {
+          swappedToSymlink = true;
+          await rename(runDir, movedRunDir);
+          await symlink(externalTargetDir, runDir);
+        }
+      },
+    };
+    await expect(
+      decidePlan({
+        scope: harness.scope,
+        expected: pending,
+        decision: "approved",
+        digest: pending.draftSha256 ?? "",
+        source: "flag",
+        io: symlinkSwapIo,
+      }),
+    ).rejects.toThrow(/blocked|directory|symlink/i);
+
+    // Marker MUST NOT be written into the symlink target directory.
+    expect(
+      await _pathExists(join(externalTargetDir, BLOCKING_MARKER_FILENAME)),
+    ).toBe(false);
+    expect(await readdir(externalTargetDir)).toEqual([]);
+  });
+});

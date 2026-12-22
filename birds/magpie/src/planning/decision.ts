@@ -1,13 +1,19 @@
+import { join } from "node:path";
 import type { WorkspaceScope } from "../guards/safety/safety.types.ts";
 import { PLANNING_RECORD_VERSION } from "./records.ts";
 import {
   DECISION_FILENAME,
   DECISION_KIND_SCHEMA,
   DECISION_SOURCE_SCHEMA,
+  DRAFT_FILENAME,
   MAX_DECISION_BYTES,
   PLAN_DECISION_RECORD_SCHEMA,
+  PROGRESS_FILENAME,
   SHA256_HEX_SCHEMA,
+  arePinnedFileRefsEqual,
   assertMatchesExpectedPlan,
+  assertPlanFileAbsent,
+  assertPrivatePlanFileIdentityOnDisk,
   assertScopeMatchesPlanCwd,
   buildDecisionWorkspaceFromTree,
   collectDraftTargetFiles,
@@ -17,6 +23,7 @@ import {
   resolvePlanTimestamp,
   revalidateWorkspaceAndBaseline,
   toFileIdentity,
+  toPinnedFileRef,
   withPlanRunLock,
   type DecisionKind,
   type DecisionSource,
@@ -175,6 +182,7 @@ async function _loadVerifiedPendingUnderLock(
     id: expected.runId,
     expectedPlansIdentity: lock.directories.plansDirectoryIdentity,
     expectedRunIdentity: lock.directories.runDirectoryIdentity,
+    allowLock: true,
     io,
   });
   assertMatchesExpectedPlan({ current, expected });
@@ -194,6 +202,72 @@ async function _loadVerifiedPendingUnderLock(
     );
   }
   return { ...current, draft: current.draft };
+}
+
+/** Rechecks abort, reviewed progress+draft identities, and absent decision. */
+async function _assertReviewedFilesBeforeLink(
+  options: Readonly<{
+    current: Readonly<SavedPlan>;
+    signal: AbortSignal | undefined;
+    runDirectory: string;
+    io: EffectivePlanStoreIo;
+  }>,
+): Promise<void> {
+  _assertNotAborted(options.signal);
+  const draftFileRef = options.current.files.draft;
+  if (draftFileRef === undefined) {
+    throw new Error(
+      `Pending planning run ${options.current.runId} lacks a pinned draft. ${_NEW_RUN_REMEDY}`,
+    );
+  }
+  await assertPrivatePlanFileIdentityOnDisk({
+    filePath: join(options.runDirectory, PROGRESS_FILENAME),
+    label: "planning progress",
+    expectedIdentity: options.current.files.progress.identity,
+    io: options.io,
+  });
+  await assertPrivatePlanFileIdentityOnDisk({
+    filePath: join(options.runDirectory, DRAFT_FILENAME),
+    label: "planning draft",
+    expectedIdentity: draftFileRef.identity,
+    io: options.io,
+  });
+  await assertPlanFileAbsent({
+    filePath: join(options.runDirectory, DECISION_FILENAME),
+    label: "decision.json",
+    io: options.io,
+  });
+}
+
+/** Verifies full `(dev, ino, sha256)` identities and state on read-back. */
+function _assertDecisionReadBackMatches(
+  options: Readonly<{
+    saved: Readonly<SavedPlan>;
+    current: Readonly<SavedPlan>;
+    validated: Readonly<ValidatedDecideInputs>;
+    published: Readonly<{
+      identity: { dev: bigint; ino: bigint };
+      sha256: string;
+    }>;
+  }>,
+): void {
+  const { saved, current, validated, published } = options;
+  const receiptOk =
+    validated.decision === "approved"
+      ? saved.receipt !== undefined
+      : saved.receipt === undefined;
+  if (
+    saved.state !== validated.decision ||
+    !receiptOk ||
+    saved.draftSha256 !== validated.digest ||
+    !arePinnedFileRefsEqual(saved.files.progress, current.files.progress) ||
+    !arePinnedFileRefsEqual(saved.files.draft, current.files.draft) ||
+    !arePinnedFileRefsEqual(saved.files.decision, toPinnedFileRef(published))
+  ) {
+    throw new Error(
+      `Read-back decision or reviewed draft identity failed verification. ${_NEW_RUN_REMEDY}`,
+    );
+  }
 }
 
 /** Publishes `decision.json` exclusively, rereads from disk, and verifies it. */
@@ -218,7 +292,12 @@ async function _publishAndVerifyDecision(
     maxBytes: MAX_DECISION_BYTES,
     io,
     beforeLink: () => {
-      _assertNotAborted(signal);
+      return _assertReviewedFilesBeforeLink({
+        current,
+        signal,
+        runDirectory: lock.directories.runDirectory,
+        io,
+      });
     },
   });
   const saved = await readPlanWithIo({
@@ -226,17 +305,10 @@ async function _publishAndVerifyDecision(
     id: current.runId,
     expectedPlansIdentity: lock.directories.plansDirectoryIdentity,
     expectedRunIdentity: lock.directories.runDirectoryIdentity,
+    allowLock: true,
     io,
   });
-  if (
-    saved.state !== validated.decision ||
-    saved.files.decision?.sha256 !== published.sha256 ||
-    saved.files.decision?.identity.ino !==
-      published.identity.ino.toString(10) ||
-    saved.draftSha256 !== validated.digest
-  ) {
-    throw new Error("Read-back decision record failed verification.");
-  }
+  _assertDecisionReadBackMatches({ saved, current, validated, published });
   lock.clearAmbiguous();
   return saved;
 }
@@ -288,6 +360,7 @@ export async function revalidatePlan(
     expectedRunIdentity: toFileIdentity(
       options.plan.directories.runDirectoryIdentity,
     ),
+    allowLock: false,
     io,
   });
   assertMatchesExpectedPlan({ current, expected: options.plan });
