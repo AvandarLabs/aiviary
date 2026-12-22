@@ -62,6 +62,7 @@ export function makeSanitizedGitEnvironment(
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_NO_LAZY_FETCH: "1",
     ...Object.fromEntries(inheritedEntries),
   };
 }
@@ -253,11 +254,15 @@ export function runBoundedGitNulCommand(
     baseEnv,
   } = options;
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn("git", ["--no-optional-locks", ...gitArguments], {
-      cwd,
-      env: makeSanitizedGitEnvironment(baseEnv),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      "git",
+      ["--no-optional-locks", "-c", "core.fsmonitor=false", ...gitArguments],
+      {
+        cwd,
+        env: makeSanitizedGitEnvironment(baseEnv),
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     const collector = _createGitStreamCollector(maxStdoutBytes);
     let settled = false;
     const onFail = (message: string, cause?: unknown): void => {

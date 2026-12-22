@@ -2,7 +2,10 @@ import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { getErrnoCodeFromError } from "../../safety/pathsGitHelpers/fsProbeHelpers.ts";
-import type { FileIdentity, Workspace } from "../../safety/safety.types.ts";
+import type {
+  FileIdentity,
+  WorkspaceScope,
+} from "../../safety/safety.types.ts";
 import {
   isProtectedWorkspacePathOrIdentity,
   type NestedRepoChecker,
@@ -24,7 +27,7 @@ export type ParentWalkOutcome =
 
 /** Options for inspecting one parent directory prefix with caching. */
 export type InspectGitParentOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   prefix: string;
   nestedRepoChecker: NestedRepoChecker;
   directoryStateCache: ReadonlyMap<string, CachedDirectoryState>;
@@ -32,7 +35,7 @@ export type InspectGitParentOptions = {
 
 /** Options for walking every parent directory of one Git-listed entry. */
 export type WalkGitParentsOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   segments: readonly string[];
   isTracked: boolean;
   nestedRepoChecker: NestedRepoChecker;
@@ -42,7 +45,7 @@ export type WalkGitParentsOptions = {
 /** Classifies a verified real directory as ordinary, protected, or nested. */
 async function _classifyRealParentDirectory(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     absolutePath: string;
     stats: BigIntStats;
     nestedRepoChecker: NestedRepoChecker;

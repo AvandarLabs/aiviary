@@ -2,7 +2,10 @@ import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { getErrnoCodeFromError } from "../../safety/pathsGitHelpers/fsProbeHelpers.ts";
-import type { FileIdentity, Workspace } from "../../safety/safety.types.ts";
+import type {
+  FileIdentity,
+  WorkspaceScope,
+} from "../../safety/safety.types.ts";
 import type {
   OmissionKind,
   WorkspaceEnumerationDetail,
@@ -28,7 +31,7 @@ import { validateGitListingStderr } from "./gitStderrHelpers.ts";
 import { runBoundedGitNulCommand } from "./gitSubprocessHelpers.ts";
 
 type GitLeafOmissionOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   relativePath: string;
   absolutePath: string;
   stats: BigIntStats;
@@ -36,7 +39,7 @@ type GitLeafOmissionOptions = {
 };
 
 type InspectGitLeafOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   relativePath: string;
   segments: readonly string[];
   isTracked: boolean;
@@ -49,7 +52,7 @@ type GitLeafOutcome =
   | { status: "omitted"; kind: OmissionKind; dedupeKey?: string };
 
 type GitEntryContext = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   cachedPaths: ReadonlySet<string>;
   gitlinkPaths: ReadonlySet<string>;
   omissionTracker: OmissionTracker;
@@ -206,7 +209,7 @@ async function _evaluateGitListedEntry(
 /** Runs the two bounded read-only Git listings needed for enumeration. */
 async function _listGitWorkspacePaths(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     gitEnv?: Record<string, string>;
   }>,
 ): Promise<{
@@ -252,9 +255,10 @@ async function _listGitWorkspacePaths(
 /** Builds a bounded Git entry collector with cached parent lookups. */
 function _createGitCollector(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     cachedPaths: ReadonlySet<string>;
     gitlinkPaths: ReadonlySet<string>;
+    gitEnv?: Readonly<Record<string, string>>;
   }>,
 ): {
   context: GitEntryContext;
@@ -263,7 +267,7 @@ function _createGitCollector(
   const includedPaths = createBoundedIncludedPaths();
   const absentPaths = new Set<string>();
   const omissionTracker = createOmissionTracker();
-  const nestedRepoChecker = createNestedRepoChecker();
+  const nestedRepoChecker = createNestedRepoChecker(options.gitEnv);
   const directoryStateCache = new Map<string, CachedDirectoryState>();
   return {
     context: {
@@ -311,7 +315,7 @@ function _createGitCollector(
  */
 export async function enumerateGitWorkspace(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     gitEnv?: Record<string, string>;
   }>,
 ): Promise<WorkspaceEnumerationDetail> {
@@ -321,6 +325,7 @@ export async function enumerateGitWorkspace(
     workspace: options.workspace,
     cachedPaths,
     gitlinkPaths,
+    gitEnv: options.gitEnv,
   });
   await validateGitListingStderr({
     workspace: options.workspace,

@@ -7,7 +7,10 @@ import {
   isPathWithin,
   isProtectedComponent,
 } from "../../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
-import type { FileIdentity, Workspace } from "../../safety/safety.types.ts";
+import type {
+  FileIdentity,
+  WorkspaceScope,
+} from "../../safety/safety.types.ts";
 import {
   MAX_CHECKPOINT_FILES,
   type OmissionKind,
@@ -15,7 +18,7 @@ import {
 
 /** Options for checking whether an entry falls under protected roots. */
 export type ProtectedWorkspaceCheckOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   absolutePath: string;
   identity?: FileIdentity;
 };
@@ -42,7 +45,7 @@ export type NestedRepoChecker = {
  * Called by `enumerateDetailed`, `capture`, and `rescanWorkspace`.
  */
 export async function assertWorkspaceCwdIntact(
-  workspace: Readonly<Workspace>,
+  workspace: Readonly<WorkspaceScope>,
 ): Promise<void> {
   const cwdStats = await lstat(workspace.cwd, { bigint: true });
   if (cwdStats.isSymbolicLink() || !cwdStats.isDirectory()) {
@@ -204,7 +207,9 @@ async function _hasDotGitMarker(directoryPath: string): Promise<boolean> {
  *
  * Called by `enumerateGitWorkspace`, `enumeratePlainWorkspace`, and rescan.
  */
-export function createNestedRepoChecker(): NestedRepoChecker {
+export function createNestedRepoChecker(
+  gitEnv?: Readonly<Record<string, string>>,
+): NestedRepoChecker {
   const cache = new Map<string, boolean>();
   return {
     isNestedRepo: async (directoryPath) => {
@@ -216,7 +221,7 @@ export function createNestedRepoChecker(): NestedRepoChecker {
         cache.set(directoryPath, true);
         return true;
       }
-      const adminStatus = await inspectGitAdminRoot(directoryPath);
+      const adminStatus = await inspectGitAdminRoot(directoryPath, gitEnv);
       if (adminStatus.status === "inside") {
         cache.set(directoryPath, true);
         return true;

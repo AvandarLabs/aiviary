@@ -7,7 +7,7 @@ import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { Workspace } from "../safety/safety.types.ts";
+import type { WorkspaceScope } from "../safety/safety.types.ts";
 import type {
   CapturedRegularFileResult,
   InspectRegularFileOptions,
@@ -33,7 +33,7 @@ type CreateSinkOptions = {
 };
 
 type VerifyPostReadOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   segments: readonly string[];
   absolutePath: string;
   openedStats: BigIntStats;
@@ -44,7 +44,7 @@ type VerifyPostReadOptions = {
 };
 
 type ReadOpenHandleOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   segments: readonly string[];
   absolutePath: string;
   beforeStats: BigIntStats;
@@ -61,7 +61,7 @@ type ReadOpenHandleOptions = {
  */
 export async function assertSafeParentChain(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     segments: readonly string[];
     lstatFunction: typeof lstat;
   }>,

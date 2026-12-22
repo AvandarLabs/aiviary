@@ -1,6 +1,6 @@
 import { lstat } from "node:fs/promises";
 import { discoverGitRoots } from "../../safety/pathsGitHelpers/pathsGitHelpers.ts";
-import type { Workspace } from "../../safety/safety.types.ts";
+import type { WorkspaceScope } from "../../safety/safety.types.ts";
 import type {
   EnumerationResult,
   PlainWalkIo,
@@ -15,7 +15,7 @@ import {
 
 /** Options for detailed workspace enumeration with optional test hooks. */
 export type EnumerateDetailedOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   plainWalkIo?: Partial<PlainWalkIo>;
   gitEnv?: Record<string, string>;
   discoverGitRootsFunction?: typeof discoverGitRoots;
@@ -45,7 +45,7 @@ export async function enumerateDetailed(
   if (workspace.git.status === "repo") {
     return enumerateGitWorkspace({ workspace, gitEnv });
   }
-  const freshGit = await discoverGitRootsFunction(workspace.cwd);
+  const freshGit = await discoverGitRootsFunction(workspace.cwd, gitEnv);
   if (freshGit.status !== "none") {
     throw new Error(
       "Cannot use plain-directory enumeration when Git state is not confirmed none.",
@@ -53,6 +53,7 @@ export async function enumerateDetailed(
   }
   return enumeratePlainWorkspace({
     workspace,
+    gitEnv,
     plainWalkIo: {
       lstat: plainWalkIo?.lstat ?? lstat,
       opendir: plainWalkIo?.opendir ?? openPlainDirectory,
@@ -67,7 +68,7 @@ export async function enumerateDetailed(
  * Used by checkpoint callers and tests needing the public path listing.
  */
 export async function enumerate(
-  workspace: Readonly<Workspace>,
+  workspace: Readonly<WorkspaceScope>,
 ): Promise<EnumerationResult> {
   const detailed = await enumerateDetailed({ workspace });
   return {

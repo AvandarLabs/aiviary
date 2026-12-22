@@ -2,7 +2,10 @@ import type { BigIntStats } from "node:fs";
 import type { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { isProtectedComponent } from "../../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
-import type { FileIdentity, Workspace } from "../../safety/safety.types.ts";
+import type {
+  FileIdentity,
+  WorkspaceScope,
+} from "../../safety/safety.types.ts";
 import type {
   OmissionKind,
   PlainWalkIo,
@@ -31,7 +34,7 @@ const _MAX_PLAIN_WALK_ENTRIES = 200_000;
 const _MAX_PLAIN_WALK_DEPTH = 256;
 
 type ClassifyPlainEntryOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   relativePath: string;
   absolutePath: string;
   depth: number;
@@ -40,7 +43,7 @@ type ClassifyPlainEntryOptions = {
 };
 
 type InspectPlainEntryOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   relativeDirectory: string;
   depth: number;
   entryName: string;
@@ -59,7 +62,7 @@ type PlainEntryOutcome =
   | { status: "omitted"; kind: OmissionKind; dedupeKey?: string };
 
 type PlainWalkContext = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   omissionTracker: OmissionTracker;
   collisionTracker: PathCollisionTracker;
   nestedRepoChecker: NestedRepoChecker;
@@ -215,7 +218,11 @@ async function _applyPlainDirectoryEntries(
 
 /** Creates a bounded plain-folder walker collector and directory queue. */
 function _createPlainWalkCollector(
-  options: Readonly<{ workspace: Workspace; lstatFunction: typeof lstat }>,
+  options: Readonly<{
+    workspace: WorkspaceScope;
+    lstatFunction: typeof lstat;
+    gitEnv?: Readonly<Record<string, string>>;
+  }>,
 ): {
   context: PlainWalkContext;
   directoryQueue: PlainDirectoryQueueItem[];
@@ -226,7 +233,7 @@ function _createPlainWalkCollector(
   const collisionTracker = createPathCollisionTracker(
     options.workspace.isCaseInsensitive,
   );
-  const nestedRepoChecker = createNestedRepoChecker();
+  const nestedRepoChecker = createNestedRepoChecker(options.gitEnv);
   const directoryQueue: PlainDirectoryQueueItem[] = [
     {
       relativeDirectory: "",
@@ -268,12 +275,17 @@ function _createPlainWalkCollector(
  * Called by `enumerateDetailed` when Git discovery confirms no repository.
  */
 export async function enumeratePlainWorkspace(
-  options: Readonly<{ workspace: Workspace; plainWalkIo: PlainWalkIo }>,
+  options: Readonly<{
+    workspace: WorkspaceScope;
+    plainWalkIo: PlainWalkIo;
+    gitEnv?: Readonly<Record<string, string>>;
+  }>,
 ): Promise<WorkspaceEnumerationDetail> {
-  const { workspace, plainWalkIo } = options;
+  const { workspace, plainWalkIo, gitEnv } = options;
   const collector = _createPlainWalkCollector({
     workspace,
     lstatFunction: plainWalkIo.lstat,
+    gitEnv,
   });
   let visitedEntryCount = 0;
   while (collector.directoryQueue.length > 0) {

@@ -12,14 +12,23 @@ import type {
   FileIdentity,
   Workspace,
   WorkspaceGitInfo,
+  WorkspaceScope,
 } from "../safety.types.ts";
 
 const _LAUNCH_NAME_PATTERN = /^launch(?:-[0-9a-f]{16})?$/;
+
+const _CWD_INPUT_SCHEMA = z.string().min(1);
 
 const _WORKSPACE_INPUT_SCHEMA = z.object({
   cwd: z.string().min(1),
   packageDir: z.string().min(1),
 });
+
+/** Canonical cwd, case-sensitivity, and bounded Git portion of a scope. */
+export type WorkspaceCwdScope = Omit<
+  WorkspaceScope,
+  "birdHome" | "birdHomeIdentity"
+>;
 
 /** Validates optional launch sibling directory (`home` or `tmp`) if present. */
 async function _assertOptionalRealDir(
@@ -106,6 +115,46 @@ async function _collectGitIdentities(
 }
 
 /**
+ * Resolves canonical `cwd`, filesystem case sensitivity, and bounded read-only
+ * Git roots and admin identities without requiring a private launch layout.
+ *
+ * Shared by `createWorkspace` and parent-side planning scope construction.
+ */
+export async function createWorkspaceCwdScope(
+  options: Readonly<{ cwd: string; gitEnv?: Readonly<Record<string, string>> }>,
+): Promise<WorkspaceCwdScope> {
+  const parsedCwd = _CWD_INPUT_SCHEMA.safeParse(options.cwd);
+  if (!parsedCwd.success || parsedCwd.data.includes("\0")) {
+    throw new Error("Workspace scope requires a valid cwd path.");
+  }
+  const lexicalCwd = resolve(parsedCwd.data);
+  const cwdStats = await stat(lexicalCwd);
+  if (!cwdStats.isDirectory()) {
+    throw new Error(`Workspace cwd is not a directory: ${lexicalCwd}`);
+  }
+  const canonicalCwd = await realpath(lexicalCwd);
+  const [cwdBigStats, rootStats, isCaseInsensitive, git] = await Promise.all([
+    lstat(canonicalCwd, { bigint: true }),
+    lstat(parse(canonicalCwd).root, { bigint: true }),
+    detectCaseInsensitive(canonicalCwd),
+    discoverGitRoots(canonicalCwd, options.gitEnv),
+  ]);
+  if (cwdBigStats.isSymbolicLink() || !cwdBigStats.isDirectory()) {
+    throw new Error(`Workspace cwd is not a real directory: ${canonicalCwd}`);
+  }
+  const gitIdentities = await _collectGitIdentities(git);
+  return {
+    cwd: canonicalCwd,
+    lexicalCwd,
+    cwdIdentity: { dev: cwdBigStats.dev, ino: cwdBigStats.ino },
+    isCaseInsensitive,
+    git,
+    gitIdentities,
+    rootIdentity: { dev: rootStats.dev, ino: rootStats.ino },
+  };
+}
+
+/**
  * Builds a validated `Workspace` snapshot with canonical cwd, bird-home and
  * launch layout, filesystem case sensitivity, and bounded Git roots.
  *
@@ -118,29 +167,12 @@ export async function createWorkspace(
   if (!parsed.success || parsed.data.cwd.includes("\0")) {
     throw new Error("Workspace requires valid cwd and packageDir paths.");
   }
-  const lexicalCwd = resolve(parsed.data.cwd);
-  const cwdStats = await stat(lexicalCwd);
-  if (!cwdStats.isDirectory()) {
-    throw new Error(`Workspace cwd is not a directory: ${lexicalCwd}`);
-  }
-  const canonicalCwd = await realpath(lexicalCwd);
-  const [cwdBigStats, rootStats, layout, isCaseInsensitive, git] =
-    await Promise.all([
-      lstat(canonicalCwd, { bigint: true }),
-      lstat(parse(canonicalCwd).root, { bigint: true }),
-      _buildValidatedLaunchLayout(parsed.data.packageDir),
-      detectCaseInsensitive(canonicalCwd),
-      discoverGitRoots(canonicalCwd),
-    ]);
-  const gitIdentities = await _collectGitIdentities(git);
+  const [cwdScope, layout] = await Promise.all([
+    createWorkspaceCwdScope({ cwd: parsed.data.cwd }),
+    _buildValidatedLaunchLayout(parsed.data.packageDir),
+  ]);
   return {
-    cwd: canonicalCwd,
-    lexicalCwd,
-    cwdIdentity: { dev: cwdBigStats.dev, ino: cwdBigStats.ino },
+    ...cwdScope,
     ...layout,
-    isCaseInsensitive,
-    git,
-    gitIdentities,
-    rootIdentity: { dev: rootStats.dev, ino: rootStats.ino },
   };
 }

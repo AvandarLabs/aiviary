@@ -20,21 +20,29 @@ export type WorkspaceGitInfo =
   | { status: "none" }
   | { status: "error"; reason: string };
 
-/** Validated workspace and isolated bird-home boundaries for a run. */
-export type Workspace = {
+/**
+ * Read-only canonical workspace and bird-home boundary scope shared between
+ * live child runs and parent-side planning or baseline scanners.
+ */
+export type WorkspaceScope = {
   cwd: string;
   lexicalCwd: string;
   cwdIdentity: FileIdentity;
   birdHome: string;
+  birdHomeIdentity: FileIdentity | undefined;
+  isCaseInsensitive: boolean;
+  git: WorkspaceGitInfo;
+  gitIdentities: FileIdentity[];
+  rootIdentity: FileIdentity;
+};
+
+/** Validated workspace and isolated bird-home boundaries for a run. */
+export type Workspace = WorkspaceScope & {
   birdHomeIdentity: FileIdentity;
   launchRoot: string;
   packageDir: string;
   childHome: string;
   tmpDir: string;
-  isCaseInsensitive: boolean;
-  git: WorkspaceGitInfo;
-  gitIdentities: FileIdentity[];
-  rootIdentity: FileIdentity;
 };
 
 /** Options for constructing a validated `Workspace`. */

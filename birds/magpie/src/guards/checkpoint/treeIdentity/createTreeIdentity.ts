@@ -3,7 +3,7 @@ import { lstat } from "node:fs/promises";
 import { basename } from "node:path";
 import { discoverGitRoots } from "../../safety/pathsGitHelpers/pathsGitHelpers.ts";
 import { areIdentitiesEqual } from "../../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
-import type { Workspace } from "../../safety/safety.types.ts";
+import type { WorkspaceScope } from "../../safety/safety.types.ts";
 import {
   MAX_CHECKPOINT_BYTES,
   MAX_CHECKPOINT_FILES,
@@ -23,13 +23,14 @@ const _TREE_IDENTITY_VERSION = 1;
 const _RUN_DIRECTORY_NAME_PATTERN = /^run-([0-9a-f]{16,64})$/;
 const _SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 
-type TreeRow =
+/** One deterministic serialized tree-identity row for a workspace file. */
+export type TreeRow =
   | readonly [string, "absent"]
   | readonly [string, "present", string, number, string];
 
 /** Options for constructing a read-only `TreeIdentity` scanner. */
 export type TreeOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   storage: Pick<PrivateRunStorage, "runDirectory" | "runDirectoryIdentity">;
   manifest: Readonly<PublishedManifest>;
   sourceMode: "git" | "plain";
@@ -40,7 +41,7 @@ export type TreeOptions = {
 
 type ScanTreeContext = {
   runId: string;
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   sourceMode: "git" | "plain";
   retainedTracker: RetainedPathTracker;
 };
@@ -64,8 +65,12 @@ function _compareCodeUnits(left: string, right: string): number {
   return left > right ? 1 : 0;
 }
 
-/** Validates that a declaration digest is a 64-character lowercase SHA-256. */
-function _assertDeclarationDigest(declarationDigest: string): void {
+/**
+ * Validates that a declaration digest is a 64-character lowercase SHA-256.
+ *
+ * Shared by M5 tree identity scans and M6 planning tree scans.
+ */
+export function assertDeclarationDigest(declarationDigest: string): void {
   if (!_SHA256_HEX_PATTERN.test(declarationDigest)) {
     throw new Error(
       "Workspace tree scan requires a 64-hex SHA-256 declaration digest.",
@@ -75,7 +80,10 @@ function _assertDeclarationDigest(declarationDigest: string): void {
 
 /** Verifies live Git admin directory inodes match captured identities. */
 async function _assertGitAdminIdentitiesMatch(
-  options: Readonly<{ workspace: Workspace; adminPaths: readonly string[] }>,
+  options: Readonly<{
+    workspace: WorkspaceScope;
+    adminPaths: readonly string[];
+  }>,
 ): Promise<void> {
   const { workspace, adminPaths } = options;
   if (workspace.gitIdentities.length !== adminPaths.length) {
@@ -103,14 +111,18 @@ async function _assertGitAdminIdentitiesMatch(
 
 /** Verifies live Git roots and admin directory identities match capture. */
 async function _assertGitRootsMatchCaptured(
-  workspace: Readonly<Workspace>,
+  options: Readonly<{
+    workspace: WorkspaceScope;
+    gitEnv?: Readonly<Record<string, string>>;
+  }>,
 ): Promise<void> {
+  const { workspace, gitEnv } = options;
   if (workspace.git.status !== "repo") {
     throw new Error(
       "Captured Git scope requires repository workspace metadata.",
     );
   }
-  const freshGit = await discoverGitRoots(workspace.cwd);
+  const freshGit = await discoverGitRoots(workspace.cwd, gitEnv);
   if (
     freshGit.status !== "repo" ||
     freshGit.topLevel !== workspace.git.topLevel ||
@@ -125,27 +137,39 @@ async function _assertGitRootsMatchCaptured(
   await _assertGitAdminIdentitiesMatch({ workspace, adminPaths });
 }
 
-/** Verifies canonical cwd identity and live Git/plain scope match capture. */
-async function _assertCapturedScopeIntact(
-  options: Readonly<{ workspace: Workspace; sourceMode: "git" | "plain" }>,
+/**
+ * Verifies canonical cwd identity and live Git or plain scope match capture.
+ *
+ * Shared by M5 checkpoint tree scans and M6 read-only planning tree scans.
+ */
+export async function assertCapturedScopeIntact(
+  options: Readonly<{
+    workspace: WorkspaceScope;
+    sourceMode: "git" | "plain";
+    gitEnv?: Readonly<Record<string, string>>;
+  }>,
 ): Promise<void> {
-  const { workspace, sourceMode } = options;
+  const { workspace, sourceMode, gitEnv } = options;
   await assertWorkspaceCwdIntact(workspace);
   if (sourceMode === "git") {
-    await _assertGitRootsMatchCaptured(workspace);
+    await _assertGitRootsMatchCaptured({ workspace, gitEnv });
     return;
   }
   if (workspace.git.status !== "none") {
     throw new Error("Captured plain scope requires non-repository metadata.");
   }
-  const freshGit = await discoverGitRoots(workspace.cwd);
+  const freshGit = await discoverGitRoots(workspace.cwd, gitEnv);
   if (freshGit.status !== "none") {
     throw new Error("Plain workspace scope changed into or under a Git repo.");
   }
 }
 
-/** Converts a verified snapshot into code-unit-sorted serialization rows. */
-function _buildSortedTreeRows(
+/**
+ * Converts a verified snapshot into UTF-16 code-unit-sorted serialization rows.
+ *
+ * Shared by M5 tree identity scans and M6 planning tree scans.
+ */
+export function buildSortedTreeRowsFromSnapshot(
   snapshot: Readonly<WorkspaceSnapshot>,
 ): TreeRow[] {
   if (snapshot.incomparablePaths.size > 0) {
@@ -182,11 +206,16 @@ function _buildSortedTreeRows(
   });
 }
 
-/** Computes the version-1 SHA-256 tree digest from validated inputs. */
-function _hashTreePayload(
+/**
+ * Computes the version-1 SHA-256 tree digest from validated inputs and rows.
+ *
+ * Shared by M5 tree identity scans and M6 planning tree scans without changing
+ * M5's byte encoding.
+ */
+export function hashTreeRows(
   options: Readonly<{
     runId: string;
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     sourceMode: "git" | "plain";
     declarationDigest: string;
     rows: readonly TreeRow[];
@@ -212,11 +241,11 @@ async function _scanWorkspaceTree(
   options: Readonly<{ context: ScanTreeContext; declarationDigest: string }>,
 ): Promise<string> {
   const { context, declarationDigest } = options;
-  _assertDeclarationDigest(declarationDigest);
+  assertDeclarationDigest(declarationDigest);
   if (context.retainedTracker.hasOverflowed()) {
     throw new Error("Workspace tree identity exceeded retained path limit.");
   }
-  await _assertCapturedScopeIntact({
+  await assertCapturedScopeIntact({
     workspace: context.workspace,
     sourceMode: context.sourceMode,
   });
@@ -224,16 +253,16 @@ async function _scanWorkspaceTree(
     workspace: context.workspace,
     retainedPaths: context.retainedTracker.snapshotPaths(),
   });
-  await _assertCapturedScopeIntact({
+  await assertCapturedScopeIntact({
     workspace: context.workspace,
     sourceMode: context.sourceMode,
   });
-  const rows = _buildSortedTreeRows(snapshot);
+  const rows = buildSortedTreeRowsFromSnapshot(snapshot);
   context.retainedTracker.recordSnapshot(snapshot);
   if (context.retainedTracker.hasOverflowed()) {
     throw new Error("Workspace tree identity exceeded retained path limit.");
   }
-  return _hashTreePayload({
+  return hashTreeRows({
     runId: context.runId,
     workspace: context.workspace,
     sourceMode: context.sourceMode,

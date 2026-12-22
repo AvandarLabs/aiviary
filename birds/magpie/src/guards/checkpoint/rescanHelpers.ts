@@ -2,12 +2,13 @@ import type { BigIntStats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { getErrnoCodeFromError } from "../safety/pathsGitHelpers/fsProbeHelpers.ts";
-import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
+import type { FileIdentity, WorkspaceScope } from "../safety/safety.types.ts";
 import {
   MAX_CHECKPOINT_BYTES,
   MAX_CHECKPOINT_FILES,
   type SnapshotFileRecord,
   type WorkspaceEnumerationDetail,
+  type WorkspaceRescanSnapshot,
   type WorkspaceSnapshot,
 } from "./checkpoint.types.ts";
 import {
@@ -23,7 +24,7 @@ import { enumerateDetailed } from "./enumerateWorkspaceHelpers/enumerateWorkspac
 import { inspectRegularFileAndHash } from "./fileCaptureHelpers.ts";
 
 type RescanRetainedPathOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   relativePath: string;
   countedFileTotal: number;
   remainingBytes: number;
@@ -41,7 +42,7 @@ type RetainedRescanOutcome =
  * Called by `capture` and `rescanWorkspace`.
  */
 export async function assertTrackedPathStillAbsent(
-  options: Readonly<{ workspace: Workspace; relativePath: string }>,
+  options: Readonly<{ workspace: WorkspaceScope; relativePath: string }>,
 ): Promise<void> {
   const segments = validateRelativePathSegments(options.relativePath);
   let currentPath = options.workspace.cwd;
@@ -85,7 +86,7 @@ export async function assertTrackedPathStillAbsent(
 /** Checks one parent directory of a retained path for absence or safety. */
 async function _inspectOneRetainedParent(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     parentPath: string;
     nestedRepoChecker: NestedRepoChecker;
   }>,
@@ -122,7 +123,7 @@ async function _inspectOneRetainedParent(
 /** Walks retained parents, keeping absence distinct from excluded dirs. */
 async function _inspectRetainedPathParents(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     segments: readonly string[];
     nestedRepoChecker: NestedRepoChecker;
   }>,
@@ -148,7 +149,7 @@ async function _inspectRetainedPathParents(
 
 /** Classifies a retained leaf as eligible, absent, or incomparable. */
 async function _inspectRetainedLeaf(
-  options: Readonly<{ workspace: Workspace; absolutePath: string }>,
+  options: Readonly<{ workspace: WorkspaceScope; absolutePath: string }>,
 ): Promise<"eligible" | "absent" | "incomparable"> {
   let leafStats: BigIntStats;
   try {
@@ -178,7 +179,7 @@ async function _inspectRetainedLeaf(
 /** Determines whether a retained path is eligible, absent, or incomparable. */
 async function _inspectRetainedPathState(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     relativePath: string;
     nestedRepoChecker: NestedRepoChecker;
   }>,
@@ -207,7 +208,7 @@ async function _inspectRetainedPathState(
 
 /** Finds live on-disk relative casing on case-insensitive filesystems. */
 async function _findLiveRetainedRelativePath(
-  options: Readonly<{ workspace: Workspace; relativePath: string }>,
+  options: Readonly<{ workspace: WorkspaceScope; relativePath: string }>,
 ): Promise<string> {
   const { workspace, relativePath } = options;
   if (!workspace.isCaseInsensitive) {
@@ -281,7 +282,7 @@ async function _rescanRetainedOnlyPath(
 /** Hashes all paths returned by live enumeration into a fresh snapshot. */
 async function _rescanEnumeratedPaths(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     enumeration: WorkspaceEnumerationDetail;
   }>,
 ): Promise<{ snapshot: WorkspaceSnapshot; enumeratedKeys: Set<string> }> {
@@ -324,24 +325,25 @@ async function _rescanEnumeratedPaths(
  * Re-enumerates and hashes the live workspace while retaining previously
  * observed paths so ignore-rule edits still register deletions.
  *
- * Called by `capture` inside `observe()` and `delta()`.
+ * Called by `capture` inside `observe()` and `delta()`, and by planning scans.
  */
 export async function rescanWorkspace(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     retainedPaths: ReadonlySet<string>;
+    gitEnv?: Record<string, string>;
   }>,
-): Promise<WorkspaceSnapshot> {
-  const { workspace, retainedPaths } = options;
+): Promise<WorkspaceRescanSnapshot> {
+  const { workspace, retainedPaths, gitEnv } = options;
   await assertWorkspaceCwdIntact(workspace);
-  const enumeration = await enumerateDetailed({ workspace });
+  const enumeration = await enumerateDetailed({ workspace, gitEnv });
   const { snapshot, enumeratedKeys } = await _rescanEnumeratedPaths({
     workspace,
     enumeration,
   });
   const seenKeys = new Set<string>(enumeratedKeys);
   let countedFileTotal = enumeration.paths.length;
-  const nestedRepoChecker = createNestedRepoChecker();
+  const nestedRepoChecker = createNestedRepoChecker(gitEnv);
   for (const retainedPath of retainedPaths) {
     const key = makePathComparisonKeyFromRelativePath({
       relativePath: retainedPath,
@@ -369,5 +371,8 @@ export async function rescanWorkspace(
     }
   }
   await assertWorkspaceCwdIntact(workspace);
-  return snapshot;
+  return {
+    ...snapshot,
+    omissions: { ...enumeration.omissions },
+  };
 }

@@ -1,6 +1,10 @@
 import type { FileHandle, lstat, open } from "node:fs/promises";
 import { z } from "zod";
-import type { FileIdentity, Workspace } from "../safety/safety.types.ts";
+import type {
+  FileIdentity,
+  Workspace,
+  WorkspaceScope,
+} from "../safety/safety.types.ts";
 
 /** Maximum number of files permitted in a single capture or rescan. */
 export const MAX_CHECKPOINT_FILES = 10_000;
@@ -45,6 +49,11 @@ export type WorkspaceSnapshot = {
   absentPaths: Set<string>;
   incomparablePaths: Set<string>;
   totalBytes: number;
+};
+
+/** Working-tree rescan snapshot carrying enumeration omission counts. */
+export type WorkspaceRescanSnapshot = WorkspaceSnapshot & {
+  omissions: Record<string, number>;
 };
 
 /** Manifest record for a captured regular file stored under `files/<id>`. */
@@ -202,7 +211,7 @@ export type PlainWalkIo = {
 
 /** Options for safely inspecting, hashing, and optionally copying one file. */
 export type InspectRegularFileOptions = {
-  workspace: Workspace;
+  workspace: WorkspaceScope;
   relativePath: string;
   remainingBytes: number;
   destinationHandle?: FileHandle;

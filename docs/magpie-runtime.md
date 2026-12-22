@@ -2493,3 +2493,60 @@ declared `checkIds`:
   entries from validated links in criterion order (`C1..Cn`), then task order
   (`T1..Tn`), then link order within each task, keeping manual methods
   explicitly unverified (`verified: false`).
+
+### Read-Only Planning Workspace Scope, Tree Binding, and Target Validation
+
+`birds/magpie/src/planning/workspace.ts` pins an eligible Git or plain
+workspace for parent-side planning, revalidation, and historical baseline
+checks without starting a private child launch or writing M4/M5 checkpoints,
+progress observations, or ledgers.
+
+- **Shared read-only scope (`WorkspaceScope`):** The canonical `cwd`,
+  case-sensitivity, and bounded Git root discovery portion of
+  `createWorkspace()` (`launchLayoutHelpers.ts`) is factored into
+  `createWorkspaceCwdScope()` and `WorkspaceScope` (omitting `launchRoot`,
+  `packageDir`, `childHome`, and `tmpDir`), keeping child launch-layout
+  validation intact while narrowing only read-only checkpoint enumeration,
+  file hashing, rescanning, and tree-identity helpers to `WorkspaceScope`.
+- **Home isolation before creation (`createPlanningScope`):** Resolves Magpie's
+  home through core `resolveBirdHome()`, validates every existing ancestor
+  prefix (rejecting user symlinks, non-directories, canonical case-alias drift,
+  and world-writable non-sticky directories) and missing suffix against `cwd`,
+  repository top-level, and Git administration roots (including linked-worktree
+  `gitDir` and `gitCommonDir`) in both directions before any `mkdir`. Missing
+  private `0700` home directories are created and re-verified only when
+  `create: true`; lookup calls (`create: false`) never create directories on
+  disk.
+- **Read-only Git safeguards:** Both bounded Git environments
+  (`pathsGitHelpers.ts` and `gitSubprocessHelpers.ts`) keep
+  `--no-optional-locks`, disable repository or global filesystem monitors via
+  `-c core.fsmonitor=false`, set `GIT_NO_LAZY_FETCH=1`, and strip inherited
+  environment variables to an allowlist (`PATH`, `TZ`). Failed or malformed Git
+  probes and Git administration `cwd`s fail closed before directory creation
+  without falling back to plain-folder walking or modifying Git index, `HEAD`,
+  or refs.
+- **Stable tree binding without checkpoint or progress writes (`scanPlanTree`):**
+  Reuses `rescanWorkspace()` (now surfacing enumeration omission counts) framed
+  by pre- and post-scan scope assertions, together with M5's pure
+  `buildSortedTreeRowsFromSnapshot()` and `hashTreeRows()` helpers exported
+  from `createTreeIdentity.ts`. Producing a `TreeBinding` (with decimal string
+  `(dev, ino)` identities, scope, Git root bindings, SHA-256 digest, initial
+  present and tracked-absent paths, omissions, and bounded listing) creates no
+  `<birdHome>/guards/` directory, no checkpoint blobs or manifest, no ledger,
+  and no M4 progress state. Passing initial paths as `retainedPaths` on
+  rescans catches same-size edits, mode changes, deletions, and edits or
+  deletions of initially visible files hidden by later ignore rules.
+- **Bounded path listing and live target validation (`buildEligiblePathListing`, `assertPlanTargets`):**
+  Eligible present names are sorted by UTF-16 code units and capped at `16 KiB`
+  UTF-8 (`16,384` bytes) of whole filenames with an exact omitted-name count.
+  `assertPlanTargets()` verifies existing file targets against live workspace
+  eligibility and validates new target paths through safe real ancestors,
+  rejecting symlinks, hard links, case-alias mismatches, protected components
+  (`.git`, `.ssh`, `.gnupg`, `.aws`, `.env`, `.env.*`), `node_modules`, nested
+  or bare Git repositories, and non-directory parents.
+- **Workspace coverage limits:** Planning inherits M4/M5 exclusions and hard
+  caps (`10,000` files, `100 MiB` cumulative bytes, `16 KiB` prompt listing)
+  and fails closed on ambiguity, overflow, or scope changes. Scans inspect
+  eligible working files at scan time only: they cannot freeze concurrent
+  external writers, detect every transient edit-and-revert between scans, or
+  certify ignored untracked files, dependencies, Git refs, or index state.

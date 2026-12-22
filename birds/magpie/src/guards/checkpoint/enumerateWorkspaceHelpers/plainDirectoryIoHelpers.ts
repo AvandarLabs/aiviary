@@ -2,7 +2,10 @@ import type { OpenDirOptions } from "node:fs";
 import type { lstat } from "node:fs/promises";
 import { opendir } from "node:fs/promises";
 import { areIdentitiesEqual } from "../../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
-import type { FileIdentity, Workspace } from "../../safety/safety.types.ts";
+import type {
+  FileIdentity,
+  WorkspaceScope,
+} from "../../safety/safety.types.ts";
 import type {
   PlainDirectoryHandle,
   PlainOpenDirOptions,
@@ -98,7 +101,7 @@ export async function readSortedDirectoryEntries(
  */
 export async function assertQueuedPlainDirectoryIntact(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     queueEntry: PlainDirectoryQueueItem;
     absoluteDirectory: string;
     lstatFunction: typeof lstat;

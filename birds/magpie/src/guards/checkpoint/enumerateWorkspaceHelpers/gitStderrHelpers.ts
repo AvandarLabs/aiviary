@@ -1,7 +1,10 @@
 import { lstat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { isPathWithin } from "../../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
-import type { FileIdentity, Workspace } from "../../safety/safety.types.ts";
+import type {
+  FileIdentity,
+  WorkspaceScope,
+} from "../../safety/safety.types.ts";
 import {
   findLexicalExclusion,
   isBirdHomePathOrIdentity,
@@ -16,7 +19,7 @@ const _GIT_ACCESS_WARNING_PATTERN =
 /** Maps Git top-level-relative segments into segments strictly inside cwd. */
 function _toWorkspaceRelativeSegments(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     topLevelSegments: readonly string[];
   }>,
 ): string[] | undefined {
@@ -73,7 +76,7 @@ function _parseGitAccessWarningSegments(warningLine: string): string[] {
 /** Checks whether a warned Git top-level path targets active Git metadata. */
 function _isActiveGitMetadataWarningPath(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     topLevelSegments: readonly string[];
   }>,
 ): boolean {
@@ -115,7 +118,7 @@ function _isActiveGitMetadataWarningPath(
 /** Checks whether an unreadable warned path resolves inside bird home. */
 async function _isBirdHomeUnreadableWarningPath(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     workspaceRelativeSegments: readonly string[];
   }>,
 ): Promise<boolean> {
@@ -157,7 +160,7 @@ async function _isBirdHomeUnreadableWarningPath(
 /** Validates one Git stderr warning line, failing closed unless excluded. */
 async function _validateSingleGitWarningLine(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     warningLine: string;
     omissionTracker: OmissionTracker;
   }>,
@@ -206,7 +209,7 @@ async function _validateSingleGitWarningLine(
  */
 export async function validateGitListingStderr(
   options: Readonly<{
-    workspace: Workspace;
+    workspace: WorkspaceScope;
     stderrText: string;
     omissionTracker: OmissionTracker;
   }>,

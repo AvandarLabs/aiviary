@@ -47,6 +47,7 @@ function _buildSanitizedGitEnv(
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_NO_LAZY_FETCH: "1",
     ...Object.fromEntries(inheritedEntries),
   };
 }
@@ -97,7 +98,13 @@ async function _runGitRevParseLines(
 ): Promise<string[] | undefined> {
   const result = await _execFileAsync(
     "git",
-    ["--no-optional-locks", "rev-parse", ...options.args],
+    [
+      "--no-optional-locks",
+      "-c",
+      "core.fsmonitor=false",
+      "rev-parse",
+      ...options.args,
+    ],
     {
       cwd: options.dir,
       env: options.env,
