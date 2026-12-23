@@ -1,7 +1,8 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { WATCH_PROBE_FILENAME } from "./cliPlanningSafetyTestTypes.ts";
 import { startVerifiedFixtureWatcher } from "./cliPlanningSafetyWatchHelpers.ts";
 
 it("reliably verifies repeated watcher starts without measuring probes", async () => {
@@ -20,4 +21,25 @@ it("reliably verifies repeated watcher starts without measuring probes", async (
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-}, 45_000);
+}, 140_000);
+
+it("records probe-named writes after measurement starts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "magpie-watch-"));
+  try {
+    const watcher = await startVerifiedFixtureWatcher(directory);
+    try {
+      await writeFile(join(directory, WATCH_PROBE_FILENAME), "measured");
+      await vi.waitFor(() => {
+        expect(
+          watcher.getEvents().some((event) => {
+            return event.filename === WATCH_PROBE_FILENAME;
+          }),
+        ).toBe(true);
+      });
+    } finally {
+      watcher.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { expect } from "vitest";
 import { runCheckpointGit } from "../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import {
+  waitForProbeEvent,
+  waitForWatchQuiet,
+} from "./cliPlanningSafetyWatchQuietHelpers.ts";
+import {
   WATCH_PROBE_FILENAME,
   type FixtureTreeSnapshot,
   type FixtureWatcher,
@@ -137,34 +141,31 @@ async function _collectWatchDirectories(
   }, Promise.resolve());
 }
 
-/** Waits for an event-driven predicate without fixed sleep polling. */
-function _waitForProbeEvent(
+/** Removes the probe and drains watcher events before measurement. */
+async function _removeProbeAndWaitForQuiet(
   options: Readonly<{
-    isSatisfied: () => boolean;
+    probePath: string;
+    getProbeCount: () => number;
     registerWake: (wake: () => void) => () => void;
-    timeoutMs: number;
   }>,
 ): Promise<void> {
-  if (options.isSatisfied()) {
-    return Promise.resolve();
-  }
-  return new Promise((resolvePromise, rejectPromise) => {
-    const unregister = options.registerWake(() => {
-      if (options.isSatisfied()) {
-        clearTimeout(timer);
-        unregister();
-        resolvePromise();
-      }
-    });
-    const timer = setTimeout(() => {
-      unregister();
-      rejectPromise(
-        new Error(
-          `Timed out waiting ${options.timeoutMs}ms for fs.watch probe event.`,
-        ),
-      );
-    }, options.timeoutMs);
-    timer.unref?.();
+  const countBeforeUnlink = options.getProbeCount();
+  await unlink(options.probePath).catch(() => {
+    return undefined;
+  });
+  await waitForProbeEvent({
+    isSatisfied: () => {
+      return options.getProbeCount() > countBeforeUnlink;
+    },
+    registerWake: options.registerWake,
+    timeoutMs: 2_000,
+  }).catch(() => {
+    return undefined;
+  });
+  await waitForWatchQuiet({
+    registerWake: options.registerWake,
+    quietMs: 100,
+    timeoutMs: 2_000,
   });
 }
 
@@ -178,12 +179,14 @@ async function _verifyWatchPositiveControl(
 ): Promise<void> {
   const probePath = join(options.projectDir, WATCH_PROBE_FILENAME);
   const countBeforeCreate = options.getProbeCount();
-  const eventObserved = _waitForProbeEvent({
+  const controller = new AbortController();
+  const eventObserved = waitForProbeEvent({
     isSatisfied: () => {
       return options.getProbeCount() > countBeforeCreate;
     },
     registerWake: options.registerWake,
     timeoutMs: 2_000,
+    signal: controller.signal,
   });
   void eventObserved.catch(() => {
     return undefined;
@@ -198,19 +201,8 @@ async function _verifyWatchPositiveControl(
   try {
     await writeUntilObserved();
   } finally {
-    const countBeforeUnlink = options.getProbeCount();
-    await unlink(probePath).catch(() => {
-      return undefined;
-    });
-    await _waitForProbeEvent({
-      isSatisfied: () => {
-        return options.getProbeCount() > countBeforeUnlink;
-      },
-      registerWake: options.registerWake,
-      timeoutMs: 2_000,
-    }).catch(() => {
-      return undefined;
-    });
+    controller.abort();
+    await _removeProbeAndWaitForQuiet({ ...options, probePath });
   }
 }
 
@@ -240,9 +232,7 @@ function _createDirectoryWatchHandles(
         });
         return;
       }
-      if (name !== WATCH_PROBE_FILENAME) {
-        measuredEvents.push({ target: targetPath, eventType, filename: name });
-      }
+      measuredEvents.push({ target: targetPath, eventType, filename: name });
     });
   });
   return {
