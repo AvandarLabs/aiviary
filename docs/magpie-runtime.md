@@ -2635,7 +2635,10 @@ workspace, or executing project checks.
   operations acquire an exclusive per-run `.lock` (`O_CREAT | O_EXCL | O_NOFOLLOW`,
   `0600`), refuse contention and stale locks without ever stealing a lock, and
   reread on-disk state inside the lock to match `expected` directory
-  identities, file identities, and raw-byte SHA-256 digests. All writes go to
+  identities, file identities, and raw-byte SHA-256 digests. A held or leftover
+  lock also blocks reads such as `--status`: callers are told to wait for the
+  other command to finish and retry the same command, starting a new run only
+  if no writer is alive. All writes go to
   exclusive same-directory temporary files verified for full byte writes and
   bound to the held run directory: directory and lock identities are checked
   immediately before temp creation and payload writes, and the opened empty

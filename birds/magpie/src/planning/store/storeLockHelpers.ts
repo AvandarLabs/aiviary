@@ -14,6 +14,7 @@ import type {
   WithPlanRunLockOptions,
 } from "./store.types.ts";
 import { recordBlockingMarker } from "./storeBlockingMarkerHelpers.ts";
+import { PlanRunLockedError } from "./storeLockError.ts";
 import {
   LOCK_FILENAME,
   NEW_RUN_REMEDY,
@@ -87,10 +88,7 @@ async function _openExclusiveLockFile(
     );
   } catch (error: unknown) {
     if (getErrnoCodeFromError(error) === "EEXIST") {
-      throw new Error(
-        `Planning run ${options.runId} is locked by another writer or stale lock. ${NEW_RUN_REMEDY}`,
-        { cause: error },
-      );
+      throw new PlanRunLockedError(options.runId, { cause: error });
     }
     throw new Error("Failed to acquire exclusive planning run lock.", {
       cause: error,

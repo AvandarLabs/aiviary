@@ -32,6 +32,7 @@ import {
   PROGRESS_FILENAME,
 } from "./storeConstants.ts";
 import { assertValidPlanRunId } from "./storePrimitivesHelpers.ts";
+import { PlanRunLockedError } from "./storeLockError.ts";
 
 /** Recursively writes every byte of `payload`, rejecting short writes. */
 export async function writeAllFileBytes(
@@ -197,6 +198,12 @@ export async function assertCleanRunDirectoryEntries(
   }>,
 ): Promise<void> {
   const entries = await options.io.readdir(options.runDirectory);
+  if (entries.includes(BLOCKING_MARKER_FILENAME)) {
+    await assertNoBlockingMarker(options);
+  }
+  if (!options.allowLock && entries.includes(LOCK_FILENAME)) {
+    throw new PlanRunLockedError(options.runId);
+  }
   const allowedEntries = new Set<string>(
     options.allowLock
       ? [LOCK_FILENAME, PROGRESS_FILENAME, DRAFT_FILENAME, DECISION_FILENAME]

@@ -214,9 +214,20 @@ async function _runNewPlan(
 
 /** Selects a safe actionable fix hint for a caught planning error. */
 function _buildFailureFix(
-  options: Readonly<{ message: string; resumableRunId: string | undefined }>,
+  options: Readonly<{
+    error: unknown;
+    message: string;
+    resumableRunId: string | undefined;
+  }>,
 ): string {
-  const { message, resumableRunId } = options;
+  const { error, message, resumableRunId } = options;
+  if (
+    error instanceof Error &&
+    "fix" in error &&
+    typeof error.fix === "string"
+  ) {
+    return error.fix;
+  }
   if (resumableRunId !== undefined) {
     if (message.includes("Supplied draft digest does not match")) {
       return `Inspect the pending draft SHA-256 with: magpie --magpie-plan --resume ${resumableRunId} --status`;
@@ -278,7 +289,7 @@ async function _executeParsedRequest(
       command: "magpie --magpie-plan",
       message: escapeForDisplay(rawMessage),
       fix: escapeForDisplay(
-        _buildFailureFix({ message: rawMessage, resumableRunId }),
+        _buildFailureFix({ error, message: rawMessage, resumableRunId }),
       ),
     });
     return 1;

@@ -240,7 +240,21 @@ describe("atomic publication faults and lock handling", () => {
         expected: created,
         progress: { ...created.progress, resolutions: q1Resolved },
       }),
-    ).rejects.toThrow(/lock/i);
+    ).rejects.toMatchObject({
+      name: "PlanRunLockedError",
+      fix: expect.stringContaining(
+        "Wait for the other planning command to finish",
+      ),
+    });
+
+    await expect(
+      readPlan({ scope: harness.scope, id: created.runId }),
+    ).rejects.toMatchObject({
+      name: "PlanRunLockedError",
+      fix: expect.stringContaining(
+        "Wait for the other planning command to finish",
+      ),
+    });
 
     // Stale lock must remain untouched (never stolen or unlinked).
     const lockStatsAfter = await lstat(lockPath, { bigint: true });
