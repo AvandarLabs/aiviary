@@ -178,15 +178,25 @@ async function _verifyWatchPositiveControl(
 ): Promise<void> {
   const probePath = join(options.projectDir, WATCH_PROBE_FILENAME);
   const countBeforeCreate = options.getProbeCount();
-  await writeFile(probePath, "probe\n", "utf8");
+  const eventObserved = _waitForProbeEvent({
+    isSatisfied: () => {
+      return options.getProbeCount() > countBeforeCreate;
+    },
+    registerWake: options.registerWake,
+    timeoutMs: 2_000,
+  });
+  void eventObserved.catch(() => {
+    return undefined;
+  });
+  const writeUntilObserved = async (): Promise<void> => {
+    await writeFile(probePath, "probe\n", "utf8");
+    await Promise.race([eventObserved, sleep(50)]);
+    if (options.getProbeCount() === countBeforeCreate) {
+      await writeUntilObserved();
+    }
+  };
   try {
-    await _waitForProbeEvent({
-      isSatisfied: () => {
-        return options.getProbeCount() > countBeforeCreate;
-      },
-      registerWake: options.registerWake,
-      timeoutMs: 2_000,
-    });
+    await writeUntilObserved();
   } finally {
     const countBeforeUnlink = options.getProbeCount();
     await unlink(probePath).catch(() => {
