@@ -2,6 +2,7 @@ import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { applyAnswers } from "../applyAnswers/applyAnswers.ts";
 import type { PlanningResumeRequest } from "../args/args.types.ts";
 import { revalidatePlan } from "../decision/decisionHelpers.ts";
+import { buildNextCommand } from "../review/reviewHelpers.ts";
 import type { SavedPlan } from "../store/store.types.ts";
 import { readPlan, saveProgress } from "../store/storeHelpers.ts";
 import { createPlanningScope } from "../workspace/workspaceHelpers.ts";
@@ -65,6 +66,13 @@ type DispatchResumeActionOptions = {
   runOptions: Readonly<RunPlanningOptions>;
   isInteractive: boolean;
 };
+
+/** Carries a state-specific recovery command through CLI error reporting. */
+function _createResumeError(
+  options: Readonly<{ message: string; fix: string }>,
+): Error & { fix: string } {
+  return Object.assign(new Error(options.message), { fix: options.fix });
+}
 
 /** Rejects mutating resume actions after an approval or decline decision. */
 function _assertNotDecided(plan: Readonly<SavedPlan>): void {
@@ -163,9 +171,10 @@ async function _collectUnansweredOnResume(
     return plan;
   }
   if (!isInteractive) {
-    throw new Error(
-      `Questions remain for run ${plan.runId}. Pass --answers, --assume-defaults, or --status.`,
-    );
+    throw _createResumeError({
+      message: `Questions remain for run ${plan.runId}. Pass --answers, --assume-defaults, or --status.`,
+      fix: `Answer them with: ${buildNextCommand(plan)}`,
+    });
   }
   assertNotAborted(signal);
   renderReadBackReview(plan);
@@ -182,9 +191,10 @@ async function _runResumeContinue(
   assertNotAborted(runOptions.signal);
   if (plan.state === "pending") {
     if (!isInteractive) {
-      throw new Error(
-        `Draft is pending for run ${plan.runId}. Pass --approve ${plan.draftSha256 ?? "<sha256>"}, --decline, or --status.`,
-      );
+      throw _createResumeError({
+        message: `Draft is pending for run ${plan.runId}. Review it with --status before deciding.`,
+        fix: `Review it with --status, then run: ${buildNextCommand(plan)}`,
+      });
     }
     return finalizePendingDraft({
       scope,

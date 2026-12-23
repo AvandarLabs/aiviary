@@ -2934,7 +2934,10 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   questions, and the single approval gate. Off-terminal (or with
   `--non-interactive`), omitted depth defaults to `full`, an omitted goal fails
   with a `--goal` example without waiting on stdin, and unanswered questions or
-  pending drafts return cleanly without blocking.
+  pending drafts return cleanly without blocking. A non-interactive bare
+  `--resume` with unanswered questions fails with an actionable `--answers`
+  example; a pending draft directs callers to `--status` review followed by
+  the digest-bound `--approve` command. Neither remedy repeats bare resume.
 - **Two-stage read-only conversation and offline transitions:** For a new run,
   the controller pins the workspace tree with the declaration digest
   (`makeDeclarationDigestFromChecks([])` on omission), loads any explicit M5

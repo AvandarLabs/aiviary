@@ -35,7 +35,7 @@ export type {
 } from "./decision.types.ts";
 
 type PublishDecisionOptions = Omit<DecideUnderLockOptions, "expected"> & {
-  current: Readonly<SavedPlan>;
+  current: Readonly<SavedPlan & { draft: NonNullable<SavedPlan["draft"]> }>;
 };
 
 /**
