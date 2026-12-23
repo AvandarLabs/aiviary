@@ -1,10 +1,6 @@
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { toFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
-import type {
-  EffectivePlanStoreIo,
-  HeldPlanLock,
-  SavedPlan,
-} from "../store/store.types.ts";
+import type { EffectivePlanStoreIo, SavedPlan } from "../store/store.types.ts";
 import {
   DECISION_FILENAME,
   MAX_DECISION_BYTES,
@@ -22,7 +18,6 @@ import type {
   DecidePlanOptions,
   DecideUnderLockOptions,
   RevalidatePlanOptions,
-  ValidatedDecideInputs,
 } from "./decision.types.ts";
 import {
   assertDecisionNotAborted,
@@ -38,6 +33,10 @@ export type {
   DecidePlanOptions,
   RevalidatePlanOptions,
 } from "./decision.types.ts";
+
+type PublishDecisionOptions = Omit<DecideUnderLockOptions, "expected"> & {
+  current: Readonly<SavedPlan>;
+};
 
 /**
  * Builds the post-commit interruption error naming the durable decision state
@@ -99,16 +98,33 @@ async function _reconcileAndThrowPostCommitInterrupt(
   throw createPostCommitInterruptError(reconciled, signal.reason);
 }
 
+/** Revalidates the live workspace after staging and before the link gate. */
+async function _revalidateBeforeDecisionLink(
+  options: Readonly<PublishDecisionOptions>,
+): Promise<void> {
+  const { current, signal, lock, io } = options;
+  assertDecisionNotAborted(signal);
+  await revalidateWorkspaceAndBaseline({
+    scope: options.scope,
+    runId: current.runId,
+    tree: current.progress.tree,
+    declarations: current.progress.declarations,
+    baseline: current.progress.baseline,
+    targetFiles: collectDraftTargetFiles(current.draft),
+    io: options.io,
+    gitEnv: options.gitEnv,
+  });
+  await assertReviewedFilesBeforeLink({
+    current,
+    signal,
+    runDirectory: lock.directories.runDirectory,
+    io,
+  });
+}
+
 /** Publishes `decision.json` exclusively, rereads from disk, and verifies. */
 async function _publishAndVerifyDecision(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    current: Readonly<SavedPlan>;
-    validated: Readonly<ValidatedDecideInputs>;
-    signal: AbortSignal | undefined;
-    lock: HeldPlanLock;
-    io: EffectivePlanStoreIo;
-  }>,
+  options: Readonly<PublishDecisionOptions>,
 ): Promise<SavedPlan> {
   const { scope, current, validated, signal, lock, io } = options;
   const published = await publishExclusivePlanFile({
@@ -122,12 +138,7 @@ async function _publishAndVerifyDecision(
     signal,
     io,
     beforeLink: () => {
-      return assertReviewedFilesBeforeLink({
-        current,
-        signal,
-        runDirectory: lock.directories.runDirectory,
-        io,
-      });
+      return _revalidateBeforeDecisionLink(options);
     },
   });
   const saved = await readPlanWithIo({
@@ -148,17 +159,6 @@ async function _decideUnderLock(
 ): Promise<SavedPlan> {
   const current = await loadVerifiedPendingUnderLock(options);
   assertDecisionNotAborted(options.signal);
-  await revalidateWorkspaceAndBaseline({
-    scope: options.scope,
-    runId: current.runId,
-    tree: current.progress.tree,
-    declarations: current.progress.declarations,
-    baseline: current.progress.baseline,
-    targetFiles: collectDraftTargetFiles(current.draft),
-    io: options.io,
-    gitEnv: options.gitEnv,
-  });
-  assertDecisionNotAborted(options.signal);
   return _publishAndVerifyDecision({
     scope: options.scope,
     current,
@@ -166,6 +166,7 @@ async function _decideUnderLock(
     signal: options.signal,
     lock: options.lock,
     io: options.io,
+    gitEnv: options.gitEnv,
   });
 }
 

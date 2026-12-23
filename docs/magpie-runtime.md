@@ -2668,7 +2668,8 @@ workspace, or executing project checks.
   full 64-hex digest, reopens and verifies the draft identity and bytes under
   lock, checks `AbortSignal` cancellation (including synchronously inside
   `publishExclusivePlanFile()` right before the `link()` commit point), runs
-  full revalidation immediately before `link`, and publishes one version-1
+  full revalidation after staging and syncing the decision temp immediately
+  before `link`, and publishes one version-1
   `decision.json` recording `runId`, `approved` or `declined`, `draftSha256`,
   workspace identity, `treeDigest`, `decidedAt`, and `terminal` or `flag`
   source. If interrupted after the `link()` commit point (including right

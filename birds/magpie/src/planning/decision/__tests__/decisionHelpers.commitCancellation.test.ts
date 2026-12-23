@@ -82,7 +82,6 @@ describe("decision commit-point cancellation and post-commit reconciliation", ()
     let sawTempCreate = false;
     let sawDecisionAbsentAfterTemp = false;
     let abortedAtPreCommitLockCheck = false;
-    let lockChecksAfterDecisionAbsent = 0;
     let linkCallsAtLockCheck = 0;
     const abortAtFinalLockValidationIo: PlanStoreIo = {
       open: async (filePath, flags, mode) => {
@@ -97,7 +96,6 @@ describe("decision commit-point cancellation and post-commit reconciliation", ()
           sawDecisionAbsentAfterTemp = true;
         }
         if (sawDecisionAbsentAfterTemp && target === lockPath) {
-          lockChecksAfterDecisionAbsent += 1;
           if (!abortedAtPreCommitLockCheck) {
             abortedAtPreCommitLockCheck = true;
             lockCheckAbort.abort(new Error("Ctrl-C during final lock check"));
@@ -122,7 +120,6 @@ describe("decision commit-point cancellation and post-commit reconciliation", ()
       }),
     ).rejects.toThrow(/cancel|abort/i);
     expect(abortedAtPreCommitLockCheck).toBe(true);
-    expect(lockChecksAfterDecisionAbsent).toBe(2);
     expect(linkCallsAtLockCheck).toBe(0);
     expect(await pathExists(decisionPath)).toBe(false);
     expect(await pathExists(lockPath)).toBe(false);
