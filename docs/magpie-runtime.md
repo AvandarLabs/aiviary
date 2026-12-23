@@ -2789,7 +2789,13 @@ touching ordinary M5 launches or falling back to coding on any failure.
   verifies `fstat` regular-file type, `nlink === 1n`, bounded size
   (`<= MAX_CHECKPOINT_BYTES`), `(dev, ino)` identity match, non-protection,
   live `ctx.cwd`, bird home, safe parent chain, and strict workspace
-  containment before consuming any byte. Per-call `ReadOperations` (`access`,
+  containment before consuming any byte. After opening, execution re-enumerates
+  eligible present files with the same Git environment and tracked/untracked
+  rules, then walks parents with a fresh nested-repository checker and rechecks
+  the handle, named leaf, and cancellation. Ignore-rule edits and newly nested
+  repositories therefore block before bytes are read and close the handle;
+  tracked files remain eligible even when they match an ignore rule.
+  Per-call `ReadOperations` (`access`,
   in-memory image MIME sniffing from offset `0`, bounded positional
   `readFile` for images, and bounded positional `createReadStream` for text)
   read exclusively from that verified open handle, re-verify handle integrity

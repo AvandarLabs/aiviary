@@ -33,7 +33,6 @@ type VerifyOpenedHandleOptions = {
   ctx: ExtensionToolContext;
   planning: PlanningGuardRuntime;
   admitted: AdmittedPlanningRead;
-  nestedRepoChecker: NestedRepoChecker;
   assertLive: () => void;
 };
 
@@ -141,23 +140,37 @@ function _assertHandleStatsMatchAdmission(
   }
 }
 
-/** Verifies open handle identity, link count, containment, and live leaf. */
-async function _verifyOpenedHandleBeforeRead(
+/** Rechecks tracked/untracked eligibility after the admitted leaf is opened. */
+async function _assertPresentEligibility(
   options: Readonly<VerifyOpenedHandleOptions>,
-): Promise<BigIntStats> {
-  const { fileHandle, workspace, ctx, planning, admitted, assertLive } =
-    options;
-  const openedStats = await fileHandle.stat({ bigint: true });
-  assertLive();
-  _assertHandleStatsMatchAdmission({ openedStats, workspace, admitted });
-  const liveRawCwd = await _verifyLiveCwdAndParents({
+): Promise<void> {
+  const { planning, workspace, admitted, assertLive } = options;
+  const enumeration = await planning.enumerateDetailedFn({
     workspace,
-    ctx,
-    planning,
-    parentSegments: admitted.segments.slice(0, -1),
-    nestedRepoChecker: options.nestedRepoChecker,
-    assertLive,
+    gitEnv: planning.gitEnv,
   });
+  assertLive();
+  if (
+    !enumeration.paths.includes(admitted.rawPath) ||
+    enumeration.absentPaths.has(admitted.rawPath)
+  ) {
+    throw new Error(
+      "Blocked planning read: file is not an eligible present workspace file.",
+    );
+  }
+}
+
+/** Verifies the named leaf still matches the handle and checked cwd. */
+async function _assertLiveLeafMatchesHandle(
+  options: Readonly<
+    VerifyOpenedHandleOptions & {
+      openedStats: BigIntStats;
+      liveRawCwd: string;
+    }
+  >,
+): Promise<void> {
+  const { admitted, workspace, ctx, openedStats, liveRawCwd, assertLive } =
+    options;
   const liveLeafStats = await lstat(admitted.canonicalPath, { bigint: true });
   const liveCanonicalPath = await realpath(admitted.canonicalPath);
   assertLive();
@@ -180,6 +193,34 @@ async function _verifyOpenedHandleBeforeRead(
       "Blocked planning read: target containment or identity changed on open.",
     );
   }
+}
+
+/** Rechecks eligibility, fresh parents, handle identity, and the live leaf. */
+async function _verifyOpenedHandleBeforeRead(
+  options: Readonly<VerifyOpenedHandleOptions>,
+): Promise<BigIntStats> {
+  const { fileHandle, workspace, ctx, planning, admitted, assertLive } =
+    options;
+  const beforeStats = await fileHandle.stat({ bigint: true });
+  assertLive();
+  _assertHandleStatsMatchAdmission({
+    openedStats: beforeStats,
+    workspace,
+    admitted,
+  });
+  await _assertPresentEligibility(options);
+  const liveRawCwd = await _verifyLiveCwdAndParents({
+    workspace,
+    ctx,
+    planning,
+    parentSegments: admitted.segments.slice(0, -1),
+    nestedRepoChecker: createNestedRepoChecker(planning.gitEnv),
+    assertLive,
+  });
+  const openedStats = await fileHandle.stat({ bigint: true });
+  assertLive();
+  _assertHandleStatsMatchAdmission({ openedStats, workspace, admitted });
+  await _assertLiveLeafMatchesHandle({ ...options, openedStats, liveRawCwd });
   return openedStats;
 }
 
@@ -250,13 +291,8 @@ export async function openVerifiedPlanningReadHandle(
   });
   try {
     const openedStats = await _verifyOpenedHandleBeforeRead({
+      ...options,
       fileHandle,
-      workspace,
-      ctx,
-      planning,
-      admitted,
-      nestedRepoChecker,
-      assertLive,
     });
     return { fileHandle, openedStats };
   } catch (error: unknown) {
