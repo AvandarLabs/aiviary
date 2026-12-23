@@ -2637,6 +2637,11 @@ workspace, or executing project checks.
   reread on-disk state inside the lock to match `expected` directory
   identities, file identities, and raw-byte SHA-256 digests. All writes go to
   exclusive same-directory temporary files verified for full byte writes and
+  bound to the held run directory: directory and lock identities are checked
+  immediately before temp creation and payload writes, and the opened empty
+  inode must match its named leaf. Failed-temp cleanup rechecks the directory
+  chain and original inode before unlinking; a missing or replaced leaf or
+  changed parent is preserved and marks the operation ambiguous. Temps are
   fsynced before atomic publication, followed by directory fsync and read-back
   verification: only `progress.json` is atomically replaced via `rename`,
   while `draft.json` and `decision.json` are published exclusively via `link`

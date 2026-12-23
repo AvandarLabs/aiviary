@@ -1,11 +1,6 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  assertPrivateRegularFileStats,
-  generateStorageHexId,
-} from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
+import { assertPrivateRegularFileStats } from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
 import type {
   FileIdentity,
   WorkspaceScope,
@@ -15,167 +10,26 @@ import type {
   HeldPlanLock,
   PublishExclusivePlanFileOptions,
 } from "./store.types.ts";
+import { MAX_PROGRESS_BYTES, PROGRESS_FILENAME } from "./storeConstants.ts";
+import { syncPrivateDirectory } from "./storeDirectoryHelpers.ts";
 import {
-  MAX_PROGRESS_BYTES,
-  PRIVATE_FILE_MODE,
-  PROGRESS_FILENAME,
-} from "./storeConstants.ts";
-import {
-  syncPrivateDirectory,
-  writeAllFileBytes,
-} from "./storeDirectoryHelpers.ts";
+  cleanupFailedPlanTempFile,
+  writeSyncedPlanTempFile,
+} from "./storeTempFileHelpers.ts";
 import { assertHeldLockIntact } from "./storeLockHelpers.ts";
-
-type TempFileWriteOptions = {
-  lock: HeldPlanLock;
-  filePrefix: string;
-  payload: Buffer;
-  maxBytes: number;
-  io: EffectivePlanStoreIo;
-};
 
 type SubmitExclusiveLinkOptions = {
   scope: WorkspaceScope;
   runId: string;
   lock: HeldPlanLock;
   tempPath: string;
+  identity: FileIdentity;
   targetPath: string;
   filePrefix: string;
   beforeLink?: () => Promise<void> | void;
   signal?: AbortSignal;
   io: EffectivePlanStoreIo;
 };
-
-/** Closes an open temp handle and unlinks it, marking ambiguous on failure. */
-async function _cleanupFailedTempFile(
-  options: Readonly<{
-    handle: FileHandle | undefined;
-    tempPath: string;
-    wasCreated: boolean;
-    lock: HeldPlanLock;
-    io: EffectivePlanStoreIo;
-  }>,
-): Promise<void> {
-  if (options.handle !== undefined) {
-    await options.handle.close().catch(() => {
-      return undefined;
-    });
-  }
-  if (!options.wasCreated) {
-    return;
-  }
-  try {
-    await options.io.unlink(options.tempPath);
-  } catch {
-    options.lock.markAmbiguous("temp-cleanup");
-  }
-}
-
-/** Verifies synced temp handle and path stats match identity and length. */
-async function _verifySyncedTempStats(
-  options: Readonly<{
-    handle: FileHandle;
-    tempPath: string;
-    filePrefix: string;
-    identity: FileIdentity;
-    expectedSize: bigint;
-    io: EffectivePlanStoreIo;
-  }>,
-): Promise<void> {
-  const [afterHandleStats, afterPathStats] = await Promise.all([
-    options.handle.stat({ bigint: true }),
-    options.io.lstat(options.tempPath, { bigint: true }),
-  ]);
-  assertPrivateRegularFileStats({
-    stats: afterHandleStats,
-    label: `planning ${options.filePrefix} temp handle`,
-    expectedIdentity: options.identity,
-    expectedSize: options.expectedSize,
-  });
-  assertPrivateRegularFileStats({
-    stats: afterPathStats,
-    label: `planning ${options.filePrefix} temp path`,
-    expectedIdentity: options.identity,
-    expectedSize: options.expectedSize,
-  });
-}
-
-/** Writes all bytes to an open temp handle, syncs it, and checks stats. */
-async function _writeSyncAndVerifyTempHandle(
-  options: Readonly<{
-    handle: FileHandle;
-    tempPath: string;
-    filePrefix: string;
-    payload: Buffer;
-    io: EffectivePlanStoreIo;
-  }>,
-): Promise<FileIdentity> {
-  const identity = assertPrivateRegularFileStats({
-    stats: await options.handle.stat({ bigint: true }),
-    label: `planning ${options.filePrefix} temp file`,
-    expectedSize: 0n,
-  });
-  await writeAllFileBytes({
-    fileHandle: options.handle,
-    payload: options.payload,
-  });
-  await options.handle.sync();
-  await _verifySyncedTempStats({
-    handle: options.handle,
-    tempPath: options.tempPath,
-    filePrefix: options.filePrefix,
-    identity,
-    expectedSize: BigInt(options.payload.byteLength),
-    io: options.io,
-  });
-  return identity;
-}
-
-/** Writes, verifies, syncs, and closes an exclusive same-dir temp file. */
-async function _writeSyncedTempFile(
-  options: Readonly<TempFileWriteOptions>,
-): Promise<{ tempPath: string; identity: FileIdentity }> {
-  if (options.payload.byteLength > options.maxBytes) {
-    throw new Error(
-      `Planning ${options.filePrefix} exceeds ${options.maxBytes} byte cap.`,
-    );
-  }
-  const tempPath = join(
-    options.lock.directories.runDirectory,
-    `.${options.filePrefix}-${generateStorageHexId()}.tmp`,
-  );
-  const openFlags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    fsConstants.O_EXCL |
-    fsConstants.O_NOFOLLOW;
-  let handle: FileHandle | undefined;
-  let wasCreated = false;
-  try {
-    handle = await options.io.open(tempPath, openFlags, PRIVATE_FILE_MODE);
-    wasCreated = true;
-    const identity = await _writeSyncAndVerifyTempHandle({
-      handle,
-      tempPath,
-      filePrefix: options.filePrefix,
-      payload: options.payload,
-      io: options.io,
-    });
-    const toClose = handle;
-    handle = undefined;
-    await toClose.close();
-    return { tempPath, identity };
-  } catch (error: unknown) {
-    await _cleanupFailedTempFile({
-      handle,
-      tempPath,
-      wasCreated,
-      lock: options.lock,
-      io: options.io,
-    });
-    throw error;
-  }
-}
 
 /** Syncs `runDirectory`, verifies published path stats, and hashes bytes. */
 async function _syncAndVerifyPublishedFile(
@@ -217,6 +71,7 @@ async function _assertReadyBeforePublish(
     runId: string;
     lock: HeldPlanLock;
     tempPath: string;
+    identity: FileIdentity;
     beforePublish?: () => Promise<void> | void;
     io: EffectivePlanStoreIo;
   }>,
@@ -230,8 +85,10 @@ async function _assertReadyBeforePublish(
       io: options.io,
     });
   } catch (error: unknown) {
-    await _cleanupFailedTempFile({
-      handle: undefined,
+    await cleanupFailedPlanTempFile({
+      scope: options.scope,
+      runId: options.runId,
+      identity: options.identity,
       tempPath: options.tempPath,
       wasCreated: true,
       lock: options.lock,
@@ -251,7 +108,9 @@ export async function replaceProgressAtomically(
     io: EffectivePlanStoreIo;
   }>,
 ): Promise<{ identity: FileIdentity; sha256: string }> {
-  const { tempPath, identity } = await _writeSyncedTempFile({
+  const { tempPath, identity } = await writeSyncedPlanTempFile({
+    scope: options.scope,
+    runId: options.runId,
     lock: options.lock,
     filePrefix: "progress",
     payload: options.payload,
@@ -263,6 +122,7 @@ export async function replaceProgressAtomically(
     runId: options.runId,
     lock: options.lock,
     tempPath,
+    identity,
     io: options.io,
   });
   const targetPath = join(
@@ -310,8 +170,10 @@ async function _validateAndSubmitExclusiveLink(
     linkPromise = options.io.link(options.tempPath, options.targetPath);
   } catch (error: unknown) {
     if (!submitted) {
-      await _cleanupFailedTempFile({
-        handle: undefined,
+      await cleanupFailedPlanTempFile({
+        scope: options.scope,
+        runId: options.runId,
+        identity: options.identity,
         tempPath: options.tempPath,
         wasCreated: true,
         lock: options.lock,
@@ -335,7 +197,9 @@ async function _validateAndSubmitExclusiveLink(
 export async function publishExclusivePlanFile(
   options: Readonly<PublishExclusivePlanFileOptions>,
 ): Promise<{ identity: FileIdentity; sha256: string }> {
-  const { tempPath, identity } = await _writeSyncedTempFile({
+  const { tempPath, identity } = await writeSyncedPlanTempFile({
+    scope: options.scope,
+    runId: options.runId,
     lock: options.lock,
     filePrefix: options.filePrefix,
     payload: options.payload,
@@ -351,6 +215,7 @@ export async function publishExclusivePlanFile(
     runId: options.runId,
     lock: options.lock,
     tempPath,
+    identity,
     targetPath,
     filePrefix: options.filePrefix,
     beforeLink: options.beforeLink,
