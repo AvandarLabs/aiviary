@@ -2,6 +2,7 @@ import { constants as fsConstants } from "node:fs";
 import { link, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createPinnedReadOperations } from "../../../planning/pinnedReadTool/pinnedReadOperationsHelpers.ts";
 import {
   TINY_PNG_BLUE,
   TINY_PNG_RED,
@@ -31,7 +32,7 @@ describe("bindGuards planning pinned image reads", () => {
     // Valid PNG signature + IHDR prefix so MIME sniffs image/png, then garbage.
     await writeFile(corruptPngPath, TINY_PNG_RED.subarray(0, 24));
 
-    // 1. Valid image read: single O_NOFOLLOW open, stock image blocks, closed.
+    // 1. Valid image read: single O_NOFOLLOW open, text-only note, closed.
     const openSpy = createTrackedOpenSpy();
     const bundle = await createPlanningHarness({
       fixture,
@@ -54,8 +55,12 @@ describe("bindGuards planning pinned image reads", () => {
     expect(imageResult.content[0]?.text).toContain(
       "Read image file [image/png]",
     );
-    expect(imageResult.content[1]?.type).toBe("image");
-    expect(imageResult.content[1]?.mimeType).toBe("image/png");
+    expect(
+      imageResult.content.every((block) => {
+        return block.type === "text";
+      }),
+    ).toBe(true);
+    expect(imageResult).not.toHaveProperty("structuredContent");
     expect(imageResult.details?.imageUnsupportedByModel).toBeDefined();
     expect(openSpy.records).toHaveLength(1);
     expect(Number(openSpy.records[0]?.flags) & fsConstants.O_NOFOLLOW).toBe(
@@ -117,7 +122,12 @@ describe("bindGuards planning pinned image reads", () => {
       toolCallId: "pin-img-mid-swap",
       input: { path: "assets/pixel.png" },
     })) as { content: Array<{ type: string; data?: string }> };
-    expect(midImageResult.content[1]?.data).toBe(imageResult.content[1]?.data);
+    expect(
+      midImageResult.content.every((block) => {
+        return block.type === "text";
+      }),
+    ).toBe(true);
+    expect(midImageResult).not.toHaveProperty("structuredContent");
     expect(midImageSpy.records).toHaveLength(1);
     expect(midImageSpy.records[0]?.closeCount).toBe(1);
 
@@ -145,4 +155,40 @@ describe("bindGuards planning pinned image reads", () => {
     expect(hardlinkMidSpy.records[0]?.closeCount).toBe(1);
     await unlink(hardImgAlias).catch(() => {});
   });
+
+  it.each([false, true])(
+    "keeps original handle image bytes when a mid-read swap is %s",
+    async (swapAfterSniff) => {
+      const fixture = await createDateWorkspaceFixture();
+      const pngPath = join(fixture.cwd, "pixel.png");
+      await writeFile(pngPath, TINY_PNG_RED);
+      const openSpy = createTrackedOpenSpy({
+        onFirstHandleRead: async () => {
+          if (swapAfterSniff) {
+            const replacement = join(fixture.cwd, "blue.tmp");
+            await writeFile(replacement, TINY_PNG_BLUE);
+            await rename(replacement, pngPath);
+          }
+        },
+      });
+      const fileHandle = await openSpy.openReadFileFn(
+        pngPath,
+        fsConstants.O_RDONLY,
+      );
+      const { operations, closeHandle } = createPinnedReadOperations({
+        fileHandle,
+        openedStats: await fileHandle.stat({ bigint: true }),
+        assertLive: () => {},
+      });
+      try {
+        expect(await operations.detectImageMimeType!(pngPath)).toBe(
+          "image/png",
+        );
+        expect(await operations.readFile(pngPath)).toEqual(TINY_PNG_RED);
+      } finally {
+        await closeHandle();
+      }
+      expect(openSpy.records[0]?.closeCount).toBe(1);
+    },
+  );
 });

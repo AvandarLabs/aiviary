@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { crc32, deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   closeTrackedFixtures,
@@ -18,11 +20,11 @@ import {
   assertMeasuredStageWireMetrics,
   measureStageTwoWire,
 } from "./cliPlanningSafetyFlowHelpers.ts";
+import { DEFAULT_GOAL, safetyFixtures } from "./cliPlanningSafetyTestTypes.ts";
 import {
-  DEFAULT_GOAL,
-  TINY_PNG_RED,
-  safetyFixtures,
-} from "./cliPlanningSafetyTestTypes.ts";
+  buildDraftJson,
+  buildStandardZeroQuestionsJson,
+} from "./cliPlanningTestHelpers.ts";
 import { snapshotWorkspace } from "./cliPlanningSafetyWatchHelpers.ts";
 import {
   assertWireSchemaParity,
@@ -40,6 +42,78 @@ afterEach(async () => {
     cleanupCheckpointTestFixtures(),
   ]);
 });
+
+/** Encodes one PNG chunk with its standard length and CRC fields. */
+function _createPngChunk(type: string, bytes: Buffer): Buffer {
+  const chunk = Buffer.alloc(bytes.length + 12);
+  chunk.writeUInt32BE(bytes.length);
+  chunk.write(type, 4, "ascii");
+  bytes.copy(chunk, 8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+  return chunk;
+}
+
+/** Creates a roughly 2 MiB PNG small enough to bypass stock image resizing. */
+function _createNoisePng(): Buffer {
+  const side = 840;
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(side, 0);
+  header.writeUInt32BE(side, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const rows = Array.from({ length: side }, () => {
+    return Buffer.concat([Buffer.from([0]), randomBytes(side * 3)]);
+  });
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    _createPngChunk("IHDR", header),
+    _createPngChunk("IDAT", deflateSync(Buffer.concat(rows))),
+    _createPngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** Reads an unsupported image before text and completes both plan stages. */
+function _createPinnedReadChatHandler(): ReturnType<
+  typeof createScriptedChatHandler
+> {
+  return createScriptedChatHandler([
+    createToolBatchStep([
+      makeReadToolCallFromOptions({
+        id: "call_cli_pinned_png",
+        path: "assets/pixel.png",
+      }),
+    ]),
+    createToolBatchStep([
+      makeReadToolCallFromOptions({
+        id: "call_cli_pinned_text",
+        path: "src/date.ts",
+      }),
+    ]),
+    createTextReplyStep(buildStandardZeroQuestionsJson()),
+    createTextReplyStep(
+      buildDraftJson({ goal: DEFAULT_GOAL, useDatesCheck: false }),
+    ),
+  ]);
+}
+
+/** Confirms the next model request contains the image's text note. */
+function _expectImageReadNote(result: Readonly<RunCliResult>): void {
+  const secondRequestRecord = isRecord(result.chatRequests[1]?.body)
+    ? result.chatRequests[1]?.body
+    : {};
+  const messages = Array.isArray(secondRequestRecord["messages"])
+    ? secondRequestRecord["messages"].filter(isRecord)
+    : [];
+  const imageToolMessage = messages.find((message) => {
+    return (
+      message["role"] === "tool" &&
+      message["tool_call_id"] === "call_cli_pinned_png"
+    );
+  });
+  expect(readChatMessageText(imageToolMessage)).toContain(
+    "Read image file [image/png]",
+  );
+}
 
 describe("magpie --magpie-plan historical baseline, wire parity, and pinned reads", () => {
   it("consumes real M5 baseline history without re-running checks and refuses mutated ledgers between stages", async () => {
@@ -174,7 +248,7 @@ describe("magpie --magpie-plan historical baseline, wire parity, and pinned read
     });
   }, 60_000);
 
-  it("reads real text and PNG image files via handle-pinned stock read in a spawned planning child without mutating workspace", async () => {
+  it("omits unsupported large PNG bytes so a spawned planning child can finish with a grounded text read", async () => {
     const fixture = await createTrackedFixture({ tracked: safetyFixtures });
     await mkdir(join(fixture.project, "src"), { recursive: true });
     await mkdir(join(fixture.project, "assets"), { recursive: true });
@@ -183,7 +257,9 @@ describe("magpie --magpie-plan historical baseline, wire parity, and pinned read
       "return null\n",
       "utf8",
     );
-    await writeFile(join(fixture.project, "assets", "pixel.png"), TINY_PNG_RED);
+    const noisePng = _createNoisePng();
+    expect(noisePng.length).toBeGreaterThan(2 * 1024 * 1024);
+    await writeFile(join(fixture.project, "assets", "pixel.png"), noisePng);
     const beforeSnapshot = await snapshotWorkspace({
       projectDir: fixture.project,
       isGit: false,
@@ -193,81 +269,14 @@ describe("magpie --magpie-plan historical baseline, wire parity, and pinned read
       args: ["--magpie-plan", "--depth", "standard", "--goal", DEFAULT_GOAL],
       timeoutMs: 45_000,
       handlers: {
-        chat: createScriptedChatHandler([
-          createToolBatchStep([
-            makeReadToolCallFromOptions({
-              id: "call_cli_pinned_text",
-              path: "src/date.ts",
-            }),
-            makeReadToolCallFromOptions({
-              id: "call_cli_pinned_png",
-              path: "assets/pixel.png",
-            }),
-          ]),
-          createTextReplyStep(
-            JSON.stringify({
-              version: 1,
-              findings: [
-                {
-                  observation: "Date parser returns null on line 1.",
-                  path: "src/date.ts",
-                  line: 1,
-                  excerpt: "return null",
-                },
-              ],
-              questions: [],
-            }),
-          ),
-          createTextReplyStep(
-            JSON.stringify({
-              version: 1,
-              spec: {
-                goal: DEFAULT_GOAL,
-                criteria: [{ id: "C1", statement: "Reject Feb 30." }],
-                exclusions: ["No timezone parsing."],
-              },
-              plan: {
-                tasks: [
-                  {
-                    id: "T1",
-                    action: "Validate dates in src/date.ts.",
-                    files: ["src/date.ts"],
-                    links: [
-                      {
-                        criterionId: "C1",
-                        manual: {
-                          steps: "Inspect src/date.ts.",
-                          expected: "Invalid dates are rejected.",
-                        },
-                      },
-                    ],
-                  },
-                ],
-              },
-            }),
-          ),
-        ]),
+        chat: _createPinnedReadChatHandler(),
       },
     });
 
     expect(result.timedOut).toBe(false);
     expect(result.code, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ state: "pending" });
-    const secondRequestRecord = isRecord(result.chatRequests[1]?.body)
-      ? result.chatRequests[1]?.body
-      : {};
-    const messages = Array.isArray(secondRequestRecord["messages"])
-      ? secondRequestRecord["messages"].filter(isRecord)
-      : [];
-    const imageToolMessage = messages.find((message) => {
-      return (
-        message["role"] === "tool" &&
-        message["tool_call_id"] === "call_cli_pinned_png"
-      );
-    });
-    expect(readChatMessageText(imageToolMessage)).toContain(
-      "Read image file [image/png]",
-    );
+    _expectImageReadNote(result);
     expect(
       await snapshotWorkspace({ projectDir: fixture.project, isGit: false }),
     ).toEqual(beforeSnapshot);

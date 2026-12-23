@@ -138,6 +138,21 @@ function _consumeAdmittedRead(
   return { planning, run, workspace, admitted, assertLive };
 }
 
+/** Omits unsupported image payloads before pi serializes planning events. */
+function _omitUnsupportedImageBytes(
+  result: Readonly<AgentToolResult<ReadToolDetails | undefined>>,
+): AgentToolResult<ReadToolDetails | undefined> {
+  if (result.details?.imageUnsupportedByModel === undefined) {
+    return result;
+  }
+  return {
+    content: result.content.filter((block) => {
+      return block.type !== "image";
+    }),
+    details: result.details,
+  };
+}
+
 /** Runs pi's stock `read` executor over `operations` and closes the handle. */
 async function _runStockReaderAndCloseHandle(
   options: Readonly<{
@@ -160,7 +175,7 @@ async function _runStockReaderAndCloseHandle(
       call.ctx,
     );
     assertLive();
-    return result;
+    return _omitUnsupportedImageBytes(result);
   } catch (error: unknown) {
     hasPrimaryError = true;
     throw error;
@@ -211,8 +226,8 @@ async function _executePinnedPlanningRead(
  * verified `O_NOFOLLOW` single-link regular-file handle for planning mode.
  *
  * Preserves pi's exact tool name, description, parameters, prompt snippet,
- * guidelines, output schema, paging, truncation, image processing, and
- * renderers while closing every handle on all outcomes.
+ * guidelines, output schema, paging, truncation, and renderers while closing
+ * every handle on all outcomes and omitting unsupported image payloads.
  */
 export function createPinnedPlanningReadTool(
   options: Readonly<CreatePinnedPlanningReadToolOptions>,

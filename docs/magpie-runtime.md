@@ -2796,7 +2796,13 @@ touching ordinary M5 launches or falling back to coding on any failure.
   after reads (`nlink <= 1n` and unchanged `(dev, ino)`), delegate paging,
   truncation, and image processing to stock `createReadToolDefinition()`, and
   await any active handle I/O before closing the handle unconditionally in
-  `finally` on every outcome. At the `tool_result` boundary, planning RPC child
+  `finally` on every outcome. When stock `read` marks an image unsupported by
+  the text-only model, the override returns only non-image content and
+  `details`, omitting both image bytes and duplicated `structuredContent`
+  before RPC serialization. The text note remains visible and
+  `imageUnsupportedByModel` still excludes the read from citation tracking;
+  large images therefore cannot overflow the unchanged 4 MiB RPC frame cap.
+  At the `tool_result` boundary, planning RPC child
   launches omit `birds/magpie/vendor/read-dir-redirect.ts` in `main.ts`
   (`isPlanningRpcChildArgv()`), and `vendor/read-dir-redirect.ts` also reads
   the shared `MAGPIE_RUNTIME_OWNER_SYMBOL` and `MAGPIE_PLAN_PIN_SYMBOL` process
