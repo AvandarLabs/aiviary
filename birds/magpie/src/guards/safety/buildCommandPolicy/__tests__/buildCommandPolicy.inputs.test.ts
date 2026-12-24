@@ -5,6 +5,18 @@ import { findBuildRefusal } from "../buildCommandPolicy.ts";
 const REFUSAL_PATTERN = /Magpie handles Git and publishing/;
 const GIT_HEREDOC = "<<EOF\ngit push\nEOF";
 
+/** Nests scripts that each run their arguments several times. */
+function _buildNestedArguments(script: string): string {
+  return `${`sh -c '${script}' _ `.repeat(6)}npm test`;
+}
+
+/** Nests groups in which several shells read the same text. */
+function _buildNestedInput(shells: string): string {
+  return Array.from({ length: 6 }).reduce<string>((text, _value, level) => {
+    return `{ ${shells} } <<E${level}\n${text}\nE${level}`;
+  }, "npm test");
+}
+
 /** Checks that a build refuses a command and an ordinary launch does not. */
 function _expectOnlyBuildRefusal(command: string): void {
   expect(findBuildRefusal(command)).toMatch(REFUSAL_PATTERN);
@@ -93,6 +105,37 @@ describe("build command policy for the arguments of a script", () => {
     const script = `run() { ${'"$@"; '.repeat(20)}shift; }\n${calls}`;
     expect(findBuildRefusal(script)).toBeUndefined();
     expect(findBuildRefusal(`${script}run git push`)).toMatch(REFUSAL_PATTERN);
+  });
+});
+
+describe("build command policy for text that a script runs again and again", () => {
+  it.each([
+    ["arguments", _buildNestedArguments('"$@";'.repeat(10))],
+    ["different arguments", _buildNestedArguments('"$@" a; "$@" b;'.repeat(5))],
+    ["arguments in one command", _buildNestedArguments('"$@" '.repeat(40))],
+    ["input", _buildNestedInput("bash;".repeat(10))],
+    ["input of sourced scripts", _buildNestedInput(". /dev/stdin;".repeat(10))],
+  ])("refuses %s instead of working for a long time", (_name, command) => {
+    expect(findBuildRefusal(command)).toMatch(
+      /too many times: Magpie handles Git and publishing/,
+    );
+    expect(parseShellActions(command)).toEqual([]);
+  });
+
+  it.each([
+    ["arguments", _buildNestedArguments('"$@"; "$@"')],
+    ["input", _buildNestedInput("bash; bash;")],
+  ])("still follows %s that a script repeats a few times", (_name, command) => {
+    expect(findBuildRefusal(command)).toBeUndefined();
+    expect(findBuildRefusal(command.replace("npm test", "git push"))).toMatch(
+      /^Blocked git: /,
+    );
+  });
+
+  it("reports the first refusal of a text that has many", () => {
+    const pushes = `sh -c "${"git push;".repeat(300)}"`;
+    const script = `sh -c '${'"$@";'.repeat(1000)}' _ ${pushes}`;
+    expect(findBuildRefusal(script)).toMatch(/^Blocked git: /);
   });
 });
 

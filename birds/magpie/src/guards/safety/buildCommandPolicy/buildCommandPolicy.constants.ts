@@ -131,6 +131,14 @@ export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
  */
 export const MAX_STARTED_COMMANDS = 50;
 
+/**
+ * How many characters of script arguments and shell input the policy may check
+ * in one command, counted again each time a script uses them. Without a limit
+ * the work would multiply at every nesting level. This many take about a second,
+ * and of the scripts on a Mac only very large ones, such as libtool, need more.
+ */
+export const MAX_FOLLOWED_CHARACTERS = 2_000_000;
+
 /** Commands that a build refuses in at least one form. */
 export const BUILD_GUARDED_COMMANDS: ReadonlySet<string> = new Set([
   "git",

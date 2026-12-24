@@ -1,3 +1,4 @@
+import { MAX_FOLLOWED_CHARACTERS } from "../buildCommandPolicy/buildCommandPolicy.constants.ts";
 import {
   createScriptInputs,
   NO_SCRIPT_INPUTS,
@@ -9,6 +10,7 @@ import {
   type ParsedRedirect,
 } from "../shellCommandRuleHelpers/shellCommandRuleHelpers.ts";
 import {
+  makeBuildRefusalFromLabel,
   makeUnresolvedActionFromReason,
   unresolvedActionsToBuildRefusals,
   type CommandContext,
@@ -139,13 +141,16 @@ function _listScriptSegments(tokens: readonly ShellToken[]): SegmentResult[] {
   });
 }
 
-/** Adds what the commands of a script may get, under the `build` policy. */
+/**
+ * Adds what the commands of a script may get, under the `build` policy. That
+ * includes its substitutions, so they are not searched again on their own.
+ */
 function _addScriptInputs(
   options: Readonly<{ tokens: readonly ShellToken[]; ctx: CommandContext }>,
 ): CommandContext {
   const { tokens, ctx } = options;
-  if (ctx.policy !== "build") {
-    return ctx;
+  if (ctx.policy !== "build" || ctx.hasCompleteInputs === true) {
+    return { ...ctx, hasCompleteInputs: false };
   }
   const inputs = createScriptInputs({
     segments: _listScriptSegments(tokens),
@@ -410,12 +415,22 @@ export function parseShellActions(
   command: string,
   options: Readonly<{ policy?: "build" }> = {},
 ): Action[] {
+  const followBudget =
+    options.policy === "build"
+      ? { remainingCharacters: MAX_FOLLOWED_CHARACTERS }
+      : undefined;
   const rootCtx: CommandContext = {
     hasUnresolvedCwd: false,
     policy: options.policy,
+    followBudget,
     parseNested: () => {
       return [];
     },
   };
-  return _parseScript({ command, initialCtx: rootCtx, depth: 0 });
+  const actions = _parseScript({ command, initialCtx: rootCtx, depth: 0 });
+  if (followBudget === undefined || followBudget.remainingCharacters >= 0) {
+    return actions;
+  }
+  const label = "a command that runs the same text too many times";
+  return [...actions, makeBuildRefusalFromLabel({ label })];
 }

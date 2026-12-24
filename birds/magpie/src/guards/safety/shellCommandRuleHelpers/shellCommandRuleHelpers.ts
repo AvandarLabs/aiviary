@@ -1,7 +1,8 @@
 import { MAX_STARTED_COMMANDS } from "../buildCommandPolicy/buildCommandPolicy.constants.ts";
 import { extractBuildRefusals } from "../buildCommandPolicy/buildRefusalRuleHelpers.ts";
 import {
-  listArgumentExpansions,
+  iterateArgumentExpansions,
+  iterateStdinTexts,
   NO_SCRIPT_INPUTS,
   redirectScriptInputs,
 } from "../buildCommandPolicy/scriptInputHelpers.ts";
@@ -228,12 +229,30 @@ function _isBuildRefusal(action: Readonly<ShellAction>): boolean {
   return action.kind === "build-refused";
 }
 
-/** Extracts the actions of a script that a shell reads from stdin. */
-function _extractStdinScriptActions(
+/**
+ * Checks text that a script may run many times. It stops at the first refusal,
+ * because collecting all of them could use up the memory.
+ */
+function _extractFirstRefusal<Item>(
+  options: Readonly<{
+    items: Iterable<Item>;
+    extractActions: (item: Item) => ShellAction[];
+  }>,
+): ShellAction[] {
+  for (const item of options.items) {
+    const refusal = options.extractActions(item).find(_isBuildRefusal);
+    if (refusal !== undefined) {
+      return [refusal];
+    }
+  }
+  return [];
+}
+
+/** Refuses what a script that a shell reads from stdin must not run. */
+function _extractStdinScriptRefusals(
   options: Readonly<Omit<DispatchCommandOptions, "checkedHeads">>,
 ): ShellAction[] {
   const { name, rest, ctx } = options;
-  const { stdinTexts } = ctx.inputs ?? NO_SCRIPT_INPUTS;
   const isScriptRunner = _SHELL_NAMES.has(name) || _SOURCE_NAMES.has(name);
   const argumentList = isScriptRunner
     ? listStdinScriptArguments(rest)
@@ -242,8 +261,11 @@ function _extractStdinScriptActions(
     return [];
   }
   const inputs = { ...NO_SCRIPT_INPUTS, argumentLists: [argumentList] };
-  return stdinTexts.flatMap((script) => {
-    return ctx.parseNested(script, { ...ctx, inputs });
+  return _extractFirstRefusal({
+    items: iterateStdinTexts(ctx),
+    extractActions: (script) => {
+      return ctx.parseNested(script, { ...ctx, inputs });
+    },
   });
 }
 
@@ -261,7 +283,7 @@ function _extractBuildPolicyActions(
     ...extractBuildRefusals({ name, args: rest, ctx }),
     ...extra,
     ..._extractStartedActions({ commands, ctx, checkedHeads }),
-    ..._extractStdinScriptActions({ name, rest, ctx }),
+    ..._extractStdinScriptRefusals({ name, rest, ctx }),
   ].filter(_isBuildRefusal);
 }
 
@@ -269,17 +291,16 @@ function _extractBuildPolicyActions(
 function _extractArgumentRefusals(
   options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
 ): ShellAction[] {
-  const { words, ctx } = options;
-  const inputs = ctx.inputs ?? NO_SCRIPT_INPUTS;
-  return listArgumentExpansions({ words, inputs })
-    .flatMap((command) => {
+  return _extractFirstRefusal({
+    items: iterateArgumentExpansions(options),
+    extractActions: (command) => {
       return _extractStartedActions({
         commands: [command],
-        ctx,
+        ctx: options.ctx,
         checkedHeads: new Set(),
       });
-    })
-    .filter(_isBuildRefusal);
+    },
+  });
 }
 
 /** Dispatches a single unwrapped command name to its mutation extractor. */
@@ -352,7 +373,7 @@ export function extractSimpleCommandActions(
   const { words, redirects, ctx } = options;
   const wordEmbedded = words.flatMap((word) => {
     return word.embeddedCommands.flatMap((script) => {
-      return ctx.parseNested(script, ctx);
+      return ctx.parseNested(script, { ...ctx, hasCompleteInputs: true });
     });
   });
   const redirectEmbedded = redirects.flatMap((redirect) => {

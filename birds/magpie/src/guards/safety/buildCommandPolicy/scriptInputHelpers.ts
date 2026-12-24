@@ -1,6 +1,10 @@
 import type { ShellWord } from "../safety.types.ts";
 import type { ParsedRedirect } from "../shellCommandRuleHelpers/shellCommandRuleHelpers.ts";
-import type { ScriptInputs } from "../shellWrapperRuleHelpers/wrapperContextHelpers.ts";
+import type {
+  CommandContext,
+  FollowBudget,
+  ScriptInputs,
+} from "../shellWrapperRuleHelpers/wrapperContextHelpers.ts";
 
 /** One simple command of a script and the operator that ends it. */
 export type ScriptSegment = Readonly<{
@@ -23,10 +27,22 @@ const _ALL_ARGUMENTS_PATTERN = /^\$(?:[@*]|\{[@*](?::(\d+).*)?\})$/s;
 const _ONE_ARGUMENT_PATTERN = /^\$(?:(\d)|\{(\d+)(?:\D.*)?\})$/s;
 
 /** How many arguments a `shift` may drop. Real scripts drop one or two. */
-const _SHIFT_OFFSETS = [0, 1, 2, 3, 4, 5];
+const _MAX_SHIFT_OFFSET = 5;
 
 /** Words after which a redirect belongs to a group, or to the whole script. */
 const _GROUP_END_WORDS = new Set(["fi", "done", "esac", "exec"]);
+
+/** What following any text costs, however short it is. */
+const _MIN_FOLLOW_COST = 10;
+
+/** Takes the cost of some text off the budget, and checks that it was enough. */
+function _spendBudget(
+  options: Readonly<{ budget: FollowBudget; textLength: number }>,
+): boolean {
+  const { budget, textLength } = options;
+  budget.remainingCharacters -= textLength + _MIN_FOLLOW_COST;
+  return budget.remainingCharacters >= 0;
+}
 
 /** Lists the names of the functions that a script defines. */
 function _listFunctionNames(
@@ -149,36 +165,69 @@ export function redirectScriptInputs(
     : inputs;
 }
 
+/** A list that starts with `$0`, after a `shift` that dropped some arguments. */
+type ShiftedArguments = Readonly<{
+  argumentList: readonly ShellWord[];
+  offset: number;
+}>;
+
 /** Replaces a word such as `$@` or `$1` by the arguments that it stands for. */
 function _expandArgumentWord(
-  options: Readonly<{ word: ShellWord; argumentList: readonly ShellWord[] }>,
+  options: ShiftedArguments & Readonly<{ word: ShellWord }>,
 ): readonly ShellWord[] {
-  const { word, argumentList } = options;
+  const { word, argumentList, offset } = options;
   if (!word.hasExpansion) {
     return [word];
   }
   const allMatch = _ALL_ARGUMENTS_PATTERN.exec(word.value);
   if (allMatch !== null) {
-    return argumentList.slice(Number(allMatch[1] ?? 1));
+    const start = Number(allMatch[1] ?? 1);
+    return [
+      ...argumentList.slice(start, 1),
+      ...argumentList.slice(Math.max(start, 1) + offset),
+    ];
   }
   const oneMatch = _ONE_ARGUMENT_PATTERN.exec(word.value);
   if (oneMatch === null) {
     return [word];
   }
-  const argument = argumentList[Number(oneMatch[1] ?? oneMatch[2])];
+  const position = Number(oneMatch[1] ?? oneMatch[2]);
+  const argument = argumentList[position === 0 ? 0 : position + offset];
   return argument === undefined ? [] : [argument];
 }
 
+/** Lists the words of a command with the arguments put in, within the budget. */
+function _expandCommand(
+  options: ShiftedArguments &
+    Readonly<{ words: readonly ShellWord[]; budget: FollowBudget }>,
+): ShellWord[] | undefined {
+  const { words, argumentList, offset, budget } = options;
+  const parts: Array<readonly ShellWord[]> = [];
+  for (const word of words) {
+    const part = _expandArgumentWord({ word, argumentList, offset });
+    const textLength = part.reduce((length, { value }) => {
+      return length + value.length + 1;
+    }, 0);
+    // One command can hold `$@` many times, so check before it gets too long.
+    if (!_spendBudget({ budget, textLength })) {
+      return undefined;
+    }
+    parts.push(part);
+  }
+  return parts.flat();
+}
+
 /**
- * Lists what a command runs with each known list of arguments. It is empty when
- * the command uses none.
+ * Yields what a command runs with each known list of arguments, until the
+ * budget is spent. It yields nothing when the command uses no arguments.
  *
  * Called by `shellCommandRuleHelpers` under the `build` policy.
  */
-export function listArgumentExpansions(
-  options: Readonly<{ words: readonly ShellWord[]; inputs: ScriptInputs }>,
-): ShellWord[][] {
-  const { words, inputs } = options;
+export function* iterateArgumentExpansions(
+  options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
+): Generator<ShellWord[]> {
+  const { words, ctx } = options;
+  const { inputs, followBudget: budget } = ctx;
   const hasArgumentWord = words.some((word) => {
     return (
       word.hasExpansion &&
@@ -186,19 +235,42 @@ export function listArgumentExpansions(
         _ONE_ARGUMENT_PATTERN.test(word.value))
     );
   });
-  if (!hasArgumentWord) {
-    return [];
+  if (!hasArgumentWord || inputs === undefined || budget === undefined) {
+    return;
   }
-  const offsets = inputs.hasShift ? _SHIFT_OFFSETS : [0];
-  return inputs.argumentLists.flatMap((argumentList) => {
-    return offsets.map((offset) => {
-      const shiftedList = [
-        ...argumentList.slice(0, 1),
-        ...argumentList.slice(1 + offset),
-      ];
-      return words.flatMap((word) => {
-        return _expandArgumentWord({ word, argumentList: shiftedList });
-      });
-    });
-  });
+  const maxOffset = inputs.hasShift ? _MAX_SHIFT_OFFSET : 0;
+  for (const argumentList of inputs.argumentLists) {
+    // Dropping more than there is would only repeat the same command.
+    const lastOffset = Math.min(
+      maxOffset,
+      Math.max(argumentList.length - 1, 0),
+    );
+    for (let offset = 0; offset <= lastOffset; offset += 1) {
+      const command = _expandCommand({ words, argumentList, offset, budget });
+      if (command === undefined) {
+        return;
+      }
+      yield command;
+    }
+  }
+}
+
+/**
+ * Yields the text that a shell may read from stdin, until the budget is spent.
+ *
+ * Called by `shellCommandRuleHelpers` under the `build` policy.
+ */
+export function* iterateStdinTexts(
+  ctx: Readonly<CommandContext>,
+): Generator<string> {
+  const { inputs, followBudget: budget } = ctx;
+  if (inputs === undefined || budget === undefined) {
+    return;
+  }
+  for (const text of inputs.stdinTexts) {
+    if (!_spendBudget({ budget, textLength: text.length })) {
+      return;
+    }
+    yield text;
+  }
 }

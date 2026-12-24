@@ -3652,6 +3652,10 @@ harmless:
 - **Wrappers:** The parser follows up to 16 in a row, such as `env` and `sudo`.
 - **Started commands:** A command may start at most 50 others, directly or through
   each other. Checking an endless chain of runners could use up the memory.
+- **Repeated text:** The policy checks up to 2,000,000 characters of script
+  arguments and shell input, and counts them again each time a script uses them.
+  Otherwise a short command with nested `"$@"` could keep Magpie busy for minutes.
+  Only very large scripts, such as libtool's, reach this when passed as a command.
 - **Text it cannot read:** Scripts that are nested too deeply or have an unclosed
   quote or bracket, and an `env -S` text with escapes. M4 already blocks these when
   they stand alone. The policy also blocks them behind a runner, as in

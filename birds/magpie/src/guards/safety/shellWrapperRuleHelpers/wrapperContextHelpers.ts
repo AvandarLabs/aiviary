@@ -15,6 +15,9 @@ export type ScriptInputs = Readonly<{
   stdinTexts: readonly string[];
 }>;
 
+/** How much more text the `build` policy may follow. It is spent as it goes. */
+export type FollowBudget = { remainingCharacters: number };
+
 /** Context inherited across unwrapped wrappers and linear `cd` chains. */
 export type CommandContext = {
   cwdOverride?: string;
@@ -24,6 +27,10 @@ export type CommandContext = {
   policy?: "build";
   /** Set only under the `build` policy. */
   inputs?: ScriptInputs;
+  /** Whether `inputs` already covers the script that is parsed next. */
+  hasCompleteInputs?: boolean;
+  /** One object for the whole command, set only under the `build` policy. */
+  followBudget?: FollowBudget;
   parseNested: (script: string, ctx: Readonly<CommandContext>) => ShellAction[];
 };
 
