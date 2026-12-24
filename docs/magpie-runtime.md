@@ -3507,7 +3507,9 @@ ID and process ID.
   its repository, files outside it are listed too and start with `../`. Only
   their names may hold a backslash, because M4's scan refuses one inside the
   workspace. `.` means that the workspace folder replaced a tracked file, and
-  `..` the same for a folder above it.
+  `..` the same for a folder above it. Git can spell the workspace folder
+  differently from the disk, for example after a rename that only changes case.
+  `readGitPins()` compares the folder itself, not its name.
 - **Hidden files:** `git status` says nothing about a tracked file marked
   `--assume-unchanged` or `--skip-worktree`, but a commit can still include it.
   `dirtyPaths` therefore lists such a file too if its type, mode, or content

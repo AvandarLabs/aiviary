@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
-import { join, relative } from "node:path";
+import { lstat } from "node:fs/promises";
+import { join, relative, sep } from "node:path";
 import {
   assertCapturedScopeIntact,
   compareCodeUnits,
 } from "../../guards/checkpoint/treeIdentity/treeIdentityHelpers.ts";
+import { areIdentitiesEqual } from "../../guards/safety/pathsWalkHelpers/pathLexicalHelpers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { GitPins } from "../records/delivery.types.ts";
 import { listGitEntries, readGitText } from "./gitCommandHelpers.ts";
@@ -96,17 +98,78 @@ async function _listReportedChanges(
 }
 
 /**
+ * Tells whether a folder of the repository is the workspace, whatever its name.
+ *
+ * It compares the folders themselves, because only the disk knows which names
+ * are equal. A path through a link does not count: to Git, a file that was
+ * there is deleted.
+ */
+async function _isWorkspaceFolder(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    topLevel: string;
+    folder: string;
+  }>,
+): Promise<boolean> {
+  const { scope, topLevel, folder } = options;
+  const names = folder.split("/");
+  try {
+    const statsFromTop = await Promise.all(
+      names.map((_name, index) => {
+        const path = join(topLevel, ...names.slice(0, index + 1));
+        return lstat(path, { bigint: true });
+      }),
+    );
+    return (
+      statsFromTop.every((stats) => {
+        return stats.isDirectory();
+      }) &&
+      areIdentitiesEqual({
+        left: statsFromTop.at(-1),
+        right: scope.cwdIdentity,
+      })
+    );
+  } catch {
+    // The workspace was just read, so a folder that cannot be is another one.
+    return false;
+  }
+}
+
+/**
  * Sorts paths from the repository root and makes them relative to the workspace.
  *
  * A file outside the workspace starts with `../`, so that no uncommitted work
  * goes unreported. The workspace itself is `.`, if it replaced a tracked file.
+ *
+ * Git can spell the workspace folder differently from the disk: it keeps the old
+ * name after a change of case, and composes accents. Each spelling is looked up.
  */
-function _toWorkspacePaths(
+async function _toWorkspacePaths(
   options: Readonly<GitReadOptions & { repositoryPaths: readonly string[] }>,
-): string[] {
+): Promise<string[]> {
   const { scope, topLevel, repositoryPaths } = options;
+  const workspaceFolder = relative(topLevel, scope.cwd);
+  const depth = workspaceFolder === "" ? 0 : workspaceFolder.split(sep).length;
+  const toFolder = (path: string): string => {
+    return path.split("/").slice(0, depth).join("/");
+  };
+  const folders = Array.from(new Set(repositoryPaths.map(toFolder)));
+  const areWorkspace = await Promise.all(
+    folders.map((folder) => {
+      return _isWorkspaceFolder({ scope, topLevel, folder });
+    }),
+  );
+  const workspaceSpellings = new Set(
+    folders.filter((_folder, index) => {
+      return areWorkspace[index];
+    }),
+  );
   const paths = repositoryPaths.map((path) => {
-    return relative(scope.cwd, join(topLevel, path)) || ".";
+    const folder = toFolder(path);
+    const basePath = workspaceSpellings.has(folder)
+      ? join(topLevel, folder)
+      : scope.cwd;
+    return relative(basePath, join(topLevel, path)) || ".";
   });
   return Array.from(new Set(paths)).sort(compareCodeUnits);
 }
@@ -152,7 +215,7 @@ export async function readGitPins(
     ...(branch === undefined ? {} : { branch }),
     ...(head === undefined ? {} : { head }),
     indexSha256: _hashIndexEntries(indexEntries),
-    dirtyPaths: _toWorkspacePaths({
+    dirtyPaths: await _toWorkspacePaths({
       ...readOptions,
       repositoryPaths: [...reportedPaths, ...hiddenPaths],
     }),
