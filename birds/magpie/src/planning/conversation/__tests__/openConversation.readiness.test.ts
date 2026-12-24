@@ -317,6 +317,14 @@ describe("planningConversation spawn, readiness, and framing", () => {
     }, Promise.resolve());
   });
 
+  it("preserves a child refusal when readiness times out", async () => {
+    const harness = createFakeChild();
+    const openPromise = openWithHarness({ harness, startupTimeoutMs: 30 });
+    harness.emitStderr("❌ magpie: launch was refused\n");
+    await expect(openPromise).rejects.toThrow("launch was refused");
+    expect(harness.sentPrompts).toHaveLength(0);
+  });
+
   it("rejects startup timeout, escalates SIGTERM then SIGKILL to process group, and sends zero prompts", async () => {
     const harness = createFakeChild({ autoExitOnStdinEnd: false });
     const openPromise = openWithHarness({

@@ -28,6 +28,7 @@ import {
   attachProcessListeners,
   defaultKillProcessGroup,
   failConversation,
+  failStartupWithStderr,
   teardownAndReap,
   writeJsonLineSafely,
 } from "./conversationProcessHelpers.ts";
@@ -317,12 +318,11 @@ function _armStartupAndSignal(
 ): Promise<void> {
   const readyPromise = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
-      failConversation(
+      failStartupWithStderr({
         state,
-        new Error(
-          `Planning RPC child timed out waiting for readiness after ${startupTimeoutMs} ms.`,
-        ),
-      );
+        fallbackMessage: `Planning RPC child timed out waiting for readiness after ${startupTimeoutMs} ms.`,
+        sendAbort: true,
+      });
     }, startupTimeoutMs);
     timer.unref?.();
     state.startup = { timer, resolve, reject };

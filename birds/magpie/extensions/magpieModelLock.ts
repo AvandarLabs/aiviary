@@ -14,6 +14,7 @@ import {
   getProcessSessionOwner,
   retainProcessAdmissionGate,
 } from "../src/runtime/bindSession/bindSession.ts";
+import { MAGPIE_RUNTIME_STATUS_KEY } from "../src/runtime/session/buildStatus.ts";
 import { MAGPIE_PLAN_PIN_SYMBOL } from "../src/runtime/bindSession/bindSession.constants.ts";
 import type {
   ChildSession,
@@ -144,6 +145,7 @@ function _verifyPinnedPlanningFlags(
 }
 
 type FailPlanningLaunchOptions = {
+  pi: ExtensionAPI;
   owner: SessionOwner;
   session: ChildSession;
   code: string;
@@ -157,6 +159,9 @@ function _failPlanningLaunch(
   _getPlanningPinStore().set(options.owner, {
     kind: "failed",
     reason: options.reason,
+  });
+  options.pi.on("session_start", async (_event, ctx) => {
+    ctx.ui.setStatus(MAGPIE_RUNTIME_STATUS_KEY, options.session.getStatus());
   });
   options.session.fail({
     available: false,
@@ -232,13 +237,14 @@ function _bindModeGuards(
     session: ChildSession;
   }>,
 ): void {
-  const { owner, session } = options;
+  const { pi, owner, session } = options;
   const planStore = _getPlanningPinStore();
   const existingPlanPin = planStore.get(owner);
   const argvPlan = parsePlanningLaunchFromArgv(process.argv.slice(2));
   if (existingPlanPin !== undefined) {
     if (existingPlanPin.kind !== "ordinary" || argvPlan.kind !== "ordinary") {
       _failPlanningLaunch({
+        pi,
         owner,
         session,
         code: "planning-replacement-refused",
@@ -251,6 +257,7 @@ function _bindModeGuards(
   }
   if (argvPlan.kind === "invalid") {
     _failPlanningLaunch({
+      pi,
       owner,
       session,
       code: "planning-launch-invalid",

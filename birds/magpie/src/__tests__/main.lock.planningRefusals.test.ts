@@ -282,6 +282,18 @@ describe("magpieModelLock planning RPC refusals", () => {
               { type: "session_start", reason: "startup" },
               ctxHandle.ctx,
             );
+            if (testCase.label === "forbidden --skill prefix flag") {
+              const blocked = ctxHandle.setStatus.mock.calls.filter(
+                ([key, value]) => {
+                  return (
+                    key === "magpie-runtime" &&
+                    typeof value === "string" &&
+                    value.startsWith("blocked ·")
+                  );
+                },
+              );
+              expect(blocked).toHaveLength(2);
+            }
             expect(
               extractPlanStatusPayloads(ctxHandle.setStatus),
               testCase.label,
