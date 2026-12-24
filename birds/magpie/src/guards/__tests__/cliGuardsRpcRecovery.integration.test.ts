@@ -147,6 +147,7 @@ async function _runQueuedGuardStopAndFreshPrompt(
 
   expect(options.getChatTurn()).toBe(3);
   await expect(stat(options.marker)).rejects.toMatchObject({ code: "ENOENT" });
+  await rpc.waitForStderr({ text: "Magpie stopped the run:" });
   expect(_countOccurrences(rpc.getStderr(), "Magpie stopped the run:")).toBe(1);
   expect(rpc.getStatusHistory().at(-1)).toMatch(/^ready ·/);
   expect(rpc.isAlive()).toBe(true);
@@ -187,6 +188,10 @@ async function _runStalledStreamAbortAndRecover(
   options.releaseStream();
   await promptPromise;
   await rpc.waitForEvent({ predicate: isAgentSettled, fromIndex: cursor });
+  await rpc.waitForStderr({
+    text: "Checks unverified: no checks were declared with --magpie-checks.",
+    count: 1,
+  });
   expect(rpc.getStderr()).not.toContain("Magpie stopped the run:");
   expect(
     _countOccurrences(
@@ -198,6 +203,10 @@ async function _runStalledStreamAbortAndRecover(
     rpc,
     id: "p-after-cancel",
     message: "Fresh prompt after cancellation.",
+  });
+  await rpc.waitForStderr({
+    text: "Checks unverified: no checks were declared with --magpie-checks.",
+    count: 2,
   });
   expect(rpc.getStderr()).not.toContain("Magpie stopped the run:");
   expect(

@@ -227,6 +227,10 @@ export type RpcSessionDriver = {
       timeoutMs?: number;
     }>,
   ) => Promise<string | undefined>;
+  /** Resolves with all stderr once `text` appears `count` (default 1) times. */
+  waitForStderr: (
+    options: Readonly<{ text: string; count?: number; timeoutMs?: number }>,
+  ) => Promise<string>;
   getEvents: () => RpcDriverEvent[];
   getStatusHistory: () => Array<string | undefined>;
   getAllStdoutLines: () => string[];
@@ -349,6 +353,7 @@ export type RpcDriverState = {
   responseWaiters: Map<string, (response: RpcDriverEvent) => void>;
   eventWaiters: Array<RpcWaiter<RpcDriverEvent>>;
   statusWaiters: Array<RpcWaiter<string | undefined>>;
+  stderrWaiters: Array<RpcWaiter<string>>;
   stderr: string;
   exited: boolean;
   exitCode: number | undefined;

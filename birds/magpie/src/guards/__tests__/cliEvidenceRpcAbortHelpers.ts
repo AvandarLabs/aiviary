@@ -90,7 +90,7 @@ async function _assertAbortedPassAndVerifyFreshPrompt(
     expect(extractResultExits(firstRows)).toEqual([0, 0]);
     expect(findEndRows(firstRows)).toHaveLength(1);
   }
-  expect(rpc.getStderr()).toContain("Checks unverified:");
+  await rpc.waitForStderr({ text: "Checks unverified:" });
   expect(rpc.getStderr()).not.toContain("Verified 1 declared check");
 
   await sendSettledPrompt({ rpc, id: freshId, message: freshMessage });
@@ -98,7 +98,7 @@ async function _assertAbortedPassAndVerifyFreshPrompt(
     birdHome,
     firstDir,
     firstRows,
-    stderr: rpc.getStderr(),
+    stderr: await rpc.waitForStderr({ text: "Verified 1 declared check" }),
   });
 }
 
@@ -186,7 +186,7 @@ export async function runRpcPostCompletionBarrierAbortAndFreshPrompt(
     predicate: isAgentSettled,
     fromIndex: cursor,
   });
-  expect(rpc.getStderr()).toContain("aborted");
+  await rpc.waitForStderr({ text: "aborted" });
   await _assertAbortedPassAndVerifyFreshPrompt({
     rpc,
     birdHome,
@@ -269,7 +269,10 @@ export async function runRpcPreSettleQueuedFollowUp(
   });
   expect(settledEvent["aborted"]).toBe(false);
   expect(options.getChatCalls()).toBe(2);
-  await _assertQueuedFollowUpSameLedger({ birdHome, stderr: rpc.getStderr() });
+  await _assertQueuedFollowUpSameLedger({
+    birdHome,
+    stderr: await rpc.waitForStderr({ text: "Verified 1 declared check" }),
+  });
 }
 
 /** Builds the outside-cwd coordinated RPC cancellation check command. */
@@ -364,7 +367,7 @@ export async function runRpcCheckAbortAndFreshPrompt(
     birdHome,
     firstDir,
     firstRows,
-    stderr: rpc.getStderr(),
+    stderr: await rpc.waitForStderr({ text: "Verified 1 declared check" }),
   });
 }
 
