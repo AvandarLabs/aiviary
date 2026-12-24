@@ -36,6 +36,9 @@ type HiddenFile = {
 /** `unknown` means that only the content is left to compare. */
 type HiddenFileState = "same" | "changed" | "unknown";
 
+/** The bytes to hash: those of the file, or what `git add` makes of them. */
+type HashedContent = "raw" | "converted";
+
 /**
  * Reads one index entry, or returns nothing if `git status` reports the file.
  *
@@ -136,16 +139,19 @@ async function _compareHiddenFile(
   );
 }
 
-/** Hashes files as `git add` would, with line endings and clean filters. */
+/** Returns the object ID that Git would give to each file, in order. */
 async function _hashFiles(
-  options: Readonly<RepositoryOptions & { paths: readonly string[] }>,
+  options: Readonly<
+    RepositoryOptions & { paths: readonly string[]; content: HashedContent }
+  >,
 ): Promise<string[]> {
-  const { topLevel, gitEnv, paths } = options;
+  const { topLevel, gitEnv, paths, content } = options;
+  const filterArguments = content === "raw" ? ["--no-filters"] : [];
   try {
     const text = await readGitText({
       topLevel,
       gitEnv,
-      gitArguments: ["hash-object", "--", ...paths],
+      gitArguments: ["hash-object", ...filterArguments, "--", ...paths],
       timeoutMs: _HASH_TIMEOUT_MS,
     });
     return text?.split("\n") ?? [];
@@ -160,25 +166,44 @@ async function _hashFiles(
   }
 }
 
-/** Finds the files whose content differs from the index. */
-async function _findEditedFiles(
-  options: Readonly<RepositoryOptions & { files: readonly HiddenFile[] }>,
+/** Finds the files whose hash differs from the one in the index. */
+async function _findMismatches(
+  options: Readonly<
+    RepositoryOptions & {
+      files: readonly HiddenFile[];
+      content: HashedContent;
+    }
+  >,
 ): Promise<HiddenFile[]> {
-  const { topLevel, gitEnv, files } = options;
-  const editedFiles: HiddenFile[] = [];
+  const { topLevel, gitEnv, files, content } = options;
+  const mismatches: HiddenFile[] = [];
   for (let start = 0; start < files.length; start += _HASH_BATCH_SIZE) {
     const batch = files.slice(start, start + _HASH_BATCH_SIZE);
     const paths = batch.map((file) => {
       return file.path;
     });
-    const objectIds = await _hashFiles({ topLevel, gitEnv, paths });
-    editedFiles.push(
+    const objectIds = await _hashFiles({ topLevel, gitEnv, paths, content });
+    mismatches.push(
       ...batch.filter((file, index) => {
         return objectIds[index] !== file.objectId;
       }),
     );
   }
-  return editedFiles;
+  return mismatches;
+}
+
+/**
+ * Finds the files whose content differs from the index.
+ *
+ * A file with the same bytes is unedited, even if Git would convert them now.
+ * Git keeps CRLF, for example, in a file that was committed with it. The others
+ * are compared again after the conversion of line endings and clean filters.
+ */
+async function _findEditedFiles(
+  options: Readonly<RepositoryOptions & { files: readonly HiddenFile[] }>,
+): Promise<HiddenFile[]> {
+  const files = await _findMismatches({ ...options, content: "raw" });
+  return _findMismatches({ ...options, files, content: "converted" });
 }
 
 /**

@@ -162,6 +162,31 @@ describe("readGitPins with files that Git is told to hide", () => {
     expect(await readDirtyPaths()).toEqual(["private.txt"]);
   });
 
+  it.each([
+    ["committed with CRLF", "a\r\n", "i/crlf"],
+    ["checked out with CRLF", "a\n", "i/lf"],
+  ])(
+    "accepts a file %s if Git converts line endings",
+    async (_name, committedContent, indexLineEnding) => {
+      const { cwd, git, commitAll, readDirtyPaths } =
+        await _createHiddenProject();
+      const path = join(cwd, "lines.txt");
+      await writeFile(path, committedContent);
+      await commitAll();
+      await writeFile(join(cwd, ".gitattributes"), "* text=auto\n");
+      await commitAll();
+      await git("update-index", "--assume-unchanged", "lines.txt");
+      await writeFile(path, "a\r\n");
+      expect(await git("ls-files", "--eol", "lines.txt")).toMatch(
+        new RegExp(`^${indexLineEnding} +w/crlf +attr/text=auto`),
+      );
+      expect(await readDirtyPaths()).toEqual([]);
+
+      await writeFile(path, "b\r\n");
+      expect(await readDirtyPaths()).toEqual(["lines.txt"]);
+    },
+  );
+
   it("compares what a clean filter makes of a file", async () => {
     const { cwd, git, commitAll, readDirtyPaths } =
       await _createHiddenProject();

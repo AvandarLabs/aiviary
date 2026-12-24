@@ -3511,11 +3511,12 @@ ID and process ID.
 - **Hidden files:** `git status` says nothing about a tracked file marked
   `--assume-unchanged` or `--skip-worktree`, but a commit can still include it.
   `dirtyPaths` therefore lists such a file too if its type, mode, or content
-  differs from the index. The content is compared after line-ending and clean
-  filter conversion, as `git add` would store it. A file that a sparse checkout
-  left out is not a change. A submodule with uncommitted work is listed even if
-  `submodule.<name>.ignore` hides it. A submodule with one of the two marks is
-  listed whenever it is checked out, because its content is not compared.
+  differs from the index. The content is the same if the bytes are, or if
+  `git add` would convert them to the same bytes with its line-ending rules and
+  clean filters. A file that a sparse checkout left out is not a change. A
+  submodule with uncommitted work is listed even if `submodule.<name>.ignore`
+  hides it. A submodule with one of the two marks is listed whenever it is
+  checked out, because its content is not compared.
 - **Unreadable paths:** If Git cannot read part of the repository, uncommitted
   work there would go unreported. `readGitPins()` therefore refuses, even when the
   path lies outside the workspace, where M4's scan never looks. The error quotes
