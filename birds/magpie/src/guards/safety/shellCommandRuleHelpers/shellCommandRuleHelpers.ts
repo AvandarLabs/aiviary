@@ -53,8 +53,8 @@ type DispatchCommandOptions = Omit<HeadActionOptions, "words"> & {
 };
 
 const _SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
-/** Matches `twine==6`, which `uvx` runs but which looks like an assignment. */
-const _PINNED_PACKAGE_PATTERN = /^\w+==/;
+/** Matches `twine==6` or `twine[x]==6`, which look like an assignment. */
+const _PINNED_PACKAGE_PATTERN = /^\w+(?:\[[^\]]*\])?==/;
 const _OUTPUT_REDIRECT_OPS = new Set([">", ">|", ">>", "&>", "&>>", "<>"]);
 
 /** Checks whether a parsed redirect writes to a non-fd output file target. */
@@ -292,10 +292,11 @@ function _extractHeadActions(
   if (head === undefined) {
     return [];
   }
-  const name = commandNameInContext({ word: head, ctx });
+  // The parser drops the keyword `time`, so its options can come first.
+  const isTimeOption = ctx.policy === "build" && head.value.startsWith("-");
   const command = {
-    name,
-    rest: words.slice(1),
+    name: isTimeOption ? "time" : commandNameInContext({ word: head, ctx }),
+    rest: isTimeOption ? words : words.slice(1),
     redirects,
     ctx,
     checkedHeads,

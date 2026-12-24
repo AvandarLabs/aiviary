@@ -330,6 +330,20 @@ function _advanceEnvOption(
 }
 
 /**
+ * Checks whether `env` reads an operand as an assignment. It accepts any name,
+ * as in `a.b=1`, but only the `build` policy looks beyond plain names.
+ */
+function _isEnvAssignment(
+  options: Readonly<{ word: ShellWord; ctx: CommandContext }>,
+): boolean {
+  const { word, ctx } = options;
+  return (
+    isWrapperAssignment(word) ||
+    (ctx.policy === "build" && word.value.includes("="))
+  );
+}
+
+/**
  * Unwraps `env` wrapper options and assignments, updating cwd context.
  *
  * Called by `unwrapCommandPrefixes` when the leading executable is `env`.
@@ -366,6 +380,7 @@ export function unwrapEnv(
     args: state.queue,
     startIndex: state.index,
     ctx: state.ctx,
+    isAssignment: _isEnvAssignment,
   });
   return { rest: skipped.rest, ctx: skipped.ctx, extra: state.extra };
 }

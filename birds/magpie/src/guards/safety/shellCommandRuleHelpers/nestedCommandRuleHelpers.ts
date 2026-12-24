@@ -165,7 +165,14 @@ export function extractFindActions(
 function _extractEvalCommand(
   options: Readonly<{ args: readonly ShellWord[]; ctx: CommandContext }>,
 ): ShellAction[] {
-  const { args, ctx } = options;
+  const { ctx } = options;
+  // Bash drops a `--` in front of the script. Ordinary launches keep it,
+  // because their results must not change.
+  const hasEndOfOptions = options.args[0]?.value === "--";
+  const args =
+    ctx.policy === "build" && hasEndOfOptions
+      ? options.args.slice(1)
+      : options.args;
   if (args.length === 0) {
     return [];
   }

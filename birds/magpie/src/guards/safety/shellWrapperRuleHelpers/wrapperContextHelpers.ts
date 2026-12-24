@@ -44,6 +44,9 @@ const _WRAPPER_BASENAMES = new Set([
   "timeout",
 ]);
 
+/** Matches a word that is nothing but expansions, such as `$A` or `$(b)`. */
+const _ONLY_EXPANSION_PATTERN = /^(?:\$(?:\w+|[@*]))+$|^[$`].*[})`]$/s;
+
 /** Builds an `unresolved` action with a concise block reason. */
 export function makeUnresolvedActionFromReason(
   options: Readonly<{ label: string; reason: string }>,
@@ -94,13 +97,20 @@ export function commandBasename(word: Readonly<ShellWord>): string {
 
 /**
  * Extracts the name of the program that a command word runs. The `build` policy
- * ignores its case, because macOS also finds `env` as `ENV`.
+ * ignores its case, because macOS also finds `env` as `ENV`. It names a word
+ * that is only an expansion `$`.
  */
 export function commandNameInContext(
   options: Readonly<{ word: ShellWord; ctx: CommandContext }>,
 ): string {
-  const basename = commandBasename(options.word);
-  return options.ctx.policy === "build" ? basename.toLowerCase() : basename;
+  const { word, ctx } = options;
+  const basename = commandBasename(word);
+  if (ctx.policy !== "build") {
+    return basename;
+  }
+  return isDynamicWord(word) && _ONLY_EXPANSION_PATTERN.test(word.value)
+    ? "$"
+    : basename.toLowerCase();
 }
 
 /**
@@ -274,11 +284,14 @@ export function skipTrailingAssignments(
     args: readonly ShellWord[];
     startIndex: number;
     ctx: CommandContext;
+    isAssignment: (
+      options: Readonly<{ word: ShellWord; ctx: CommandContext }>,
+    ) => boolean;
   }>,
 ): { rest: ShellWord[]; ctx: CommandContext } {
   const tail = options.args.slice(options.startIndex);
   const firstNonAssignment = tail.findIndex((word) => {
-    return !isWrapperAssignment(word);
+    return !options.isAssignment({ word, ctx: options.ctx });
   });
   const leadingAssignments =
     firstNonAssignment === -1 ? tail : tail.slice(0, firstNonAssignment);

@@ -68,6 +68,12 @@ const _SIMPLE_WRAPPER_SPECS: Record<string, SimpleWrapperSpec> = {
   },
 };
 
+/** Matches an assignment in front of a command: `A=1`, `A+=1`, or `a[0]=1`. */
+const _BASH_ASSIGNMENT_PATTERN = /^[A-Za-z_]\w*(?:\[.*\])?\+?=/s;
+
+/** Matches the first word of `a[b c]=1`, where the subscript has a space. */
+const _OPEN_SUBSCRIPT_PATTERN = /^[A-Za-z_]\w*\[[^\]]*$/;
+
 type SimpleOptionStep =
   | { status: "continue"; nextIndex: number }
   | { status: "skip" }
@@ -201,28 +207,39 @@ function _scanSimpleWrapperAt(options: Readonly<ScanSimpleWrapperOptions>): {
   });
 }
 
+/**
+ * Counts the words of the assignments in front of a command. The `build` policy
+ * also counts the forms that Bash accepts besides `NAME=VALUE`.
+ */
+function _countAssignmentWords(
+  options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
+): number {
+  const { words, ctx } = options;
+  let isInSubscript = false;
+  const commandIndex = words.findIndex(({ value, isAssignment }) => {
+    if (ctx.policy !== "build") {
+      return !isAssignment;
+    }
+    const isInAssignment = isInSubscript || _OPEN_SUBSCRIPT_PATTERN.test(value);
+    isInSubscript = isInAssignment && !/\]\+?=/.test(value);
+    return !isInAssignment && !_BASH_ASSIGNMENT_PATTERN.test(value);
+  });
+  return commandIndex === -1 ? words.length : commandIndex;
+}
+
 /** Strips leading `NAME=VALUE` assignments, flagging Git env overrides. */
 function _stripLeadingAssignments(
   options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
 ): { words: ShellWord[]; ctx: CommandContext } {
-  const firstNonAssignment = options.words.findIndex((word) => {
-    return !word.isAssignment;
-  });
-  const assignments =
-    firstNonAssignment === -1
-      ? options.words
-      : options.words.slice(0, firstNonAssignment);
+  const commandIndex = _countAssignmentWords(options);
+  const assignments = options.words.slice(0, commandIndex);
   const nextCtx = assignments.reduce<CommandContext>(
     (currentCtx, word) => {
       return applyGitEnvAssignment({ word, ctx: currentCtx });
     },
     { ...options.ctx },
   );
-  return {
-    words:
-      firstNonAssignment === -1 ? [] : options.words.slice(firstNonAssignment),
-    ctx: nextCtx,
-  };
+  return { words: options.words.slice(commandIndex), ctx: nextCtx };
 }
 
 /**

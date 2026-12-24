@@ -102,10 +102,10 @@ export const IMAGE_BUILD_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
  */
 export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
   new Map<string, OperandPath[]>([
-    // The parser drops the keywords `time` and `{` only when they come first,
-    // so `time -p <command>` arrives here as `-p <command>`.
+    // An expansion may be empty or a wrapper, as in `$SUDO git push`.
+    ["$", [[]]],
+    // The parser drops the keywords `time` and `{` only when they come first.
     ["time", [[]]],
-    ["-p", [[]]],
     ["function", [["*"]]],
     ["{", [[]]],
     ["bun", [["x|run"]]],

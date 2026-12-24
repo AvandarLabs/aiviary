@@ -95,7 +95,11 @@ function _stepGitGlobalOption(
   const equalsIndex = word.value.indexOf("=");
   const flagName =
     equalsIndex === -1 ? word.value : word.value.slice(0, equalsIndex);
+  // `-P` is `--no-pager`. Ordinary launches do not know it, because their
+  // results must not change.
+  const isBuildFlag = ctx.policy === "build" && word.value === "-P";
   if (
+    isBuildFlag ||
     _GIT_GLOBAL_BOOL_FLAGS.has(flagName) ||
     flagName.startsWith("--list-cmds")
   ) {

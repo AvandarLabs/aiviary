@@ -167,6 +167,31 @@ function _consumeSimpleSegment(
   return segment.nextIndex;
 }
 
+/**
+ * Finds where the text after a keyword goes on. `for NAME do` needs no separator
+ * before the `do`, so the build policy skips to the command after it. Ordinary
+ * launches do not, because their results must not change.
+ */
+function _findIndexAfterKeyword(
+  options: Readonly<{
+    tokens: readonly ShellToken[];
+    index: number;
+    ctx: CommandContext;
+  }>,
+): number {
+  const { tokens, index, ctx } = options;
+  const [keyword, name, doWord] = tokens
+    .slice(index, index + 3)
+    .map((token) => {
+      return token.kind === "word" ? token.word.raw : undefined;
+    });
+  const isLoopWithoutList =
+    (keyword === "for" || keyword === "select") &&
+    name !== undefined &&
+    doWord === "do";
+  return ctx.policy === "build" && isLoopWithoutList ? index + 3 : index + 1;
+}
+
 /** Processes one token-stream step inside `_parseScript`. */
 function _stepScriptToken(
   options: Readonly<{
@@ -189,7 +214,7 @@ function _stepScriptToken(
       _COMMAND_SKIP_KEYWORDS.has(token.word.value) ||
       stepControlKeyword({ word: token.word.value, state })
     ) {
-      return index + 1;
+      return _findIndexAfterKeyword({ tokens, index, ctx: state.ctx });
     }
   }
   if (token.kind === "operator" && token.value === "(") {

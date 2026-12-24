@@ -3611,6 +3611,13 @@ here-string that a shell reads. An unknown wrapper option in front of a guarded
 command is refused, because the parser cannot tell where the command starts. The
 case of a program's name makes no difference, because macOS runs `ENV` as `env`.
 
+Words in front of a command do not hide it either:
+
+- **Assignments:** Besides `A=1` also `A+=1` and `a[0]=1`, and any name after `env`
+  or `sudo`, as in `env a.b=1 git push`.
+- **An expansion on its own:** It may be empty or a wrapper, so `$SUDO git push` is
+  refused and `$SUDO npm test` is not.
+
 Package runners are followed too: `npx`, `npm exec`, `pnpx`, `pnpm dlx`,
 `pnpm exec`, `yarn dlx`, `yarn exec`, `bunx`, `bun x`, `corepack`, `uvx`,
 `uv run`, `uv tool run`, `pipx run`, and `poetry run`. So are `pnpm <program>` and
@@ -3631,10 +3638,10 @@ harmless:
 - **Wrappers:** The parser follows up to 16 in a row, such as `env` and `sudo`.
 - **Started commands:** A command may start at most 50 others, directly or through
   each other. Checking an endless chain of runners could use up the memory.
-- **Text it cannot read:** Scripts nested too deeply or with broken syntax, and an
-  `env -S` text with escapes. M4 already blocks these when they stand alone. The
-  policy also blocks them behind a runner, as in `pnpm exec sh -c '...'`, and in
-  text that a shell reads from its input.
+- **Text it cannot read:** Scripts that are nested too deeply or have an unclosed
+  quote or bracket, and an `env -S` text with escapes. M4 already blocks these when
+  they stand alone. The policy also blocks them behind a runner, as in
+  `pnpm exec sh -c '...'`, and in text that a shell reads from its input.
 
 Without the `build` policy the parser returns the same actions as before.
 
@@ -3650,8 +3657,11 @@ scripts can still move Git or publish:
 - **Hidden command names:** `$TOOL push`, `$(which git) push`, `echo ... | sh`,
   `trap '...' EXIT`, starters that are not listed, such as `ssh`, `npx -c '...'`,
   or `bun exec '...'`, a script from a variable behind a runner, as in
-  `npx sh -c "$SCRIPT"`, and a tool that a runner loads from a URL or under another
-  package name.
+  `npx sh -c "$SCRIPT"`, a script that a shell reads from `/dev/stdin`, and a tool
+  that a runner loads from a URL or under another package name.
+- **Unusual spellings:** `{git,push}`, which Bash expands to a command, a command
+  substitution that starts like arithmetic, as in `(echo $((git push) ))`, and an
+  array with a shell keyword, as in `A=(case in a) git push`.
 - **Hidden options:** Options that come from a variable or that `xargs` reads from
   its input, such as `--output` for an allowed Git command.
 - **Pushes outside the command line:** A bake or Compose file that pushes on its

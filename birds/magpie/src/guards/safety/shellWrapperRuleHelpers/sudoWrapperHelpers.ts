@@ -256,6 +256,21 @@ type SudoPrefixResult =
   | { ok: true; state: SudoPrefixState }
   | { ok: false; ctx: CommandContext; extra: ShellAction[] };
 
+/**
+ * Checks whether `sudo` reads a word as an assignment. It accepts any name, as
+ * in `a.b=1`, but takes a word that starts with `/` for the command. Only the
+ * `build` policy looks beyond plain names.
+ */
+function _isSudoAssignment(
+  options: Readonly<{ word: ShellWord; ctx: CommandContext }>,
+): boolean {
+  const { word, ctx } = options;
+  return (
+    isWrapperAssignment(word) ||
+    (ctx.policy === "build" && /^(?![-/]).*=/s.test(word.value))
+  );
+}
+
 /** Recursively scans leading `sudo` options and assignments. */
 function _scanSudoPrefixAt(
   options: Readonly<{
@@ -276,7 +291,7 @@ function _scanSudoPrefixAt(
       },
     };
   }
-  if (isWrapperAssignment(word)) {
+  if (_isSudoAssignment({ word, ctx: state.ctx })) {
     return _scanSudoPrefixAt({
       args,
       state: {
@@ -348,7 +363,12 @@ export function unwrapSudo(
   const skipped =
     isEditMode && sawDoubleDash
       ? { rest: args.slice(index), ctx: nextCtx }
-      : skipTrailingAssignments({ args, startIndex: index, ctx: nextCtx });
+      : skipTrailingAssignments({
+          args,
+          startIndex: index,
+          ctx: nextCtx,
+          isAssignment: _isSudoAssignment,
+        });
   return isEditMode
     ? {
         rest: [],
