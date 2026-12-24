@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import type { Check } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import type { Draft } from "../../planning/records/records.types.ts";
 import type {
@@ -12,6 +11,9 @@ import type {
   PlanTaskChecksOptions,
   TaskCheckPlan,
 } from "./schedule.types.ts";
+
+/** Label of the step whose rows a build saves as `postTaskRows`. */
+export const POST_TASK_RUN_LABEL = "post-task run";
 
 /** Collects the IDs of checks that exited 0. */
 function _findPassedIds(rows: readonly CheckRow[]): Set<string> {
@@ -121,12 +123,13 @@ function _dropRepeatedCommands(checks: readonly Check[]): Check[] {
  * It reads the steps to see the reruns after accepted hand edits too. A later
  * step without a row for every declared check is not a full run. The post-task
  * run counts even when M5 cut it short, and no step before it does: an older
- * run would hide a check that passes now.
+ * run would hide a check that passes now. Its label finds that step, because a
+ * later fix or reproduction can have the same rows.
  */
 function _findLatestFullRows(build: Readonly<BuildRecord>): CheckRow[] {
   const { checks, steps, postTaskRows = [] } = build;
   const postTaskIndex = steps.findLastIndex((step) => {
-    return isDeepStrictEqual(step.rows, postTaskRows);
+    return step.label === POST_TASK_RUN_LABEL;
   });
   const laterSteps = postTaskIndex === -1 ? [] : steps.slice(postTaskIndex + 1);
   const latestFullStep = laterSteps.findLast((step) => {

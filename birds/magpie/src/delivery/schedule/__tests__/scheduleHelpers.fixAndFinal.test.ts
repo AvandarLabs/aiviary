@@ -23,11 +23,11 @@ function _createFixCheck(id: string): { id: string; command: string } {
   return { id: `fix-${id}`, command: `node --test test/${id}.test.ts` };
 }
 
-/** Adds a second unlinked check that fails at the start, after `slow`. */
-const _CHECKS_WITH_SLOW2 = [
-  ...DELIVERY_CHECKS,
-  { id: "slow2", command: "node --test test/slow2.test.ts" },
-];
+/** A second unlinked check that fails at the start. */
+const _SLOW2_CHECK = {
+  id: "slow2",
+  command: "node --test test/slow2.test.ts",
+};
 
 /** A run that M5 cut short: `slow` hung, so `slow2` has no row. */
 const _CUT_SHORT_ROWS: CheckRow[] = [
@@ -52,7 +52,7 @@ function _createBuildWithLastSteps(
   }>,
 ): BuildRecord {
   const build = createBuildBeforeReview({
-    checks: _CHECKS_WITH_SLOW2,
+    checks: [...DELIVERY_CHECKS, _SLOW2_CHECK],
     startRows: _FAILED_ROWS,
     ...options.overrides,
   });
@@ -201,15 +201,15 @@ describe("planChecksForFix", () => {
       ],
     },
     {
-      olderRun: "the starting run, when no step has the post-task rows",
+      olderRun: "the starting run, when the post-task step is missing",
       postTaskRows: _CUT_SHORT_ROWS,
       lastSteps: [],
     },
     {
-      olderRun: "a rerun between the last task and the post-task run",
+      olderRun: "a rerun before the latest post-task run",
       postTaskRows: _CUT_SHORT_ROWS,
       lastSteps: [
-        { rows: _CUT_SHORT_ROWS },
+        { label: "post-task run", rows: _FAILED_ROWS },
         { rows: _FAILED_ROWS },
         { rows: _CUT_SHORT_ROWS },
         { label: "post-task run", rows: _CUT_SHORT_ROWS },
@@ -230,6 +230,80 @@ describe("planChecksForFix", () => {
       datesCheck,
       typesCheck,
       lintCheck,
+    ]);
+  });
+
+  it("reads a rerun although a later rejected fix has the post-task rows", () => {
+    const rejectedFinding = createFinding({
+      id: "R1F1",
+      checkId: "slow",
+      command: slowCheck?.command,
+      status: "open",
+    });
+    const finding = createFinding({ id: "R1F2" });
+    const passedRows = createRows({ dates: 0, types: 0, lint: 0 });
+    const postTaskRows = [
+      ...createRows({ slow: 1 }),
+      ...passedRows,
+      ...createRows({ slow2: 1 }),
+    ];
+    const build = _createBuildWithLastSteps({
+      overrides: {
+        checks: [
+          ...DELIVERY_CHECKS.slice(3),
+          ...DELIVERY_CHECKS.slice(0, 3),
+          _SLOW2_CHECK,
+        ],
+        postTaskRows,
+        rounds: [createRound({ findings: [rejectedFinding, finding] })],
+      },
+      lastSteps: [
+        { label: "post-task run", rows: postTaskRows },
+        {
+          rows: [
+            ...createRows({ slow: 1 }),
+            ...passedRows,
+            ...createRows({ slow2: 0 }),
+          ],
+        },
+        {
+          label: "fix R1F1",
+          kind: "model",
+          outcome: "failed",
+          rows: postTaskRows,
+        },
+      ],
+    });
+    expect(planChecksForFix({ finding, build }).checks).toEqual([
+      _createFixCheck("R1F2"),
+      datesCheck,
+      typesCheck,
+      lintCheck,
+      _SLOW2_CHECK,
+    ]);
+  });
+
+  it("reads a rerun although a later reproduction has the post-task rows", () => {
+    const finding = createFinding({ id: "R1F2" });
+    const hungRows: CheckRow[] = [{ id: "slow", failureKind: "timeout" }];
+    const build = createBuildBeforeReview({
+      checks: [...DELIVERY_CHECKS.slice(3), _SLOW2_CHECK],
+      startRows: createRows({ slow: 1, slow2: 1 }),
+      postTaskRows: hungRows,
+      rounds: [createRound({ findings: [finding] })],
+      steps: [
+        createStep({ stepNumber: 1, label: "post-task run", rows: hungRows }),
+        createStep({
+          stepNumber: 2,
+          label: "accepted changes",
+          rows: createRows({ slow: 1, slow2: 0 }),
+        }),
+        createStep({ stepNumber: 3, label: "reproduce R1F1", rows: hungRows }),
+      ],
+    });
+    expect(planChecksForFix({ finding, build }).checks).toEqual([
+      _createFixCheck("R1F2"),
+      _SLOW2_CHECK,
     ]);
   });
 
