@@ -160,7 +160,9 @@ async function _discardQueuedTerminalInput(
     input.on("data", onData);
     input.resume();
     await _waitForQuietTerminalInput({
-      getInputVersion: () => inputVersion,
+      getInputVersion: () => {
+        return inputVersion;
+      },
       signal,
     });
   } finally {

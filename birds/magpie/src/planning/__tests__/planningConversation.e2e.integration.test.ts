@@ -184,7 +184,7 @@ describe("planningConversation openConversation end-to-end integration", () => {
           });
         },
       }),
-    ).rejects.toThrow(/blocked|preflight|runtime/i);
+    ).rejects.toThrow("Ollama returned HTTP 500 during GET /api/tags");
     expect(Date.now() - startedAt).toBeLessThan(10_000);
     expect(childBlockChatCalls).toBe(0);
   }, 60_000);
