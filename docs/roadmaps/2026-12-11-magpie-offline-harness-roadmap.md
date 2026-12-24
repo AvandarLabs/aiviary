@@ -14,7 +14,7 @@
 | M3  | Single-model runtime                          | -             | M2         | M4                  | Complete |
 | M4  | Guards and budgets                            | -             | M2         | M3                  | Complete |
 | M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Complete |
-| M6  | Planning workflow                             | -             | M5         | -                   | Pending  |
+| M6  | Planning workflow                             | -             | M5         | -                   | Complete |
 | M7  | Delivery workflow                             | -             | M6         | -                   | Pending  |
 | M8  | Serial read-only scouts                       | -             | M3, M6     | -                   | Pending  |
 | M9  | Evidence-gated multi-model runtime            | -             | M3, M8     | -                   | Pending  |
@@ -130,7 +130,7 @@ M9 -> M10
   - Specs state acceptance criteria and exclusions, and plans link every criterion to one or more tasks and verification methods.
   - The user approves the plan before any build work starts.
   - The chosen depth corresponds to a clear, documented workflow boundary.
-- **Readiness & verification:** M5 can provide baseline check results and evidence records; the interaction can be exercised in an interactive terminal.
+- **Readiness & verification:** M5 can provide baseline check results and evidence records; the interaction can be exercised in an interactive terminal. See [M6 integration verification](../magpie-runtime.md#m6-integration-verification-at-7a0d216) for fresh checks and retained earlier evidence.
 - **Deferred to milestone spec:** Session transitions, structured artifact schemas, depth options, and non-interactive behavior.
 
 ## M7: Delivery Workflow

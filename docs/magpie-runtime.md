@@ -3205,3 +3205,26 @@ vcc_recall`, SHA-256
     against the live workspace, pinned tree digest, targets, and optional
     baseline, and execute its own fresh project checks rather than relying on
     a stored M6 receipt or historical M5 baseline.
+
+## M6 integration verification at 7a0d216
+
+The integrated milestone was checked at `7a0d216377990c23788cb6be763574fb6b78bc9a`
+with Node 24.19.0 and pnpm 10.30.3 on a MacBook under heavy unrelated load
+(load average up to 79). `pnpm check` passed its format, lint and type-check
+steps, then exited 1 in the Magpie tests: 1,127 of 1,132 passed. Four failures
+were time limits and one was an assertion in the stalled-stream RPC abort test.
+All five affected files passed when rerun alone. The core, crow and
+magpie-legacy suites passed 100, 4 and 17 tests.
+
+`pnpm check` stops at its first failing step, so `pnpm test:scripts` was run
+separately and passed 351 of 353 tests. The two failures are the isolation
+matrix tests in `barePi.runtime.test.ts` and `launchProbe.test.ts`, recorded
+earlier as failing identically before M6 on this machine. The separate offline
+Harbor 0.30.0 suite passed 11 tests with
+`UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z`.
+
+No live canary was repeated at integration. The last one ran at
+`f020f50e4c59b3cfe8a8e94833f76bf1545a313d`, the final code revision. Its
+mechanical and product checks passed, but its worker returned a failing verdict
+because the model's wording of one generated task was ambiguous. Earlier live
+results above remain historical evidence at their stated revisions.
