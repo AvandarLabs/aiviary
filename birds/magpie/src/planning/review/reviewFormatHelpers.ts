@@ -37,7 +37,7 @@ function _formatAssumptionsLines(
   }
   assumptions.forEach((entry) => {
     lines.push(
-      `  - ${entry.questionId} (${entry.source}) -> ${entry.optionId}: ${escapeForDisplay(entry.label)}`,
+      `  - ${entry.questionId} (${entry.source}): ${escapeForDisplay(entry.prompt)} -> ${entry.optionId}: ${escapeForDisplay(entry.label)}`,
     );
     lines.push(`    Reason: ${escapeForDisplay(entry.reason)}`);
     lines.push(
@@ -66,7 +66,7 @@ function _formatAnswersLines(
   }
   options.answers.forEach((answer) => {
     lines.push(
-      `  - ${answer.questionId} (${answer.kind}, ${answer.source}): ${answer.optionId} - ${escapeForDisplay(answer.label)}`,
+      `  - ${answer.questionId} (${answer.kind}, ${answer.source}): ${escapeForDisplay(answer.prompt)} -> ${answer.optionId} - ${escapeForDisplay(answer.label)}`,
     );
     lines.push(`    Consequences: ${escapeForDisplay(answer.consequences)}`);
   });

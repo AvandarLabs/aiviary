@@ -2994,7 +2994,8 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   `--approve <64-hex>` require no running Ollama server or child RPC launch.
 - **Unified read-back review and stdout/stderr contract (`birds/magpie/src/planning/review/`):**
   `buildReview()` derives terminal and stdout JSON reviews from read-back
-  disk state, displaying assumptions first, followed by findings and generated
+  disk state, displaying saved question prompts alongside assumptions and answers,
+  with assumptions first, followed by findings and generated
   citations, answers, historical baseline results or
   `"No baseline supplied. Checks unverified."`, criteria, exclusions, tasks,
   file targets, exact declared checks, derived criterion coverage, scope
