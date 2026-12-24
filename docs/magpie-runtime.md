@@ -2954,7 +2954,11 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   and `--non-interactive` is unset. Core `askIfMissing()` asks for an omitted
   goal and `selectOption()` prompts for omitted depth (`full` first),
   questions, and the single approval gate. Queued terminal input is discarded
-  before each menu so keystrokes entered during drafting cannot decide it. Off-terminal (or with
+  before each menu so keystrokes entered during drafting cannot decide it.
+  The drain uses Node's stream through a quiet input poll, including on TTYs
+  whose inherited descriptor is blocking because their device cannot be
+  reopened. It keeps cancellation responsive and restores raw mode before
+  entering the menu. Off-terminal (or with
   `--non-interactive`), omitted depth defaults to `full`, an omitted goal fails
   with a `--goal` example without waiting on stdin, and unanswered questions or
   pending drafts return cleanly without blocking. A non-interactive bare
@@ -3037,7 +3041,7 @@ tests, and an end-to-end supervised D27 live canary against local Ollama
   client `0.40.25`), offline `uv` Python `3.14.10`, Harbor `0.30.0`, FastAPI
   `0.168.3` (`UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z`).
 - **Real-PTY harness and terminal parity (`drivePlanningPty.py`,
-  `cliPlanningPty.integration.test.ts`, 7 tests):** `cliFixtureProcessHelpers.ts`
+  `cliPlanningPty.integration.test.ts`):** `cliFixtureProcessHelpers.ts`
   and `cliFixture.types.ts` add an optional test-side `pty` script on
   `RunCliOptions` (keeping production free of test switches) driven by
   `python3 -B birds/magpie/src/planning/__tests__/drivePlanningPty.py` via
@@ -3045,6 +3049,9 @@ tests, and an end-to-end supervised D27 live canary against local Ollama
   slave bound to stdin/stderr and stdout piped separately, bounded reads,
   termios flag comparison before and after exit, and POSIX process-group
   reaping on timeout. The suite proves:
+  - Approval menus remain responsive when the inherited TTY cannot be
+    reopened (slave permissions `000`, non-root only), with pending state,
+    no decision, and restored terminal flags.
   - Omitted goal prompt, `full` depth selection, dismissal of recommended `B`
     retaining ID `B` through dismissal and resume, explicit selection of
     `"Approve this spec and plan"`, `timedOut: false`, single parseable stdout

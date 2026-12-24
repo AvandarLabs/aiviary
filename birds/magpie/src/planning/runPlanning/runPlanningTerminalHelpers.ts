@@ -1,4 +1,4 @@
-import { readSync } from "node:fs";
+import { setImmediate as waitForImmediate } from "node:timers/promises";
 import { Output, askIfMissing, selectOption } from "@avandar/aiviary-core";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
@@ -125,29 +125,48 @@ async function _racePromptWithSignal<TResult>(
   });
 }
 
-/** Discards terminal input queued before a menu is displayed. */
-function _discardQueuedTerminalInput(): void {
+/** Waits for a complete input poll without new bytes or an interruption. */
+async function _waitForQuietTerminalInput(
+  options: Readonly<{
+    getInputVersion: () => number;
+    signal: AbortSignal | undefined;
+  }>,
+): Promise<void> {
+  const inputVersion = options.getInputVersion();
+  // The first turn may finish the current poll; the second follows a new one.
+  await waitForImmediate();
+  await waitForImmediate();
+  assertNotAborted(options.signal);
+  if (inputVersion !== options.getInputVersion()) {
+    await _waitForQuietTerminalInput(options);
+  }
+}
+
+/** Discards queued terminal bytes through the stream without blocking. */
+async function _discardQueuedTerminalInput(
+  signal: AbortSignal | undefined,
+): Promise<void> {
   const input = process.stdin;
   if (input.isTTY !== true) {
     return;
   }
-  input.setRawMode(true);
+  const originalRawMode = input.isRaw;
+  let inputVersion = 0;
+  const onData = (): void => {
+    inputVersion += 1;
+  };
   try {
-    while (input.read() !== null) {
-      /* Discard Node-buffered input. */
-    }
-    const buffer = Buffer.alloc(4096);
-    try {
-      while (readSync(input.fd, buffer, 0, buffer.length, null) > 0) {
-        // Discard bytes already waiting in the terminal.
-      }
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code !== "EAGAIN") {
-        throw error;
-      }
-    }
+    input.setRawMode(true);
+    input.on("data", onData);
+    input.resume();
+    await _waitForQuietTerminalInput({
+      getInputVersion: () => inputVersion,
+      signal,
+    });
   } finally {
-    input.setRawMode(false);
+    input.off("data", onData);
+    input.pause();
+    input.setRawMode(originalRawMode);
   }
 }
 
@@ -160,7 +179,7 @@ export async function selectOptionWithAbort(
   }>,
 ): Promise<number | undefined> {
   assertNotAborted(options.signal);
-  _discardQueuedTerminalInput();
+  await _discardQueuedTerminalInput(options.signal);
   assertNotAborted(options.signal);
   return _racePromptWithSignal({
     promptPromise: selectOption({

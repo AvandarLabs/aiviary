@@ -152,6 +152,7 @@ def _parse_pty_config(raw: dict[str, Any]) -> PtyConfig:
         rows=int(raw.get("rows", 30)),
         cols=int(raw.get("cols", 120)),
         steps=list(raw.get("steps", [])),
+        slave_mode=int(raw["slaveMode"]) if "slaveMode" in raw else None,
     )
 
 
@@ -167,6 +168,8 @@ def _spawn_pty_child(
             struct.pack("HHHH", config.rows, config.cols, 0, 0),
         )
         termios_before = termios_to_dict(termios.tcgetattr(master_fd))
+        if config.slave_mode is not None:
+            os.chmod(os.ttyname(slave_fd), config.slave_mode)
         proc = subprocess.Popen(
             config.argv,
             cwd=config.cwd,

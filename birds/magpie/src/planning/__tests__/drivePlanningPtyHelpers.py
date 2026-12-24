@@ -46,6 +46,7 @@ class PtyConfig:
     rows: int
     cols: int
     steps: list[dict[str, Any]]
+    slave_mode: int | None
 
 
 @dataclass

@@ -77,6 +77,33 @@ describe("magpie --magpie-plan real PTY integration", () => {
     await assertStillPendingNoDecision({ fixture, runId: payload.runId });
   }, 60_000);
 
+  it.skipIf(process.getuid?.() === 0)(
+    "renders the approval menu on an inherited TTY that cannot be reopened",
+    async () => {
+      const fixture = await createTrackedFixture({ tracked: ptyFixtures });
+      await seedDatesProject(fixture.project);
+      const result = await fixture.runCli({
+        args: ["--magpie-plan", "--depth", "standard", "--goal", DEFAULT_GOAL],
+        timeoutMs: 45_000,
+        pty: {
+          slaveMode: 0,
+          steps: [{ waitFor: "Leave pending", send: "\r" }],
+        },
+        handlers: createStandardChatHandlers({
+          callId: "blocking_input",
+          useDatesCheck: false,
+        }),
+      });
+      expect(result.stderr).toContain("Leave pending");
+      assertCleanPtyTelemetry(result);
+      expect(result.code, result.stderr).toBe(0);
+      const payload = parseSingleStdoutPayload(result.stdout);
+      expect(payload.state).toBe("pending");
+      await assertStillPendingNoDecision({ fixture, runId: payload.runId });
+    },
+    60_000,
+  );
+
   it("keeps long question menus within 60 columns and saves the highlighted choice", async () => {
     const fixture = await createTrackedFixture({ tracked: ptyFixtures });
     await seedDatesProject(fixture.project);

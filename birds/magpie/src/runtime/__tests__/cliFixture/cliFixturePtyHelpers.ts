@@ -66,6 +66,7 @@ function _buildPtyDriverPayload(
     timeoutMs: options.timeoutMs,
     rows: options.pty.rows ?? 30,
     cols: options.pty.cols ?? 120,
+    slaveMode: options.pty.slaveMode,
     steps: options.pty.steps,
   });
 }
