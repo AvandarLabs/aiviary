@@ -3050,6 +3050,11 @@ tests, and an end-to-end supervised D27 live canary against local Ollama
   slave bound to stdin/stderr and stdout piped separately, bounded reads,
   termios flag comparison before and after exit, and POSIX process-group
   reaping on timeout. The suite proves:
+  - Keys typed during drafting cannot decide the approval menu. A ready
+    marker outside the project holds the draft response while the driver
+    deliberately delays and sends queued keys; a separate driver step
+    releases the reply within a bounded deadline. A fresh Enter at the menu
+    then leaves the run pending without a decision and restores termios.
   - Approval menus remain responsive when the inherited TTY cannot be
     reopened (slave permissions `000`, non-root only), with pending state,
     no decision, and restored terminal flags.

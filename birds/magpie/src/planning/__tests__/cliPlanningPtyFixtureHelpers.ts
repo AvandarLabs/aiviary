@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as waitForDelay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { expect } from "vitest";
 import {
@@ -10,6 +11,7 @@ import {
   createToolCallStep,
   makeReadToolCallFromOptions,
 } from "../../guards/__tests__/cliGuardsHelpers.ts";
+import type { ScriptedChatStep } from "../../guards/__tests__/cliGuardsHelpers.ts";
 import type {
   CliFixture,
   CliServerHandlers,
@@ -17,6 +19,12 @@ import type {
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 
 const _execFileAsync = promisify(execFile);
+
+type DraftResponseBarrier = {
+  readyPath: string;
+  releasePath: string;
+};
+
 export const ptyFixtures: CliFixture[] = [];
 export const DATES_CHECK_JSON = '[{"id":"dates","command":"pnpm test dates"}]';
 export const DEFAULT_GOAL = "Reject impossible dates";
@@ -219,9 +227,57 @@ export function buildDraftJson(useDatesCheck: boolean): string {
   });
 }
 
-/** Creates standard-depth read, explore, and draft chat handlers. */
+/** Waits for the driver's release marker within the held reply's deadline. */
+async function _waitForDraftRelease(
+  options: Readonly<{ releasePath: string; deadline: number }>,
+): Promise<void> {
+  try {
+    await access(options.releasePath);
+    return;
+  } catch (error: unknown) {
+    if (
+      !(error instanceof Error) ||
+      !("code" in error) ||
+      error.code !== "ENOENT"
+    ) {
+      throw error;
+    }
+  }
+  if (Date.now() >= options.deadline) {
+    throw new Error(
+      "Timed out waiting for the PTY driver to release the draft.",
+    );
+  }
+  await waitForDelay(10);
+  await _waitForDraftRelease(options);
+}
+
+/** Optionally holds the actual draft response until queued keys are sent. */
+function _createDraftReplyStep(
+  options: Readonly<{
+    useDatesCheck: boolean;
+    draftBarrier?: Readonly<DraftResponseBarrier>;
+  }>,
+): ScriptedChatStep {
+  return async (request) => {
+    if (options.draftBarrier !== undefined) {
+      await writeFile(options.draftBarrier.readyPath, "ready\n");
+      await _waitForDraftRelease({
+        releasePath: options.draftBarrier.releasePath,
+        deadline: Date.now() + 30_000,
+      });
+    }
+    return createTextReplyStep(buildDraftJson(options.useDatesCheck))(request);
+  };
+}
+
+/** Creates standard-depth replies with an optional external draft barrier. */
 export function createStandardChatHandlers(
-  options: Readonly<{ callId: string; useDatesCheck: boolean }>,
+  options: Readonly<{
+    callId: string;
+    useDatesCheck: boolean;
+    draftBarrier?: Readonly<DraftResponseBarrier>;
+  }>,
 ): CliServerHandlers {
   return {
     chat: createScriptedChatHandler([
@@ -232,7 +288,7 @@ export function createStandardChatHandlers(
         }),
       ),
       createTextReplyStep(buildStandardExplorationJson()),
-      createTextReplyStep(buildDraftJson(options.useDatesCheck)),
+      _createDraftReplyStep(options),
     ]),
   };
 }

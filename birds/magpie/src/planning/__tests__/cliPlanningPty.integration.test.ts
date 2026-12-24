@@ -56,18 +56,26 @@ describe("magpie --magpie-plan real PTY integration", () => {
   it("discards keys typed during drafting before the approval menu", async () => {
     const fixture = await createTrackedFixture({ tracked: ptyFixtures });
     await seedDatesProject(fixture.project);
+    const readyPath = join(fixture.root, "draft-response-ready");
+    const releasePath = join(fixture.root, "draft-response-release");
     const result = await fixture.runCli({
       args: ["--magpie-plan", "--depth", "standard", "--goal", DEFAULT_GOAL],
       timeoutMs: 45_000,
       pty: {
         steps: [
-          { waitFor: "Drafting spec and implementation plan", send: "j\r" },
+          {
+            waitForFile: readyPath,
+            delayMs: 1_000,
+            send: "j\r",
+          },
+          { writeFile: { path: releasePath, content: "release\n" } },
           { waitFor: "Leave pending", delayMs: 500, send: "\r" },
         ],
       },
       handlers: createStandardChatHandlers({
         callId: "queued_input",
         useDatesCheck: false,
+        draftBarrier: { readyPath, releasePath },
       }),
     });
     assertCleanPtyTelemetry(result);
