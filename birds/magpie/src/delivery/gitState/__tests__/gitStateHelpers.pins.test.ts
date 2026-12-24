@@ -11,7 +11,10 @@ import {
 import type { WorkspaceScope } from "../../../guards/safety/safety.types.ts";
 import { createPlanHarness } from "../../../planning/store/__tests__/storeTestHelpers.ts";
 import { createPlanningScope } from "../../../planning/workspace/workspaceHelpers.ts";
+import { createWorkspaceBuild } from "../../__tests__/deliveryTestHelpers.ts";
+import type { GitPins } from "../../records/delivery.types.ts";
 import { GIT_PINS_SCHEMA } from "../../records/deliverySchemas.ts";
+import { createBuild, readBuild } from "../../store/storeHelpers.ts";
 import { readGitPins } from "../gitStateHelpers.ts";
 import { writeFakeGit } from "./fakeGitTestHelpers.ts";
 
@@ -34,6 +37,28 @@ async function _createGitProject(): Promise<GitProject> {
     return runCheckpointGit({ repositoryDirectory: cwd, args });
   };
   return { root, cwd, scope, git };
+}
+
+/** Captures a folder inside a repository as the workspace of a build. */
+function _createSubfolderScope(
+  options: Readonly<{ root: string; directory: string }>,
+): Promise<WorkspaceScope> {
+  return createPlanningScope({
+    cwd: options.directory,
+    home: join(options.root, "magpie-home"),
+    create: false,
+  });
+}
+
+/** Saves a new build with `pins` and returns the pins of the saved build. */
+async function _saveAndReadPins(
+  options: Readonly<{ scope: WorkspaceScope; pins: GitPins | undefined }>,
+): Promise<GitPins | undefined> {
+  const { scope, pins } = options;
+  const build = createWorkspaceBuild({ scope, overrides: { startGit: pins } });
+  await createBuild({ scope, build });
+  const { record } = await readBuild({ scope, buildId: build.buildId });
+  return record.startGit;
 }
 
 describe("readGitPins", () => {
@@ -193,10 +218,9 @@ describe("readGitPins", () => {
     await writeFile(join(cwd, "notes.md"), "notes\n");
     await git("add", ".");
     await git("commit", "-m", "app");
-    const scope = await createPlanningScope({
-      cwd: packageDirectory,
-      home: join(root, "magpie-home"),
-      create: false,
+    const scope = await _createSubfolderScope({
+      root,
+      directory: packageDirectory,
     });
     await writeFile(join(packageDirectory, "a.ts"), "b\n");
     await writeFile(join(cwd, "notes.md"), "more\n");
@@ -210,6 +234,43 @@ describe("readGitPins", () => {
     const after = await readGitPins({ scope });
     expect(after?.indexSha256).not.toBe(before?.indexSha256);
   });
+
+  it("saves a build beside a file with a backslash in its name", async () => {
+    const { root, cwd } = await _createGitProject();
+    await writeFile(join(cwd, "odd\\name"), "new\n");
+    const scope = await _createSubfolderScope({
+      root,
+      directory: join(cwd, "src"),
+    });
+
+    const pins = await readGitPins({ scope });
+
+    expect(pins?.dirtyPaths).toEqual(["../odd\\name"]);
+    expect(await _saveAndReadPins({ scope, pins })).toEqual(pins);
+  });
+
+  it.each([
+    ["the workspace", "app", ["."]],
+    ["a folder above it", "app/inner", [".."]],
+  ])(
+    "saves a build after %s replaced a tracked file",
+    async (_name, workspacePath, replacedPaths) => {
+      const { root, cwd, git } = await _createGitProject();
+      await writeFile(join(cwd, "app"), "a file\n");
+      await git("add", "app");
+      await git("commit", "-m", "app");
+      await rm(join(cwd, "app"));
+      const directory = join(cwd, workspacePath);
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "new.ts"), "new\n");
+      const scope = await _createSubfolderScope({ root, directory });
+
+      const pins = await readGitPins({ scope });
+
+      expect(pins?.dirtyPaths).toEqual([...replacedPaths, "new.ts"]);
+      expect(await _saveAndReadPins({ scope, pins })).toEqual(pins);
+    },
+  );
 
   it("keeps ambient Git settings away from every command", async () => {
     const { root, scope } = await _createGitProject();

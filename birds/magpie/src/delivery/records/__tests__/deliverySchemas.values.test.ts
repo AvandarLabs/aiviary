@@ -89,19 +89,31 @@ describe("BUILD_RECORD_SCHEMA values", () => {
     };
     const unsafePaths = [
       "",
-      "..",
+      "./",
       "../",
       "/etc/hosts",
       "./a.ts",
       ".././a.ts",
       "..//a.ts",
       "src/../a.ts",
+      "src/..",
       "../src/../a.ts",
       "src/",
       "a\0.ts",
       "\ud800.ts",
     ];
-    const allowedPaths = ["a.ts", "../a.ts", "../../src/a.ts", "..a/b.ts"];
+    const allowedPaths = [
+      "a.ts",
+      "../a.ts",
+      "../../src/a.ts",
+      "..a/b.ts",
+      "src\\a.ts",
+      "../odd\\name",
+      "..\\a.ts",
+      ".",
+      "..",
+      "../..",
+    ];
     expect(unsafePaths.filter(isRejected)).toEqual(unsafePaths);
     expect(allowedPaths.filter(isRejected)).toEqual([]);
   });

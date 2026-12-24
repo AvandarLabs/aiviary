@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { z } from "zod";
 import { MAX_CHECKPOINT_FILES } from "../../guards/checkpoint/checkpoint.types.ts";
 import {
@@ -129,11 +130,17 @@ export const TREE_CHANGE_SCHEMA = z.strictObject({
  * An uncommitted file, relative to the workspace.
  *
  * The workspace can be a subfolder of its repository, so a file outside it
- * starts with `../`.
+ * starts with `../`. M4 never scans such a file, so its name may hold a
+ * backslash. `.` and `..` are tracked files that a folder has replaced.
  */
 const _DIRTY_PATH_SCHEMA = z.string().refine((path) => {
-  return RELATIVE_PATH_SCHEMA.safeParse(path.replace(/^(?:\.\.\/)+/, ""))
-    .success;
+  return (
+    isWellFormedUtf16(path) &&
+    !path.includes("\0") &&
+    !path.startsWith("/") &&
+    !path.endsWith("/") &&
+    posix.normalize(path) === path
+  );
 });
 
 /** Strict Zod schema for the Git state that a build must not move. */

@@ -131,6 +131,7 @@ function _getPathFromStatusEntry(entry: string): string {
  *
  * Both names of a renamed file are listed. A file outside the workspace is
  * listed too, starting with `../`, so that no uncommitted work goes unreported.
+ * The workspace itself is `.`, if it replaced a tracked file.
  */
 async function _listDirtyPaths(
   options: Readonly<GitReadOptions>,
@@ -152,7 +153,7 @@ async function _listDirtyPaths(
     })
     .map((entry) => {
       const absolutePath = join(topLevel, _getPathFromStatusEntry(entry));
-      return relative(scope.cwd, absolutePath);
+      return relative(scope.cwd, absolutePath) || ".";
     });
   return Array.from(new Set(paths)).sort(compareCodeUnits);
 }

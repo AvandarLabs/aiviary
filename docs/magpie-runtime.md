@@ -3430,9 +3430,9 @@ rounds out of order, a round added before the one before it ended, a finding ID
 that is duplicated or names another round, two rows for one check, a row with
 both or neither of `exitCode` and `failureKind`, paths that are not canonical
 and relative, checks that M5 would refuse, and a published build without its
-pull request URL. Only `startGit.dirtyPaths` may start with `../`. A reviewer's
-text is limited to 2 KiB per field. Text that the controller writes is not, so a
-long list of manual steps can always be saved.
+pull request URL. Only `startGit.dirtyPaths` may leave the workspace or hold a
+backslash. A reviewer's text is limited to 2 KiB per field. Text that the
+controller writes is not, so a long list of manual steps can always be saved.
 
 ## M7 Saved Builds and Pins
 
@@ -3502,7 +3502,10 @@ ID and process ID.
 - **Uncommitted files:** `dirtyPaths` lists staged, edited, deleted, conflicted,
   and untracked files, and both names of a renamed one. Paths are relative to the
   workspace, like those of the working files. If the workspace is a subfolder of
-  its repository, files outside it are listed too and start with `../`.
+  its repository, files outside it are listed too and start with `../`. Only
+  their names may hold a backslash, because M4's scan refuses one inside the
+  workspace. `.` means that the workspace folder replaced a tracked file, and
+  `..` the same for a folder above it.
 - **Working files:** `captureTreeState()` uses M4's scan and leaves out the same
   protected paths. Given an earlier state, it looks up every path of it again, so
   a file that Git ignores by now is still compared and a deleted one is listed as
