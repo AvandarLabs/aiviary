@@ -2899,11 +2899,17 @@ planning progress or draft is saved.
   truncation footers, and `[N more lines in file...]` paging footers are
   excluded, and retained in-memory data is capped (`MAX_RETAINED_READS = 256`,
   `MAX_RETAINED_READ_BYTES = 4 MiB`, `MAX_SINGLE_READ_BYTES = 64 KiB`,
-  `MAX_SINGLE_READ_LINES = 2000`). `verifyFindings()` validates workspace and
-  `birdHome` intactness around a live `enumerateDetailed()` check, reads each
-  unique cited file fresh through an `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
+  `MAX_SINGLE_READ_LINES = 2000`). `verifyFindings()` first resolves every
+  claim against its latest covering visible read and checks the excerpt,
+  rejecting uncovered claims before citation file I/O. It validates workspace
+  and `birdHome` intactness around a live `enumerateDetailed()` check, reads
+  only surviving cited paths fresh through an `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
   handle with pre/post stat and safe parent-chain verification and fatal UTF-8
-  decoding, normalizes LF and CRLF line endings identically to stock `read`
+  decoding through EOF, and compares only the requested line numbers in bounded
+  chunks. It retains at most the current cited line's visible length plus one
+  optional CR, discarding uncited text and overlong mismatching lines instead
+  of loading whole files or a file-sized line array. It normalizes LF and CRLF
+  line endings identically to stock `read`, including across chunk boundaries
   (preserving unrelated embedded `\r` lines without discarding the whole read,
   while still rejecting un-normalized synthetic trailing `\r` lines via exact
   line equality), and requires every finding's exact 1-based line to match

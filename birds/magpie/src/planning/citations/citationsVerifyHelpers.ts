@@ -2,7 +2,11 @@ import type { Finding } from "../records/records.types.ts";
 import { isSafePlanningRelativePath } from "../records/recordsPathHelpers.ts";
 import { FINDING_SCHEMA } from "../records/recordsSchemaHelpers.ts";
 import { isWellFormedUtf16 } from "../sharedHelpers/jsonObjectHelpers.ts";
-import type { FreshFileResult, VisibleRead } from "./citations.types.ts";
+import type {
+  FreshFileResult,
+  PreparedFindings,
+  VisibleRead,
+} from "./citations.types.ts";
 
 const _NEW_RUN_REMEDY = "Start a new planning run with --magpie-plan.";
 
@@ -64,15 +68,41 @@ function _findLatestCoveringRead(
   return matched;
 }
 
-/** Verifies one validated `Finding` against `reads` and fresh live lines. */
-function _verifyOneFinding(
+/** Requires a covering visible line containing the claimed excerpt. */
+function _prepareOneFinding(
   options: Readonly<{
     finding: Readonly<Finding>;
     validReads: readonly VisibleRead[];
+  }>,
+): { visibleLine: string } | { reason: string } {
+  const { finding, validReads } = options;
+  const coveringRead = _findLatestCoveringRead({
+    reads: validReads,
+    path: finding.path,
+    line: finding.line,
+  });
+  if (coveringRead === undefined) {
+    return {
+      reason: `Citation ${finding.path}:${finding.line} was not visible in any stock read.`,
+    };
+  }
+  const visibleLine = coveringRead.lines[finding.line - coveringRead.startLine];
+  if (visibleLine === undefined || !visibleLine.includes(finding.excerpt)) {
+    return {
+      reason: `Citation ${finding.path}:${finding.line} excerpt was not found on that visible line.`,
+    };
+  }
+  return { visibleLine };
+}
+
+/** Verifies a covered finding against a fresh streamed line comparison. */
+function _verifyOneFinding(
+  options: Readonly<{
+    finding: Readonly<Finding>;
     freshByPath: ReadonlyMap<string, FreshFileResult>;
   }>,
 ): string | undefined {
-  const { finding, validReads, freshByPath } = options;
+  const { finding, freshByPath } = options;
   const fresh = freshByPath.get(finding.path);
   if (fresh === undefined || !fresh.ok) {
     return (
@@ -80,24 +110,12 @@ function _verifyOneFinding(
       `Citation ${finding.path}:${finding.line} could not be read.`
     );
   }
-  const coveringRead = _findLatestCoveringRead({
-    reads: validReads,
-    path: finding.path,
-    line: finding.line,
-  });
-  if (coveringRead === undefined) {
-    return `Citation ${finding.path}:${finding.line} was not visible in any stock read.`;
-  }
-  const visibleLine = coveringRead.lines[finding.line - coveringRead.startLine];
-  const freshLine = fresh.lines[finding.line - 1];
-  if (visibleLine === undefined || freshLine === undefined) {
+  const matches = fresh.lineMatches.get(finding.line);
+  if (matches === undefined) {
     return `Citation ${finding.path}:${finding.line} is beyond end of file.`;
   }
-  if (visibleLine !== freshLine) {
+  if (!matches) {
     return `Citation ${finding.path}:${finding.line} changed since it was read.`;
-  }
-  if (!freshLine.includes(finding.excerpt)) {
-    return `Citation ${finding.path}:${finding.line} excerpt was not found on that line.`;
   }
   return undefined;
 }
@@ -120,28 +138,14 @@ export function parseCandidateFindings(
   });
 }
 
-/** Throws an actionable error if any finding failed or none survived. */
-export function assertAllFindingsVerified(
+/** Throws an actionable error while preserving partial-success diagnostics. */
+function _assertVerificationOutcome(
   options: Readonly<{
-    findings: readonly Finding[];
-    validReads: readonly VisibleRead[];
-    freshByPath: ReadonlyMap<string, FreshFileResult>;
+    failures: readonly string[];
+    survivedCount: number;
   }>,
 ): void {
-  const failures: string[] = [];
-  let survivedCount = 0;
-  options.findings.forEach((finding) => {
-    const failure = _verifyOneFinding({
-      finding,
-      validReads: options.validReads,
-      freshByPath: options.freshByPath,
-    });
-    if (failure === undefined) {
-      survivedCount += 1;
-    } else {
-      failures.push(failure);
-    }
-  });
+  const { failures, survivedCount } = options;
   if (failures.length === 0) {
     return;
   }
@@ -153,4 +157,63 @@ export function assertAllFindingsVerified(
   throw new Error(
     `Planning citation verification failed (${failures[0]}). ${_NEW_RUN_REMEDY}`,
   );
+}
+
+/** Filters ungrounded claims before I/O and groups only needed visible lines. */
+export function prepareFindings(
+  options: Readonly<{
+    findings: readonly Finding[];
+    validReads: readonly VisibleRead[];
+  }>,
+): PreparedFindings {
+  const prepared: PreparedFindings = {
+    findings: [],
+    failures: [],
+    linesByPath: new Map(),
+  };
+  options.findings.forEach((finding) => {
+    const result = _prepareOneFinding({
+      finding,
+      validReads: options.validReads,
+    });
+    if ("reason" in result) {
+      prepared.failures.push(result.reason);
+      return;
+    }
+    prepared.findings.push(finding);
+    const lines =
+      prepared.linesByPath.get(finding.path) ?? new Map<number, string>();
+    lines.set(finding.line, result.visibleLine);
+    prepared.linesByPath.set(finding.path, lines);
+  });
+  if (prepared.findings.length === 0) {
+    _assertVerificationOutcome({
+      failures: prepared.failures,
+      survivedCount: 0,
+    });
+  }
+  return prepared;
+}
+
+/** Throws an actionable error if any finding failed or none survived. */
+export function assertAllFindingsVerified(
+  options: Readonly<{
+    prepared: Readonly<PreparedFindings>;
+    freshByPath: ReadonlyMap<string, FreshFileResult>;
+  }>,
+): void {
+  const failures = [...options.prepared.failures];
+  let survivedCount = 0;
+  options.prepared.findings.forEach((finding) => {
+    const failure = _verifyOneFinding({
+      finding,
+      freshByPath: options.freshByPath,
+    });
+    if (failure === undefined) {
+      survivedCount += 1;
+    } else {
+      failures.push(failure);
+    }
+  });
+  _assertVerificationOutcome({ failures, survivedCount });
 }

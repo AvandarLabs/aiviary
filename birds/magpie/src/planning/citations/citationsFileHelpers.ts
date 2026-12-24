@@ -16,18 +16,19 @@ import type {
 } from "../../guards/safety/safety.types.ts";
 import { isSafePlanningRelativePath } from "../records/recordsPathHelpers.ts";
 import type { FreshFileResult } from "./citations.types.ts";
-import { normalizeLines } from "./citationsParseHelpers.ts";
+import {
+  createCitedLineCollector,
+  type CitedLineCollector,
+} from "./citationsLineHelpers.ts";
 
 const _READ_CHUNK_BYTES = 65_536;
-const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
-  fatal: true,
-  ignoreBOM: true,
-});
 
 type ReadHandleChunksOptions = {
   fileHandle: FileHandle;
   expectedSize: bigint;
-  chunks: Buffer[];
+  chunkBuffer: Buffer;
+  decoder: TextDecoder;
+  collector: CitedLineCollector;
   totalRead: number;
 };
 
@@ -37,6 +38,7 @@ type VerifyReadOpenFileOptions = {
   leafPath: string;
   beforeStats: BigIntStats;
   fileHandle: FileHandle;
+  expectedLines: ReadonlyMap<number, string>;
 };
 
 type OpenAndDecodeCitedLeafOptions = {
@@ -44,6 +46,7 @@ type OpenAndDecodeCitedLeafOptions = {
   segments: readonly string[];
   leafPath: string;
   beforeStats: BigIntStats;
+  expectedLines: ReadonlyMap<number, string>;
 };
 
 type ReadFreshSafeFileOptions = {
@@ -51,12 +54,13 @@ type ReadFreshSafeFileOptions = {
   relativePath: string;
   presentEligiblePaths: ReadonlySet<string>;
   nestedRepoChecker: NestedRepoChecker;
+  expectedLines: ReadonlyMap<number, string>;
 };
 
 /** Options for loading fresh safe lines for every unique cited file path. */
 export type LoadFreshCitedFilesOptions = {
   scope: WorkspaceScope;
-  paths: readonly string[];
+  linesByPath: ReadonlyMap<string, ReadonlyMap<number, string>>;
   presentEligiblePaths: ReadonlySet<string>;
   nestedRepoChecker: NestedRepoChecker;
 };
@@ -79,11 +83,11 @@ function _areRegularStatsMatching(
   );
 }
 
-/** Reads an open regular file handle in bounded chunks up to `expectedSize`. */
+/** Decodes through EOF in bounded chunks, retaining only needed comparisons. */
 async function _readHandleBoundedChunks(
   options: Readonly<ReadHandleChunksOptions>,
-): Promise<Buffer> {
-  const chunkBuffer = Buffer.allocUnsafe(_READ_CHUNK_BYTES);
+): Promise<Map<number, boolean>> {
+  const { chunkBuffer, decoder, collector } = options;
   const { bytesRead } = await options.fileHandle.read(
     chunkBuffer,
     0,
@@ -94,7 +98,8 @@ async function _readHandleBoundedChunks(
     if (BigInt(options.totalRead) !== options.expectedSize) {
       throw new Error("File shrank concurrently during citation verification.");
     }
-    return Buffer.concat(options.chunks, options.totalRead);
+    collector.write(decoder.decode());
+    return collector.finish();
   }
   const nextTotal = options.totalRead + bytesRead;
   if (
@@ -103,23 +108,27 @@ async function _readHandleBoundedChunks(
   ) {
     throw new Error("File exceeded size limit during citation verification.");
   }
-  options.chunks.push(chunkBuffer.subarray(0, bytesRead));
+  collector.write(
+    decoder.decode(chunkBuffer.subarray(0, bytesRead), { stream: true }),
+  );
   return _readHandleBoundedChunks({ ...options, totalRead: nextTotal });
 }
 
 /** Reads and post-verifies an already opened `O_NOFOLLOW` file handle. */
 async function _readAndVerifyOpenFile(
   options: Readonly<VerifyReadOpenFileOptions>,
-): Promise<Buffer> {
+): Promise<Map<number, boolean>> {
   const { scope, segments, leafPath, beforeStats, fileHandle } = options;
   const openedStats = await fileHandle.stat({ bigint: true });
   if (!_areRegularStatsMatching(beforeStats, openedStats)) {
     throw new Error("Target file identity changed on open.");
   }
-  const bytes = await _readHandleBoundedChunks({
+  const lineMatches = await _readHandleBoundedChunks({
     fileHandle,
     expectedSize: openedStats.size,
-    chunks: [],
+    chunkBuffer: Buffer.allocUnsafe(_READ_CHUNK_BYTES),
+    decoder: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }),
+    collector: createCitedLineCollector(options.expectedLines),
     totalRead: 0,
   });
   await assertSafeParentChain({
@@ -137,7 +146,7 @@ async function _readAndVerifyOpenFile(
   ) {
     throw new Error("Target file changed concurrently during citation read.");
   }
-  return bytes;
+  return lineMatches;
 }
 
 /** Walks parent dirs safely, rejecting links, protected dirs, nested repos. */
@@ -196,28 +205,26 @@ async function _inspectSafeCitedLeaf(
   return isEligibleLeaf ? beforeStats : undefined;
 }
 
-/** Opens and decodes a verified leaf file into normalized UTF-8 lines. */
+/** Opens and compares requested lines while strictly decoding the whole file. */
 async function _openAndDecodeCitedLeaf(
   options: Readonly<OpenAndDecodeCitedLeafOptions>,
-): Promise<string[]> {
+): Promise<Map<number, boolean>> {
   const openFlags =
     fsConstants.O_RDONLY |
     fsConstants.O_NOFOLLOW |
     (fsConstants.O_NONBLOCK ?? 0);
   const fileHandle = await open(options.leafPath, openFlags);
   try {
-    const rawBytes = await _readAndVerifyOpenFile({
+    return await _readAndVerifyOpenFile({
       ...options,
       fileHandle,
     });
-    const decoded = _STRICT_UTF8_DECODER.decode(rawBytes);
-    return normalizeLines({ rawText: decoded, dropTrailingEof: true });
   } finally {
     await fileHandle.close();
   }
 }
 
-/** Safely reads one live eligible file into normalized UTF-8 lines. */
+/** Safely compares needed lines in one live eligible UTF-8 file. */
 async function _readFreshSafeFileLines(
   options: Readonly<ReadFreshSafeFileOptions>,
 ): Promise<FreshFileResult> {
@@ -247,13 +254,14 @@ async function _readFreshSafeFileLines(
         reason: `Citation ${relativePath} is not an eligible single-link regular file.`,
       };
     }
-    const lines = await _openAndDecodeCitedLeaf({
+    const lineMatches = await _openAndDecodeCitedLeaf({
       scope,
       segments,
       leafPath,
       beforeStats,
+      expectedLines: options.expectedLines,
     });
-    return { ok: true, lines };
+    return { ok: true, lineMatches };
   } catch {
     return {
       ok: false,
@@ -262,19 +270,24 @@ async function _readFreshSafeFileLines(
   }
 }
 
-/** Loads fresh safe file lines sequentially for every unique cited path. */
+/** Reads only paths with covering reads, comparing only their cited lines. */
 export async function loadFreshCitedFiles(
   options: Readonly<LoadFreshCitedFilesOptions>,
 ): Promise<Map<string, FreshFileResult>> {
   const results = new Map<string, FreshFileResult>();
-  for (const relativePath of options.paths) {
-    const outcome = await _readFreshSafeFileLines({
-      scope: options.scope,
-      relativePath,
-      presentEligiblePaths: options.presentEligiblePaths,
-      nestedRepoChecker: options.nestedRepoChecker,
-    });
-    results.set(relativePath, outcome);
-  }
+  await Array.from(options.linesByPath).reduce(
+    async (previousRead, [relativePath, expectedLines]) => {
+      await previousRead;
+      const outcome = await _readFreshSafeFileLines({
+        scope: options.scope,
+        relativePath,
+        presentEligiblePaths: options.presentEligiblePaths,
+        nestedRepoChecker: options.nestedRepoChecker,
+        expectedLines,
+      });
+      results.set(relativePath, outcome);
+    },
+    Promise.resolve(),
+  );
   return results;
 }

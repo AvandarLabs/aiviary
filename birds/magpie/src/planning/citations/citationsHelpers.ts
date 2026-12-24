@@ -26,6 +26,7 @@ import {
   assertAllFindingsVerified,
   filterValidUniqueReads,
   parseCandidateFindings,
+  prepareFindings,
 } from "./citationsVerifyHelpers.ts";
 
 export type {
@@ -307,7 +308,10 @@ export async function verifyFindings(
   if (scope.git.status === "error") {
     throw new Error(scope.git.reason);
   }
-  const validatedFindings = parseCandidateFindings(findings);
+  const prepared = prepareFindings({
+    findings: parseCandidateFindings(findings),
+    validReads: filterValidUniqueReads(reads),
+  });
   const sourceMode = scope.git.status === "repo" ? "git" : "plain";
   await assertWorkspaceCwdIntact(scope);
   await assertCapturedScopeIntact({ workspace: scope, sourceMode, gitEnv });
@@ -318,24 +322,16 @@ export async function verifyFindings(
       return !enumeration.absentPaths.has(relativePath);
     }),
   );
-  const uniquePaths = Array.from(
-    new Set(
-      validatedFindings.map((finding) => {
-        return finding.path;
-      }),
-    ),
-  );
   const freshByPath = await loadFreshCitedFiles({
     scope,
-    paths: uniquePaths,
+    linesByPath: prepared.linesByPath,
     presentEligiblePaths,
     nestedRepoChecker: createNestedRepoChecker(gitEnv),
   });
   await assertCapturedScopeIntact({ workspace: scope, sourceMode, gitEnv });
   await assertBirdHomeIntactIfPresent(scope);
   assertAllFindingsVerified({
-    findings: validatedFindings,
-    validReads: filterValidUniqueReads(reads),
+    prepared,
     freshByPath,
   });
 }

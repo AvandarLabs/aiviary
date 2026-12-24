@@ -72,5 +72,12 @@ export type ReadTruncationDetails =
 
 /** Internal result of safely reading one fresh workspace file for citations. */
 export type FreshFileResult =
-  | { ok: true; lines: string[] }
+  | { ok: true; lineMatches: Map<number, boolean> }
   | { ok: false; reason: string };
+
+/** Findings covered by visible reads and the only live lines worth reading. */
+export type PreparedFindings = {
+  findings: Finding[];
+  failures: string[];
+  linesByPath: Map<string, Map<number, string>>;
+};

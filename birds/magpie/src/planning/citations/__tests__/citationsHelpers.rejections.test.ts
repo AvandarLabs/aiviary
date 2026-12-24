@@ -1,6 +1,6 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, open, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanupCheckpointTestFixtures,
   createCheckpointTempFixture,
@@ -14,9 +14,45 @@ import {
 } from "../citationsHelpers.ts";
 import { createFinding, recordStockRead } from "./citationsTestHelpers.ts";
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...original, open: vi.fn(original.open) };
+});
+
 afterEach(cleanupCheckpointTestFixtures);
 
 describe("citationsHelpers rejection of invalid and gitignored findings", () => {
+  it.each(["unread", "wrong excerpt"])(
+    "rejects a claim with %s before opening its citation file",
+    async (reason) => {
+      const fixture = await createCheckpointTempFixture();
+      await writeFile(join(fixture.cwd, "date.ts"), "return null\n");
+      const scope = await createPlanningScope({
+        cwd: fixture.cwd,
+        home: join(fixture.root, "plan-home"),
+        create: true,
+      });
+      const tracker = createVisibleReadTracker();
+      if (reason === "wrong excerpt") {
+        recordStockRead({
+          tracker,
+          toolCallId: "covered",
+          path: "date.ts",
+          text: "return null\n",
+        });
+      }
+      vi.mocked(open).mockClear();
+      await expect(
+        verifyFindings({
+          scope,
+          findings: [createFinding({ path: "date.ts", excerpt: "invented" })],
+          reads: tracker.getReads(),
+        }),
+      ).rejects.toThrow(/No grounded.*--magpie-plan/i);
+      expect(open).not.toHaveBeenCalled();
+    },
+  );
+
   it("rejects invented, unread, changed, and truncated-away excerpts and fails with remedy when no finding survives", async () => {
     const fixture = await createCheckpointTempFixture();
     await mkdir(join(fixture.cwd, "src"), { recursive: true });

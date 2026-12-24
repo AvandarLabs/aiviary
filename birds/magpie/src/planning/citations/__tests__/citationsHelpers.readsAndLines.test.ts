@@ -15,6 +15,87 @@ import { createFinding, recordStockRead } from "./citationsTestHelpers.ts";
 afterEach(cleanupCheckpointTestFixtures);
 
 describe("citationsHelpers visible read paging and line endings", () => {
+  it.each([
+    {
+      label: "split CRLF",
+      prefixBytes: 65_524,
+      suffix: "return null\r\n",
+      visible: "return null",
+    },
+    {
+      label: "split UTF-8",
+      prefixBytes: 65_534,
+      suffix: "😀 return null\n",
+      visible: "😀 return null",
+    },
+    {
+      label: "trailing CR at EOF",
+      prefixBytes: 65_524,
+      suffix: "return null\r",
+      visible: "return null",
+    },
+  ])(
+    "verifies a needed line across $label while skipping preceding lines",
+    async ({ prefixBytes, suffix, visible }) => {
+      const fixture = await createCheckpointTempFixture();
+      await writeFile(
+        join(fixture.cwd, "date.ts"),
+        Buffer.concat([Buffer.alloc(prefixBytes, 10), Buffer.from(suffix)]),
+      );
+      const scope = await createPlanningScope({
+        cwd: fixture.cwd,
+        home: join(fixture.root, "plan-home"),
+        create: true,
+      });
+      const tracker = createVisibleReadTracker();
+      recordStockRead({
+        tracker,
+        toolCallId: "chunked",
+        path: "date.ts",
+        offset: prefixBytes + 1,
+        text: `${visible}\n`,
+      });
+      await expect(
+        verifyFindings({
+          scope,
+          findings: [createFinding({ path: "date.ts", line: prefixBytes + 1 })],
+          reads: tracker.getReads(),
+        }),
+      ).resolves.toBeUndefined();
+    },
+  );
+
+  it("rejects malformed UTF-8 after the cited line and after a chunk boundary", async () => {
+    const fixture = await createCheckpointTempFixture();
+    await writeFile(
+      join(fixture.cwd, "date.ts"),
+      Buffer.concat([
+        Buffer.from("return null\n"),
+        Buffer.alloc(65_536, 10),
+        Buffer.from([0xc3]),
+      ]),
+    );
+    const scope = await createPlanningScope({
+      cwd: fixture.cwd,
+      home: join(fixture.root, "plan-home"),
+      create: true,
+    });
+    const tracker = createVisibleReadTracker();
+    recordStockRead({
+      tracker,
+      toolCallId: "bad-tail",
+      path: "date.ts",
+      text: "return null\n",
+    });
+    await expect(
+      verifyFindings({
+        scope,
+        findings: [createFinding({ path: "date.ts" })],
+        reads: tracker.getReads(),
+      }),
+    ).rejects.toThrow(/UTF-8.*--magpie-plan/i);
+  });
+
   it("accepts line 12 for offset:11, limit:2 while rejecting lines 10, 13, and the paging footer", async () => {
     const fixture = await createCheckpointTempFixture();
     const lines = Array.from({ length: 20 }, (_unused, index) => {

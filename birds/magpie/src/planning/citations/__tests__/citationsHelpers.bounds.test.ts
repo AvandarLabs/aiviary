@@ -1,5 +1,8 @@
+import { execFile } from "node:child_process";
 import { link, mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   cleanupCheckpointTestFixtures,
@@ -13,9 +16,28 @@ import {
 } from "../citationsHelpers.ts";
 import { createFinding, recordStockRead } from "./citationsTestHelpers.ts";
 
+const _execFileAsync = promisify(execFile);
+
 afterEach(cleanupCheckpointTestFixtures);
 
 describe("citationsHelpers tracker exclusions and retention bounds", () => {
+  it("verifies a newline-heavy file and rejects an overlong changed line with a bounded heap", async () => {
+    const fixture = await createCheckpointTempFixture();
+    const childPath = fileURLToPath(
+      new URL("./verifyCitationsWithLimitedHeap.ts", import.meta.url),
+    );
+    const result = await _execFileAsync(
+      process.execPath,
+      [childPath, fixture.cwd, join(fixture.root, "plan-home")],
+      {
+        env: { ...process.env, NODE_OPTIONS: "--max-old-space-size=64" },
+        timeout: 20_000,
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    expect(result.stdout).toBe("verified bounded citations\n");
+  }, 30_000);
+
   it("excludes images, errors, first-line truncation notices, duplicate call IDs, directory redirects, and enforces retention bounds", async () => {
     const fixture = await createCheckpointTempFixture();
     await mkdir(join(fixture.cwd, "src"), { recursive: true });
