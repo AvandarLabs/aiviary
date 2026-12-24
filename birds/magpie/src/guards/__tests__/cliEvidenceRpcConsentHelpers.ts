@@ -179,7 +179,7 @@ export async function runRpcConsentDeclineThenApprove(
   expect(approveDialogs).toHaveLength(2);
   expect(options.getChatCalls()).toBe(1);
   expect(await readFile(options.marker, "utf8")).toBe("");
-  expect(options.rpc.getStderr()).toContain("Verified 1 declared check");
+  await options.rpc.waitForStderr({ text: "Verified 1 declared check" });
 }
 
 /** Switches RPC session into `switchTarget` and verifies alien cwd refusal. */
@@ -205,6 +205,6 @@ export async function runRpcAlienCwdRefusal(
   });
   expect(options.getChatCalls()).toBe(0);
   expect(await listGuardRunDirectories(options.birdHome)).toEqual([]);
-  expect(rpc.getStderr()).toContain(ALIEN_CWD_MESSAGE);
+  await rpc.waitForStderr({ text: ALIEN_CWD_MESSAGE });
   expect(rpc.isAlive()).toBe(true);
 }

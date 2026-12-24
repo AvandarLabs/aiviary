@@ -97,7 +97,7 @@ describe("Magpie real-CLI RPC lifecycle and reload latching", () => {
           },
         });
         expect(rpc.isAlive()).toBe(true);
-        expect(rpc.getStderr()).toContain("ollama ps");
+        await rpc.waitForStderr({ text: "ollama ps" });
 
         const postLatchCursor = rpc.getStatusHistory().length;
         dropResident = false;

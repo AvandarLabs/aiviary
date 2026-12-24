@@ -253,7 +253,7 @@ export async function runQueuedTruncationScenario(
     content: [],
     errorMessage: BLOCKED_ASSISTANT_ERROR_MESSAGE,
   });
-  expect(rpc.getStderr()).toContain("possible input truncation");
+  await rpc.waitForStderr({ text: "possible input truncation" });
   expect(rpc.getStderr()).not.toContain("RPC_PRIVATE_TRUNC_SENTINEL");
 }
 

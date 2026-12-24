@@ -260,6 +260,7 @@ function _createRpcDriverState(
     responseWaiters: new Map(),
     eventWaiters: [],
     statusWaiters: [],
+    stderrWaiters: [],
     stderr: "",
     exited: false,
     exitCode: undefined,
@@ -278,6 +279,10 @@ function _createRpcDriverState(
 function _attachRpcListeners(state: RpcDriverState): void {
   state.child.stderr?.on("data", (chunk: Buffer) => {
     state.stderr += chunk.toString("utf8");
+    state.stderrWaiters = _notifyRpcWaiters({
+      waiters: state.stderrWaiters,
+      value: state.stderr,
+    });
   });
   let stdoutBuffer = "";
   state.child.stdout?.on("data", (chunk: Buffer) => {
@@ -308,10 +313,14 @@ async function _closeRpcDriver(
   }
 }
 
-/** Creates `waitForEvent` and `waitForStatus` bound to `state`. */
+/**
+ * Creates `waitForEvent`, `waitForStatus`, and `waitForStderr` bound to
+ * `state`. Stdout and stderr are separate pipes with no read order between
+ * them, so an RPC event never proves that earlier stderr has been read.
+ */
 function _createRpcWaitMethods(
   state: RpcDriverState,
-): Pick<RpcSessionDriver, "waitForEvent" | "waitForStatus"> {
+): Pick<RpcSessionDriver, "waitForEvent" | "waitForStatus" | "waitForStderr"> {
   const getStderr = (): string => {
     return state.stderr;
   };
@@ -335,6 +344,19 @@ function _createRpcWaitMethods(
         fromIndex,
         timeoutMs,
         label: "magpie-runtime status",
+        getStderr,
+      });
+    },
+    waitForStderr: ({ text, count = 1, timeoutMs = 20_000 }) => {
+      return _waitFromRpcList({
+        items: [state.stderr],
+        waiters: state.stderrWaiters,
+        predicate: (stderr) => {
+          return stderr.split(text).length - 1 >= count;
+        },
+        fromIndex: 0,
+        timeoutMs,
+        label: `stderr text ${JSON.stringify(text)} (count ${count})`,
         getStderr,
       });
     },

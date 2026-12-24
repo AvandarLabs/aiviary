@@ -250,7 +250,7 @@ export async function assertFailedReloadBlocksPrompt(
     role: "assistant",
     stopReason: "error",
   });
-  expect(rpc.getStderr()).toContain(expectedStderrFragment);
+  await rpc.waitForStderr({ text: expectedStderrFragment });
   expect(rpc.isAlive()).toBe(true);
   assertValidJsonlOutput(rpc);
 }
@@ -289,7 +289,7 @@ export async function assertFailedReloadBlocksForeignSwitch(
   expect(currentSession).not.toBe(foreignFile);
   expect(currentSession).toBe(originalSession);
   expect((await readdir(sessionDir)).sort()).toEqual(beforeInventory);
-  expect(rpc.getStderr()).toContain(expectedStderrFragment);
+  await rpc.waitForStderr({ text: expectedStderrFragment });
   expect(rpc.isAlive()).toBe(true);
   assertValidJsonlOutput(rpc);
 }
