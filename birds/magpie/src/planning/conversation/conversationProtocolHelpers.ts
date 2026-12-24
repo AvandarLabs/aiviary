@@ -12,7 +12,10 @@ import {
   findSettlementFailureReason,
   onPromptTurnOrMessageEvent,
 } from "./conversationMessageHelpers.ts";
-import { failConversation } from "./conversationProcessHelpers.ts";
+import {
+  failConversation,
+  failStartupWithStderr,
+} from "./conversationProcessHelpers.ts";
 import { clearStartupStderr } from "./conversationStderrHelpers.ts";
 
 const _FORBIDDEN_DIALOG_METHODS = new Set([
@@ -114,12 +117,12 @@ function _onRuntimeStatusUpdate(
     state.sawRuntimeStartupStatus = true;
     return;
   }
-  failConversation(
-    state,
-    new Error(
-      `Magpie planning runtime preflight or session blocked: ${statusText}`,
-    ),
-  );
+  const fallbackMessage = `Magpie planning runtime preflight or session blocked: ${statusText}`;
+  if (state.phase === "starting") {
+    failStartupWithStderr({ state, fallbackMessage, sendAbort: true });
+    return;
+  }
+  failConversation(state, new Error(fallbackMessage));
 }
 
 /** Handles one `extension_ui_request` event from the RPC stream. */

@@ -2845,7 +2845,8 @@ planning progress or draft is saved.
   bytes) that is cleared as soon as planning readiness arrives (and drained
   without buffering thereafter), and unexpected `stdout` or `stderr` stream
   errors fail closed instead of crashing the parent process. If the child
-  closes stdout, exits, or times out before emitting readiness, `openConversation()` reaps
+  closes stdout, exits, reports a latched runtime block, or times out before
+  emitting readiness, `openConversation()` reaps
   the child, drains the startup stderr buffer (capturing late final chunks
   that arrive after early stdout EOF), recognizes Magpie's `❌ magpie:` /
   `⚠️` M3 refusal and remedy lines (preserving M3 admission thresholds), and
