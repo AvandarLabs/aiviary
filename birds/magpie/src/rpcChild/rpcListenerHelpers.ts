@@ -86,7 +86,7 @@ function _attachStreamListeners(state: RpcChildState): void {
   });
 }
 
-/** Cancels the child when the caller's signal aborts, until it is reaped. */
+/** Cancels the child once the caller's signal aborts, or if it already has. */
 function _attachAbortSignal(state: RpcChildState): void {
   if (state.signal === undefined) {
     return;
@@ -98,13 +98,21 @@ function _attachAbortSignal(state: RpcChildState): void {
       error: new Error(`${title} conversation was cancelled.`),
     });
   };
+  if (state.signal.aborted) {
+    onAbort();
+    return;
+  }
   state.onAbortSignal = onAbort;
   state.signal.addEventListener("abort", onAbort, { once: true });
 }
 
-/** Connects a spawned child's streams, exit, and caller signal to `state`. */
+/**
+ * Connects a spawned child's streams, exit, and caller signal to `state`.
+ *
+ * The signal comes last: if it has already aborted, the child is cancelled
+ * here, and its exit must already be observed.
+ */
 export function attachRpcChildListeners(state: RpcChildState): void {
-  _attachAbortSignal(state);
   _attachStreamListeners(state);
   state.child.once("error", (rawError) => {
     const spawnError =
@@ -120,4 +128,5 @@ export function attachRpcChildListeners(state: RpcChildState): void {
     const signal = typeof rawSignal === "string" ? rawSignal : undefined;
     _onChildExitOutcome(state, { code, signal, spawnError: undefined });
   });
+  _attachAbortSignal(state);
 }

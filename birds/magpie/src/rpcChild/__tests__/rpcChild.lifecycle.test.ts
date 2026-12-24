@@ -213,6 +213,21 @@ describe("rpcChild failures", () => {
     expect(state.onAbortSignal).toBeUndefined();
   });
 
+  it("cancels at once when the caller's signal has already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { harness, state, failures } = _startRpcChild({
+      signal: controller.signal,
+    });
+    expect(state.phase).toBe("closed");
+    await teardownAndReap({ state, sendAbort: false });
+    expect(_listMessages(failures)).toEqual([
+      "Build conversation was cancelled.",
+    ]);
+    expect(harness.sentAborts).toHaveLength(1);
+    expect(harness.isExited()).toBe(true);
+  });
+
   it("keeps an idle failure so that a later close can report it", async () => {
     const { state, failures } = _startRpcChild();
     const lost = new Error("lost while idle");
@@ -262,6 +277,26 @@ describe("rpcChild teardown", () => {
       expect(vi.getTimerCount()).toBe(0);
     },
   );
+
+  it("ends an ordinary shutdown without events, failures, or commands", async () => {
+    const controller = new AbortController();
+    const { harness, state, events, failures } = _startRpcChild({
+      signal: controller.signal,
+      ignoresShutdown: true,
+    });
+    state.phase = "idle";
+    const reaped = teardownAndReap({ state, sendAbort: false });
+    expect(state.phase).toBe("closed");
+
+    consumeStdoutChunk({ state, chunk: Buffer.from('{"type":"late"}\n') });
+    controller.abort();
+    harness.finishProcess(0);
+    await expect(reaped).resolves.toMatchObject({ code: 0 });
+    expect(events).toEqual([]);
+    expect(failures).toEqual([]);
+    expect(state.idleFailure).toBeUndefined();
+    expect(harness.sentCommands).toEqual([]);
+  });
 
   it("drops the pending deadline as soon as the child is torn down", async () => {
     vi.useFakeTimers();

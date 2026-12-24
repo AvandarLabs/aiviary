@@ -81,7 +81,8 @@ export type ConversationPhase = "starting" | "idle" | "prompting" | "closed";
  * Mutable process state of one guarded RPC child.
  *
  * The owning workflow moves `phase` between `starting`, `idle`, and
- * `prompting`. The shared code reads it and moves it to `closed`.
+ * `prompting`. Only `teardownAndReap` moves it to `closed`, whether the child
+ * failed or is shut down normally.
  */
 export type RpcChildState = {
   readonly hooks: RpcChildHooks;

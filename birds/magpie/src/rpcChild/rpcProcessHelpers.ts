@@ -145,7 +145,13 @@ async function _awaitReapWithEscalation(
   }
 }
 
-/** Ends stdin, drains pipes, escalates SIGTERM->SIGKILL, and awaits reap. */
+/**
+ * Closes `state`, ends stdin, escalates SIGTERM->SIGKILL, and awaits reap.
+ *
+ * This is the ordinary shutdown: later events and cancellation are ignored
+ * and `onFailure` is not called. While a startup or prompt is still pending,
+ * use `failRpcChild` instead, so that the workflow can reject it.
+ */
 export function teardownAndReap(
   params: Readonly<{
     state: RpcChildState;
@@ -153,6 +159,7 @@ export function teardownAndReap(
   }>,
 ): Promise<ProcessExitOutcome> {
   const { state, sendAbort } = params;
+  state.phase = "closed";
   if (sendAbort && state.teardownPromise === undefined) {
     _sendAbortCommand(state);
   }
@@ -189,7 +196,6 @@ export function failStartupWithStderr(
   if (state.phase !== "starting") {
     return;
   }
-  state.phase = "closed";
   state.failedByOperation = true;
   void teardownAndReap({ state, sendAbort }).finally(() => {
     const refusal = extractStartupRefusalDiagnostic({
@@ -222,7 +228,6 @@ export function failRpcChild(
   } else {
     state.failedByOperation = true;
   }
-  state.phase = "closed";
   clearStartupStderr(state);
   void teardownAndReap({ state, sendAbort }).finally(() => {
     state.hooks.onFailure(error);

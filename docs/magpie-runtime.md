@@ -3303,8 +3303,14 @@ today, and no build child exists yet.
   rejected prompt never leaves a live process behind.
 - **Opening a child:** Call `spawnMagpieRpcChild()`, create the state, arm the
   startup deadline with `armRpcChildDeadline()`, then call
-  `attachRpcChildListeners()`. The workflow moves `state.phase` between
-  `starting`, `idle`, and `prompting`. The shared code moves it to `closed`.
+  `attachRpcChildListeners()`. A caller signal that has already aborted cancels the
+  child at that point. The workflow moves `state.phase` between `starting`, `idle`,
+  and `prompting`.
+- **Closing a child:** `teardownAndReap()` is the ordinary shutdown and the only code
+  that moves `state.phase` to `closed`. From then on events and cancellation are
+  ignored, and `onFailure` is not called. It returns the exit outcome for the
+  workflow to judge. If a startup or prompt is still pending, call `failRpcChild()`
+  instead, so that its promise is rejected.
 - **Failing a child:** `failRpcChild()` ignores repeated calls. It closes the child
   at once, sends one `abort` unless told not to, and reports the first error.
   `failStartupWithStderr()` does the same before readiness, but prefers the

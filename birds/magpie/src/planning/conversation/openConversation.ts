@@ -215,7 +215,6 @@ function _closePlanningConversation(state: ConversationState): Promise<void> {
       await teardownAndReap({ state, sendAbort: true });
       throw state.idleFailure;
     }
-    state.phase = "closed";
     const outcome = await teardownAndReap({ state, sendAbort: false });
     if (outcome.spawnError !== undefined) {
       throw new Error("Planning RPC child process errored during shutdown.", {
