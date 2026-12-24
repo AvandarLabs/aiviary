@@ -34,7 +34,10 @@ const _VALUE_OPTIONS = new Set([
   "--workspace",
 ]);
 
-/** Options that never take the next word as their value in a listed tool. */
+/**
+ * Options that never take the next word as their value in a listed tool. Each
+ * one is named, because `--no-sync` takes no value but `--no-group` does.
+ */
 const _BOOLEAN_OPTIONS = new Set([
   "--",
   "-q",
@@ -50,6 +53,13 @@ const _BOOLEAN_OPTIONS = new Set([
   "--frozen",
   "--locked",
   "--offline",
+  "--no-audit",
+  "--no-cache",
+  "--no-dev",
+  "--no-fund",
+  "--no-install",
+  "--no-progress",
+  "--no-sync",
 ]);
 
 /** Image build options that can push, when their value is the next word. */
@@ -86,7 +96,6 @@ function _mayTakeValue(word: Readonly<ShellWord> | undefined): boolean {
     word !== undefined &&
     /^-./.test(word.value) &&
     !word.value.includes("=") &&
-    !word.value.startsWith("--no-") &&
     !_BOOLEAN_OPTIONS.has(word.value)
   );
 }

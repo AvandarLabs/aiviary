@@ -29,13 +29,22 @@ export const CODE_HOST_COMMANDS: ReadonlySet<string> = new Set([
 /** npm accepts any unambiguous start of a command name. */
 const _NPM_PUBLISH_NAMES = ["pu", "pub", "publ", "publi", "publis", "publish"];
 
+/** `docker compose` is also the program `docker-compose`. */
+const _COMPOSE_PUBLISH_PATHS: OperandPath[] = [["push"], ["publish"]];
+
+const _COMPOSE_BUILD_PATHS: OperandPath[] = [["build"]];
+
 const _IMAGE_PUSH_PATHS: OperandPath[] = [
   ["push"],
   ["image", "push"],
   ["manifest", "push"],
-  ["compose", "push"],
-  ["compose", "publish"],
+  ["model", "push"],
+  ["plugin", "push"],
+  ["scout", "push"],
   ["buildx", "imagetools", "create"],
+  ..._COMPOSE_PUBLISH_PATHS.map((path) => {
+    return ["compose", ...path];
+  }),
 ];
 
 const _IMAGE_BUILD_PATHS: OperandPath[] = [
@@ -46,7 +55,9 @@ const _IMAGE_BUILD_PATHS: OperandPath[] = [
   ["buildx", "build"],
   ["buildx", "b"],
   ["buildx", "bake"],
-  ["compose", "build"],
+  ..._COMPOSE_BUILD_PATHS.map((path) => {
+    return ["compose", ...path];
+  }),
 ];
 
 /** Operands with which a tool publishes a package or an image. */
@@ -80,7 +91,7 @@ export const PUBLISH_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
     ["twine", [["upload"]]],
     ["gem", [["push"]]],
     ["docker", _IMAGE_PUSH_PATHS],
-    ["docker-compose", [["push"]]],
+    ["docker-compose", _COMPOSE_PUBLISH_PATHS],
     ["podman", _IMAGE_PUSH_PATHS],
   ]);
 
@@ -88,7 +99,7 @@ export const PUBLISH_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
 export const IMAGE_BUILD_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
   new Map<string, OperandPath[]>([
     ["docker", _IMAGE_BUILD_PATHS],
-    ["docker-compose", [["build"]]],
+    ["docker-compose", _COMPOSE_BUILD_PATHS],
     ["podman", _IMAGE_BUILD_PATHS],
   ]);
 
@@ -110,12 +121,20 @@ export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
     ["npm", [["exec"], ["x"]]],
     ["npx", [[]]],
     ["pipx", [["run"]]],
-    ["pnpm", [["dlx"], ["exec"]]],
+    ["pnpm", [["dlx"], ["exec"], ["recursive", "exec"]]],
     ["pnpx", [[]]],
     ["poetry", [["run"]]],
     ["uv", [["run"], ["tool", "run"]]],
     ["uvx", [[]]],
-    ["yarn", [["dlx"], ["exec"]]],
+    [
+      "yarn",
+      [
+        ["dlx"],
+        ["exec"],
+        ["workspace", "*", "exec"],
+        ["workspaces", "foreach", "exec"],
+      ],
+    ],
   ]);
 
 /** Commands that a build refuses in at least one form. */

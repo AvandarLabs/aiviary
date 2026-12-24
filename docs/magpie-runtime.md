@@ -3568,12 +3568,12 @@ and confirmations still apply to the rest.
 
 ### What a build refuses
 
-| Command               | Rule                                                                                                                                                                                                               |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `git`                 | Allowed: `status`, `diff`, `log`, `show`, `blame`, `grep`, `ls-files`, `ls-tree`, `rev-parse`, `rev-list`, `merge-base`, `cat-file`, `describe`, `shortlog`. Any other, missing, or computed subcommand is refused |
-| `gh`, `glab`, `hub`   | Always refused, even to read                                                                                                                                                                                       |
-| Package tools         | `publish` with npm, pnpm, yarn, bun, cargo, uv, or poetry, npm's staged publishing, `twine upload`, and `gem push`                                                                                                 |
-| `docker` and `podman` | `push` in its image, manifest, and compose forms, `compose publish`, `buildx imagetools create`, and an image build that pushes its result                                                                         |
+| Command                                  | Rule                                                                                                                                                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `git`                                    | Allowed: `status`, `diff`, `log`, `show`, `blame`, `grep`, `ls-files`, `ls-tree`, `rev-parse`, `rev-list`, `merge-base`, `cat-file`, `describe`, `shortlog`. Any other, missing, or computed subcommand is refused |
+| `gh`, `glab`, `hub`                      | Always refused, even to read                                                                                                                                                                                       |
+| Package tools                            | `publish` with npm, pnpm, yarn, bun, cargo, uv, or poetry, npm's staged publishing, `twine upload`, and `gem push`                                                                                                 |
+| `docker`, `docker-compose`, and `podman` | `push` of an image, manifest, plugin, or model, `scout push`, Compose `push` and `publish`, `buildx imagetools create`, and an image build that pushes its result                                                  |
 
 - **The Git list is short on purpose:** Commands that can both read and write,
   such as `git branch` and `git stash list`, are refused in every form. So is
