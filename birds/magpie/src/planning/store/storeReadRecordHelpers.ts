@@ -1,12 +1,9 @@
 import { join } from "node:path";
-import {
-  makeEffectiveLedgerIo,
-  readBoundedPrivateFile,
-} from "../../guards/evidence/ledgerIoHelpers/ledgerIoHelpers.ts";
 import type {
   FileIdentity,
   WorkspaceScope,
 } from "../../guards/safety/safety.types.ts";
+import { readVerifiedRecordFile } from "../../privateRecords/recordReadHelpers.ts";
 import { deriveCoverage } from "../records/recordsHelpers.ts";
 import { PLANNING_RECORD_VERSION } from "../records/recordsPathHelpers.ts";
 import {
@@ -99,14 +96,15 @@ async function _readAndVerifyDraft(
     });
     return undefined;
   }
-  const { rawBytes, sha256, identity } = await readBoundedPrivateFile({
-    filePath: draftPath,
-    label: "planning draft",
+  const { bytes, sha256, identity } = await readVerifiedRecordFile({
+    collection: "plans",
+    recordDirectory: options.runDirectory,
+    fileName: DRAFT_FILENAME,
     maxBytes: MAX_DRAFT_BYTES,
     expectedIdentity: createFileIdentityFromDecimalIdentity(
       options.progress.draftPin.identity,
     ),
-    io: makeEffectiveLedgerIo(options.io),
+    io: options.io,
   });
   if (sha256 !== options.progress.draftPin.sha256) {
     throw new Error(
@@ -114,7 +112,7 @@ async function _readAndVerifyDraft(
     );
   }
   return _decodeAndVerifyDraftBytes({
-    rawBytes,
+    rawBytes: bytes,
     sha256,
     identity,
     progress: options.progress,
@@ -142,14 +140,15 @@ async function _readAndVerifyDecision(
   if (!(await doesPlanFileExist({ filePath: decisionPath, io: options.io }))) {
     return undefined;
   }
-  const { rawBytes, sha256, identity } = await readBoundedPrivateFile({
-    filePath: decisionPath,
-    label: "planning decision",
+  const { bytes, sha256, identity } = await readVerifiedRecordFile({
+    collection: "plans",
+    recordDirectory: options.runDirectory,
+    fileName: DECISION_FILENAME,
     maxBytes: MAX_DECISION_BYTES,
-    io: makeEffectiveLedgerIo(options.io),
+    io: options.io,
   });
   const rawObject = decodeStrictJsonObject({
-    rawBytes,
+    rawBytes: bytes,
     label: "planning decision",
     maxBytes: MAX_DECISION_BYTES,
     rejectForbiddenKeys: true,
@@ -163,7 +162,7 @@ async function _readAndVerifyDecision(
   return {
     decision,
     fileRef: createPinnedFileRefFromPublication({ identity, sha256 }),
-    byteLength: BigInt(rawBytes.byteLength),
+    byteLength: BigInt(bytes.byteLength),
   };
 }
 
@@ -180,14 +179,15 @@ export async function readValidatedProgressFile(
   progressRef: PinnedFileRef;
   progressBytes: bigint;
 }> {
-  const progressRead = await readBoundedPrivateFile({
-    filePath: join(options.runDirectory, PROGRESS_FILENAME),
-    label: "planning progress",
+  const progressRead = await readVerifiedRecordFile({
+    collection: "plans",
+    recordDirectory: options.runDirectory,
+    fileName: PROGRESS_FILENAME,
     maxBytes: MAX_PROGRESS_BYTES,
-    io: makeEffectiveLedgerIo(options.io),
+    io: options.io,
   });
   const rawProgress = decodeStrictJsonObject({
-    rawBytes: progressRead.rawBytes,
+    rawBytes: progressRead.bytes,
     label: "planning progress",
     maxBytes: MAX_PROGRESS_BYTES,
     rejectForbiddenKeys: true,
@@ -201,7 +201,7 @@ export async function readValidatedProgressFile(
       identity: createDecimalIdentityFromFileIdentity(progressRead.identity),
       sha256: progressRead.sha256,
     },
-    progressBytes: BigInt(progressRead.rawBytes.byteLength),
+    progressBytes: BigInt(progressRead.bytes.byteLength),
   };
 }
 

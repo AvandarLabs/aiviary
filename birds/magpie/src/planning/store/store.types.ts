@@ -1,20 +1,13 @@
-import type {
-  link,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  realpath,
-  rename,
-  rmdir,
-  unlink,
-} from "node:fs/promises";
 import type { z } from "zod";
 import type { Check } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import type {
   FileIdentity,
   WorkspaceScope,
 } from "../../guards/safety/safety.types.ts";
+import type {
+  EffectiveRecordIo,
+  RecordIo,
+} from "../../privateRecords/privateRecords.types.ts";
 import type { Resolution } from "../applyAnswers/applyAnswers.ts";
 import type { Baseline } from "../baseline/baseline.types.ts";
 import type {
@@ -127,30 +120,10 @@ export type SavedPlan = {
 };
 
 /** Optional filesystem overrides injected for deterministic fault tests. */
-export type PlanStoreIo = {
-  open?: typeof open;
-  lstat?: typeof lstat;
-  realpath?: typeof realpath;
-  mkdir?: typeof mkdir;
-  rename?: typeof rename;
-  link?: typeof link;
-  unlink?: typeof unlink;
-  readdir?: typeof readdir;
-  rmdir?: typeof rmdir;
-};
+export type PlanStoreIo = RecordIo;
 
 /** Fully defaulted filesystem operations used by planning store modules. */
-export type EffectivePlanStoreIo = {
-  open: typeof open;
-  lstat: typeof lstat;
-  realpath: typeof realpath;
-  mkdir: typeof mkdir;
-  rename: typeof rename;
-  link: typeof link;
-  unlink: typeof unlink;
-  readdir: typeof readdir;
-  rmdir: typeof rmdir;
-};
+export type EffectivePlanStoreIo = EffectiveRecordIo;
 
 /** Verified private `plans` and `<runId>` directory chain identities. */
 export type VerifiedPlanDirectories = {

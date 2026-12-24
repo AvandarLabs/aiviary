@@ -1,17 +1,9 @@
-import {
-  link,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  realpath,
-  rename,
-  rmdir,
-  unlink,
-} from "node:fs/promises";
 import { isValidIsoTimestamp } from "../../guards/evidence/recordsHelpers/recordsHelpers.ts";
 import type { FileIdentity } from "../../guards/safety/safety.types.ts";
-import { PLAN_RUN_ID_PATTERN } from "../records/recordsPathHelpers.ts";
+import {
+  assertValidRecordId,
+  makeEffectiveRecordIo,
+} from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { createDecimalIdentityFromFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   EffectivePlanStoreIo,
@@ -21,27 +13,14 @@ import type {
 
 /** Validates that `id` is strictly 32 lowercase hex characters. */
 export function assertValidPlanRunId(id: string): string {
-  if (!PLAN_RUN_ID_PATTERN.test(id)) {
-    throw new Error("Invalid planning run identifier: expected 32 hex chars.");
-  }
-  return id;
+  return assertValidRecordId({ collection: "plans", id });
 }
 
 /** Fills omitted `PlanStoreIo` overrides with `node:fs/promises` defaults. */
 export function makeEffectivePlanStoreIo(
   io: Readonly<PlanStoreIo> = {},
 ): EffectivePlanStoreIo {
-  return {
-    open: io.open ?? open,
-    lstat: io.lstat ?? lstat,
-    realpath: io.realpath ?? realpath,
-    mkdir: io.mkdir ?? mkdir,
-    rename: io.rename ?? rename,
-    link: io.link ?? link,
-    unlink: io.unlink ?? unlink,
-    readdir: io.readdir ?? readdir,
-    rmdir: io.rmdir ?? rmdir,
-  };
+  return makeEffectiveRecordIo(io);
 }
 
 /** Returns a validated ISO-8601 timestamp from an optional clock. */

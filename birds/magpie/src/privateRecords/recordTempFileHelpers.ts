@@ -5,16 +5,23 @@ import { join } from "node:path";
 import {
   assertPrivateRegularFileStats,
   generateStorageHexId,
-} from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
-import { readBoundedPrivateFile } from "../../guards/evidence/ledgerIoHelpers/ledgerIoHelpers.ts";
+} from "../guards/checkpoint/storageHelpers/storageHelpers.ts";
+import { readBoundedPrivateFile } from "../guards/evidence/ledgerIoHelpers/ledgerIoHelpers.ts";
+import type { FileIdentity } from "../guards/safety/safety.types.ts";
 import type {
-  FileIdentity,
-  WorkspaceScope,
-} from "../../guards/safety/safety.types.ts";
-import type { EffectivePlanStoreIo, HeldPlanLock } from "./store.types.ts";
-import { PRIVATE_FILE_MODE } from "./store.constants.ts";
-import { writeAllFileBytes } from "./storeDirectoryHelpers.ts";
-import { assertHeldLockIntact } from "./storeLockHelpers.ts";
+  HeldRecordContext,
+  RecordCollection,
+} from "./privateRecords.types.ts";
+import {
+  PRIVATE_FILE_MODE,
+  RECORD_WORDING,
+} from "./privateRecords.constants.ts";
+import { writeAllFileBytes } from "./recordDirectoryHelpers.ts";
+import { assertHeldLockIntact } from "./recordLockHelpers.ts";
+import {
+  buildRecordFileLabel,
+  capitalizeLabel,
+} from "./recordPrimitivesHelpers.ts";
 
 const TEMP_OPEN_FLAGS =
   fsConstants.O_WRONLY |
@@ -22,14 +29,8 @@ const TEMP_OPEN_FLAGS =
   fsConstants.O_EXCL |
   fsConstants.O_NOFOLLOW;
 
-type TempFileContext = {
-  scope: WorkspaceScope;
-  runId: string;
-  lock: HeldPlanLock;
-  io: EffectivePlanStoreIo;
-};
-
-type TempFileWriteOptions = TempFileContext & {
+/** Options for staging one bounded payload beside its target file. */
+export type TempFileWriteOptions = HeldRecordContext & {
   filePrefix: string;
   payload: Buffer;
   maxBytes: number;
@@ -41,38 +42,53 @@ type OpenTempFileOptions = TempFileWriteOptions & {
   identity: FileIdentity;
 };
 
-type TempFileCleanupOptions = TempFileContext & {
+type TempFileCleanupOptions = HeldRecordContext & {
   handle?: FileHandle;
   tempPath: string;
   wasCreated: boolean;
   identity?: FileIdentity;
 };
 
+/** Builds the label of a staged file: "planning draft temp". */
+function _buildTempLabel(
+  options: Readonly<Pick<TempFileWriteOptions, "ref" | "filePrefix">>,
+): string {
+  const fileLabel = buildRecordFileLabel({
+    collection: options.ref.collection,
+    filePrefix: options.filePrefix,
+  });
+  return `${fileLabel} temp`;
+}
+
 /** Rechecks the staged inode and exact intended bytes after pre-link waits. */
-export async function assertStagedPlanTempFile(
+export async function assertStagedRecordTempFile(
   options: Readonly<
     TempFileWriteOptions & { tempPath: string; identity: FileIdentity }
   >,
 ): Promise<void> {
   const { rawBytes } = await readBoundedPrivateFile({
     filePath: options.tempPath,
-    label: `planning ${options.filePrefix} temp`,
+    label: _buildTempLabel(options),
     expectedIdentity: options.identity,
     maxBytes: options.maxBytes,
     io: options.io,
   });
   if (!rawBytes.equals(options.payload)) {
     throw new Error(
-      `Planning ${options.filePrefix} temp bytes changed before publication.`,
+      `${capitalizeLabel(_buildTempLabel(options))} bytes changed before publication.`,
     );
   }
 }
 
 /** Checks an inode while its temporary and published names both exist. */
 function _assertPublishedTempLink(
-  options: Readonly<{ stats: BigIntStats; identity: FileIdentity }>,
+  options: Readonly<{
+    collection: RecordCollection;
+    stats: BigIntStats;
+    identity: FileIdentity;
+  }>,
 ): void {
-  const { stats, identity } = options;
+  const { collection, stats, identity } = options;
   if (
     !stats.isFile() ||
     stats.nlink !== 2n ||
@@ -80,33 +96,35 @@ function _assertPublishedTempLink(
     stats.ino !== identity.ino
   ) {
     throw new Error(
-      "Planning temp or published file identity changed before cleanup.",
+      `${capitalizeLabel(RECORD_WORDING[collection].workflow)} temp or published file identity changed before cleanup.`,
     );
   }
 }
 
 /** Removes a published temp only while both names retain the linked inode. */
-export async function unlinkPublishedPlanTempFile(
+export async function unlinkPublishedRecordTempFile(
   options: Readonly<
-    TempFileContext & {
+    HeldRecordContext & {
       tempPath: string;
       targetPath: string;
       identity: FileIdentity;
     }
   >,
 ): Promise<void> {
+  const { identity } = options;
+  const { collection } = options.ref;
   await assertHeldLockIntact(options);
   const [tempStats, targetStats] = await Promise.all([
     options.io.lstat(options.tempPath, { bigint: true }),
     options.io.lstat(options.targetPath, { bigint: true }),
   ]);
-  _assertPublishedTempLink({ stats: tempStats, identity: options.identity });
-  _assertPublishedTempLink({ stats: targetStats, identity: options.identity });
+  _assertPublishedTempLink({ collection, stats: tempStats, identity });
+  _assertPublishedTempLink({ collection, stats: targetStats, identity });
   await options.io.unlink(options.tempPath);
 }
 
 /** Closes a failed temp and removes only its verified original inode. */
-export async function cleanupFailedPlanTempFile(
+export async function cleanupFailedRecordTempFile(
   options: Readonly<TempFileCleanupOptions>,
 ): Promise<void> {
   await options.handle?.close().catch(() => {
@@ -115,14 +133,17 @@ export async function cleanupFailedPlanTempFile(
   if (!options.wasCreated) {
     return;
   }
+  const { workflow } = RECORD_WORDING[options.ref.collection];
   try {
     await assertHeldLockIntact(options);
     if (options.identity === undefined) {
-      throw new Error("Planning temp identity was not captured.");
+      throw new Error(
+        `${capitalizeLabel(workflow)} temp identity was not captured.`,
+      );
     }
     assertPrivateRegularFileStats({
       stats: await options.io.lstat(options.tempPath, { bigint: true }),
-      label: "planning temp cleanup",
+      label: `${workflow} temp cleanup`,
       expectedIdentity: options.identity,
     });
     await options.io.unlink(options.tempPath);
@@ -135,19 +156,20 @@ export async function cleanupFailedPlanTempFile(
 async function _verifyTempStats(
   options: Readonly<OpenTempFileOptions & { expectedSize: bigint }>,
 ): Promise<void> {
+  const tempLabel = _buildTempLabel(options);
   const [handleStats, pathStats] = await Promise.all([
     options.handle.stat({ bigint: true }),
     options.io.lstat(options.tempPath, { bigint: true }),
   ]);
   assertPrivateRegularFileStats({
     stats: handleStats,
-    label: `planning ${options.filePrefix} temp handle`,
+    label: `${tempLabel} handle`,
     expectedIdentity: options.identity,
     expectedSize: options.expectedSize,
   });
   assertPrivateRegularFileStats({
     stats: pathStats,
-    label: `planning ${options.filePrefix} temp path`,
+    label: `${tempLabel} path`,
     expectedIdentity: options.identity,
     expectedSize: options.expectedSize,
   });
@@ -160,6 +182,7 @@ async function _writeSyncAndVerifyTempHandle(
   await _verifyTempStats({ ...options, expectedSize: 0n });
   await assertHeldLockIntact(options);
   await writeAllFileBytes({
+    collection: options.ref.collection,
     fileHandle: options.handle,
     payload: options.payload,
   });
@@ -187,7 +210,7 @@ async function _writeAndCloseTempFile(
     wasCreated = true;
     identity = assertPrivateRegularFileStats({
       stats: await handle.stat({ bigint: true }),
-      label: `planning ${options.filePrefix} temp file`,
+      label: `${_buildTempLabel(options)} file`,
       expectedSize: 0n,
     });
     await _writeSyncAndVerifyTempHandle({
@@ -201,7 +224,7 @@ async function _writeAndCloseTempFile(
     await handleToClose.close();
     return { tempPath: options.tempPath, identity };
   } catch (error: unknown) {
-    await cleanupFailedPlanTempFile({
+    await cleanupFailedRecordTempFile({
       ...options,
       handle,
       tempPath: options.tempPath,
@@ -212,17 +235,21 @@ async function _writeAndCloseTempFile(
   }
 }
 
-/** Writes and syncs an exclusive temp bound to the held run directory. */
-export async function writeSyncedPlanTempFile(
+/** Writes and syncs an exclusive temp bound to the held record directory. */
+export async function writeSyncedRecordTempFile(
   options: Readonly<TempFileWriteOptions>,
 ): Promise<{ tempPath: string; identity: FileIdentity }> {
   if (options.payload.byteLength > options.maxBytes) {
+    const fileLabel = buildRecordFileLabel({
+      collection: options.ref.collection,
+      filePrefix: options.filePrefix,
+    });
     throw new Error(
-      `Planning ${options.filePrefix} exceeds ${options.maxBytes} byte cap.`,
+      `${capitalizeLabel(fileLabel)} exceeds ${options.maxBytes} byte cap.`,
     );
   }
   const tempPath = join(
-    options.lock.directories.runDirectory,
+    options.lock.directories.recordDirectory,
     `.${options.filePrefix}-${generateStorageHexId()}.tmp`,
   );
   return _writeAndCloseTempFile({ ...options, tempPath });

@@ -1,3 +1,5 @@
+import { RecordLockedError } from "../../privateRecords/recordLockError.ts";
+
 /** Refuses a held or leftover lock without abandoning a possibly live run. */
 export class PlanRunLockedError extends Error {
   /** Recovery guidance shared by locked reads and writes. */
@@ -11,5 +13,22 @@ export class PlanRunLockedError extends Error {
       options,
     );
     this.name = "PlanRunLockedError";
+  }
+}
+
+/** Runs shared record code, reporting a refused lock as planning's error. */
+export async function withPlanRunLockedError<TResult>(
+  options: Readonly<{ runId: string; run: () => Promise<TResult> }>,
+): Promise<TResult> {
+  try {
+    return await options.run();
+  } catch (error: unknown) {
+    if (!(error instanceof RecordLockedError)) {
+      throw error;
+    }
+    throw new PlanRunLockedError(
+      options.runId,
+      error.cause === undefined ? undefined : { cause: error.cause },
+    );
   }
 }

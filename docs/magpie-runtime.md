@@ -2622,7 +2622,9 @@ searching for a latest run.
 `birds/magpie/src/planning/decision/` (`revalidatePlan()`, `decidePlan()`)
 persist resumable planning state and one digest-bound decision privately under
 `<MAGPIE_HOME>/plans/<id>/` without creating checkpoints, modifying the
-workspace, or executing project checks.
+workspace, or executing project checks. The directory, lock, marker, and
+publication code behind them is shared with builds: see
+[M7 Shared Private Records](#m7-shared-private-records).
 
 - **Private layout, strict bounds, and serialization:** Run identifiers are
   allocated via `generateStorageHexId()` before the first workspace scan and
@@ -3228,3 +3230,51 @@ No live canary was repeated at integration. The last one ran at
 mechanical and product checks passed, but its worker returned a failing verdict
 because the model's wording of one generated task was ambiguous. Earlier live
 results above remain historical evidence at their stated revisions.
+
+## M7 Shared Private Records
+
+`birds/magpie/src/privateRecords/` holds the private-file code that M6 wrote for
+plans, so that builds use the same directories, locks, and publication steps
+instead of a second copy. This is only the file layer: nothing creates a build
+record yet.
+
+```text
+<MAGPIE_HOME>/
+  plans/<id>/    progress.json, draft.json, decision.json
+  builds/<id>/   build.json, step.json, handoff.json, publication.json, undone/
+```
+
+- **Record reference:** Creating, locking, writing, or reading a record takes a
+  `RecordRef`: the validated workspace `scope`, the `collection` (`plans` or
+  `builds`), the 32-character lowercase hex `id`, and the `remedy` sentence that
+  ends its recovery errors.
+  The caller supplies the remedy because the right next step differs between a
+  plan and a build.
+- **Same rules for both collections:** The collection directory and the record
+  directory must be real, owned `0700` directories, and every file an owned
+  `0600` single-link file. A symlinked directory, a wrong mode, or an invalid ID
+  is refused.
+- **Closed list of names:** `RECORD_ENTRY_NAMES` lists what each collection
+  may keep: its files, plus the `undone/` directory for builds. A write or read of any other name is refused before the file is
+  touched, and an unlisted entry found on disk counts as an interrupted artifact
+  and closes the record. A store that adds a file must list it there first.
+- **Two ways to write:** `replaceRecordFile()` swaps a file with `rename`.
+  `publishExclusiveRecordFile()` uses `link` and never overwrites. Both need the
+  lock from `withRecordLock()` and sync the file and its directory. If the
+  outcome is uncertain once publication starts, the record keeps
+  `.publication-blocked` and stays closed. Publishing exclusively onto an
+  existing file also blocks the record, so check for the file first.
+- **Reading:** `readRecordFile()` verifies the directories and the absent marker
+  before and after the read. It works while the caller holds the lock, so it does
+  not refuse a held one. A reader outside the lock that must refuse one calls
+  `assertCleanRecordEntries()` with `allowLock: false`.
+- **Errors:** `RECORD_WORDING` gives each collection its own words, so plan
+  errors read exactly as they did in M6 ("Planning run ...") and build errors
+  read "Delivery record ...". A held lock throws `RecordLockedError`, which
+  planning converts to its own `PlanRunLockedError`.
+
+The functions that planning calls in `birds/magpie/src/planning/store/` keep
+their names, signatures, and messages. They build a `plans` reference in `planRecordHelpers.ts` and call
+the shared code. Records already on disk stay valid: file names, modes, and the
+marker format did not change, and the marker stores the record ID under `runId`
+for both collections.

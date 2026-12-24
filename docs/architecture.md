@@ -289,12 +289,13 @@ supervised live verification evidence on Ollama `0.40.21`.
 `birds/magpie/src/main.ts` reserves only a leading `--magpie-plan` (including
 malformed `--magpie-plan=...` forms so planning errors never fall back to
 ordinary coding) while keeping ordinary `runBird()` launches, brand, extension
-order, locked model, and per-bird isolation unchanged. Planning runs entirely
-within `birds/magpie/src/planning/` (`invocationHelpers.ts`, `args/`,
+order, locked model, and per-bird isolation unchanged. Planning runs within `birds/magpie/src/planning/` (`invocationHelpers.ts`, `args/`,
 `runPlanning/`, `review/`, `records/`, `applyAnswers/`, `workspace/`,
 `baseline/`, `store/`, `decision/`, `readPolicy/`, `pinnedReadTool/`,
 `conversation/`, `citations/`, and `sharedHelpers/`) without modifying
-`@avandar/aiviary-core`, `birds/magpie-legacy`, or sealed M2 baselines:
+`@avandar/aiviary-core`, `birds/magpie-legacy`, or sealed M2 baselines. `store/`
+keeps its files through `birds/magpie/src/privateRecords/`, the private file code
+that M7 build records under `<MAGPIE_HOME>/builds/<id>/` share:
 
 - **Commands and states:** New runs (`--goal` or one literal after `--`,
   optional `--depth standard|full`, unchanged M5 `--magpie-checks`, optional

@@ -1,29 +1,46 @@
 import { constants as fsConstants } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { assertPrivateRegularFileStats } from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
-import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
-import { PLANNING_RECORD_VERSION } from "../records/recordsPathHelpers.ts";
+import { assertPrivateRegularFileStats } from "../guards/checkpoint/storageHelpers/storageHelpers.ts";
 import type {
-  EffectivePlanStoreIo,
-  VerifiedPlanDirectories,
-} from "./store.types.ts";
+  EffectiveRecordIo,
+  RecordCollection,
+  RecordRef,
+  VerifiedRecordDirectories,
+} from "./privateRecords.types.ts";
 import {
   BLOCKING_MARKER_FILENAME,
+  BLOCKING_MARKER_VERSION,
   PRIVATE_FILE_MODE,
-} from "./store.constants.ts";
+} from "./privateRecords.constants.ts";
 import {
-  assertPlanDirectoryChain,
+  assertRecordDirectoryChain,
   syncPrivateDirectory,
   writeAllFileBytes,
-} from "./storeDirectoryHelpers.ts";
+} from "./recordDirectoryHelpers.ts";
+import {
+  buildRecordDirectoryLabel,
+  buildRecordFileLabel,
+} from "./recordPrimitivesHelpers.ts";
+
+type BlockingMarkerContext = {
+  ref: RecordRef;
+  directories: VerifiedRecordDirectories;
+  io: EffectiveRecordIo;
+};
+
+/** Builds the label of a record's marker: "planning blocking marker". */
+function _buildMarkerLabel(collection: RecordCollection): string {
+  return buildRecordFileLabel({ collection, filePrefix: "blocking marker" });
+}
 
 /** Best-effort opens, verifies, writes, and syncs `.publication-blocked`. */
 async function _writeBlockingMarkerFile(
   options: Readonly<{
+    collection: RecordCollection;
     markerPath: string;
     payload: Buffer;
-    io: EffectivePlanStoreIo;
+    io: EffectiveRecordIo;
   }>,
 ): Promise<boolean> {
   const flags =
@@ -37,9 +54,13 @@ async function _writeBlockingMarkerFile(
     );
     assertPrivateRegularFileStats({
       stats: await handle.stat({ bigint: true }),
-      label: "planning blocking marker",
+      label: _buildMarkerLabel(options.collection),
     });
-    await writeAllFileBytes({ fileHandle: handle, payload: options.payload });
+    await writeAllFileBytes({
+      collection: options.collection,
+      fileHandle: handle,
+      payload: options.payload,
+    });
     await handle.sync();
     return true;
   } catch {
@@ -53,14 +74,19 @@ async function _writeBlockingMarkerFile(
   }
 }
 
-/** Encodes the JSON payload written into `.publication-blocked`. */
+/**
+ * Encodes the JSON payload written into `.publication-blocked`.
+ *
+ * Every collection stores its record ID under `runId`, the key plans already
+ * use on disk.
+ */
 function _buildBlockingMarkerPayload(
-  options: Readonly<{ runId: string; stage: string }>,
+  options: Readonly<{ recordId: string; stage: string }>,
 ): Buffer {
   return Buffer.from(
     `${JSON.stringify({
-      version: PLANNING_RECORD_VERSION,
-      runId: options.runId,
+      version: BLOCKING_MARKER_VERSION,
+      runId: options.recordId,
       stage: options.stage,
       recordedAt: new Date().toISOString(),
     })}\n`,
@@ -69,20 +95,15 @@ function _buildBlockingMarkerPayload(
 }
 
 /** Verifies `directories` still match expected identities without throwing. */
-async function _isPlanDirectoryChainIntact(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    directories: VerifiedPlanDirectories;
-    runId: string;
-    io: EffectivePlanStoreIo;
-  }>,
+async function _isRecordDirectoryChainIntact(
+  options: Readonly<BlockingMarkerContext>,
 ): Promise<boolean> {
   try {
-    await assertPlanDirectoryChain({
-      scope: options.scope,
-      runId: options.runId,
-      expectedPlansIdentity: options.directories.plansDirectoryIdentity,
-      expectedRunIdentity: options.directories.runDirectoryIdentity,
+    await assertRecordDirectoryChain({
+      ref: options.ref,
+      expectedCollectionIdentity:
+        options.directories.collectionDirectoryIdentity,
+      expectedRecordIdentity: options.directories.recordDirectoryIdentity,
       io: options.io,
     });
     return true;
@@ -91,27 +112,21 @@ async function _isPlanDirectoryChainIntact(
   }
 }
 
-/** Syncs `runDirectory` and confirms `.publication-blocked` is intact. */
+/** Syncs the record directory and confirms the marker is intact. */
 async function _syncAndVerifyBlockingMarker(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    directories: VerifiedPlanDirectories;
-    runId: string;
-    markerPath: string;
-    io: EffectivePlanStoreIo;
-  }>,
+  options: Readonly<BlockingMarkerContext & { markerPath: string }>,
 ): Promise<boolean> {
   try {
     await syncPrivateDirectory({
-      directoryPath: options.directories.runDirectory,
-      expectedIdentity: options.directories.runDirectoryIdentity,
-      label: "plan run directory",
+      directoryPath: options.directories.recordDirectory,
+      expectedIdentity: options.directories.recordDirectoryIdentity,
+      label: buildRecordDirectoryLabel(options.ref.collection),
       io: options.io,
     });
   } catch {
     return false;
   }
-  if (!(await _isPlanDirectoryChainIntact(options))) {
+  if (!(await _isRecordDirectoryChainIntact(options))) {
     return false;
   }
   try {
@@ -120,7 +135,7 @@ async function _syncAndVerifyBlockingMarker(
     });
     assertPrivateRegularFileStats({
       stats: markerStats,
-      label: "planning blocking marker",
+      label: _buildMarkerLabel(options.ref.collection),
     });
     return true;
   } catch {
@@ -130,25 +145,20 @@ async function _syncAndVerifyBlockingMarker(
 
 /** Verifies parent dir chain, writes, and fsyncs `.publication-blocked`. */
 export async function recordBlockingMarker(
-  options: Readonly<{
-    scope: WorkspaceScope;
-    directories: VerifiedPlanDirectories;
-    runId: string;
-    stage: string;
-    io: EffectivePlanStoreIo;
-  }>,
+  options: Readonly<BlockingMarkerContext & { stage: string }>,
 ): Promise<boolean> {
-  if (!(await _isPlanDirectoryChainIntact(options))) {
+  if (!(await _isRecordDirectoryChainIntact(options))) {
     return false;
   }
   const markerPath = join(
-    options.directories.runDirectory,
+    options.directories.recordDirectory,
     BLOCKING_MARKER_FILENAME,
   );
   const wroteAndSynced = await _writeBlockingMarkerFile({
+    collection: options.ref.collection,
     markerPath,
     payload: _buildBlockingMarkerPayload({
-      runId: options.runId,
+      recordId: options.ref.id,
       stage: options.stage,
     }),
     io: options.io,
