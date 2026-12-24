@@ -1,3 +1,9 @@
+import {
+  clearRpcChildDeadline,
+  failRpcChild,
+  failStartupWithStderr,
+} from "../../rpcChild/rpcProcessHelpers.ts";
+import { clearStartupStderr } from "../../rpcChild/rpcStderrHelpers.ts";
 import { MAGPIE_RUNTIME_STATUS_KEY } from "../../runtime/session/buildStatus.ts";
 import {
   MAGPIE_PLAN_STATUS_KEY,
@@ -12,11 +18,6 @@ import {
   findSettlementFailureReason,
   onPromptTurnOrMessageEvent,
 } from "./conversationMessageHelpers.ts";
-import {
-  failConversation,
-  failStartupWithStderr,
-} from "./conversationProcessHelpers.ts";
-import { clearStartupStderr } from "./conversationStderrHelpers.ts";
 
 const _FORBIDDEN_DIALOG_METHODS = new Set([
   "confirm",
@@ -34,10 +35,7 @@ function _completeStartupIfReady(
     return;
   }
   const startup = state.startup;
-  if (startup.timer !== undefined) {
-    clearTimeout(startup.timer);
-    startup.timer = undefined;
-  }
+  clearRpcChildDeadline(state);
   state.startup = undefined;
   state.phase = "idle";
   clearStartupStderr(state);
@@ -82,7 +80,7 @@ function _onPlanningStatusUpdate(
     return;
   }
   if (payload?.phase === "ready") {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error("Unexpected duplicate planning readiness status."),
     });
@@ -122,7 +120,7 @@ function _onRuntimeStatusUpdate(
     failStartupWithStderr({ state, fallbackMessage, sendAbort: true });
     return;
   }
-  failConversation({ state, error: new Error(fallbackMessage) });
+  failRpcChild({ state, error: new Error(fallbackMessage) });
 }
 
 /** Handles one `extension_ui_request` event from the RPC stream. */
@@ -132,7 +130,7 @@ function _onExtensionUiRequest(
 ): void {
   const method = event["method"];
   if (typeof method === "string" && _FORBIDDEN_DIALOG_METHODS.has(method)) {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(
         `Unexpected interactive RPC UI request (${method}) in planning mode.`,
@@ -159,7 +157,7 @@ function _acceptPromptResponse(
   event: Readonly<Record<string, unknown>>,
 ): void {
   if (activePrompt.responseReceived) {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(
         "Received duplicate RPC response for active planning prompt.",
@@ -173,7 +171,7 @@ function _acceptPromptResponse(
       typeof event["error"] === "string"
         ? event["error"]
         : "Prompt preflight failed.";
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(`Planning prompt rejected: ${errorMessage}`),
     });
@@ -182,7 +180,7 @@ function _acceptPromptResponse(
   const data = event["data"];
   const disposition = isPlainRecord(data) ? data["disposition"] : undefined;
   if (disposition !== "started") {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(
         `Planning prompt was not started (disposition=${String(disposition)}).`,
@@ -207,14 +205,14 @@ function _onRpcResponse(
     return;
   }
   if (event["command"] === "parse" && event["success"] === false) {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error("Planning RPC child reported a protocol parse fault."),
     });
     return;
   }
   if (state.phase !== "prompting" || state.activePrompt === undefined) {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(
         "Received unexpected RPC response while no prompt was active.",
@@ -223,7 +221,7 @@ function _onRpcResponse(
     return;
   }
   if (id !== state.activePrompt.commandId || event["command"] !== "prompt") {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(
         "Received mismatched RPC command response during prompt.",
@@ -240,7 +238,7 @@ function _onAgentSettled(
   event: Readonly<Record<string, unknown>>,
 ): void {
   if (state.phase !== "prompting" || state.activePrompt === undefined) {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(
         "Received unexpected agent_settled without an active prompt.",
@@ -251,7 +249,7 @@ function _onAgentSettled(
   const activePrompt = state.activePrompt;
   const failureReason = findSettlementFailureReason({ activePrompt, event });
   if (failureReason !== undefined || activePrompt.candidateText === undefined) {
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(
         failureReason ?? "Incomplete planning prompt settlement.",
@@ -259,10 +257,7 @@ function _onAgentSettled(
     });
     return;
   }
-  if (activePrompt.timer !== undefined) {
-    clearTimeout(activePrompt.timer);
-    activePrompt.timer = undefined;
-  }
+  clearRpcChildDeadline(state);
   const finalText = activePrompt.candidateText;
   const finalReads = activePrompt.readTracker.getReads();
   state.activePrompt = undefined;
@@ -287,7 +282,7 @@ export function dispatchRpcEvent(
       typeof event["error"] === "string"
         ? event["error"]
         : "Extension failed inside planning child.";
-    failConversation({
+    failRpcChild({
       state,
       error: new Error(`Planning extension error: ${message}`),
     });

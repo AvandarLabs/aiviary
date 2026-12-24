@@ -318,9 +318,11 @@ within `birds/magpie/src/planning/` (`invocationHelpers.ts`, `args/`,
   planning RPC child launches (in addition to `vendor/read-dir-redirect.ts`
   self-disabling in planning mode), and emits authenticated `magpie-plan`
   readiness and settlement statuses. The parent closes and reaps the child on
-  pause, failure, and before publishing any draft. `store/` keeps the private
-  state through `birds/magpie/src/privateRecords/`, the file code that M7 build
-  records under `<MAGPIE_HOME>/builds/<id>/` will share.
+  pause, failure, and before publishing any draft. `conversation/` launches,
+  reads, and stops that child through `birds/magpie/src/rpcChild/`, the process
+  code that M7 build children will share. `store/` keeps the private state
+  through `birds/magpie/src/privateRecords/`, the file code that M7 build records
+  under `<MAGPIE_HOME>/builds/<id>/` will share.
 - **M7 handoff boundary:** Planning never mutates the workspace, executes
   project checks, unlocks editing tools, or starts a build. Approving a pending
   draft writes one exclusive digest-bound `decision.json` receipt and exits;

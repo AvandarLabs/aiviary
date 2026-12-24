@@ -1,5 +1,21 @@
 import { randomBytes } from "node:crypto";
 import { isAbsolute } from "node:path";
+import {
+  createRpcChildState,
+  createRpcChildTimeouts,
+} from "../../rpcChild/createRpcChildState.ts";
+import type {
+  ConversationChildProcess,
+  ConversationTimeouts,
+} from "../../rpcChild/rpcChild.types.ts";
+import { attachRpcChildListeners } from "../../rpcChild/rpcListenerHelpers.ts";
+import {
+  armRpcChildDeadline,
+  failRpcChild,
+  failStartupWithStderr,
+  teardownAndReap,
+  writeJsonLineSafely,
+} from "../../rpcChild/rpcProcessHelpers.ts";
 import { createVisibleReadTracker } from "../citations/citationsHelpers.ts";
 import { PLAN_CORRELATION_PATTERN } from "../readPolicy/readPolicyArgvHelpers.ts";
 import { PLAN_RUN_ID_PATTERN } from "../records/recordsPathHelpers.ts";
@@ -7,33 +23,12 @@ import { isWellFormedUtf16 } from "../sharedHelpers/jsonObjectHelpers.ts";
 import type {
   ActivePromptState,
   Conversation,
-  ConversationChildProcess,
   ConversationPromptResult,
   ConversationState,
-  ConversationTimeouts,
   OpenConversationOptions,
-  ProcessExitOutcome,
 } from "./conversation.types.ts";
-import {
-  PLANNING_KILL_GRACE_MS,
-  PLANNING_PROMPT_TIMEOUT_MS,
-  PLANNING_SHUTDOWN_GRACE_MS,
-  PLANNING_STARTUP_TIMEOUT_MS,
-} from "./conversation.constants.ts";
-import {
-  consumeStdoutChunk,
-  onStdoutEnd,
-} from "./conversationFramingHelpers.ts";
-import {
-  attachProcessListeners,
-  defaultKillProcessGroup,
-  failConversation,
-  failStartupWithStderr,
-  teardownAndReap,
-  writeJsonLineSafely,
-} from "./conversationProcessHelpers.ts";
+import { dispatchRpcEvent } from "./dispatchRpcEvent.ts";
 import { spawnPlanningChildProcess } from "./spawnPlanningChildProcess.ts";
-import { createInitialStartupStderrState } from "./conversationStderrHelpers.ts";
 
 export type {
   Conversation,
@@ -53,44 +48,11 @@ type CreateConversationStateOptions = {
 };
 
 type CreateActivePromptStateOptions = {
-  state: ConversationState;
   ordinal: number;
   commandId: string;
   resolve: (result: ConversationPromptResult) => void;
   reject: (error: Error) => void;
 };
-
-/** Validates a positive safe millisecond timeout parameter. */
-function _assertPositiveTimeout(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new Error(`${label} must be a positive integer.`);
-  }
-  return value;
-}
-
-/** Validates and defaults all timeout options for `openConversation`. */
-function _buildConversationTimeouts(
-  options: Readonly<OpenConversationOptions>,
-): ConversationTimeouts {
-  return {
-    startupTimeoutMs: _assertPositiveTimeout(
-      options.startupTimeoutMs ?? PLANNING_STARTUP_TIMEOUT_MS,
-      "startupTimeoutMs",
-    ),
-    promptTimeoutMs: _assertPositiveTimeout(
-      options.promptTimeoutMs ?? PLANNING_PROMPT_TIMEOUT_MS,
-      "promptTimeoutMs",
-    ),
-    shutdownGraceMs: _assertPositiveTimeout(
-      options.shutdownGraceMs ?? PLANNING_SHUTDOWN_GRACE_MS,
-      "shutdownGraceMs",
-    ),
-    killGraceMs: _assertPositiveTimeout(
-      options.killGraceMs ?? PLANNING_KILL_GRACE_MS,
-      "killGraceMs",
-    ),
-  };
-}
 
 /** Validates required `openConversation` path, runId, and signal inputs. */
 function _assertValidOpenInputs(
@@ -151,25 +113,16 @@ function _validatePromptPreconditions(
   }
   if (state.signal?.aborted) {
     const cancelError = new Error("Planning conversation was cancelled.");
-    failConversation({ state, error: cancelError });
+    failRpcChild({ state, error: cancelError });
     return cancelError;
   }
   return undefined;
 }
 
-/** Creates fresh per-prompt mutable tracking state with armed timeout. */
+/** Creates fresh per-prompt mutable tracking state. */
 function _createActivePromptState(
   options: Readonly<CreateActivePromptStateOptions>,
 ): ActivePromptState {
-  const timer = setTimeout(() => {
-    failConversation({
-      state: options.state,
-      error: new Error(
-        `Planning prompt ${options.ordinal} timed out after ${options.state.timeouts.promptTimeoutMs} ms.`,
-      ),
-    });
-  }, options.state.timeouts.promptTimeoutMs);
-  timer.unref?.();
   return {
     ordinal: options.ordinal,
     commandId: options.commandId,
@@ -181,10 +134,26 @@ function _createActivePromptState(
     settledStatusInvalid: false,
     settledStatusCount: 0,
     readTracker: createVisibleReadTracker(),
-    timer,
     resolve: options.resolve,
     reject: options.reject,
   };
+}
+
+/** Fails the conversation when prompt `ordinal` does not settle in time. */
+function _armPromptDeadline(state: ConversationState, ordinal: number): void {
+  const { promptTimeoutMs } = state.timeouts;
+  armRpcChildDeadline({
+    state,
+    timeoutMs: promptTimeoutMs,
+    onExpired: () => {
+      failRpcChild({
+        state,
+        error: new Error(
+          `Planning prompt ${ordinal} timed out after ${promptTimeoutMs} ms.`,
+        ),
+      });
+    },
+  });
 }
 
 /** Sends one serial planning prompt and awaits authenticated settlement. */
@@ -204,20 +173,20 @@ async function _sendPlanningPrompt(
   const commandId = `plan-prompt-${ordinal}`;
   return new Promise<ConversationPromptResult>((resolve, reject) => {
     state.activePrompt = _createActivePromptState({
-      state,
       ordinal,
       commandId,
       resolve,
       reject,
     });
     state.phase = "prompting";
+    _armPromptDeadline(state, ordinal);
     if (
       !writeJsonLineSafely({
         state,
         payload: { id: commandId, type: "prompt", message },
       })
     ) {
-      failConversation({
+      failRpcChild({
         state,
         error: new Error("Failed to write prompt to planning RPC child stdin."),
         sendAbort: false,
@@ -232,16 +201,11 @@ function _closePlanningConversation(state: ConversationState): Promise<void> {
     return state.closePromise;
   }
   state.closePromise = (async (): Promise<void> => {
-    if (state.phase === "prompting" && state.activePrompt !== undefined) {
-      const activePrompt = state.activePrompt;
-      state.activePrompt = undefined;
-      state.phase = "closed";
-      state.failedByOperation = true;
-      await teardownAndReap({ state, sendAbort: true });
-      activePrompt.reject(
-        new Error("Planning conversation closed before prompt settled."),
-      );
-      return;
+    if (state.phase === "prompting") {
+      failRpcChild({
+        state,
+        error: new Error("Planning conversation closed before prompt settled."),
+      });
     }
     if (state.failedByOperation) {
       await teardownAndReap({ state, sendAbort: false });
@@ -271,76 +235,65 @@ function _closePlanningConversation(state: ConversationState): Promise<void> {
   return state.closePromise;
 }
 
+/** Rejects whichever startup or prompt is pending once the child is gone. */
+function _rejectPendingOperation(state: ConversationState, error: Error): void {
+  const pendingOperation = state.startup ?? state.activePrompt;
+  state.startup = undefined;
+  state.activePrompt = undefined;
+  pendingOperation?.reject(error);
+}
+
 /** Creates initial mutable `ConversationState` for a newly spawned child. */
 function _createConversationState(
   options: Readonly<CreateConversationStateOptions>,
-): {
-  state: ConversationState;
-  resolveExit: (outcome: ProcessExitOutcome) => void;
-} {
-  let resolveExit!: (outcome: ProcessExitOutcome) => void;
-  const exitPromise = new Promise<ProcessExitOutcome>((resolve) => {
-    resolveExit = resolve;
-  });
-  const state: ConversationState = {
-    scope: options.openOptions.scope,
-    runId: options.openOptions.runId,
-    correlation: options.correlation,
+): ConversationState {
+  const { openOptions } = options;
+  const childState = createRpcChildState({
+    hooks: {
+      label: "planning",
+      onEvent: (event) => {
+        dispatchRpcEvent({ state, event });
+      },
+      onFailure: (error) => {
+        _rejectPendingOperation(state, error);
+      },
+    },
     child: options.child,
     isDetached: options.isDetached,
     timeouts: options.timeouts,
-    signal: options.openOptions.signal,
-    killProcessGroup:
-      options.openOptions.killProcessGroup ?? defaultKillProcessGroup,
-    abortCommandIds: new Set(),
-    frameBuffer: { chunks: [], pendingBytes: 0 },
-    startupStderr: createInitialStartupStderrState(),
-    exitPromise,
-    phase: "starting",
+    signal: openOptions.signal,
+    killProcessGroup: openOptions.killProcessGroup,
+  });
+  const state: ConversationState = Object.assign(childState, {
+    scope: openOptions.scope,
+    runId: openOptions.runId,
+    correlation: options.correlation,
     sawRuntimeStartupStatus: false,
     promptOrdinal: 0,
-    abortCounter: 0,
     startup: undefined,
     activePrompt: undefined,
-    exitOutcome: undefined,
-    teardownPromise: undefined,
     closePromise: undefined,
-    closingInitiated: false,
-    escalatedToSignal: false,
-    failedByOperation: false,
-    idleFailure: undefined,
-    onAbortSignal: undefined,
-  };
-  return { state, resolveExit };
+  });
+  return state;
 }
 
-/** Arms startup timeout and abort listener, returning the readiness promise. */
-function _armStartupAndSignal(
-  state: ConversationState,
-  startupTimeoutMs: number,
-): Promise<void> {
-  const readyPromise = new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
+/** Arms the startup deadline and returns the readiness promise. */
+function _awaitReadiness(state: ConversationState): Promise<void> {
+  const { startupTimeoutMs } = state.timeouts;
+  armRpcChildDeadline({
+    state,
+    timeoutMs: startupTimeoutMs,
+    onExpired: () => {
       failStartupWithStderr({
         state,
         fallbackMessage: `Planning RPC child timed out waiting for readiness after ${startupTimeoutMs} ms.`,
         sendAbort: true,
       });
-    }, startupTimeoutMs);
-    timer.unref?.();
-    state.startup = { timer, resolve, reject };
+    },
   });
-  if (state.signal !== undefined) {
-    const onAbort = (): void => {
-      failConversation({
-        state,
-        error: new Error("Planning conversation was cancelled."),
-      });
-    };
-    state.onAbortSignal = onAbort;
-    state.signal.addEventListener("abort", onAbort, { once: true });
-  }
-  return readyPromise;
+  return new Promise<void>((resolve, reject) => {
+    state.startup = { resolve, reject };
+  });
 }
 
 /**
@@ -353,7 +306,7 @@ export async function openConversation(
   options: Readonly<OpenConversationOptions>,
 ): Promise<Conversation> {
   _assertValidOpenInputs(options);
-  const timeouts = _buildConversationTimeouts(options);
+  const timeouts = createRpcChildTimeouts(options);
   const correlation =
     options.generateCorrelation?.() ?? randomBytes(16).toString("hex");
   if (!PLAN_CORRELATION_PATTERN.test(correlation)) {
@@ -365,20 +318,15 @@ export async function openConversation(
     correlation,
     isDetached,
   });
-  const { state, resolveExit } = _createConversationState({
+  const state = _createConversationState({
     openOptions: options,
     correlation,
     child,
     isDetached,
     timeouts,
   });
-  const readyPromise = _armStartupAndSignal(state, timeouts.startupTimeoutMs);
-  attachProcessListeners({
-    state,
-    resolveExit,
-    onStdoutChunk: consumeStdoutChunk,
-    onStdoutEnd,
-  });
+  const readyPromise = _awaitReadiness(state);
+  attachRpcChildListeners(state);
   await readyPromise;
   return {
     prompt: (message: string) => {

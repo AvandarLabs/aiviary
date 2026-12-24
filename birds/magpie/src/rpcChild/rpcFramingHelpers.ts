@@ -1,31 +1,39 @@
-import { isPlainRecord } from "../sharedHelpers/jsonObjectHelpers.ts";
-import type { ConversationState } from "./conversation.types.ts";
-import { MAX_RPC_FRAME_BYTES } from "./conversation.constants.ts";
+import { isPlainRecord } from "../guards/shell/footerHelpers.ts";
+import type { RpcChildState } from "./rpcChild.types.ts";
 import {
-  failConversation,
-  failStartupWithStderr,
-} from "./conversationProcessHelpers.ts";
-import { dispatchRpcEvent } from "./dispatchRpcEvent.ts";
+  MAX_RPC_FRAME_BYTES,
+  RPC_CHILD_WORDING,
+} from "./rpcChild.constants.ts";
+import { failRpcChild, failStartupWithStderr } from "./rpcProcessHelpers.ts";
 
 const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
   fatal: true,
   ignoreBOM: true,
 });
 
+/** Fails the child with `detail` after its workflow name and `RPC`. */
+function _failFraming(
+  options: Readonly<{ state: RpcChildState; detail: string; cause?: unknown }>,
+): void {
+  const { state, detail, cause } = options;
+  const { title } = RPC_CHILD_WORDING[state.hooks.label];
+  failRpcChild({
+    state,
+    error: new Error(
+      `${title} RPC ${detail}`,
+      cause === undefined ? undefined : { cause },
+    ),
+  });
+}
+
 /** Decodes one byte-bounded frame buffer as strict UTF-8 JSON object. */
-function _processFrameBuffer(
-  state: ConversationState,
-  rawFrame: Buffer,
-): boolean {
+function _processFrameBuffer(state: RpcChildState, rawFrame: Buffer): boolean {
   const trimmedFrame =
     rawFrame.byteLength > 0 && rawFrame[rawFrame.byteLength - 1] === 0x0d
       ? rawFrame.subarray(0, rawFrame.byteLength - 1)
       : rawFrame;
   if (trimmedFrame.byteLength > MAX_RPC_FRAME_BYTES) {
-    failConversation({
-      state,
-      error: new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
-    });
+    _failFraming({ state, detail: "JSONL frame exceeded 4 MiB byte limit." });
     return false;
   }
   if (trimmedFrame.byteLength === 0) {
@@ -35,29 +43,24 @@ function _processFrameBuffer(
   try {
     parsed = JSON.parse(_STRICT_UTF8_DECODER.decode(trimmedFrame));
   } catch (error: unknown) {
-    failConversation({
+    _failFraming({
       state,
-      error: new Error(
-        "Planning RPC stream emitted invalid UTF-8 or malformed JSON.",
-        { cause: error },
-      ),
+      detail: "stream emitted invalid UTF-8 or malformed JSON.",
+      cause: error,
     });
     return false;
   }
   if (!isPlainRecord(parsed)) {
-    failConversation({
-      state,
-      error: new Error("Planning RPC stream emitted a non-object JSONL frame."),
-    });
+    _failFraming({ state, detail: "stream emitted a non-object JSONL frame." });
     return false;
   }
-  dispatchRpcEvent({ state, event: parsed });
+  state.hooks.onEvent(parsed);
   return state.phase !== "closed";
 }
 
 /** Appends or flushes one bounded piece against the 4 MiB pre-parse cap. */
 function _takeBoundedFrameOrFail(
-  state: ConversationState,
+  state: RpcChildState,
   piece: Buffer,
   isCompleteLine: boolean,
 ): Buffer | undefined {
@@ -65,10 +68,7 @@ function _takeBoundedFrameOrFail(
   if (nextBytes > MAX_RPC_FRAME_BYTES + 1) {
     state.frameBuffer.chunks = [];
     state.frameBuffer.pendingBytes = 0;
-    failConversation({
-      state,
-      error: new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
-    });
+    _failFraming({ state, detail: "JSONL frame exceeded 4 MiB byte limit." });
     return undefined;
   }
   if (!isCompleteLine) {
@@ -87,7 +87,7 @@ function _takeBoundedFrameOrFail(
 
 /** Consumes one incoming stdout `Buffer` chunk with pre-parse 4 MiB cap. */
 export function consumeStdoutChunk(
-  options: Readonly<{ state: ConversationState; chunk: Buffer }>,
+  options: Readonly<{ state: RpcChildState; chunk: Buffer }>,
 ): void {
   const { state, chunk } = options;
   let offset = 0;
@@ -110,7 +110,7 @@ export function consumeStdoutChunk(
 }
 
 /** Flushes trailing buffered bytes on stdout EOF and detects unexpected EOF. */
-export function onStdoutEnd(state: ConversationState): void {
+export function onStdoutEnd(state: RpcChildState): void {
   if (state.phase === "closed") {
     return;
   }
@@ -125,22 +125,23 @@ export function onStdoutEnd(state: ConversationState): void {
       return;
     }
   }
-  if (!state.closingInitiated) {
-    if (state.phase === "starting") {
-      failStartupWithStderr({
-        state,
-        fallbackMessage:
-          "Planning RPC child closed stdout before emitting planning readiness.",
-        sendAbort: false,
-      });
-      return;
-    }
-    failConversation({
+  if (state.closingInitiated) {
+    return;
+  }
+  const { title } = RPC_CHILD_WORDING[state.hooks.label];
+  if (state.phase === "starting") {
+    failStartupWithStderr({
       state,
-      error: new Error(
-        "Planning RPC child closed stdout unexpectedly before settlement.",
-      ),
+      fallbackMessage: `${title} RPC child closed stdout before emitting ${state.hooks.label} readiness.`,
       sendAbort: false,
     });
+    return;
   }
+  failRpcChild({
+    state,
+    error: new Error(
+      `${title} RPC child closed stdout unexpectedly before settlement.`,
+    ),
+    sendAbort: false,
+  });
 }

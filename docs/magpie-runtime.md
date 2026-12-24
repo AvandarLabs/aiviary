@@ -2833,7 +2833,9 @@ touching ordinary M5 launches or falling back to coding on any failure.
 `birds/magpie/src/planning/citations/citationsHelpers.ts` (`createVisibleReadTracker()`,
 `verifyFindings()`) run the parent side of the guarded planning RPC session
 and authenticate both model settlement and cited workspace lines before any
-planning progress or draft is saved.
+planning progress or draft is saved. The process launch, framing, stderr
+capture, timeouts, and reaping behind them are shared with builds: see
+[M7 Shared RPC Child](#m7-shared-rpc-child).
 
 - **Child launch, framing, and strict command allowlist:** `openConversation()`
   validates canonical `scope.cwd`, `scope.birdHome`, clean absolute `entry`,
@@ -2862,7 +2864,7 @@ planning progress or draft is saved.
   sent until an `extension_ui_request` with `method: "setStatus"`,
   `statusKey: "magpie-plan"`, `phase: "ready"`, `promptOrdinal: 0`, and
   matching `runId`, `correlation`, and `cwd` arrives within the 5-minute
-  startup timeout (`PLANNING_STARTUP_TIMEOUT_MS`). Only the sole initial
+  startup timeout (`RPC_STARTUP_TIMEOUT_MS`). Only the sole initial
   unready `magpie-runtime` `"blocked ·"` placeholder emitted before
   `"waiting ·"` or `"ready ·"` is permitted during startup; any subsequent
   `"blocked ·"` transition (including `"blocked ·"` -> `"waiting ·"` ->
@@ -2871,7 +2873,7 @@ planning progress or draft is saved.
   (`confirm`, `select`, `input`, `editor`), duplicate `ready` signal, process
   or stream error, or premature EOF fails closed immediately without waiting
   for the 5-minute timeout. Each serial `prompt()` is bounded to M4's
-  60-minute wall budget (`PLANNING_PROMPT_TIMEOUT_MS = WALL_BUDGET_MS`) and
+  60-minute wall budget (`RPC_PROMPT_TIMEOUT_MS = WALL_BUDGET_MS`) and
   requires all four conditions without retry: a single correlated `response`
   with `command: "prompt"`, `success: true`, and
   `data.disposition === "started"` (rejecting `"queued"`, `"handled"`, and
@@ -2891,9 +2893,9 @@ planning progress or draft is saved.
   when stdin is still writable, ends stdin, resumes and drains stdout/stderr,
   and awaits full child reaping before rejecting startup or any subsequent
   `prompt()` call. If the child does not exit within 5 seconds
-  (`PLANNING_SHUTDOWN_GRACE_MS`), Magpie sends `SIGTERM` to the owned POSIX
+  (`RPC_SHUTDOWN_GRACE_MS`), Magpie sends `SIGTERM` to the owned POSIX
   process group and escalates to `SIGKILL` (plus pipe destruction) after 5
-  more seconds (`PLANNING_KILL_GRACE_MS`). `close()` is idempotent, closes
+  more seconds (`RPC_KILL_GRACE_MS`). `close()` is idempotent, closes
   stdin and reaps the child with the same escalation schedule, and rejects any
   abnormal child exit (nonzero exit code, signal termination, spawn error,
   escalated kill, or unexpected idle crash) before publishing a draft or
@@ -3279,3 +3281,45 @@ their names, signatures, and messages. They build a `plans` reference in
 `planRecordHelpers.ts` and call the shared code. Records already on disk stay
 valid: file names, modes, and the marker format did not change, and the marker
 stores the record ID under `runId` for both collections.
+
+## M7 Shared RPC Child
+
+`birds/magpie/src/rpcChild/` holds the parent-side process code that M6 wrote for
+planning, so that a build child is launched, read, and stopped the same way
+instead of by a second copy. This is only the process layer: planning uses it
+today, and no build child exists yet.
+
+| Shared code owns                                              | Each workflow keeps                                         |
+| ------------------------------------------------------------- | ----------------------------------------------------------- |
+| Launch: Node, no shell, private pipes, environment allowlist  | Its fixed RPC arguments, run ID, and nonce                  |
+| 4 MiB JSONL framing and strict UTF-8 decoding                 | What each event means: status, responses, settlement        |
+| Startup stderr capture and Magpie's own refusal line          | When the child counts as ready                              |
+| The one pending deadline, cancellation, and the abort command | What the deadline is for, and its error message             |
+| Shutdown, `SIGTERM` at 5 seconds, `SIGKILL` at 10 seconds     | Which pending promise to reject, and what `close()` reports |
+
+- **Two callbacks:** `createRpcChildState()` takes `RpcChildHooks`: a `label` of
+  `planning` or `build`, `onEvent`, and `onFailure`. `onEvent` receives each parsed
+  stdout object. `onFailure` runs once, only after the child has exited, so a
+  rejected prompt never leaves a live process behind.
+- **Opening a child:** Call `spawnMagpieRpcChild()`, create the state, arm the
+  startup deadline with `armRpcChildDeadline()`, then call
+  `attachRpcChildListeners()`. The workflow moves `state.phase` between
+  `starting`, `idle`, and `prompting`. The shared code moves it to `closed`.
+- **Failing a child:** `failRpcChild()` ignores repeated calls. It closes the child
+  at once, sends one `abort` unless told not to, and reports the first error.
+  `failStartupWithStderr()` does the same before readiness, but prefers the
+  refusal the child printed over the given fallback. A failure while idle has no
+  promise to reject, so it stays in `state.idleFailure` for the next prompt or
+  close.
+- **Environment:** The child receives only the terminal, locale, path, user, and
+  temporary-directory names listed in `spawnMagpieRpcChild.ts`, plus
+  `MAGPIE_HOME` from the parent's validated home. Tokens, `NODE_OPTIONS`, and
+  other birds' variables never reach it.
+- **Wording:** `RPC_CHILD_WORDING` gives each label its own title and command ID
+  prefix, so planning errors and its `plan-abort-<n>` commands are exactly those of
+  M6, and build errors read "Build RPC child ...".
+
+In `birds/magpie/src/planning/conversation/`, `openConversation()`,
+`dispatchRpcEvent()`, and `spawnPlanningChildProcess()` keep their signatures and
+messages. `ConversationState` is the shared `RpcChildState` plus planning's own
+fields.

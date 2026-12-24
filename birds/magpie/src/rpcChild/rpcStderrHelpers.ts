@@ -1,9 +1,13 @@
-import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
+import { escapeForDisplay } from "../guards/safety/safetyConfirmHelpers.ts";
 import type {
-  ConversationState,
+  RpcChildHooks,
+  RpcChildState,
   StartupStderrState,
-} from "./conversation.types.ts";
-import { MAX_STARTUP_STDERR_BYTES } from "./conversation.constants.ts";
+} from "./rpcChild.types.ts";
+import {
+  MAX_STARTUP_STDERR_BYTES,
+  RPC_CHILD_WORDING,
+} from "./rpcChild.constants.ts";
 
 const _LOSSY_UTF8_DECODER = new TextDecoder("utf-8", {
   fatal: false,
@@ -27,7 +31,7 @@ export function createInitialStartupStderrState(): StartupStderrState {
 }
 
 /** Releases any retained pre-readiness stderr buffer bytes immediately. */
-export function clearStartupStderr(state: ConversationState): void {
+export function clearStartupStderr(state: RpcChildState): void {
   state.startupStderr.active = false;
   state.startupStderr.chunks = [];
   state.startupStderr.capturedBytes = 0;
@@ -36,7 +40,7 @@ export function clearStartupStderr(state: ConversationState): void {
 
 /** Buffers child stderr before readiness up to `MAX_STARTUP_STDERR_BYTES`. */
 export function recordStartupStderrChunk(
-  options: Readonly<{ state: ConversationState; chunk: Buffer }>,
+  options: Readonly<{ state: RpcChildState; chunk: Buffer }>,
 ): void {
   const { state, chunk } = options;
   if (!state.startupStderr.active || chunk.byteLength === 0) {
@@ -58,7 +62,7 @@ export function recordStartupStderrChunk(
 }
 
 /** Decodes buffered startup stderr lossily and clears the buffer right away. */
-export function drainStartupStderr(state: ConversationState): string {
+export function drainStartupStderr(state: RpcChildState): string {
   const rawBytes =
     state.startupStderr.capturedBytes === 0
       ? Buffer.alloc(0)
@@ -97,8 +101,9 @@ function _stripAnsiSgr(line: string): string {
 
 /** Extracts an escaped single-line runtime/launcher refusal from stderr. */
 export function extractStartupRefusalDiagnostic(
-  rawStderr: string,
+  options: Readonly<{ label: RpcChildHooks["label"]; rawStderr: string }>,
 ): string | undefined {
+  const { label, rawStderr } = options;
   if (rawStderr.trim() === "") {
     return undefined;
   }
@@ -128,12 +133,13 @@ export function extractStartupRefusalDiagnostic(
   const rawRemedy = nextLine.startsWith(_CHILD_REMEDY_PREFIX)
     ? nextLine.slice(_CHILD_REMEDY_PREFIX.length).trim()
     : "";
+  const { title } = RPC_CHILD_WORDING[label];
   if (rawRemedy === "") {
-    return `Planning RPC child refused startup before readiness: ${escapedReason}`;
+    return `${title} RPC child refused startup before readiness: ${escapedReason}`;
   }
   const escapedRemedy = _boundStartupText(
     escapeForDisplay(rawRemedy),
     _MAX_STARTUP_REMEDY_CHARS,
   );
-  return `Planning RPC child refused startup before readiness: ${escapedReason} Remedy: ${escapedRemedy}`;
+  return `${title} RPC child refused startup before readiness: ${escapedReason} Remedy: ${escapedRemedy}`;
 }
