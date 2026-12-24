@@ -3329,3 +3329,88 @@ In `birds/magpie/src/planning/conversation/`, `openConversation()`,
 `dispatchRpcEvent()`, and `spawnPlanningChildProcess()` keep their signatures and
 messages. `ConversationState` is the shared `RpcChildState` plus planning's own
 fields.
+
+## M7 Build Records and Check Schedule
+
+`birds/magpie/src/delivery/` starts with the parts of a build that need no
+process: the shape of `build.json` and the rules that read it. Nothing writes a
+build record or runs a build yet.
+
+| File                                              | Holds                                               |
+| ------------------------------------------------- | --------------------------------------------------- |
+| `records/deliverySchemas.ts`, `delivery.types.ts` | Strict version-1 schemas and the types they infer   |
+| `schedule/scheduleHelpers.ts`                     | Which checks a step runs, and which criteria passed |
+| `schedule/reviewLoopHelpers.ts`                   | Repeated findings, and when the review loop ends    |
+| `schedule/findNextStage.ts`, `schedule.types.ts`  | The first unfinished piece of work                  |
+
+The rules are pure functions. They read no file and no clock, so a resumed build
+decides exactly what an uninterrupted one would.
+
+### When a check is due
+
+A plan can be test-first, so a check must pass only by the last task that uses
+it. `planChecksForTask()` sorts the declared checks for task `Tk`, keeping their
+declared order:
+
+| Check                                   | After task `Tk`                                |
+| --------------------------------------- | ---------------------------------------------- |
+| Last linked by `Tk` or an earlier task  | Gates the task                                 |
+| Linked by `Tk` and also by a later task | Measured and recorded, does not gate           |
+| Linked only by later tasks              | Not run                                        |
+| Linked by no task, exited 0 at start    | Gates the task                                 |
+| Linked by no task, did not exit 0 then  | Not run for tasks, only in the full check runs |
+
+- **Fix:** `planChecksForFix()` lists the finding's command first, then every
+  declared check that passes in the latest full run, then the commands of kept
+  fixes, without repeating a command. `requiresFailing` names the first one, which
+  must fail before the model starts. The most a fix can need is 16 checks.
+- **Check ID of a finding:** `createCheckFromFinding()` reuses a declared check
+  with the same command. Otherwise it uses `fix-R1F2`, adding `-x` while the
+  caller already declared that ID. Save the result as the finding's `checkId`.
+- **Final run:** `planFinalChecks()` returns the declared checks plus the commands
+  of kept fixes. Only an unlinked check that failed at the start may still fail,
+  and that exception ends when a kept fix repairs it. The pull request stays
+  blocked while any declared check fails.
+- **Criteria:** `deriveCriterionStatuses()` verifies a criterion only when it has
+  links and each one is a declared check that exited 0 in the final run. A manual
+  link, a missing row, or a row without an exit code leaves it unverified.
+
+### Review loop and next stage
+
+`decideAfterRound()` starts a second round only when the first kept a fix. Every
+other end has its own text in `LOOP_END_REASONS`. `isRepeatedFinding()` compares
+the command, or the path, excerpt, and criterion together.
+
+`findNextStage()` returns the first of these that is unfinished: a pending undo,
+the starting run, each task and its measurement, the post-task run, the review,
+each reproduction, each fix, the final run, and the hand-off. A published or
+closed build is `done`, whatever else its record holds. A post-task or final run
+counts as finished only when its required checks passed, so resuming a stopped
+build repeats a failed run instead of skipping it.
+
+### What a build record must contain
+
+The rules above depend on how the controller fills in the record:
+
+- **Task steps:** A task's model step has the task ID, such as `T2`, as its
+  `label`. The record does not hold the plan's links, so `planFinalChecks()` finds
+  unlinked checks by looking at what each task ran. If a task has no such step, no
+  check is excused.
+- **Full runs:** `startRows`, `postTaskRows`, and `finalRows` stay absent until
+  that run ends. A plan without checks saves empty lists.
+- **Review rounds:** Save a round once the reviewer has answered. Its status stays
+  `open` while findings are `proposed` or `reproduced`. `endReason` means that the
+  whole loop ended there, so a round that another one follows has none. The
+  controller saves `LOOP_END_REASONS.guardBudget` itself, because the record cannot
+  show why a guard stopped.
+- **Saved files:** `isTreeSaved` is `false` from the start of a step until the files
+  after it are saved. A crash therefore leaves `false`, which marks later
+  differences as coming from an unknown source.
+
+The schemas reject unknown keys, step numbers that do not increase, tasks or
+rounds out of order, a finding ID that is duplicated or names another round, two
+rows for one check, a row with both or neither of `exitCode` and `failureKind`,
+paths that are not canonical and relative, checks that M5 would refuse, and a
+published build without its pull request URL. A reviewer's text is limited to 2
+KiB per field. Text that the controller writes is not, so a long list of manual
+steps can always be saved.

@@ -109,7 +109,8 @@ const _SPILL_STATUS_SCHEMA: z.ZodType<CheckSpillStatus> = z.discriminatedUnion(
   ],
 );
 
-const _FAILURE_KIND_SCHEMA: z.ZodType<CheckFailureKind> = z.enum([
+/** Strict Zod schema for the reason a check produced no exit code. */
+export const CHECK_FAILURE_KIND_SCHEMA: z.ZodType<CheckFailureKind> = z.enum([
   "denied",
   "aborted",
   "timeout",
@@ -215,7 +216,7 @@ const _RESULT_RECORD_SCHEMA = z
     beforeDigest: _TREE_DIGEST_OR_UNKNOWN_SCHEMA,
     afterDigest: _TREE_DIGEST_OR_UNKNOWN_SCHEMA,
     exitCode: _NONNEGATIVE_SAFE_INT.optional(),
-    failureKind: _FAILURE_KIND_SCHEMA.optional(),
+    failureKind: CHECK_FAILURE_KIND_SCHEMA.optional(),
     tail: z.string().refine((tail) => {
       return _isValidEscapedText({
         text: tail,

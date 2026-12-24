@@ -37,7 +37,8 @@ import { MAX_PLAN_PATH_LISTING_BYTES } from "../workspace/workspaceHelpers.ts";
 
 const _MAX_OMISSION_KEYS = 64;
 
-const _NONNEGATIVE_SAFE_INT = z
+/** Strict Zod schema for a count or size: a safe integer of at least zero. */
+export const NONNEGATIVE_SAFE_INT_SCHEMA = z
   .number()
   .int()
   .nonnegative()
@@ -72,7 +73,8 @@ const _CLEAN_ABSOLUTE_PATH_SCHEMA = z.string().refine((value) => {
   );
 });
 
-const _VALID_RELATIVE_PATH_SCHEMA = z.string().refine((value) => {
+/** Strict Zod schema for a canonical workspace-relative POSIX path. */
+export const RELATIVE_PATH_SCHEMA = z.string().refine((value) => {
   if (!isWellFormedUtf16(value)) {
     return false;
   }
@@ -122,7 +124,7 @@ const _PLAN_TREE_GIT_BINDING_SCHEMA: z.ZodType<PlanTreeGitBinding> =
 const _OMISSIONS_RECORD_SCHEMA = z
   .record(
     z.string().min(1).max(64).refine(isWellFormedUtf16),
-    _NONNEGATIVE_SAFE_INT,
+    NONNEGATIVE_SAFE_INT_SCHEMA,
   )
   .refine((record) => {
     return Object.keys(record).length <= _MAX_OMISSION_KEYS;
@@ -142,12 +144,12 @@ const _OMISSIONS_SCHEMA = z
 
 const _ELIGIBLE_PATH_LISTING_SCHEMA = z.strictObject({
   paths: z
-    .array(_VALID_RELATIVE_PATH_SCHEMA.refine(isSafePlanningRelativePath))
+    .array(RELATIVE_PATH_SCHEMA.refine(isSafePlanningRelativePath))
     .max(MAX_CHECKPOINT_FILES),
-  omittedCount: _NONNEGATIVE_SAFE_INT,
-  excludedCount: _NONNEGATIVE_SAFE_INT,
-  totalCount: _NONNEGATIVE_SAFE_INT,
-  byteLength: _NONNEGATIVE_SAFE_INT.max(MAX_PLAN_PATH_LISTING_BYTES),
+  omittedCount: NONNEGATIVE_SAFE_INT_SCHEMA,
+  excludedCount: NONNEGATIVE_SAFE_INT_SCHEMA,
+  totalCount: NONNEGATIVE_SAFE_INT_SCHEMA,
+  byteLength: NONNEGATIVE_SAFE_INT_SCHEMA.max(MAX_PLAN_PATH_LISTING_BYTES),
 });
 
 /** Strict Zod schema for a persisted workspace tree binding. */
@@ -159,8 +161,8 @@ export const TREE_BINDING_SCHEMA = z.strictObject({
   declarationDigest: SHA256_HEX_SCHEMA,
   git: _PLAN_TREE_GIT_BINDING_SCHEMA.optional(),
   digest: SHA256_HEX_SCHEMA,
-  initialPaths: z.array(_VALID_RELATIVE_PATH_SCHEMA).max(MAX_CHECKPOINT_FILES),
-  presentPaths: z.array(_VALID_RELATIVE_PATH_SCHEMA).max(MAX_CHECKPOINT_FILES),
+  initialPaths: z.array(RELATIVE_PATH_SCHEMA).max(MAX_CHECKPOINT_FILES),
+  presentPaths: z.array(RELATIVE_PATH_SCHEMA).max(MAX_CHECKPOINT_FILES),
   omissions: _OMISSIONS_SCHEMA,
   pathListing: _ELIGIBLE_PATH_LISTING_SCHEMA,
 });
