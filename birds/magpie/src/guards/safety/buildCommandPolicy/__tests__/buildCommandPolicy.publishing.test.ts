@@ -33,6 +33,7 @@ describe("build command policy for publishing", () => {
 
   it.each([
     "docker --context c push a/b",
+    "docker --context --context push a/b",
     "docker image push a/b",
     "docker manifest push a/b",
     "docker compose -f x.yml push web",

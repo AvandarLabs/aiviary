@@ -37,36 +37,57 @@ const _GIT_OUTPUT_PATTERN = /^--output(?:=|$)/;
 const _GIT_GREP_PROGRAM_PATTERN =
   /^(?:-[^-ABCefm]*O|--op(?:e(?:n(?:-[a-z-]*)?)?)?(?:=|$))/;
 
+/** Matches the `git grep` options that take any next word as their value. */
+const _GIT_GREP_TEXT_OPTION_PATTERN = /^-[^-ABCefm]*[ef]$/;
+
+/**
+ * Checks whether `git grep` opens files in a program. It reads the words in
+ * order, as Git does: after `-e`, even `--` or another `-e` is only a pattern.
+ */
+function _isGrepStartingProgram(args: readonly ShellWord[]): boolean {
+  let isText = false;
+  for (const { value } of args) {
+    if (isText) {
+      isText = false;
+    } else if (value === "--") {
+      return false;
+    } else if (_GIT_GREP_PROGRAM_PATTERN.test(value)) {
+      return true;
+    } else {
+      isText = _GIT_GREP_TEXT_OPTION_PATTERN.test(value);
+    }
+  }
+  return false;
+}
+
 /** Refuses an option with which a Git command that reads does more than that. */
 function _extractGitOptionRefusals(
   options: Readonly<{ subcommand: string; args: readonly ShellWord[] }>,
 ): ShellAction[] {
   const { subcommand, args } = options;
-  const pathsIndex = args.findIndex((word) => {
-    return word.value === "--";
-  });
-  const isGrep = subcommand === "grep";
-  const pattern = isGrep ? _GIT_GREP_PROGRAM_PATTERN : _GIT_OUTPUT_PATTERN;
-  const hasRefusedOption = args
-    .slice(0, pathsIndex === -1 ? args.length : pathsIndex)
-    .some((word, index) => {
-      const isSearchText = isGrep && args[index - 1]?.value === "-e";
-      return !isSearchText && pattern.test(word.value);
-    });
-  if (!hasRefusedOption) {
-    return [];
+  if (subcommand === "grep") {
+    return _isGrepStartingProgram(args)
+      ? [
+          makeBuildRefusalFromLabel({
+            label: "git grep -O",
+            hint: "It starts a program. Leave it out to print the matches.",
+          }),
+        ]
+      : [];
   }
-  return [
-    isGrep
-      ? makeBuildRefusalFromLabel({
-          label: "git grep -O",
-          hint: "It starts a program. Leave it out to print the matches.",
-        })
-      : makeBuildRefusalFromLabel({
+  // A `--` in front does not make it a path: in `git blame --contents --`, the
+  // `--` is only a value, and Git still reads the options after it.
+  const hasOutputOption = args.some((word) => {
+    return _GIT_OUTPUT_PATTERN.test(word.value);
+  });
+  return hasOutputOption
+    ? [
+        makeBuildRefusalFromLabel({
           label: `git ${subcommand} --output`,
           hint: "To save the result, redirect it to a file.",
         }),
-  ];
+      ]
+    : [];
 }
 
 /** Refuses a `git` command unless it only reads. */

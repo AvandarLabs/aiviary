@@ -52,10 +52,12 @@ export function listOperandsFrom(
   for (const [index, word] of args.entries()) {
     const previous = args[index - 1];
     const isStart = starts.has(index);
-    const canBeOperand: boolean =
-      isSearching &&
-      !isOption(word) &&
-      !SHARED_VALUE_OPTIONS.has(previous?.value ?? "");
+    // In `docker --context --context push`, the second one is only a value.
+    const isValue =
+      previous !== undefined &&
+      SHARED_VALUE_OPTIONS.has(previous.value) &&
+      !_mayBeValue({ name, word: previous, previous: args[index - 2] });
+    const canBeOperand: boolean = isSearching && !isOption(word) && !isValue;
     const endsSearch: boolean =
       canBeOperand && !_mayBeValue({ name, word, previous });
     const isCertain = endsSearch || (isStart && !isOption(word));

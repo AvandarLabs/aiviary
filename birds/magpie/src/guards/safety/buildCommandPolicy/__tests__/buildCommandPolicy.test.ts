@@ -130,6 +130,9 @@ describe("build command policy", () => {
     "git rev-list --output=x HEAD",
     "git shortlog --output=x HEAD",
     "bash -c 'git diff --output=x'",
+    "git blame --contents -- --output=x a.ts",
+    "git shortlog --author -- --output=x HEAD",
+    "git diff --no-index -S -- --output=x a b",
   ])("refuses to let Git write a file in %s", async (command) => {
     const { admission, confirm } = await _authorizeWithApprovingDialog(command);
 
@@ -147,6 +150,10 @@ describe("build command policy", () => {
     "git grep -nOless x",
     "git grep --open-files-in-pager=less x",
     "git grep --open x",
+    "git grep -e -- -Oless",
+    "git grep -ne -- -Oless",
+    "git grep -f -- -Oless",
+    "git grep -e -e -Oless",
   ])("refuses to let Git start a program in %s", (command) => {
     expect(findBuildRefusal(command)).toMatch(
       /git grep -O: Magpie handles Git and publishing/,
@@ -155,10 +162,14 @@ describe("build command policy", () => {
 
   it.each([
     "git diff --output-indicator-new=+ HEAD",
-    "git diff -- --output=x",
+    "git diff -- ./--output=x",
+    "git log -S--output=x",
     "git diff -Oorder.txt HEAD",
     "git grep -eOne",
     "git grep -e -O3",
+    "git grep -ne -O3 -e -O2 -- a.ts",
+    "git grep -f -Opatterns",
+    "git grep -- -O3",
     "git grep --only-matching x",
     "git grep x -- -O",
     "git diff > changes.patch",

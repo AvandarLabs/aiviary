@@ -3588,9 +3588,10 @@ it also sees a command after a continued line.
   such as `git branch` and `git stash list`, are refused in every form. So is
   `git --version`, which has no subcommand. The refusal names the allowed ones.
 - **Allowed Git commands may only read:** `--output`, with which `git diff`,
-  `git log`, and others write any file, is refused. So is `git grep -O`, which
-  starts a program. Redirecting the result to a file stays possible, and M4 checks
-  that file.
+  `git log`, and others write any file, is refused anywhere in the command, even
+  after `--`. So is `git grep -O`, which starts a program, unless it is the text
+  after `-e` or comes after the `--` that ends the options. Redirecting the result
+  to a file stays possible, and M4 checks that file.
 - **A dry run is refused too:** `--dry-run` makes no difference.
 - **Doubt means refusal:** `npm "$TASK"` could publish, so it is refused, and the
   message asks for a literal subcommand. If the check itself fails, the command
