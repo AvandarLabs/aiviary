@@ -72,9 +72,35 @@ export function makeBuildRefusalFromLabel(
   };
 }
 
+/**
+ * Converts `unresolved` actions to build refusals under the `build` policy. A
+ * command that a package runner starts keeps only its build refusals, so text
+ * that the parser cannot follow would otherwise go unnoticed there.
+ */
+export function unresolvedActionsToBuildRefusals(
+  options: Readonly<{ actions: readonly ShellAction[]; ctx: CommandContext }>,
+): ShellAction[] {
+  return options.actions.map((action) => {
+    return options.ctx.policy === "build" && action.kind === "unresolved"
+      ? { ...action, kind: "build-refused" }
+      : action;
+  });
+}
+
 /** Extracts the executable basename from a command word. */
 export function commandBasename(word: Readonly<ShellWord>): string {
   return posix.basename(word.value);
+}
+
+/**
+ * Extracts the name of the program that a command word runs. The `build` policy
+ * ignores its case, because macOS also finds `env` as `ENV`.
+ */
+export function commandNameInContext(
+  options: Readonly<{ word: ShellWord; ctx: CommandContext }>,
+): string {
+  const basename = commandBasename(options.word);
+  return options.ctx.policy === "build" ? basename.toLowerCase() : basename;
 }
 
 /**

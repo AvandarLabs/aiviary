@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseShellActions } from "../../parseShellActions/parseShellActions.ts";
 import { findBuildRefusal } from "../buildCommandPolicy.ts";
 
 const REFUSAL_PATTERN = /Magpie handles Git and publishing/;
@@ -17,6 +18,10 @@ describe("build command policy inside other commands", () => {
     "eval 'npm publish'",
     "sh -c 'npm publish'",
     "bash -lc 'cd x && gh pr create'",
+    "ENV A=1 git push",
+    "/usr/bin/Nice -n 5 npm publish",
+    "SH -c 'git push'",
+    "npx NOHUP Bash -c 'gh pr create'",
     "sudo bash -c 'bash -c \"git push\"'",
   ])("refuses the wrapped command %s", (command) => {
     expect(findBuildRefusal(command)).toMatch(REFUSAL_PATTERN);
@@ -155,6 +160,52 @@ describe("build command policy inside other commands", () => {
       expect(findBuildRefusal(`${link.repeat(1000)} git status`)).toMatch(
         /more than 50 other commands: Magpie handles Git and publishing/,
       );
+    },
+  );
+
+  it.each([
+    `${"command ".repeat(17)}git push`,
+    `${"env ".repeat(17)}npm publish`,
+    `${"ENV ".repeat(40)}git push`,
+    `${"nice ".repeat(16)}A=1 git push`,
+    `npx ${"env ".repeat(17)}git push`,
+    `ls | xargs ${"env ".repeat(17)}git add`,
+    `find . -exec ${"env ".repeat(17)}git add {} +`,
+  ])("refuses more wrappers than the parser follows in %s", (command) => {
+    expect(findBuildRefusal(command)).toMatch(
+      /too many wrappers: Magpie handles Git and publishing/,
+    );
+    expect(
+      parseShellActions(command).some((action) => {
+        return action.kind === "build-refused";
+      }),
+    ).toBe(false);
+  });
+
+  it.each([
+    `${"command ".repeat(15)}npm test`,
+    `${"env A=1 ".repeat(15)}git status`,
+    `npx ${"env ".repeat(15)}git log`,
+  ])("follows the wrappers in %s", (command) => {
+    expect(findBuildRefusal(command)).toBeUndefined();
+  });
+
+  it.each([
+    [`pnpm exec sh -c '${"eval ".repeat(9)}git push'`, /analysis depth/],
+    [`uv run bash <<EOF\n${"eval ".repeat(9)}git push\nEOF`, /analysis depth/],
+    ["pnpm exec sh -c 'git push\n\"'", /Unclosed double quote/],
+    ["bash <<'EOF'\ngit push\n\"\nEOF", /Unclosed double quote/],
+    ["pnpm exec env -S 'git\\_push'", /env -S with unresolved command/],
+    ["npx xargs --weird sh -c 'git push'", /unrecognized xargs option/],
+  ])(
+    "refuses the text that the parser cannot read in %j",
+    (command, reason) => {
+      expect(findBuildRefusal(command)).toMatch(reason);
+      expect(
+        parseShellActions(command).some((action) => {
+          return action.kind === "build-refused";
+        }),
+      ).toBe(false);
     },
   );
 

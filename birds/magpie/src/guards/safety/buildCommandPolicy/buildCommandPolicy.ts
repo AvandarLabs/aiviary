@@ -5,8 +5,9 @@ import type { Admission, AuthorizeOptions } from "../safety.types.ts";
 /**
  * Finds why a build refuses a shell command, or `undefined` if it does not.
  *
- * Only Git writes, code host clients, and publishing count here. Every other
- * rule stays with `authorize`.
+ * Only Git writes, code host clients, and publishing count here, and text that
+ * may hide one because the parser cannot read it. Every other rule stays with
+ * `authorize`.
  */
 export function findBuildRefusal(command: string): string | undefined {
   const refusal = parseShellActions(command, { policy: "build" }).find(

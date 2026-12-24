@@ -3608,7 +3608,8 @@ that already passes the context on inherits it: `env`, `sudo`, and similar
 wrappers, `sh -c`, `eval`, `xargs`, `find -exec`, substitutions, and heredocs.
 The policy also follows `python -m`, `time`, function bodies, and a heredoc or
 here-string that a shell reads. An unknown wrapper option in front of a guarded
-command is refused, because the parser cannot tell where the command starts.
+command is refused, because the parser cannot tell where the command starts. The
+case of a program's name makes no difference, because macOS runs `ENV` as `env`.
 
 Package runners are followed too: `npx`, `npm exec`, `pnpx`, `pnpm dlx`,
 `pnpm exec`, `yarn dlx`, `yarn exec`, `bunx`, `bun x`, `corepack`, `uvx`,
@@ -3624,8 +3625,16 @@ avoids it: `--option=value` if the option takes a value, `--` in front of the
 command that a runner starts, or the option after the subcommand, as in
 `npm run publish --if-present`.
 
-A command may start at most 50 others, directly or through each other. An endless
-chain of runners is refused, because checking it could use up the memory.
+The check has limits, and a command that goes past one is refused, even if it is
+harmless:
+
+- **Wrappers:** The parser follows up to 16 in a row, such as `env` and `sudo`.
+- **Started commands:** A command may start at most 50 others, directly or through
+  each other. Checking an endless chain of runners could use up the memory.
+- **Text it cannot read:** Scripts nested too deeply or with broken syntax, and an
+  `env -S` text with escapes. M4 already blocks these when they stand alone. The
+  policy also blocks them behind a runner, as in `pnpm exec sh -c '...'`, and in
+  text that a shell reads from its input.
 
 Without the `build` policy the parser returns the same actions as before.
 
@@ -3640,7 +3649,8 @@ scripts can still move Git or publish:
   not in the list is not recognized.
 - **Hidden command names:** `$TOOL push`, `$(which git) push`, `echo ... | sh`,
   `trap '...' EXIT`, starters that are not listed, such as `ssh`, `npx -c '...'`,
-  or `bun exec '...'`, and a tool that a runner loads from a URL or under another
+  or `bun exec '...'`, a script from a variable behind a runner, as in
+  `npx sh -c "$SCRIPT"`, and a tool that a runner loads from a URL or under another
   package name.
 - **Hidden options:** Options that come from a variable or that `xargs` reads from
   its input, such as `--output` for an allowed Git command.

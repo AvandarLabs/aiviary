@@ -3,7 +3,7 @@ import { unwrapEnv } from "./envWrapperHelpers.ts";
 import { unwrapSudo } from "./sudoWrapperHelpers.ts";
 import {
   applyGitEnvAssignment,
-  commandBasename,
+  commandNameInContext,
   isDynamicWord,
   recordUnrecognizedWrapperOption,
   type CommandContext,
@@ -254,7 +254,7 @@ export function unwrapCommandPrefixes(
     if (head === undefined) {
       break;
     }
-    const name = commandBasename(head);
+    const name = commandNameInContext({ word: head, ctx });
     if (name === "env" || name === "sudo") {
       const unwrapped =
         name === "env"

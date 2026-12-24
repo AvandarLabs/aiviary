@@ -6,6 +6,7 @@ import {
 } from "../shellCommandRuleHelpers/shellCommandRuleHelpers.ts";
 import {
   makeUnresolvedActionFromReason,
+  unresolvedActionsToBuildRefusals,
   type CommandContext,
 } from "../shellWrapperRuleHelpers/wrapperContextHelpers.ts";
 import { tokenizeShell } from "../tokenizeShell/tokenizeShell.ts";
@@ -237,6 +238,17 @@ function _tokenizeScript(
   return { ...tokenized, tokens };
 }
 
+/** Builds the action for a script that the parser cannot read to its end. */
+function _createUnreadableScriptActions(
+  options: Readonly<{ label: string; reason: string; ctx: CommandContext }>,
+): ShellAction[] {
+  const { label, reason, ctx } = options;
+  return unresolvedActionsToBuildRefusals({
+    actions: [makeUnresolvedActionFromReason({ label, reason })],
+    ctx,
+  });
+}
+
 /** Parses one shell script with bounded recursion depth for substitutions. */
 function _parseScript(
   options: Readonly<{
@@ -247,22 +259,19 @@ function _parseScript(
 ): ShellAction[] {
   const { command, initialCtx, depth } = options;
   if (depth > _MAX_NESTED_DEPTH) {
-    return [
-      makeUnresolvedActionFromReason({
-        label: "nested shell",
-        reason:
-          "Blocked shell command exceeding nested command analysis depth.",
-      }),
-    ];
+    return _createUnreadableScriptActions({
+      label: "nested shell",
+      reason: "Blocked shell command exceeding nested command analysis depth.",
+      ctx: initialCtx,
+    });
   }
   const tokenized = _tokenizeScript({ command, initialCtx });
   if (!tokenized.ok) {
-    return [
-      makeUnresolvedActionFromReason({
-        label: "shell syntax",
-        reason: tokenized.reason,
-      }),
-    ];
+    return _createUnreadableScriptActions({
+      label: "shell syntax",
+      reason: tokenized.reason,
+      ctx: initialCtx,
+    });
   }
   const parseNested = (
     script: string,

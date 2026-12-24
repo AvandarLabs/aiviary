@@ -7,10 +7,12 @@ import { unwrapCommandPrefixes } from "../shellWrapperRuleHelpers/shellWrapperRu
 import {
   attachCommandContext,
   basenameToListedName,
-  commandBasename,
+  commandNameInContext,
   isDynamicWord,
+  isWrapperCommandName,
   makeBuildRefusalFromLabel,
   makeUnresolvedActionFromReason,
+  unresolvedActionsToBuildRefusals,
   type CommandContext,
 } from "../shellWrapperRuleHelpers/wrapperContextHelpers.ts";
 import {
@@ -112,13 +114,30 @@ export function extractRedirectActions(
   });
 }
 
-/** Strips wrapper prefixes such as `env` and `sudo` from command words. */
+/** Checks whether the unwrapping stopped at its limit, before the command. */
+function _isStillWrapped(
+  options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
+): boolean {
+  const { words, ctx } = options;
+  const word = words[0];
+  if (word === undefined) {
+    return false;
+  }
+  const name = commandNameInContext({ word, ctx });
+  return word.isAssignment || isWrapperCommandName({ ...word, value: name });
+}
+
+/**
+ * Strips wrapper prefixes such as `env` and `sudo` from command words. A build
+ * refuses wrappers that the parser cannot follow to the command.
+ */
 function _unwrapCommand(
   options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
 ): ReturnType<typeof unwrapCommandPrefixes> {
-  return unwrapCommandPrefixes({
-    words: options.words,
-    initialCtx: options.ctx,
+  const { words, ctx } = options;
+  const unwrapped = unwrapCommandPrefixes({
+    words,
+    initialCtx: ctx,
     onSudoEdit: (targets, nextCtx) => {
       return extractWriteTargets({
         label: "sudo -e",
@@ -127,6 +146,19 @@ function _unwrapCommand(
       });
     },
   });
+  const extra = unresolvedActionsToBuildRefusals({
+    actions: unwrapped.extra,
+    ctx,
+  });
+  if (ctx.policy === "build" && _isStillWrapped(unwrapped)) {
+    const label = "a command behind too many wrappers";
+    return {
+      ...unwrapped,
+      words: [],
+      extra: [...extra, makeBuildRefusalFromLabel({ label })],
+    };
+  }
+  return { ...unwrapped, extra };
 }
 
 /** Lists the heredoc and here-string text that a command gets on stdin. */
@@ -148,7 +180,10 @@ function _findStartedCommands(
   const { name, rest, ctx } = options;
   if (name === "xargs") {
     const { words, extra } = findXargsCommand({ args: rest, ctx });
-    return { commands: [words], extra };
+    return {
+      commands: [words],
+      extra: unresolvedActionsToBuildRefusals({ actions: extra, ctx }),
+    };
   }
   const commands =
     name === "find"
@@ -257,7 +292,7 @@ function _extractHeadActions(
   if (head === undefined) {
     return [];
   }
-  const name = commandBasename(head);
+  const name = commandNameInContext({ word: head, ctx });
   const command = {
     name,
     rest: words.slice(1),
