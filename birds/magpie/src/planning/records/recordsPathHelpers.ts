@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { isProtectedComponent } from "../../guards/safety/pathsWalkHelpers/pathLexicalHelpers.ts";
+import { RECORD_ID_PATTERN } from "../../privateRecords/privateRecords.constants.ts";
 import { isWellFormedUtf16 } from "../sharedHelpers/jsonObjectHelpers.ts";
 
 /** Current schema version for Magpie planning records. */
@@ -23,8 +24,8 @@ export const MAX_QUESTIONS = 3;
 /** Maximum number of acceptance criteria allowed in a draft spec. */
 export const MAX_CRITERIA = 32;
 
-/** Strict 32-character lowercase hexadecimal planning run identifier regex. */
-export const PLAN_RUN_ID_PATTERN = /^[0-9a-f]{32}$/;
+/** Planning run identifier regex: the ID rule every private record shares. */
+export const PLAN_RUN_ID_PATTERN = RECORD_ID_PATTERN;
 
 /** Strict 64-character lowercase hexadecimal SHA-256 digest regex. */
 export const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;

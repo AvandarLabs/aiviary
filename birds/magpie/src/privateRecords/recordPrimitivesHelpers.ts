@@ -17,7 +17,7 @@ import type {
   RecordIo,
 } from "./privateRecords.types.ts";
 import {
-  RECORD_ENTRY_NAMES,
+  RECORD_FILE_NAMES,
   RECORD_ID_PATTERN,
   RECORD_WORDING,
 } from "./privateRecords.constants.ts";
@@ -99,7 +99,7 @@ export function buildRecordFilePath(
   }>,
 ): string {
   const { collection, recordDirectory, fileName } = options;
-  if (!RECORD_ENTRY_NAMES[collection].includes(fileName)) {
+  if (!RECORD_FILE_NAMES[collection].includes(fileName)) {
     throw new Error(`Unknown ${collection} file name: ${fileName}.`);
   }
   return join(recordDirectory, fileName);

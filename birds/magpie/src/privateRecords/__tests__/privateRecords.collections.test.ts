@@ -182,34 +182,65 @@ describe("private records in the builds collection", () => {
     );
   });
 
-  it("refuses files over the read cap and names it does not know", async () => {
-    const { buildDirectory, ref } = await _createBuildFixture();
+  it("refuses to read a file over the read cap", async () => {
+    const { ref } = await _createBuildFixture();
     await createRecordDirectory({ ref, io });
     await _replaceBuildFile({ ref, json: '{"n":1}' });
 
     await expect(
       readRecordFile({ ref, fileName: "build.json", maxBytes: 6, io }),
     ).rejects.toThrow(/delivery build: file exceeds maximum byte cap/);
+  });
+
+  it.each([
+    ["a path outside the record", "../build.json"],
+    ["an unlisted name", "notes.json"],
+    ["the undone directory", "undone"],
+  ])("refuses %s as a file name and stays usable", async (_label, fileName) => {
+    const { buildDirectory, ref } = await _createBuildFixture();
+    await createRecordDirectory({ ref, io });
+    await _replaceBuildFile({ ref, json: '{"n":1}' });
+    await mkdir(join(buildDirectory, "undone"), { mode: 0o700 });
+    const unknownName = `Unknown builds file name: ${fileName}.`;
+    const payload = Buffer.from("{}");
+
     await expect(
-      readRecordFile({ ref, fileName: "../build.json", maxBytes: 1024, io }),
-    ).rejects.toThrow(/Unknown builds file name/);
+      readRecordFile({ ref, fileName, maxBytes: 1024, io }),
+    ).rejects.toThrow(unknownName);
     await expect(
       withRecordLock({
         ref,
         io,
         run: (lock) => {
-          return replaceRecordFile({
+          return replaceRecordFile({ ref, lock, fileName, payload, io });
+        },
+      }),
+    ).rejects.toThrow(unknownName);
+    await expect(
+      withRecordLock({
+        ref,
+        io,
+        run: (lock) => {
+          return publishExclusiveRecordFile({
             ref,
             lock,
-            fileName: "notes.json",
-            payload: Buffer.from("{}"),
+            fileName,
+            payload,
             io,
           });
         },
       }),
-    ).rejects.toThrow(/Unknown builds file name/);
-    // A refused name writes nothing, so the record stays usable.
-    expect(await readdir(buildDirectory)).toEqual(["build.json"]);
+    ).rejects.toThrow(unknownName);
+
+    // Nothing was written, and an `undone` directory does not close a record.
+    expect((await readdir(buildDirectory)).sort()).toEqual([
+      "build.json",
+      "undone",
+    ]);
+    await _replaceBuildFile({ ref, json: '{"n":2}' });
+    expect(await readFile(join(buildDirectory, "build.json"), "utf8")).toBe(
+      '{"n":2}',
+    );
   });
 });
 

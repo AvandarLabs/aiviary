@@ -19,7 +19,8 @@ import {
   BLOCKING_MARKER_FILENAME,
   LOCK_FILENAME,
   PRIVATE_DIR_MODE,
-  RECORD_ENTRY_NAMES,
+  RECORD_FILE_NAMES,
+  RECORD_SUBDIRECTORY_NAMES,
   RECORD_WORDING,
 } from "./privateRecords.constants.ts";
 import { RecordLockedError } from "./recordLockError.ts";
@@ -221,7 +222,8 @@ export async function assertCleanRecordEntries(
   }
   const allowedEntries = new Set<string>([
     ...(allowLock ? [LOCK_FILENAME] : []),
-    ...RECORD_ENTRY_NAMES[ref.collection],
+    ...RECORD_FILE_NAMES[ref.collection],
+    ...RECORD_SUBDIRECTORY_NAMES[ref.collection],
   ]);
   const unexpected = entries.find((entry) => {
     return !allowedEntries.has(entry);

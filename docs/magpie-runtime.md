@@ -3247,17 +3247,18 @@ record yet.
 - **Record reference:** Creating, locking, writing, or reading a record takes a
   `RecordRef`: the validated workspace `scope`, the `collection` (`plans` or
   `builds`), the 32-character lowercase hex `id`, and the `remedy` sentence that
-  ends its recovery errors.
-  The caller supplies the remedy because the right next step differs between a
-  plan and a build.
+  ends its recovery errors. The caller supplies the remedy because the right
+  next step differs between a plan and a build.
 - **Same rules for both collections:** The collection directory and the record
   directory must be real, owned `0700` directories, and every file an owned
   `0600` single-link file. A symlinked directory, a wrong mode, or an invalid ID
   is refused.
-- **Closed list of names:** `RECORD_ENTRY_NAMES` lists what each collection
-  may keep: its files, plus the `undone/` directory for builds. A write or read of any other name is refused before the file is
-  touched, and an unlisted entry found on disk counts as an interrupted artifact
-  and closes the record. A store that adds a file must list it there first.
+- **Closed list of names:** `RECORD_FILE_NAMES` lists the files each collection
+  may read and write. Any other name, including a directory's, is refused before
+  anything is touched. `RECORD_SUBDIRECTORY_NAMES` lists the directories a
+  record may also hold: only `undone/`, for builds. Any other entry found on
+  disk counts as an interrupted artifact and closes the record, so a store that
+  adds a file must list it first.
 - **Two ways to write:** `replaceRecordFile()` swaps a file with `rename`.
   `publishExclusiveRecordFile()` uses `link` and never overwrites. Both need the
   lock from `withRecordLock()` and sync the file and its directory. If the
@@ -3265,16 +3266,16 @@ record yet.
   `.publication-blocked` and stays closed. Publishing exclusively onto an
   existing file also blocks the record, so check for the file first.
 - **Reading:** `readRecordFile()` verifies the directories and the absent marker
-  before and after the read. It works while the caller holds the lock, so it does
-  not refuse a held one. A reader outside the lock that must refuse one calls
-  `assertCleanRecordEntries()` with `allowLock: false`.
+  before and after the read. It works while the caller holds the lock, so it
+  does not refuse a held one. A reader outside the lock that must refuse one
+  calls `assertCleanRecordEntries()` with `allowLock: false`.
 - **Errors:** `RECORD_WORDING` gives each collection its own words, so plan
   errors read exactly as they did in M6 ("Planning run ...") and build errors
   read "Delivery record ...". A held lock throws `RecordLockedError`, which
   planning converts to its own `PlanRunLockedError`.
 
 The functions that planning calls in `birds/magpie/src/planning/store/` keep
-their names, signatures, and messages. They build a `plans` reference in `planRecordHelpers.ts` and call
-the shared code. Records already on disk stay valid: file names, modes, and the
-marker format did not change, and the marker stores the record ID under `runId`
-for both collections.
+their names, signatures, and messages. They build a `plans` reference in
+`planRecordHelpers.ts` and call the shared code. Records already on disk stay
+valid: file names, modes, and the marker format did not change, and the marker
+stores the record ID under `runId` for both collections.

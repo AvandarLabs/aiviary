@@ -22,23 +22,30 @@ export const PRIVATE_DIR_MODE = 0o700;
 export const PRIVATE_FILE_MODE = 0o600;
 
 /**
- * Names each collection may keep in a record directory. All are files except
- * `undone`, the directory of file versions that an undo removed.
+ * Files each collection may read and write in a record directory.
  *
- * Any other name counts as an interrupted artifact and closes the record, so
- * a store that adds a file must list it here first.
+ * An entry that is neither listed here nor in `RECORD_SUBDIRECTORY_NAMES`
+ * counts as an interrupted artifact and closes the record, so a store that
+ * adds a file must list it here first.
  */
-export const RECORD_ENTRY_NAMES: Readonly<
+export const RECORD_FILE_NAMES: Readonly<
   Record<RecordCollection, readonly string[]>
 > = {
   plans: ["progress.json", "draft.json", "decision.json"],
-  builds: [
-    "build.json",
-    "step.json",
-    "handoff.json",
-    "publication.json",
-    "undone",
-  ],
+  builds: ["build.json", "step.json", "handoff.json", "publication.json"],
+};
+
+/**
+ * Directories each collection may keep beside its record files.
+ *
+ * `undone` holds the file versions that an undo removed. These names are
+ * never valid file names for the record functions.
+ */
+export const RECORD_SUBDIRECTORY_NAMES: Readonly<
+  Record<RecordCollection, readonly string[]>
+> = {
+  plans: [],
+  builds: ["undone"],
 };
 
 /** Words each collection uses in labels and errors. */
