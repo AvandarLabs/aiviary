@@ -371,14 +371,15 @@ export function extractSimpleCommandActions(
   }>,
 ): ShellAction[] {
   const { words, redirects, ctx } = options;
+  const substitutionCtx = { ...ctx, hasCompleteInputs: true };
   const wordEmbedded = words.flatMap((word) => {
     return word.embeddedCommands.flatMap((script) => {
-      return ctx.parseNested(script, { ...ctx, hasCompleteInputs: true });
+      return ctx.parseNested(script, substitutionCtx);
     });
   });
   const redirectEmbedded = redirects.flatMap((redirect) => {
     return (redirect.target?.embeddedCommands ?? []).flatMap((script) => {
-      return ctx.parseNested(script, ctx);
+      return ctx.parseNested(script, substitutionCtx);
     });
   });
   const inputs =

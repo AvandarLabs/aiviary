@@ -69,6 +69,8 @@ const _SEPARATOR_OPS = new Set([
   ";;&",
 ]);
 
+type TokenizedScript = Extract<ReturnType<typeof tokenizeShell>, { ok: true }>;
+
 type SegmentResult = {
   words: ShellWord[];
   redirects: ParsedRedirect[];
@@ -118,8 +120,48 @@ function _readSimpleSegment(
   return { words, redirects, trailingOperator: undefined, nextIndex: index };
 }
 
+/**
+ * Tokenizes a script. Under the build policy it drops the empty words that the
+ * lexer leaves where a backslash continues a line, so that they cannot hide a
+ * command. Ordinary launches keep them, because their results must not change.
+ */
+function _tokenizeScript(
+  options: Readonly<{ command: string; initialCtx: CommandContext }>,
+): ReturnType<typeof tokenizeShell> {
+  const tokenized = tokenizeShell(options.command);
+  if (!tokenized.ok || options.initialCtx.policy !== "build") {
+    return tokenized;
+  }
+  const tokens = tokenized.tokens.filter((token) => {
+    return token.kind === "operator" || token.word.raw !== "";
+  });
+  return { ...tokenized, tokens };
+}
+
+/** Lists the scripts of the substitutions in words, redirects, and heredocs. */
+function _listSubstitutions(
+  options: Readonly<{
+    segments: readonly SegmentResult[];
+    embeddedFromHeredocs: readonly string[];
+  }>,
+): string[] {
+  const inWords = options.segments.flatMap(({ words, redirects }) => {
+    const targets = redirects.flatMap(({ target }) => {
+      return target === undefined ? [] : [target];
+    });
+    return [...words, ...targets].flatMap((word) => {
+      return word.embeddedCommands;
+    });
+  });
+  return [...inWords, ...options.embeddedFromHeredocs];
+}
+
 /** Lists the simple commands of a script and of the substitutions in it. */
-function _listScriptSegments(tokens: readonly ShellToken[]): SegmentResult[] {
+function _listScriptSegments(
+  options: Readonly<{ script: TokenizedScript; ctx: CommandContext }>,
+): SegmentResult[] {
+  const { script, ctx } = options;
+  const { tokens, embeddedFromHeredocs } = script;
   const segments: SegmentResult[] = [];
   let index = 0;
   while (index < tokens.length) {
@@ -127,18 +169,14 @@ function _listScriptSegments(tokens: readonly ShellToken[]): SegmentResult[] {
     segments.push(segment);
     index = segment.nextIndex;
   }
-  return segments.flatMap((segment) => {
-    const scripts = segment.words.flatMap((word) => {
-      return word.embeddedCommands;
-    });
-    return [
-      segment,
-      ...scripts.flatMap((script) => {
-        const tokenized = tokenizeShell(script);
-        return tokenized.ok ? _listScriptSegments(tokenized.tokens) : [];
-      }),
-    ];
+  const nestedSegments = _listSubstitutions({
+    segments,
+    embeddedFromHeredocs,
+  }).flatMap((command) => {
+    const tokenized = _tokenizeScript({ command, initialCtx: ctx });
+    return tokenized.ok ? _listScriptSegments({ script: tokenized, ctx }) : [];
   });
+  return [...segments, ...nestedSegments];
 }
 
 /**
@@ -146,14 +184,14 @@ function _listScriptSegments(tokens: readonly ShellToken[]): SegmentResult[] {
  * includes its substitutions, so they are not searched again on their own.
  */
 function _addScriptInputs(
-  options: Readonly<{ tokens: readonly ShellToken[]; ctx: CommandContext }>,
+  options: Readonly<{ script: TokenizedScript; ctx: CommandContext }>,
 ): CommandContext {
-  const { tokens, ctx } = options;
+  const { script, ctx } = options;
   if (ctx.policy !== "build" || ctx.hasCompleteInputs === true) {
     return { ...ctx, hasCompleteInputs: false };
   }
   const inputs = createScriptInputs({
-    segments: _listScriptSegments(tokens),
+    segments: _listScriptSegments({ script, ctx }),
     inputs: ctx.inputs ?? NO_SCRIPT_INPUTS,
   });
   return { ...ctx, inputs };
@@ -313,24 +351,6 @@ function _stepScriptToken(
   });
 }
 
-/**
- * Tokenizes a script. Under the build policy it drops the empty words that the
- * lexer leaves where a backslash continues a line, so that they cannot hide a
- * command. Ordinary launches keep them, because their results must not change.
- */
-function _tokenizeScript(
-  options: Readonly<{ command: string; initialCtx: CommandContext }>,
-): ReturnType<typeof tokenizeShell> {
-  const tokenized = tokenizeShell(options.command);
-  if (!tokenized.ok || options.initialCtx.policy !== "build") {
-    return tokenized;
-  }
-  const tokens = tokenized.tokens.filter((token) => {
-    return token.kind === "operator" || token.word.raw !== "";
-  });
-  return { ...tokenized, tokens };
-}
-
 /** Builds the action for a script that the parser cannot read to its end. */
 function _createUnreadableScriptActions(
   options: Readonly<{ label: string; reason: string; ctx: CommandContext }>,
@@ -377,7 +397,7 @@ function _parseScript(
     });
   };
   const baseCtx: CommandContext = {
-    ..._addScriptInputs({ tokens: tokenized.tokens, ctx: initialCtx }),
+    ..._addScriptInputs({ script: tokenized, ctx: initialCtx }),
     parseNested,
   };
   const state: ParseWalkState = {
@@ -395,7 +415,8 @@ function _parseScript(
     index = _stepScriptToken({ tokens: tokenized.tokens, index, state });
   }
   tokenized.embeddedFromHeredocs.forEach((script) => {
-    state.actions.push(...parseNested(script, state.ctx));
+    const ctx = { ...state.ctx, hasCompleteInputs: true };
+    state.actions.push(...parseNested(script, ctx));
   });
   return state.actions;
 }

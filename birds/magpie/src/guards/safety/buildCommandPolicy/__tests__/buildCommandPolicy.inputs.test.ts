@@ -108,6 +108,40 @@ describe("build command policy for the arguments of a script", () => {
   });
 });
 
+describe("build command policy for the inputs of a substitution", () => {
+  const RUN = 'run() { "$@"; }';
+
+  it.each([
+    "x=$(true && \\\n set -- git push; $1 $2)",
+    `x=$(true && \\\n ${RUN}; run git push)`,
+    `cat <(true && \\\n ${RUN}; run git push)`,
+    'x=$(true && \\\n exec <<< "git push"; bash)',
+  ])("refuses what follows a continued line in %j", (command) => {
+    _expectOnlyBuildRefusal(command);
+  });
+
+  it.each([
+    `${RUN}\ncat <<EOF\n$(run git push)\nEOF`,
+    `${RUN}\ncat <<EOF\n$(true && \\\n run git push)\nEOF`,
+    `${RUN}\ncat < <(run git push)`,
+    `${RUN}\ncat <<< "$(run git push)"`,
+    `${RUN}\necho x > "$(run git push)"`,
+    `${RUN}\nwhile read -r x; do :; done < <(run git push)`,
+    `${RUN}\nx=$(cat < <(run npm publish))`,
+  ])("refuses a function call in a redirect or heredoc in %j", (command) => {
+    _expectOnlyBuildRefusal(command);
+  });
+
+  it.each([
+    `${RUN}\ncat <<EOF\n$(run git status)\nEOF`,
+    `${RUN}\ncat <<'EOF'\n$(run git push)\nEOF`,
+    `${RUN}\ncat < <(run git log -3)`,
+    `x=$(true && \\\n ${RUN}; run npm test)`,
+  ])("allows %j", (command) => {
+    expect(findBuildRefusal(command)).toBeUndefined();
+  });
+});
+
 describe("build command policy for text that a script runs again and again", () => {
   it.each([
     ["arguments", _buildNestedArguments('"$@";'.repeat(10))],

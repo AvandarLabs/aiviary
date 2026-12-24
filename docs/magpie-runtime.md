@@ -3621,6 +3621,9 @@ too:
 - **Input text:** A heredoc or here-string that a shell reads, also through a group,
   a loop, a function call, a pipe, or `/dev/stdin`.
 
+Both also apply to substitutions, including those in redirects and heredocs, as in
+`cat < <(run git push)`.
+
 Git and Docker subcommands that are programs of their own count as the subcommand:
 `git-push` is `git push`, and `docker-compose` is `docker compose`. A name with a
 dot, such as `git-info.sh`, is a script and runs.
@@ -3665,8 +3668,10 @@ Without the `build` policy the parser returns the same actions as before.
 
 ### What it does not stop
 
-This rule catches commands that are written out. It is not a sandbox. Arbitrary
-scripts can still move Git or publish:
+This rule catches recognizable commands, as the M7 design says. It is not a sandbox
+for arbitrary scripts, which can still move Git or publish. A contrived shell
+spelling that hides a command from the parser is an accepted limit, not a defect.
+These are the known gaps:
 
 - **Scripts:** `bash release.sh`, `make release`, `npm run release`, and code run
   by an interpreter.
@@ -3675,12 +3680,16 @@ scripts can still move Git or publish:
 - **Hidden command names:** `$TOOL push`, `$(which git) push`, `echo ... | sh`,
   `trap '...' EXIT`, starters that are not listed, such as `ssh`, `npx -c '...'`,
   or `bun exec '...'`, a script from a variable behind a runner, as in
-  `npx sh -c "$SCRIPT"`, a function that a string calls, as in
-  `eval 'run git push'`, and a tool that a runner loads from a URL or under another
+  `npx sh -c "$SCRIPT"`, and a tool that a runner loads from a URL or under another
   package name.
+- **Indirect functions and arguments:** A function that a string calls, as in
+  `eval 'run git push'`, or that another function calls through its arguments, as in
+  `log run git push`. Also a script that comes from an argument, as in
+  `sh -c "$1" _ 'git push'` or `bash <<< "$1"`, and a `shift` by more than five.
 - **Unusual spellings:** `{git,push}`, which Bash expands to a command, a command
   substitution that starts like arithmetic, as in `(echo $((git push) ))`, and an
-  array with a shell keyword, as in `A=(case in a) git push`.
+  array with a shell keyword, as in `A=(case in a) git push`. Also a redirect behind
+  two closing brackets, as in `( (cat) ) < <(git push)`.
 - **Hidden options:** Options that come from a variable or that `xargs` reads from
   its input, such as `--output` for an allowed Git command.
 - **Pushes outside the command line:** A bake or Compose file that pushes on its
