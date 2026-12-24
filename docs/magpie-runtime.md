@@ -3237,13 +3237,14 @@ results above remain historical evidence at their stated revisions.
 
 `birds/magpie/src/privateRecords/` holds the private-file code that M6 wrote for
 plans, so that builds use the same directories, locks, and publication steps
-instead of a second copy. This is only the file layer: nothing creates a build
-record yet.
+instead of a second copy. This is only the file layer. `delivery/store/` saves
+build records with it, as described under "M7 Saved Builds and Pins".
 
 ```text
 <MAGPIE_HOME>/
   plans/<id>/    progress.json, draft.json, decision.json
   builds/<id>/   build.json, step.json, handoff.json, publication.json, undone/
+  builds/        .workspace-<hash>.lock while a build runs
 ```
 
 - **Record reference:** Creating, locking, writing, or reading a record takes a
@@ -3333,8 +3334,8 @@ fields.
 ## M7 Build Records and Check Schedule
 
 `birds/magpie/src/delivery/` starts with the parts of a build that need no
-process: the shape of `build.json` and the rules that read it. Nothing writes a
-build record or runs a build yet.
+process: the shape of `build.json` and the rules that read it. The next section
+covers how it is saved. Nothing runs a build yet.
 
 | File                                              | Holds                                               |
 | ------------------------------------------------- | --------------------------------------------------- |
@@ -3429,5 +3430,91 @@ rounds out of order, a round added before the one before it ended, a finding ID
 that is duplicated or names another round, two rows for one check, a row with
 both or neither of `exitCode` and `failureKind`, paths that are not canonical
 and relative, checks that M5 would refuse, and a published build without its
-pull request URL. A reviewer's text is limited to 2 KiB per field. Text that the
-controller writes is not, so a long list of manual steps can always be saved.
+pull request URL. Only `startGit.dirtyPaths` may start with `../`. A reviewer's
+text is limited to 2 KiB per field. Text that the controller writes is not, so a
+long list of manual steps can always be saved.
+
+## M7 Saved Builds and Pins
+
+A build can stop at any point and continue later in another process. Three
+folders under `birds/magpie/src/delivery/` save it and notice what changed
+meanwhile. They start no child and run no check. Nothing calls them yet.
+
+| File                            | Holds                                                     |
+| ------------------------------- | --------------------------------------------------------- |
+| `store/storeHelpers.ts`         | Create, read, and update `build.json`                     |
+| `store/workspaceLockHelpers.ts` | The one build that may work in a folder                   |
+| `store/planPinHelpers.ts`       | The approved plan at the start, and its pins on a resume  |
+| `gitState/gitStateHelpers.ts`   | Branch, commit, index, and uncommitted files              |
+| `treeState/treeStateHelpers.ts` | Mode, size, and hash of the working files, and their diff |
+
+### Build records
+
+- **Every read and write is validated:** `createBuild()`, `readBuild()`, and
+  `updateBuild()` check the schema, the 16 MiB limit, the build ID, and the
+  workspace path and inode. A write goes through the rules of a read first, so
+  nothing is saved that could not be read again.
+- **Updates name the version they replace:** `updateBuild()` takes the
+  `SavedBuild` that the caller read. It refuses if `build.json` is no longer that
+  exact file, even when the bytes are equal. Of two updates from the same version
+  only one can succeed.
+- **Start values are fixed:** An update cannot change the plan ID, plan pins,
+  checks, creation time, workspace, or `startGit`.
+- **What closes a build:** A leftover `.lock` in the build directory, or
+  `.publication-blocked` after an uncertain save, refuses every read and update.
+  As with plans, the way out is a new build.
+
+### Workspace lock
+
+`withWorkspaceBuildLock()` allows one build per folder and Magpie home. The lock
+is `builds/.workspace-<hash>.lock`, where the hash covers the folder's device and
+inode, so another path to the same folder finds the same lock. It holds the build
+ID and process ID.
+
+| What it finds                                | What happens                                            |
+| -------------------------------------------- | ------------------------------------------------------- |
+| No lock                                      | Creates one, and removes it when the work ends          |
+| A lock whose process no longer exists        | Takes it over                                           |
+| A lock whose process ID is in use            | Refuses, and names the build, the process, and the path |
+| A damaged lock, or one with unsafe modes     | Retries for about 100 ms, then refuses with the path    |
+| Its own lock gone or replaced after the work | Fails, because another build may have changed the files |
+
+- **Checking a process sends nothing:** Signal 0 only asks whether the ID exists.
+  A process of another user, or an unrelated program that reuses the ID, counts
+  as alive. The person decides, by deleting the lock file.
+- **Taking over never touches a new lock:** The process first gives the file at
+  the lock path a second name, ending in `.claim`. Only one process can create
+  that name. It removes the lock only if the claimed file is the dead one it read.
+  A plain rename could move another process's new lock away for a moment, and a
+  third process could then start.
+
+### Plan, Git, and file pins
+
+- **Plan:** `openApprovedPlan()` starts a build. It needs an approved plan with its
+  receipt and runs M6's `revalidatePlan()`, so the files must be those that were
+  approved. `assertPlanPins()` is for a resume. It compares only the identity and
+  hash of the draft and the decision, because the build itself changes the files.
+- **Git:** `readGitPins()` returns nothing for a folder without Git. `branch` is
+  missing while detached, and `head` before the first commit. The index hash
+  covers what is staged in the whole repository, not the timestamps that
+  `git status` refreshes. `findGitDrift()` names the first change: `branch`,
+  `HEAD`, or `index`. Edited files and moved remote-tracking refs are not drift.
+- **Uncommitted files:** `dirtyPaths` lists staged, edited, deleted, conflicted,
+  and untracked files, and both names of a renamed one. Paths are relative to the
+  workspace, like those of the working files. If the workspace is a subfolder of
+  its repository, files outside it are listed too and start with `../`.
+- **Working files:** `captureTreeState()` uses M4's scan and leaves out the same
+  protected paths. Given an earlier state, it looks up every path of it again, so
+  a file that Git ignores by now is still compared and a deleted one is listed as
+  absent. It fails if a known file became something it cannot compare, such as a
+  symlink. `diffTreeStates()` lists added, changed (bytes or mode), and deleted
+  files.
+
+### Retention
+
+Magpie never deletes a build record. `builds/<id>/` stays until the person removes
+it, and it can hold paths, check commands, and quoted source lines. Delete it only
+when no build is running. A crash can leave two kinds of files in `builds/`. A
+`.workspace-<hash>.lock` is taken over by the next build in that folder. A file
+ending in `.claim` is rare and can be deleted. If the crash also left the lock
+itself unreadable, the next build says so and names the file to delete.

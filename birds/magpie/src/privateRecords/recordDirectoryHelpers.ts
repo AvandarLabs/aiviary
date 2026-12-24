@@ -236,7 +236,7 @@ export async function assertCleanRecordEntries(
 }
 
 /** Ensures `<birdHome>/<collection>` exists as a private real directory. */
-async function _ensurePrivateCollectionRoot(
+export async function ensurePrivateCollectionRoot(
   options: Readonly<{ ref: RecordRef; io: EffectiveRecordIo }>,
 ): Promise<
   Pick<
@@ -296,7 +296,7 @@ export async function createRecordDirectory(
 ): Promise<VerifiedRecordDirectories> {
   const { ref, io } = options;
   const id = assertValidRecordId(ref);
-  const collectionRoot = await _ensurePrivateCollectionRoot({ ref, io });
+  const collectionRoot = await ensurePrivateCollectionRoot({ ref, io });
   const recordDirectory = join(collectionRoot.collectionDirectory, id);
   await _makeExclusiveRecordDirectory({ ref, recordDirectory, io });
   const recordDirectoryIdentity = await assertPrivateRealDirectory({

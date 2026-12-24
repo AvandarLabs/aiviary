@@ -321,8 +321,8 @@ within `birds/magpie/src/planning/` (`invocationHelpers.ts`, `args/`,
   pause, failure, and before publishing any draft. `conversation/` launches,
   reads, and stops that child through `birds/magpie/src/rpcChild/`, the process
   code that M7 build children will share. `store/` keeps the private state
-  through `birds/magpie/src/privateRecords/`, the file code that M7 build records
-  under `<MAGPIE_HOME>/builds/<id>/` will share.
+  through `birds/magpie/src/privateRecords/`, the file code that also saves M7
+  build records under `<MAGPIE_HOME>/builds/<id>/`.
 - **M7 handoff boundary:** Planning never mutates the workspace, executes
   project checks, unlocks editing tools, or starts a build. Approving a pending
   draft writes one exclusive digest-bound `decision.json` receipt and exits;

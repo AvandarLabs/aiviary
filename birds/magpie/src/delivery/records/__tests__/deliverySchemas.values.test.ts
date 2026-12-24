@@ -48,12 +48,6 @@ describe("BUILD_RECORD_SCHEMA values", () => {
         );
       },
     ],
-    [
-      "uncommitted files",
-      (build, path) => {
-        build.startGit?.dirtyPaths.push(path);
-      },
-    ],
   ])("accepts only canonical relative paths in %s", (_name, writePath) => {
     const unsafePaths = [
       "",
@@ -83,6 +77,33 @@ describe("BUILD_RECORD_SCHEMA values", () => {
     };
     expect(unsafePaths.filter(isRejected)).toEqual(unsafePaths);
     expect(oddPaths.filter(isRejected)).toEqual([]);
+  });
+
+  it("lets uncommitted files lie outside a workspace subfolder", () => {
+    const isRejected = (path: string): boolean => {
+      return (
+        findIssuePaths((build) => {
+          build.startGit?.dirtyPaths.push(path);
+        }).length > 0
+      );
+    };
+    const unsafePaths = [
+      "",
+      "..",
+      "../",
+      "/etc/hosts",
+      "./a.ts",
+      ".././a.ts",
+      "..//a.ts",
+      "src/../a.ts",
+      "../src/../a.ts",
+      "src/",
+      "a\0.ts",
+      "\ud800.ts",
+    ];
+    const allowedPaths = ["a.ts", "../a.ts", "../../src/a.ts", "..a/b.ts"];
+    expect(unsafePaths.filter(isRejected)).toEqual(unsafePaths);
+    expect(allowedPaths.filter(isRejected)).toEqual([]);
   });
 
   it.each(["", "F1", "R3F1", "R0F1", "R1F0", "R1F5", "R1F10", "r1f1"])(

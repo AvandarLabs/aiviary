@@ -125,6 +125,17 @@ export const TREE_CHANGE_SCHEMA = z.strictObject({
   change: z.enum(["added", "changed", "deleted"]),
 });
 
+/**
+ * An uncommitted file, relative to the workspace.
+ *
+ * The workspace can be a subfolder of its repository, so a file outside it
+ * starts with `../`.
+ */
+const _DIRTY_PATH_SCHEMA = z.string().refine((path) => {
+  return RELATIVE_PATH_SCHEMA.safeParse(path.replace(/^(?:\.\.\/)+/, ""))
+    .success;
+});
+
 /** Strict Zod schema for the Git state that a build must not move. */
 export const GIT_PINS_SCHEMA = z.strictObject({
   branch: _LINE_SCHEMA.optional(),
@@ -133,7 +144,7 @@ export const GIT_PINS_SCHEMA = z.strictObject({
     .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
     .optional(),
   indexSha256: SHA256_HEX_SCHEMA,
-  dirtyPaths: z.array(RELATIVE_PATH_SCHEMA),
+  dirtyPaths: z.array(_DIRTY_PATH_SCHEMA),
 });
 
 /** Strict Zod schema for the two kinds of step. */
