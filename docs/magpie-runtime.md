@@ -2648,7 +2648,11 @@ workspace, or executing project checks.
   fsynced before atomic publication, followed by directory fsync and read-back
   verification: only `progress.json` is atomically replaced via `rename`,
   while `draft.json` and `decision.json` are published exclusively via `link`
-  plus `unlink` and are never overwritten. Pre-publish failures (short writes,
+  plus `unlink` and are never overwritten. After pre-link waits, the staged
+  inode and its exact intended bytes are reverified before the final lock
+  and cancellation checks. Successful temp removal also requires both names
+  to retain the expected inode with exactly two links, preserving any
+  substituted name and blocking the run on ambiguity. Pre-publish failures (short writes,
   temp fsync failures, or cancellation before `link`) clean up temporary files
   without altering prior state. `publishExclusivePlanFile()` accepts an
   optional `AbortSignal`, performs a synchronous cancellation check inside its

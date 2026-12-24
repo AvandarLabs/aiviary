@@ -1,4 +1,13 @@
-import { link, open, readdir, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import {
+  link,
+  open,
+  readFile,
+  readdir,
+  rename,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,6 +19,7 @@ import { readPlan } from "../../store/storeHelpers.ts";
 import {
   writeDatesFile,
   wrapFileHandle,
+  pathExists,
 } from "../../store/__tests__/storeFixtureHelpers.ts";
 import {
   createPendingPlan,
@@ -27,17 +37,21 @@ afterEach(async () => {
 
 function _createStageIo(
   options: Readonly<{
-    onOpen?: () => Promise<void>;
+    onOpen?: (tempPath: string) => Promise<void>;
     onSync?: () => Promise<void>;
   }>,
 ): PlanStoreIo {
   return {
     open: async (filePath, flags, mode) => {
       const handle = await open(filePath, flags, mode);
-      if (!String(filePath).includes(".decision-")) {
+      if (
+        !String(filePath).includes(".decision-") ||
+        typeof flags !== "number" ||
+        (flags & fsConstants.O_CREAT) === 0
+      ) {
         return handle;
       }
-      await options.onOpen?.();
+      await options.onOpen?.(String(filePath));
       return wrapFileHandle({
         handle,
         onSync: async () => {
@@ -134,4 +148,125 @@ describe("decision staging revalidation", () => {
       "progress.json",
     ]);
   });
+});
+
+async function _tamperDecisionTemp(
+  options: Readonly<{
+    tempPath: string;
+    backupPath?: string;
+  }>,
+): Promise<string> {
+  const original = await readFile(options.tempPath, "utf8");
+  const changed = original.replace(
+    '"decision":"approved"',
+    '"decision":"declined"',
+  );
+  expect(changed).not.toBe(original);
+  expect(Buffer.byteLength(changed)).toBe(Buffer.byteLength(original));
+  if (options.backupPath !== undefined) {
+    await rename(options.tempPath, options.backupPath);
+  }
+  await writeFile(options.tempPath, changed, { mode: 0o600 });
+  return changed;
+}
+
+function _afterNextScan(callback: () => Promise<void>): void {
+  const scanPlanTree = workspaceHelpers.scanPlanTree;
+  vi.spyOn(workspaceHelpers, "scanPlanTree").mockImplementationOnce(
+    async (options) => {
+      const tree = await scanPlanTree(options);
+      await callback();
+      return tree;
+    },
+  );
+}
+
+describe("decision temp integrity across publication waits", () => {
+  it.each(["replacement", "in-place edit"])(
+    "rejects a temp %s during the pre-link scan",
+    async (kind) => {
+      const harness = await createPlanHarness();
+      const pending = await createPendingPlan({ scope: harness.scope });
+      const runDirectory = join(harness.home, "plans", pending.runId);
+      let tempPath = "";
+      let changed = "";
+      _afterNextScan(async () => {
+        changed = await _tamperDecisionTemp({
+          tempPath,
+          backupPath:
+            kind === "replacement"
+              ? join(harness.root, "held-temp")
+              : undefined,
+        });
+      });
+      const linkFile = vi.fn(link);
+      const io: PlanStoreIo = {
+        link: linkFile,
+        ..._createStageIo({
+          onOpen: async (filePath) => {
+            tempPath = filePath;
+          },
+        }),
+      };
+      await expect(
+        decidePlan({
+          scope: harness.scope,
+          ..._createApprovalOptions(pending),
+          io,
+        }),
+      ).rejects.toThrow(/identity|bytes|blocked/i);
+      expect(linkFile).not.toHaveBeenCalled();
+      expect(await pathExists(join(runDirectory, "decision.json"))).toBe(false);
+      if (kind === "replacement") {
+        expect(await readFile(tempPath, "utf8")).toBe(changed);
+        expect(
+          await pathExists(join(runDirectory, ".publication-blocked")),
+        ).toBe(true);
+      } else {
+        expect(await pathExists(tempPath)).toBe(false);
+        expect(
+          (await readPlan({ scope: harness.scope, id: pending.runId })).receipt,
+        ).toBeUndefined();
+      }
+    },
+  );
+
+  it.each(["temp", "target"])(
+    "preserves the temp name when the %s is replaced after link",
+    async (kind) => {
+      const harness = await createPlanHarness();
+      const pending = await createPendingPlan({ scope: harness.scope });
+      const runDirectory = join(harness.home, "plans", pending.runId);
+      let tempPath = "";
+      let replacedPath = "";
+      const io: PlanStoreIo = {
+        link: async (source, target) => {
+          await link(source, target);
+          tempPath = String(source);
+          replacedPath = kind === "temp" ? tempPath : String(target);
+          await rename(
+            replacedPath,
+            join(harness.root, "held-published-inode"),
+          );
+          await writeFile(replacedPath, "replacement must survive", {
+            mode: 0o600,
+          });
+        },
+      };
+      await expect(
+        decidePlan({
+          scope: harness.scope,
+          ..._createApprovalOptions(pending),
+          io,
+        }),
+      ).rejects.toThrow(/blocked/i);
+      expect(await pathExists(tempPath)).toBe(true);
+      expect(await readFile(replacedPath, "utf8")).toBe(
+        "replacement must survive",
+      );
+      expect(await pathExists(join(runDirectory, ".publication-blocked"))).toBe(
+        true,
+      );
+    },
+  );
 });

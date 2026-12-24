@@ -1,10 +1,12 @@
 import { constants as fsConstants } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import {
   assertPrivateRegularFileStats,
   generateStorageHexId,
 } from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
+import { readBoundedPrivateFile } from "../../guards/evidence/ledgerIoHelpers/ledgerIoHelpers.ts";
 import type {
   FileIdentity,
   WorkspaceScope,
@@ -45,6 +47,63 @@ type TempFileCleanupOptions = TempFileContext & {
   wasCreated: boolean;
   identity?: FileIdentity;
 };
+
+/** Rechecks the staged inode and exact intended bytes after pre-link waits. */
+export async function assertStagedPlanTempFile(
+  options: Readonly<
+    TempFileWriteOptions & { tempPath: string; identity: FileIdentity }
+  >,
+): Promise<void> {
+  const { rawBytes } = await readBoundedPrivateFile({
+    filePath: options.tempPath,
+    label: `planning ${options.filePrefix} temp`,
+    expectedIdentity: options.identity,
+    maxBytes: options.maxBytes,
+    io: options.io,
+  });
+  if (!rawBytes.equals(options.payload)) {
+    throw new Error(
+      `Planning ${options.filePrefix} temp bytes changed before publication.`,
+    );
+  }
+}
+
+/** Checks an inode while its temporary and published names both exist. */
+function _assertPublishedTempLink(
+  options: Readonly<{ stats: BigIntStats; identity: FileIdentity }>,
+): void {
+  const { stats, identity } = options;
+  if (
+    !stats.isFile() ||
+    stats.nlink !== 2n ||
+    stats.dev !== identity.dev ||
+    stats.ino !== identity.ino
+  ) {
+    throw new Error(
+      "Planning temp or published file identity changed before cleanup.",
+    );
+  }
+}
+
+/** Removes a published temp only while both names retain the linked inode. */
+export async function unlinkPublishedPlanTempFile(
+  options: Readonly<
+    TempFileContext & {
+      tempPath: string;
+      targetPath: string;
+      identity: FileIdentity;
+    }
+  >,
+): Promise<void> {
+  await assertHeldLockIntact(options);
+  const [tempStats, targetStats] = await Promise.all([
+    options.io.lstat(options.tempPath, { bigint: true }),
+    options.io.lstat(options.targetPath, { bigint: true }),
+  ]);
+  _assertPublishedTempLink({ stats: tempStats, identity: options.identity });
+  _assertPublishedTempLink({ stats: targetStats, identity: options.identity });
+  await options.io.unlink(options.tempPath);
+}
 
 /** Closes a failed temp and removes only its verified original inode. */
 export async function cleanupFailedPlanTempFile(

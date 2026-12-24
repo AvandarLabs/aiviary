@@ -13,7 +13,9 @@ import type {
 import { MAX_PROGRESS_BYTES, PROGRESS_FILENAME } from "./storeConstants.ts";
 import { syncPrivateDirectory } from "./storeDirectoryHelpers.ts";
 import {
+  assertStagedPlanTempFile,
   cleanupFailedPlanTempFile,
+  unlinkPublishedPlanTempFile,
   writeSyncedPlanTempFile,
 } from "./storeTempFileHelpers.ts";
 import { assertHeldLockIntact } from "./storeLockHelpers.ts";
@@ -26,6 +28,8 @@ type SubmitExclusiveLinkOptions = {
   identity: FileIdentity;
   targetPath: string;
   filePrefix: string;
+  payload: Buffer;
+  maxBytes: number;
   beforeLink?: () => Promise<void> | void;
   signal?: AbortSignal;
   io: EffectivePlanStoreIo;
@@ -153,6 +157,7 @@ async function _validateAndSubmitExclusiveLink(
   let submitted = false;
   try {
     await options.beforeLink?.();
+    await assertStagedPlanTempFile(options);
     await assertHeldLockIntact({
       scope: options.scope,
       runId: options.runId,
@@ -210,19 +215,14 @@ export async function publishExclusivePlanFile(
     options.lock.directories.runDirectory,
     options.fileName,
   );
-  await _validateAndSubmitExclusiveLink({
-    scope: options.scope,
-    runId: options.runId,
-    lock: options.lock,
+  const publication = {
+    ...options,
     tempPath,
     identity,
     targetPath,
-    filePrefix: options.filePrefix,
-    beforeLink: options.beforeLink,
-    signal: options.signal,
-    io: options.io,
-  });
-  await options.io.unlink(tempPath);
+  };
+  await _validateAndSubmitExclusiveLink(publication);
+  await unlinkPublishedPlanTempFile(publication);
   return _syncAndVerifyPublishedFile({
     runDirectory: options.lock.directories.runDirectory,
     runDirectoryIdentity: options.lock.directories.runDirectoryIdentity,
