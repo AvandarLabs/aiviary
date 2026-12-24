@@ -1,4 +1,4 @@
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -39,10 +39,26 @@ async function _writeFolder(folderPath: string): Promise<void> {
   await writeFile(join(folderPath, "a.db"), "rows\n");
 }
 
-/** Takes every permission from a folder until the test ends. */
-async function _closeFolder(folderPath: string): Promise<void> {
+/** Restricts a folder to `mode`, by default to nothing, until the test ends. */
+async function _closeFolder(folderPath: string, mode = 0o000): Promise<void> {
   trackChmodRestore({ targetPath: folderPath, mode: 0o755 });
-  await chmod(folderPath, 0o000);
+  await chmod(folderPath, mode);
+}
+
+/** Commits `attributes`, then edits `src/date.ts` without a new size. */
+async function _editDateFileWithAttributes(
+  options: Readonly<{ repositoryDirectory: string; attributes: string }>,
+): Promise<void> {
+  const { repositoryDirectory, attributes } = options;
+  await writeFile(join(repositoryDirectory, ".gitattributes"), attributes);
+  await runCheckpointGit({ repositoryDirectory, args: ["add", "."] });
+  await runCheckpointGit({
+    repositoryDirectory,
+    args: ["commit", "-m", "attributes"],
+  });
+  const datePath = join(repositoryDirectory, "src", "date.ts");
+  const content = await readFile(datePath, "utf8");
+  await writeFile(datePath, content.replace(/^./, "#"));
 }
 
 /** Creates a matcher for the refusal that quotes Git's `reason`. */
@@ -95,28 +111,55 @@ describe("readGitPins with unreadable paths", () => {
     },
   );
 
-  it.runIf(process.getuid?.() !== 0)(
-    "names a tracked file that Git cannot compare",
-    async () => {
-      const { repositoryDirectory, scope } = await _createSubfolderProject();
-      await _writeFolder(join(repositoryDirectory, "data"));
-      await runCheckpointGit({ repositoryDirectory, args: ["add", "data"] });
-      await _closeFolder(join(repositoryDirectory, "data"));
+  it.runIf(process.getuid?.() !== 0).each([
+    ["nobody can open", 0o000],
+    ["can be listed but not entered", 0o600],
+  ])("names a tracked file in a folder that %s", async (_name, mode) => {
+    const { repositoryDirectory, scope } = await _createSubfolderProject();
+    await _writeFolder(join(repositoryDirectory, "data"));
+    await runCheckpointGit({ repositoryDirectory, args: ["add", "data"] });
+    await _closeFolder(join(repositoryDirectory, "data"), mode);
 
-      await expect(readGitPins({ scope })).rejects.toEqual(
-        _createRefusalMatcher({
-          repositoryDirectory,
-          reason: "data/a.db: Permission denied",
-        }),
-      );
-    },
-  );
+    await expect(readGitPins({ scope })).rejects.toEqual(
+      _createRefusalMatcher({
+        repositoryDirectory,
+        reason: "data/a.db: Permission denied",
+      }),
+    );
+  });
+
+  it("accepts a warning about a pattern in .gitattributes", async () => {
+    const { repositoryDirectory, scope } = await _createSubfolderProject();
+    await _editDateFileWithAttributes({
+      repositoryDirectory,
+      attributes: "!keep.ts text\n",
+    });
+
+    expect((await readGitPins({ scope }))?.dirtyPaths).toEqual(["date.ts"]);
+  });
+
+  it.each([
+    ["prints a line", "echo 'src/date.ts: cleaned' >&2; cat"],
+    ["fails", "cat >/dev/null; exit 1"],
+  ])("accepts a clean filter that %s", async (_name, command) => {
+    const { repositoryDirectory, scope } = await _createSubfolderProject();
+    await _editDateFileWithAttributes({
+      repositoryDirectory,
+      attributes: "*.ts filter=loud\n",
+    });
+    await runCheckpointGit({
+      repositoryDirectory,
+      args: ["config", "filter.loud.clean", command],
+    });
+
+    expect((await readGitPins({ scope }))?.dirtyPaths).toEqual(["date.ts"]);
+  });
 
   it("does not name a path that every scan leaves out", async () => {
     const { root, repositoryDirectory, scope } =
       await _createSubfolderProject();
     const markerPath = join(root, "is-data-closed");
-    const reason = "could not open directory 'data/': Permission denied";
+    const reason = "could not open directory 'data/': Too many open files";
     const gitEnv = await writeFakeGit({
       root,
       script: `case "$*" in *status*)

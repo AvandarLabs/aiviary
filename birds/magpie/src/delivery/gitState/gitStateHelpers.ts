@@ -26,6 +26,15 @@ const _BRANCH_REF_PREFIX = "refs/heads/";
 const _STATUS_FILE_PATTERN =
   /^(?:1 (?:[^ ]+ ){7}|u (?:[^ ]+ ){9}|\? )(?<path>.+)$/s;
 
+/**
+ * A line in which Git says that it could not read a folder or file.
+ *
+ * Git prints a tracked file that it skipped as `<path>: <system message>`, with
+ * no prefix. The messages listed here are those of a path that does exist.
+ */
+const _FAILED_READ_PATTERN =
+  /^warning: (?:could not open directory|unable to access) '|: (?:Permission denied|Operation not permitted|Input\/output error|Stale (?:NFS )?file handle)$/;
+
 type GitReadOptions = {
   scope: WorkspaceScope;
   /** Root of the repository, which can lie above the workspace. */
@@ -107,13 +116,18 @@ function _createIncompleteListingError(
 /**
  * Refuses a listing that skipped anything except paths that no scan covers.
  *
- * It checks one line at a time, so that the error quotes the one that matters.
+ * Other messages leave the listing complete, so they are ignored. `git status`
+ * also warns about `.gitattributes`, and passes on what a clean filter prints.
+ * Each line is checked alone, so that the error quotes the one that matters.
  */
 async function _assertCompleteListing(
   options: Readonly<GitReadOptions & { stderr: string }>,
 ): Promise<void> {
   const { scope, topLevel, stderr } = options;
-  for (const warningLine of stderr.trim().split(/\r?\n/)) {
+  const failedReadLines = stderr.split(/\r?\n/).filter((line) => {
+    return _FAILED_READ_PATTERN.test(line);
+  });
+  for (const warningLine of failedReadLines) {
     try {
       await validateGitListingStderr({
         workspace: scope,
