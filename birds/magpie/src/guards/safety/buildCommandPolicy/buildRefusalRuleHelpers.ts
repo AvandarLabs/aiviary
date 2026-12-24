@@ -10,57 +10,11 @@ import {
   IMAGE_BUILD_PATHS,
   PUBLISH_PATHS,
   READ_ONLY_GIT_SUBCOMMANDS,
-  STARTER_PATHS,
 } from "./buildCommandPolicy.constants.ts";
-
-/** Options that take the next word as their value in each tool that has them. */
-const _VALUE_OPTIONS = new Set([
-  "-C",
-  "--context",
-  "--cwd",
-  "--dir",
-  "--directory",
-  "--extra",
-  "-F",
-  "--filter",
-  "--from",
-  "--group",
-  "--package",
-  "--prefix",
-  "--project",
-  "--python",
-  "--registry",
-  "--with",
-  "--workspace",
-]);
-
-/**
- * Options that never take the next word as their value in a listed tool. Each
- * one is named, because `--no-sync` takes no value but `--no-group` does.
- */
-const _BOOLEAN_OPTIONS = new Set([
-  "--",
-  "-q",
-  "--quiet",
-  "-r",
-  "--recursive",
-  "-s",
-  "--silent",
-  "-v",
-  "--verbose",
-  "-y",
-  "--yes",
-  "--frozen",
-  "--locked",
-  "--offline",
-  "--no-audit",
-  "--no-cache",
-  "--no-dev",
-  "--no-fund",
-  "--no-install",
-  "--no-progress",
-  "--no-sync",
-]);
+import {
+  listStartsAfterPath,
+  type ToolArguments,
+} from "./operandPathHelpers.ts";
 
 /** Image build options that can push, when their value is the next word. */
 const _PUSHING_VALUE_OPTION_PATTERN = /^(?:--output|--set|-[A-Za-z]*o)$/;
@@ -73,99 +27,68 @@ const _PUSH_OPTION_PATTERN =
 const _OUTPUT_OPTION_PATTERN =
   /^(?:--output=|-[A-Za-z]*?o=?|--set=[^=]*\.output\+?=)(.*)$/;
 
-const _PYTHON_NAME_PATTERN = /^python[\d.]*$/;
-
-/** Matches the Python options that take the next word as their value. */
-const _PYTHON_VALUE_OPTION_PATTERN =
-  /^(?:-[^-cm]*[WX]|--check-hash-based-pycs)$/;
+/** Matches the Git option that writes the result to a file. */
+const _GIT_OUTPUT_PATTERN = /^--output(?:=|$)/;
 
 /**
- * Matches `-m` and `-c`, also after other letters as in `-Im`. The groups hold
- * the letter and an attached value. Python reads no option after them.
+ * Matches the `git grep` option that opens files in a program: `-O`, also after
+ * letters that take no value, and any start of its long name that Git accepts.
  */
-const _PYTHON_PROGRAM_OPTION_PATTERN = /^-[^-WXcm]*([cm])(.*)$/;
+const _GIT_GREP_PROGRAM_PATTERN =
+  /^(?:-[^-ABCefm]*O|--op(?:e(?:n(?:-[a-z-]*)?)?)?(?:=|$))/;
 
-/** Checks whether a word is an option or cargo's `+toolchain`. */
-function _isOption(word: Readonly<ShellWord>): boolean {
-  return /^[-+]./.test(word.value);
-}
-
-/** Checks whether the word after `word` may be its value. */
-function _mayTakeValue(word: Readonly<ShellWord> | undefined): boolean {
-  return (
-    word !== undefined &&
-    /^-./.test(word.value) &&
-    !word.value.includes("=") &&
-    !_BOOLEAN_OPTIONS.has(word.value)
-  );
-}
-
-/**
- * Lists where the first operand may be. The word after an unknown option may
- * be its value or the operand, so the list ends at the first word that can
- * only be the operand.
- */
-function _listOperandCandidates(
-  args: readonly ShellWord[],
-): Array<{ index: number; isCertain: boolean }> {
-  const isOperandAt = (index: number): boolean => {
-    const word = args[index];
-    return (
-      word !== undefined &&
-      !_isOption(word) &&
-      !_VALUE_OPTIONS.has(args[index - 1]?.value ?? "")
-    );
-  };
-  const certainIndex = args.findIndex((_word, index) => {
-    return isOperandAt(index) && !_mayTakeValue(args[index - 1]);
+/** Refuses an option with which a Git command that reads does more than that. */
+function _extractGitOptionRefusals(
+  options: Readonly<{ subcommand: string; args: readonly ShellWord[] }>,
+): ShellAction[] {
+  const { subcommand, args } = options;
+  const pathsIndex = args.findIndex((word) => {
+    return word.value === "--";
   });
-  const end = certainIndex === -1 ? args.length : certainIndex + 1;
-  return args.slice(0, end).flatMap((_word, index) => {
-    return isOperandAt(index)
-      ? [{ index, isCertain: index === certainIndex }]
-      : [];
-  });
+  const isGrep = subcommand === "grep";
+  const pattern = isGrep ? _GIT_GREP_PROGRAM_PATTERN : _GIT_OUTPUT_PATTERN;
+  const hasRefusedOption = args
+    .slice(0, pathsIndex === -1 ? args.length : pathsIndex)
+    .some((word, index) => {
+      const isSearchText = isGrep && args[index - 1]?.value === "-e";
+      return !isSearchText && pattern.test(word.value);
+    });
+  if (!hasRefusedOption) {
+    return [];
+  }
+  return [
+    isGrep
+      ? makeBuildRefusalFromLabel({
+          label: "git grep -O",
+          hint: "It starts a program. Leave it out to print the matches.",
+        })
+      : makeBuildRefusalFromLabel({
+          label: `git ${subcommand} --output`,
+          hint: "To save the result, redirect it to a file.",
+        }),
+  ];
 }
 
-/**
- * Lists where the arguments after an operand path may start, in order. Each
- * step keeps distinct positions only, so long commands stay cheap to check.
- */
-function _listStartsAfterPath(
-  options: Readonly<{ args: readonly ShellWord[]; path: readonly string[] }>,
-): number[] {
-  const { args, path } = options;
-  return path.reduce<number[]>(
-    (starts, operand) => {
-      const laterStarts = starts.flatMap((start) => {
-        return _listOperandCandidates(args.slice(start)).flatMap(
-          ({ index, isCertain }) => {
-            const word = args[start + index];
-            const isMatch =
-              word !== undefined &&
-              (operand === "*" ||
-                word.value === operand ||
-                (isCertain && isDynamicWord(word)));
-            return isMatch ? [start + index + 1] : [];
-          },
-        );
-      });
-      return [...new Set(laterStarts)];
-    },
-    [0],
-  );
-}
-
-/** Checks whether `git` arguments name a subcommand that only reads. */
-function _isReadOnlyGit(
+/** Refuses a `git` command unless it only reads. */
+function _extractGitRefusals(
   options: Readonly<{ args: readonly ShellWord[]; ctx: CommandContext }>,
-): boolean {
-  const { subcommand } = parseGitGlobalOptions(options);
-  return (
+): ShellAction[] {
+  const { subcommand, subcommandArgs } = parseGitGlobalOptions(options);
+  const isReadOnly =
     subcommand !== undefined &&
     !isDynamicWord(subcommand) &&
-    READ_ONLY_GIT_SUBCOMMANDS.has(subcommand.value)
-  );
+    READ_ONLY_GIT_SUBCOMMANDS.has(subcommand.value);
+  return isReadOnly
+    ? _extractGitOptionRefusals({
+        subcommand: subcommand.value,
+        args: subcommandArgs,
+      })
+    : [
+        makeBuildRefusalFromLabel({
+          label: "git",
+          hint: `Allowed Git commands: ${[...READ_ONLY_GIT_SUBCOMMANDS].join(", ")}.`,
+        }),
+      ];
 }
 
 /**
@@ -201,15 +124,13 @@ function _isPushingBuild(args: readonly ShellWord[]): boolean {
 }
 
 /** Checks whether arguments make a package or container tool publish. */
-function _isPublishing(
-  options: Readonly<{ name: string; args: readonly ShellWord[] }>,
-): boolean {
+function _isPublishing(options: ToolArguments): boolean {
   const { name, args } = options;
   const isPublishPath = (PUBLISH_PATHS.get(name) ?? []).some((path) => {
-    return _listStartsAfterPath({ args, path }).length > 0;
+    return listStartsAfterPath({ name, args, path }).size > 0;
   });
   const isPushingBuild = (IMAGE_BUILD_PATHS.get(name) ?? []).some((path) => {
-    const [start = args.length] = _listStartsAfterPath({ args, path });
+    const [start = args.length] = listStartsAfterPath({ name, args, path });
     return _isPushingBuild(args.slice(start));
   });
   return isPublishPath || isPushingBuild;
@@ -221,22 +142,11 @@ function _isPublishing(
  * Called by `shellCommandRuleHelpers` under the `build` policy.
  */
 export function extractBuildRefusals(
-  options: Readonly<{
-    name: string;
-    args: readonly ShellWord[];
-    ctx: CommandContext;
-  }>,
+  options: ToolArguments & Readonly<{ ctx: CommandContext }>,
 ): ShellAction[] {
   const { name, args, ctx } = options;
   if (name === "git") {
-    return _isReadOnlyGit({ args, ctx })
-      ? []
-      : [
-          makeBuildRefusalFromLabel({
-            label: "git",
-            hint: `Allowed Git commands: ${[...READ_ONLY_GIT_SUBCOMMANDS].join(", ")}.`,
-          }),
-        ];
+    return _extractGitRefusals({ args, ctx });
   }
   if (CODE_HOST_COMMANDS.has(name)) {
     return [makeBuildRefusalFromLabel({ label: name })];
@@ -255,53 +165,4 @@ export function extractBuildRefusals(
         : "If this does not publish, write the subcommand literally instead of using an expansion.",
     }),
   ];
-}
-
-/** Lists the module that `python -m` runs, followed by its arguments. */
-function _listPythonModuleWords(args: readonly ShellWord[]): ShellWord[] {
-  const endIndex = args.findIndex((word, index) => {
-    const isValue = _PYTHON_VALUE_OPTION_PATTERN.test(
-      args[index - 1]?.value ?? "",
-    );
-    return (
-      !isValue &&
-      (!_isOption(word) || _PYTHON_PROGRAM_OPTION_PATTERN.test(word.value))
-    );
-  });
-  const endWord = args[endIndex];
-  const [, letter, attachedName = ""] =
-    _PYTHON_PROGRAM_OPTION_PATTERN.exec(endWord?.value ?? "") ?? [];
-  if (endWord === undefined || letter !== "m") {
-    return [];
-  }
-  const laterWords = args.slice(endIndex + 1);
-  return attachedName === ""
-    ? laterWords
-    : [{ ...endWord, value: attachedName }, ...laterWords];
-}
-
-/**
- * Lists the commands that a package runner, `python -m`, or `time` may start.
- * There are several when the word after an unknown option may be its value or
- * the command.
- *
- * Called by `shellCommandRuleHelpers` under the `build` policy.
- */
-export function listStartedCommands(
-  options: Readonly<{ name: string; args: readonly ShellWord[] }>,
-): ShellWord[][] {
-  const { name, args } = options;
-  if (_PYTHON_NAME_PATTERN.test(name)) {
-    return [_listPythonModuleWords(args)];
-  }
-  const commandIndexes = (STARTER_PATHS.get(name) ?? []).flatMap((path) => {
-    return _listStartsAfterPath({ args, path }).flatMap((start) => {
-      return _listOperandCandidates(args.slice(start)).map(({ index }) => {
-        return start + index;
-      });
-    });
-  });
-  return [...new Set(commandIndexes)].map((index) => {
-    return args.slice(index);
-  });
 }

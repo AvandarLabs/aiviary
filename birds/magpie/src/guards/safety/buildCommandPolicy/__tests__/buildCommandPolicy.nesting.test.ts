@@ -127,7 +127,7 @@ describe("build command policy inside other commands", () => {
   });
 
   it("checks long chains and ambiguous options without branching", () => {
-    const chain = "find . -exec npx xargs -n 1 ".repeat(100);
+    const chain = "find . -exec npx xargs -n 1 ".repeat(10);
     expect(findBuildRefusal(`${chain} git push`)).toMatch(REFUSAL_PATTERN);
     expect(findBuildRefusal(`${chain} git status`)).toBeUndefined();
 
@@ -137,8 +137,23 @@ describe("build command policy inside other commands", () => {
       REFUSAL_PATTERN,
     );
 
-    const runners = "npx --a env B=1 ".repeat(300);
+    const runners = "npx --a env B=1 ".repeat(20);
     expect(findBuildRefusal(`${runners} git push`)).toMatch(REFUSAL_PATTERN);
     expect(findBuildRefusal(`${runners} git status`)).toBeUndefined();
+  });
+
+  it.each(["npx --a ", "npx env B=1 ", "find . -exec npx xargs -n 1 "])(
+    "refuses an endless chain of %sinstead of running out of memory",
+    (link) => {
+      expect(findBuildRefusal(`${link.repeat(1000)} git status`)).toMatch(
+        /more than 50 other commands: Magpie handles Git and publishing/,
+      );
+    },
+  );
+
+  it("checks a long list of files", () => {
+    const files = "src/file.ts ".repeat(5000);
+    expect(findBuildRefusal(`npx prettier ${files}`)).toBeUndefined();
+    expect(findBuildRefusal(`git add ${files}`)).toMatch(REFUSAL_PATTERN);
   });
 });

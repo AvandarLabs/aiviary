@@ -110,9 +110,12 @@ async function _classifyBashCommand(
     command: string;
     workspace: Workspace;
     gitEnv: Record<string, string> | undefined;
+    policy: AuthorizeOptions["policy"];
   }>,
 ): Promise<BashClassification> {
-  const actions = parseShellActions(options.command);
+  const actions = parseShellActions(options.command, {
+    policy: options.policy,
+  });
   const operations: ConfirmableOperation[] = [];
   const snapshots: ResolvedTargetSnapshot[] = [];
   for (const action of actions) {
@@ -205,6 +208,7 @@ type RevalidateBashCommandOptions = {
   command: string;
   workspace: Workspace;
   gitEnv: Record<string, string> | undefined;
+  policy: AuthorizeOptions["policy"];
   expected: AllowedOrConfirmBash;
   changedReason: string;
 };
@@ -218,6 +222,7 @@ async function _revalidateBashCommand(
       command: options.command,
       workspace: options.workspace,
       gitEnv: options.gitEnv,
+      policy: options.policy,
     });
     if (rechecked.decision === "refuse") {
       return { ok: false, reason: rechecked.reason };
@@ -268,6 +273,7 @@ function _createBashRevalidator(
     command: string;
     workspace: Workspace;
     gitEnv: Record<string, string> | undefined;
+    policy: AuthorizeOptions["policy"];
     expected: AllowedOrConfirmBash;
   }>,
 ): () => Promise<RevalidationResult> {
@@ -276,6 +282,7 @@ function _createBashRevalidator(
       command: options.command,
       workspace: options.workspace,
       gitEnv: options.gitEnv,
+      policy: options.policy,
       expected: options.expected,
       changedReason: "Blocked: shell target changed before execution.",
     });
@@ -292,11 +299,13 @@ export async function authorizeBashTool(
   options: Readonly<{ command: string; auth: AuthorizeOptions }>,
 ): Promise<Admission> {
   const { command, auth } = options;
-  const first = await _classifyBashCommand({
+  const request = {
     command,
     workspace: auth.workspace,
     gitEnv: auth.gitEnv,
-  });
+    policy: auth.policy,
+  };
+  const first = await _classifyBashCommand(request);
   if (first.decision === "refuse") {
     return { block: true, reason: first.reason };
   }
@@ -304,9 +313,7 @@ export async function authorizeBashTool(
     return {
       block: false,
       revalidate: _createBashRevalidator({
-        command,
-        workspace: auth.workspace,
-        gitEnv: auth.gitEnv,
+        ...request,
         expected: first,
       }),
     };
@@ -319,9 +326,7 @@ export async function authorizeBashTool(
     return { block: true, reason: approval.reason };
   }
   const postConfirm = await _revalidateBashCommand({
-    command,
-    workspace: auth.workspace,
-    gitEnv: auth.gitEnv,
+    ...request,
     expected: first,
     changedReason:
       "Blocked: shell target changed while waiting for confirmation.",
@@ -332,9 +337,7 @@ export async function authorizeBashTool(
   return {
     block: false,
     revalidate: _createBashRevalidator({
-      command,
-      workspace: auth.workspace,
-      gitEnv: auth.gitEnv,
+      ...request,
       expected: first,
     }),
   };

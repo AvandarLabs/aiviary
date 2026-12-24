@@ -168,4 +168,6 @@ export type AuthorizeOptions = {
   remainingMs: () => number;
   isCurrent: () => boolean;
   gitEnv?: Record<string, string>;
+  /** Reads shell commands under the build policy. */
+  policy?: "build";
 };

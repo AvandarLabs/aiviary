@@ -1218,6 +1218,12 @@ This safety layer prevents recognizable accidents in model-issued `write`,
 - **Arbitrary programs and indirect shell effects:** Scripts, compilers,
   package scripts, or interpreters invoked from `bash` that perform indirect
   filesystem or network mutations remain outside shell-level inspection.
+- **Continued lines outside a build:** Where a backslash continues a line, the
+  parser misses the command that follows. In ordinary and planning launches,
+  `true && \` and `rm -rf x` on the next line run without a question. The M7 build
+  policy does recognize it.
+- **Git output files outside a build:** `git diff --output=<file>` and its
+  relatives are not classified as writes. The M7 build policy refuses them.
 - **Concurrent filesystem races:** Post-confirmation revalidation narrows
   time-of-check/time-of-use windows during dialogs, but concurrent external
   filesystem mutations racing with tool execution itself remain outside user-space
@@ -3554,17 +3560,20 @@ calls, the declared checks, and a reviewer's commands may read Git, but not writ
 it. `birds/magpie/src/guards/safety/buildCommandPolicy/` holds that rule.
 Nothing binds it yet, so ordinary and planning launches behave as before.
 
-| File                              | Holds                                              |
-| --------------------------------- | -------------------------------------------------- |
-| `buildCommandPolicy.ts`           | `findBuildRefusal()` and `authorizeBuildCommand()` |
-| `buildCommandPolicy.constants.ts` | The lists of Git, publishing, and runner commands  |
-| `buildRefusalRuleHelpers.ts`      | Decides whether one unwrapped command is refused   |
+| File                              | Holds                                                                   |
+| --------------------------------- | ----------------------------------------------------------------------- |
+| `buildCommandPolicy.ts`           | `findBuildRefusal()` and `authorizeBuildCommand()`                      |
+| `buildCommandPolicy.constants.ts` | The lists of Git, publishing, and runner commands, and of their options |
+| `buildRefusalRuleHelpers.ts`      | Decides whether one unwrapped command is refused                        |
+| `operandPathHelpers.ts`           | Finds a tool's subcommand between its options                           |
+| `startedCommandHelpers.ts`        | Finds the commands that a runner may start                              |
 
 `authorizeBuildCommand()` has the type of M4's `authorize()`, so it fits every
 place that takes an `authorize` function, including `runChecks()`. It looks for a
 refusal first and then hands the call to `authorize()`. A refused command never
 opens a dialog, so nobody can approve one by accident. All of M4's own refusals
-and confirmations still apply to the rest.
+and confirmations still apply to the rest. `authorize()` gets `policy: "build"`, so
+it also sees a command after a continued line.
 
 ### What a build refuses
 
@@ -3578,6 +3587,10 @@ and confirmations still apply to the rest.
 - **The Git list is short on purpose:** Commands that can both read and write,
   such as `git branch` and `git stash list`, are refused in every form. So is
   `git --version`, which has no subcommand. The refusal names the allowed ones.
+- **Allowed Git commands may only read:** `--output`, with which `git diff`,
+  `git log`, and others write any file, is refused. So is `git grep -O`, which
+  starts a program. Redirecting the result to a file stays possible, and M4 checks
+  that file.
 - **A dry run is refused too:** `--dry-run` makes no difference.
 - **Doubt means refusal:** `npm "$TASK"` could publish, so it is refused, and the
   message asks for a literal subcommand. If the check itself fails, the command
@@ -3598,11 +3611,18 @@ command is refused, because the parser cannot tell where the command starts.
 
 Package runners are followed too: `npx`, `npm exec`, `pnpx`, `pnpm dlx`,
 `pnpm exec`, `yarn dlx`, `yarn exec`, `bunx`, `bun x`, `corepack`, `uvx`,
-`uv run`, `uv tool run`, `pipx run`, and `poetry run`. A version after the tool's
-name, as in `npx npm@latest publish`, makes no difference. The word after an option
-that the policy does not know may be the option's value or the command, so both
-are checked. That can refuse a harmless command, and writing `--option=value`
-avoids it.
+`uv run`, `uv tool run`, `pipx run`, and `poetry run`. So are `pnpm <program>` and
+`bun run <program>`, which run any program on the `PATH`. A version after the tool's
+name, as in `npx npm@latest publish`, makes no difference.
+
+The word after an option that the policy does not know may be the option's value or
+the command, so both are checked. That can refuse a harmless command. Any of these
+avoids it: `--option=value` if the option takes a value, `--` in front of the
+command that a runner starts, or the option after the subcommand, as in
+`npm run publish --if-present`.
+
+A command may start at most 50 others, directly or through each other. An endless
+chain of runners is refused, because checking it could use up the memory.
 
 Without the `build` policy the parser returns the same actions as before.
 
@@ -3619,8 +3639,10 @@ scripts can still move Git or publish:
   `trap '...' EXIT`, starters that are not listed, such as `ssh` or
   `npx -c '...'`, and a tool that a runner loads from a URL or under another
   package name.
+- **Hidden options:** Options that come from a variable or that `xargs` reads from
+  its input, such as `--output` for an allowed Git command.
 - **Pushes outside the command line:** A bake or Compose file that pushes on its
   own, an `--output` value from a variable, and a build cache that `--cache-to`
   sends to a registry.
 - **Configured programs:** An allowed Git command can start a program that the Git
-  configuration or a `-c` option names.
+  configuration, a `-c` option, or a variable such as `GIT_EXTERNAL_DIFF` names.

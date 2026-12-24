@@ -34,7 +34,9 @@ export async function authorizeBuildCommand(
   }
   try {
     const reason = findBuildRefusal(command);
-    return reason === undefined ? authorize(options) : { block: true, reason };
+    return reason === undefined
+      ? await authorize({ ...options, policy: "build" })
+      : { block: true, reason };
   } catch {
     return {
       block: true,

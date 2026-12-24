@@ -115,13 +115,14 @@ export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
     ["-p", [[]]],
     ["function", [["*"]]],
     ["{", [[]]],
-    ["bun", [["x"]]],
+    ["bun", [["x"], ["run"]]],
     ["bunx", [[]]],
     ["corepack", [[]]],
     ["npm", [["exec"], ["x"]]],
     ["npx", [[]]],
     ["pipx", [["run"]]],
-    ["pnpm", [["dlx"], ["exec"], ["recursive", "exec"]]],
+    // pnpm runs a program for a command that it does not know.
+    ["pnpm", [[], ["dlx"], ["exec"], ["recursive", "exec"]]],
     ["pnpx", [[]]],
     ["poetry", [["run"]]],
     ["uv", [["run"], ["tool", "run"]]],
@@ -137,9 +138,153 @@ export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
     ],
   ]);
 
+/**
+ * How many other commands one command may start, directly or through each other.
+ * Real commands stay far below. The limit keeps the check of an endless chain of
+ * runners from using up the memory.
+ */
+export const MAX_STARTED_COMMANDS = 50;
+
 /** Commands that a build refuses in at least one form. */
 export const BUILD_GUARDED_COMMANDS: ReadonlySet<string> = new Set([
   "git",
   ...CODE_HOST_COMMANDS,
   ...PUBLISH_PATHS.keys(),
+]);
+
+/** Options that take the next word as their value in each tool that has them. */
+export const SHARED_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "-C",
+  "--context",
+  "--cwd",
+  "--dir",
+  "--directory",
+  "--extra",
+  "-F",
+  "--filter",
+  "--from",
+  "--group",
+  "--package",
+  "--prefix",
+  "--project",
+  "--python",
+  "--registry",
+  "--with",
+  "--workspace",
+]);
+
+/**
+ * Options that never take the next word as their value in a listed tool. Each
+ * one is named, because `--no-sync` takes no value but `--no-group` does.
+ */
+export const SHARED_BOOLEAN_OPTIONS: ReadonlySet<string> = new Set([
+  "--",
+  "-q",
+  "--quiet",
+  "-s",
+  "--silent",
+  "-v",
+  "--verbose",
+  "-y",
+  "--yes",
+  "--frozen",
+  "--locked",
+  "--offline",
+  "--no-audit",
+  "--no-cache",
+  "--no-dev",
+  "--no-fund",
+  "--no-install",
+  "--no-progress",
+  "--no-sync",
+]);
+
+const _UV_BOOLEAN_OPTIONS = new Set([
+  "--active",
+  "--all-extras",
+  "--all-groups",
+  "--all-packages",
+  "--dev",
+  "--exact",
+  "--isolated",
+  "-m",
+  "--managed-python",
+  "--module",
+  "-n",
+  "--no-build",
+  "--no-config",
+  "--no-default-groups",
+  "--no-editable",
+  "--no-env-file",
+  "--no-index",
+  "--no-project",
+  "--no-sources",
+  "--only-dev",
+  "--refresh",
+  "--reinstall",
+  "--script",
+  "-U",
+  "--upgrade",
+]);
+
+const _NPM_BOOLEAN_OPTIONS = new Set([
+  "-f",
+  "--force",
+  "--foreground-scripts",
+  "-g",
+  "--global",
+  "--if-present",
+  "--ignore-scripts",
+  "--include-workspace-root",
+  "--json",
+  "--legacy-peer-deps",
+  "--no",
+  "--prefer-offline",
+  "--prefer-online",
+  "--workspaces",
+  "--ws",
+  "-ws",
+]);
+
+const _PNPM_BOOLEAN_OPTIONS = new Set([
+  "--aggregate-output",
+  "--if-present",
+  "--no-bail",
+  "--no-sort",
+  "--parallel",
+  "-r",
+  "--recursive",
+  "--report-summary",
+  "--reporter-hide-prefix",
+  "--stream",
+  "--use-stderr",
+  "-w",
+  "--workspace-root",
+]);
+
+const _BUN_BOOLEAN_OPTIONS = new Set([
+  "-b",
+  "--bun",
+  "--hot",
+  "--if-present",
+  "--smol",
+  "--watch",
+]);
+
+/**
+ * Common options that never take the next word as their value in one tool, but
+ * may in another: `-m` names a module in uv and a message in npm. An option
+ * that is missing here can only cause a needless refusal.
+ */
+export const TOOL_BOOLEAN_OPTIONS: ReadonlyMap<
+  string,
+  ReadonlySet<string>
+> = new Map([
+  ["bun", _BUN_BOOLEAN_OPTIONS],
+  ["bunx", _BUN_BOOLEAN_OPTIONS],
+  ["npm", _NPM_BOOLEAN_OPTIONS],
+  ["npx", _NPM_BOOLEAN_OPTIONS],
+  ["pnpm", _PNPM_BOOLEAN_OPTIONS],
+  ["uv", _UV_BOOLEAN_OPTIONS],
+  ["uvx", _UV_BOOLEAN_OPTIONS],
 ]);

@@ -219,6 +219,24 @@ function _stepScriptToken(
   });
 }
 
+/**
+ * Tokenizes a script. Under the build policy it drops the empty words that the
+ * lexer leaves where a backslash continues a line, so that they cannot hide a
+ * command. Ordinary launches keep them, because their results must not change.
+ */
+function _tokenizeScript(
+  options: Readonly<{ command: string; initialCtx: CommandContext }>,
+): ReturnType<typeof tokenizeShell> {
+  const tokenized = tokenizeShell(options.command);
+  if (!tokenized.ok || options.initialCtx.policy !== "build") {
+    return tokenized;
+  }
+  const tokens = tokenized.tokens.filter((token) => {
+    return token.kind === "operator" || token.word.raw !== "";
+  });
+  return { ...tokenized, tokens };
+}
+
 /** Parses one shell script with bounded recursion depth for substitutions. */
 function _parseScript(
   options: Readonly<{
@@ -237,7 +255,7 @@ function _parseScript(
       }),
     ];
   }
-  const tokenized = tokenizeShell(command);
+  const tokenized = _tokenizeScript({ command, initialCtx });
   if (!tokenized.ok) {
     return [
       makeUnresolvedActionFromReason({
@@ -246,14 +264,6 @@ function _parseScript(
       }),
     ];
   }
-  // The lexer leaves an empty word where a backslash continues a line. M4 keeps
-  // it, but it must not hide a command from the build policy.
-  const tokens =
-    initialCtx.policy === "build"
-      ? tokenized.tokens.filter((token) => {
-          return token.kind === "operator" || token.word.raw !== "";
-        })
-      : tokenized.tokens;
   const parseNested = (
     script: string,
     nestedCtx: Readonly<CommandContext>,
@@ -276,8 +286,8 @@ function _parseScript(
     previousOperator: undefined,
   };
   let index = 0;
-  while (index < tokens.length) {
-    index = _stepScriptToken({ tokens, index, state });
+  while (index < tokenized.tokens.length) {
+    index = _stepScriptToken({ tokens: tokenized.tokens, index, state });
   }
   tokenized.embeddedFromHeredocs.forEach((script) => {
     state.actions.push(...parseNested(script, state.ctx));

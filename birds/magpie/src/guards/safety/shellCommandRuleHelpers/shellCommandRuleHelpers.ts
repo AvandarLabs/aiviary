@@ -1,7 +1,6 @@
-import {
-  extractBuildRefusals,
-  listStartedCommands,
-} from "../buildCommandPolicy/buildRefusalRuleHelpers.ts";
+import { MAX_STARTED_COMMANDS } from "../buildCommandPolicy/buildCommandPolicy.constants.ts";
+import { extractBuildRefusals } from "../buildCommandPolicy/buildRefusalRuleHelpers.ts";
+import { iterateStartedCommands } from "../buildCommandPolicy/startedCommandHelpers.ts";
 import { extractGitActions } from "../extractGitActions/extractGitActions.ts";
 import type { ShellAction, ShellWord } from "../safety.types.ts";
 import { unwrapCommandPrefixes } from "../shellWrapperRuleHelpers/shellWrapperRuleHelpers.ts";
@@ -10,6 +9,7 @@ import {
   basenameToListedName,
   commandBasename,
   isDynamicWord,
+  makeBuildRefusalFromLabel,
   makeUnresolvedActionFromReason,
   type CommandContext,
 } from "../shellWrapperRuleHelpers/wrapperContextHelpers.ts";
@@ -137,27 +137,57 @@ function _listStdinTexts(redirects: readonly ParsedRedirect[]): string[] {
   });
 }
 
+/** Finds the commands that `xargs`, `find`, or a package runner starts. */
+function _findStartedCommands(
+  options: Readonly<{
+    name: string;
+    rest: readonly ShellWord[];
+    ctx: CommandContext;
+  }>,
+): { commands: Iterable<ShellWord[]>; extra: ShellAction[] } {
+  const { name, rest, ctx } = options;
+  if (name === "xargs") {
+    const { words, extra } = findXargsCommand({ args: rest, ctx });
+    return { commands: [words], extra };
+  }
+  const commands =
+    name === "find"
+      ? listFindExecCommands(rest)
+      : iterateStartedCommands({ name, args: rest });
+  return { commands, extra: [] };
+}
+
 /**
- * Extracts the actions of a command that another one starts. Nested runners can
- * reach one command in many ways, so it is checked once. Otherwise the work
- * would double with every runner.
+ * Extracts the actions of the commands that another one starts. Nested runners
+ * can reach one command in many ways, so each is checked once. Otherwise the
+ * work would double with every runner.
  */
 function _extractStartedActions(
-  options: Readonly<HeadActionOptions>,
+  options: Readonly<
+    Omit<HeadActionOptions, "words"> & { commands: Iterable<ShellWord[]> }
+  >,
 ): ShellAction[] {
-  const { words, redirects, ctx, checkedHeads } = options;
-  const head = words[0];
-  if (head === undefined || checkedHeads.has(head)) {
-    return [];
+  const { commands, redirects, ctx, checkedHeads } = options;
+  const actions: ShellAction[] = [];
+  for (const words of commands) {
+    const head = words[0];
+    if (head === undefined || checkedHeads.has(head)) {
+      continue;
+    }
+    if (checkedHeads.size >= MAX_STARTED_COMMANDS) {
+      const label = `a command that starts more than ${MAX_STARTED_COMMANDS} other commands`;
+      return [...actions, makeBuildRefusalFromLabel({ label })];
+    }
+    checkedHeads.add(head);
+    const started = _PINNED_PACKAGE_PATTERN.test(head.value)
+      ? { words, ctx, extra: [] }
+      : _unwrapCommand({ words, ctx });
+    actions.push(
+      ...started.extra,
+      ..._extractHeadActions({ ...started, redirects, checkedHeads }),
+    );
   }
-  checkedHeads.add(head);
-  const started = _PINNED_PACKAGE_PATTERN.test(head.value)
-    ? { words, ctx, extra: [] }
-    : _unwrapCommand({ words, ctx });
-  return [
-    ...started.extra,
-    ..._extractHeadActions({ ...started, redirects, checkedHeads }),
-  ];
+  return actions;
 }
 
 /**
@@ -169,23 +199,15 @@ function _extractBuildPolicyActions(
 ): ShellAction[] {
   const { rest, redirects, ctx, checkedHeads } = options;
   const name = basenameToListedName(options.name);
-  const xargs =
-    name === "xargs" ? findXargsCommand({ args: rest, ctx }) : undefined;
-  const startedCommands = [
-    ...(xargs === undefined ? [] : [xargs.words]),
-    ...(name === "find" ? listFindExecCommands(rest) : []),
-    ...listStartedCommands({ name, args: rest }),
-  ];
+  const { commands, extra } = _findStartedCommands({ name, rest, ctx });
   const stdinScripts =
     _SHELL_NAMES.has(name) && isShellReadingStdin(rest)
       ? _listStdinTexts(redirects)
       : [];
   return [
     ...extractBuildRefusals({ name, args: rest, ctx }),
-    ...(xargs?.extra ?? []),
-    ...startedCommands.flatMap((words) => {
-      return _extractStartedActions({ words, redirects, ctx, checkedHeads });
-    }),
+    ...extra,
+    ..._extractStartedActions({ commands, redirects, ctx, checkedHeads }),
     ...stdinScripts.flatMap((script) => {
       return ctx.parseNested(script, ctx);
     }),

@@ -122,24 +122,77 @@ describe("build command policy", () => {
     );
   });
 
-  it("asks for consent as before when a command is only risky", async () => {
-    const { admission, confirm } =
-      await _authorizeWithApprovingDialog("mkdir a && rm -r a");
-
-    expect(admission.block).toBe(false);
-    expect(confirm).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the M4 refusal of a protected target", async () => {
-    const { admission, confirm } =
-      await _authorizeWithApprovingDialog("echo x > .env");
+  it.each([
+    "git diff --cached --output=.git/HEAD",
+    "git log -p --output .env",
+    "git -C a show HEAD --output=x",
+    "git blame --output=x a.ts",
+    "git rev-list --output=x HEAD",
+    "git shortlog --output=x HEAD",
+    "bash -c 'git diff --output=x'",
+  ])("refuses to let Git write a file in %s", async (command) => {
+    const { admission, confirm } = await _authorizeWithApprovingDialog(command);
 
     expect(admission).toEqual({
       block: true,
-      reason: expect.not.stringMatching(REFUSAL_PATTERN),
+      reason: expect.stringMatching(
+        /--output: Magpie handles Git and publishing .* redirect/,
+      ),
     });
     expect(confirm).not.toHaveBeenCalled();
   });
+
+  it.each([
+    "git grep -O'npm publish' x",
+    "git grep -nOless x",
+    "git grep --open-files-in-pager=less x",
+    "git grep --open x",
+  ])("refuses to let Git start a program in %s", (command) => {
+    expect(findBuildRefusal(command)).toMatch(
+      /git grep -O: Magpie handles Git and publishing/,
+    );
+  });
+
+  it.each([
+    "git diff --output-indicator-new=+ HEAD",
+    "git diff -- --output=x",
+    "git diff -Oorder.txt HEAD",
+    "git grep -eOne",
+    "git grep -e -O3",
+    "git grep --only-matching x",
+    "git grep x -- -O",
+    "git diff > changes.patch",
+  ])("allows Git to read in %s", (command) => {
+    expect(findBuildRefusal(command)).toBeUndefined();
+  });
+
+  it.each(["mkdir a && rm -r a", "mkdir a && \\\n  rm -r a"])(
+    "asks for consent as before when %j is only risky",
+    async (command) => {
+      const { admission, confirm } =
+        await _authorizeWithApprovingDialog(command);
+
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(admission.block).toBe(false);
+      expect(admission.block || (await admission.revalidate?.())).toEqual({
+        ok: true,
+      });
+    },
+  );
+
+  it.each(["echo x > .env", "true && \\\n  rm -rf .git"])(
+    "keeps the M4 refusal of the protected target in %j",
+    async (command) => {
+      const { admission, confirm } =
+        await _authorizeWithApprovingDialog(command);
+
+      expect(admission).toEqual({
+        block: true,
+        reason: expect.not.stringMatching(REFUSAL_PATTERN),
+      });
+      expect(confirm).not.toHaveBeenCalled();
+    },
+  );
 
   it("blocks a command that cannot be analyzed", async () => {
     const { admission } = await _authorizeWithApprovingDialog(
