@@ -3440,13 +3440,15 @@ A build can stop at any point and continue later in another process. Three
 folders under `birds/magpie/src/delivery/` save it and notice what changed
 meanwhile. They start no child and run no check. Nothing calls them yet.
 
-| File                            | Holds                                                     |
-| ------------------------------- | --------------------------------------------------------- |
-| `store/storeHelpers.ts`         | Create, read, and update `build.json`                     |
-| `store/workspaceLockHelpers.ts` | The one build that may work in a folder                   |
-| `store/planPinHelpers.ts`       | The approved plan at the start, and its pins on a resume  |
-| `gitState/gitStateHelpers.ts`   | Branch, commit, index, and uncommitted files              |
-| `treeState/treeStateHelpers.ts` | Mode, size, and hash of the working files, and their diff |
+| File                              | Holds                                                     |
+| --------------------------------- | --------------------------------------------------------- |
+| `store/storeHelpers.ts`           | Create, read, and update `build.json`                     |
+| `store/workspaceLockHelpers.ts`   | The one build that may work in a folder                   |
+| `store/planPinHelpers.ts`         | The approved plan at the start, and its pins on a resume  |
+| `gitState/gitStateHelpers.ts`     | Branch, commit, index, and uncommitted files              |
+| `gitState/gitCommandHelpers.ts`   | Runs the Git commands and refuses an incomplete list      |
+| `gitState/hiddenChangeHelpers.ts` | Changed files that `git status` is told to hide           |
+| `treeState/treeStateHelpers.ts`   | Mode, size, and hash of the working files, and their diff |
 
 ### Build records
 
@@ -3506,6 +3508,14 @@ ID and process ID.
   their names may hold a backslash, because M4's scan refuses one inside the
   workspace. `.` means that the workspace folder replaced a tracked file, and
   `..` the same for a folder above it.
+- **Hidden files:** `git status` says nothing about a tracked file marked
+  `--assume-unchanged` or `--skip-worktree`, but a commit can still include it.
+  `dirtyPaths` therefore lists such a file too if its type, mode, or content
+  differs from the index. The content is compared after line-ending and clean
+  filter conversion, as `git add` would store it. A file that a sparse checkout
+  left out is not a change. A submodule with uncommitted work is listed even if
+  `submodule.<name>.ignore` hides it. A submodule with one of the two marks is
+  listed whenever it is checked out, because its content is not compared.
 - **Unreadable paths:** If Git cannot read part of the repository, uncommitted
   work there would go unreported. `readGitPins()` therefore refuses, even when the
   path lies outside the workspace, where M4's scan never looks. The error quotes

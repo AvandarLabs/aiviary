@@ -81,6 +81,13 @@ describe("findGitDrift", () => {
     expect(await findDrift()).toBeUndefined();
   });
 
+  it("ignores a file that Git is now told to hide", async () => {
+    const { git, findDrift } = await _createDriftFixture();
+    await git("update-index", "--assume-unchanged", "src/date.ts");
+    await git("update-index", "--skip-worktree", "src/date.ts");
+    expect(await findDrift()).toBeUndefined();
+  });
+
   it("finds a staged edit", async () => {
     const { cwd, git, findDrift } = await _createDriftFixture();
     await writeFile(join(cwd, "src", "date.ts"), "return 0\n");
