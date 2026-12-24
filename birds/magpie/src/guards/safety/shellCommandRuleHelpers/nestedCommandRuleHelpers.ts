@@ -1,5 +1,6 @@
 import type { ShellAction, ShellWord } from "../safety.types.ts";
 import {
+  createLiteralWord,
   isDynamicWord,
   makeUnresolvedActionFromReason,
   type CommandContext,
@@ -7,22 +8,10 @@ import {
 import { buildDeleteTargetAction } from "./fsCommandRuleHelpers.ts";
 import { isRiskySubcommand } from "./xargsCommandRuleHelpers.ts";
 
-const _FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+/** Matches a file name that stands for stdin. */
+const _STDIN_FILE_PATTERN = /^\/dev\/(?:stdin|fd\/0)$/;
 
-/** Builds the implicit `.` root word used when `find` omits root paths. */
-function _createDefaultFindRoot(): ShellWord {
-  return {
-    raw: ".",
-    value: ".",
-    hasExpansion: false,
-    hasGlob: false,
-    hasLeadingUnquotedTilde: false,
-    hasUnresolvedTilde: false,
-    hasQuote: false,
-    isAssignment: false,
-    embeddedCommands: [],
-  };
-}
+const _FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
 /** Recursively splits `find` arguments into root paths and expression tokens. */
 function _splitFindArgsAt(
@@ -149,7 +138,7 @@ export function extractFindActions(
   if (!hasDelete) {
     return [];
   }
-  return (roots.length > 0 ? roots : [_createDefaultFindRoot()]).map(
+  return (roots.length > 0 ? roots : [createLiteralWord(".")]).map(
     (rootWord) => {
       return buildDeleteTargetAction({
         word: rootWord,
@@ -270,11 +259,14 @@ function _scanShellOptionsAt(
 }
 
 /**
- * Checks whether a shell with these arguments runs what it reads from stdin.
+ * Lists `$0` and the arguments of a script that a shell reads from stdin, or
+ * returns `undefined` if the shell gets its script in another way.
  *
  * Called by `shellCommandRuleHelpers` under the `build` policy.
  */
-export function isShellReadingStdin(args: readonly ShellWord[]): boolean {
+export function listStdinScriptArguments(
+  args: readonly ShellWord[],
+): ShellWord[] | undefined {
   const { operandIndex, hasCommandFlag } = _scanShellOptionsAt({
     args,
     index: 0,
@@ -284,7 +276,17 @@ export function isShellReadingStdin(args: readonly ShellWord[]): boolean {
   const hasStdinFlag = args.slice(0, operandIndex).some((word) => {
     return /^-[A-Za-z]*s/.test(word.value);
   });
-  return !hasCommandFlag && (hasStdinFlag || args[operandIndex] === undefined);
+  const operand = args[operandIndex];
+  if (hasCommandFlag) {
+    return undefined;
+  }
+  if (!hasStdinFlag && _STDIN_FILE_PATTERN.test(operand?.value ?? "")) {
+    return args.slice(operandIndex);
+  }
+  // The word in front of the arguments takes the place of `$0`.
+  return hasStdinFlag || operand === undefined
+    ? args.slice(operandIndex - 1)
+    : undefined;
 }
 
 /**
@@ -328,5 +330,12 @@ export function extractNestedShellCommand(
           reason: `Blocked ${name} -c with unresolved script.`,
         }),
       ]
-    : ctx.parseNested(script.value, ctx);
+    : ctx.parseNested(script.value, {
+        ...ctx,
+        inputs: ctx.inputs && {
+          ...ctx.inputs,
+          argumentLists: [args.slice(scanned.operandIndex + 1)],
+          hasShift: false,
+        },
+      });
 }

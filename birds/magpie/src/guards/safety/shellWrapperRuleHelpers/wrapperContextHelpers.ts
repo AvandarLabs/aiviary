@@ -1,6 +1,19 @@
 import { posix } from "node:path";
-import { BUILD_GUARDED_COMMANDS } from "../buildCommandPolicy/buildCommandPolicy.constants.ts";
+import {
+  BUILD_GUARDED_COMMANDS,
+  SUBCOMMAND_PROGRAM_PATTERN,
+} from "../buildCommandPolicy/buildCommandPolicy.constants.ts";
 import type { ShellAction, ShellWord } from "../safety.types.ts";
+
+/** What a script may get from the command around it, for the build policy. */
+export type ScriptInputs = Readonly<{
+  /** Each holds `$0` and the arguments that `$@` and `$1` may stand for. */
+  argumentLists: ReadonlyArray<readonly ShellWord[]>;
+  /** Whether the script may drop some of its first arguments. */
+  hasShift: boolean;
+  /** Text that a shell may read from stdin and run. */
+  stdinTexts: readonly string[];
+}>;
 
 /** Context inherited across unwrapped wrappers and linear `cd` chains. */
 export type CommandContext = {
@@ -9,6 +22,8 @@ export type CommandContext = {
   hasUnresolvedCwd: boolean;
   /** `build` also refuses Git writes and publishing, at every nesting level. */
   policy?: "build";
+  /** Set only under the `build` policy. */
+  inputs?: ScriptInputs;
   parseNested: (script: string, ctx: Readonly<CommandContext>) => ShellAction[];
 };
 
@@ -88,6 +103,21 @@ export function unresolvedActionsToBuildRefusals(
       ? { ...action, kind: "build-refused" }
       : action;
   });
+}
+
+/** Builds an unquoted word without any expansion. */
+export function createLiteralWord(value: string): ShellWord {
+  return {
+    raw: value,
+    value,
+    hasExpansion: false,
+    hasGlob: false,
+    hasLeadingUnquotedTilde: false,
+    hasUnresolvedTilde: false,
+    hasQuote: false,
+    isAssignment: false,
+    embeddedCommands: [],
+  };
 }
 
 /** Extracts the executable basename from a command word. */
@@ -257,8 +287,9 @@ export function recordUnrecognizedWrapperOption(
 ): void {
   const { wrapper, remaining, ctx, extra } = options;
   const hasBuildGuardedWord = remaining.some((word) => {
-    return BUILD_GUARDED_COMMANDS.has(
-      basenameToListedName(commandBasename(word)),
+    const name = basenameToListedName(commandBasename(word));
+    return (
+      BUILD_GUARDED_COMMANDS.has(name) || SUBCOMMAND_PROGRAM_PATTERN.test(name)
     );
   });
   if (ctx.policy === "build" && hasBuildGuardedWord) {

@@ -3567,6 +3567,7 @@ Nothing binds it yet, so ordinary and planning launches behave as before.
 | `buildRefusalRuleHelpers.ts`      | Decides whether one unwrapped command is refused                        |
 | `operandPathHelpers.ts`           | Finds a tool's subcommand between its options                           |
 | `startedCommandHelpers.ts`        | Finds the commands that a runner may start                              |
+| `scriptInputHelpers.ts`           | Finds the arguments and the input text that a script may get            |
 
 `authorizeBuildCommand()` has the type of M4's `authorize()`, so it fits every
 place that takes an `authorize` function, including `runChecks()`. It looks for a
@@ -3606,10 +3607,23 @@ it also sees a command after a continued line.
 `CommandContext` and reports what it finds as `build-refused` actions. Every place
 that already passes the context on inherits it: `env`, `sudo`, and similar
 wrappers, `sh -c`, `eval`, `xargs`, `find -exec`, substitutions, and heredocs.
-The policy also follows `python -m`, `time`, function bodies, and a heredoc or
-here-string that a shell reads. An unknown wrapper option in front of a guarded
-command is refused, because the parser cannot tell where the command starts. The
-case of a program's name makes no difference, because macOS runs `ENV` as `env`.
+The policy also follows `python -m`, `time`, and function bodies. An unknown
+wrapper option in front of a guarded command is refused, because the parser cannot
+tell where the command starts. The case of a program's name makes no difference,
+because macOS runs `ENV` as `env`.
+
+A script can get a command from outside its own text, so the policy follows that
+too:
+
+- **Arguments:** Those after a `-c` script, of a function call, and of `set`, where
+  `$@`, `$*`, or `$1` stands for them. `run() { "$@"; }; run git push` is refused and
+  `run npm test` is not. After a `shift` it tries up to five dropped arguments.
+- **Input text:** A heredoc or here-string that a shell reads, also through a group,
+  a loop, a function call, a pipe, or `/dev/stdin`.
+
+Git and Docker subcommands that are programs of their own count as the subcommand:
+`git-push` is `git push`, and `docker-compose` is `docker compose`. A name with a
+dot, such as `git-info.sh`, is a script and runs.
 
 Words in front of a command do not hide it either:
 
@@ -3657,8 +3671,9 @@ scripts can still move Git or publish:
 - **Hidden command names:** `$TOOL push`, `$(which git) push`, `echo ... | sh`,
   `trap '...' EXIT`, starters that are not listed, such as `ssh`, `npx -c '...'`,
   or `bun exec '...'`, a script from a variable behind a runner, as in
-  `npx sh -c "$SCRIPT"`, a script that a shell reads from `/dev/stdin`, and a tool
-  that a runner loads from a URL or under another package name.
+  `npx sh -c "$SCRIPT"`, a function that a string calls, as in
+  `eval 'run git push'`, and a tool that a runner loads from a URL or under another
+  package name.
 - **Unusual spellings:** `{git,push}`, which Bash expands to a command, a command
   substitution that starts like arithmetic, as in `(echo $((git push) ))`, and an
   array with a shell keyword, as in `A=(case in a) git push`.

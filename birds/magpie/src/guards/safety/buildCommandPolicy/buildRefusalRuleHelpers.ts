@@ -1,6 +1,7 @@
 import { parseGitGlobalOptions } from "../extractGitActions/gitGlobalOptionHelpers.ts";
 import type { ShellAction, ShellWord } from "../safety.types.ts";
 import {
+  createLiteralWord,
   isDynamicWord,
   makeBuildRefusalFromLabel,
   type CommandContext,
@@ -10,6 +11,7 @@ import {
   IMAGE_BUILD_PATHS,
   PUBLISH_PATHS,
   READ_ONLY_GIT_SUBCOMMANDS,
+  SUBCOMMAND_PROGRAM_PATTERN,
 } from "./buildCommandPolicy.constants.ts";
 import {
   listStartsAfterPath,
@@ -165,7 +167,14 @@ function _isPublishing(options: ToolArguments): boolean {
 export function extractBuildRefusals(
   options: ToolArguments & Readonly<{ ctx: CommandContext }>,
 ): ShellAction[] {
-  const { name, args, ctx } = options;
+  const { ctx } = options;
+  const [, tool, subcommand = ""] =
+    SUBCOMMAND_PROGRAM_PATTERN.exec(options.name) ?? [];
+  const name = tool ?? options.name;
+  const args =
+    tool === undefined
+      ? options.args
+      : [createLiteralWord(subcommand), ...options.args];
   if (name === "git") {
     return _extractGitRefusals({ args, ctx });
   }

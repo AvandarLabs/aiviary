@@ -1,3 +1,7 @@
+import {
+  createScriptInputs,
+  NO_SCRIPT_INPUTS,
+} from "../buildCommandPolicy/scriptInputHelpers.ts";
 import type { Action, ShellAction, ShellWord } from "../safety.types.ts";
 import {
   extractRedirectActions,
@@ -112,6 +116,44 @@ function _readSimpleSegment(
   return { words, redirects, trailingOperator: undefined, nextIndex: index };
 }
 
+/** Lists the simple commands of a script and of the substitutions in it. */
+function _listScriptSegments(tokens: readonly ShellToken[]): SegmentResult[] {
+  const segments: SegmentResult[] = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const segment = _readSimpleSegment({ tokens, startIndex: index });
+    segments.push(segment);
+    index = segment.nextIndex;
+  }
+  return segments.flatMap((segment) => {
+    const scripts = segment.words.flatMap((word) => {
+      return word.embeddedCommands;
+    });
+    return [
+      segment,
+      ...scripts.flatMap((script) => {
+        const tokenized = tokenizeShell(script);
+        return tokenized.ok ? _listScriptSegments(tokenized.tokens) : [];
+      }),
+    ];
+  });
+}
+
+/** Adds what the commands of a script may get, under the `build` policy. */
+function _addScriptInputs(
+  options: Readonly<{ tokens: readonly ShellToken[]; ctx: CommandContext }>,
+): CommandContext {
+  const { tokens, ctx } = options;
+  if (ctx.policy !== "build") {
+    return ctx;
+  }
+  const inputs = createScriptInputs({
+    segments: _listScriptSegments(tokens),
+    inputs: ctx.inputs ?? NO_SCRIPT_INPUTS,
+  });
+  return { ...ctx, inputs };
+}
+
 /** Consumes consecutive redirects immediately following `)` in a subshell. */
 function _readPostGroupRedirects(
   options: Readonly<{ tokens: readonly ShellToken[]; startIndex: number }>,
@@ -168,9 +210,24 @@ function _consumeSimpleSegment(
 }
 
 /**
- * Finds where the text after a keyword goes on. `for NAME do` needs no separator
- * before the `do`, so the build policy skips to the command after it. Ordinary
- * launches do not, because their results must not change.
+ * Checks for a keyword that can come before a command. Ordinary launches take
+ * `function` for a command, because their results must not change.
+ */
+function _isSkippedKeyword(
+  options: Readonly<{ word: string; ctx: CommandContext }>,
+): boolean {
+  const { word, ctx } = options;
+  return (
+    _COMMAND_SKIP_KEYWORDS.has(word) ||
+    (ctx.policy === "build" && word === "function")
+  );
+}
+
+/**
+ * Finds where the text after a keyword goes on. The build policy also skips the
+ * name in `function NAME`, `coproc NAME {`, and `for NAME do`, which has no
+ * separator before the `do`. Ordinary launches do not, because their results
+ * must not change.
  */
 function _findIndexAfterKeyword(
   options: Readonly<{
@@ -180,16 +237,22 @@ function _findIndexAfterKeyword(
   }>,
 ): number {
   const { tokens, index, ctx } = options;
-  const [keyword, name, doWord] = tokens
+  if (ctx.policy !== "build") {
+    return index + 1;
+  }
+  const [keyword, name, nextWord] = tokens
     .slice(index, index + 3)
     .map((token) => {
       return token.kind === "word" ? token.word.raw : undefined;
     });
+  const isNamedCommand =
+    keyword === "function" || (keyword === "coproc" && nextWord === "{");
   const isLoopWithoutList =
-    (keyword === "for" || keyword === "select") &&
-    name !== undefined &&
-    doWord === "do";
-  return ctx.policy === "build" && isLoopWithoutList ? index + 3 : index + 1;
+    (keyword === "for" || keyword === "select") && nextWord === "do";
+  if (name === undefined || !(isNamedCommand || isLoopWithoutList)) {
+    return index + 1;
+  }
+  return isNamedCommand ? index + 2 : index + 3;
 }
 
 /** Processes one token-stream step inside `_parseScript`. */
@@ -211,7 +274,7 @@ function _stepScriptToken(
   }
   if (token.kind === "word" && !token.word.hasQuote) {
     if (
-      _COMMAND_SKIP_KEYWORDS.has(token.word.value) ||
+      _isSkippedKeyword({ word: token.word.value, ctx: state.ctx }) ||
       stepControlKeyword({ word: token.word.value, state })
     ) {
       return _findIndexAfterKeyword({ tokens, index, ctx: state.ctx });
@@ -308,7 +371,10 @@ function _parseScript(
       depth: depth + 1,
     });
   };
-  const baseCtx: CommandContext = { ...initialCtx, parseNested };
+  const baseCtx: CommandContext = {
+    ..._addScriptInputs({ tokens: tokenized.tokens, ctx: initialCtx }),
+    parseNested,
+  };
   const state: ParseWalkState = {
     ctx: { ...baseCtx },
     contextStack: [],

@@ -1,5 +1,10 @@
 import { MAX_STARTED_COMMANDS } from "../buildCommandPolicy/buildCommandPolicy.constants.ts";
 import { extractBuildRefusals } from "../buildCommandPolicy/buildRefusalRuleHelpers.ts";
+import {
+  listArgumentExpansions,
+  NO_SCRIPT_INPUTS,
+  redirectScriptInputs,
+} from "../buildCommandPolicy/scriptInputHelpers.ts";
 import { iterateStartedCommands } from "../buildCommandPolicy/startedCommandHelpers.ts";
 import { extractGitActions } from "../extractGitActions/extractGitActions.ts";
 import type { ShellAction, ShellWord } from "../safety.types.ts";
@@ -23,8 +28,8 @@ import {
 import {
   extractFindActions,
   extractNestedShellCommand,
-  isShellReadingStdin,
   listFindExecCommands,
+  listStdinScriptArguments,
 } from "./nestedCommandRuleHelpers.ts";
 import { extractTransferActions } from "./transferCommandRuleHelpers.ts";
 import {
@@ -41,7 +46,6 @@ export type ParsedRedirect = {
 
 type HeadActionOptions = {
   words: readonly ShellWord[];
-  redirects: readonly ParsedRedirect[];
   ctx: CommandContext;
   /** First words of the started commands that were already checked. */
   checkedHeads: Set<ShellWord>;
@@ -53,6 +57,8 @@ type DispatchCommandOptions = Omit<HeadActionOptions, "words"> & {
 };
 
 const _SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+/** Commands that run a script in the shell itself. */
+const _SOURCE_NAMES = new Set(["source", "."]);
 /** Matches `twine==6` or `twine[x]==6`, which look like an assignment. */
 const _PINNED_PACKAGE_PATTERN = /^\w+(?:\[[^\]]*\])?==/;
 const _OUTPUT_REDIRECT_OPS = new Set([">", ">|", ">>", "&>", "&>>", "<>"]);
@@ -161,14 +167,6 @@ function _unwrapCommand(
   return { ...unwrapped, extra };
 }
 
-/** Lists the heredoc and here-string text that a command gets on stdin. */
-function _listStdinTexts(redirects: readonly ParsedRedirect[]): string[] {
-  return redirects.flatMap(({ operator, fd = "0", target }) => {
-    const text = operator === "<<<" ? target?.value : target?.heredocBody;
-    return text === undefined || fd !== "0" ? [] : [text];
-  });
-}
-
 /** Finds the commands that `xargs`, `find`, or a package runner starts. */
 function _findStartedCommands(
   options: Readonly<{
@@ -202,7 +200,7 @@ function _extractStartedActions(
     Omit<HeadActionOptions, "words"> & { commands: Iterable<ShellWord[]> }
   >,
 ): ShellAction[] {
-  const { commands, redirects, ctx, checkedHeads } = options;
+  const { commands, ctx, checkedHeads } = options;
   const actions: ShellAction[] = [];
   for (const words of commands) {
     const head = words[0];
@@ -219,10 +217,34 @@ function _extractStartedActions(
       : _unwrapCommand({ words, ctx });
     actions.push(
       ...started.extra,
-      ..._extractHeadActions({ ...started, redirects, checkedHeads }),
+      ..._extractHeadActions({ ...started, checkedHeads }),
     );
   }
   return actions;
+}
+
+/** Checks whether an action is a refusal of the build policy. */
+function _isBuildRefusal(action: Readonly<ShellAction>): boolean {
+  return action.kind === "build-refused";
+}
+
+/** Extracts the actions of a script that a shell reads from stdin. */
+function _extractStdinScriptActions(
+  options: Readonly<Omit<DispatchCommandOptions, "checkedHeads">>,
+): ShellAction[] {
+  const { name, rest, ctx } = options;
+  const { stdinTexts } = ctx.inputs ?? NO_SCRIPT_INPUTS;
+  const isScriptRunner = _SHELL_NAMES.has(name) || _SOURCE_NAMES.has(name);
+  const argumentList = isScriptRunner
+    ? listStdinScriptArguments(rest)
+    : undefined;
+  if (argumentList === undefined) {
+    return [];
+  }
+  const inputs = { ...NO_SCRIPT_INPUTS, argumentLists: [argumentList] };
+  return stdinTexts.flatMap((script) => {
+    return ctx.parseNested(script, { ...ctx, inputs });
+  });
 }
 
 /**
@@ -232,23 +254,32 @@ function _extractStartedActions(
 function _extractBuildPolicyActions(
   options: Readonly<DispatchCommandOptions>,
 ): ShellAction[] {
-  const { rest, redirects, ctx, checkedHeads } = options;
+  const { rest, ctx, checkedHeads } = options;
   const name = basenameToListedName(options.name);
   const { commands, extra } = _findStartedCommands({ name, rest, ctx });
-  const stdinScripts =
-    _SHELL_NAMES.has(name) && isShellReadingStdin(rest)
-      ? _listStdinTexts(redirects)
-      : [];
   return [
     ...extractBuildRefusals({ name, args: rest, ctx }),
     ...extra,
-    ..._extractStartedActions({ commands, redirects, ctx, checkedHeads }),
-    ...stdinScripts.flatMap((script) => {
-      return ctx.parseNested(script, ctx);
-    }),
-  ].filter((action) => {
-    return action.kind === "build-refused";
-  });
+    ..._extractStartedActions({ commands, ctx, checkedHeads }),
+    ..._extractStdinScriptActions({ name, rest, ctx }),
+  ].filter(_isBuildRefusal);
+}
+
+/** Refuses what a command runs through `$@` or `$1`, for all known arguments. */
+function _extractArgumentRefusals(
+  options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
+): ShellAction[] {
+  const { words, ctx } = options;
+  const inputs = ctx.inputs ?? NO_SCRIPT_INPUTS;
+  return listArgumentExpansions({ words, inputs })
+    .flatMap((command) => {
+      return _extractStartedActions({
+        commands: [command],
+        ctx,
+        checkedHeads: new Set(),
+      });
+    })
+    .filter(_isBuildRefusal);
 }
 
 /** Dispatches a single unwrapped command name to its mutation extractor. */
@@ -287,7 +318,7 @@ function _dispatchCommand(
 function _extractHeadActions(
   options: Readonly<HeadActionOptions>,
 ): ShellAction[] {
-  const { words, redirects, ctx, checkedHeads } = options;
+  const { words, ctx, checkedHeads } = options;
   const head = words[0];
   if (head === undefined) {
     return [];
@@ -297,7 +328,6 @@ function _extractHeadActions(
   const command = {
     name: isTimeOption ? "time" : commandNameInContext({ word: head, ctx }),
     rest: isTimeOption ? words : words.slice(1),
-    redirects,
     ctx,
     checkedHeads,
   };
@@ -330,16 +360,16 @@ export function extractSimpleCommandActions(
       return ctx.parseNested(script, ctx);
     });
   });
-  const unwrapped = _unwrapCommand({ words, ctx });
+  const inputs =
+    ctx.inputs && redirectScriptInputs({ redirects, inputs: ctx.inputs });
+  const commandCtx = { ...ctx, inputs };
+  const unwrapped = _unwrapCommand({ words, ctx: commandCtx });
   return [
     ...wordEmbedded,
     ...redirectEmbedded,
     ...unwrapped.extra,
     ...extractRedirectActions({ redirects, ctx }),
-    ..._extractHeadActions({
-      ...unwrapped,
-      redirects,
-      checkedHeads: new Set(),
-    }),
+    ..._extractHeadActions({ ...unwrapped, checkedHeads: new Set() }),
+    ..._extractArgumentRefusals({ words, ctx: commandCtx }),
   ];
 }
