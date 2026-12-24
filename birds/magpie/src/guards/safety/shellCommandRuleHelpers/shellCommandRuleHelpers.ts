@@ -1,12 +1,13 @@
 import {
   extractBuildRefusals,
-  findStartedCommand,
+  listStartedCommands,
 } from "../buildCommandPolicy/buildRefusalRuleHelpers.ts";
 import { extractGitActions } from "../extractGitActions/extractGitActions.ts";
 import type { ShellAction, ShellWord } from "../safety.types.ts";
 import { unwrapCommandPrefixes } from "../shellWrapperRuleHelpers/shellWrapperRuleHelpers.ts";
 import {
   attachCommandContext,
+  basenameToListedName,
   commandBasename,
   isDynamicWord,
   makeUnresolvedActionFromReason,
@@ -36,14 +37,22 @@ export type ParsedRedirect = {
   target?: ShellWord;
 };
 
-type DispatchCommandOptions = {
-  name: string;
-  rest: readonly ShellWord[];
+type HeadActionOptions = {
+  words: readonly ShellWord[];
   redirects: readonly ParsedRedirect[];
   ctx: CommandContext;
+  /** First words of the started commands that were already checked. */
+  checkedHeads: Set<ShellWord>;
+};
+
+type DispatchCommandOptions = Omit<HeadActionOptions, "words"> & {
+  name: string;
+  rest: readonly ShellWord[];
 };
 
 const _SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+/** Matches `twine==6`, which `uvx` runs but which looks like an assignment. */
+const _PINNED_PACKAGE_PATTERN = /^\w+==/;
 const _OUTPUT_REDIRECT_OPS = new Set([">", ">|", ">>", "&>", "&>>", "<>"]);
 
 /** Checks whether a parsed redirect writes to a non-fd output file target. */
@@ -129,21 +138,44 @@ function _listStdinTexts(redirects: readonly ParsedRedirect[]): string[] {
 }
 
 /**
+ * Extracts the actions of a command that another one starts. Nested runners can
+ * reach one command in many ways, so it is checked once. Otherwise the work
+ * would double with every runner.
+ */
+function _extractStartedActions(
+  options: Readonly<HeadActionOptions>,
+): ShellAction[] {
+  const { words, redirects, ctx, checkedHeads } = options;
+  const head = words[0];
+  if (head === undefined || checkedHeads.has(head)) {
+    return [];
+  }
+  checkedHeads.add(head);
+  const started = _PINNED_PACKAGE_PATTERN.test(head.value)
+    ? { words, ctx, extra: [] }
+    : _unwrapCommand({ words, ctx });
+  return [
+    ...started.extra,
+    ..._extractHeadActions({ ...started, redirects, checkedHeads }),
+  ];
+}
+
+/**
  * Refuses what a build must not run: the command itself, a command that it
  * starts, and a script that a shell reads from stdin.
  */
 function _extractBuildPolicyActions(
   options: Readonly<DispatchCommandOptions>,
 ): ShellAction[] {
-  const { rest, redirects, ctx } = options;
-  // A case-insensitive disk, as on macOS, also finds `git` as `GIT`.
-  const name = options.name.toLowerCase();
+  const { rest, redirects, ctx, checkedHeads } = options;
+  const name = basenameToListedName(options.name);
   const xargs =
     name === "xargs" ? findXargsCommand({ args: rest, ctx }) : undefined;
-  const startedCommands =
-    name === "find"
-      ? listFindExecCommands(rest)
-      : [xargs?.words ?? findStartedCommand({ name, args: rest })];
+  const startedCommands = [
+    ...(xargs === undefined ? [] : [xargs.words]),
+    ...(name === "find" ? listFindExecCommands(rest) : []),
+    ...listStartedCommands({ name, args: rest }),
+  ];
   const stdinScripts =
     _SHELL_NAMES.has(name) && isShellReadingStdin(rest)
       ? _listStdinTexts(redirects)
@@ -152,11 +184,7 @@ function _extractBuildPolicyActions(
     ...extractBuildRefusals({ name, args: rest, ctx }),
     ...(xargs?.extra ?? []),
     ...startedCommands.flatMap((words) => {
-      const started = _unwrapCommand({ words, ctx });
-      return [
-        ...started.extra,
-        ..._extractHeadActions({ ...started, redirects }),
-      ];
+      return _extractStartedActions({ words, redirects, ctx, checkedHeads });
     }),
     ...stdinScripts.flatMap((script) => {
       return ctx.parseNested(script, ctx);
@@ -200,19 +228,21 @@ function _dispatchCommand(
 
 /** Extracts the actions of an unwrapped command from its first word. */
 function _extractHeadActions(
-  options: Readonly<{
-    words: readonly ShellWord[];
-    redirects: readonly ParsedRedirect[];
-    ctx: CommandContext;
-  }>,
+  options: Readonly<HeadActionOptions>,
 ): ShellAction[] {
-  const { words, redirects, ctx } = options;
+  const { words, redirects, ctx, checkedHeads } = options;
   const head = words[0];
   if (head === undefined) {
     return [];
   }
   const name = commandBasename(head);
-  const command = { name, rest: words.slice(1), redirects, ctx };
+  const command = {
+    name,
+    rest: words.slice(1),
+    redirects,
+    ctx,
+    checkedHeads,
+  };
   return [
     ...(ctx.policy === "build" ? _extractBuildPolicyActions(command) : []),
     ..._dispatchCommand(command),
@@ -248,6 +278,10 @@ export function extractSimpleCommandActions(
     ...redirectEmbedded,
     ...unwrapped.extra,
     ...extractRedirectActions({ redirects, ctx }),
-    ..._extractHeadActions({ ...unwrapped, redirects }),
+    ..._extractHeadActions({
+      ...unwrapped,
+      redirects,
+      checkedHeads: new Set(),
+    }),
   ];
 }

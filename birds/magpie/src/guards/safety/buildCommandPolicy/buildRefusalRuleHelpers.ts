@@ -13,18 +13,24 @@ import {
   STARTER_PATHS,
 } from "./buildCommandPolicy.constants.ts";
 
-/** Options that take the next word as their value in every listed tool. */
+/** Options that take the next word as their value in each tool that has them. */
 const _VALUE_OPTIONS = new Set([
   "-C",
   "--context",
   "--cwd",
   "--dir",
   "--directory",
+  "--extra",
   "-F",
   "--filter",
+  "--from",
+  "--group",
+  "--package",
   "--prefix",
   "--project",
+  "--python",
   "--registry",
+  "--with",
   "--workspace",
 ]);
 
@@ -46,14 +52,28 @@ const _BOOLEAN_OPTIONS = new Set([
   "--offline",
 ]);
 
-/**
- * Matches `--push` or an output that pushes, with one argument per line.
- * `--push` is short for `--output=type=registry`.
- */
+/** Image build options that can push, when their value is the next word. */
+const _PUSHING_VALUE_OPTION_PATTERN = /^(?:--output|--set|-[A-Za-z]*o)$/;
+
+/** Matches `--push`, or `--set` of a bake target's `push`, unless turned off. */
 const _PUSH_OPTION_PATTERN =
-  /^(?:--push(?:$|=(?!(?:false|0)$))|(?:--output[=\n]|-o[=\n]?)type=(?:registry|image,(?:.*,)?push=true))/m;
+  /^(?:--push$|(?:--push|--set=[^=]*\.push)=(?!(?:false|0)$))/;
+
+/** Matches an image output, or `--set` of a bake target's. Group 1 is its value. */
+const _OUTPUT_OPTION_PATTERN =
+  /^(?:--output=|-[A-Za-z]*?o=?|--set=[^=]*\.output\+?=)(.*)$/;
 
 const _PYTHON_NAME_PATTERN = /^python[\d.]*$/;
+
+/** Matches the Python options that take the next word as their value. */
+const _PYTHON_VALUE_OPTION_PATTERN =
+  /^(?:-[^-cm]*[WX]|--check-hash-based-pycs)$/;
+
+/**
+ * Matches `-m` and `-c`, also after other letters as in `-Im`. The groups hold
+ * the letter and an attached value. Python reads no option after them.
+ */
+const _PYTHON_PROGRAM_OPTION_PATTERN = /^-[^-WXcm]*([cm])(.*)$/;
 
 /** Checks whether a word is an option or cargo's `+toolchain`. */
 function _isOption(word: Readonly<ShellWord>): boolean {
@@ -79,18 +99,23 @@ function _mayTakeValue(word: Readonly<ShellWord> | undefined): boolean {
 function _listOperandCandidates(
   args: readonly ShellWord[],
 ): Array<{ index: number; isCertain: boolean }> {
-  const candidates = args.flatMap((word, index) => {
-    const previousWord = args[index - 1];
-    return _isOption(word) || _VALUE_OPTIONS.has(previousWord?.value ?? "")
-      ? []
-      : [{ index, isCertain: !_mayTakeValue(previousWord) }];
+  const isOperandAt = (index: number): boolean => {
+    const word = args[index];
+    return (
+      word !== undefined &&
+      !_isOption(word) &&
+      !_VALUE_OPTIONS.has(args[index - 1]?.value ?? "")
+    );
+  };
+  const certainIndex = args.findIndex((_word, index) => {
+    return isOperandAt(index) && !_mayTakeValue(args[index - 1]);
   });
-  const certainPosition = candidates.findIndex((candidate) => {
-    return candidate.isCertain;
+  const end = certainIndex === -1 ? args.length : certainIndex + 1;
+  return args.slice(0, end).flatMap((_word, index) => {
+    return isOperandAt(index)
+      ? [{ index, isCertain: index === certainIndex }]
+      : [];
   });
-  return certainPosition === -1
-    ? candidates
-    : candidates.slice(0, certainPosition + 1);
 }
 
 /**
@@ -134,6 +159,38 @@ function _isReadOnlyGit(
   );
 }
 
+/**
+ * Checks whether an image output pushes. It is a comma-separated list of fields
+ * in any order, and `type=registry` pushes unless `push` turns that off.
+ */
+function _isPushingOutput(output: string): boolean {
+  const fields = output
+    .toLowerCase()
+    .split(",")
+    .map((field) => {
+      return field.replaceAll(/["\s]/g, "");
+    });
+  const pushFields = fields.filter((field) => {
+    return field.startsWith("push=");
+  });
+  return pushFields.length === 0
+    ? fields.includes("type=registry")
+    : pushFields.some((field) => {
+        return field !== "push=false" && field !== "push=0";
+      });
+}
+
+/** Checks whether the arguments of an image build push the result. */
+function _isPushingBuild(args: readonly ShellWord[]): boolean {
+  return args.some(({ value }, index) => {
+    const option = _PUSHING_VALUE_OPTION_PATTERN.test(value)
+      ? `${value}=${args[index + 1]?.value ?? ""}`
+      : value;
+    const output = _OUTPUT_OPTION_PATTERN.exec(option)?.[1] ?? "";
+    return _PUSH_OPTION_PATTERN.test(option) || _isPushingOutput(output);
+  });
+}
+
 /** Checks whether arguments make a package or container tool publish. */
 function _isPublishing(
   options: Readonly<{ name: string; args: readonly ShellWord[] }>,
@@ -144,10 +201,7 @@ function _isPublishing(
   });
   const isPushingBuild = (IMAGE_BUILD_PATHS.get(name) ?? []).some((path) => {
     const [start = args.length] = _listStartsAfterPath({ args, path });
-    const buildLines = args.slice(start).map((word) => {
-      return word.value;
-    });
-    return _PUSH_OPTION_PATTERN.test(buildLines.join("\n"));
+    return _isPushingBuild(args.slice(start));
   });
   return isPublishPath || isPushingBuild;
 }
@@ -194,33 +248,51 @@ export function extractBuildRefusals(
   ];
 }
 
+/** Lists the module that `python -m` runs, followed by its arguments. */
+function _listPythonModuleWords(args: readonly ShellWord[]): ShellWord[] {
+  const endIndex = args.findIndex((word, index) => {
+    const isValue = _PYTHON_VALUE_OPTION_PATTERN.test(
+      args[index - 1]?.value ?? "",
+    );
+    return (
+      !isValue &&
+      (!_isOption(word) || _PYTHON_PROGRAM_OPTION_PATTERN.test(word.value))
+    );
+  });
+  const endWord = args[endIndex];
+  const [, letter, attachedName = ""] =
+    _PYTHON_PROGRAM_OPTION_PATTERN.exec(endWord?.value ?? "") ?? [];
+  if (endWord === undefined || letter !== "m") {
+    return [];
+  }
+  const laterWords = args.slice(endIndex + 1);
+  return attachedName === ""
+    ? laterWords
+    : [{ ...endWord, value: attachedName }, ...laterWords];
+}
+
 /**
- * Finds the command that a package runner, `python -m`, or `time` starts, or
- * an empty list if there is none.
+ * Lists the commands that a package runner, `python -m`, or `time` may start.
+ * There are several when the word after an unknown option may be its value or
+ * the command.
  *
  * Called by `shellCommandRuleHelpers` under the `build` policy.
  */
-export function findStartedCommand(
+export function listStartedCommands(
   options: Readonly<{ name: string; args: readonly ShellWord[] }>,
-): ShellWord[] {
+): ShellWord[][] {
   const { name, args } = options;
-  const isPython = _PYTHON_NAME_PATTERN.test(name);
-  // Every match of a path is followed by the same command, so one is enough.
-  const [start = args.length] = isPython
-    ? [0]
-    : (STARTER_PATHS.get(name) ?? []).flatMap((path) => {
-        return _listStartsAfterPath({ args, path });
-      });
-  const starterArgs = args.slice(start);
-  const certainIndex =
-    _listOperandCandidates(starterArgs).find((candidate) => {
-      return candidate.isCertain;
-    })?.index ?? starterArgs.length;
-  const moduleIndex = starterArgs.slice(0, certainIndex).findIndex((word) => {
-    return word.value === "-m";
-  });
-  if (moduleIndex !== -1) {
-    return starterArgs.slice(moduleIndex + 1);
+  if (_PYTHON_NAME_PATTERN.test(name)) {
+    return [_listPythonModuleWords(args)];
   }
-  return isPython ? [] : starterArgs.slice(certainIndex);
+  const commandIndexes = (STARTER_PATHS.get(name) ?? []).flatMap((path) => {
+    return _listStartsAfterPath({ args, path }).flatMap((start) => {
+      return _listOperandCandidates(args.slice(start)).map(({ index }) => {
+        return start + index;
+      });
+    });
+  });
+  return [...new Set(commandIndexes)].map((index) => {
+    return args.slice(index);
+  });
 }

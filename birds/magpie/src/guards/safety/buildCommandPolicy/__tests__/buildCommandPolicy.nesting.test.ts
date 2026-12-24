@@ -98,6 +98,7 @@ describe("build command policy inside other commands", () => {
   it.each([
     "env --ignore-env gh pr create",
     "nice --weird npm publish",
+    "nice --weird GIT push",
     "sudo --weird docker push a/b",
     "ls | xargs --weird gh pr view",
   ])("refuses a guarded command after the unknown option in %s", (command) => {
@@ -135,5 +136,9 @@ describe("build command policy inside other commands", () => {
     expect(findBuildRefusal(`${ambiguous} x npm publish`)).toMatch(
       REFUSAL_PATTERN,
     );
+
+    const runners = "npx --a env B=1 ".repeat(300);
+    expect(findBuildRefusal(`${runners} git push`)).toMatch(REFUSAL_PATTERN);
+    expect(findBuildRefusal(`${runners} git status`)).toBeUndefined();
   });
 });

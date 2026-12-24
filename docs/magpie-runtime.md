@@ -3582,6 +3582,9 @@ and confirmations still apply to the rest.
 - **Doubt means refusal:** `npm "$TASK"` could publish, so it is refused, and the
   message asks for a literal subcommand. If the check itself fails, the command
   is refused.
+- **Pushing an image:** `--push`, an `--output` with `type=registry` or
+  `push=true` among its fields in any order, and the same through
+  `docker buildx bake --set`.
 
 ### Where the rule reaches
 
@@ -3589,12 +3592,19 @@ and confirmations still apply to the rest.
 `CommandContext` and reports what it finds as `build-refused` actions. Every place
 that already passes the context on inherits it: `env`, `sudo`, and similar
 wrappers, `sh -c`, `eval`, `xargs`, `find -exec`, substitutions, and heredocs.
-The policy also follows package runners such as `npx` and `uv run`,
-`python -m`, `time`, function bodies, and a heredoc or here-string that a shell
-reads. An unknown wrapper option in front of a guarded command is refused, because
-the parser cannot tell where the command starts.
+The policy also follows `python -m`, `time`, function bodies, and a heredoc or
+here-string that a shell reads. An unknown wrapper option in front of a guarded
+command is refused, because the parser cannot tell where the command starts.
 
-Without the option the parser returns the same actions as before.
+Package runners are followed too: `npx`, `npm exec`, `pnpx`, `pnpm dlx`,
+`pnpm exec`, `yarn dlx`, `yarn exec`, `bunx`, `bun x`, `corepack`, `uvx`,
+`uv run`, `uv tool run`, `pipx run`, and `poetry run`. A version after the tool's
+name, as in `npx npm@latest publish`, makes no difference. The word after an option
+that the policy does not know may be the option's value or the command, so both
+are checked. That can refuse a harmless command, and writing `--option=value`
+avoids it.
+
+Without the `build` policy the parser returns the same actions as before.
 
 ### What it does not stop
 
@@ -3606,7 +3616,11 @@ scripts can still move Git or publish:
 - **Other tools:** `npm version` commits and tags, and a publishing tool that is
   not in the list is not recognized.
 - **Hidden command names:** `$TOOL push`, `$(which git) push`, `echo ... | sh`,
-  `trap '...' EXIT`, and starters that are not listed, such as `ssh` or
-  `npx -c '...'`.
+  `trap '...' EXIT`, starters that are not listed, such as `ssh` or
+  `npx -c '...'`, and a tool that a runner loads from a URL or under another
+  package name.
+- **Pushes outside the command line:** A bake or Compose file that pushes on its
+  own, an `--output` value from a variable, and a build cache that `--cache-to`
+  sends to a registry.
 - **Configured programs:** An allowed Git command can start a program that the Git
   configuration or a `-c` option names.

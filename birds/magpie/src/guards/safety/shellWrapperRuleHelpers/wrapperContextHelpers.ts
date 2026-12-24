@@ -77,6 +77,15 @@ export function commandBasename(word: Readonly<ShellWord>): string {
   return posix.basename(word.value);
 }
 
+/**
+ * Converts a command basename to the name that the build policy lists. A
+ * case-insensitive disk, as on macOS, also finds `git` as `GIT`. A package
+ * runner takes a version after the name, as in `npm@latest` or `twine==6`.
+ */
+export function basenameToListedName(basename: string): string {
+  return basename.toLowerCase().replace(/(?<=.)[[@=<>~!].*$/s, "");
+}
+
 /** Checks whether a word contains any unresolvable expansion or glob. */
 export function isDynamicWord(word: Readonly<ShellWord>): boolean {
   return word.hasExpansion || word.hasGlob || word.hasUnresolvedTilde;
@@ -212,7 +221,9 @@ export function recordUnrecognizedWrapperOption(
 ): void {
   const { wrapper, remaining, ctx, extra } = options;
   const hasBuildGuardedWord = remaining.some((word) => {
-    return BUILD_GUARDED_COMMANDS.has(commandBasename(word));
+    return BUILD_GUARDED_COMMANDS.has(
+      basenameToListedName(commandBasename(word)),
+    );
   });
   if (ctx.policy === "build" && hasBuildGuardedWord) {
     extra.push(
