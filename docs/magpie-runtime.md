@@ -3364,6 +3364,11 @@ declared order:
   declared check that passes in the latest full run, then the commands of kept
   fixes, without repeating a command. `requiresFailing` names the first one, which
   must fail before the model starts. The most a fix can need is 16 checks.
+- **Latest full run:** This is the post-task run, or a later step with a row for
+  every declared check, such as the rerun after accepted changes. M5 stops a run
+  at the first check without an ordinary exit, so the post-task run can lack
+  rows. It still counts then, because an older run would hide checks that pass
+  now.
 - **Check ID of a finding:** `createCheckFromFinding()` reuses a declared check
   with the same command. Otherwise it uses `fix-R1F2`, adding `-x` while the
   caller already declared that ID. Save the result as the finding's `checkId`.
@@ -3397,7 +3402,10 @@ The rules above depend on how the controller fills in the record:
   excuses the checks that gated no task. If a task has no such step, no check is
   excused.
 - **Full runs:** `startRows`, `postTaskRows`, and `finalRows` stay absent until
-  that run ends. A plan without checks saves empty lists.
+  that run ends. A plan without checks saves empty lists. Save `postTaskRows` as
+  an exact copy of its step's `rows`: `planChecksForFix()` finds that step by its
+  rows and reads only the steps after it. Without a match it uses `postTaskRows`
+  and misses later reruns.
 - **Final rows and changed files:** `findNextStage()` trusts any passing
   `finalRows` and goes on to the hand-off, even for a `ready` build. Accepting
   changed files must therefore remove `finalRows` in the same save. Otherwise a

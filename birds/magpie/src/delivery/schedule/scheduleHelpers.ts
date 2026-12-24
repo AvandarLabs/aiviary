@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Check } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import type { Draft } from "../../planning/records/records.types.ts";
 import type {
@@ -115,13 +116,20 @@ function _dropRepeatedCommands(checks: readonly Check[]): Check[] {
 }
 
 /**
- * Finds the rows of the latest full run: a measurement of every declared check.
+ * Finds the rows of the latest full run, starting from the post-task run.
  *
- * It reads the steps, so it also sees the rerun after accepted hand edits,
- * which happens later than the post-task run. An interrupted run is skipped.
+ * It reads the steps to see the reruns after accepted hand edits too. A later
+ * step without a row for every declared check is not a full run. The post-task
+ * run counts even when M5 cut it short, and no step before it does: an older
+ * run would hide a check that passes now.
  */
 function _findLatestFullRows(build: Readonly<BuildRecord>): CheckRow[] {
-  const latestFullStep = build.steps.findLast((step) => {
+  const { checks, steps, postTaskRows = [] } = build;
+  const postTaskIndex = steps.findLastIndex((step) => {
+    return isDeepStrictEqual(step.rows, postTaskRows);
+  });
+  const laterSteps = postTaskIndex === -1 ? [] : steps.slice(postTaskIndex + 1);
+  const latestFullStep = laterSteps.findLast((step) => {
     const measuredIds = new Set(
       step.rows.map((row) => {
         return row.id;
@@ -129,12 +137,12 @@ function _findLatestFullRows(build: Readonly<BuildRecord>): CheckRow[] {
     );
     return (
       step.outcome === "measured" &&
-      build.checks.every((check) => {
+      checks.every((check) => {
         return measuredIds.has(check.id);
       })
     );
   });
-  return latestFullStep?.rows ?? build.postTaskRows ?? [];
+  return latestFullStep?.rows ?? postTaskRows;
 }
 
 /**
