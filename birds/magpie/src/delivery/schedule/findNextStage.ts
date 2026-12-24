@@ -51,11 +51,8 @@ function _findTaskStage(build: Readonly<BuildRecord>): Stage | undefined {
     : { kind: "task", taskIndex };
 }
 
-/** Finds the first finding of an open round that is not settled yet. */
+/** Finds the first unsettled finding, which only an open round can have. */
 function _findFindingStage(round: Readonly<RoundRecord>): Stage | undefined {
-  if (round.status !== "open") {
-    return undefined;
-  }
   const proposed = round.findings.find((finding) => {
     return finding.status === "proposed";
   });

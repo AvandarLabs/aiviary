@@ -3393,13 +3393,19 @@ build repeats a failed run instead of skipping it.
 The rules above depend on how the controller fills in the record:
 
 - **Task steps:** A task's model step has the task ID, such as `T2`, as its
-  `label`. The record does not hold the plan's links, so `planFinalChecks()` finds
-  unlinked checks by looking at what each task ran. If a task has no such step, no
-  check is excused.
+  `label`. The record does not hold the plan's links, so `planFinalChecks()`
+  excuses the checks that gated no task. If a task has no such step, no check is
+  excused.
 - **Full runs:** `startRows`, `postTaskRows`, and `finalRows` stay absent until
   that run ends. A plan without checks saves empty lists.
+- **Final rows and changed files:** `findNextStage()` trusts any passing
+  `finalRows` and goes on to the hand-off, even for a `ready` build. Accepting
+  changed files must therefore remove `finalRows` in the same save. Otherwise a
+  pull request could be offered with results from older files.
 - **Review rounds:** Save a round once the reviewer has answered. Its status stays
-  `open` while findings are `proposed` or `reproduced`. `endReason` means that the
+  `open` while findings are `proposed` or `reproduced`, so the save that ends a
+  round also settles them: one still `reproduced` becomes `open`. The schema
+  refuses any other round with unsettled findings. `endReason` means that the
   whole loop ended there, so a round that another one follows has none. The
   controller saves `LOOP_END_REASONS.guardBudget` itself, because the record cannot
   show why a guard stopped.

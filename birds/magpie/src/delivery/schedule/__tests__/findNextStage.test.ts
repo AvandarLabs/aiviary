@@ -173,6 +173,11 @@ describe("findNextStage", () => {
       { kind: "handoff" },
     ],
     [
+      "a ready build whose final rows were dropped with its accepted changes",
+      { ...finishedBuild, state: "ready", finalRows: undefined },
+      { kind: "final-run" },
+    ],
+    [
       "a published build",
       {
         ...finishedBuild,

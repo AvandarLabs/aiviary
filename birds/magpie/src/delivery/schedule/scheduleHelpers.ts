@@ -171,10 +171,11 @@ export function planChecksForFix(
 /**
  * Finds the checks that no task links and that failed at the start.
  *
- * A build record has no links. Every linked check is due at the last task that
- * links it, so a check that ran for no task has none. A task's own step has the
- * task ID as its label. While one is missing nothing is excused, so a wrong
- * label stops a build instead of hiding a failure.
+ * A build record has no links, but every other check gates at least one task:
+ * a linked one its last linking task, and one that passed at the start all of
+ * them. So these are the checks in no task's own step, which has the task ID as
+ * its label. While such a step is missing nothing is excused, so a wrong label
+ * stops a build instead of hiding a failure.
  */
 function _findExcusedIds(build: Readonly<BuildRecord>): Set<string> {
   const taskSteps = build.tasks.map((task) => {
@@ -188,23 +189,16 @@ function _findExcusedIds(build: Readonly<BuildRecord>): Set<string> {
   if (isTaskStepMissing) {
     return new Set();
   }
-  const taskRows = [
-    ...taskSteps.flat().flatMap((step) => {
-      return step.rows;
+  const gatingIds = new Set(
+    taskSteps.flat().flatMap((step) => {
+      return step.rows.map((row) => {
+        return row.id;
+      });
     }),
-    ...build.tasks.flatMap((task) => {
-      return task.measuredRows;
-    }),
-  ];
-  const requiredIds = new Set([
-    ...taskRows.map((row) => {
-      return row.id;
-    }),
-    ..._findPassedIds(build.startRows ?? []),
-  ]);
+  );
   return new Set(
     build.checks.flatMap((check) => {
-      return requiredIds.has(check.id) ? [] : [check.id];
+      return gatingIds.has(check.id) ? [] : [check.id];
     }),
   );
 }

@@ -68,9 +68,14 @@ const _CONTROLLER_TEXT_SCHEMA = z.string().refine(
   { message: "Text must be nonblank well-formed Unicode." },
 );
 
-/** Returns `true` when no value occurs twice. */
-function _areDistinct(values: readonly string[]): boolean {
-  return new Set(values).size === values.length;
+/** Returns `true` when no two items share an ID. */
+function _haveDistinctIds(
+  items: ReadonlyArray<Readonly<{ id: string }>>,
+): boolean {
+  const ids = items.map((item) => {
+    return item.id;
+  });
+  return new Set(ids).size === ids.length;
 }
 
 /** Returns `true` for an empty list or one that M5 would accept. */
@@ -98,16 +103,7 @@ export const CHECK_ROW_SCHEMA = z
 const _CHECK_ROWS_SCHEMA = z
   .array(CHECK_ROW_SCHEMA)
   .max(_MAX_ROWS)
-  .refine(
-    (rows) => {
-      return _areDistinct(
-        rows.map((row) => {
-          return row.id;
-        }),
-      );
-    },
-    { message: "Rows must have distinct check IDs." },
-  );
+  .refine(_haveDistinctIds, { message: "Rows must have distinct check IDs." });
 
 /** Strict Zod schema for one working file in a scan. */
 export const TREE_FILE_SCHEMA = z.strictObject({
@@ -221,25 +217,43 @@ export const FINDING_RECORD_SCHEMA = z.strictObject({
   reason: _CONTROLLER_TEXT_SCHEMA.optional(),
 });
 
-/** Validates that a round's findings are its own and not listed twice. */
-function _refineRoundFindings(
-  round: Readonly<{
-    round: number;
-    findings: ReadonlyArray<Readonly<{ id: string }>>;
-  }>,
+type RoundSummary = {
+  round: number;
+  status: string;
+  findings: ReadonlyArray<Readonly<{ id: string; status: string }>>;
+  endReason?: string | undefined;
+};
+
+/** Validates a round's finding IDs and what its status allows. */
+function _refineRound(
+  round: Readonly<RoundSummary>,
   validationContext: z.RefinementCtx,
 ): void {
-  const findingIds = round.findings.map((finding) => {
-    return finding.id;
+  const isOpen = round.status === "open";
+  const areOwn = round.findings.every((finding) => {
+    return finding.id.startsWith(`R${round.round}F`);
   });
-  const areOwn = findingIds.every((id) => {
-    return id.startsWith(`R${round.round}F`);
+  const hasUnsettled = round.findings.some((finding) => {
+    return finding.status === "proposed" || finding.status === "reproduced";
   });
-  if (!areOwn || !_areDistinct(findingIds)) {
+  if (!areOwn || !_haveDistinctIds(round.findings)) {
     validationContext.addIssue({
       code: "custom",
       path: ["findings"],
       message: "Findings must have distinct IDs that name their own round.",
+    });
+  }
+  if (!isOpen && hasUnsettled) {
+    validationContext.addIssue({
+      code: "custom",
+      path: ["findings"],
+      message: "Only an open round can hold unsettled findings.",
+    });
+  }
+  if (isOpen && round.endReason !== undefined) {
+    validationContext.addIssue({
+      code: "custom",
+      message: "An open round cannot have an end reason.",
     });
   }
 }
@@ -247,8 +261,9 @@ function _refineRoundFindings(
 /**
  * Strict Zod schema for one review round, saved once the reviewer has answered.
  *
- * `endReason` says why the whole review loop ended in this round, so a round
- * that another one follows has none.
+ * Only an open round may hold unsettled findings, so ending one settles them
+ * in the same save. `endReason` says why the whole review loop ended in this
+ * round, so a round that another one follows has none.
  */
 export const ROUND_RECORD_SCHEMA = z
   .strictObject({
@@ -258,13 +273,7 @@ export const ROUND_RECORD_SCHEMA = z
     leftOutOfDiff: z.array(RELATIVE_PATH_SCHEMA),
     endReason: _CONTROLLER_TEXT_SCHEMA.optional(),
   })
-  .superRefine(_refineRoundFindings)
-  .refine(
-    (round) => {
-      return round.status !== "open" || round.endReason === undefined;
-    },
-    { message: "An open round cannot have an end reason." },
-  );
+  .superRefine(_refineRound);
 
 /** Strict Zod schema for changes that a person accepted on resume. */
 export const HAND_EDIT_SCHEMA = z.strictObject({
@@ -340,6 +349,8 @@ const _ROUNDS_SCHEMA = z.array(ROUND_RECORD_SCHEMA).refine(
  *
  * `startRows`, `postTaskRows` and `finalRows` hold the full check runs. A
  * missing one has not finished, and a plan without checks saves empty lists.
+ * `finalRows` must describe the current files, because they lead straight to
+ * the hand-off. Accepting changed files must remove them in the same save.
  * `isTreeSaved` is `false` from the start of a step until the files after it
  * are saved, so a crash leaves `false`.
  */
