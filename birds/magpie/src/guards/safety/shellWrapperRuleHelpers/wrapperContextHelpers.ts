@@ -1,4 +1,5 @@
 import { posix } from "node:path";
+import { BUILD_GUARDED_COMMANDS } from "../buildCommandPolicy/buildCommandPolicy.constants.ts";
 import type { ShellAction, ShellWord } from "../safety.types.ts";
 
 /** Context inherited across unwrapped wrappers and linear `cd` chains. */
@@ -6,6 +7,8 @@ export type CommandContext = {
   cwdOverride?: string;
   cwdOverrideUnquotedTilde?: boolean;
   hasUnresolvedCwd: boolean;
+  /** `build` also refuses Git writes and publishing, at every nesting level. */
+  policy?: "build";
   parseNested: (script: string, ctx: Readonly<CommandContext>) => ShellAction[];
 };
 
@@ -51,6 +54,21 @@ export function makeUnresolvedActionFromReason(
     destructive: true,
     alwaysConfirm: false,
     reason: options.reason,
+  };
+}
+
+/** Builds an action that a build refuses whatever the person would answer. */
+export function makeBuildRefusalFromLabel(
+  options: Readonly<{ label: string; hint?: string }>,
+): ShellAction {
+  const { label, hint } = options;
+  const reason = `Blocked ${label}: Magpie handles Git and publishing during a build.`;
+  return {
+    kind: "build-refused",
+    label,
+    destructive: true,
+    alwaysConfirm: false,
+    reason: hint === undefined ? reason : `${reason} ${hint}`,
   };
 }
 
@@ -180,19 +198,34 @@ export function isWrapperAssignment(word: Readonly<ShellWord>): boolean {
   return word.isAssignment || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word.value);
 }
 
+/** Options for recording a wrapper option that this parser does not know. */
+export type RecordUnrecognizedWrapperOptionOptions = {
+  wrapper: string;
+  remaining: readonly ShellWord[];
+  ctx: CommandContext;
+  extra: ShellAction[];
+};
+
 /** Records an unrecognized wrapper option when risky commands follow. */
 export function recordUnrecognizedWrapperOption(
-  options: Readonly<{
-    wrapper: string;
-    remaining: readonly ShellWord[];
-    extra: ShellAction[];
-  }>,
+  options: Readonly<RecordUnrecognizedWrapperOptionOptions>,
 ): void {
-  if (containsRiskyWord(options.remaining)) {
-    options.extra.push(
+  const { wrapper, remaining, ctx, extra } = options;
+  const hasBuildGuardedWord = remaining.some((word) => {
+    return BUILD_GUARDED_COMMANDS.has(commandBasename(word));
+  });
+  if (ctx.policy === "build" && hasBuildGuardedWord) {
+    extra.push(
+      makeBuildRefusalFromLabel({
+        label: `unrecognized ${wrapper} option before a guarded command`,
+      }),
+    );
+  }
+  if (containsRiskyWord(remaining)) {
+    extra.push(
       makeUnresolvedActionFromReason({
-        label: options.wrapper,
-        reason: `Blocked unrecognized ${options.wrapper} option before risky command.`,
+        label: wrapper,
+        reason: `Blocked unrecognized ${wrapper} option before risky command.`,
       }),
     );
   }

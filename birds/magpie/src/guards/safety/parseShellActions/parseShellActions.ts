@@ -246,6 +246,14 @@ function _parseScript(
       }),
     ];
   }
+  // The lexer leaves an empty word where a backslash continues a line. M4 keeps
+  // it, but it must not hide a command from the build policy.
+  const tokens =
+    initialCtx.policy === "build"
+      ? tokenized.tokens.filter((token) => {
+          return token.kind === "operator" || token.word.raw !== "";
+        })
+      : tokenized.tokens;
   const parseNested = (
     script: string,
     nestedCtx: Readonly<CommandContext>,
@@ -268,8 +276,8 @@ function _parseScript(
     previousOperator: undefined,
   };
   let index = 0;
-  while (index < tokenized.tokens.length) {
-    index = _stepScriptToken({ tokens: tokenized.tokens, index, state });
+  while (index < tokens.length) {
+    index = _stepScriptToken({ tokens, index, state });
   }
   tokenized.embeddedFromHeredocs.forEach((script) => {
     state.actions.push(...parseNested(script, state.ctx));
@@ -282,11 +290,19 @@ function _parseScript(
  * actions, ignoring quoted data, fd duplications, and `/dev/null` sinks while
  * marking unresolved risky targets or changed command contexts explicitly.
  *
- * Called by `bashAuthorizeHelpers` when classifying `bash` tool calls.
+ * With the `build` policy it also returns a `build-refused` action for each
+ * Git write, code host client, and publishing command.
+ *
+ * Called by `bashAuthorizeHelpers` when classifying `bash` tool calls, and by
+ * `buildCommandPolicy` with the `build` policy.
  */
-export function parseShellActions(command: string): Action[] {
+export function parseShellActions(
+  command: string,
+  options: Readonly<{ policy?: "build" }> = {},
+): Action[] {
   const rootCtx: CommandContext = {
     hasUnresolvedCwd: false,
+    policy: options.policy,
     parseNested: () => {
       return [];
     },

@@ -81,9 +81,13 @@ function _consumeSingleHeredoc(
   if (!closed) {
     return { ok: false, reason: "Unterminated heredoc in shell command." };
   }
+  const body = bodyLines.join("\n");
+  if (spec.delimiterWord !== undefined) {
+    spec.delimiterWord.heredocBody = body;
+  }
   if (!spec.isQuoted) {
     const extracted = _extractHeredocEmbedded({
-      body: bodyLines.join("\n"),
+      body,
       scanNestedDollar,
     });
     if (!extracted.ok) {

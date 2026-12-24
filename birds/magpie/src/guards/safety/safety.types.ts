@@ -96,6 +96,8 @@ export type ShellWord = {
   hasQuote: boolean;
   isAssignment: boolean;
   embeddedCommands: string[];
+  /** Raw text of the heredoc, on the word that names its delimiter. */
+  heredocBody?: string;
 };
 
 /** Classification of a recognized shell mutation or guarded Git action. */
@@ -110,6 +112,7 @@ export type ShellActionKind =
   | "git-reset-hard"
   | "git-clean-force"
   | "git-force-push"
+  | "build-refused"
   | "unresolved";
 
 /** Source operand metadata attached to copy and move destination actions. */

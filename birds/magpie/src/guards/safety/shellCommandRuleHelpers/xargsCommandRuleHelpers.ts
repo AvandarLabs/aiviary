@@ -6,6 +6,7 @@ import {
   isRiskyCommandName,
   isWrapperCommandName,
   makeUnresolvedActionFromReason,
+  recordUnrecognizedWrapperOption,
   type CommandContext,
 } from "../shellWrapperRuleHelpers/wrapperContextHelpers.ts";
 import { extractWriteTargets } from "./fsCommandRuleHelpers.ts";
@@ -196,6 +197,34 @@ function _scanXargsOptionsAt(
       : { ok: false };
   }
   return _scanXargsOptionsAt({ args, index: step.nextIndex });
+}
+
+/**
+ * Finds the command that `xargs` runs, and refuses a guarded one after an
+ * option that this parser does not know.
+ *
+ * Called by `shellCommandRuleHelpers` under the `build` policy.
+ */
+export function findXargsCommand(
+  options: Readonly<{ args: readonly ShellWord[]; ctx: CommandContext }>,
+): { words: ShellWord[]; extra: ShellAction[] } {
+  const { args, ctx } = options;
+  const extra: ShellAction[] = [];
+  const scanned = _scanXargsOptionsAt({ args, index: 0 });
+  if (!scanned.ok) {
+    recordUnrecognizedWrapperOption({
+      wrapper: "xargs",
+      remaining: args,
+      ctx,
+      extra,
+    });
+    return { words: [], extra };
+  }
+  // GNU xargs takes an optional value only after `=`, so the word that the
+  // scan skipped as the value of `--replace` is the command itself.
+  const possibleFlag = args[scanned.subcommandIndex - 2]?.value ?? "";
+  const skippedWords = _XARGS_LONG_OPTIONAL.has(possibleFlag) ? 1 : 0;
+  return { words: args.slice(scanned.subcommandIndex - skippedWords), extra };
 }
 
 /**

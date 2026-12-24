@@ -1,0 +1,124 @@
+/** Operands that must follow a command name, in order. `*` matches any one. */
+export type OperandPath = string[];
+
+/** Git subcommands that only read. A build refuses every other one. */
+export const READ_ONLY_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "status",
+  "diff",
+  "log",
+  "show",
+  "blame",
+  "grep",
+  "ls-files",
+  "ls-tree",
+  "rev-parse",
+  "rev-list",
+  "merge-base",
+  "cat-file",
+  "describe",
+  "shortlog",
+]);
+
+/** Clients of code hosts. A build refuses them whatever they are asked. */
+export const CODE_HOST_COMMANDS: ReadonlySet<string> = new Set([
+  "gh",
+  "glab",
+  "hub",
+]);
+
+/** npm accepts any unambiguous start of a command name. */
+const _NPM_PUBLISH_NAMES = ["pu", "pub", "publ", "publi", "publis", "publish"];
+
+const _IMAGE_PUSH_PATHS: OperandPath[] = [
+  ["push"],
+  ["image", "push"],
+  ["manifest", "push"],
+  ["compose", "push"],
+  ["compose", "publish"],
+  ["buildx", "imagetools", "create"],
+];
+
+const _IMAGE_BUILD_PATHS: OperandPath[] = [
+  ["build"],
+  ["bake"],
+  ["image", "build"],
+  ["builder", "build"],
+  ["buildx", "build"],
+  ["buildx", "b"],
+  ["buildx", "bake"],
+  ["compose", "build"],
+];
+
+/** Operands with which a tool publishes a package or an image. */
+export const PUBLISH_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
+  new Map<string, OperandPath[]>([
+    [
+      "npm",
+      [
+        ..._NPM_PUBLISH_NAMES.map((name) => {
+          return [name];
+        }),
+        ["stage", "publish"],
+        ["stage", "approve"],
+      ],
+    ],
+    ["pnpm", [["publish"], ["recursive", "publish"]]],
+    [
+      "yarn",
+      [
+        ["publish"],
+        ["npm", "publish"],
+        ["workspace", "*", "publish"],
+        ["workspace", "*", "npm", "publish"],
+        ["workspaces", "foreach", "npm", "publish"],
+      ],
+    ],
+    ["bun", [["publish"]]],
+    ["cargo", [["publish"]]],
+    ["uv", [["publish"]]],
+    ["poetry", [["publish"]]],
+    ["twine", [["upload"]]],
+    ["gem", [["push"]]],
+    ["docker", _IMAGE_PUSH_PATHS],
+    ["docker-compose", [["push"]]],
+    ["podman", _IMAGE_PUSH_PATHS],
+  ]);
+
+/** Operands with which a tool builds an image, which an option may push. */
+export const IMAGE_BUILD_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
+  new Map<string, OperandPath[]>([
+    ["docker", _IMAGE_BUILD_PATHS],
+    ["docker-compose", [["build"]]],
+    ["podman", _IMAGE_BUILD_PATHS],
+  ]);
+
+/**
+ * Operands after which a command names another command that it starts. The
+ * parser itself already unwraps `env`, `sudo`, `nice`, and the like.
+ */
+export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
+  new Map<string, OperandPath[]>([
+    // The parser drops the keywords `time` and `{` only when they come first,
+    // so `time -p <command>` arrives here as `-p <command>`.
+    ["time", [[]]],
+    ["-p", [[]]],
+    ["function", [["*"]]],
+    ["{", [[]]],
+    ["bunx", [[]]],
+    ["corepack", [[]]],
+    ["npm", [["exec"], ["x"]]],
+    ["npx", [[]]],
+    ["pipx", [["run"]]],
+    ["pnpm", [["dlx"], ["exec"]]],
+    ["poetry", [["run"]]],
+    ["uv", [["run"], ["tool", "run"]]],
+    ["uvx", [[]]],
+    ["yarn", [["dlx"], ["exec"]]],
+  ]);
+
+/** Commands that a build refuses in at least one form. */
+export const BUILD_GUARDED_COMMANDS: ReadonlySet<string> = new Set([
+  "git",
+  ...CODE_HOST_COMMANDS,
+  ...PUBLISH_PATHS.keys(),
+]);

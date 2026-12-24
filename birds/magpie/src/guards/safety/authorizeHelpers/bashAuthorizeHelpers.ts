@@ -72,7 +72,7 @@ async function _classifyShellAction(
   }>,
 ): Promise<BashClassification> {
   const { action, workspace, gitEnv } = options;
-  if (action.kind === "unresolved") {
+  if (action.kind === "unresolved" || action.kind === "build-refused") {
     return {
       decision: "refuse",
       reason: action.reason ?? `Blocked unresolved ${action.label}.`,

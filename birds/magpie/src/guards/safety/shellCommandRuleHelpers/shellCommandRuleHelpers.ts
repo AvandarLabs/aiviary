@@ -1,3 +1,7 @@
+import {
+  extractBuildRefusals,
+  findStartedCommand,
+} from "../buildCommandPolicy/buildRefusalRuleHelpers.ts";
 import { extractGitActions } from "../extractGitActions/extractGitActions.ts";
 import type { ShellAction, ShellWord } from "../safety.types.ts";
 import { unwrapCommandPrefixes } from "../shellWrapperRuleHelpers/shellWrapperRuleHelpers.ts";
@@ -16,15 +20,27 @@ import {
 import {
   extractFindActions,
   extractNestedShellCommand,
+  isShellReadingStdin,
+  listFindExecCommands,
 } from "./nestedCommandRuleHelpers.ts";
 import { extractTransferActions } from "./transferCommandRuleHelpers.ts";
-import { extractXargsActions } from "./xargsCommandRuleHelpers.ts";
+import {
+  extractXargsActions,
+  findXargsCommand,
+} from "./xargsCommandRuleHelpers.ts";
 
 /** One parsed shell redirect attached to a simple or compound command. */
 export type ParsedRedirect = {
   operator: string;
   fd?: string;
   target?: ShellWord;
+};
+
+type DispatchCommandOptions = {
+  name: string;
+  rest: readonly ShellWord[];
+  redirects: readonly ParsedRedirect[];
+  ctx: CommandContext;
 };
 
 const _SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
@@ -87,13 +103,72 @@ export function extractRedirectActions(
   });
 }
 
+/** Strips wrapper prefixes such as `env` and `sudo` from command words. */
+function _unwrapCommand(
+  options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
+): ReturnType<typeof unwrapCommandPrefixes> {
+  return unwrapCommandPrefixes({
+    words: options.words,
+    initialCtx: options.ctx,
+    onSudoEdit: (targets, nextCtx) => {
+      return extractWriteTargets({
+        label: "sudo -e",
+        operands: targets,
+        ctx: nextCtx,
+      });
+    },
+  });
+}
+
+/** Lists the heredoc and here-string text that a command gets on stdin. */
+function _listStdinTexts(redirects: readonly ParsedRedirect[]): string[] {
+  return redirects.flatMap(({ operator, fd = "0", target }) => {
+    const text = operator === "<<<" ? target?.value : target?.heredocBody;
+    return text === undefined || fd !== "0" ? [] : [text];
+  });
+}
+
+/**
+ * Refuses what a build must not run: the command itself, a command that it
+ * starts, and a script that a shell reads from stdin.
+ */
+function _extractBuildPolicyActions(
+  options: Readonly<DispatchCommandOptions>,
+): ShellAction[] {
+  const { rest, redirects, ctx } = options;
+  // A case-insensitive disk, as on macOS, also finds `git` as `GIT`.
+  const name = options.name.toLowerCase();
+  const xargs =
+    name === "xargs" ? findXargsCommand({ args: rest, ctx }) : undefined;
+  const startedCommands =
+    name === "find"
+      ? listFindExecCommands(rest)
+      : [xargs?.words ?? findStartedCommand({ name, args: rest })];
+  const stdinScripts =
+    _SHELL_NAMES.has(name) && isShellReadingStdin(rest)
+      ? _listStdinTexts(redirects)
+      : [];
+  return [
+    ...extractBuildRefusals({ name, args: rest, ctx }),
+    ...(xargs?.extra ?? []),
+    ...startedCommands.flatMap((words) => {
+      const started = _unwrapCommand({ words, ctx });
+      return [
+        ...started.extra,
+        ..._extractHeadActions({ ...started, redirects }),
+      ];
+    }),
+    ...stdinScripts.flatMap((script) => {
+      return ctx.parseNested(script, ctx);
+    }),
+  ].filter((action) => {
+    return action.kind === "build-refused";
+  });
+}
+
 /** Dispatches a single unwrapped command name to its mutation extractor. */
 function _dispatchCommand(
-  options: Readonly<{
-    name: string;
-    rest: readonly ShellWord[];
-    ctx: CommandContext;
-  }>,
+  options: Readonly<DispatchCommandOptions>,
 ): ShellAction[] {
   const { name, rest, ctx } = options;
   if (name === "rm" || name === "rmdir" || name === "unlink") {
@@ -123,6 +198,27 @@ function _dispatchCommand(
   return [];
 }
 
+/** Extracts the actions of an unwrapped command from its first word. */
+function _extractHeadActions(
+  options: Readonly<{
+    words: readonly ShellWord[];
+    redirects: readonly ParsedRedirect[];
+    ctx: CommandContext;
+  }>,
+): ShellAction[] {
+  const { words, redirects, ctx } = options;
+  const head = words[0];
+  if (head === undefined) {
+    return [];
+  }
+  const name = commandBasename(head);
+  const command = { name, rest: words.slice(1), redirects, ctx };
+  return [
+    ...(ctx.policy === "build" ? _extractBuildPolicyActions(command) : []),
+    ..._dispatchCommand(command),
+  ];
+}
+
 /**
  * Extracts ordered mutation and risky actions from one simple command.
  *
@@ -146,32 +242,12 @@ export function extractSimpleCommandActions(
       return ctx.parseNested(script, ctx);
     });
   });
-  const unwrapped = unwrapCommandPrefixes({
-    words,
-    initialCtx: ctx,
-    onSudoEdit: (targets, nextCtx) => {
-      return extractWriteTargets({
-        label: "sudo -e",
-        operands: targets,
-        ctx: nextCtx,
-      });
-    },
-  });
-  const redirectActions = extractRedirectActions({ redirects, ctx });
-  const head = unwrapped.words[0];
-  const commandActions =
-    head === undefined
-      ? []
-      : _dispatchCommand({
-          name: commandBasename(head),
-          rest: unwrapped.words.slice(1),
-          ctx: unwrapped.ctx,
-        });
+  const unwrapped = _unwrapCommand({ words, ctx });
   return [
     ...wordEmbedded,
     ...redirectEmbedded,
     ...unwrapped.extra,
-    ...redirectActions,
-    ...commandActions,
+    ...extractRedirectActions({ redirects, ctx }),
+    ..._extractHeadActions({ ...unwrapped, redirects }),
   ];
 }

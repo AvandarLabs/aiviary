@@ -3546,3 +3546,67 @@ when no build is running. A crash can leave two kinds of files in `builds/`. A
 `.workspace-<hash>.lock` is taken over by the next build in that folder. A file
 ending in `.claim` is rare and can be deleted. If the crash also left the lock
 itself unreadable, the next build says so and names the file to delete.
+
+## M7 Build Command Policy
+
+During a build, only Magpie itself commits and publishes. The model's `bash`
+calls, the declared checks, and a reviewer's commands may read Git, but not write
+it. `birds/magpie/src/guards/safety/buildCommandPolicy/` holds that rule.
+Nothing binds it yet, so ordinary and planning launches behave as before.
+
+| File                              | Holds                                              |
+| --------------------------------- | -------------------------------------------------- |
+| `buildCommandPolicy.ts`           | `findBuildRefusal()` and `authorizeBuildCommand()` |
+| `buildCommandPolicy.constants.ts` | The lists of Git, publishing, and runner commands  |
+| `buildRefusalRuleHelpers.ts`      | Decides whether one unwrapped command is refused   |
+
+`authorizeBuildCommand()` has the type of M4's `authorize()`, so it fits every
+place that takes an `authorize` function, including `runChecks()`. It looks for a
+refusal first and then hands the call to `authorize()`. A refused command never
+opens a dialog, so nobody can approve one by accident. All of M4's own refusals
+and confirmations still apply to the rest.
+
+### What a build refuses
+
+| Command               | Rule                                                                                                                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `git`                 | Allowed: `status`, `diff`, `log`, `show`, `blame`, `grep`, `ls-files`, `ls-tree`, `rev-parse`, `rev-list`, `merge-base`, `cat-file`, `describe`, `shortlog`. Any other, missing, or computed subcommand is refused |
+| `gh`, `glab`, `hub`   | Always refused, even to read                                                                                                                                                                                       |
+| Package tools         | `publish` with npm, pnpm, yarn, bun, cargo, uv, or poetry, npm's staged publishing, `twine upload`, and `gem push`                                                                                                 |
+| `docker` and `podman` | `push` in its image, manifest, and compose forms, `compose publish`, `buildx imagetools create`, and an image build that pushes its result                                                                         |
+
+- **The Git list is short on purpose:** Commands that can both read and write,
+  such as `git branch` and `git stash list`, are refused in every form. So is
+  `git --version`, which has no subcommand. The refusal names the allowed ones.
+- **A dry run is refused too:** `--dry-run` makes no difference.
+- **Doubt means refusal:** `npm "$TASK"` could publish, so it is refused, and the
+  message asks for a literal subcommand. If the check itself fails, the command
+  is refused.
+
+### Where the rule reaches
+
+`parseShellActions(command, { policy: "build" })` carries the policy in its
+`CommandContext` and reports what it finds as `build-refused` actions. Every place
+that already passes the context on inherits it: `env`, `sudo`, and similar
+wrappers, `sh -c`, `eval`, `xargs`, `find -exec`, substitutions, and heredocs.
+The policy also follows package runners such as `npx` and `uv run`,
+`python -m`, `time`, function bodies, and a heredoc or here-string that a shell
+reads. An unknown wrapper option in front of a guarded command is refused, because
+the parser cannot tell where the command starts.
+
+Without the option the parser returns the same actions as before.
+
+### What it does not stop
+
+This rule catches commands that are written out. It is not a sandbox. Arbitrary
+scripts can still move Git or publish:
+
+- **Scripts:** `bash release.sh`, `make release`, `npm run release`, and code run
+  by an interpreter.
+- **Other tools:** `npm version` commits and tags, and a publishing tool that is
+  not in the list is not recognized.
+- **Hidden command names:** `$TOOL push`, `$(which git) push`, `echo ... | sh`,
+  `trap '...' EXIT`, and starters that are not listed, such as `ssh` or
+  `npx -c '...'`.
+- **Configured programs:** An allowed Git command can start a program that the Git
+  configuration or a `-c` option names.

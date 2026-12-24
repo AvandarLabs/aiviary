@@ -303,6 +303,7 @@ function _advanceEnvOption(
     recordUnrecognizedWrapperOption({
       wrapper: "env",
       remaining: state.queue.slice(state.index + 1),
+      ctx: state.ctx,
       extra: state.extra,
     });
     return false;

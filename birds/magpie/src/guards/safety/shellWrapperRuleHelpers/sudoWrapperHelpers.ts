@@ -224,6 +224,7 @@ function _recordUnrecognizedSudoOption(
   options: Readonly<{
     isEditMode: boolean;
     remaining: readonly ShellWord[];
+    ctx: CommandContext;
     extra: ShellAction[];
   }>,
 ): void {
@@ -239,6 +240,7 @@ function _recordUnrecognizedSudoOption(
   recordUnrecognizedWrapperOption({
     wrapper: "sudo",
     remaining: options.remaining,
+    ctx: options.ctx,
     extra: options.extra,
   });
 }
@@ -298,6 +300,7 @@ function _scanSudoPrefixAt(
     _recordUnrecognizedSudoOption({
       isEditMode: state.isEditMode,
       remaining: args.slice(state.index + 1),
+      ctx: state.ctx,
       extra,
     });
     return { ok: false, ctx: state.ctx, extra };

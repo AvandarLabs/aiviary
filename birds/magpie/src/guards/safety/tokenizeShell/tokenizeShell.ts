@@ -70,6 +70,7 @@ function _applyWordToken(
       delimiter: wordResult.token.word.value,
       stripTabs: state.expectHeredocDelim.stripTabs,
       isQuoted: wordResult.token.word.hasQuote,
+      delimiterWord: wordResult.token.word,
     });
     state.expectHeredocDelim = undefined;
   }

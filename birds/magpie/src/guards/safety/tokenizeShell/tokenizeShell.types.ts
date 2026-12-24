@@ -26,6 +26,8 @@ export type PendingHeredoc = {
   delimiter: string;
   stripTabs: boolean;
   isQuoted: boolean;
+  /** Word that receives the body once it has been read. */
+  delimiterWord?: ShellWord;
 };
 
 /** Mutable accumulator used while scanning characters of one shell word. */

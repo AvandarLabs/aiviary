@@ -72,6 +72,41 @@ function _sliceFindExecTokens(
     : expressionArgs.slice(startIndex, endIndex);
 }
 
+/** Recursively lists `find` exec commands from `startIndex` on. */
+function _listFindExecCommandsAt(
+  options: Readonly<{ args: readonly ShellWord[]; startIndex: number }>,
+): ShellWord[][] {
+  const { args, startIndex } = options;
+  const flagIndex = args.findIndex((word, argIndex) => {
+    return argIndex >= startIndex && _FIND_EXEC_FLAGS.has(word.value);
+  });
+  if (flagIndex === -1) {
+    return [];
+  }
+  const commandWords = _sliceFindExecTokens({
+    expressionArgs: args,
+    startIndex: flagIndex + 1,
+  });
+  return [
+    commandWords,
+    ..._listFindExecCommandsAt({
+      args,
+      startIndex: flagIndex + 1 + commandWords.length,
+    }),
+  ];
+}
+
+/**
+ * Lists the commands that `find` runs through `-exec`, `-ok`, and the like.
+ *
+ * Called by `shellCommandRuleHelpers` under the `build` policy.
+ */
+export function listFindExecCommands(
+  args: readonly ShellWord[],
+): ShellWord[][] {
+  return _listFindExecCommandsAt({ args, startIndex: 0 });
+}
+
 /**
  * Handles `find ... -delete` and `find ... -exec/-ok <risky>`.
  *
@@ -225,6 +260,24 @@ function _scanShellOptionsAt(
     hasCommandFlag: hasCommandFlag || parsed.setsCommand,
     hasDynamicOption,
   });
+}
+
+/**
+ * Checks whether a shell with these arguments runs what it reads from stdin.
+ *
+ * Called by `shellCommandRuleHelpers` under the `build` policy.
+ */
+export function isShellReadingStdin(args: readonly ShellWord[]): boolean {
+  const { operandIndex, hasCommandFlag } = _scanShellOptionsAt({
+    args,
+    index: 0,
+    hasCommandFlag: false,
+    hasDynamicOption: false,
+  });
+  const hasStdinFlag = args.slice(0, operandIndex).some((word) => {
+    return /^-[A-Za-z]*s/.test(word.value);
+  });
+  return !hasCommandFlag && (hasStdinFlag || args[operandIndex] === undefined);
 }
 
 /**

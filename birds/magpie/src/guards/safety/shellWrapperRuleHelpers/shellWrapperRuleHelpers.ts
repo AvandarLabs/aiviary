@@ -146,17 +146,21 @@ function _stepSimpleWrapperOption(
   return { status: "unknown" };
 }
 
+type ScanSimpleWrapperOptions = {
+  name: string;
+  args: readonly ShellWord[];
+  spec: SimpleWrapperSpec;
+  index: number;
+  ctx: CommandContext;
+  extra: ShellAction[];
+};
+
 /** Recursively scans leading options of a simple wrapper command. */
-function _scanSimpleWrapperAt(
-  options: Readonly<{
-    name: string;
-    args: readonly ShellWord[];
-    spec: SimpleWrapperSpec;
-    index: number;
-    extra: ShellAction[];
-  }>,
-): { rest: ShellWord[]; skipCommand: boolean } {
-  const { name, args, spec, index, extra } = options;
+function _scanSimpleWrapperAt(options: Readonly<ScanSimpleWrapperOptions>): {
+  rest: ShellWord[];
+  skipCommand: boolean;
+} {
+  const { name, args, spec, index, ctx, extra } = options;
   const word = args[index];
   const wordValue = word?.value ?? "";
   if (word === undefined || wordValue === "--") {
@@ -182,6 +186,7 @@ function _scanSimpleWrapperAt(
     recordUnrecognizedWrapperOption({
       wrapper: name,
       remaining: args.slice(index + 1),
+      ctx,
       extra,
     });
     return { rest: [], skipCommand: false };
@@ -191,6 +196,7 @@ function _scanSimpleWrapperAt(
     args,
     spec,
     index: step.nextIndex,
+    ctx,
     extra,
   });
 }
@@ -272,6 +278,7 @@ export function unwrapCommandPrefixes(
       args: current.slice(1),
       spec,
       index: 0,
+      ctx,
       extra,
     });
     if (unwrapped.skipCommand) {
