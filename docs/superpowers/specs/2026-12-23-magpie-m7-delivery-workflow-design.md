@@ -121,8 +121,8 @@ missing, stale or repeated step fails before any model request or command.
 IDs through the RPC extension channel. The parent then reads the ledger, checks
 its fields independently with the M5 readers, and rescans the working files
 with the ledger's own run ID. Stderr notices, streamed text and model claims
-never decide an outcome, and a missing status is a failure. Notices can be
-absent under load (journal issue I14), so nothing here depends on them.
+never decide an outcome, and a missing status is a failure. Stderr can also
+arrive after the matching event on stdout (journal issue I14).
 
 **Consent.** When M4 asks to confirm a risky command, the parent shows it with
 "Refuse" selected first and returns the person's answer. M4's 60-second limit
