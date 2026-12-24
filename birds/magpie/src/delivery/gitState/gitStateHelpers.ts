@@ -87,6 +87,49 @@ async function _readBranch(
     : ref;
 }
 
+/** Refuses a listing that Git could not complete, and quotes what it said. */
+function _createIncompleteListingError(
+  options: Readonly<{ topLevel: string; warningLine: string; cause: unknown }>,
+): Error & { fix: string } {
+  const { topLevel, warningLine, cause } = options;
+  const reason = warningLine.replace(/^warning: /, "");
+  return Object.assign(
+    new Error(
+      `Git could not read everything in the repository ${topLevel}: ${reason}`,
+      { cause },
+    ),
+    {
+      fix: "Magpie lists the uncommitted files of the whole repository, also outside the workspace. Make this path readable, or add it to .gitignore if Git does not track it.",
+    },
+  );
+}
+
+/**
+ * Refuses a listing that skipped anything except paths that no scan covers.
+ *
+ * It checks one line at a time, so that the error quotes the one that matters.
+ */
+async function _assertCompleteListing(
+  options: Readonly<GitReadOptions & { stderr: string }>,
+): Promise<void> {
+  const { scope, topLevel, stderr } = options;
+  for (const warningLine of stderr.trim().split(/\r?\n/)) {
+    try {
+      await validateGitListingStderr({
+        workspace: scope,
+        stderrText: warningLine,
+        omissionTracker: createOmissionTracker(),
+      });
+    } catch (error: unknown) {
+      throw _createIncompleteListingError({
+        topLevel,
+        warningLine,
+        cause: error,
+      });
+    }
+  }
+}
+
 /** Runs one listing over the whole repository and refuses an incomplete one. */
 async function _listGitEntries(
   options: Readonly<GitReadOptions & { gitArguments: readonly string[] }>,
@@ -96,11 +139,7 @@ async function _listGitEntries(
     gitArguments: options.gitArguments,
     baseEnv: options.gitEnv,
   });
-  await validateGitListingStderr({
-    workspace: options.scope,
-    stderrText: stderr,
-    omissionTracker: createOmissionTracker(),
-  });
+  await _assertCompleteListing({ ...options, stderr });
   return entries;
 }
 

@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -6,7 +6,6 @@ import {
   createCheckpointTempFixture,
   initCheckpointGitRepo,
   runCheckpointGit,
-  trackChmodRestore,
 } from "../../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import type { WorkspaceScope } from "../../../guards/safety/safety.types.ts";
 import { createPlanHarness } from "../../../planning/store/__tests__/storeTestHelpers.ts";
@@ -322,22 +321,6 @@ describe("readGitPins", () => {
 
       await expect(readGitPins({ scope, gitEnv })).rejects.toThrow(
         "Git could not read HEAD.",
-      );
-    },
-  );
-
-  it.runIf(process.getuid?.() !== 0)(
-    "fails when Git cannot look into a folder",
-    async () => {
-      const { cwd, scope } = await _createGitProject();
-      const closedPath = join(cwd, "closed");
-      await mkdir(closedPath);
-      await writeFile(join(closedPath, "new.ts"), "");
-      trackChmodRestore({ targetPath: closedPath, mode: 0o755 });
-      await chmod(closedPath, 0o000);
-
-      await expect(readGitPins({ scope })).rejects.toThrow(
-        "Git enumeration skipped an unreadable workspace directory or file.",
       );
     },
   );

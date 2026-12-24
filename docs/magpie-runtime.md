@@ -3506,6 +3506,12 @@ ID and process ID.
   their names may hold a backslash, because M4's scan refuses one inside the
   workspace. `.` means that the workspace folder replaced a tracked file, and
   `..` the same for a folder above it.
+- **Unreadable paths:** If Git cannot read part of the repository, uncommitted
+  work there would go unreported. `readGitPins()` therefore refuses, even when the
+  path lies outside the workspace, where M4's scan never looks. The error quotes
+  Git's message with the path. The way out is to make it readable, or to ignore
+  it if Git does not track it. Unreadable paths that M4 leaves out of a
+  workspace, such as `node_modules`, do not count.
 - **Working files:** `captureTreeState()` uses M4's scan and leaves out the same
   protected paths. Given an earlier state, it looks up every path of it again, so
   a file that Git ignores by now is still compared and a deleted one is listed as
