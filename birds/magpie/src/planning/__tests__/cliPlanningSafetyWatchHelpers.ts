@@ -214,6 +214,20 @@ type WatchHandlesState = {
   closeAll: () => void;
 };
 
+/** Creates the measurement callback used by fixture directory watchers. */
+export function createMeasuredWatchCallback(
+  target: string,
+  events: WatchEventRecord[],
+): (eventType: string, filename: string | Buffer | null) => void {
+  return (eventType, filename) => {
+    events.push({
+      target,
+      eventType,
+      filename: typeof filename === "string" ? filename : undefined,
+    });
+  };
+}
+
 /** Attaches non-persistent `fs.watch` handles across every directory target. */
 function _createDirectoryWatchHandles(
   targets: readonly string[],
@@ -223,8 +237,8 @@ function _createDirectoryWatchHandles(
   let probeEventCount = 0;
   let isMeasuring = false;
   const watchers = targets.map((targetPath) => {
+    const record = createMeasuredWatchCallback(targetPath, measuredEvents);
     return watch(targetPath, { persistent: false }, (eventType, filename) => {
-      const name = typeof filename === "string" ? filename : undefined;
       if (!isMeasuring) {
         probeEventCount += 1;
         wakeListeners.forEach((wake) => {
@@ -232,7 +246,7 @@ function _createDirectoryWatchHandles(
         });
         return;
       }
-      measuredEvents.push({ target: targetPath, eventType, filename: name });
+      record(eventType, filename);
     });
   });
   return {

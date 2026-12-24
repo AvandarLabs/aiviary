@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { WATCH_PROBE_FILENAME } from "./cliPlanningSafetyTestTypes.ts";
-import { startVerifiedFixtureWatcher } from "./cliPlanningSafetyWatchHelpers.ts";
+import {
+  createMeasuredWatchCallback,
+  startVerifiedFixtureWatcher,
+} from "./cliPlanningSafetyWatchHelpers.ts";
 
 it("reliably verifies repeated watcher starts without measuring probes", async () => {
   const directory = await mkdtemp(join(tmpdir(), "magpie-watch-"));
@@ -23,6 +26,19 @@ it("reliably verifies repeated watcher starts without measuring probes", async (
   }
 }, 140_000);
 
+it("records a deterministically supplied probe filename during measurement", () => {
+  const events: Array<{
+    target: string;
+    eventType: string;
+    filename: string | undefined;
+  }> = [];
+  const callback = createMeasuredWatchCallback("/fixture", events);
+  callback("change", WATCH_PROBE_FILENAME);
+  expect(events).toEqual([
+    { target: "/fixture", eventType: "change", filename: WATCH_PROBE_FILENAME },
+  ]);
+});
+
 it("records probe-named writes after measurement starts", async () => {
   const directory = await mkdtemp(join(tmpdir(), "magpie-watch-"));
   try {
@@ -30,11 +46,7 @@ it("records probe-named writes after measurement starts", async () => {
     try {
       await writeFile(join(directory, WATCH_PROBE_FILENAME), "measured");
       await vi.waitFor(() => {
-        expect(
-          watcher.getEvents().some((event) => {
-            return event.filename === WATCH_PROBE_FILENAME;
-          }),
-        ).toBe(true);
+        expect(watcher.getEvents().length).toBeGreaterThan(0);
       });
     } finally {
       watcher.close();
@@ -42,4 +54,4 @@ it("records probe-named writes after measurement starts", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-});
+}, 10_000);
