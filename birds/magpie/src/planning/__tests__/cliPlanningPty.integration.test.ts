@@ -2,12 +2,18 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  createScriptedChatHandler,
+  createTextReplyStep,
+  createToolCallStep,
+  makeReadToolCallFromOptions,
   closeTrackedFixtures,
   createTrackedFixture,
   listGuardRunDirectories,
 } from "../../guards/__tests__/cliGuardsHelpers.ts";
 import {
   DEFAULT_GOAL,
+  buildFullExplorationJson,
+  buildDraftJson,
   assertCleanPtyTelemetry,
   assertLoopbackReachedNestedEngine,
   createStandardChatHandlers,
@@ -69,6 +75,49 @@ describe("magpie --magpie-plan real PTY integration", () => {
     const payload = parseSingleStdoutPayload(result.stdout);
     expect(payload.state).toBe("pending");
     await assertStillPendingNoDecision({ fixture, runId: payload.runId });
+  }, 60_000);
+
+  it("keeps long question menus within 60 columns and saves the highlighted choice", async () => {
+    const fixture = await createTrackedFixture({ tracked: ptyFixtures });
+    await seedDatesProject(fixture.project);
+    const exploration = JSON.parse(buildFullExplorationJson());
+    exploration.questions[0].prompt = "Question ".repeat(25);
+    exploration.questions[0].options[0].label = "First ".repeat(20);
+    exploration.questions[0].options[1].label = "Second ".repeat(17);
+    const result = await fixture.runCli({
+      args: ["--magpie-plan", "--depth", "full", "--goal", DEFAULT_GOAL],
+      timeoutMs: 45_000,
+      pty: {
+        cols: 60,
+        steps: [
+          { waitFor: "Dismiss (assume recommended B)", send: "\x1b[B\x1b[B\r" },
+          { waitFor: "Dismiss (assume recommended A)", send: "\r" },
+          { waitFor: "Leave pending", send: "\r" },
+        ],
+      },
+      handlers: {
+        chat: createScriptedChatHandler([
+          createToolCallStep(
+            makeReadToolCallFromOptions({
+              id: "long_question",
+              path: "src/date.ts",
+            }),
+          ),
+          createTextReplyStep(JSON.stringify(exploration)),
+          createTextReplyStep(buildDraftJson(false)),
+        ]),
+      },
+    });
+    expect(result.code, result.stderr).toBe(0);
+    assertCleanPtyTelemetry(result);
+    const clean = result.stderr.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+    const menu = clean.slice(clean.indexOf("Choose an answer for Q1"));
+    expect(menu).toContain("Choose an answer for Q1");
+    const rows = menu.split(/\r?\n/).slice(0, 5);
+    expect(rows.every((row) => Array.from(row).length <= 60)).toBe(true);
+    expect(
+      parseSingleStdoutPayload(result.stdout).review.assumptions,
+    ).toMatchObject([{ questionId: "Q1", optionId: "B", source: "dismissed" }]);
   }, 60_000);
 
   it("selects standard depth and declines on a real PTY matching equivalent piped review", async () => {

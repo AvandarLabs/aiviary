@@ -2976,6 +2976,7 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   retains ID `B` through explicit selection, dismissal, and resume), reason,
   change condition, and a separate `Dismiss` option. Each accepted choice is
   persisted before advancing; cancellation exits nonzero with saved progress.
+  Question menu labels fit the terminal width while full details remain above.
   Once all questions are resolved (including zero-question `standard` runs),
   Stage 2 (`buildDraftPrompt()`) requests the joint spec and plan in the same
   conversation with a valid JSON example derived from `declaredCheckIds`

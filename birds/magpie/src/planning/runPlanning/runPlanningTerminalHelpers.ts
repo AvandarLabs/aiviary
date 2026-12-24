@@ -287,6 +287,22 @@ function _orderQuestionOptions(question: Readonly<Question>): QuestionOption[] {
   ];
 }
 
+/** Fits a menu label conservatively within the terminal's display columns. */
+function _fitMenuLabel(label: string): string {
+  const width = Math.max((process.stderr.columns || 80) - 2, 1);
+  let used = 0;
+  let result = "";
+  for (const character of label) {
+    const characterWidth = character.codePointAt(0)! < 128 ? 1 : 2;
+    if (used + characterWidth > width) {
+      break;
+    }
+    result += character;
+    used += characterWidth;
+  }
+  return result;
+}
+
 /** Prints escaped question context and asks one choice on stderr. */
 async function _promptOneQuestion(
   options: Readonly<{
@@ -317,12 +333,16 @@ async function _promptOneQuestion(
     ...ordered.map((option) => {
       const marker =
         option.id === question.recommendedOptionId ? " (recommended)" : "";
-      return `${option.id}: ${escapeForDisplay(option.label)}${marker}`;
+      return _fitMenuLabel(
+        `${option.id}${marker}: ${escapeForDisplay(option.label)}`,
+      );
     }),
-    `Dismiss (assume recommended ${question.recommendedOptionId})`,
+    _fitMenuLabel(
+      `Dismiss (assume recommended ${question.recommendedOptionId})`,
+    ),
   ];
   const selectedIndex = await selectOptionWithAbort({
-    title: `${question.id}: ${escapeForDisplay(question.prompt)}`,
+    title: _fitMenuLabel(`Choose an answer for ${question.id}`),
     labels,
     signal: options.signal,
   });
