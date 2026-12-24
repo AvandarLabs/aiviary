@@ -1,3 +1,4 @@
+import { readSync } from "node:fs";
 import { Output, askIfMissing, selectOption } from "@avandar/aiviary-core";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
@@ -124,6 +125,32 @@ async function _racePromptWithSignal<TResult>(
   });
 }
 
+/** Discards terminal input queued before a menu is displayed. */
+function _discardQueuedTerminalInput(): void {
+  const input = process.stdin;
+  if (input.isTTY !== true) {
+    return;
+  }
+  input.setRawMode(true);
+  try {
+    while (input.read() !== null) {
+      /* Discard Node-buffered input. */
+    }
+    const buffer = Buffer.alloc(4096);
+    try {
+      while (readSync(input.fd, buffer, 0, buffer.length, null) > 0) {
+        // Discard bytes already waiting in the terminal.
+      }
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code !== "EAGAIN") {
+        throw error;
+      }
+    }
+  } finally {
+    input.setRawMode(false);
+  }
+}
+
 /** Runs `selectOption` while honoring external `AbortSignal` termination. */
 export async function selectOptionWithAbort(
   options: Readonly<{
@@ -132,6 +159,8 @@ export async function selectOptionWithAbort(
     signal: AbortSignal | undefined;
   }>,
 ): Promise<number | undefined> {
+  assertNotAborted(options.signal);
+  _discardQueuedTerminalInput();
   assertNotAborted(options.signal);
   return _racePromptWithSignal({
     promptPromise: selectOption({

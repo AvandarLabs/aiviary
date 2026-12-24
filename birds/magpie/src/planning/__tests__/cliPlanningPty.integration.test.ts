@@ -47,6 +47,30 @@ describe("magpie --magpie-plan real PTY integration", () => {
     await assertFullPtyApprovalArtifacts({ fixture, ptyResult });
   }, 60_000);
 
+  it("discards keys typed during drafting before the approval menu", async () => {
+    const fixture = await createTrackedFixture({ tracked: ptyFixtures });
+    await seedDatesProject(fixture.project);
+    const result = await fixture.runCli({
+      args: ["--magpie-plan", "--depth", "standard", "--goal", DEFAULT_GOAL],
+      timeoutMs: 45_000,
+      pty: {
+        steps: [
+          { waitFor: "Drafting spec and implementation plan", send: "j\r" },
+          { waitFor: "Leave pending", delayMs: 500, send: "\r" },
+        ],
+      },
+      handlers: createStandardChatHandlers({
+        callId: "queued_input",
+        useDatesCheck: false,
+      }),
+    });
+    assertCleanPtyTelemetry(result);
+    expect(result.code, result.stderr).toBe(0);
+    const payload = parseSingleStdoutPayload(result.stdout);
+    expect(payload.state).toBe("pending");
+    await assertStillPendingNoDecision({ fixture, runId: payload.runId });
+  }, 60_000);
+
   it("selects standard depth and declines on a real PTY matching equivalent piped review", async () => {
     const fixture = await createTrackedFixture({ tracked: ptyFixtures });
     await seedDatesProject(fixture.project);

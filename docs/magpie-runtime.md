@@ -2949,7 +2949,8 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   Interactive prompting activates only when stdin and stderr are both terminals
   and `--non-interactive` is unset. Core `askIfMissing()` asks for an omitted
   goal and `selectOption()` prompts for omitted depth (`full` first),
-  questions, and the single approval gate. Off-terminal (or with
+  questions, and the single approval gate. Queued terminal input is discarded
+  before each menu so keystrokes entered during drafting cannot decide it. Off-terminal (or with
   `--non-interactive`), omitted depth defaults to `full`, an omitted goal fails
   with a `--goal` example without waiting on stdin, and unanswered questions or
   pending drafts return cleanly without blocking. A non-interactive bare
