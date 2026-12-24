@@ -2,7 +2,7 @@ import { assertCapturedScopeIntact } from "../../guards/checkpoint/treeIdentity/
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { Baseline } from "../baseline/baseline.types.ts";
 import { loadBaseline } from "../baseline/loadBaseline.ts";
-import { toDecimalFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createDecimalIdentityFromFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import {
   assertPlanTargets,
   scanPlanTree,
@@ -13,7 +13,7 @@ import type {
   RevalidateWorkspaceOptions,
   StoredTreeBinding,
 } from "./store.types.ts";
-import { NEW_RUN_REMEDY } from "./storeConstants.ts";
+import { NEW_RUN_REMEDY } from "./store.constants.ts";
 import {
   assertScopeMatchesPlanCwd,
   declarationsToSelection,
@@ -42,7 +42,9 @@ function _assertScopeMatchesSavedTree(
       topLevel: scope.git.topLevel,
       gitDir: scope.git.gitDir,
       gitCommonDir: scope.git.gitCommonDir,
-      identities: scope.gitIdentities.map(toDecimalFileIdentity),
+      identities: scope.gitIdentities.map(
+        createDecimalIdentityFromFileIdentity,
+      ),
     };
     if (JSON.stringify(liveGit) !== JSON.stringify(tree.git)) {
       throw new Error(

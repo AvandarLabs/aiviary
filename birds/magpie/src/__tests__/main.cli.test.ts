@@ -286,7 +286,7 @@ describe("Magpie's skill discovery", () => {
 
     // Even importing `argsHelpers.ts` directly must not eagerly load `store/`.
     const argsPath = fileURLToPath(
-      new URL("../planning/args/argsHelpers.ts", import.meta.url),
+      new URL("../planning/args/argsHelpers/argsHelpers.ts", import.meta.url),
     );
     const argsProbe = spawnSync(
       process.execPath,

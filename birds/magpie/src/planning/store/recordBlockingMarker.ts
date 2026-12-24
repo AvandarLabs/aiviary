@@ -11,7 +11,7 @@ import type {
 import {
   BLOCKING_MARKER_FILENAME,
   PRIVATE_FILE_MODE,
-} from "./storeConstants.ts";
+} from "./store.constants.ts";
 import {
   assertPlanDirectoryChain,
   syncPrivateDirectory,

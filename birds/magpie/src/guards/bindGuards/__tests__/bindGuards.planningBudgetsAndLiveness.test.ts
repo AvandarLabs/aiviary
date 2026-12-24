@@ -42,7 +42,7 @@ describe("bindGuards planning liveness and budgets", () => {
         },
       },
     });
-    await startPromptTurn(cancelBundle.harness, 0);
+    await startPromptTurn({ harness: cancelBundle.harness, turnIndex: 0 });
     const pendingCancel = cancelBundle.harness.ext.emit(
       "tool_call",
       makeReadToolCallFromPath("wait-cancel", "src/date.ts"),
@@ -65,7 +65,7 @@ describe("bindGuards planning liveness and budgets", () => {
         },
       },
     });
-    await startPromptTurn(deadlineBundle.harness, 0);
+    await startPromptTurn({ harness: deadlineBundle.harness, turnIndex: 0 });
     const pendingDeadline = deadlineBundle.harness.ext.emit(
       "tool_call",
       makeReadToolCallFromPath("wait-deadline", "src/date.ts"),
@@ -91,7 +91,7 @@ describe("bindGuards planning liveness and budgets", () => {
         },
       },
     });
-    await startPromptTurn(liveBundle.harness, 0);
+    await startPromptTurn({ harness: liveBundle.harness, turnIndex: 0 });
     const pendingLive = liveBundle.harness.ext.emit(
       "tool_call",
       makeReadToolCallFromPath("wait-fail", "src/date.ts"),
@@ -118,7 +118,7 @@ describe("bindGuards planning liveness and budgets", () => {
         },
       },
     });
-    await startPromptTurn(settlingBundle.harness, 0);
+    await startPromptTurn({ harness: settlingBundle.harness, turnIndex: 0 });
     const pendingWhileSettling = settlingBundle.harness.ext.emit(
       "tool_call",
       makeReadToolCallFromPath("wait-settling", "src/date.ts"),
@@ -138,7 +138,7 @@ describe("bindGuards planning liveness and budgets", () => {
       fixture,
       emitSessionStart: false,
     });
-    await startPromptTurn(lateReadyBundle.harness, 0);
+    await startPromptTurn({ harness: lateReadyBundle.harness, turnIndex: 0 });
     await lateReadyBundle.harness.ext.emit(
       "session_start",
       { type: "session_start", reason: "startup" },
@@ -167,7 +167,7 @@ describe("bindGuards planning liveness and budgets", () => {
       },
     });
     driftCtxRef.ctx = cwdDriftBundle.harness.ctxHandle.ctx;
-    await startPromptTurn(cwdDriftBundle.harness, 0);
+    await startPromptTurn({ harness: cwdDriftBundle.harness, turnIndex: 0 });
     expect(
       await cwdDriftBundle.harness.ext.emit(
         "tool_call",
@@ -192,11 +192,11 @@ describe("bindGuards planning liveness and budgets", () => {
       { type: "agent_start" },
       unchangedBundle.harness.ctxHandle.ctx,
     );
-    await runSerially(
-      Array.from({ length: 10 }, (_unused, index) => {
+    await runSerially({
+      items: Array.from({ length: 10 }, (_unused, index) => {
         return index;
       }),
-      async (turn) => {
+      step: async (turn) => {
         await emitTurnWithTools({
           ext: unchangedBundle.harness.ext,
           ctx: unchangedBundle.harness.ctxHandle.ctx,
@@ -211,7 +211,7 @@ describe("bindGuards planning liveness and budgets", () => {
           ],
         });
       },
-    );
+    });
     await unchangedBundle.harness.ext.emit(
       "agent_end",
       { type: "agent_end", messages: [] },
@@ -222,11 +222,14 @@ describe("bindGuards planning liveness and budgets", () => {
       { type: "agent_start" },
       unchangedBundle.harness.ctxHandle.ctx,
     );
-    await runSerially(
-      Array.from({ length: MAX_UNCHANGED_TURNS - 10 }, (_unused, offset) => {
-        return offset + 10;
-      }),
-      async (turn) => {
+    await runSerially({
+      items: Array.from(
+        { length: MAX_UNCHANGED_TURNS - 10 },
+        (_unused, offset) => {
+          return offset + 10;
+        },
+      ),
+      step: async (turn) => {
         await emitTurnWithTools({
           ext: unchangedBundle.harness.ext,
           ctx: unchangedBundle.harness.ctxHandle.ctx,
@@ -241,7 +244,7 @@ describe("bindGuards planning liveness and budgets", () => {
           ],
         });
       },
-    );
+    });
     expect(unchangedBundle.harness.ctxHandle.abort).toHaveBeenCalledTimes(1);
     await unchangedBundle.harness.ext.emit(
       "agent_settled",
@@ -261,11 +264,11 @@ describe("bindGuards planning liveness and budgets", () => {
       { type: "before_agent_start" },
       turnsBundle.harness.ctxHandle.ctx,
     );
-    await runSerially(
-      Array.from({ length: MAX_RUN_TURNS }, (_unused, index) => {
+    await runSerially({
+      items: Array.from({ length: MAX_RUN_TURNS }, (_unused, index) => {
         return index;
       }),
-      async (turn) => {
+      step: async (turn) => {
         await emitTurnWithTools({
           ext: turnsBundle.harness.ext,
           ctx: turnsBundle.harness.ctxHandle.ctx,
@@ -273,7 +276,7 @@ describe("bindGuards planning liveness and budgets", () => {
           toolResultCount: 0,
         });
       },
-    );
+    });
     await turnsBundle.harness.ext.emit(
       "turn_start",
       { type: "turn_start", turnIndex: MAX_RUN_TURNS, timestamp: 0 },

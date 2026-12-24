@@ -56,16 +56,16 @@ function _continueActiveRun(
     ctx: ExtensionContext;
   }>,
 ): void {
-  const { controller, activeRun, ctx } = options;
-  activeRun.setContext(ctx);
+  const { controller, activeRun, ctx: context } = options;
+  activeRun.setContext(context);
   if (
     controller.toolContext.planning !== undefined &&
     !controller.toolContext.planning.isReady()
   ) {
-    abortContextSafely(ctx);
+    abortContextSafely(context);
     return;
   }
-  if (activeRun.getStopReason() === undefined && !isContextAborted(ctx)) {
+  if (activeRun.getStopReason() === undefined && !isContextAborted(context)) {
     const exhausted = findExhaustedBudget({
       run: activeRun,
       checkTurnLimit: true,
@@ -80,18 +80,18 @@ function _continueActiveRun(
 export function onRunStartHook(
   options: Readonly<{ controller: GuardController; ctx: ExtensionContext }>,
 ): void {
-  const { controller, ctx } = options;
+  const { controller, ctx: context } = options;
   if (!isSessionActiveAndUnblocked(controller)) {
     return;
   }
-  rememberControllerSessionManager({ controller, ctx });
+  rememberControllerSessionManager({ controller, ctx: context });
   const existing = controller.activeRun;
   if (
     existing !== undefined &&
     !existing.isSettled() &&
     !existing.isSettling()
   ) {
-    _continueActiveRun({ controller, activeRun: existing, ctx });
+    _continueActiveRun({ controller, activeRun: existing, ctx: context });
     return;
   }
   if (existing?.isSettling()) {
@@ -101,7 +101,7 @@ export function onRunStartHook(
     abortUnfinishedRun(settlingRun);
   });
   const run = createRun({
-    ctx,
+    ctx: context,
     now: controller.options.now,
     wallClock: controller.wallClock,
     pi: controller.options.pi,
@@ -113,7 +113,7 @@ export function onRunStartHook(
     if (planning.isReady()) {
       planning.registerRunPrompt(run);
     } else {
-      abortContextSafely(ctx);
+      abortContextSafely(context);
     }
   }
   _armWallDeadlineForRun({ controller, run });
@@ -123,7 +123,7 @@ export function onRunStartHook(
 export function onTurnStartHook(
   options: Readonly<{ controller: GuardController; ctx: ExtensionContext }>,
 ): void {
-  const { controller, ctx } = options;
+  const { controller, ctx: context } = options;
   const run = controller.activeRun;
   if (
     !isSessionActiveAndUnblocked(controller) ||
@@ -133,12 +133,12 @@ export function onTurnStartHook(
   ) {
     return;
   }
-  rememberControllerSessionManager({ controller, ctx });
-  run.setContext(ctx);
+  rememberControllerSessionManager({ controller, ctx: context });
+  run.setContext(context);
   run.repetition.startMessage();
   run.resetAssistantMessageMatch();
   invalidateCompletionForTurnStart(run.evidence.completion);
-  if (run.getStopReason() !== undefined || isContextAborted(ctx)) {
+  if (run.getStopReason() !== undefined || isContextAborted(context)) {
     return;
   }
   const exhausted = findExhaustedBudget({ run, checkTurnLimit: true });

@@ -29,7 +29,7 @@ import type {
   PlanTreeGitBinding,
   TreeBinding,
 } from "../workspace/workspace.types.ts";
-import type { DECISION_FILENAME, DRAFT_FILENAME } from "./storeConstants.ts";
+import type { DECISION_FILENAME, DRAFT_FILENAME } from "./store.constants.ts";
 import type {
   DECISION_KIND_SCHEMA,
   DECISION_SOURCE_SCHEMA,

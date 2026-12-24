@@ -24,15 +24,15 @@ const _PLANNING_STATUS_SCHEMA = z
       }),
     promptOrdinal: z.number().int().nonnegative().safe(),
   })
-  .superRefine((payload, ctx) => {
+  .superRefine((payload, validationContext) => {
     if (payload.phase === "ready" && payload.promptOrdinal !== 0) {
-      ctx.addIssue({
+      validationContext.addIssue({
         code: "custom",
         message: "Ready status must carry promptOrdinal 0.",
       });
     }
     if (payload.phase === "settled" && payload.promptOrdinal < 1) {
-      ctx.addIssue({
+      validationContext.addIssue({
         code: "custom",
         message: "Settled status must carry promptOrdinal >= 1.",
       });

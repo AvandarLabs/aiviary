@@ -1,13 +1,13 @@
 import { parseArgs } from "node:util";
-import { MAGPIE_PLAN_FLAG } from "../invocationHelpers.ts";
-import { PLAN_RUN_ID_PATTERN } from "../records/recordsPathHelpers.ts";
+import { MAGPIE_PLAN_FLAG } from "../../invocationHelpers.ts";
+import { PLAN_RUN_ID_PATTERN } from "../../records/recordsPathHelpers.ts";
 import type {
   CollectedTokens,
   PlanningErrorResult,
   PlanningNewRequest,
   PlanningRequest,
   PlanningResumeRequest,
-} from "./args.types.ts";
+} from "../args.types.ts";
 import {
   NEW_ONLY_OPTION_NAMES,
   RESUME_ACTION_NAMES,
@@ -16,14 +16,14 @@ import {
   validateNewChecksAndBaseline,
   validateNewGoalAndDepth,
   validateStandaloneAndPositionals,
-} from "./argsValidationHelpers.ts";
+} from "../argsValidationHelpers.ts";
 
 export type {
   PlanningNewRequest,
   PlanningRequest,
   PlanningResumeAction,
   PlanningResumeRequest,
-} from "./args.types.ts";
+} from "../args.types.ts";
 
 const _PARSE_OPTIONS = {
   help: { type: "boolean", short: "h" },
@@ -115,9 +115,9 @@ function _collectParsedTokens(
       return;
     }
     if (collected.seenOptions.has(token.name)) {
-      duplicateError = createErrorResult(
-        `Duplicate option --${token.name} is not allowed.`,
-      );
+      duplicateError = createErrorResult({
+        message: `Duplicate option --${token.name} is not allowed.`,
+      });
       return;
     }
     collected.seenOptions.add(token.name);
@@ -143,7 +143,7 @@ function _tokenizePlanningArgs(
     return _collectParsedTokens(parsed.tokens);
   } catch (error: unknown) {
     const rawMessage = error instanceof Error ? error.message : String(error);
-    return createErrorResult(rawMessage);
+    return createErrorResult({ message: rawMessage });
   }
 }
 
@@ -155,15 +155,17 @@ function _createResumeRequest(
     return collected.seenOptions.has(name);
   });
   if (conflictingNewOption !== undefined || collected.sawTerminator) {
-    return createErrorResult(
-      "--resume cannot be combined with new-run goal, depth, check, or baseline options.",
-    );
+    return createErrorResult({
+      message:
+        "--resume cannot be combined with new-run goal, depth, check, or baseline options.",
+    });
   }
   const runId = collected.stringValues.get("resume") ?? "";
   if (!PLAN_RUN_ID_PATTERN.test(runId)) {
-    return createErrorResult(
-      "Invalid --resume run ID: expected 32 lowercase hexadecimal characters.",
-    );
+    return createErrorResult({
+      message:
+        "Invalid --resume run ID: expected 32 lowercase hexadecimal characters.",
+    });
   }
   const action = getResumeAction(collected);
   if ("kind" in action && action.kind === "error") {
@@ -182,16 +184,18 @@ function _createNewRequest(
   collected: Readonly<CollectedTokens>,
 ): PlanningNewRequest | PlanningErrorResult {
   if (collected.seenOptions.has("approve")) {
-    return createErrorResult(
-      "Approval is not allowed during planning creation.",
-      "Review the pending draft first, then pass --resume <id> --approve <64-hex>.",
-    );
+    return createErrorResult({
+      message: "Approval is not allowed during planning creation.",
+      fix: "Review the pending draft first, then pass --resume <id> --approve <64-hex>.",
+    });
   }
   const orphanResumeOption = RESUME_ACTION_NAMES.find((name) => {
     return collected.seenOptions.has(name);
   });
   if (orphanResumeOption !== undefined) {
-    return createErrorResult(`--${orphanResumeOption} requires --resume <id>.`);
+    return createErrorResult({
+      message: `--${orphanResumeOption} requires --resume <id>.`,
+    });
   }
   const goalAndDepth = validateNewGoalAndDepth(collected);
   if ("kind" in goalAndDepth) {
@@ -222,7 +226,9 @@ function _createNewRequest(
 export function parsePlanningArgs(argv: readonly string[]): PlanningRequest {
   const first = argv[0];
   if (first !== undefined && first.startsWith(`${MAGPIE_PLAN_FLAG}=`)) {
-    return createErrorResult("--magpie-plan does not accept an inline value.");
+    return createErrorResult({
+      message: "--magpie-plan does not accept an inline value.",
+    });
   }
   const collected = _tokenizePlanningArgs(argv);
   if ("kind" in collected) {

@@ -9,14 +9,20 @@ import type {
   AssistantMessageEndOptions,
   FakeChildHarness,
   PlanStatusEventOptions,
-} from "./conversationFakeChildHelpers.ts";
+} from "./createFakeChild.ts";
 
+/** Executable path expected by the conversation spawn fixture. */
 export const CONVERSATION_ENTRY_PATH = "/fake/aiviary/birds/magpie/src/main.ts";
+/** Run ID sent in fixture planning status events. */
 export const CONVERSATION_RUN_ID = "0123456789abcdef0123456789abcdef";
+/** Correlation token expected in fixture status events. */
 export const CONVERSATION_CORRELATION = "fedcba9876543210fedcba9876543210";
+/** Canonical workspace path used in conversation fixtures. */
 export const CONVERSATION_CANONICAL_CWD = "/fake/workspace/project";
+/** Isolated Magpie home used in conversation fixtures. */
 export const CONVERSATION_BIRD_HOME = "/fake/homes/magpie";
 
+/** Overrides for opening a conversation with a fake child. */
 export type OpenWithHarnessOptions = {
   harness: FakeChildHarness;
   signal?: AbortSignal;

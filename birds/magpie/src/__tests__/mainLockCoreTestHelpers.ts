@@ -3,6 +3,7 @@ import { expect, vi } from "vitest";
 import { MAGPIE_MODEL } from "../model/MagpieModelHelpers/MagpieModelHelpers.ts";
 import { MAGPIE_RUNTIME_OWNER_SYMBOL } from "../runtime/bindSession/bindSession.ts";
 
+/** Creates the prescribed local model fixture for model-lock tests. */
 export function createPrescribedModel(
   overrides: Readonly<Record<string, unknown>> = {},
 ): Record<string, unknown> {
@@ -19,7 +20,8 @@ export function createPrescribedModel(
   };
 }
 
-export type MockHandler = (event: unknown, ctx: unknown) => unknown;
+/** Callback accepted by the fake extension event registry. */
+export type MockHandler = (event: unknown, context: unknown) => unknown;
 
 async function _dispatchMockEvent(options: {
   event: string;
@@ -47,6 +49,7 @@ async function _dispatchMockEvent(options: {
   return lastResult;
 }
 
+/** Creates an event registry to dispatch hooks in registration order. */
 export function createMockEventRegistry(): {
   handlers: Map<string, MockHandler>;
   getHandlerCount: (event: string) => number;
@@ -60,12 +63,12 @@ export function createMockEventRegistry(): {
       handlers.delete(event);
       return;
     }
-    handlers.set(event, (payload, ctx) => {
+    handlers.set(event, (payload, context) => {
       return _dispatchMockEvent({
         event,
         registered: list.slice(),
         payload,
-        ctx,
+        ctx: context,
       });
     });
   };
@@ -89,6 +92,7 @@ export function createMockEventRegistry(): {
   return { handlers, getHandlerCount, on };
 }
 
+/** Creates a model-lock extension fixture with a supplied model setter. */
 export function createMockPi(setModel: (model: unknown) => Promise<boolean>): {
   pi: ExtensionAPI;
   handlers: Map<string, MockHandler>;
@@ -106,16 +110,18 @@ export function createMockPi(setModel: (model: unknown) => Promise<boolean>): {
   return { pi, handlers };
 }
 
+/** Clears the shared runtime owner between model-lock tests. */
 export function resetGlobalOwner(): void {
   Reflect.deleteProperty(globalThis, MAGPIE_RUNTIME_OWNER_SYMBOL);
 }
 
+/** Records outbound fetch paths during model-lock assertions. */
 export function installWireRequestRecorder(): Array<{ url: string }> {
   const wireRequests: Array<{ url: string }> = [];
-  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+  globalThis.fetch = async (input: Parameters<typeof fetch>[0]) => {
     wireRequests.push({ url: new URL(String(input)).pathname });
     return new Response("{}", { status: 200 });
-  }) as typeof fetch;
+  };
   return wireRequests;
 }
 

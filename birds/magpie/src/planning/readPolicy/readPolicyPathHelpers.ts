@@ -36,8 +36,14 @@ import type { CheckPlanningLivenessOptions } from "./readPolicy.types.ts";
 export function checkPlanningLiveness(
   options: Readonly<CheckPlanningLivenessOptions>,
 ): ToolCallEventResult | undefined {
-  const { toolContext, run, ctx, planning, expectedWorkspace } = options;
-  const afterWait = revalidateAfterWait({ toolContext, run, ctx });
+  const {
+    toolContext,
+    run,
+    ctx: context,
+    planning,
+    expectedWorkspace,
+  } = options;
+  const afterWait = revalidateAfterWait({ toolContext, run, ctx: context });
   if (afterWait !== undefined) {
     return afterWait;
   }
@@ -50,7 +56,7 @@ export function checkPlanningLiveness(
   if (run.getEvidenceSignal().aborted) {
     return { block: true, reason: "Blocked: run was cancelled." };
   }
-  if (readContextMode(ctx) !== "rpc") {
+  if (readContextMode(context) !== "rpc") {
     return {
       block: true,
       reason: "Blocked: planning mode requires RPC execution.",
@@ -77,13 +83,13 @@ export async function assertPlanningScopeLive(
     planning: PlanningGuardRuntime;
   }>,
 ): Promise<void> {
-  const { workspace, ctx, planning } = options;
-  const rawCwd = readContextCwd(ctx);
+  const { workspace, ctx: context, planning } = options;
+  const rawCwd = readContextCwd(context);
   if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
     throw new Error("Working directory is unavailable for planning read.");
   }
   const canonicalCwd = await planning.resolveRealCwdFn(rawCwd);
-  if (canonicalCwd !== workspace.cwd || readContextCwd(ctx) !== rawCwd) {
+  if (canonicalCwd !== workspace.cwd || readContextCwd(context) !== rawCwd) {
     throw new Error("Working directory drifted from pinned planning root.");
   }
   const sourceMode = workspace.git.status === "repo" ? "git" : "plain";
@@ -283,8 +289,14 @@ type VerifyPostWaitFileIdentityOptions = {
 export async function verifyPostWaitFileIdentity(
   options: Readonly<VerifyPostWaitFileIdentityOptions>,
 ): Promise<string | undefined> {
-  const { workspace, ctx, planning, expectedPath, expectedIdentity } = options;
-  const rawCwd = readContextCwd(ctx);
+  const {
+    workspace,
+    ctx: context,
+    planning,
+    expectedPath,
+    expectedIdentity,
+  } = options;
+  const rawCwd = readContextCwd(context);
   if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
     return "Blocked planning read: working directory became unavailable.";
   }
@@ -297,7 +309,7 @@ export async function verifyPostWaitFileIdentity(
   const liveStats = await lstat(expectedPath, { bigint: true });
   const liveCanonical = await realpath(expectedPath);
   const unchanged =
-    readContextCwd(ctx) === rawCwd &&
+    readContextCwd(context) === rawCwd &&
     !liveStats.isSymbolicLink() &&
     liveStats.isFile() &&
     liveStats.nlink === 1n &&

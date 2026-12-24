@@ -5,12 +5,16 @@ import { vi } from "vitest";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import { runPlanning } from "../runPlanning/runPlanning.ts";
 
+/** CLI workspaces tracked for cleanup between planning tests. */
 export const cliPlanningFixtures: CliFixture[] = [];
 
+/** Check declaration for the PTY fixture workspace. */
 export const DATES_CHECK_JSON = '[{"id":"dates","command":"pnpm test dates"}]';
+/** Check declaration for a fixture whose command succeeds. */
 export const PASSING_CHECK_JSON =
   '[{"id":"dates","command":"test -s src/date.ts"}]';
 
+/** Overrides for a full-depth exploration fixture record. */
 export type FullExplorationJsonOptions = {
   path?: string;
   optionBLabel?: string;
@@ -19,6 +23,7 @@ export type FullExplorationJsonOptions = {
   changeCondition?: string;
 };
 
+/** CLI result emitted when a full-depth run needs answers. */
 export type ExploreCliPayload = {
   version: number;
   runId: string;
@@ -34,6 +39,7 @@ export type ExploreCliPayload = {
   };
 };
 
+/** Review fields asserted after draft publication. */
 export type DraftReviewSummary = {
   goal: string;
   assumptions: Array<{
@@ -51,6 +57,7 @@ export type DraftReviewSummary = {
   }>;
 };
 
+/** CLI result emitted for a pending planning draft. */
 export type DraftCliPayload = {
   version: number;
   runId: string;
@@ -61,6 +68,7 @@ export type DraftCliPayload = {
   review: DraftReviewSummary;
 };
 
+/** Receipt fields asserted for an approved draft. */
 export type ApprovedReceiptPayload = {
   decision: string;
   draftSha256: string;
@@ -68,12 +76,14 @@ export type ApprovedReceiptPayload = {
   runId: string;
 };
 
+/** CLI result emitted after approving a planning draft. */
 export type ApprovedCliPayload = {
   state: string;
   draftSha256: string;
   receipt: ApprovedReceiptPayload;
 };
 
+/** Draft result fields asserted for the standard depth. */
 export type StandardDraftCliPayload = {
   runId: string;
   state: string;
@@ -229,22 +239,22 @@ export async function captureDirectRunPlanning(
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
-  const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(((
-    chunk: string | Uint8Array,
-  ): boolean => {
-    stdoutChunks.push(
-      typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"),
-    );
-    return true;
-  }) as typeof process.stdout.write);
-  const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((
-    chunk: string | Uint8Array,
-  ): boolean => {
-    stderrChunks.push(
-      typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"),
-    );
-    return true;
-  }) as typeof process.stderr.write);
+  const stdoutSpy = vi
+    .spyOn(process.stdout, "write")
+    .mockImplementation((chunk: string | Uint8Array): boolean => {
+      stdoutChunks.push(
+        typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"),
+      );
+      return true;
+    });
+  const stderrSpy = vi
+    .spyOn(process.stderr, "write")
+    .mockImplementation((chunk: string | Uint8Array): boolean => {
+      stderrChunks.push(
+        typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"),
+      );
+      return true;
+    });
   try {
     const code = await runPlanning(options);
     return {

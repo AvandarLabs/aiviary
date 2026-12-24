@@ -9,16 +9,16 @@ import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { Resolution } from "../applyAnswers/applyAnswers.ts";
 import type { Baseline } from "../baseline/baseline.types.ts";
 import type { Question } from "../records/records.types.ts";
-import { assertQuestionsMatchDepth } from "../sharedHelpers/depthQuestionHelpers.ts";
-import { toFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
-import { buildEligiblePathListing } from "../workspace/workspaceHelpers.ts";
+import { assertQuestionsMatchDepth } from "../sharedHelpers/assertQuestionsMatchDepth.ts";
+import { createFileIdentityFromDecimalIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createEligibleListingFromPaths } from "../workspace/workspaceHelpers.ts";
 import type {
   PlanDeclarations,
   PlanProgressRecord,
   SavedPlan,
   StoredTreeBinding,
 } from "./store.types.ts";
-import { NEW_RUN_REMEDY } from "./storeConstants.ts";
+import { NEW_RUN_REMEDY } from "./store.constants.ts";
 import { arePinnedFileRefsEqual } from "./storePrimitivesHelpers.ts";
 import type { TREE_BINDING_SCHEMA } from "./storeSchemaHelpers.ts";
 
@@ -85,7 +85,9 @@ function _assertValidTreeBinding(
   if (!allPresentRetained) {
     throw new Error("Tree presentPaths must be a subset of initialPaths.");
   }
-  const expectedListing = buildEligiblePathListing(tree.presentPaths);
+  const expectedListing = createEligibleListingFromPaths({
+    paths: tree.presentPaths,
+  });
   if (JSON.stringify(tree.pathListing) !== JSON.stringify(expectedListing)) {
     throw new Error("Tree pathListing does not match presentPaths.");
   }
@@ -213,7 +215,7 @@ export function assertScopeMatchesPlanCwd(
     scope.cwd !== tree.cwd ||
     !areIdentitiesEqual({
       left: scope.cwdIdentity,
-      right: toFileIdentity(tree.cwdIdentity),
+      right: createFileIdentityFromDecimalIdentity(tree.cwdIdentity),
     })
   ) {
     throw new Error(
@@ -243,9 +245,18 @@ export function assertMatchesExpectedPlan(
     current.directories.runDirectoryIdentity.ino ===
       expected.directories.runDirectoryIdentity.ino;
   const filesMatch =
-    arePinnedFileRefsEqual(current.files.progress, expected.files.progress) &&
-    arePinnedFileRefsEqual(current.files.draft, expected.files.draft) &&
-    arePinnedFileRefsEqual(current.files.decision, expected.files.decision);
+    arePinnedFileRefsEqual({
+      left: current.files.progress,
+      right: expected.files.progress,
+    }) &&
+    arePinnedFileRefsEqual({
+      left: current.files.draft,
+      right: expected.files.draft,
+    }) &&
+    arePinnedFileRefsEqual({
+      left: current.files.decision,
+      right: expected.files.decision,
+    });
   if (
     current.runId !== expected.runId ||
     current.state !== expected.state ||

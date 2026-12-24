@@ -1,4 +1,4 @@
-import { assertQuestionsMatchDepth } from "../sharedHelpers/depthQuestionHelpers.ts";
+import { assertQuestionsMatchDepth } from "../sharedHelpers/assertQuestionsMatchDepth.ts";
 import { parseStrictJsonObject } from "../sharedHelpers/jsonObjectHelpers.ts";
 import type {
   CoverageRow,
@@ -6,7 +6,7 @@ import type {
   Exploration,
   PlanningDepth,
 } from "./records.types.ts";
-import { formatZodIssue } from "./recordsDiagnosticHelpers.ts";
+import { formatZodIssue } from "./formatZodIssue.ts";
 import {
   CHECK_ID_PATTERN,
   MAX_PLANNING_RESPONSE_BYTES,

@@ -20,16 +20,19 @@ import {
   DEFAULT_GOAL,
   EXPECTED_TOOLS_SHA256,
   EXPECTED_TOOL_NAMES,
-  type ComputeStageWireMetricsOptions,
-  type FindNonHarnessEventsOptions,
-  type FixtureTreeSnapshot,
-  type SeededM5Baseline,
-  type StageWireMetrics,
-  type WatchEventRecord,
-  type WireSchemaShape,
-} from "./cliPlanningSafetyTestTypes.ts";
-import { sha256 } from "./cliPlanningSafetyWatchHelpers.ts";
+} from "./cliPlanningSafetyFixtures.ts";
+import type {
+  ComputeStageWireMetricsOptions,
+  FindNonHarnessEventsOptions,
+  FixtureTreeSnapshot,
+  SeededM5Baseline,
+  StageWireMetrics,
+  WatchEventRecord,
+  WireSchemaShape,
+} from "./cliPlanningSafety.types.ts";
+import { sha256 } from "./cliPlanningSafetyWatchHelpers/cliPlanningSafetyWatchHelpers.ts";
 
+/** Reads the system prompt and tool definitions from a model request. */
 export function extractWireShape(body: unknown): {
   systemMessages: Array<Record<string, unknown>>;
   firstUserText: string;

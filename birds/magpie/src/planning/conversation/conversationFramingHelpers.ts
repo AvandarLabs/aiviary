@@ -1,11 +1,11 @@
 import { isPlainRecord } from "../sharedHelpers/jsonObjectHelpers.ts";
 import type { ConversationState } from "./conversation.types.ts";
-import { MAX_RPC_FRAME_BYTES } from "./conversationConstants.ts";
+import { MAX_RPC_FRAME_BYTES } from "./conversation.constants.ts";
 import {
   failConversation,
   failStartupWithStderr,
 } from "./conversationProcessHelpers.ts";
-import { dispatchRpcEvent } from "./conversationProtocolHelpers.ts";
+import { dispatchRpcEvent } from "./dispatchRpcEvent.ts";
 
 const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
   fatal: true,
@@ -22,10 +22,10 @@ function _processFrameBuffer(
       ? rawFrame.subarray(0, rawFrame.byteLength - 1)
       : rawFrame;
   if (trimmedFrame.byteLength > MAX_RPC_FRAME_BYTES) {
-    failConversation(
+    failConversation({
       state,
-      new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
-    );
+      error: new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
+    });
     return false;
   }
   if (trimmedFrame.byteLength === 0) {
@@ -35,23 +35,23 @@ function _processFrameBuffer(
   try {
     parsed = JSON.parse(_STRICT_UTF8_DECODER.decode(trimmedFrame));
   } catch (error: unknown) {
-    failConversation(
+    failConversation({
       state,
-      new Error(
+      error: new Error(
         "Planning RPC stream emitted invalid UTF-8 or malformed JSON.",
         { cause: error },
       ),
-    );
+    });
     return false;
   }
   if (!isPlainRecord(parsed)) {
-    failConversation(
+    failConversation({
       state,
-      new Error("Planning RPC stream emitted a non-object JSONL frame."),
-    );
+      error: new Error("Planning RPC stream emitted a non-object JSONL frame."),
+    });
     return false;
   }
-  dispatchRpcEvent(state, parsed);
+  dispatchRpcEvent({ state, event: parsed });
   return state.phase !== "closed";
 }
 
@@ -65,10 +65,10 @@ function _takeBoundedFrameOrFail(
   if (nextBytes > MAX_RPC_FRAME_BYTES + 1) {
     state.frameBuffer.chunks = [];
     state.frameBuffer.pendingBytes = 0;
-    failConversation(
+    failConversation({
       state,
-      new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
-    );
+      error: new Error("Planning RPC JSONL frame exceeded 4 MiB byte limit."),
+    });
     return undefined;
   }
   if (!isCompleteLine) {
@@ -87,9 +87,9 @@ function _takeBoundedFrameOrFail(
 
 /** Consumes one incoming stdout `Buffer` chunk with pre-parse 4 MiB cap. */
 export function consumeStdoutChunk(
-  state: ConversationState,
-  chunk: Buffer,
+  options: Readonly<{ state: ConversationState; chunk: Buffer }>,
 ): void {
+  const { state, chunk } = options;
   let offset = 0;
   while (state.phase !== "closed" && offset < chunk.byteLength) {
     const newlineIndex = chunk.indexOf(0x0a, offset);
@@ -135,12 +135,12 @@ export function onStdoutEnd(state: ConversationState): void {
       });
       return;
     }
-    failConversation(
+    failConversation({
       state,
-      new Error(
+      error: new Error(
         "Planning RPC child closed stdout unexpectedly before settlement.",
       ),
-      { sendAbort: false },
-    );
+      sendAbort: false,
+    });
   }
 }

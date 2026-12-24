@@ -13,8 +13,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { expect, vi } from "vitest";
 import {
-  buildPlanningChildArgvSuffix,
-  buildPlanningRpcFlagValue,
+  buildPlanningChildArgvSuffixFromIdentity,
+  buildPlanningRpcFlagFromIdentity,
 } from "../planning/readPolicy/readPolicyArgvHelpers.ts";
 import {
   MAGPIE_PLAN_STATUS_KEY,
@@ -34,17 +34,22 @@ import {
   type MockHandler,
 } from "./mainLockCoreTestHelpers.ts";
 
+/** Run ID used in planning model-lock fixtures. */
 export const PLAN_LOCK_RUN_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+/** Correlation token paired with the fixture run ID. */
 export const PLAN_LOCK_NONCE = "fedcba9876543210fedcba9876543210";
-export const PLAN_LOCK_TOKEN = buildPlanningRpcFlagValue({
+/** Planning launch flag value for model-lock fixtures. */
+export const PLAN_LOCK_TOKEN = buildPlanningRpcFlagFromIdentity({
   runId: PLAN_LOCK_RUN_ID,
   correlation: PLAN_LOCK_NONCE,
 });
-export const PLAN_LOCK_SUFFIX = buildPlanningChildArgvSuffix({
+/** Fixed RPC argument suffix for a valid fixture launch. */
+export const PLAN_LOCK_SUFFIX = buildPlanningChildArgvSuffixFromIdentity({
   runId: PLAN_LOCK_RUN_ID,
   correlation: PLAN_LOCK_NONCE,
 });
 
+/** Directories and cleanup for a planning model-lock launch. */
 export type PlanningLockFixture = {
   root: string;
   cwd: string;
@@ -54,6 +59,7 @@ export type PlanningLockFixture = {
   cleanup: () => void;
 };
 
+/** Creates a workspace and isolated launch layout for lock tests. */
 export function seedPlanningLockFixture(): PlanningLockFixture {
   const rawRoot = mkdtempSync(join(tmpdir(), "magpie-plan-lock-"));
   const root = realpathSync(rawRoot);
@@ -85,9 +91,10 @@ export function seedPlanningLockFixture(): PlanningLockFixture {
   };
 }
 
+/** Serves healthy model probes and records the requested paths. */
 export function installHealthyOllamaFetch(): Array<{ url: string }> {
   const wireRequests: Array<{ url: string }> = [];
-  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+  globalThis.fetch = async (input: Parameters<typeof fetch>[0]) => {
     const pathname = new URL(String(input)).pathname;
     wireRequests.push({ url: pathname });
     if (pathname === "/api/tags") {
@@ -115,10 +122,11 @@ export function installHealthyOllamaFetch(): Array<{ url: string }> {
       );
     }
     return new Response("{}", { status: 200 });
-  }) as typeof fetch;
+  };
   return wireRequests;
 }
 
+/** Creates the fake extension API used to assert planning hook registration. */
 export function createPlanningLockMockPi(
   flags: Readonly<Record<string, unknown>> = {},
 ): {
@@ -161,13 +169,7 @@ export function createPlanningLockMockPi(
   };
 }
 
-export function createPlanningLockContext(
-  options: Readonly<{
-    cwd: string;
-    sessionDir: string;
-    mode?: "rpc" | "tui" | "print" | "json";
-  }>,
-): {
+type PlanningLockContextFixture = {
   setStatus: ReturnType<typeof vi.fn>;
   notify: ReturnType<typeof vi.fn>;
   abort: ReturnType<typeof vi.fn>;
@@ -186,7 +188,16 @@ export function createPlanningLockContext(
     abort: ReturnType<typeof vi.fn>;
     hasPendingMessages: () => boolean;
   };
-} {
+};
+
+/** Creates an extension context that records planning status and UI calls. */
+export function createPlanningLockContext(
+  options: Readonly<{
+    cwd: string;
+    sessionDir: string;
+    mode?: "rpc" | "tui" | "print" | "json";
+  }>,
+): PlanningLockContextFixture {
   const activeModel = createPrescribedModel();
   const setStatus = vi.fn();
   const notify = vi.fn();
@@ -221,6 +232,7 @@ export function createPlanningLockContext(
   };
 }
 
+/** Returns parsed planning status updates recorded by the fake UI. */
 export function extractPlanStatusPayloads(
   setStatus: ReturnType<typeof vi.fn>,
 ): Array<Record<string, unknown>> {
@@ -231,18 +243,19 @@ export function extractPlanStatusPayloads(
     .map((call) => {
       const parsed = parsePlanningStatusText(call[1]);
       expect(parsed).toBeDefined();
-      return parsed as Record<string, unknown>;
+      return parsed!;
     });
 }
 
+/** Runs a lock test with fixture argv and restores the process environment. */
 export async function withLockEnvironment(
   options: Readonly<{
     argv: readonly string[];
     cwd: string;
     packageDir: string;
     healthyOllama?: boolean;
+    runTest: (wireRequests: Array<{ url: string }>) => Promise<void>;
   }>,
-  fn: (wireRequests: Array<{ url: string }>) => Promise<void>,
 ): Promise<void> {
   const prevArgv = process.argv;
   const prevPackageDir = process.env["PI_PACKAGE_DIR"];
@@ -260,7 +273,7 @@ export async function withLockEnvironment(
       ? installWireRequestRecorder()
       : installHealthyOllamaFetch();
   try {
-    await fn(wireRequests);
+    await options.runTest(wireRequests);
   } finally {
     process.argv = prevArgv;
     globalThis.fetch = prevFetch;

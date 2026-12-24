@@ -18,7 +18,7 @@ import {
   DECISION_FILENAME,
   LOCK_FILENAME,
   PROGRESS_FILENAME,
-} from "../storeConstants.ts";
+} from "../store.constants.ts";
 import { publishDraft, readPlan, saveProgress } from "../storeHelpers.ts";
 import {
   EMPTY_DECLARATIONS,

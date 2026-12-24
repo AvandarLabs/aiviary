@@ -13,15 +13,15 @@ import type {
   RunCliResult,
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import { createSafetyStageReplies } from "./cliPlanningSafetySeedHelpers.ts";
-import {
-  DEFAULT_GOAL,
-  type AssertHistoricalBaselineOptions,
-  type FixtureTreeSnapshot,
-  type MeasureStageTwoWireOptions,
-  type StageWireMetrics,
-  type WatchEventRecord,
-} from "./cliPlanningSafetyTestTypes.ts";
-import { snapshotWorkspace } from "./cliPlanningSafetyWatchHelpers.ts";
+import { DEFAULT_GOAL } from "./cliPlanningSafetyFixtures.ts";
+import type {
+  AssertHistoricalBaselineOptions,
+  FixtureTreeSnapshot,
+  MeasureStageTwoWireOptions,
+  StageWireMetrics,
+  WatchEventRecord,
+} from "./cliPlanningSafety.types.ts";
+import { snapshotWorkspace } from "./cliPlanningSafetyWatchHelpers/cliPlanningSafetyWatchHelpers.ts";
 import {
   assertOnlyDriftTargetChanged,
   assertWireSchemaParity,
@@ -30,6 +30,7 @@ import {
   findNonHarnessWatchEvents,
 } from "./cliPlanningSafetyWireHelpers.ts";
 
+/** Captures the request sent during the planning draft stage. */
 export async function measureStageTwoWire(
   options: Readonly<MeasureStageTwoWireOptions>,
 ): Promise<StageWireMetrics> {

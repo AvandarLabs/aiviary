@@ -117,7 +117,7 @@ function _getPlanningPinStore(): WeakMap<SessionOwner, PlanningProcessPin> {
   const existing: unknown = Reflect.get(globalThis, MAGPIE_PLAN_PIN_SYMBOL);
   if (existing instanceof WeakMap) {
     // Runtime instanceof cannot prove WeakMap type params for this symbol.
-    return existing as WeakMap<SessionOwner, PlanningProcessPin>;
+    return existing;
   }
   const created = new WeakMap<SessionOwner, PlanningProcessPin>();
   Reflect.set(globalThis, MAGPIE_PLAN_PIN_SYMBOL, created);
@@ -160,8 +160,11 @@ function _failPlanningLaunch(
     kind: "failed",
     reason: options.reason,
   });
-  options.pi.on("session_start", async (_event, ctx) => {
-    ctx.ui.setStatus(MAGPIE_RUNTIME_STATUS_KEY, options.session.getStatus());
+  options.pi.on("session_start", async (_event, context) => {
+    context.ui.setStatus(
+      MAGPIE_RUNTIME_STATUS_KEY,
+      options.session.getStatus(),
+    );
   });
   options.session.fail({
     available: false,

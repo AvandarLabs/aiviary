@@ -6,7 +6,7 @@ import {
   verifyBaselineSpills,
 } from "./baselineFileHelpers.ts";
 import {
-  buildBaselineResult,
+  createBaselineFromVerifiedHistory,
   prepareBaselineInputs,
   validateBaselineRecords,
 } from "./baselineValidationHelpers.ts";
@@ -66,5 +66,9 @@ export async function loadBaseline(
     ledgerData: files.ledgerData,
     io: prepared.io,
   });
-  return buildBaselineResult({ sourceId: prepared.sourceId, files, summary });
+  return createBaselineFromVerifiedHistory({
+    sourceId: prepared.sourceId,
+    files,
+    summary,
+  });
 }

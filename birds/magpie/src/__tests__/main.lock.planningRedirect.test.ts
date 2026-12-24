@@ -1,6 +1,7 @@
+import assert from "node:assert/strict";
 import { mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { asToolContext } from "../guards/bindGuards/__tests__/bindGuardsPlanningReadTestHelpers.ts";
 import { describe, expect, it } from "vitest";
 import magpieModelLock from "../../extensions/magpieModelLock.ts";
 import readDirRedirect from "../../vendor/read-dir-redirect.ts";
@@ -28,13 +29,11 @@ describe("magpieModelLock planning redirect isolation", () => {
       //    readDirRedirect gets its own extension-scoped pi whose getFlag
       //    always returns undefined for magpie-plan-rpc; the real runtime
       //    owner pin alone must suppress tool_result registration.
-      await withLockEnvironment(
-        {
-          argv: ["node", "pi", ...PLAN_LOCK_SUFFIX],
-          cwd: fixture.cwd,
-          packageDir: fixture.packageDir,
-        },
-        async () => {
+      await withLockEnvironment({
+        argv: ["node", "pi", ...PLAN_LOCK_SUFFIX],
+        cwd: fixture.cwd,
+        packageDir: fixture.packageDir,
+        runTest: async () => {
           const lockMock = createPlanningLockMockPi({
             [MAGPIE_PLAN_RPC_FLAG]: PLAN_LOCK_TOKEN,
           });
@@ -50,7 +49,7 @@ describe("magpieModelLock planning redirect isolation", () => {
             }).ctx,
           );
         },
-      );
+      });
 
       // 2. Reverse load order (readDirRedirect loaded before magpieModelLock):
       //    readDirRedirect's extension-scoped getFlag ALWAYS returns undefined
@@ -58,13 +57,11 @@ describe("magpieModelLock planning redirect isolation", () => {
       //    causes pinnedReadTool to throw, and the real runtime owner pin
       //    alone makes readDirRedirect return undefined BEFORE reading
       //    event.input or touching the filesystem.
-      await withLockEnvironment(
-        {
-          argv: ["node", "pi", ...PLAN_LOCK_SUFFIX],
-          cwd: fixture.cwd,
-          packageDir: fixture.packageDir,
-        },
-        async () => {
+      await withLockEnvironment({
+        argv: ["node", "pi", ...PLAN_LOCK_SUFFIX],
+        cwd: fixture.cwd,
+        packageDir: fixture.packageDir,
+        runTest: async () => {
           const redirectMock = createPlanningLockMockPi({});
           const lockMock = createPlanningLockMockPi({
             [MAGPIE_PLAN_RPC_FLAG]: PLAN_LOCK_TOKEN,
@@ -118,15 +115,13 @@ describe("magpieModelLock planning redirect isolation", () => {
               { path: "src/swap-target.ts" },
               undefined,
               undefined,
-              ctxHandle.ctx as unknown as ExtensionToolContext,
+              asToolContext(ctxHandle.ctx),
             );
           } catch (error: unknown) {
             executionError = error;
           }
-          expect(executionError).toBeInstanceOf(Error);
-          expect((executionError as Error).message).toMatch(
-            /Blocked planning read/i,
-          );
+          assert(executionError instanceof Error);
+          expect(executionError.message).toMatch(/Blocked planning read/i);
 
           // Result hook must not even access event.input or touch disk.
           let inputReads = 0;
@@ -138,9 +133,7 @@ describe("magpieModelLock planning redirect isolation", () => {
               inputReads += 1;
               return { path: "src/swap-target.ts" };
             },
-            content: [
-              { type: "text", text: (executionError as Error).message },
-            ],
+            content: [{ type: "text", text: executionError.message }],
             details: undefined,
             isError: true,
           };
@@ -183,17 +176,15 @@ describe("magpieModelLock planning redirect isolation", () => {
             ctxHandle.ctx,
           );
         },
-      );
+      });
 
       // 3. Failed planning launch also keeps readDirRedirect inert via owner
       //    pin alone (extension-scoped getFlag returns undefined).
-      await withLockEnvironment(
-        {
-          argv: ["node", "pi", "--mode", "rpc", "--magpie-plan-rpc", "bad"],
-          cwd: fixture.cwd,
-          packageDir: fixture.packageDir,
-        },
-        async () => {
+      await withLockEnvironment({
+        argv: ["node", "pi", "--mode", "rpc", "--magpie-plan-rpc", "bad"],
+        cwd: fixture.cwd,
+        packageDir: fixture.packageDir,
+        runTest: async () => {
           const lockMock = createPlanningLockMockPi({
             [MAGPIE_PLAN_RPC_FLAG]: "bad",
           });
@@ -209,17 +200,15 @@ describe("magpieModelLock planning redirect isolation", () => {
             }).ctx,
           );
         },
-      );
+      });
 
       // 4. Ordinary mode (including literal `-- --magpie-plan-rpc` lookalike)
       //    retains directory listing redirect behavior.
-      await withLockEnvironment(
-        {
-          argv: ["node", "pi", "--", "--magpie-plan-rpc", PLAN_LOCK_TOKEN],
-          cwd: fixture.cwd,
-          packageDir: fixture.packageDir,
-        },
-        async () => {
+      await withLockEnvironment({
+        argv: ["node", "pi", "--", "--magpie-plan-rpc", PLAN_LOCK_TOKEN],
+        cwd: fixture.cwd,
+        packageDir: fixture.packageDir,
+        runTest: async () => {
           const lockMock = createPlanningLockMockPi();
           const redirectMock = createPlanningLockMockPi({});
           magpieModelLock(lockMock.pi);
@@ -256,7 +245,7 @@ describe("magpieModelLock planning redirect isolation", () => {
             ctxHandle.ctx,
           );
         },
-      );
+      });
     } finally {
       fixture.cleanup();
     }

@@ -5,7 +5,7 @@ import {
   lstat,
   realpath,
 } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { WorkspaceGitInfo } from "../safety.types.ts";
 import {
@@ -13,6 +13,8 @@ import {
   getErrnoCodeFromError,
   makePrefixesFromNormalizedPath,
 } from "./fsProbeHelpers.ts";
+
+import { isSameOrAncestorDir } from "./isSameOrAncestorDir.ts";
 
 const _execFileAsync = promisify(execFile);
 
@@ -331,32 +333,6 @@ export async function inspectDirectoryGitAdminStatus(
   return { status: "outside" };
 }
 
-/** Checks whether `ancestorDir` equals `targetDir` or an ancestor of it. */
-async function _isSameOrAncestorDir(
-  options: Readonly<{ ancestorDir: string; targetDir: string }>,
-): Promise<boolean> {
-  const { ancestorDir, targetDir } = options;
-  const prefix = ancestorDir.endsWith(sep)
-    ? ancestorDir
-    : `${ancestorDir}${sep}`;
-  if (targetDir === ancestorDir || targetDir.startsWith(prefix)) {
-    return true;
-  }
-  const ancestorStats = await lstat(ancestorDir, { bigint: true });
-  const prefixes = makePrefixesFromNormalizedPath(targetDir).reverse();
-  for (const candidate of prefixes) {
-    try {
-      const stats = await lstat(candidate, { bigint: true });
-      if (stats.dev === ancestorStats.dev && stats.ino === ancestorStats.ino) {
-        return true;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return false;
-}
-
 /**
  * Discovers the effective Git worktree root for `dir`, distinguishing a real
  * worktree from a non-repository, bare/git-dir context, or Git error.
@@ -385,7 +361,7 @@ export async function discoverGitWorktreeRoot(
       realpath(resolve(dir, lines[1] ?? "")),
       realpath(resolve(dir, lines[2] ?? "")),
     ]);
-    const isContained = await _isSameOrAncestorDir({
+    const isContained = await isSameOrAncestorDir({
       ancestorDir: topLevel,
       targetDir: realDir,
     });

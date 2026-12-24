@@ -1,3 +1,4 @@
+import { collectInteractiveAnswers } from "./collectInteractiveAnswers.ts";
 import { Output } from "@avandar/aiviary-core";
 import { makeDeclarationDigestFromChecks } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
@@ -6,13 +7,16 @@ import type {
   PlanningNewRequest,
   PlanningResumeRequest,
 } from "../args/args.types.ts";
-import { buildPlanningHelp, parsePlanningArgs } from "../args/argsHelpers.ts";
+import {
+  buildPlanningHelp,
+  parsePlanningArgs,
+} from "../args/argsHelpers/argsHelpers.ts";
 import type { Baseline } from "../baseline/baseline.types.ts";
 import { loadBaseline } from "../baseline/loadBaseline.ts";
 import type { Conversation } from "../conversation/conversation.types.ts";
 import { openConversation } from "../conversation/openConversation.ts";
-import { formatFindingsForTerminal } from "../review/reviewFormatHelpers.ts";
-import { buildReview } from "../review/reviewHelpers.ts";
+import { formatFindingsForTerminal } from "../review/reviewFormatHelpers/reviewFormatHelpers.ts";
+import { createReviewFromSavedPlan } from "../review/reviewHelpers.ts";
 import type { PlanDeclarations } from "../store/store.types.ts";
 import { allocatePlanRunId, saveProgress } from "../store/storeHelpers.ts";
 import {
@@ -31,10 +35,9 @@ import {
   finalizePendingDraft,
   pauseAfterExploration,
 } from "./runPlanningDraftHelpers.ts";
-import { runResumePlan } from "./runPlanningResumeHelpers.ts";
+import { runResumePlan } from "./runResumePlan.ts";
 import {
   assertNotAborted,
-  collectInteractiveAnswers,
   getNewRunInputs,
 } from "./runPlanningTerminalHelpers.ts";
 
@@ -59,7 +62,10 @@ async function _executeNewConversation(
   context: Readonly<NewPlanRunContext>,
   conversation: Conversation,
 ): Promise<number> {
-  const initialProgress = await exploreInConversation(context, conversation);
+  const initialProgress = await exploreInConversation({
+    context,
+    conversation,
+  });
   if (initialProgress.questions.length > 0 && !context.isInteractive) {
     return pauseAfterExploration({ context, initialProgress, conversation });
   }
@@ -71,7 +77,7 @@ async function _executeNewConversation(
   context.recordSavedRunId(currentPlan.runId);
   assertNotAborted(context.signal);
   process.stderr.write(
-    formatFindingsForTerminal(buildReview(currentPlan).findings),
+    formatFindingsForTerminal(createReviewFromSavedPlan(currentPlan).findings),
   );
   if (initialProgress.questions.length > 0) {
     const answered = await collectInteractiveAnswers({

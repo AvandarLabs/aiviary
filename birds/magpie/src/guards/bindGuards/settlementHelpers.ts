@@ -18,7 +18,7 @@ import {
   type GuardController,
 } from "./guardContextHelpers.ts";
 import { makeHandBackFromRun } from "./makeHandBackFromRun.ts";
-import { settlePlanningGuardRun } from "./planningSettlementHelpers.ts";
+import { settlePlanningGuardRun } from "./settlePlanningGuardRun.ts";
 import { reportChecks } from "./reportChecks.ts";
 
 /** Reads `stopReason` safely from an assistant turn-end message object. */
@@ -204,18 +204,18 @@ async function _reportSettledGuardStop(
 async function _settleGuardOnlyRun(
   options: Readonly<SettleWithEvidenceGateOptions>,
 ): Promise<void> {
-  const { controller, run, event, ctx, mode } = options;
+  const { controller, run, event, ctx: context, mode } = options;
   const planning = controller.toolContext.planning;
   if (planning !== undefined) {
     await settlePlanningGuardRun({
       controller,
       run,
       event,
-      ctx,
+      ctx: context,
       mode,
       planning,
       reportStoppedRun: () => {
-        return _reportSettledGuardStop({ controller, run, ctx, mode });
+        return _reportSettledGuardStop({ controller, run, ctx: context, mode });
       },
     });
     return;
@@ -231,7 +231,7 @@ async function _settleGuardOnlyRun(
   ) {
     return;
   }
-  await _reportSettledGuardStop({ controller, run, ctx, mode });
+  await _reportSettledGuardStop({ controller, run, ctx: context, mode });
 }
 
 /** Settles a run when evidence checks are bound via `readChecks`. */

@@ -11,7 +11,7 @@ import {
 } from "../../guards/evidence/recordsHelpers/recordsHelpers.ts";
 import {
   DECIMAL_FILE_IDENTITY_SCHEMA,
-  toFileIdentity,
+  createFileIdentityFromDecimalIdentity,
 } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   Baseline,
@@ -117,17 +117,25 @@ export function parseExpectedPin(
     guardsDirectoryIdentity:
       parsed.artifacts.guardsDirectoryIdentity === undefined
         ? undefined
-        : toFileIdentity(parsed.artifacts.guardsDirectoryIdentity),
+        : createFileIdentityFromDecimalIdentity(
+            parsed.artifacts.guardsDirectoryIdentity,
+          ),
     runDirectoryIdentity:
       parsed.artifacts.runDirectoryIdentity === undefined
         ? undefined
-        : toFileIdentity(parsed.artifacts.runDirectoryIdentity),
+        : createFileIdentityFromDecimalIdentity(
+            parsed.artifacts.runDirectoryIdentity,
+          ),
     manifest: {
-      identity: toFileIdentity(parsed.artifacts.manifest.identity),
+      identity: createFileIdentityFromDecimalIdentity(
+        parsed.artifacts.manifest.identity,
+      ),
       sha256: parsed.artifacts.manifest.sha256,
     },
     ledger: {
-      identity: toFileIdentity(parsed.artifacts.ledger.identity),
+      identity: createFileIdentityFromDecimalIdentity(
+        parsed.artifacts.ledger.identity,
+      ),
       sha256: parsed.artifacts.ledger.sha256,
     },
     rows: parsed.rows,

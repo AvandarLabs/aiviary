@@ -173,13 +173,14 @@ function _stripTruncationFooter(
   const footerEnd = Number(match[2]);
   const footerTotal = Number(match[3]);
   const footerNext = Number(match[4]);
-  const count = footerEnd - footerStart + 1;
+  const footerLineCount = footerEnd - footerStart + 1;
   if (
     footerStart !== options.startLine ||
     footerEnd < footerStart ||
     footerNext !== footerEnd + 1 ||
     footerEnd >= footerTotal ||
-    (options.expectedLines !== undefined && count !== options.expectedLines)
+    (options.expectedLines !== undefined &&
+      footerLineCount !== options.expectedLines)
   ) {
     return undefined;
   }
@@ -191,7 +192,7 @@ function _stripTruncationFooter(
     return undefined;
   }
   const lines = normalizeLines({ rawText: body, dropTrailingEof: false });
-  return lines.length === count ? lines : undefined;
+  return lines.length === footerLineCount ? lines : undefined;
 }
 
 /** Strips a user-limited `[N more lines in file...]` footer when valid. */

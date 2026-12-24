@@ -16,7 +16,7 @@ import {
   createPlanHarness,
   createRealBaselineRun,
 } from "../../store/__tests__/storeTestHelpers.ts";
-import { DECISION_FILENAME } from "../../store/storeConstants.ts";
+import { DECISION_FILENAME } from "../../store/store.constants.ts";
 import { readPlan } from "../../store/storeHelpers.ts";
 import { createPlanningScope } from "../../workspace/workspaceHelpers.ts";
 import { decidePlan, revalidatePlan } from "../decisionHelpers.ts";

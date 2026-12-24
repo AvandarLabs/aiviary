@@ -2,7 +2,7 @@ import { constants as fsConstants } from "node:fs";
 import { link, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createPinnedReadOperations } from "../../../planning/pinnedReadTool/pinnedReadOperationsHelpers.ts";
+import { createPinnedReadOperations } from "../../../planning/pinnedReadTool/createPinnedReadOperations.ts";
 import {
   TINY_PNG_BLUE,
   TINY_PNG_RED,
@@ -38,7 +38,7 @@ describe("bindGuards planning pinned image reads", () => {
       fixture,
       planningOverrides: { openReadFileFn: openSpy.openReadFileFn },
     });
-    await startPromptTurn(bundle.harness, 0);
+    await startPromptTurn({ harness: bundle.harness, turnIndex: 0 });
     const imageResult = (await admitAndExecutePlanningRead({
       harness: bundle.harness,
       toolCallId: "pin-img-valid",
@@ -79,7 +79,8 @@ describe("bindGuards planning pinned image reads", () => {
     );
     expect(openSpy.records[1]?.closeCount).toBe(1);
 
-    // 3. Inode swap to another image after admission fails before read & closes.
+    // 3. Inode swap to another image after admission fails before read &
+    // closes.
     const readTool = bundle.harness.ext.registeredTools.get("read")!;
     expect(
       await bundle.harness.ext.emit(
@@ -116,7 +117,7 @@ describe("bindGuards planning pinned image reads", () => {
       fixture,
       planningOverrides: { openReadFileFn: midImageSpy.openReadFileFn },
     });
-    await startPromptTurn(midImageBundle.harness, 0);
+    await startPromptTurn({ harness: midImageBundle.harness, turnIndex: 0 });
     const midImageResult = (await admitAndExecutePlanningRead({
       harness: midImageBundle.harness,
       toolCallId: "pin-img-mid-swap",
@@ -131,7 +132,8 @@ describe("bindGuards planning pinned image reads", () => {
     expect(midImageSpy.records).toHaveLength(1);
     expect(midImageSpy.records[0]?.closeCount).toBe(1);
 
-    // 5. Hardlink added during image read fails post-read fstat & closes handle.
+    // 5. Hardlink added during image read fails post-read fstat & closes
+    // handle.
     await writeFile(pngPath, TINY_PNG_RED);
     const hardImgAlias = join(fixture.outsideDir, "hard-pixel.png");
     const hardlinkMidSpy = createTrackedOpenSpy({
@@ -143,7 +145,7 @@ describe("bindGuards planning pinned image reads", () => {
       fixture,
       planningOverrides: { openReadFileFn: hardlinkMidSpy.openReadFileFn },
     });
-    await startPromptTurn(hardlinkMidBundle.harness, 0);
+    await startPromptTurn({ harness: hardlinkMidBundle.harness, turnIndex: 0 });
     await expect(
       admitAndExecutePlanningRead({
         harness: hardlinkMidBundle.harness,

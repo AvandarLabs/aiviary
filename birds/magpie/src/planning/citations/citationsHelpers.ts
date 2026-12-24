@@ -15,7 +15,7 @@ import type {
   VisibleReadTracker,
   VisibleReadTrackerOptions,
 } from "./citations.types.ts";
-import { loadFreshCitedFiles } from "./citationsFileHelpers.ts";
+import { loadFreshCitedFiles } from "./loadFreshCitedFiles.ts";
 import {
   extractStrictTextResult,
   extractVisibleLines,

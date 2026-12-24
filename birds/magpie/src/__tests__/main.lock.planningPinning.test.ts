@@ -19,37 +19,35 @@ describe("magpieModelLock planning RPC pinning", () => {
   it("pins fixed child argv suffix, confirms getFlag at session_start, emits ready/settled status, enforces read-only, and refuses replacement", async () => {
     const fixture = seedPlanningLockFixture();
     try {
-      await withLockEnvironment(
-        {
-          argv: [
-            "node",
-            "pi",
-            "--extension",
-            "/tmp/ext.ts",
-            "--append-system-prompt",
-            "/tmp/SYSTEM.md",
-            "--theme",
-            "/tmp/magpie.json",
-            "--use-theme",
-            "magpie",
-            "--offline",
-            "--no-approve",
-            "--no-skills",
-            "--no-extensions",
-            "--no-mcp",
-            "--no-prompt-templates",
-            "--no-themes",
-            "--no-context-files",
-            "--model",
-            `${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}`,
-            "--models",
-            `${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}`,
-            ...PLAN_LOCK_SUFFIX,
-          ],
-          cwd: fixture.cwd,
-          packageDir: fixture.packageDir,
-        },
-        async (wireRequests) => {
+      await withLockEnvironment({
+        argv: [
+          "node",
+          "pi",
+          "--extension",
+          "/tmp/ext.ts",
+          "--append-system-prompt",
+          "/tmp/SYSTEM.md",
+          "--theme",
+          "/tmp/magpie.json",
+          "--use-theme",
+          "magpie",
+          "--offline",
+          "--no-approve",
+          "--no-skills",
+          "--no-extensions",
+          "--no-mcp",
+          "--no-prompt-templates",
+          "--no-themes",
+          "--no-context-files",
+          "--model",
+          `${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}`,
+          "--models",
+          `${MAGPIE_MODEL.provider}/${MAGPIE_MODEL.id}`,
+          ...PLAN_LOCK_SUFFIX,
+        ],
+        cwd: fixture.cwd,
+        packageDir: fixture.packageDir,
+        runTest: async (wireRequests) => {
           const first = createPlanningLockMockPi({
             [MAGPIE_PLAN_RPC_FLAG]: PLAN_LOCK_TOKEN,
           });
@@ -187,7 +185,7 @@ describe("magpieModelLock planning RPC pinning", () => {
             secondCtx.ctx,
           );
         },
-      );
+      });
     } finally {
       fixture.cleanup();
     }
@@ -196,25 +194,23 @@ describe("magpieModelLock planning RPC pinning", () => {
   it("ignores lookalike planning tokens after a real -- delimiter and keeps ordinary binding unchanged", async () => {
     const fixture = seedPlanningLockFixture();
     try {
-      await withLockEnvironment(
-        {
-          argv: [
-            "node",
-            "pi",
-            "--mode",
-            "rpc",
-            "--no-session",
-            "--",
-            "--mode",
-            "rpc",
-            "--no-session",
-            "--magpie-plan-rpc",
-            PLAN_LOCK_TOKEN,
-          ],
-          cwd: fixture.cwd,
-          packageDir: fixture.packageDir,
-        },
-        async () => {
+      await withLockEnvironment({
+        argv: [
+          "node",
+          "pi",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--",
+          "--mode",
+          "rpc",
+          "--no-session",
+          "--magpie-plan-rpc",
+          PLAN_LOCK_TOKEN,
+        ],
+        cwd: fixture.cwd,
+        packageDir: fixture.packageDir,
+        runTest: async () => {
           const mock = createPlanningLockMockPi({});
           magpieModelLock(mock.pi);
           const ctxHandle = createPlanningLockContext({
@@ -239,7 +235,7 @@ describe("magpieModelLock planning RPC pinning", () => {
             ctxHandle.ctx,
           );
         },
-      );
+      });
     } finally {
       fixture.cleanup();
     }

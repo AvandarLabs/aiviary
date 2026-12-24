@@ -13,13 +13,13 @@ import type {
   VerifiedPlanDirectories,
   WithPlanRunLockOptions,
 } from "./store.types.ts";
-import { recordBlockingMarker } from "./storeBlockingMarkerHelpers.ts";
+import { recordBlockingMarker } from "./recordBlockingMarker.ts";
 import { PlanRunLockedError } from "./storeLockError.ts";
 import {
   LOCK_FILENAME,
   NEW_RUN_REMEDY,
   PRIVATE_FILE_MODE,
-} from "./storeConstants.ts";
+} from "./store.constants.ts";
 import {
   assertCleanRunDirectoryEntries,
   assertNoBlockingMarker,
@@ -153,7 +153,7 @@ async function _releaseRunLock(
 }
 
 /** Handles locked-operation failure, writing blocking marker if ambiguous. */
-async function _handleLockedOperationError(
+async function _rethrowLockedOperationError(
   options: Readonly<LockedOperationErrorOptions>,
 ): Promise<never> {
   const { scope, runId, lock, ambiguous, io, error } = options;
@@ -271,7 +271,7 @@ export async function withPlanRunLock<TResult>(
       operation: options.operation,
     });
   } catch (error: unknown) {
-    return _handleLockedOperationError({
+    return _rethrowLockedOperationError({
       scope: options.scope,
       runId: options.runId,
       lock,

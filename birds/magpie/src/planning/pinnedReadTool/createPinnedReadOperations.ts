@@ -2,7 +2,7 @@ import type { BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import type { ReadOperations } from "@earendil-works/pi-coding-agent";
 import { MAX_CHECKPOINT_BYTES } from "../../guards/checkpoint/checkpoint.types.ts";
-import { detectSupportedImageMimeTypeFromBuffer } from "./imageMimeHelpers.ts";
+import { detectSupportedImageMimeTypeFromBuffer } from "./detectSupportedImageMimeTypeFromBuffer.ts";
 
 const _IMAGE_TYPE_SNIFF_BYTES = 4_100;
 const _READ_CHUNK_BYTES = 65_536;

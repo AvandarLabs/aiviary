@@ -19,7 +19,7 @@ import {
   PLANNING_PROMPT_TIMEOUT_MS,
   PLANNING_SHUTDOWN_GRACE_MS,
   PLANNING_STARTUP_TIMEOUT_MS,
-} from "./conversationConstants.ts";
+} from "./conversation.constants.ts";
 import {
   consumeStdoutChunk,
   onStdoutEnd,
@@ -32,7 +32,7 @@ import {
   teardownAndReap,
   writeJsonLineSafely,
 } from "./conversationProcessHelpers.ts";
-import { spawnPlanningChildProcess } from "./conversationSpawnHelpers.ts";
+import { spawnPlanningChildProcess } from "./spawnPlanningChildProcess.ts";
 import { createInitialStartupStderrState } from "./conversationStderrHelpers.ts";
 
 export type {
@@ -151,7 +151,7 @@ function _validatePromptPreconditions(
   }
   if (state.signal?.aborted) {
     const cancelError = new Error("Planning conversation was cancelled.");
-    failConversation(state, cancelError);
+    failConversation({ state, error: cancelError });
     return cancelError;
   }
   return undefined;
@@ -162,12 +162,12 @@ function _createActivePromptState(
   options: Readonly<CreateActivePromptStateOptions>,
 ): ActivePromptState {
   const timer = setTimeout(() => {
-    failConversation(
-      options.state,
-      new Error(
+    failConversation({
+      state: options.state,
+      error: new Error(
         `Planning prompt ${options.ordinal} timed out after ${options.state.timeouts.promptTimeoutMs} ms.`,
       ),
-    );
+    });
   }, options.state.timeouts.promptTimeoutMs);
   timer.unref?.();
   return {
@@ -212,13 +212,16 @@ async function _sendPlanningPrompt(
     });
     state.phase = "prompting";
     if (
-      !writeJsonLineSafely(state, { id: commandId, type: "prompt", message })
-    ) {
-      failConversation(
+      !writeJsonLineSafely({
         state,
-        new Error("Failed to write prompt to planning RPC child stdin."),
-        { sendAbort: false },
-      );
+        payload: { id: commandId, type: "prompt", message },
+      })
+    ) {
+      failConversation({
+        state,
+        error: new Error("Failed to write prompt to planning RPC child stdin."),
+        sendAbort: false,
+      });
     }
   });
 }
@@ -234,22 +237,22 @@ function _closePlanningConversation(state: ConversationState): Promise<void> {
       state.activePrompt = undefined;
       state.phase = "closed";
       state.failedByOperation = true;
-      await teardownAndReap(state, { sendAbort: true });
+      await teardownAndReap({ state, sendAbort: true });
       activePrompt.reject(
         new Error("Planning conversation closed before prompt settled."),
       );
       return;
     }
     if (state.failedByOperation) {
-      await teardownAndReap(state, { sendAbort: false });
+      await teardownAndReap({ state, sendAbort: false });
       return;
     }
     if (state.idleFailure !== undefined) {
-      await teardownAndReap(state, { sendAbort: true });
+      await teardownAndReap({ state, sendAbort: true });
       throw state.idleFailure;
     }
     state.phase = "closed";
-    const outcome = await teardownAndReap(state, { sendAbort: false });
+    const outcome = await teardownAndReap({ state, sendAbort: false });
     if (outcome.spawnError !== undefined) {
       throw new Error("Planning RPC child process errored during shutdown.", {
         cause: outcome.spawnError,
@@ -329,10 +332,10 @@ function _armStartupAndSignal(
   });
   if (state.signal !== undefined) {
     const onAbort = (): void => {
-      failConversation(
+      failConversation({
         state,
-        new Error("Planning conversation was cancelled."),
-      );
+        error: new Error("Planning conversation was cancelled."),
+      });
     };
     state.onAbortSignal = onAbort;
     state.signal.addEventListener("abort", onAbort, { once: true });

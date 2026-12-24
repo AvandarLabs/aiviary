@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 describe("planningConversation openConversation end-to-end integration", () => {
-  it("runs openConversation end-to-end against real Magpie and rejects missing readiness or child runtime block promptly with zero chat", async () => {
+  it("requires readiness from a real Magpie child before sending chat requests", async () => {
     let chatCalls = 0;
     const fixture = await createTrackedFixture({
       tracked: fixtures,

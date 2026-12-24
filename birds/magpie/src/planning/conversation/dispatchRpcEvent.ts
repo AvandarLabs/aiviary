@@ -82,10 +82,10 @@ function _onPlanningStatusUpdate(
     return;
   }
   if (payload?.phase === "ready") {
-    failConversation(
+    failConversation({
       state,
-      new Error("Unexpected duplicate planning readiness status."),
-    );
+      error: new Error("Unexpected duplicate planning readiness status."),
+    });
     return;
   }
   if (
@@ -122,7 +122,7 @@ function _onRuntimeStatusUpdate(
     failStartupWithStderr({ state, fallbackMessage, sendAbort: true });
     return;
   }
-  failConversation(state, new Error(fallbackMessage));
+  failConversation({ state, error: new Error(fallbackMessage) });
 }
 
 /** Handles one `extension_ui_request` event from the RPC stream. */
@@ -132,12 +132,12 @@ function _onExtensionUiRequest(
 ): void {
   const method = event["method"];
   if (typeof method === "string" && _FORBIDDEN_DIALOG_METHODS.has(method)) {
-    failConversation(
+    failConversation({
       state,
-      new Error(
+      error: new Error(
         `Unexpected interactive RPC UI request (${method}) in planning mode.`,
       ),
-    );
+    });
     return;
   }
   if (method !== "setStatus") {
@@ -159,10 +159,12 @@ function _acceptPromptResponse(
   event: Readonly<Record<string, unknown>>,
 ): void {
   if (activePrompt.responseReceived) {
-    failConversation(
+    failConversation({
       state,
-      new Error("Received duplicate RPC response for active planning prompt."),
-    );
+      error: new Error(
+        "Received duplicate RPC response for active planning prompt.",
+      ),
+    });
     return;
   }
   activePrompt.responseReceived = true;
@@ -171,21 +173,21 @@ function _acceptPromptResponse(
       typeof event["error"] === "string"
         ? event["error"]
         : "Prompt preflight failed.";
-    failConversation(
+    failConversation({
       state,
-      new Error(`Planning prompt rejected: ${errorMessage}`),
-    );
+      error: new Error(`Planning prompt rejected: ${errorMessage}`),
+    });
     return;
   }
   const data = event["data"];
   const disposition = isPlainRecord(data) ? data["disposition"] : undefined;
   if (disposition !== "started") {
-    failConversation(
+    failConversation({
       state,
-      new Error(
+      error: new Error(
         `Planning prompt was not started (disposition=${String(disposition)}).`,
       ),
-    );
+    });
     return;
   }
   activePrompt.started = true;
@@ -205,24 +207,28 @@ function _onRpcResponse(
     return;
   }
   if (event["command"] === "parse" && event["success"] === false) {
-    failConversation(
+    failConversation({
       state,
-      new Error("Planning RPC child reported a protocol parse fault."),
-    );
+      error: new Error("Planning RPC child reported a protocol parse fault."),
+    });
     return;
   }
   if (state.phase !== "prompting" || state.activePrompt === undefined) {
-    failConversation(
+    failConversation({
       state,
-      new Error("Received unexpected RPC response while no prompt was active."),
-    );
+      error: new Error(
+        "Received unexpected RPC response while no prompt was active.",
+      ),
+    });
     return;
   }
   if (id !== state.activePrompt.commandId || event["command"] !== "prompt") {
-    failConversation(
+    failConversation({
       state,
-      new Error("Received mismatched RPC command response during prompt."),
-    );
+      error: new Error(
+        "Received mismatched RPC command response during prompt.",
+      ),
+    });
     return;
   }
   _acceptPromptResponse(state, state.activePrompt, event);
@@ -234,19 +240,23 @@ function _onAgentSettled(
   event: Readonly<Record<string, unknown>>,
 ): void {
   if (state.phase !== "prompting" || state.activePrompt === undefined) {
-    failConversation(
+    failConversation({
       state,
-      new Error("Received unexpected agent_settled without an active prompt."),
-    );
+      error: new Error(
+        "Received unexpected agent_settled without an active prompt.",
+      ),
+    });
     return;
   }
   const activePrompt = state.activePrompt;
-  const failureReason = findSettlementFailureReason(activePrompt, event);
+  const failureReason = findSettlementFailureReason({ activePrompt, event });
   if (failureReason !== undefined || activePrompt.candidateText === undefined) {
-    failConversation(
+    failConversation({
       state,
-      new Error(failureReason ?? "Incomplete planning prompt settlement."),
-    );
+      error: new Error(
+        failureReason ?? "Incomplete planning prompt settlement.",
+      ),
+    });
     return;
   }
   if (activePrompt.timer !== undefined) {
@@ -262,9 +272,12 @@ function _onAgentSettled(
 
 /** Dispatches one parsed RPC JSON object to the state machine. */
 export function dispatchRpcEvent(
-  state: ConversationState,
-  event: Readonly<Record<string, unknown>>,
+  options: Readonly<{
+    state: ConversationState;
+    event: Readonly<Record<string, unknown>>;
+  }>,
 ): void {
+  const { state, event } = options;
   if (state.phase === "closed") {
     return;
   }
@@ -274,7 +287,10 @@ export function dispatchRpcEvent(
       typeof event["error"] === "string"
         ? event["error"]
         : "Extension failed inside planning child.";
-    failConversation(state, new Error(`Planning extension error: ${message}`));
+    failConversation({
+      state,
+      error: new Error(`Planning extension error: ${message}`),
+    });
     return;
   }
   if (eventType === "extension_ui_request") {
@@ -294,6 +310,6 @@ export function dispatchRpcEvent(
     state.activePrompt !== undefined &&
     state.activePrompt.started
   ) {
-    onPromptTurnOrMessageEvent(state.activePrompt, event);
+    onPromptTurnOrMessageEvent({ activePrompt: state.activePrompt, event });
   }
 }

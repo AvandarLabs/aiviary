@@ -3,8 +3,10 @@ import { PassThrough } from "node:stream";
 import type { ConversationChildProcess } from "../conversation.types.ts";
 import { createPlanStatusEvent } from "./conversationTestHelpers.ts";
 
+/** RPC command captured by the fake planning child. */
 export type SentCommand = Record<string, unknown>;
 
+/** Fields used to build a fixture assistant message event. */
 export type AssistantMessageEndOptions = {
   text?: string;
   thinking?: string;
@@ -13,6 +15,7 @@ export type AssistantMessageEndOptions = {
   errorMessage?: string;
 };
 
+/** Fields used to build a fixture planning status event. */
 export type PlanStatusEventOptions = {
   phase: "ready" | "settled";
   promptOrdinal: number;
@@ -32,6 +35,7 @@ type RecordStdinCommandOptions = {
   notify: () => void;
 };
 
+/** Fake child process, RPC events, and observed commands. */
 export type FakeChildHarness = {
   child: ConversationChildProcess;
   stdinLines: string[];
@@ -54,11 +58,12 @@ export type FakeChildHarness = {
   ) => void;
   finishProcess: (code: number | null, signal?: NodeJS.Signals | null) => void;
   emitSpawnError: (error: Error) => void;
-  waitForSentCommands: (count: number) => Promise<void>;
+  waitForSentCommands: (expectedCommandCount: number) => Promise<void>;
   autoExitCode: number | null;
   autoExitOnStdinEnd: boolean;
 };
 
+/** Overrides for fake planning child process behavior. */
 export type CreateFakeChildOptions = {
   pid?: number;
   autoExitOnStdinEnd?: boolean;
@@ -257,12 +262,10 @@ function _createFakeLifecycleEmitters(
   };
 }
 
-/** Creates an injectable fake `ChildProcess` with real Node pipes. */
-export function createFakeChild(
-  options: Readonly<CreateFakeChildOptions> = {},
-): FakeChildHarness {
-  const runtime = _createFakeChildRuntime(options.pid ?? 42_424);
-  const child: ConversationChildProcess = Object.assign(runtime.emitter, {
+function _createFakeProcess(
+  runtime: FakeChildRuntimeState,
+): ConversationChildProcess {
+  return Object.assign(runtime.emitter, {
     pid: runtime.pid,
     stdin: runtime.stdin,
     stdout: runtime.stdout,
@@ -274,8 +277,15 @@ export function createFakeChild(
       return true;
     },
   });
+}
+
+/** Creates an injectable fake `ChildProcess` with real Node pipes. */
+export function createFakeChild(
+  options: Readonly<CreateFakeChildOptions> = {},
+): FakeChildHarness {
+  const runtime = _createFakeChildRuntime(options.pid ?? 42_424);
   const harness: FakeChildHarness = {
-    child,
+    child: _createFakeProcess(runtime),
     stdinLines: runtime.stdinLines,
     sentCommands: runtime.sentCommands,
     sentPrompts: runtime.sentPrompts,
@@ -289,12 +299,15 @@ export function createFakeChild(
     },
     ..._createFakeStreamEmitters(runtime),
     ..._createFakeLifecycleEmitters(runtime),
-    waitForSentCommands: (count) => {
-      if (runtime.sentCommands.length >= count) {
+    waitForSentCommands: (expectedCommandCount) => {
+      if (runtime.sentCommands.length >= expectedCommandCount) {
         return Promise.resolve();
       }
       return new Promise((resolvePromise) => {
-        runtime.commandWaiters.push({ count, resolve: resolvePromise });
+        runtime.commandWaiters.push({
+          count: expectedCommandCount,
+          resolve: resolvePromise,
+        });
       });
     },
     autoExitCode: options.autoExitCode ?? 0,

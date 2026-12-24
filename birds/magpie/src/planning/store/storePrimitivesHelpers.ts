@@ -12,7 +12,7 @@ import {
 import { isValidIsoTimestamp } from "../../guards/evidence/recordsHelpers/recordsHelpers.ts";
 import type { FileIdentity } from "../../guards/safety/safety.types.ts";
 import { PLAN_RUN_ID_PATTERN } from "../records/recordsPathHelpers.ts";
-import { toDecimalFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createDecimalIdentityFromFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   EffectivePlanStoreIo,
   PinnedFileRef,
@@ -54,20 +54,23 @@ export function getPlanTimestamp(now?: () => string): string {
 }
 
 /** Encodes a published `{ identity, sha256 }` into a `PinnedFileRef`. */
-export function toPinnedFileRef(
+export function createPinnedFileRefFromPublication(
   published: Readonly<{ identity: FileIdentity; sha256: string }>,
 ): PinnedFileRef {
   return {
-    identity: toDecimalFileIdentity(published.identity),
+    identity: createDecimalIdentityFromFileIdentity(published.identity),
     sha256: published.sha256,
   };
 }
 
 /** Compares two optional `PinnedFileRef` values by exact `(dev, ino, sha)`. */
 export function arePinnedFileRefsEqual(
-  left: Readonly<PinnedFileRef> | undefined,
-  right: Readonly<PinnedFileRef> | undefined,
+  options: Readonly<{
+    left: Readonly<PinnedFileRef> | undefined;
+    right: Readonly<PinnedFileRef> | undefined;
+  }>,
 ): boolean {
+  const { left, right } = options;
   if (left === undefined || right === undefined) {
     return left === right;
   }

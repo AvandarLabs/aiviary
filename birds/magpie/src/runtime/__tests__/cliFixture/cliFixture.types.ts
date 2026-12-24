@@ -95,7 +95,7 @@ export type CliPtyStep = {
 /** Real-PTY runner options attached to `RunCliOptions` for terminal tests. */
 export type CliPtyOptions = {
   steps: readonly CliPtyStep[];
-  /** Optional slave permissions, used to prevent Node from reopening it. */
+  /** Optional slave permissions to prevent Node from reopening the PTY. */
   slaveMode?: number;
   /** Optional PTY window rows (defaults to 30). */
   rows?: number;

@@ -27,7 +27,7 @@ afterEach(async () => {
 });
 
 describe("magpie --magpie-plan full-depth CLI workflow integration", () => {
-  it("runs piped full depth, preserves recommended B across dismissal and resume, drafts, and enforces offline approval and double-decision rules", async () => {
+  it("preserves the dismissed recommendation across resume and records one offline approval", async () => {
     const fixture = await createTrackedFixture({
       tracked: cliPlanningFixtures,
       handlers: {

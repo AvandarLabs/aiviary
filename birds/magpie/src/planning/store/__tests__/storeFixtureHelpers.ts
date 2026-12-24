@@ -65,57 +65,55 @@ export async function hashFileBytes(filePath: string): Promise<string> {
   return createHash("sha256").update(rawBytes).digest("hex");
 }
 
+const _FULL_EXPLORATION_QUESTIONS = [
+  {
+    id: "Q1",
+    kind: "approach",
+    prompt: "How should invalid calendar dates be reported?",
+    options: [
+      {
+        id: "A",
+        label: "Throw RangeError",
+        consequences: "Callers must catch exceptions.",
+      },
+      {
+        id: "B",
+        label: "Return typed invalid-date result",
+        consequences: "Callers inspect explicit result variants.",
+      },
+    ],
+    recommendedOptionId: "B",
+    recommendationReason: "Typed results stay explicit across callers.",
+    changeCondition: "Switch to throwing if callers require throws.",
+  },
+  {
+    id: "Q2",
+    kind: "clarification",
+    prompt: "Should leap-year checks support four-digit Gregorian rules?",
+    options: [
+      {
+        id: "A",
+        label: "Apply full Gregorian leap-year rules",
+        consequences: "Handles century years accurately.",
+      },
+      {
+        id: "B",
+        label: "Only check divisibility by four",
+        consequences: "Misses century exceptions like 1900.",
+      },
+    ],
+    recommendedOptionId: "A",
+    recommendationReason: "Standard Gregorian rules avoid 1900 bugs.",
+    changeCondition: "Simplify only for non-Gregorian calendars.",
+  },
+] as const;
+
 /** Builds a validated exploration payload for `full` or `standard` depth. */
 export function makeExplorationFixture(depth: PlanningDepth): {
   findings: Finding[];
   questions: Question[];
 } {
-  const questions =
-    depth === "full"
-      ? [
-          {
-            id: "Q1",
-            kind: "approach",
-            prompt: "How should invalid calendar dates be reported?",
-            options: [
-              {
-                id: "A",
-                label: "Throw RangeError",
-                consequences: "Callers must catch exceptions.",
-              },
-              {
-                id: "B",
-                label: "Return typed invalid-date result",
-                consequences: "Callers inspect explicit result variants.",
-              },
-            ],
-            recommendedOptionId: "B",
-            recommendationReason: "Typed results stay explicit across callers.",
-            changeCondition: "Switch to throwing if callers require throws.",
-          },
-          {
-            id: "Q2",
-            kind: "clarification",
-            prompt:
-              "Should leap-year checks support four-digit Gregorian rules?",
-            options: [
-              {
-                id: "A",
-                label: "Apply full Gregorian leap-year rules",
-                consequences: "Handles century years accurately.",
-              },
-              {
-                id: "B",
-                label: "Only check divisibility by four",
-                consequences: "Misses century exceptions like 1900.",
-              },
-            ],
-            recommendedOptionId: "A",
-            recommendationReason: "Standard Gregorian rules avoid 1900 bugs.",
-            changeCondition: "Simplify only for non-Gregorian calendars.",
-          },
-        ]
-      : [];
+  const questions = depth === "full" ? _FULL_EXPLORATION_QUESTIONS : [];
   const parsed = parseExploration({
     depth,
     text: JSON.stringify({
@@ -132,6 +130,38 @@ export function makeExplorationFixture(depth: PlanningDepth): {
     }),
   });
   return { findings: parsed.findings, questions: parsed.questions };
+}
+
+const _DATE_VERIFICATION_TASK = {
+  id: "T2",
+  action: "Verify valid and invalid date cases in unit tests.",
+  files: ["test/date.test.ts"],
+  links: [
+    {
+      criterionId: "C2",
+      manual: {
+        steps: "Run date parser against 2026-02-28.",
+        expected: "Returns valid parsed date.",
+      },
+    },
+  ],
+} as const;
+
+function _createDraftFixtureSpec(goal: string): Draft["spec"] {
+  return {
+    goal: goal,
+    criteria: [
+      {
+        id: "C1",
+        statement: "February 30 returns an invalid-date result.",
+      },
+      {
+        id: "C2",
+        statement: "Valid calendar dates parse cleanly.",
+      },
+    ],
+    exclusions: ["Do not add timezone conversion or locale formatting."],
+  };
 }
 
 /** Builds a validated draft fixture referencing `src/date.ts` and `dates`. */
@@ -160,20 +190,7 @@ export function makeDraftFixture(
     checkIds: useDeclaredCheck ? ["dates"] : [],
     text: JSON.stringify({
       version: 1,
-      spec: {
-        goal: options.goal ?? PLAN_GOAL,
-        criteria: [
-          {
-            id: "C1",
-            statement: "February 30 returns an invalid-date result.",
-          },
-          {
-            id: "C2",
-            statement: "Valid calendar dates parse cleanly.",
-          },
-        ],
-        exclusions: ["Do not add timezone conversion or locale formatting."],
-      },
+      spec: _createDraftFixtureSpec(options.goal ?? PLAN_GOAL),
       plan: {
         tasks: [
           {
@@ -182,20 +199,7 @@ export function makeDraftFixture(
             files: firstFiles,
             links: [firstLink],
           },
-          {
-            id: "T2",
-            action: "Verify valid and invalid date cases in unit tests.",
-            files: ["test/date.test.ts"],
-            links: [
-              {
-                criterionId: "C2",
-                manual: {
-                  steps: "Run date parser against 2026-02-28.",
-                  expected: "Returns valid parsed date.",
-                },
-              },
-            ],
-          },
+          _DATE_VERIFICATION_TASK,
         ],
       },
     }),
@@ -212,7 +216,7 @@ export function wrapFileHandle(
 ): FileHandle {
   const { handle, onWrite, onSync } = options;
   return new Proxy(handle, {
-    get(target, property, receiver) {
+    get: (target, property, receiver) => {
       if (property === "write" && onWrite !== undefined) {
         return onWrite;
       }

@@ -14,7 +14,7 @@ import type {
 } from "../../guards/safety/safety.types.ts";
 import { assertOwnedBirdHome } from "../sharedHelpers/birdHomeHelpers.ts";
 import {
-  toFileIdentity,
+  createFileIdentityFromDecimalIdentity,
   type DecimalFileIdentity,
 } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
@@ -30,7 +30,7 @@ import {
   NEW_RUN_REMEDY,
   PRIVATE_DIR_MODE,
   PROGRESS_FILENAME,
-} from "./storeConstants.ts";
+} from "./store.constants.ts";
 import { assertValidPlanRunId } from "./storePrimitivesHelpers.ts";
 import { PlanRunLockedError } from "./storeLockError.ts";
 
@@ -272,7 +272,9 @@ export async function assertPrivatePlanFileOnDisk(
   assertPrivateRegularFileStats({
     stats,
     label: options.label,
-    expectedIdentity: toFileIdentity(options.expectedIdentity),
+    expectedIdentity: createFileIdentityFromDecimalIdentity(
+      options.expectedIdentity,
+    ),
     expectedSize: options.expectedSize,
   });
 }

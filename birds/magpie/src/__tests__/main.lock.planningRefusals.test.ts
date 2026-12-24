@@ -264,13 +264,11 @@ describe("magpieModelLock planning RPC refusals", () => {
     try {
       await cases.reduce<Promise<void>>(async (previous, testCase) => {
         await previous;
-        await withLockEnvironment(
-          {
-            argv: testCase.argv,
-            cwd: fixture.cwd,
-            packageDir: fixture.packageDir,
-          },
-          async (wireRequests) => {
+        await withLockEnvironment({
+          argv: testCase.argv,
+          cwd: fixture.cwd,
+          packageDir: fixture.packageDir,
+          runTest: async (wireRequests) => {
             const mock = createPlanningLockMockPi(testCase.flags);
             magpieModelLock(mock.pi);
             const ctxHandle = createPlanningLockContext({
@@ -311,7 +309,7 @@ describe("magpieModelLock planning RPC refusals", () => {
               ctxHandle.ctx,
             );
           },
-        );
+        });
       }, Promise.resolve());
     } finally {
       fixture.cleanup();

@@ -22,8 +22,8 @@ import {
   DEFAULT_GOAL,
   IGNORED_SENTINEL,
   SECRET_VALUE,
-  type SafetySentinelPaths,
-} from "./cliPlanningSafetyTestTypes.ts";
+} from "./cliPlanningSafetyFixtures.ts";
+import type { SafetySentinelPaths } from "./cliPlanningSafety.types.ts";
 
 /** Configures a Git repo with dirty edit and `core.fsmonitor` sentinel. */
 async function _configureGitSafetyState(
@@ -252,30 +252,34 @@ function _createStageTwoDeniedBatch(
   ];
 }
 
+function _buildSafetyExplorationReply(): string {
+  return JSON.stringify({
+    version: 1,
+    findings: [
+      {
+        observation: "Date parser returns null on line 1.",
+        path: "src/date.ts",
+        line: 1,
+        excerpt: "return null",
+      },
+      {
+        observation: "Paged file line 12 matches offset 11 limit 2.",
+        path: "src/paged.ts",
+        line: 12,
+        excerpt: "paged-line-12",
+      },
+    ],
+    questions: [],
+  });
+}
+
 /** Creates valid Stage 1 exploration and Stage 2 draft reply payloads. */
 export function createSafetyStageReplies(): {
   exploration: string;
   draft: string;
 } {
   return {
-    exploration: JSON.stringify({
-      version: 1,
-      findings: [
-        {
-          observation: "Date parser returns null on line 1.",
-          path: "src/date.ts",
-          line: 1,
-          excerpt: "return null",
-        },
-        {
-          observation: "Paged file line 12 matches offset 11 limit 2.",
-          path: "src/paged.ts",
-          line: 12,
-          excerpt: "paged-line-12",
-        },
-      ],
-      questions: [],
-    }),
+    exploration: _buildSafetyExplorationReply(),
     draft: JSON.stringify({
       version: 1,
       spec: {

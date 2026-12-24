@@ -1,12 +1,12 @@
 import { generateStorageHexId } from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
-import { toFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createFileIdentityFromDecimalIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   PublishDraftOptions,
   ReadPlanOptions,
   SaveProgressOptions,
   SavedPlan,
 } from "./store.types.ts";
-import { NEW_RUN_REMEDY } from "./storeConstants.ts";
+import { NEW_RUN_REMEDY } from "./store.constants.ts";
 import {
   assertEligibleForDraftPublication,
   publishDraftUnderLock,
@@ -19,12 +19,12 @@ import {
 } from "./storePrimitivesHelpers.ts";
 import {
   assertProgressUpdateValid,
-  createProgressRecord,
+  createProgressRecordFromInput,
   encodeProgressRecord,
   saveInitialProgress,
   updateExistingProgress,
 } from "./storeProgressHelpers.ts";
-import { readPlanWithIo } from "./storeReadHelpers.ts";
+import { readPlanWithIo } from "./readPlanWithIo.ts";
 import { PLAN_PROGRESS_INPUT_SCHEMA } from "./storeSchemaHelpers.ts";
 import { validateDraftAgainstChecks } from "./storeDraftDecisionSemanticsHelpers.ts";
 import {
@@ -105,7 +105,7 @@ export async function saveProgress(
     scope: options.scope,
     tree: expected.progress.tree,
   });
-  const nextRecord = createProgressRecord({
+  const nextRecord = createProgressRecordFromInput({
     parsedInput,
     createdAt: expected.progress.createdAt,
     updatedAt: timestamp,
@@ -145,10 +145,10 @@ export async function publishDraft(
   return withPlanRunLock({
     scope,
     runId: expected.runId,
-    expectedPlansIdentity: toFileIdentity(
+    expectedPlansIdentity: createFileIdentityFromDecimalIdentity(
       expected.directories.plansDirectoryIdentity,
     ),
-    expectedRunIdentity: toFileIdentity(
+    expectedRunIdentity: createFileIdentityFromDecimalIdentity(
       expected.directories.runDirectoryIdentity,
     ),
     io,

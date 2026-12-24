@@ -15,7 +15,7 @@ import type { PlanStoreIo, SaveProgressOptions } from "../store.types.ts";
 import {
   BLOCKING_MARKER_FILENAME,
   PROGRESS_FILENAME,
-} from "../storeConstants.ts";
+} from "../store.constants.ts";
 import { saveProgress } from "../storeHelpers.ts";
 import { pathExists, wrapFileHandle } from "./storeFixtureHelpers.ts";
 import {

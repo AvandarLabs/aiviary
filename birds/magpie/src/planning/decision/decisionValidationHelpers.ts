@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { PLANNING_RECORD_VERSION } from "../records/recordsPathHelpers.ts";
-import { toFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createFileIdentityFromDecimalIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   EffectivePlanStoreIo,
   PlanDecisionRecord,
@@ -13,7 +13,7 @@ import {
   MAX_DECISION_BYTES,
   NEW_RUN_REMEDY,
   PROGRESS_FILENAME,
-} from "../store/storeConstants.ts";
+} from "../store/store.constants.ts";
 import {
   assertPlanFileAbsent,
   assertPrivatePlanFileOnDisk,
@@ -21,9 +21,9 @@ import {
 import {
   arePinnedFileRefsEqual,
   getPlanTimestamp,
-  toPinnedFileRef,
+  createPinnedFileRefFromPublication,
 } from "../store/storePrimitivesHelpers.ts";
-import { readPlanWithIo } from "../store/storeReadHelpers.ts";
+import { readPlanWithIo } from "../store/readPlanWithIo.ts";
 import {
   DECISION_KIND_SCHEMA,
   DECISION_SOURCE_SCHEMA,
@@ -229,9 +229,18 @@ export function assertDecisionReadBackMatches(
     saved.state !== validated.decision ||
     !receiptOk ||
     saved.draftSha256 !== validated.digest ||
-    !arePinnedFileRefsEqual(saved.files.progress, current.files.progress) ||
-    !arePinnedFileRefsEqual(saved.files.draft, current.files.draft) ||
-    !arePinnedFileRefsEqual(saved.files.decision, toPinnedFileRef(published))
+    !arePinnedFileRefsEqual({
+      left: saved.files.progress,
+      right: current.files.progress,
+    }) ||
+    !arePinnedFileRefsEqual({
+      left: saved.files.draft,
+      right: current.files.draft,
+    }) ||
+    !arePinnedFileRefsEqual({
+      left: saved.files.decision,
+      right: createPinnedFileRefFromPublication(published),
+    })
   ) {
     throw new Error(
       `Read-back decision or reviewed draft identity failed verification. ${NEW_RUN_REMEDY}`,
@@ -250,10 +259,10 @@ export async function readAndMatchUnlockedPlan(
   const current = await readPlanWithIo({
     scope: options.scope,
     id: options.expected.runId,
-    expectedPlansIdentity: toFileIdentity(
+    expectedPlansIdentity: createFileIdentityFromDecimalIdentity(
       options.expected.directories.plansDirectoryIdentity,
     ),
-    expectedRunIdentity: toFileIdentity(
+    expectedRunIdentity: createFileIdentityFromDecimalIdentity(
       options.expected.directories.runDirectoryIdentity,
     ),
     allowLock: false,

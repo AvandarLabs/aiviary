@@ -2427,6 +2427,10 @@ remain historical evidence at their stated revisions.
 
 ## M6 Planning Records, Depth Boundaries, and Verification Linkage
 
+`runPlanningTerminalHelpers.ts` handles abortable terminal prompts and result
+rendering. `collectInteractiveAnswers.ts` asks outstanding questions in order
+and persists each choice before advancing to the next question.
+
 `birds/magpie/src/planning/records/` and
 `birds/magpie/src/planning/applyAnswers/applyAnswers.ts` validate M6 planning stage responses,
 question resolutions, and criterion-to-task verification coverage without
@@ -2536,7 +2540,7 @@ progress observations, or ledgers.
   and no M4 progress state. Passing initial paths as `retainedPaths` on
   rescans catches same-size edits, mode changes, deletions, and edits or
   deletions of initially visible files hidden by later ignore rules.
-- **Bounded path listing and live target validation (`buildEligiblePathListing`, `assertPlanTargets`):**
+- **Bounded path listing and live target validation (`createEligibleListingFromPaths`, `assertPlanTargets`):**
   Present scan rows are filtered through the shared planning-read lexical
   predicate (`isSafePlanningRelativePath`, rejecting leading `@` aliases,
   `~/` home aliases, `file:` URLs, backslashes, Unicode spaces, and >2 KiB
@@ -2970,7 +2974,7 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   the controller pins the workspace tree with the declaration digest
   (`makeDeclarationDigestFromChecks([])` on omission), loads any explicit M5
   baseline, and opens one guarded read-only RPC child (`openConversation()`).
-  Stage 1 (`buildExplorationPrompt()`) sends a fixed user prefix with a
+  Stage 1 (`buildExplorationPromptFromInputs()`) sends a fixed user prefix with a
   depth-appropriate valid JSON example (distinct option labels; `approach`
   for `full` and `clarification` for `standard`) and an explicit rule requiring
   every question (both `approach` and `clarification`) to carry 2 or 3 distinct
@@ -2987,7 +2991,7 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   persisted before advancing; cancellation exits nonzero with saved progress.
   Question menu labels fit the terminal width while full details remain above.
   Once all questions are resolved (including zero-question `standard` runs),
-  Stage 2 (`buildDraftPrompt()`) requests the joint spec and plan in the same
+  Stage 2 (`buildDraftPromptFromProgress()`) requests the joint spec and plan in the same
   conversation with a valid JSON example derived from `declaredCheckIds`
   (showing `{"criterionId":"C1","manual":{"steps":"Inspect the result","expected":"The criterion holds"}}`
   when empty and a real declared check ID plus the `manual` object alternative
@@ -3002,7 +3006,7 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   a failed draft); `--status`, partial `--answers`, `--decline`, and
   `--approve <64-hex>` require no running Ollama server or child RPC launch.
 - **Unified read-back review and stdout/stderr contract (`birds/magpie/src/planning/review/`):**
-  `buildReview()` derives terminal and stdout JSON reviews from read-back
+  `createReviewFromSavedPlan()` derives terminal and stdout JSON reviews from read-back
   disk state, displaying saved question prompts alongside assumptions and answers,
   with assumptions first, followed by findings and generated
   citations, answers, historical baseline results or
@@ -3042,7 +3046,7 @@ tests, and an end-to-end supervised D27 live canary against local Ollama
   client `0.40.25`), offline `uv` Python `3.14.10`, Harbor `0.30.0`, FastAPI
   `0.168.3` (`UV_EXCLUDE_NEWER=2026-12-20T00:00:00Z`).
 - **Real-PTY harness and terminal parity (`drivePlanningPty.py`,
-  `cliPlanningPty.integration.test.ts`):** `cliFixtureProcessHelpers.ts`
+  `cliPlanning.pty.integration.test.ts`):** `cliFixtureProcessHelpers.ts`
   and `cliFixture.types.ts` add an optional test-side `pty` script on
   `RunCliOptions` (keeping production free of test switches) driven by
   `python3 -B birds/magpie/src/planning/__tests__/drivePlanningPty.py` via

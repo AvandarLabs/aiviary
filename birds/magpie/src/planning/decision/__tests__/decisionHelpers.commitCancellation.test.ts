@@ -17,7 +17,7 @@ import {
   DRAFT_FILENAME,
   LOCK_FILENAME,
   PROGRESS_FILENAME,
-} from "../../store/storeConstants.ts";
+} from "../../store/store.constants.ts";
 import { readPlan } from "../../store/storeHelpers.ts";
 import { decidePlan } from "../decisionHelpers.ts";
 

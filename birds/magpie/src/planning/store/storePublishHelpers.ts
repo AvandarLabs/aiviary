@@ -10,7 +10,7 @@ import type {
   HeldPlanLock,
   PublishExclusivePlanFileOptions,
 } from "./store.types.ts";
-import { MAX_PROGRESS_BYTES, PROGRESS_FILENAME } from "./storeConstants.ts";
+import { MAX_PROGRESS_BYTES, PROGRESS_FILENAME } from "./store.constants.ts";
 import { syncPrivateDirectory } from "./storeDirectoryHelpers.ts";
 import {
   assertStagedPlanTempFile,

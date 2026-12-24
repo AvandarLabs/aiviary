@@ -12,7 +12,7 @@ import type {
   WorkspaceScope,
 } from "../../guards/safety/safety.types.ts";
 import type { EffectivePlanStoreIo, HeldPlanLock } from "./store.types.ts";
-import { PRIVATE_FILE_MODE } from "./storeConstants.ts";
+import { PRIVATE_FILE_MODE } from "./store.constants.ts";
 import { writeAllFileBytes } from "./storeDirectoryHelpers.ts";
 import { assertHeldLockIntact } from "./storeLockHelpers.ts";
 

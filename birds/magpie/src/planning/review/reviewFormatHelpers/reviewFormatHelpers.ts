@@ -1,16 +1,16 @@
-import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
-import type { Question } from "../records/records.types.ts";
+import { escapeForDisplay } from "../../../guards/safety/safetyConfirmHelpers.ts";
+import type { Question } from "../../records/records.types.ts";
 import type {
   PlanAssumption,
   SelectedApproach,
-} from "../sharedHelpers/progressDerivationHelpers.ts";
+} from "../../sharedHelpers/progressDerivationHelpers.ts";
 import type {
   FormatReviewForTerminalOptions,
   Review,
   ReviewAnswer,
   ReviewBaseline,
   ReviewFinding,
-} from "./review.types.ts";
+} from "../review.types.ts";
 
 /** Formats read-back cited findings safely for stderr display. */
 export function formatFindingsForTerminal(
@@ -159,8 +159,8 @@ function _formatScopeAndFooterLines(
     omissionEntries.length === 0
       ? "none"
       : omissionEntries
-          .map(([key, count]) => {
-            return `${escapeForDisplay(key)}=${count}`;
+          .map(([key, omissionCount]) => {
+            return `${escapeForDisplay(key)}=${omissionCount}`;
           })
           .join(", ");
   const lines = [

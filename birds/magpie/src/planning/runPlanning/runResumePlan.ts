@@ -1,8 +1,9 @@
+import { collectInteractiveAnswers } from "./collectInteractiveAnswers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { applyAnswers } from "../applyAnswers/applyAnswers.ts";
 import type { PlanningResumeRequest } from "../args/args.types.ts";
 import { revalidatePlan } from "../decision/decisionHelpers.ts";
-import { buildNextCommand } from "../review/reviewHelpers.ts";
+import { buildNextCommandFromSavedPlan } from "../review/reviewHelpers.ts";
 import type { SavedPlan } from "../store/store.types.ts";
 import { readPlan, saveProgress } from "../store/storeHelpers.ts";
 import { createPlanningScope } from "../workspace/workspaceHelpers.ts";
@@ -17,7 +18,6 @@ import {
 } from "./runPlanningDraftHelpers.ts";
 import {
   assertNotAborted,
-  collectInteractiveAnswers,
   emitPlanningResult,
   renderReadBackReview,
 } from "./runPlanningTerminalHelpers.ts";
@@ -173,7 +173,7 @@ async function _collectUnansweredOnResume(
   if (!isInteractive) {
     throw _createResumeError({
       message: `Questions remain for run ${plan.runId}. Pass --answers, --assume-defaults, or --status.`,
-      fix: `Answer them with: ${buildNextCommand(plan)}`,
+      fix: `Answer them with: ${buildNextCommandFromSavedPlan(plan)}`,
     });
   }
   assertNotAborted(signal);
@@ -193,7 +193,7 @@ async function _runResumeContinue(
     if (!isInteractive) {
       throw _createResumeError({
         message: `Draft is pending for run ${plan.runId}. Review it with --status before deciding.`,
-        fix: `Review it with --status, then run: ${buildNextCommand(plan)}`,
+        fix: `Review it with --status, then run: ${buildNextCommandFromSavedPlan(plan)}`,
       });
     }
     return finalizePendingDraft({

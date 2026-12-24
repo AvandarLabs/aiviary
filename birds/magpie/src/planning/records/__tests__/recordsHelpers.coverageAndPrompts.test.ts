@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { makeDeclarationDigestFromChecks } from "../../../guards/evidence/declarations/declarationsHelpers.ts";
 import {
-  buildDraftPrompt,
-  buildExplorationPrompt,
+  buildDraftPromptFromProgress,
+  buildExplorationPromptFromInputs,
 } from "../../runPlanning/runPlanningPromptHelpers.ts";
 import type { PlanProgressRecord } from "../../store/store.types.ts";
 import type { TreeBinding } from "../../workspace/workspace.types.ts";
@@ -115,10 +115,10 @@ describe("parseDraft coverage ordering, bounds, and prompt examples", () => {
         ],
       },
     });
-    const exact64KiBDraft = padJsonToExactUtf8Bytes(
-      multiMethodPayload,
-      MAX_PLANNING_RESPONSE_BYTES,
-    );
+    const exact64KiBDraft = padJsonToExactUtf8Bytes({
+      payload: multiMethodPayload,
+      targetBytes: MAX_PLANNING_RESPONSE_BYTES,
+    });
     expect(
       parseDraft({ text: exact64KiBDraft, checkIds: ["dates", "types"] }).plan
         .tasks[0]?.links,
@@ -160,7 +160,7 @@ describe("parseDraft coverage ordering, bounds, and prompt examples", () => {
     };
 
     // Stage 1: full depth example passes parseExploration("full").
-    const fullPrompt = buildExplorationPrompt({
+    const fullPrompt = buildExplorationPromptFromInputs({
       goal: "Reject impossible dates",
       depth: "full",
       declarations: {
@@ -184,7 +184,7 @@ describe("parseDraft coverage ordering, bounds, and prompt examples", () => {
     );
 
     // Stage 1: standard depth example has no approach question.
-    const standardPrompt = buildExplorationPrompt({
+    const standardPrompt = buildExplorationPromptFromInputs({
       goal: "Reject impossible dates",
       depth: "standard",
       declarations: {
@@ -230,7 +230,7 @@ describe("parseDraft coverage ordering, bounds, and prompt examples", () => {
       questions: [],
       resolutions: [],
     };
-    const emptyChecksPrompt = buildDraftPrompt(baseProgress);
+    const emptyChecksPrompt = buildDraftPromptFromProgress(baseProgress);
     const emptyChecksExample = extractJsonExample(emptyChecksPrompt);
     expect(emptyChecksExample).toContain(
       '{"criterionId":"C1","manual":{"steps":"Inspect the result","expected":"The criterion holds"}}',
@@ -250,7 +250,7 @@ describe("parseDraft coverage ordering, bounds, and prompt examples", () => {
     // Stage 2: declared checks uses a real check ID plus manual alternative.
     const declaredChecks = [{ id: "dates", command: "pnpm test dates" }];
     const declaredDigest = makeDeclarationDigestFromChecks(declaredChecks);
-    const declaredPrompt = buildDraftPrompt({
+    const declaredPrompt = buildDraftPromptFromProgress({
       ...baseProgress,
       tree: { ...baseTree, declarationDigest: declaredDigest },
       declarations: {

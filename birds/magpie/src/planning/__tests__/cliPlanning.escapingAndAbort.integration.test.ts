@@ -45,7 +45,7 @@ describe("magpie --magpie-plan escaping, baseline, and abort integration", () =>
       "utf8",
     );
 
-    // Create one real M5 baseline run first.
+    // Create a baseline run before starting planning.
     const m5Run = await fixture.runCli({
       args: ["--no-session", "-p", "OK", "--magpie-checks", PASSING_CHECK_JSON],
     });
@@ -95,7 +95,7 @@ describe("magpie --magpie-plan escaping, baseline, and abort integration", () =>
     expect(planCli.stderr).toContain("\\x1b[31m");
     expect(planCli.stderr).toContain("\\u202e");
 
-    // Historical M5 baseline appears in both JSON and stderr.
+    // Historical baseline results appear in JSON and on stderr.
     const payload = JSON.parse(planCli.stdout) as {
       state: string;
       review: {
@@ -212,20 +212,22 @@ describe("magpie --magpie-plan escaping, baseline, and abort integration", () =>
     // Abort right before stdout emission (deterministically on stderr review).
     const preStdoutController = new AbortController();
     const stdoutWrites: string[] = [];
-    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(((
-      chunk: string | Uint8Array,
-    ): boolean => {
-      stdoutWrites.push(
-        typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"),
-      );
-      return true;
-    }) as typeof process.stdout.write);
+    const stdoutSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation((chunk: string | Uint8Array): boolean => {
+        stdoutWrites.push(
+          typeof chunk === "string"
+            ? chunk
+            : Buffer.from(chunk).toString("utf8"),
+        );
+        return true;
+      });
     const stderrSpy = vi
       .spyOn(process.stderr, "write")
-      .mockImplementation((() => {
+      .mockImplementation(() => {
         preStdoutController.abort();
         return true;
-      }) as typeof process.stderr.write);
+      });
     let preStdoutCode = 0;
     try {
       preStdoutCode = await runPlanning({
@@ -258,7 +260,8 @@ describe("magpie --magpie-plan escaping, baseline, and abort integration", () =>
     expect(preAbortedHelp.stdout).toBe("");
 
     // Interruption after the approval commit point (right before stdout emit):
-    // exits nonzero with empty stdout, reports durable approval, and directs to --status.
+    // exits nonzero with empty stdout, reports durable approval, and directs to
+    // --status.
     const draftFixture = await createTrackedFixture({
       tracked: cliPlanningFixtures,
       handlers: {
@@ -300,17 +303,17 @@ describe("magpie --magpie-plan escaping, baseline, and abort integration", () =>
     const postStderrChunks: string[] = [];
     const postStdoutSpy = vi
       .spyOn(process.stdout, "write")
-      .mockImplementation(((chunk: string | Uint8Array): boolean => {
+      .mockImplementation((chunk: string | Uint8Array): boolean => {
         postStdoutChunks.push(
           typeof chunk === "string"
             ? chunk
             : Buffer.from(chunk).toString("utf8"),
         );
         return true;
-      }) as typeof process.stdout.write);
+      });
     const postStderrSpy = vi
       .spyOn(process.stderr, "write")
-      .mockImplementation(((chunk: string | Uint8Array): boolean => {
+      .mockImplementation((chunk: string | Uint8Array): boolean => {
         const text =
           typeof chunk === "string"
             ? chunk
@@ -320,7 +323,7 @@ describe("magpie --magpie-plan escaping, baseline, and abort integration", () =>
           postCommitController.abort();
         }
         return true;
-      }) as typeof process.stderr.write);
+      });
     let postCommitExitCode = 0;
     try {
       postCommitExitCode = await runPlanning({

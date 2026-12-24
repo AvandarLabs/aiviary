@@ -44,7 +44,7 @@ type VerifyPlanningSettlementCwdOptions = {
 function _isPlanningSettlementCleanSync(
   options: Readonly<SettlePlanningGuardOptions>,
 ): boolean {
-  const { controller, run, event, ctx, mode, planning } = options;
+  const { controller, run, event, ctx: context, mode, planning } = options;
   return (
     event.aborted === false &&
     run.evidence.completion.lastAssistantStopReason === "stop" &&
@@ -57,12 +57,12 @@ function _isPlanningSettlementCleanSync(
     !run.isDisposed() &&
     run.getStopReason() === undefined &&
     !run.getEvidenceSignal().aborted &&
-    !isContextAborted(ctx) &&
+    !isContextAborted(context) &&
     !isContextAborted(run.getContext()) &&
-    !hasPendingContextMessages(ctx) &&
+    !hasPendingContextMessages(context) &&
     run.remainingMs() > 0 &&
     mode === "rpc" &&
-    readContextMode(ctx) === "rpc" &&
+    readContextMode(context) === "rpc" &&
     planning.isReady() &&
     planning.getWorkspace() !== undefined &&
     planning.getRunPromptOrdinal(run) !== undefined
@@ -73,9 +73,9 @@ function _isPlanningSettlementCleanSync(
 async function _verifyPlanningSettlementCwd(
   options: Readonly<VerifyPlanningSettlementCwdOptions>,
 ): Promise<boolean> {
-  const { controller, ctx, expectedCwd, planning } = options;
+  const { controller, ctx: context, expectedCwd, planning } = options;
   const workspace = planning.getWorkspace();
-  const rawCwd = readContextCwd(ctx);
+  const rawCwd = readContextCwd(context);
   if (
     workspace === undefined ||
     workspace.cwd !== expectedCwd ||
@@ -102,7 +102,7 @@ function _emitPlanningSettledStatusIfClean(
     expectedWorkspaceCwd: string;
   },
 ): void {
-  const { run, ctx, planning, expectedWorkspaceCwd } = options;
+  const { run, ctx: context, planning, expectedWorkspaceCwd } = options;
   const liveWorkspace = planning.getWorkspace();
   if (
     liveWorkspace === undefined ||
@@ -116,7 +116,7 @@ function _emitPlanningSettledStatusIfClean(
     return;
   }
   try {
-    ctx.ui.setStatus(
+    context.ui.setStatus(
       MAGPIE_PLAN_STATUS_KEY,
       formatPlanningStatusText({
         version: 1,
@@ -136,7 +136,14 @@ function _emitPlanningSettledStatusIfClean(
 export async function settlePlanningGuardRun(
   options: Readonly<SettlePlanningGuardOptions>,
 ): Promise<void> {
-  const { controller, run, event, ctx, planning, reportStoppedRun } = options;
+  const {
+    controller,
+    run,
+    event,
+    ctx: context,
+    planning,
+    reportStoppedRun,
+  } = options;
   if (event.aborted !== false) {
     run.abortEvidence();
   }
@@ -146,7 +153,7 @@ export async function settlePlanningGuardRun(
     workspace !== undefined && _isPlanningSettlementCleanSync(options)
       ? await _verifyPlanningSettlementCwd({
           controller,
-          ctx,
+          ctx: context,
           expectedCwd: workspace.cwd,
           planning,
         })
@@ -155,7 +162,7 @@ export async function settlePlanningGuardRun(
     controller,
     run,
     eventAborted: event.aborted !== false,
-    ctx,
+    ctx: context,
   });
   run.clearTimer();
   const snapshot = run.freeze();

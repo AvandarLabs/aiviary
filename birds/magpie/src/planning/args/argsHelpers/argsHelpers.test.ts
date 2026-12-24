@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { isPlanningInvocation } from "../../invocationHelpers.ts";
-import { buildPlanningHelp, parsePlanningArgs } from "../argsHelpers.ts";
+import { buildPlanningHelp, parsePlanningArgs } from "./argsHelpers.ts";
 
 const VALID_RUN_ID = "0123456789abcdef0123456789abcdef";
 const VALID_BASELINE_ID = "0123456789abcdef";
@@ -211,8 +211,8 @@ describe("parsePlanningArgs", () => {
       ["--models", "other"],
       ["--provider", "openai"],
       ["--skill", "./SKILL.md"],
-      ["-e", "./ext.ts"],
-      ["--extension", "./ext.ts"],
+      ["-e", "../__tests__/ext.ts"],
+      ["--extension", "../__tests__/ext.ts"],
       ["--agent-dir", "/tmp/x"],
       ["--session-dir", "/tmp/x"],
       ["--api-key", "secret"],

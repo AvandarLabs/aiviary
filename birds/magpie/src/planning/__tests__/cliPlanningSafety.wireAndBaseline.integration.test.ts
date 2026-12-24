@@ -20,12 +20,12 @@ import {
   assertMeasuredStageWireMetrics,
   measureStageTwoWire,
 } from "./cliPlanningSafetyFlowHelpers.ts";
-import { DEFAULT_GOAL, safetyFixtures } from "./cliPlanningSafetyTestTypes.ts";
+import { DEFAULT_GOAL, safetyFixtures } from "./cliPlanningSafetyFixtures.ts";
 import {
   buildDraftJson,
   buildStandardZeroQuestionsJson,
 } from "./cliPlanningTestHelpers.ts";
-import { snapshotWorkspace } from "./cliPlanningSafetyWatchHelpers.ts";
+import { snapshotWorkspace } from "./cliPlanningSafetyWatchHelpers/cliPlanningSafetyWatchHelpers.ts";
 import {
   assertWireSchemaParity,
   computeStageWireMetrics,

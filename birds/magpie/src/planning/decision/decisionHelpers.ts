@@ -1,18 +1,18 @@
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
-import { toFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createFileIdentityFromDecimalIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type { EffectivePlanStoreIo, SavedPlan } from "../store/store.types.ts";
 import {
   DECISION_FILENAME,
   MAX_DECISION_BYTES,
-} from "../store/storeConstants.ts";
+} from "../store/store.constants.ts";
 import { withPlanRunLock } from "../store/storeLockHelpers.ts";
 import {
   arePinnedFileRefsEqual,
   makeEffectivePlanStoreIo,
 } from "../store/storePrimitivesHelpers.ts";
 import { publishExclusivePlanFile } from "../store/storePublishHelpers.ts";
-import { readPlanWithIo } from "../store/storeReadHelpers.ts";
-import { revalidateWorkspaceAndBaseline } from "../store/storeRevalidateHelpers.ts";
+import { readPlanWithIo } from "../store/readPlanWithIo.ts";
+import { revalidateWorkspaceAndBaseline } from "../store/revalidateWorkspaceAndBaseline.ts";
 import { collectDraftTargetFiles } from "../store/storeDraftDecisionSemanticsHelpers.ts";
 import type {
   DecidePlanOptions,
@@ -43,15 +43,32 @@ type PublishDecisionOptions = Omit<DecideUnderLockOptions, "expected"> & {
  * and directing the caller to inspect it via `--status`.
  */
 export function createPostCommitInterruptError(
-  plan: Readonly<SavedPlan>,
-  cause?: unknown,
+  options: Readonly<{ plan: Readonly<SavedPlan>; cause?: unknown }>,
 ): Error {
+  const { plan, cause } = options;
   const outcomeLabel = plan.state === "approved" ? "approval" : "decline";
   const digestNote =
     plan.draftSha256 === undefined ? "" : ` (draft ${plan.draftSha256})`;
   return new Error(
     `Planning ${outcomeLabel} was interrupted after publication became durable for run ${plan.runId}${digestNote}. Inspect saved state with: magpie --magpie-plan --resume ${plan.runId} --status`,
     cause === undefined ? undefined : { cause },
+  );
+}
+
+function _decisionMatchesSavedState(
+  options: Readonly<{
+    saved: Readonly<SavedPlan>;
+    reconciled: Readonly<SavedPlan>;
+  }>,
+): boolean {
+  const { saved, reconciled } = options;
+  return (
+    reconciled.state === saved.state &&
+    reconciled.draftSha256 === saved.draftSha256 &&
+    arePinnedFileRefsEqual({
+      left: reconciled.files.decision,
+      right: saved.files.decision,
+    })
   );
 }
 
@@ -70,10 +87,10 @@ async function _reconcileAndThrowPostCommitInterrupt(
     reconciled = await readPlanWithIo({
       scope,
       id: saved.runId,
-      expectedPlansIdentity: toFileIdentity(
+      expectedPlansIdentity: createFileIdentityFromDecimalIdentity(
         saved.directories.plansDirectoryIdentity,
       ),
-      expectedRunIdentity: toFileIdentity(
+      expectedRunIdentity: createFileIdentityFromDecimalIdentity(
         saved.directories.runDirectoryIdentity,
       ),
       allowLock: false,
@@ -85,17 +102,16 @@ async function _reconcileAndThrowPostCommitInterrupt(
       { cause: error },
     );
   }
-  if (
-    reconciled.state !== saved.state ||
-    reconciled.draftSha256 !== saved.draftSha256 ||
-    !arePinnedFileRefsEqual(reconciled.files.decision, saved.files.decision)
-  ) {
+  if (!_decisionMatchesSavedState({ reconciled, saved })) {
     throw new Error(
       `Planning decision was interrupted after the publication commit point for run ${saved.runId}; durable state mismatch. Inspect with: magpie --magpie-plan --resume ${saved.runId} --status`,
       { cause: signal.reason },
     );
   }
-  throw createPostCommitInterruptError(reconciled, signal.reason);
+  throw createPostCommitInterruptError({
+    plan: reconciled,
+    cause: signal.reason,
+  });
 }
 
 /** Revalidates the live workspace after staging and before the link gate. */
@@ -222,10 +238,10 @@ export async function decidePlan(
   const saved = await withPlanRunLock({
     scope: options.scope,
     runId: options.expected.runId,
-    expectedPlansIdentity: toFileIdentity(
+    expectedPlansIdentity: createFileIdentityFromDecimalIdentity(
       options.expected.directories.plansDirectoryIdentity,
     ),
-    expectedRunIdentity: toFileIdentity(
+    expectedRunIdentity: createFileIdentityFromDecimalIdentity(
       options.expected.directories.runDirectoryIdentity,
     ),
     io,

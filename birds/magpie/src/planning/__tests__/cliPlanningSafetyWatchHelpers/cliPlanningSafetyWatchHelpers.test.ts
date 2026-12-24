@@ -2,13 +2,13 @@ import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { WATCH_PROBE_FILENAME } from "./cliPlanningSafetyTestTypes.ts";
+import { WATCH_PROBE_FILENAME } from "../cliPlanningSafetyFixtures.ts";
 import {
   createMeasuredWatchCallback,
   startVerifiedFixtureWatcher,
 } from "./cliPlanningSafetyWatchHelpers.ts";
 
-it("reliably verifies repeated watcher starts without measuring probes", async () => {
+it("repeated watcher starts leave the directory and event measurements empty", async () => {
   const directory = await mkdtemp(join(tmpdir(), "magpie-watch-"));
   try {
     await Array.from({ length: 20 }).reduce(async (previous) => {
@@ -32,7 +32,7 @@ it("records a deterministically supplied probe filename during measurement", () 
     eventType: string;
     filename: string | undefined;
   }> = [];
-  const callback = createMeasuredWatchCallback("/fixture", events);
+  const callback = createMeasuredWatchCallback({ target: "/fixture", events });
   callback("change", WATCH_PROBE_FILENAME);
   expect(events).toEqual([
     { target: "/fixture", eventType: "change", filename: WATCH_PROBE_FILENAME },

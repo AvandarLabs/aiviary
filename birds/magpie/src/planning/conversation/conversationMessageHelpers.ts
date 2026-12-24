@@ -128,9 +128,12 @@ function _onPromptTurnEnd(
 
 /** Processes assistant `message_end` and resets candidates on turns/tools. */
 export function onPromptTurnOrMessageEvent(
-  activePrompt: ActivePromptState,
-  event: Readonly<Record<string, unknown>>,
+  options: Readonly<{
+    activePrompt: ActivePromptState;
+    event: Readonly<Record<string, unknown>>;
+  }>,
 ): void {
+  const { activePrompt, event } = options;
   const eventType = event["type"];
   if (typeof eventType !== "string" || !_TURN_ACTIVITY_EVENTS.has(eventType)) {
     return;
@@ -166,9 +169,12 @@ export function onPromptTurnOrMessageEvent(
 
 /** Finds the first settlement precondition violation or returns undefined. */
 export function findSettlementFailureReason(
-  activePrompt: Readonly<ActivePromptState>,
-  event: Readonly<Record<string, unknown>>,
+  options: Readonly<{
+    activePrompt: Readonly<ActivePromptState>;
+    event: Readonly<Record<string, unknown>>;
+  }>,
 ): string | undefined {
+  const { activePrompt, event } = options;
   if (!activePrompt.started) {
     return "Prompt settled before receiving started disposition.";
   }

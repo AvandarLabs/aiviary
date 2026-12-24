@@ -70,7 +70,9 @@ describe("Magpie planning historical baseline loader (real CLI)", () => {
     expect(runDirsAfterFirst).toHaveLength(1);
     const firstRunDir = runDirsAfterFirst[0] ?? "";
     const firstRunId = extractRunId(firstRunDir);
-    const firstBytesBefore = await snapshotDirectoryBytes(firstRunDir);
+    const firstBytesBefore = await snapshotDirectoryBytes({
+      directory: firstRunDir,
+    });
     const hitsAfterFirstRun = await readHitCount(hitLog);
     expect(hitsAfterFirstRun).toBeGreaterThanOrEqual(2);
 
@@ -121,7 +123,7 @@ describe("Magpie planning historical baseline loader (real CLI)", () => {
     expect(await readHitCount(hitLog)).toBe(hitsAfterFirstRun);
     expectIdenticalDirectoryBytes({
       before: firstBytesBefore,
-      after: await snapshotDirectoryBytes(firstRunDir),
+      after: await snapshotDirectoryBytes({ directory: firstRunDir }),
     });
 
     const mixedRaw = JSON.stringify([
@@ -146,11 +148,13 @@ describe("Magpie planning historical baseline loader (real CLI)", () => {
     const runDirsAfterSecond = await listGuardRunDirectories(fixture.birdHome);
     expect(runDirsAfterSecond).toHaveLength(2);
     const secondRunDir =
-      runDirsAfterSecond.find((dir) => {
-        return dir !== firstRunDir;
+      runDirsAfterSecond.find((guardsDirectory) => {
+        return guardsDirectory !== firstRunDir;
       }) ?? "";
     const secondRunId = extractRunId(secondRunDir);
-    const secondBytesBefore = await snapshotDirectoryBytes(secondRunDir);
+    const secondBytesBefore = await snapshotDirectoryBytes({
+      directory: secondRunDir,
+    });
     const hitsAfterSecondRun = await readHitCount(hitLog);
     expect(hitsAfterSecondRun).toBeGreaterThan(hitsAfterFirstRun);
 
@@ -186,7 +190,7 @@ describe("Magpie planning historical baseline loader (real CLI)", () => {
     );
     expectIdenticalDirectoryBytes({
       before: secondBytesBefore,
-      after: await snapshotDirectoryBytes(secondRunDir),
+      after: await snapshotDirectoryBytes({ directory: secondRunDir }),
     });
   }, 90_000);
 
@@ -239,7 +243,7 @@ describe("Magpie planning historical baseline loader (real CLI)", () => {
     expect(runDirs).toHaveLength(1);
     const runDir = runDirs[0] ?? "";
     const sourceId = extractRunId(runDir);
-    const bytesBefore = await snapshotDirectoryBytes(runDir);
+    const bytesBefore = await snapshotDirectoryBytes({ directory: runDir });
     const hitsAfterRun = await readHitCount(hitLog);
 
     const scope = await createPlanningScope({
@@ -257,7 +261,7 @@ describe("Magpie planning historical baseline loader (real CLI)", () => {
     expect(await readHitCount(hitLog)).toBe(hitsAfterRun);
     expectIdenticalDirectoryBytes({
       before: bytesBefore,
-      after: await snapshotDirectoryBytes(runDir),
+      after: await snapshotDirectoryBytes({ directory: runDir }),
     });
 
     // Restoring attempt 0's exact tree yields attempt 0's exits, never [0, 0].

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_PLANNING_RESPONSE_BYTES } from "../../records/recordsPathHelpers.ts";
-import { MAX_RPC_FRAME_BYTES } from "../conversationConstants.ts";
-import { createFakeChild } from "./conversationFakeChildHelpers.ts";
+import { MAX_RPC_FRAME_BYTES } from "../conversation.constants.ts";
+import { createFakeChild } from "./createFakeChild.ts";
 import { formatPlanningStatusText } from "../../readPolicy/readPolicyStatusHelpers.ts";
 import {
   CONVERSATION_CANONICAL_CWD,

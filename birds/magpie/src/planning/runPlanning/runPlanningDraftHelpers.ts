@@ -17,8 +17,8 @@ import type {
   RecordDecisionOptions,
 } from "./runPlanning.types.ts";
 import {
-  buildDraftPrompt,
-  buildExplorationPrompt,
+  buildDraftPromptFromProgress,
+  buildExplorationPromptFromInputs,
   extractSafeCheckIds,
 } from "./runPlanningPromptHelpers.ts";
 import {
@@ -48,7 +48,10 @@ export async function recordAndEmitDecision(
     signal: options.signal,
   });
   if (options.signal?.aborted) {
-    throw createPostCommitInterruptError(decided, options.signal.reason);
+    throw createPostCommitInterruptError({
+      plan: decided,
+      cause: options.signal.reason,
+    });
   }
   if (options.decision === "approved") {
     Output.success(
@@ -58,7 +61,10 @@ export async function recordAndEmitDecision(
     Output.warning(`Declined spec and plan for run ${decided.runId}.`);
   }
   if (options.signal?.aborted) {
-    throw createPostCommitInterruptError(decided, options.signal.reason);
+    throw createPostCommitInterruptError({
+      plan: decided,
+      cause: options.signal.reason,
+    });
   }
   emitPlanningResult({ plan: decided, signal: options.signal });
   return 0;
@@ -114,7 +120,7 @@ export async function draftAndPublishOnConversation(
   assertNotAborted(options.signal);
   Output.progress("Drafting spec and implementation plan...");
   const draftReply = await options.conversation.prompt(
-    buildDraftPrompt(options.plan.progress),
+    buildDraftPromptFromProgress(options.plan.progress),
   );
   assertNotAborted(options.signal);
   const draft = parseDraft({
@@ -161,13 +167,16 @@ export async function draftWithFreshConversation(
 
 /** Runs Stage 1 exploration, verifies citations, and creates initial state. */
 export async function exploreInConversation(
-  context: Readonly<NewPlanRunContext>,
-  conversation: Conversation,
+  options: Readonly<{
+    context: Readonly<NewPlanRunContext>;
+    conversation: Conversation;
+  }>,
 ): Promise<PlanProgressInput> {
+  const { context, conversation } = options;
   assertNotAborted(context.signal);
   Output.progress("Exploring workspace in read-only planning session...");
   const exploreReply = await conversation.prompt(
-    buildExplorationPrompt({
+    buildExplorationPromptFromInputs({
       goal: context.goal,
       depth: context.depth,
       declarations: context.declarations,

@@ -18,7 +18,7 @@ import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { createWorkspaceCwdScope } from "../../guards/safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import { isSafePlanningRelativePath } from "../records/recordsPathHelpers.ts";
 import { assertBirdHomeIntactIfPresent } from "../sharedHelpers/birdHomeHelpers.ts";
-import { toDecimalFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createDecimalIdentityFromFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   AssertPlanTargetsOptions,
   CreatePlanningScopeOptions,
@@ -36,7 +36,7 @@ import {
   getRequestedBirdHome,
   inspectRequestedHome,
 } from "./workspaceHomePrefixHelpers.ts";
-import { validatePlanTargets } from "./workspaceTargetHelpers.ts";
+import { validatePlanTargets } from "./validatePlanTargets.ts";
 
 export type {
   AssertPlanTargetsOptions,
@@ -58,10 +58,10 @@ export const MAX_PLAN_PATH_LISTING_BYTES = 16_384;
  * unreadable names never consume listing space and are counted separately in
  * `excludedCount` while `omittedCount` counts readable names past the byte cap.
  */
-export function buildEligiblePathListing(
-  paths: readonly string[],
-  maxBytes = MAX_PLAN_PATH_LISTING_BYTES,
+export function createEligibleListingFromPaths(
+  options: Readonly<{ paths: readonly string[]; maxBytes?: number }>,
 ): EligiblePathListing {
+  const { paths, maxBytes = MAX_PLAN_PATH_LISTING_BYTES } = options;
   if (!Number.isInteger(maxBytes) || maxBytes < 0) {
     throw new Error("Path listing byte limit must be a non-negative integer.");
   }
@@ -72,19 +72,15 @@ export function buildEligiblePathListing(
   const excludedCount = uniquePaths.length - readableSorted.length;
   const included: string[] = [];
   let byteLength = 0;
-  let stopped = false;
-  readableSorted.forEach((relativePath) => {
-    if (stopped) {
-      return;
-    }
+  readableSorted.some((relativePath) => {
     const separatorBytes = included.length === 0 ? 0 : 1;
     const entryBytes = Buffer.byteLength(relativePath, "utf8");
     if (byteLength + separatorBytes + entryBytes > maxBytes) {
-      stopped = true;
-      return;
+      return true;
     }
     included.push(relativePath);
     byteLength += separatorBytes + entryBytes;
+    return false;
   });
   return {
     paths: included,
@@ -179,7 +175,7 @@ function _buildPlanTreeGitBinding(
     topLevel: scope.git.topLevel,
     gitDir: scope.git.gitDir,
     gitCommonDir: scope.git.gitCommonDir,
-    identities: scope.gitIdentities.map(toDecimalFileIdentity),
+    identities: scope.gitIdentities.map(createDecimalIdentityFromFileIdentity),
   };
 }
 
@@ -216,7 +212,7 @@ function _buildTreeBindingFromRows(
   return {
     runId,
     cwd: scope.cwd,
-    cwdIdentity: toDecimalFileIdentity(scope.cwdIdentity),
+    cwdIdentity: createDecimalIdentityFromFileIdentity(scope.cwdIdentity),
     sourceMode,
     declarationDigest,
     git: _buildPlanTreeGitBinding(scope),
@@ -224,7 +220,7 @@ function _buildTreeBindingFromRows(
     initialPaths,
     presentPaths,
     omissions: { ...omissions },
-    pathListing: buildEligiblePathListing(presentPaths),
+    pathListing: createEligibleListingFromPaths({ paths: presentPaths }),
   };
 }
 

@@ -13,12 +13,12 @@ import {
   assertWatchedDriftOutcome,
 } from "./cliPlanningSafetyFlowHelpers.ts";
 import { seedSafetyWorkspace } from "./cliPlanningSafetySeedHelpers.ts";
-import { DEFAULT_GOAL, safetyFixtures } from "./cliPlanningSafetyTestTypes.ts";
+import { DEFAULT_GOAL, safetyFixtures } from "./cliPlanningSafetyFixtures.ts";
 import {
   sleep,
   snapshotWorkspace,
   startVerifiedFixtureWatcher,
-} from "./cliPlanningSafetyWatchHelpers.ts";
+} from "./cliPlanningSafetyWatchHelpers/cliPlanningSafetyWatchHelpers.ts";
 import { createMinimalStandardChatHandler } from "./cliPlanningSafetyWireHelpers.ts";
 
 afterEach(async () => {

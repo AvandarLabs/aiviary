@@ -19,7 +19,7 @@ import {
   DRAFT_FILENAME,
   LOCK_FILENAME,
   MAX_DECISION_BYTES,
-} from "../../store/storeConstants.ts";
+} from "../../store/store.constants.ts";
 import { readPlan, saveProgress } from "../../store/storeHelpers.ts";
 import { createPlanningScope } from "../../workspace/workspaceHelpers.ts";
 import { decidePlan, revalidatePlan } from "../decisionHelpers.ts";

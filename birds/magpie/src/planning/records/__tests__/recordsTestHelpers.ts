@@ -54,6 +54,34 @@ export function createExplorationPayload(
   };
 }
 
+function _createCoverageFixturePlan(): Record<string, unknown> {
+  return {
+    tasks: [
+      {
+        id: "T1",
+        action: "Validate year, month, and day boundaries in parseDate.",
+        files: ["src/date.ts", "test/date.test.ts"],
+        links: [{ criterionId: "C1", checkId: "dates" }],
+      },
+      {
+        id: "T2",
+        action: "Include the rejected date string in invalid-date diagnostics.",
+        files: ["src/date.ts"],
+        links: [
+          {
+            criterionId: "C1",
+            manual: {
+              steps: "Call parseDate with 2026-02-30 in a node REPL.",
+              expected: "Returns an invalid-date object without throwing.",
+            },
+          },
+          { criterionId: "C2", checkId: "dates" },
+        ],
+      },
+    ],
+  };
+}
+
 /** Builds a valid draft JSON payload with many-to-many criterion coverage. */
 export function createDraftPayload(
   overrides: Readonly<Record<string, unknown>> = {},
@@ -74,41 +102,19 @@ export function createDraftPayload(
       ],
       exclusions: ["Do not add timezone conversion or locale formatting."],
     },
-    plan: {
-      tasks: [
-        {
-          id: "T1",
-          action: "Validate year, month, and day boundaries in parseDate.",
-          files: ["src/date.ts", "test/date.test.ts"],
-          links: [{ criterionId: "C1", checkId: "dates" }],
-        },
-        {
-          id: "T2",
-          action:
-            "Include the rejected date string in invalid-date diagnostics.",
-          files: ["src/date.ts"],
-          links: [
-            {
-              criterionId: "C1",
-              manual: {
-                steps: "Call parseDate with 2026-02-30 in a node REPL.",
-                expected: "Returns an invalid-date object without throwing.",
-              },
-            },
-            { criterionId: "C2", checkId: "dates" },
-          ],
-        },
-      ],
-    },
+    plan: _createCoverageFixturePlan(),
     ...overrides,
   };
 }
 
 /** Pads a JSON payload string to an exact UTF-8 byte length with spaces. */
 export function padJsonToExactUtf8Bytes(
-  payload: Readonly<Record<string, unknown>>,
-  targetBytes: number,
+  options: Readonly<{
+    payload: Readonly<Record<string, unknown>>;
+    targetBytes: number;
+  }>,
 ): string {
+  const { payload, targetBytes } = options;
   const baseText = JSON.stringify(payload);
   const currentBytes = Buffer.byteLength(baseText, "utf8");
   const paddingBytes = targetBytes - currentBytes;

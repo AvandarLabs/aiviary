@@ -33,6 +33,7 @@ import { createWorkspace } from "../../guards/safety/workspacePathHelpers/launch
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import { createPlanningScope } from "../workspace/workspaceHelpers.ts";
 
+/** CLI workspaces tracked for cleanup after baseline tests. */
 export const baselineCliFixtures: CliFixture[] = [];
 
 /** Extracts the hex run ID from a `.../guards/run-<id>` path. */
@@ -44,11 +45,14 @@ export function extractRunId(runDir: string): string {
   return dirName.slice("run-".length);
 }
 
-/** Captures every file path and raw byte contents inside `directory` recursively. */
+/**
+ * Captures every file path and raw byte contents inside `directory`
+ * recursively.
+ */
 export async function snapshotDirectoryBytes(
-  directory: string,
-  prefix = "",
+  options: Readonly<{ directory: string; prefix?: string }>,
 ): Promise<Map<string, Buffer>> {
+  const { directory, prefix = "" } = options;
   const entries = (await readdir(directory, { withFileTypes: true })).sort(
     (left, right) => {
       return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
@@ -61,7 +65,10 @@ export async function snapshotDirectoryBytes(
       const relativePath =
         prefix === "" ? entry.name : `${prefix}/${entry.name}`;
       if (entry.isDirectory()) {
-        const nested = await snapshotDirectoryBytes(fullPath, relativePath);
+        const nested = await snapshotDirectoryBytes({
+          directory: fullPath,
+          prefix: relativePath,
+        });
         nested.forEach((bytes, nestedKey) => {
           snapshot.set(nestedKey, bytes);
         });
@@ -91,7 +98,9 @@ export function expectIdenticalDirectoryBytes(
   });
 }
 
-/** Counts newline-delimited check invocation hits recorded outside the project. */
+/**
+ * Counts newline-delimited check invocation hits recorded outside the project.
+ */
 export async function readHitCount(logPath: string): Promise<number> {
   const content = await readFile(logPath, "utf8").catch(() => {
     return "";
@@ -101,7 +110,9 @@ export async function readHitCount(logPath: string): Promise<number> {
   }).length;
 }
 
-/** Writes the shared dates fixture file (`src/date.ts` line 1 `return null`). */
+/**
+ * Writes the shared dates fixture file (`src/date.ts` line 1 `return null`).
+ */
 export async function writeDatesFile(projectDir: string): Promise<string> {
   const srcDir = join(projectDir, "src");
   await mkdir(srcDir, { recursive: true });
@@ -144,7 +155,9 @@ export function makeUnverifiedBaselineEnd(
   };
 }
 
-/** Creates a disposable plain checkpoint fixture with `src/date.ts` and scope. */
+/**
+ * Creates a disposable plain checkpoint fixture with `src/date.ts` and scope.
+ */
 export async function createBaselineHarness(): Promise<{
   fixture: CheckpointTempFixture;
   datePath: string;
@@ -167,7 +180,9 @@ export async function createBaselineHarness(): Promise<{
   return { fixture, datePath, workspace, checkpoint, scope };
 }
 
-/** Writes a private 0600 retained spill file and returns its `CheckResult` ref. */
+/**
+ * Writes a private 0600 retained spill file and returns its `CheckResult` ref.
+ */
 export async function createRetainedSpillFile(
   options: Readonly<{
     runDirectory: string;

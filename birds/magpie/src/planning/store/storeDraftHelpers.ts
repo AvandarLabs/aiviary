@@ -22,22 +22,22 @@ import {
   MAX_DRAFT_BYTES,
   NEW_RUN_REMEDY,
   PROGRESS_FILENAME,
-} from "./storeConstants.ts";
+} from "./store.constants.ts";
 import {
   assertPlanFileAbsent,
   assertPrivatePlanFileOnDisk,
 } from "./storeDirectoryHelpers.ts";
 import {
   arePinnedFileRefsEqual,
-  toPinnedFileRef,
+  createPinnedFileRefFromPublication,
 } from "./storePrimitivesHelpers.ts";
 import { encodeProgressRecord } from "./storeProgressHelpers.ts";
 import {
   publishExclusivePlanFile,
   replaceProgressAtomically,
 } from "./storePublishHelpers.ts";
-import { readPlanWithIo } from "./storeReadHelpers.ts";
-import { revalidateWorkspaceAndBaseline } from "./storeRevalidateHelpers.ts";
+import { readPlanWithIo } from "./readPlanWithIo.ts";
+import { revalidateWorkspaceAndBaseline } from "./revalidateWorkspaceAndBaseline.ts";
 import {
   FROZEN_DRAFT_RECORD_SCHEMA,
   PLAN_PROGRESS_RECORD_SCHEMA,
@@ -126,11 +126,14 @@ function _assertPublishedDraftReadBackMatches(
     saved.decision !== undefined ||
     saved.receipt !== undefined ||
     saved.draftSha256 !== publishedDraft.sha256 ||
-    !arePinnedFileRefsEqual(
-      saved.files.progress,
-      toPinnedFileRef(publishedProgress),
-    ) ||
-    !arePinnedFileRefsEqual(saved.files.draft, toPinnedFileRef(publishedDraft))
+    !arePinnedFileRefsEqual({
+      left: saved.files.progress,
+      right: createPinnedFileRefFromPublication(publishedProgress),
+    }) ||
+    !arePinnedFileRefsEqual({
+      left: saved.files.draft,
+      right: createPinnedFileRefFromPublication(publishedDraft),
+    })
   ) {
     throw new Error(
       "Read-back frozen draft state, identity, or SHA-256 mismatch.",
@@ -154,7 +157,7 @@ async function _pinPublishedDraftAndReadBack(
   const pinnedProgress = PLAN_PROGRESS_RECORD_SCHEMA.parse({
     ...current.progress,
     updatedAt: publishedAt,
-    draftPin: toPinnedFileRef(publishedDraft),
+    draftPin: createPinnedFileRefFromPublication(publishedDraft),
   });
   const publishedProgress = await replaceProgressAtomically({
     scope,

@@ -40,21 +40,24 @@ describe("bindGuards planning settlement and tool registration", () => {
       "error",
       "aborted",
     ] as const;
-    await runSerially(rejectedStopReasons, async (stopReason) => {
-      await startPromptTurn(stopBundle.harness, 0);
-      await emitAssistantTurnEnd({
-        harness: stopBundle.harness,
-        turnIndex: 0,
-        stopReason,
-      });
-      await stopBundle.harness.ext.emit(
-        "agent_settled",
-        { type: "agent_settled", aborted: false },
-        stopBundle.harness.ctxHandle.ctx,
-      );
+    await runSerially({
+      items: rejectedStopReasons,
+      step: async (stopReason) => {
+        await startPromptTurn({ harness: stopBundle.harness, turnIndex: 0 });
+        await emitAssistantTurnEnd({
+          harness: stopBundle.harness,
+          turnIndex: 0,
+          stopReason,
+        });
+        await stopBundle.harness.ext.emit(
+          "agent_settled",
+          { type: "agent_settled", aborted: false },
+          stopBundle.harness.ctxHandle.ctx,
+        );
+      },
     });
     // Dangling turn_start after a prior turn_end with stopReason "stop".
-    await startPromptTurn(stopBundle.harness, 0);
+    await startPromptTurn({ harness: stopBundle.harness, turnIndex: 0 });
     await emitAssistantTurnEnd({
       harness: stopBundle.harness,
       turnIndex: 0,
@@ -92,7 +95,7 @@ describe("bindGuards planning settlement and tool registration", () => {
       },
     });
     expect(getPlanStatuses(delayedBundle.harness)).toHaveLength(1);
-    await startPromptTurn(delayedBundle.harness, 0);
+    await startPromptTurn({ harness: delayedBundle.harness, turnIndex: 0 });
     await emitAssistantTurnEnd({
       harness: delayedBundle.harness,
       turnIndex: 0,
@@ -124,7 +127,7 @@ describe("bindGuards planning settlement and tool registration", () => {
         },
       },
     });
-    await startPromptTurn(replaceBundle.harness, 0);
+    await startPromptTurn({ harness: replaceBundle.harness, turnIndex: 0 });
     await emitAssistantTurnEnd({
       harness: replaceBundle.harness,
       turnIndex: 0,
@@ -136,7 +139,7 @@ describe("bindGuards planning settlement and tool registration", () => {
       { type: "agent_settled", aborted: false },
       replaceBundle.harness.ctxHandle.ctx,
     );
-    await startPromptTurn(replaceBundle.harness, 0);
+    await startPromptTurn({ harness: replaceBundle.harness, turnIndex: 0 });
     await emitAssistantTurnEnd({
       harness: replaceBundle.harness,
       turnIndex: 0,
@@ -157,7 +160,7 @@ describe("bindGuards planning settlement and tool registration", () => {
 
     // Prior clean settlement never authenticates later failed/queued prompts.
     const queueBundle = await createPlanningHarness({ fixture });
-    await startPromptTurn(queueBundle.harness, 0);
+    await startPromptTurn({ harness: queueBundle.harness, turnIndex: 0 });
     await emitAssistantTurnEnd({
       harness: queueBundle.harness,
       turnIndex: 0,
@@ -173,7 +176,7 @@ describe("bindGuards planning settlement and tool registration", () => {
       expect.objectContaining({ phase: "settled", promptOrdinal: 1 }),
     ]);
 
-    await startPromptTurn(queueBundle.harness, 0);
+    await startPromptTurn({ harness: queueBundle.harness, turnIndex: 0 });
     await emitAssistantTurnEnd({
       harness: queueBundle.harness,
       turnIndex: 0,
@@ -188,7 +191,7 @@ describe("bindGuards planning settlement and tool registration", () => {
     expect(getPlanStatuses(queueBundle.harness)).toHaveLength(2);
 
     queueBundle.harness.ctxHandle.setPendingMessages(false);
-    await startPromptTurn(queueBundle.harness, 0);
+    await startPromptTurn({ harness: queueBundle.harness, turnIndex: 0 });
     await emitAssistantTurnEnd({
       harness: queueBundle.harness,
       turnIndex: 0,
@@ -201,8 +204,8 @@ describe("bindGuards planning settlement and tool registration", () => {
     );
     expect(getPlanStatuses(queueBundle.harness)).toHaveLength(2);
 
-    // M3 failure during prompt prevents clean settlement.
-    await startPromptTurn(queueBundle.harness, 0);
+    // A runtime failure during a prompt prevents clean settlement.
+    await startPromptTurn({ harness: queueBundle.harness, turnIndex: 0 });
     await emitAssistantTurnEnd({
       harness: queueBundle.harness,
       turnIndex: 0,
@@ -252,7 +255,7 @@ describe("bindGuards planning settlement and tool registration", () => {
         unreadyBundle.harness.ctxHandle.ctx,
       ),
     ).toEqual({ action: "handled" });
-    await startPromptTurn(unreadyBundle.harness, 0);
+    await startPromptTurn({ harness: unreadyBundle.harness, turnIndex: 0 });
     expect(
       await unreadyBundle.harness.ext.emit(
         "tool_call",
@@ -272,7 +275,7 @@ describe("bindGuards planning settlement and tool registration", () => {
     );
     expect(getPlanStatuses(unreadyBundle.harness)).toHaveLength(0);
 
-    // Missing M3 readiness during session_start -> no ready status.
+    // An unready runtime at session start suppresses planning readiness.
     const coldM3Bundle = await createPlanningHarness({
       fixture,
       startSession: false,

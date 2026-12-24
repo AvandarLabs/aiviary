@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { Review } from "../review.types.ts";
-import { formatReviewForTerminal } from "../reviewFormatHelpers.ts";
+import { formatReviewForTerminal } from "./reviewFormatHelpers.ts";
 
 it("associates escaped saved prompts with defaulted and explicit answers", () => {
   const answers = [

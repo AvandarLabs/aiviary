@@ -19,7 +19,7 @@ import type { FreshFileResult } from "./citations.types.ts";
 import {
   createCitedLineCollector,
   type CitedLineCollector,
-} from "./citationsLineHelpers.ts";
+} from "./createCitedLineCollector.ts";
 
 const _READ_CHUNK_BYTES = 65_536;
 
@@ -205,7 +205,9 @@ async function _inspectSafeCitedLeaf(
   return isEligibleLeaf ? beforeStats : undefined;
 }
 
-/** Opens and compares requested lines while strictly decoding the whole file. */
+/**
+ * Opens and compares requested lines while strictly decoding the whole file.
+ */
 async function _openAndDecodeCitedLeaf(
   options: Readonly<OpenAndDecodeCitedLeafOptions>,
 ): Promise<Map<number, boolean>> {

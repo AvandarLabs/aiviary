@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createFakeChild } from "./conversationFakeChildHelpers.ts";
+import { createFakeChild } from "./createFakeChild.ts";
 import {
   createAssistantMessageEnd,
   openWithHarness,
@@ -203,8 +203,10 @@ describe("openConversation fault handling and startup stderr", () => {
   });
 
   it("surfaces runtime pre-readiness stderr refusal after early stdout EOF, enforces startup stderr cap, escapes unsafe output, and falls back on unknown stderr", async () => {
-    // 1. Early stdout EOF (empty stdout) followed asynchronously by a final stderr
-    // chunk containing runtime refusal + remedy, then child exits 1 with zero prompts.
+    // 1. Early stdout EOF (empty stdout) followed asynchronously by a final
+    // stderr
+    // chunk containing runtime refusal + remedy, then child exits 1 with zero
+    // prompts.
     const eofRefusalHarness = createFakeChild({ autoExitOnStdinEnd: false });
     const eofRefusalOpen = openWithHarness({
       harness: eofRefusalHarness,
@@ -239,7 +241,8 @@ describe("openConversation fault handling and startup stderr", () => {
     expect(eofError?.message).not.toContain("\u001b");
     expect(eofRefusalHarness.sentPrompts).toHaveLength(0);
 
-    // 2. Escapes raw control bytes and bidi overrides inside startup refusal lines.
+    // 2. Escapes raw control bytes and bidi overrides inside startup refusal
+    // lines.
     const unsafeCharsHarness = createFakeChild({ autoExitOnStdinEnd: false });
     const unsafeCharsOpen = openWithHarness({ harness: unsafeCharsHarness });
     unsafeCharsHarness.emitStderr(
@@ -290,7 +293,8 @@ describe("openConversation fault handling and startup stderr", () => {
     );
     expect(emptyHarness.sentPrompts).toHaveLength(0);
 
-    // 5. Buffer is cleared once readiness arrives so post-ready stderr is ignored.
+    // 5. Buffer is cleared once readiness arrives so post-ready stderr is
+    // ignored.
     const postReadyHarness = createFakeChild();
     const postReadyOpen = openWithHarness({ harness: postReadyHarness });
     postReadyHarness.emitStderr("… Starting Magpie\n");

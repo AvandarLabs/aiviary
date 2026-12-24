@@ -159,7 +159,9 @@ function _assertVerificationOutcome(
   );
 }
 
-/** Filters ungrounded claims before I/O and groups only needed visible lines. */
+/**
+ * Filters ungrounded claims before I/O and groups only needed visible lines.
+ */
 export function prepareFindings(
   options: Readonly<{
     findings: readonly Finding[];

@@ -18,7 +18,7 @@ export const DECIMAL_FILE_IDENTITY_SCHEMA: z.ZodType<DecimalFileIdentity> =
   });
 
 /** Encodes a `FileIdentity` into JSON-safe decimal string fields. */
-export function toDecimalFileIdentity(
+export function createDecimalIdentityFromFileIdentity(
   identity: Readonly<FileIdentity>,
 ): DecimalFileIdentity {
   return {
@@ -28,7 +28,7 @@ export function toDecimalFileIdentity(
 }
 
 /** Decodes a validated `DecimalFileIdentity` back into `bigint` fields. */
-export function toFileIdentity(
+export function createFileIdentityFromDecimalIdentity(
   identity: Readonly<DecimalFileIdentity>,
 ): FileIdentity {
   return {

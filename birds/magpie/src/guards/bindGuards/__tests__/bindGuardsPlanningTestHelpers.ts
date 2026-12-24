@@ -31,8 +31,10 @@ import {
 } from "./bindGuardsTestHelpers.ts";
 
 const _execFileAsync = promisify(execFile);
+/** Tracks planning guard fixtures for cleanup between tests. */
 export const planningGuardSuite = createGuardSuiteTracker();
 
+/** Side-effect hooks observed while planning guards are active. */
 export type PlanningSideEffectSpies = {
   authorizeFn: ReturnType<
     typeof vi.fn<NonNullable<BindGuardsOptions["authorizeFn"]>>
@@ -48,12 +50,14 @@ export type PlanningSideEffectSpies = {
   >;
 };
 
+/** Planning guard harness and its captured side effects. */
 export type PlanningHarnessBundle = {
   fixture: SafetyTempFixture;
   harness: GuardTestHarness;
   spies: PlanningSideEffectSpies;
 };
 
+/** Overrides for planning guard fixture setup. */
 export type CreatePlanningHarnessOptions = {
   fixture: SafetyTempFixture;
   mode?: "rpc" | "tui" | "print" | "json";
@@ -64,6 +68,7 @@ export type CreatePlanningHarnessOptions = {
   bindOverrides?: Partial<BindGuardsOptions>;
 };
 
+/** Tool admission fields inspected by guard assertions. */
 export type ToolOutcomeRecord = {
   block?: boolean;
   reason?: string;
@@ -81,7 +86,7 @@ export function getPlanStatuses(
     .map((call) => {
       const parsed = parsePlanningStatusText(call[1]);
       expect(parsed).toBeDefined();
-      return parsed as PlanningStatusPayload;
+      return parsed!;
     });
 }
 
@@ -173,9 +178,12 @@ export function expectZeroSideEffectCalls(
 
 /** Starts one prompt turn via start hooks and `turn_start`. */
 export async function startPromptTurn(
-  harness: Readonly<GuardTestHarness>,
-  turnIndex = 0,
+  options: Readonly<{
+    harness: Readonly<GuardTestHarness>;
+    turnIndex?: number;
+  }>,
 ): Promise<void> {
+  const { harness, turnIndex = 0 } = options;
   await harness.ext.emit(
     "before_agent_start",
     { type: "before_agent_start" },
@@ -259,17 +267,23 @@ export function createMixedDeniedBatch(prefix: string): ToolCallEvent[] {
 
 /** Emits tool calls sequentially and collects each outcome record. */
 export async function emitToolCalls(
-  harness: Readonly<GuardTestHarness>,
-  calls: readonly ToolCallEvent[],
+  options: Readonly<{
+    harness: Readonly<GuardTestHarness>;
+    calls: readonly ToolCallEvent[];
+  }>,
 ): Promise<Array<ToolOutcomeRecord | undefined>> {
+  const { harness, calls } = options;
   const results: Array<ToolOutcomeRecord | undefined> = [];
-  await runSerially(calls, async (call) => {
-    const outcome = (await harness.ext.emit(
-      "tool_call",
-      call,
-      harness.ctxHandle.ctx,
-    )) as ToolOutcomeRecord | undefined;
-    results.push(outcome);
+  await runSerially({
+    items: calls,
+    step: async (call) => {
+      const outcome = (await harness.ext.emit(
+        "tool_call",
+        call,
+        harness.ctxHandle.ctx,
+      )) as ToolOutcomeRecord | undefined;
+      results.push(outcome);
+    },
   });
   return results;
 }

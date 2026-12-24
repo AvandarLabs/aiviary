@@ -60,9 +60,12 @@ function _detachAbortSignal(state: ConversationState): void {
 
 /** Safely writes one JSONL command (`prompt` or `abort`) to child stdin. */
 export function writeJsonLineSafely(
-  state: Readonly<ConversationState>,
-  payload: Readonly<Record<string, unknown>>,
+  options: Readonly<{
+    state: Readonly<ConversationState>;
+    payload: Readonly<Record<string, unknown>>;
+  }>,
 ): boolean {
+  const { state, payload } = options;
   const stdin = state.child.stdin;
   if (stdin === null || stdin.destroyed || stdin.writableEnded) {
     return false;
@@ -83,7 +86,7 @@ function _sendAbortCommand(state: ConversationState): void {
   state.abortCounter += 1;
   const abortId = `plan-abort-${state.abortCounter}`;
   state.abortCommandIds.add(abortId);
-  writeJsonLineSafely(state, { id: abortId, type: "abort" });
+  writeJsonLineSafely({ state, payload: { id: abortId, type: "abort" } });
 }
 
 /** Awaits child exit while escalating `SIGTERM` then `SIGKILL` on stall. */
@@ -126,10 +129,13 @@ async function _awaitReapWithEscalation(
 
 /** Ends stdin, drains pipes, escalates SIGTERM->SIGKILL, and awaits reap. */
 export function teardownAndReap(
-  state: ConversationState,
-  options: Readonly<{ sendAbort: boolean }>,
+  params: Readonly<{
+    state: ConversationState;
+    sendAbort: boolean;
+  }>,
 ): Promise<ProcessExitOutcome> {
-  if (options.sendAbort && state.teardownPromise === undefined) {
+  const { state, sendAbort } = params;
+  if (sendAbort && state.teardownPromise === undefined) {
     _sendAbortCommand(state);
   }
   if (state.teardownPromise !== undefined) {
@@ -171,7 +177,7 @@ export function failStartupWithStderr(
   state.startup = undefined;
   state.phase = "closed";
   state.failedByOperation = true;
-  void teardownAndReap(state, { sendAbort }).finally(() => {
+  void teardownAndReap({ state, sendAbort }).finally(() => {
     const rawStderr = drainStartupStderr(state);
     const refusal = extractStartupRefusalDiagnostic(rawStderr);
     startup.reject(new Error(refusal ?? fallbackMessage));
@@ -180,17 +186,20 @@ export function failStartupWithStderr(
 
 /** Tears down and reaps the child before rejecting the active operation. */
 export function failConversation(
-  state: ConversationState,
-  error: Error,
-  options: Readonly<{ sendAbort: boolean }> = { sendAbort: true },
+  params: Readonly<{
+    state: ConversationState;
+    error: Error;
+    sendAbort?: boolean;
+  }>,
 ): void {
+  const { state, error, sendAbort = true } = params;
   if (state.phase === "starting" && state.startup !== undefined) {
     const startup = state.startup;
     state.startup = undefined;
     state.phase = "closed";
     state.failedByOperation = true;
     clearStartupStderr(state);
-    void teardownAndReap(state, options).finally(() => {
+    void teardownAndReap({ state, sendAbort }).finally(() => {
       startup.reject(error);
     });
     return;
@@ -200,7 +209,7 @@ export function failConversation(
     state.activePrompt = undefined;
     state.phase = "closed";
     state.failedByOperation = true;
-    void teardownAndReap(state, options).finally(() => {
+    void teardownAndReap({ state, sendAbort }).finally(() => {
       activePrompt.reject(error);
     });
     return;
@@ -208,7 +217,7 @@ export function failConversation(
   if (state.phase === "idle") {
     state.idleFailure ??= error;
     state.phase = "closed";
-    void teardownAndReap(state, options);
+    void teardownAndReap({ state, sendAbort });
   }
 }
 
@@ -227,14 +236,14 @@ function _onChildExitOutcome(
   state.exitOutcome = outcome;
   resolveExit(outcome);
   if (outcome.spawnError !== undefined) {
-    failConversation(
+    failConversation({
       state,
-      new Error(
+      error: new Error(
         `Planning RPC child process error: ${outcome.spawnError.message}`,
         { cause: outcome.spawnError },
       ),
-      { sendAbort: false },
-    );
+      sendAbort: false,
+    });
     return;
   }
   if (!state.closingInitiated) {
@@ -247,7 +256,11 @@ function _onChildExitOutcome(
       });
       return;
     }
-    failConversation(state, new Error(fallbackMessage), { sendAbort: false });
+    failConversation({
+      state,
+      error: new Error(fallbackMessage),
+      sendAbort: false,
+    });
   }
 }
 
@@ -265,19 +278,21 @@ function _onChildStreamError(
   }
   const streamError =
     rawError instanceof Error ? rawError : new Error(String(rawError));
-  failConversation(
+  failConversation({
     state,
-    new Error(
+    error: new Error(
       `Planning RPC child ${streamName} stream error: ${streamError.message}`,
       { cause: streamError },
     ),
-  );
+  });
 }
 
 type AttachProcessListenersOptions = {
   state: ConversationState;
   resolveExit: (outcome: ProcessExitOutcome) => void;
-  onStdoutChunk: (state: ConversationState, chunk: Buffer) => void;
+  onStdoutChunk: (
+    options: Readonly<{ state: ConversationState; chunk: Buffer }>,
+  ) => void;
   onStdoutEnd: (state: ConversationState) => void;
 };
 
@@ -290,7 +305,7 @@ export function attachProcessListeners(
   state.child.stderr?.on("data", (chunk: Buffer | string) => {
     const buffer =
       typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    recordStartupStderrChunk(state, buffer);
+    recordStartupStderrChunk({ state, chunk: buffer });
   });
   state.child.stderr?.on("error", (rawError) => {
     _onChildStreamError({ state, streamName: "stderr", rawError });
@@ -298,7 +313,7 @@ export function attachProcessListeners(
   state.child.stdout?.on("data", (chunk: Buffer | string) => {
     const buffer =
       typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    onStdoutChunk(state, buffer);
+    onStdoutChunk({ state, chunk: buffer });
   });
   state.child.stdout?.on("end", () => {
     onStdoutEnd(state);

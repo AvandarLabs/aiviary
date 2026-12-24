@@ -3,7 +3,7 @@ import type {
   ConversationState,
   StartupStderrState,
 } from "./conversation.types.ts";
-import { MAX_STARTUP_STDERR_BYTES } from "./conversationConstants.ts";
+import { MAX_STARTUP_STDERR_BYTES } from "./conversation.constants.ts";
 
 const _LOSSY_UTF8_DECODER = new TextDecoder("utf-8", {
   fatal: false,
@@ -36,9 +36,9 @@ export function clearStartupStderr(state: ConversationState): void {
 
 /** Buffers child stderr before readiness up to `MAX_STARTUP_STDERR_BYTES`. */
 export function recordStartupStderrChunk(
-  state: ConversationState,
-  chunk: Buffer,
+  options: Readonly<{ state: ConversationState; chunk: Buffer }>,
 ): void {
+  const { state, chunk } = options;
   if (!state.startupStderr.active || chunk.byteLength === 0) {
     return;
   }

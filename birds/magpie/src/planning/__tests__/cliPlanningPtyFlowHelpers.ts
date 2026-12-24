@@ -21,10 +21,10 @@ import {
   parseSingleStdoutPayload,
   sha256File,
   stripRunMetadata,
-  type PlanCliPayload,
-  type PlanReceipt,
 } from "./cliPlanningPtyFixtureHelpers.ts";
+import type { PlanCliPayload, PlanReceipt } from "./cliPlanningPty.types.ts";
 
+/** Starts full-depth exploration through the piped CLI fixture. */
 export async function runPipeFullExplore(
   fixture: Readonly<CliFixture>,
 ): Promise<PlanCliPayload> {

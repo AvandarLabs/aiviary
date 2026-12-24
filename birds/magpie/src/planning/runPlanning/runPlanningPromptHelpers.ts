@@ -90,7 +90,7 @@ function _buildExplorationExampleJson(depth: PlanningDepth): string {
 }
 
 /** Builds the fixed Stage 1 read-only exploration prompt with data block. */
-export function buildExplorationPrompt(
+export function buildExplorationPromptFromInputs(
   options: Readonly<ExplorationPromptInputs>,
 ): string {
   const questionFieldsRule =
@@ -203,7 +203,7 @@ function _buildDraftExampleJson(declaredCheckIds: readonly string[]): string {
 }
 
 /** Builds the fixed Stage 2 joint spec and implementation plan prompt. */
-export function buildDraftPrompt(
+export function buildDraftPromptFromProgress(
   progress: Readonly<PlanProgressRecord>,
 ): string {
   const declaredCheckIds = extractSafeCheckIds(progress.declarations);

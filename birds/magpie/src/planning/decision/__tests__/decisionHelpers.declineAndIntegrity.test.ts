@@ -22,14 +22,11 @@ import {
   createPendingPlan,
   createPlanHarness,
 } from "../../store/__tests__/storeTestHelpers.ts";
-import type {
-  PlanProgressInput,
-  PlanStoreIo,
-} from "../../store/store.types.ts";
+import type { PlanStoreIo } from "../../store/store.types.ts";
 import {
   DECISION_FILENAME,
   PROGRESS_FILENAME,
-} from "../../store/storeConstants.ts";
+} from "../../store/store.constants.ts";
 import {
   allocatePlanRunId,
   publishDraft,
@@ -53,26 +50,19 @@ describe("decline handling, forbidden fields, mid-read swaps, and targets", () =
 
     // Reject extra forbidden fields (rawRpc / draftPin).
     const initial = await createInitialProgress({ scope: harness.scope });
+    const progressWithRawRpc = { ...initial, rawRpc: "forbidden" };
     await expect(
-      saveProgress({
-        scope: harness.scope,
-        progress: {
-          ...initial,
-          rawRpc: "forbidden",
-        } as unknown as PlanProgressInput,
-      }),
+      saveProgress({ scope: harness.scope, progress: progressWithRawRpc }),
     ).rejects.toThrow();
+    const progressWithDraftPin = {
+      ...initial,
+      draftPin: {
+        identity: { dev: "1", ino: "2" },
+        sha256: "a".repeat(64),
+      },
+    };
     await expect(
-      saveProgress({
-        scope: harness.scope,
-        progress: {
-          ...initial,
-          draftPin: {
-            identity: { dev: "1", ino: "2" },
-            sha256: "a".repeat(64),
-          },
-        } as unknown as PlanProgressInput,
-      }),
+      saveProgress({ scope: harness.scope, progress: progressWithDraftPin }),
     ).rejects.toThrow();
 
     // Reject early forged decision.json on disk before draft publication.

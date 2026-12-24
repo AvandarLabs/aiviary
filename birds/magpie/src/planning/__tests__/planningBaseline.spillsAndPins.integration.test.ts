@@ -230,7 +230,8 @@ describe("Magpie planning historical baseline spills and declarations", () => {
       }),
     ).rejects.toThrow(/declared/i);
 
-    // Invalid sourceId syntax (short, long, uppercase, traversal, prefix, empty).
+    // Invalid sourceId syntax (short, long, uppercase, traversal, prefix,
+    // empty).
     const invalidIds = [
       "",
       "0123456789abcde",

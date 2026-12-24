@@ -1,6 +1,6 @@
 import type { Resolution } from "../applyAnswers/applyAnswers.ts";
 import type { Baseline } from "../baseline/baseline.types.ts";
-import type { Finding, OptionId, Question } from "../records/records.types.ts";
+import type { Finding, Question } from "../records/records.types.ts";
 import { PLANNING_RECORD_VERSION } from "../records/recordsPathHelpers.ts";
 import {
   createAssumptionsFromProgress,
@@ -155,7 +155,7 @@ function _createDraftReviewFields(plan: Readonly<SavedPlan>): Partial<Review> {
  * Builds the canonical read-back `Review` from a verified `SavedPlan`,
  * shared identically by terminal rendering and stdout JSON output.
  */
-export function buildReview(plan: Readonly<SavedPlan>): Review {
+export function createReviewFromSavedPlan(plan: Readonly<SavedPlan>): Review {
   const source = plan.draft ?? plan.progress;
   const assumptions =
     plan.draft !== undefined
@@ -198,7 +198,9 @@ export function buildReview(plan: Readonly<SavedPlan>): Review {
 }
 
 /** Returns unresolved questions in order for a saved planning run. */
-export function getOutstandingQuestions(plan: Readonly<SavedPlan>): Question[] {
+export function getOutstandingQuestionsFromSavedPlan(
+  plan: Readonly<SavedPlan>,
+): Question[] {
   if (plan.state !== "questions") {
     return [];
   }
@@ -222,18 +224,19 @@ export function getOutstandingQuestions(plan: Readonly<SavedPlan>): Question[] {
 }
 
 /** Builds the next valid non-interactive CLI command when action is pending. */
-export function buildNextCommand(
+export function buildNextCommandFromSavedPlan(
   plan: Readonly<SavedPlan>,
 ): string | undefined {
   if (plan.state === "questions") {
-    const outstanding = getOutstandingQuestions(plan);
+    const outstanding = getOutstandingQuestionsFromSavedPlan(plan);
     if (outstanding.length === 0) {
       return `magpie --magpie-plan --resume ${plan.runId}`;
     }
-    const exampleMap: Record<string, OptionId> = {};
-    outstanding.forEach((question) => {
-      exampleMap[question.id] = question.recommendedOptionId;
-    });
+    const exampleMap = Object.fromEntries(
+      outstanding.map(({ id, recommendedOptionId }) => {
+        return [id, recommendedOptionId];
+      }),
+    );
     return `magpie --magpie-plan --resume ${plan.runId} --answers '${JSON.stringify(exampleMap)}'`;
   }
   if (plan.state === "pending" && plan.draftSha256 !== undefined) {
@@ -246,17 +249,17 @@ export function buildNextCommand(
  * Creates the single version-1 stdout JSON payload for a verified `SavedPlan`,
  * including `receipt` strictly when `state === "approved"`.
  */
-export function createPlanningResult(
+export function createCliResultFromSavedPlan(
   plan: Readonly<SavedPlan>,
 ): PlanningCliResult {
-  const review = buildReview(plan);
-  const nextCommand = buildNextCommand(plan);
+  const review = createReviewFromSavedPlan(plan);
+  const nextCommand = buildNextCommandFromSavedPlan(plan);
   return {
     version: PLANNING_RECORD_VERSION,
     runId: plan.runId,
     state: plan.state,
     ...(plan.state === "questions"
-      ? { questions: getOutstandingQuestions(plan) }
+      ? { questions: getOutstandingQuestionsFromSavedPlan(plan) }
       : {}),
     ...(nextCommand !== undefined ? { nextCommand } : {}),
     ...(plan.draftSha256 !== undefined

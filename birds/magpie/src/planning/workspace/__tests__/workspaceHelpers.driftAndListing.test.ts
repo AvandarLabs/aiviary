@@ -23,7 +23,7 @@ import {
 } from "../../../guards/checkpoint/checkpoint.types.ts";
 import {
   MAX_PLAN_PATH_LISTING_BYTES,
-  buildEligiblePathListing,
+  createEligibleListingFromPaths,
   createPlanningScope,
   scanPlanTree,
 } from "../workspaceHelpers.ts";
@@ -223,7 +223,9 @@ describe("planning tree drift, retention, scope checks, bounds, and 16 KiB listi
   it("lists sorted whole eligible names within 16 KiB UTF-8 with an exact omission count", () => {
     expect(MAX_PLAN_PATH_LISTING_BYTES).toBe(16_384);
 
-    const small = buildEligiblePathListing(["a.ts", "B.ts", "_a.ts"]);
+    const small = createEligibleListingFromPaths({
+      paths: ["a.ts", "B.ts", "_a.ts"],
+    });
     expect(small).toEqual({
       paths: ["B.ts", "_a.ts", "a.ts"],
       omittedCount: 0,
@@ -237,7 +239,7 @@ describe("planning tree drift, retention, scope checks, bounds, and 16 KiB listi
       const padded = String(index).padStart(3, "0");
       return `src/日付-モジュール-${padded}/検証ファイル-${padded}.ts`;
     });
-    const bounded = buildEligiblePathListing(multibyteNames);
+    const bounded = createEligibleListingFromPaths({ paths: multibyteNames });
     expect(bounded.totalCount).toBe(multibyteNames.length);
     expect(bounded.omittedCount).toBe(
       multibyteNames.length - bounded.paths.length,
@@ -267,7 +269,9 @@ describe("planning tree drift, retention, scope checks, bounds, and 16 KiB listi
     expect(Buffer.byteLength(exactParts.join("\n"), "utf8")).toBe(
       MAX_PLAN_PATH_LISTING_BYTES,
     );
-    const exactResult = buildEligiblePathListing([...exactParts, "z.ts"]);
+    const exactResult = createEligibleListingFromPaths({
+      paths: [...exactParts, "z.ts"],
+    });
     expect(exactResult).toEqual({
       paths: exactParts,
       omittedCount: 1,
@@ -280,8 +284,8 @@ describe("planning tree drift, retention, scope checks, bounds, and 16 KiB listi
   it("filters out lexically unreadable planning paths before budgeting 16 KiB while retaining them in scanPlanTree", async () => {
     // Unreadable names are excluded before budgeting byte allowance.
     const hugeAtName = `@${"x".repeat(100)}.ts`;
-    const filtered = buildEligiblePathListing(
-      [
+    const filtered = createEligibleListingFromPaths({
+      paths: [
         "@types.ts",
         hugeAtName,
         "~/home.ts",
@@ -294,8 +298,8 @@ describe("planning tree drift, retention, scope checks, bounds, and 16 KiB listi
         "a.ts",
         "z.ts",
       ],
-      16,
-    );
+      maxBytes: 16,
+    });
     expect(filtered).toEqual({
       paths: ["a.ts", "z.ts"],
       omittedCount: 0,

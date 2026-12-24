@@ -41,9 +41,9 @@ export const NEW_ONLY_OPTION_NAMES = [
 
 /** Creates a typed CLI argument error result. */
 export function createErrorResult(
-  message: string,
-  fix = _HELP_FIX,
+  options: Readonly<{ message: string; fix?: string }>,
 ): PlanningErrorResult {
+  const { message, fix = _HELP_FIX } = options;
   return { kind: "error", message, fix };
 }
 
@@ -52,15 +52,17 @@ export function validateGoalText(
   goal: string,
 ): PlanningErrorResult | undefined {
   if (!isWellFormedUtf16(goal)) {
-    return createErrorResult("Planning goal must be well-formed Unicode text.");
+    return createErrorResult({
+      message: "Planning goal must be well-formed Unicode text.",
+    });
   }
   if (goal.trim().length === 0) {
-    return createErrorResult("Planning goal must not be blank.");
+    return createErrorResult({ message: "Planning goal must not be blank." });
   }
   if (Buffer.byteLength(goal, "utf8") > MAX_PROSE_BYTES) {
-    return createErrorResult(
-      "Planning goal exceeds the 2,048 UTF-8 byte limit.",
-    );
+    return createErrorResult({
+      message: "Planning goal exceeds the 2,048 UTF-8 byte limit.",
+    });
   }
   return undefined;
 }
@@ -74,26 +76,27 @@ export function validateRawAnswersSyntax(
     parsed = parseStrictJsonObject({ text: rawAnswers, label: "answers map" });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
-    return createErrorResult(
+    return createErrorResult({
       message,
-      'Pass a JSON object mapping pending IDs to choices, e.g. --answers \'{"Q1":"B"}\'.',
-    );
+      fix: 'Pass a JSON object mapping pending IDs to choices, e.g. --answers \'{"Q1":"B"}\'.',
+    });
   }
   const entries = Object.entries(parsed);
   if (entries.length === 0) {
-    return createErrorResult(
-      "Answers map must include at least one pending question.",
-      'Pass a nonempty map such as --answers \'{"Q1":"B"}\' or use --assume-defaults.',
-    );
+    return createErrorResult({
+      message: "Answers map must include at least one pending question.",
+      fix: 'Pass a nonempty map such as --answers \'{"Q1":"B"}\' or use --assume-defaults.',
+    });
   }
   const hasInvalidValue = entries.some(([, value]) => {
     return typeof value !== "string" || !isWellFormedUtf16(value);
   });
   if (hasInvalidValue) {
-    return createErrorResult(
-      "Answers must be a flat JSON object of well-formed string choices.",
-      'Pass string choices such as --answers \'{"Q1":"B","Q2":"dismiss"}\'.',
-    );
+    return createErrorResult({
+      message:
+        "Answers must be a flat JSON object of well-formed string choices.",
+      fix: 'Pass string choices such as --answers \'{"Q1":"B","Q2":"dismiss"}\'.',
+    });
   }
   return undefined;
 }
@@ -106,9 +109,10 @@ export function getResumeAction(
     return collected.seenOptions.has(name);
   });
   if (activeActions.length > 1) {
-    return createErrorResult(
-      "Use at most one resume action: --answers, --assume-defaults, --status, --approve, or --decline.",
-    );
+    return createErrorResult({
+      message:
+        "Use at most one resume action: --answers, --assume-defaults, --status, --approve, or --decline.",
+    });
   }
   const selected = activeActions[0];
   if (selected === undefined) {
@@ -130,10 +134,11 @@ export function getResumeAction(
   }
   const rawDigest = collected.stringValues.get("approve") ?? "";
   if (!SHA256_HEX_PATTERN.test(rawDigest)) {
-    return createErrorResult(
-      "Approval requires an exact 64-character lowercase SHA-256 draft digest.",
-      "Inspect the pending draft SHA-256 and pass --resume <id> --approve <64-hex>.",
-    );
+    return createErrorResult({
+      message:
+        "Approval requires an exact 64-character lowercase SHA-256 draft digest.",
+      fix: "Inspect the pending draft SHA-256 and pass --resume <id> --approve <64-hex>.",
+    });
   }
   return { kind: "approve", digest: rawDigest };
 }
@@ -147,9 +152,9 @@ export function validateNewGoalAndDepth(
   const flagGoal = collected.stringValues.get("goal");
   const literalGoal = collected.postPositionals[0];
   if (flagGoal !== undefined && literalGoal !== undefined) {
-    return createErrorResult(
-      "Provide either --goal or one literal goal after --, not both.",
-    );
+    return createErrorResult({
+      message: "Provide either --goal or one literal goal after --, not both.",
+    });
   }
   const goal = flagGoal ?? literalGoal;
   if (goal !== undefined) {
@@ -164,10 +169,10 @@ export function validateNewGoalAndDepth(
   }
   const parsedDepth = PLANNING_DEPTH_SCHEMA.safeParse(rawDepth);
   if (!parsedDepth.success) {
-    return createErrorResult(
-      "Invalid --depth value: expected standard or full.",
-      "Pass --depth full or --depth standard.",
-    );
+    return createErrorResult({
+      message: "Invalid --depth value: expected standard or full.",
+      fix: "Pass --depth full or --depth standard.",
+    });
   }
   return { goal, depth: parsedDepth.data };
 }
@@ -180,17 +185,17 @@ export function validateNewChecksAndBaseline(
   | PlanningErrorResult {
   const selection = parseChecks(collected.stringValues.get("magpie-checks"));
   if (selection.kind === "invalid") {
-    return createErrorResult(selection.reason, selection.fix);
+    return createErrorResult({ message: selection.reason, fix: selection.fix });
   }
   const rawBaselineRun = collected.stringValues.get("baseline-run");
   if (rawBaselineRun === undefined) {
     return { selection, baselineRunId: undefined };
   }
   if (selection.kind !== "declared") {
-    return createErrorResult(
-      "--baseline-run requires matching --magpie-checks declarations.",
-      'Pass --magpie-checks=\'[{"id":"dates","command":"pnpm test dates"}]\' alongside --baseline-run <id>.',
-    );
+    return createErrorResult({
+      message: "--baseline-run requires matching --magpie-checks declarations.",
+      fix: 'Pass --magpie-checks=\'[{"id":"dates","command":"pnpm test dates"}]\' alongside --baseline-run <id>.',
+    });
   }
   try {
     const baselineRunId = assertValidStorageId({
@@ -199,9 +204,10 @@ export function validateNewChecksAndBaseline(
     });
     return { selection, baselineRunId };
   } catch {
-    return createErrorResult(
-      "Invalid --baseline-run ID: expected 16 to 64 lowercase hexadecimal characters.",
-    );
+    return createErrorResult({
+      message:
+        "Invalid --baseline-run ID: expected 16 to 64 lowercase hexadecimal characters.",
+    });
   }
 }
 
@@ -212,23 +218,32 @@ export function validateStandaloneAndPositionals(
   if (collected.seenOptions.has("help")) {
     return collected.tokenCount === 1
       ? { kind: "help" }
-      : createErrorResult("--help must be used alone after --magpie-plan.");
+      : createErrorResult({
+          message: "--help must be used alone after --magpie-plan.",
+        });
   }
   if (collected.seenOptions.has("version")) {
     return collected.tokenCount === 1
       ? { kind: "version" }
-      : createErrorResult("--version must be used alone after --magpie-plan.");
+      : createErrorResult({
+          message: "--version must be used alone after --magpie-plan.",
+        });
   }
   if (collected.prePositionals.length > 0) {
-    return createErrorResult(
-      "Unexpected positional argument before --. Pass --goal <text> or -- <goal>.",
-    );
+    return createErrorResult({
+      message:
+        "Unexpected positional argument before --. Pass --goal <text> or -- <goal>.",
+    });
   }
   if (collected.sawTerminator && collected.postPositionals.length === 0) {
-    return createErrorResult("Expected one literal goal after --.");
+    return createErrorResult({
+      message: "Expected one literal goal after --.",
+    });
   }
   if (collected.postPositionals.length > 1) {
-    return createErrorResult("Expected at most one literal goal after --.");
+    return createErrorResult({
+      message: "Expected at most one literal goal after --.",
+    });
   }
   return undefined;
 }

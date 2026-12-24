@@ -16,8 +16,8 @@ import type {
 import type { Workspace } from "../../guards/safety/safety.types.ts";
 import { checkPlanningLiveness } from "../readPolicy/readPolicyPathHelpers.ts";
 import { isPlainRecord } from "../sharedHelpers/jsonObjectHelpers.ts";
-import { openVerifiedPlanningReadHandle } from "./pinnedReadHandleHelpers.ts";
-import { createPinnedReadOperations } from "./pinnedReadOperationsHelpers.ts";
+import { openVerifiedPlanningReadHandle } from "./openVerifiedPlanningReadHandle.ts";
+import { createPinnedReadOperations } from "./createPinnedReadOperations.ts";
 
 const _ALLOWED_READ_KEYS = new Set(["path", "offset", "limit"]);
 
@@ -77,7 +77,14 @@ function _createPinnedReadLivenessAsserter(
     signal: AbortSignal | undefined;
   }>,
 ): () => void {
-  const { toolContext, run, ctx, planning, workspace, signal } = options;
+  const {
+    toolContext,
+    run,
+    ctx: context,
+    planning,
+    workspace,
+    signal,
+  } = options;
   return (): void => {
     if (signal?.aborted) {
       throw new Error("Operation aborted");
@@ -88,7 +95,7 @@ function _createPinnedReadLivenessAsserter(
     const block = checkPlanningLiveness({
       toolContext,
       run,
-      ctx,
+      ctx: context,
       planning,
       expectedWorkspace: workspace,
     });
@@ -104,7 +111,7 @@ function _createPinnedReadLivenessAsserter(
 function _consumeAdmittedRead(
   options: Readonly<ExecutePinnedPlanningReadOptions>,
 ): ConsumedPlanningRead {
-  const { toolContext, toolCallId, params, signal, ctx } = options;
+  const { toolContext, toolCallId, params, signal, ctx: context } = options;
   if (signal?.aborted) {
     throw new Error("Operation aborted");
   }
@@ -119,7 +126,7 @@ function _consumeAdmittedRead(
   const assertLive = _createPinnedReadLivenessAsserter({
     toolContext,
     run,
-    ctx,
+    ctx: context,
     planning,
     workspace,
     signal,
@@ -235,14 +242,14 @@ export function createPinnedPlanningReadTool(
   const baseDefinition = createReadToolDefinition(options.fallbackCwd ?? "");
   return {
     ...baseDefinition,
-    execute: (toolCallId, params, signal, onUpdate, ctx) => {
+    execute: (toolCallId, params, signal, onUpdate, context) => {
       return _executePinnedPlanningRead({
         toolContext: options.toolContext,
         toolCallId,
         params,
         signal,
         onUpdate,
-        ctx,
+        ctx: context,
       });
     },
   };

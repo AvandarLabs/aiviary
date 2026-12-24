@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanupCheckpointTestFixtures } from "../../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import { applyAnswers } from "../../applyAnswers/applyAnswers.ts";
-import { DRAFT_FILENAME, PROGRESS_FILENAME } from "../storeConstants.ts";
+import { DRAFT_FILENAME, PROGRESS_FILENAME } from "../store.constants.ts";
 import { publishDraft, readPlan, saveProgress } from "../storeHelpers.ts";
 import {
   EMPTY_DECLARATIONS,

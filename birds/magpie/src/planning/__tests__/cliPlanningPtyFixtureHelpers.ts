@@ -25,85 +25,14 @@ type DraftResponseBarrier = {
   releasePath: string;
 };
 
+/** PTY workspaces tracked for cleanup between tests. */
 export const ptyFixtures: CliFixture[] = [];
+/** Check declaration for the PTY fixture workspace. */
 export const DATES_CHECK_JSON = '[{"id":"dates","command":"pnpm test dates"}]';
+/** Goal submitted by planning CLI fixtures. */
 export const DEFAULT_GOAL = "Reject impossible dates";
 
-export type PlanReceipt = {
-  version: number;
-  runId: string;
-  decision: "approved" | "declined";
-  draftSha256: string;
-  source: "terminal" | "flag";
-};
-
-export type PlanReviewAssumption = {
-  questionId: string;
-  optionId: string;
-  source: string;
-  reason: string;
-  changeCondition: string;
-};
-
-export type PlanReviewFinding = {
-  observation: string;
-  path: string;
-  line: number;
-  excerpt: string;
-  citation: string;
-};
-
-export type PlanReviewAnswer = {
-  questionId: string;
-  optionId: string;
-  source: string;
-};
-
-export type PlanReviewApproach = {
-  questionId: string;
-  optionId: string;
-  source: string;
-};
-
-export type PlanReviewScopeLimits = {
-  sourceMode: string;
-  cwd: string;
-  treeDigest: string;
-  eligiblePathCount: number;
-  omittedListingCount: number;
-  excludedListingCount: number;
-  omissions: Record<string, number>;
-  notes: string[];
-};
-
-export type PlanReview = {
-  goal: string;
-  depth: string;
-  assumptions: PlanReviewAssumption[];
-  findings: PlanReviewFinding[];
-  answers: PlanReviewAnswer[];
-  selectedApproach?: PlanReviewApproach;
-  baseline: Record<string, unknown>;
-  criteria?: Array<{ id: string; statement: string }>;
-  exclusions?: string[];
-  tasks?: Array<{ id: string; action: string; files: string[] }>;
-  targets?: string[];
-  checks: Array<{ id: string; command: string }>;
-  coverage?: Array<Record<string, unknown>>;
-  scopeLimits: PlanReviewScopeLimits;
-  draftSha256?: string;
-};
-
-export type PlanCliPayload = {
-  version: number;
-  runId: string;
-  state: string;
-  questions?: Array<{ id: string }>;
-  nextCommand?: string;
-  draftSha256?: string;
-  receipt?: PlanReceipt;
-  review: PlanReview;
-};
+import type { PlanCliPayload, PlanReview } from "./cliPlanningPty.types.ts";
 
 /** Seeds the shared `src/date.ts` dates example inside `project`. */
 export async function seedDatesProject(project: string): Promise<void> {
@@ -344,8 +273,8 @@ export function assertLoopbackReachedNestedEngine(
   const piChildSpawns = result.spawns.filter((record) => {
     return (
       record.role === "child" &&
-      record.args.some((arg) => {
-        return arg.includes("pi-coding-agent");
+      record.args.some((argumentLine) => {
+        return argumentLine.includes("pi-coding-agent");
       })
     );
   });

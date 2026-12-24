@@ -44,28 +44,34 @@ describe("bindGuards planning read-only admission", () => {
       },
     ]);
 
-    await startPromptTurn(harness, 0);
-    const blocked1 = await emitToolCalls(harness, createMixedDeniedBatch("p1"));
+    await startPromptTurn({ harness, turnIndex: 0 });
+    const blocked1 = await emitToolCalls({
+      harness,
+      calls: createMixedDeniedBatch("p1"),
+    });
     expect(
       blocked1.map((result) => {
         return result?.block;
       }),
     ).toEqual([true, true, true, true]);
 
-    const vccAndSearch = await emitToolCalls(harness, [
-      {
-        type: "tool_call",
-        toolCallId: "p1-vcc",
-        toolName: "vcc_recall",
-        input: { query: "date" },
-      },
-      {
-        type: "tool_call",
-        toolCallId: "p1-grep",
-        toolName: "bash",
-        input: { command: "grep -rn null src" },
-      },
-    ]);
+    const vccAndSearch = await emitToolCalls({
+      harness,
+      calls: [
+        {
+          type: "tool_call",
+          toolCallId: "p1-vcc",
+          toolName: "vcc_recall",
+          input: { query: "date" },
+        },
+        {
+          type: "tool_call",
+          toolCallId: "p1-grep",
+          toolName: "bash",
+          input: { command: "grep -rn null src" },
+        },
+      ],
+    });
     expect(
       vccAndSearch.map((result) => {
         return result?.block;
@@ -100,10 +106,10 @@ describe("bindGuards planning read-only admission", () => {
       { type: "turn_start", turnIndex: 1, timestamp: 0 },
       harness.ctxHandle.ctx,
     );
-    const blockedCont = await emitToolCalls(
+    const blockedCont = await emitToolCalls({
       harness,
-      createMixedDeniedBatch("p1-cont"),
-    );
+      calls: createMixedDeniedBatch("p1-cont"),
+    });
     expect(
       blockedCont.map((result) => {
         return result?.block;
@@ -124,8 +130,11 @@ describe("bindGuards planning read-only admission", () => {
     );
 
     // Second prompt stays read-only and advances promptOrdinal to 2.
-    await startPromptTurn(harness, 0);
-    const blocked2 = await emitToolCalls(harness, createMixedDeniedBatch("p2"));
+    await startPromptTurn({ harness, turnIndex: 0 });
+    const blocked2 = await emitToolCalls({
+      harness,
+      calls: createMixedDeniedBatch("p2"),
+    });
     expect(
       blocked2.map((result) => {
         return result?.block;
@@ -179,7 +188,7 @@ describe("bindGuards planning read-only admission", () => {
     await seedAttackEntries(fixture);
     const bundle = await createPlanningHarness({ fixture });
     const { harness } = bundle;
-    await startPromptTurn(harness, 0);
+    await startPromptTurn({ harness, turnIndex: 0 });
 
     const deniedPaths = [
       "../outside/outside.txt",
@@ -210,16 +219,19 @@ describe("bindGuards planning read-only admission", () => {
       ".git/HEAD",
       ".git/config",
     ];
-    await runSerially(deniedPaths, async (badPath, index) => {
-      const outcome = (await harness.ext.emit(
-        "tool_call",
-        makeReadToolCallFromPath(`bad-path-${index}`, badPath),
-        harness.ctxHandle.ctx,
-      )) as ToolOutcomeRecord | undefined;
-      expect(outcome?.block, `Expected path to be blocked: ${badPath}`).toBe(
-        true,
-      );
-      expect(typeof outcome?.reason).toBe("string");
+    await runSerially({
+      items: deniedPaths,
+      step: async (badPath, index) => {
+        const outcome = (await harness.ext.emit(
+          "tool_call",
+          makeReadToolCallFromPath(`bad-path-${index}`, badPath),
+          harness.ctxHandle.ctx,
+        )) as ToolOutcomeRecord | undefined;
+        expect(outcome?.block, `Expected path to be blocked: ${badPath}`).toBe(
+          true,
+        );
+        expect(typeof outcome?.reason).toBe("string");
+      },
     });
 
     const badPagingInputs: Array<Record<string, unknown>> = [
@@ -234,18 +246,21 @@ describe("bindGuards planning read-only admission", () => {
       { path: "src/date.ts", offset: "1" },
       { path: "src/date.ts", file_path: "src/date.ts" },
     ];
-    await runSerially(badPagingInputs, async (input, index) => {
-      const outcome = (await harness.ext.emit(
-        "tool_call",
-        {
-          type: "tool_call",
-          toolCallId: `bad-paging-${index}`,
-          toolName: "read",
-          input,
-        },
-        harness.ctxHandle.ctx,
-      )) as ToolOutcomeRecord | undefined;
-      expect(outcome?.block).toBe(true);
+    await runSerially({
+      items: badPagingInputs,
+      step: async (input, index) => {
+        const outcome = (await harness.ext.emit(
+          "tool_call",
+          {
+            type: "tool_call",
+            toolCallId: `bad-paging-${index}`,
+            toolName: "read",
+            input,
+          },
+          harness.ctxHandle.ctx,
+        )) as ToolOutcomeRecord | undefined;
+        expect(outcome?.block).toBe(true);
+      },
     });
 
     expect(
@@ -298,7 +313,7 @@ describe("bindGuards planning read-only admission", () => {
       },
     });
     const { harness } = bundle;
-    await startPromptTurn(harness, 0);
+    await startPromptTurn({ harness, turnIndex: 0 });
 
     const symlinkSwapOutcome = (await harness.ext.emit(
       "tool_call",

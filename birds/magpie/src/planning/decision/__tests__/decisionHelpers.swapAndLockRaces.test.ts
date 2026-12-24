@@ -26,7 +26,7 @@ import {
   BLOCKING_MARKER_FILENAME,
   DECISION_FILENAME,
   LOCK_FILENAME,
-} from "../../store/storeConstants.ts";
+} from "../../store/store.constants.ts";
 import { readPlan } from "../../store/storeHelpers.ts";
 import { decidePlan, revalidatePlan } from "../decisionHelpers.ts";
 

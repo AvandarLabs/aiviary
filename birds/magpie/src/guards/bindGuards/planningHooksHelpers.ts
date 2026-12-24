@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createPinnedPlanningReadTool } from "../../planning/pinnedReadTool/pinnedReadToolHelpers.ts";
+import { createPinnedPlanningReadTool } from "../../planning/pinnedReadTool/createPinnedPlanningReadTool.ts";
 import {
   MAGPIE_PLAN_STATUS_KEY,
   formatPlanningStatusText,
@@ -86,15 +86,15 @@ function _readPlanningStartupInputs(
 ):
   | { ok: true; rawCwd: string; packageDir: string }
   | { ok: false; reason: string } {
-  const { controller, planning, ctx } = options;
-  if (readContextMode(ctx) !== "rpc") {
+  const { controller, planning, ctx: context } = options;
+  if (readContextMode(context) !== "rpc") {
     return { ok: false, reason: "Planning mode requires RPC execution." };
   }
   const flagCheck = planning.verifyLaunchFlags?.();
   if (flagCheck !== undefined && !flagCheck.ok) {
     return flagCheck;
   }
-  const rawCwd = readContextCwd(ctx);
+  const rawCwd = readContextCwd(context);
   const packageDir = controller.options.packageDir;
   if (
     rawCwd.trim() === "" ||
@@ -153,17 +153,17 @@ async function _getPlanningStartupWorkspace(
 function _emitPlanningReadyStatus(
   options: Readonly<EmitPlanningReadyStatusOptions>,
 ): void {
-  const { controller, planning, workspace, ctx } = options;
+  const { controller, planning, workspace, ctx: context } = options;
   const stillHealthy =
     isSessionActiveAndUnblocked(controller) &&
     controller.options.session.isReady() &&
-    !isContextAborted(ctx) &&
-    readContextMode(ctx) === "rpc" &&
+    !isContextAborted(context) &&
+    readContextMode(context) === "rpc" &&
     planning.getFailureReason() === undefined;
   if (!stillHealthy) {
     return;
   }
-  if (typeof ctx.ui?.setStatus !== "function") {
+  if (typeof context.ui?.setStatus !== "function") {
     _failPlanningPolicy({
       controller,
       planning,
@@ -181,7 +181,7 @@ function _emitPlanningReadyStatus(
       cwd: workspace.cwd,
       promptOrdinal: 0,
     });
-    ctx.ui.setStatus(MAGPIE_PLAN_STATUS_KEY, statusText);
+    context.ui.setStatus(MAGPIE_PLAN_STATUS_KEY, statusText);
   } catch {
     _failPlanningPolicy({
       controller,
@@ -236,15 +236,15 @@ function _checkPlanningStartPreconditions(
 async function _onPlanningSessionStart(
   options: Readonly<PlanningSessionStartOptions>,
 ): Promise<void> {
-  const { controller, planning, event, ctx } = options;
-  rememberControllerSessionManager({ controller, ctx });
+  const { controller, planning, event, ctx: context } = options;
+  rememberControllerSessionManager({ controller, ctx: context });
   if (!_checkPlanningStartPreconditions({ controller, planning, event })) {
     return;
   }
   const resolved = await _getPlanningStartupWorkspace({
     controller,
     planning,
-    ctx,
+    ctx: context,
   });
   if (controller.isDisposed || !controller.options.session.isCurrent()) {
     return;
@@ -257,7 +257,7 @@ async function _onPlanningSessionStart(
     controller,
     planning,
     workspace: resolved.workspace,
-    ctx,
+    ctx: context,
   });
 }
 
@@ -299,13 +299,26 @@ function _onPlanningInput(
     ctx: ExtensionContext;
   }>,
 ): { action: "handled" } | undefined {
-  const { controller, planning, ctx } = options;
+  const { controller, planning, ctx: context } = options;
   const canPrompt =
     !controller.isDisposed &&
     isSessionActiveAndUnblocked(controller) &&
     planning.isReady() &&
-    readContextMode(ctx) === "rpc";
+    readContextMode(context) === "rpc";
   return canPrompt ? undefined : { action: "handled" };
+}
+
+function _onPlanningSessionBeforeSwitch(
+  options: Readonly<{
+    controller: GuardController;
+    planning: PlanningGuardRuntime;
+  }>,
+): { cancel: true } {
+  _failPlanningPolicy({
+    ...options,
+    reason: "Magpie refused session switching in planning mode.",
+  });
+  return { cancel: true };
 }
 
 /** Registers planning-only lifecycle, abort-observer, and readiness hooks. */
@@ -332,21 +345,21 @@ export function registerPlanningLifecycleHooks(
       onAbort: onObservedAbort,
     }),
     pi.on("session_before_switch", () => {
-      _failPlanningPolicy({
-        controller,
-        planning,
-        reason: "Magpie refused session switching in planning mode.",
-      });
-      return { cancel: true };
+      return _onPlanningSessionBeforeSwitch({ controller, planning });
     }),
     pi.on("user_bash", () => {
       return _onPlanningUserBash({ controller, planning });
     }),
-    pi.on("session_start", (event, ctx) => {
-      return _onPlanningSessionStart({ controller, planning, event, ctx });
+    pi.on("session_start", (event, context) => {
+      return _onPlanningSessionStart({
+        controller,
+        planning,
+        event,
+        ctx: context,
+      });
     }),
-    pi.on("input", (_event, ctx) => {
-      return _onPlanningInput({ controller, planning, ctx });
+    pi.on("input", (_event, context) => {
+      return _onPlanningInput({ controller, planning, ctx: context });
     }),
   ];
   subscriptions.forEach((unsubscribe) => {

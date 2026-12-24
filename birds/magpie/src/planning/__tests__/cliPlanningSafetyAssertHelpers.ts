@@ -19,14 +19,16 @@ import {
   IGNORED_SENTINEL,
   SECRET_VALUE,
   safetyFixtures,
-  type AssertSideEffectsOptions,
-  type SafetySentinelPaths,
-} from "./cliPlanningSafetyTestTypes.ts";
+} from "./cliPlanningSafetyFixtures.ts";
+import type {
+  AssertSideEffectsOptions,
+  SafetySentinelPaths,
+} from "./cliPlanningSafety.types.ts";
 import {
   sleep,
   snapshotWorkspace,
   startVerifiedFixtureWatcher,
-} from "./cliPlanningSafetyWatchHelpers.ts";
+} from "./cliPlanningSafetyWatchHelpers/cliPlanningSafetyWatchHelpers.ts";
 
 async function _readAllTextUnder(directory: string): Promise<string> {
   const entries = await readdir(directory, { withFileTypes: true }).catch(

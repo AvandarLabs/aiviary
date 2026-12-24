@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { buildPlanningChildArgvSuffix } from "../readPolicy/readPolicyArgvHelpers.ts";
+import { buildPlanningChildArgvSuffixFromIdentity } from "../readPolicy/readPolicyArgvHelpers.ts";
 import type {
   ConversationChildProcess,
   ConversationSpawnFn,
@@ -60,7 +60,10 @@ export function spawnPlanningChildProcess(
   const { openOptions, correlation, isDetached } = options;
   const args = [
     openOptions.entry,
-    ...buildPlanningChildArgvSuffix({ runId: openOptions.runId, correlation }),
+    ...buildPlanningChildArgvSuffixFromIdentity({
+      runId: openOptions.runId,
+      correlation,
+    }),
   ];
   const spawnOptions: ConversationSpawnOptions = {
     cwd: openOptions.scope.cwd,

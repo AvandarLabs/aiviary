@@ -74,15 +74,20 @@ async function _verifyLiveCwdAndParents(
     assertLive: () => void;
   }>,
 ): Promise<string> {
-  const { workspace, ctx, planning, parentSegments, nestedRepoChecker } =
-    options;
-  const rawCwd = readContextCwd(ctx);
+  const {
+    workspace,
+    ctx: context,
+    planning,
+    parentSegments,
+    nestedRepoChecker,
+  } = options;
+  const rawCwd = readContextCwd(context);
   if (rawCwd.trim() === "" || rawCwd.includes("\0")) {
     throw new Error("Blocked planning read: working directory is unavailable.");
   }
   const canonicalCwd = await planning.resolveRealCwdFn(rawCwd);
   options.assertLive();
-  if (canonicalCwd !== workspace.cwd || readContextCwd(ctx) !== rawCwd) {
+  if (canonicalCwd !== workspace.cwd || readContextCwd(context) !== rawCwd) {
     throw new Error("Blocked planning read: working directory drifted.");
   }
   await assertWorkspaceCwdIntact(workspace);
@@ -169,13 +174,19 @@ async function _assertLiveLeafMatchesHandle(
     }
   >,
 ): Promise<void> {
-  const { admitted, workspace, ctx, openedStats, liveRawCwd, assertLive } =
-    options;
+  const {
+    admitted,
+    workspace,
+    ctx: context,
+    openedStats,
+    liveRawCwd,
+    assertLive,
+  } = options;
   const liveLeafStats = await lstat(admitted.canonicalPath, { bigint: true });
   const liveCanonicalPath = await realpath(admitted.canonicalPath);
   assertLive();
   const matchesLiveLeaf =
-    readContextCwd(ctx) === liveRawCwd &&
+    readContextCwd(context) === liveRawCwd &&
     isStrictLeafInsideWorkspace({
       workspace,
       leafPath: admitted.canonicalPath,
@@ -199,8 +210,14 @@ async function _assertLiveLeafMatchesHandle(
 async function _verifyOpenedHandleBeforeRead(
   options: Readonly<VerifyOpenedHandleOptions>,
 ): Promise<BigIntStats> {
-  const { fileHandle, workspace, ctx, planning, admitted, assertLive } =
-    options;
+  const {
+    fileHandle,
+    workspace,
+    ctx: context,
+    planning,
+    admitted,
+    assertLive,
+  } = options;
   const beforeStats = await fileHandle.stat({ bigint: true });
   assertLive();
   _assertHandleStatsMatchAdmission({
@@ -211,7 +228,7 @@ async function _verifyOpenedHandleBeforeRead(
   await _assertPresentEligibility(options);
   const liveRawCwd = await _verifyLiveCwdAndParents({
     workspace,
-    ctx,
+    ctx: context,
     planning,
     parentSegments: admitted.segments.slice(0, -1),
     nestedRepoChecker: createNestedRepoChecker(planning.gitEnv),
@@ -271,12 +288,12 @@ export async function openVerifiedPlanningReadHandle(
     assertLive: () => void;
   }>,
 ): Promise<{ fileHandle: FileHandle; openedStats: BigIntStats }> {
-  const { workspace, ctx, planning, admitted, assertLive } = options;
+  const { workspace, ctx: context, planning, admitted, assertLive } = options;
   const nestedRepoChecker = createNestedRepoChecker(planning.gitEnv);
   try {
     await _verifyLiveCwdAndParents({
       workspace,
-      ctx,
+      ctx: context,
       planning,
       parentSegments: admitted.segments.slice(0, -1),
       nestedRepoChecker,

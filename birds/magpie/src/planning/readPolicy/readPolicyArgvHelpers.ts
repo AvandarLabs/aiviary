@@ -103,7 +103,7 @@ const _ALLOWED_PLAN_PREFIX_BOOLEAN_FLAGS = new Set([
 ]);
 
 /** Formats and validates `<runId>.<nonce>` for `--magpie-plan-rpc`. */
-export function buildPlanningRpcFlagValue(
+export function buildPlanningRpcFlagFromIdentity(
   options: Readonly<{ runId: string; correlation: string }>,
 ): string {
   if (!PLAN_RUN_ID_PATTERN.test(options.runId)) {
@@ -118,7 +118,7 @@ export function buildPlanningRpcFlagValue(
 }
 
 /** Builds the fixed child argv suffix to launch a planning RPC child. */
-export function buildPlanningChildArgvSuffix(
+export function buildPlanningChildArgvSuffixFromIdentity(
   options: Readonly<{ runId: string; correlation: string }>,
 ): string[] {
   return [
@@ -126,7 +126,7 @@ export function buildPlanningChildArgvSuffix(
     "rpc",
     "--no-session",
     _MAGPIE_PLAN_RPC_CLI_FLAG,
-    buildPlanningRpcFlagValue(options),
+    buildPlanningRpcFlagFromIdentity(options),
   ];
 }
 
@@ -176,27 +176,29 @@ function _createFlagToken(options: Readonly<CreateFlagTokenOptions>): {
 
 /** Handles conditional pi 1.8.0 value flags (`--mode`, `-p`, unknown `--*`). */
 function _consumeConditionalPiFlag(
-  options: Readonly<{ arg: string; next: string | undefined }>,
+  options: Readonly<{ flagArgument: string; nextArgument: string | undefined }>,
 ): { token: ScannedArgvToken; consumed: number } {
-  const { arg, next } = options;
+  const { flagArgument, nextArgument } = options;
   let takesValue = false;
-  if (_CONDITIONAL_VALUE_FLAGS.has(arg)) {
-    takesValue = next !== undefined && !next.startsWith("-");
-  } else if (arg === "--print" || arg === "-p") {
+  if (_CONDITIONAL_VALUE_FLAGS.has(flagArgument)) {
+    takesValue = nextArgument !== undefined && !nextArgument.startsWith("-");
+  } else if (flagArgument === "--print" || flagArgument === "-p") {
     takesValue =
-      next !== undefined &&
-      !next.startsWith("@") &&
-      (!next.startsWith("-") || next.startsWith("---"));
-  } else if (arg.startsWith("--")) {
+      nextArgument !== undefined &&
+      !nextArgument.startsWith("@") &&
+      (!nextArgument.startsWith("-") || nextArgument.startsWith("---"));
+  } else if (flagArgument.startsWith("--")) {
     takesValue =
-      next !== undefined && !next.startsWith("-") && !next.startsWith("@");
+      nextArgument !== undefined &&
+      !nextArgument.startsWith("-") &&
+      !nextArgument.startsWith("@");
   }
   return {
     token: {
       kind: "flag",
-      flag: arg,
-      rawArg: arg,
-      value: takesValue ? next : undefined,
+      flag: flagArgument,
+      rawArg: flagArgument,
+      value: takesValue ? nextArgument : undefined,
       hasEquals: false,
     },
     consumed: takesValue ? 2 : 1,
@@ -207,38 +209,40 @@ function _consumeConditionalPiFlag(
 function _consumePiFlag(
   argv: readonly string[],
   index: number,
-  arg: string,
+  flagArgument: string,
 ): { token: ScannedArgvToken; consumed: number } {
-  const next = argv[index + 1];
-  const equalsIndex = arg.startsWith("--") ? arg.indexOf("=") : -1;
+  const nextArgument = argv[index + 1];
+  const equalsIndex = flagArgument.startsWith("--")
+    ? flagArgument.indexOf("=")
+    : -1;
   if (equalsIndex !== -1) {
     return _createFlagToken({
-      flag: arg.slice(0, equalsIndex),
-      rawArg: arg,
-      value: arg.slice(equalsIndex + 1),
+      flag: flagArgument.slice(0, equalsIndex),
+      rawArg: flagArgument,
+      value: flagArgument.slice(equalsIndex + 1),
       hasEquals: true,
       consumed: 1,
     });
   }
-  if (_KNOWN_BOOLEAN_FLAGS.has(arg)) {
+  if (_KNOWN_BOOLEAN_FLAGS.has(flagArgument)) {
     return _createFlagToken({
-      flag: arg,
-      rawArg: arg,
+      flag: flagArgument,
+      rawArg: flagArgument,
       value: undefined,
       hasEquals: false,
       consumed: 1,
     });
   }
-  if (_UNCONDITIONAL_VALUE_FLAGS.has(arg)) {
+  if (_UNCONDITIONAL_VALUE_FLAGS.has(flagArgument)) {
     return _createFlagToken({
-      flag: arg,
-      rawArg: arg,
-      value: next,
+      flag: flagArgument,
+      rawArg: flagArgument,
+      value: nextArgument,
       hasEquals: false,
-      consumed: next === undefined ? 1 : 2,
+      consumed: nextArgument === undefined ? 1 : 2,
     });
   }
-  return _consumeConditionalPiFlag({ arg, next });
+  return _consumeConditionalPiFlag({ flagArgument, nextArgument });
 }
 
 /** Scans child `argv` up to the first real `--` delimiter. */
@@ -246,21 +250,21 @@ function _scanArgvBeforeDelimiter(argv: readonly string[]): ArgvScanSummary {
   const tokens: ScannedArgvToken[] = [];
   let skipUntil = 0;
   let sawDelimiter = false;
-  argv.forEach((arg, index) => {
+  argv.forEach((argument, index) => {
     if (sawDelimiter || index < skipUntil) {
       return;
     }
-    if (arg === "--") {
+    if (argument === "--") {
       sawDelimiter = true;
       return;
     }
-    if (arg.startsWith("-") && arg !== "-") {
-      const { token, consumed } = _consumePiFlag(argv, index, arg);
+    if (argument.startsWith("-") && argument !== "-") {
+      const { token, consumed } = _consumePiFlag(argv, index, argument);
       tokens.push(token);
       skipUntil = index + consumed;
       return;
     }
-    tokens.push({ kind: "other", rawArg: arg });
+    tokens.push({ kind: "other", rawArg: argument });
   });
   return { tokens, sawDelimiter };
 }

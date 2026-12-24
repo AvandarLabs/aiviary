@@ -11,7 +11,7 @@ import {
   assertCompleteStablePass,
   validateLedgerRecordSequence,
 } from "../../guards/evidence/recordValidationHelpers.ts";
-import { toDecimalFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createDecimalIdentityFromFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   Baseline,
   BaselineRow,
@@ -72,11 +72,15 @@ function _buildExpectedRunRecord(
     type: "run",
     runId: prepared.sourceId,
     cwd: prepared.scope.cwd,
-    cwdIdentity: toDecimalFileIdentity(prepared.scope.cwdIdentity),
+    cwdIdentity: createDecimalIdentityFromFileIdentity(
+      prepared.scope.cwdIdentity,
+    ),
     sourceMode: prepared.sourceMode,
     omissions: { ...manifestData.manifest.omissions },
     manifest: MANIFEST_RELATIVE_PATH,
-    manifestIdentity: toDecimalFileIdentity(manifestData.identity),
+    manifestIdentity: createDecimalIdentityFromFileIdentity(
+      manifestData.identity,
+    ),
     manifestSha256: manifestData.sha256,
     checks: prepared.selection.checks.map((check) => {
       return { id: check.id, command: check.command };
@@ -204,7 +208,7 @@ export function validateBaselineRecords(
 }
 
 /** Assembles the safe public `Baseline` record from verified components. */
-export function buildBaselineResult(
+export function createBaselineFromVerifiedHistory(
   options: Readonly<{
     sourceId: string;
     files: VerifiedBaselineFiles;
@@ -218,18 +222,18 @@ export function buildBaselineResult(
     startedAt: options.summary.startedAt,
     endedAt: options.summary.endedAt,
     artifacts: {
-      guardsDirectoryIdentity: toDecimalFileIdentity(
+      guardsDirectoryIdentity: createDecimalIdentityFromFileIdentity(
         directories.guardsDirectoryIdentity,
       ),
-      runDirectoryIdentity: toDecimalFileIdentity(
+      runDirectoryIdentity: createDecimalIdentityFromFileIdentity(
         directories.runDirectoryIdentity,
       ),
       manifest: {
-        identity: toDecimalFileIdentity(manifestData.identity),
+        identity: createDecimalIdentityFromFileIdentity(manifestData.identity),
         sha256: manifestData.sha256,
       },
       ledger: {
-        identity: toDecimalFileIdentity(ledgerData.identity),
+        identity: createDecimalIdentityFromFileIdentity(ledgerData.identity),
         sha256: ledgerData.sha256,
       },
     },

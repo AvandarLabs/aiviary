@@ -20,7 +20,7 @@ import {
   buildPreloadHref,
   readSpawnRecords,
 } from "./cliFixturePreloadHelpers.ts";
-import { runNodeProcessInPty } from "./cliFixturePtyHelpers.ts";
+import { runNodeProcessInPty } from "./runNodeProcessInPty.ts";
 import { resetServerState } from "./cliFixtureServerHelpers.ts";
 
 type WrapperPreloadConfigOptions = {

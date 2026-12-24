@@ -90,20 +90,20 @@ function _refineQuestion(
     options: readonly QuestionOptionSummary[];
     recommendedOptionId: string;
   }>,
-  ctx: z.RefinementCtx,
+  validationContext: z.RefinementCtx,
 ): void {
   const seenLabels = new Set<string>();
   question.options.forEach((option, index) => {
     const expectedId = _ORDERED_OPTION_IDS[index];
     if (option.id !== expectedId) {
-      ctx.addIssue({
+      validationContext.addIssue({
         code: "custom",
         message: "Question options must use ordered IDs A, B, and optional C.",
       });
     }
     const normalizedLabel = option.label.trim();
     if (seenLabels.has(normalizedLabel)) {
-      ctx.addIssue({
+      validationContext.addIssue({
         code: "custom",
         message: "Question option labels must be distinct.",
       });
@@ -114,7 +114,7 @@ function _refineQuestion(
     return option.id === question.recommendedOptionId;
   });
   if (!hasRecommended) {
-    ctx.addIssue({
+    validationContext.addIssue({
       code: "custom",
       message: "recommendedOptionId must match one of the question options.",
     });
@@ -161,14 +161,14 @@ export const EXPLORATION_SCHEMA = z
     findings: z.array(FINDING_SCHEMA).min(1).max(MAX_FINDINGS),
     questions: z.array(QUESTION_SCHEMA).max(MAX_QUESTIONS),
   })
-  .superRefine((exploration, ctx) => {
+  .superRefine((exploration, validationContext) => {
     _refineOrderedIds({
       ids: exploration.questions.map((question) => {
         return question.id;
       }),
       prefix: "Q",
       label: "Question",
-      ctx,
+      ctx: validationContext,
     });
   });
 
@@ -250,11 +250,16 @@ function _refineOneTask(
     ctx: z.RefinementCtx;
   }>,
 ): void {
-  const { task, criteriaIds, coveredCriteria, ctx } = options;
+  const {
+    task,
+    criteriaIds,
+    coveredCriteria,
+    ctx: validationContext,
+  } = options;
   const seenFiles = new Set<string>();
   task.files.forEach((filePath) => {
     if (seenFiles.has(filePath)) {
-      ctx.addIssue({
+      validationContext.addIssue({
         code: "custom",
         message: `Task ${task.id} contains duplicate file targets.`,
       });
@@ -264,14 +269,14 @@ function _refineOneTask(
   const seenLinks = new Set<string>();
   task.links.forEach((link) => {
     if (!criteriaIds.has(link.criterionId)) {
-      ctx.addIssue({
+      validationContext.addIssue({
         code: "custom",
         message: `Task ${task.id} references unknown criterion ${link.criterionId}.`,
       });
     }
     const dedupeKey = _buildLinkDedupeKey(link);
     if (seenLinks.has(dedupeKey)) {
-      ctx.addIssue({
+      validationContext.addIssue({
         code: "custom",
         message: `Task ${task.id} contains duplicate verification links.`,
       });
@@ -321,7 +326,7 @@ export const DRAFT_SCHEMA = z
       tasks: z.array(PLAN_TASK_SCHEMA).min(1).max(MAX_TASKS),
     }),
   })
-  .superRefine((draft, ctx) => {
+  .superRefine((draft, validationContext) => {
     const criterionIds = draft.spec.criteria.map((criterion) => {
       return criterion.id;
     });
@@ -329,19 +334,19 @@ export const DRAFT_SCHEMA = z
       ids: criterionIds,
       prefix: "C",
       label: "Criterion",
-      ctx,
+      ctx: validationContext,
     });
     _refineUniqueTrimmedStrings({
       values: draft.spec.criteria.map((criterion) => {
         return criterion.statement;
       }),
       message: "Spec criteria statements must be unique.",
-      ctx,
+      ctx: validationContext,
     });
     _refineUniqueTrimmedStrings({
       values: draft.spec.exclusions,
       message: "Spec exclusions must be unique.",
-      ctx,
+      ctx: validationContext,
     });
     _refineOrderedIds({
       ids: draft.plan.tasks.map((task) => {
@@ -349,11 +354,11 @@ export const DRAFT_SCHEMA = z
       }),
       prefix: "T",
       label: "Task",
-      ctx,
+      ctx: validationContext,
     });
     _refineTasksAndCoverage({
       criteriaIds: new Set(criterionIds),
       tasks: draft.plan.tasks,
-      ctx,
+      ctx: validationContext,
     });
   });

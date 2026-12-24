@@ -23,7 +23,7 @@ async function _admitRead(
   options: Readonly<{ bundle: PlanningHarnessBundle; path: string }>,
 ): Promise<() => Promise<unknown>> {
   const { harness } = options.bundle;
-  await startPromptTurn(harness, 0);
+  await startPromptTurn({ harness, turnIndex: 0 });
   expect(
     await harness.ext.emit(
       "tool_call",

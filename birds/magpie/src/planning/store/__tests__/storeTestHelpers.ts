@@ -38,7 +38,7 @@ import type {
   PlanProgressInput,
   SavedPlan,
 } from "../store.types.ts";
-import { DRAFT_FILENAME, PROGRESS_FILENAME } from "../storeConstants.ts";
+import { DRAFT_FILENAME, PROGRESS_FILENAME } from "../store.constants.ts";
 import {
   allocatePlanRunId,
   publishDraft,
@@ -164,6 +164,33 @@ export async function createPendingPlan(
   });
 }
 
+function _createHistoricalResultRecords(
+  baselineDigest: string,
+): LedgerRecord[] {
+  const resultRecord = {
+    version: LEDGER_RECORD_VERSION,
+    type: "result" as const,
+    ...makeOrdinaryResult({
+      phase: "baseline",
+      attempt: 0,
+      id: "dates",
+      digest: baselineDigest,
+      exitCode: 1,
+    }),
+  };
+  const endRecord: EndRecord = {
+    version: LEDGER_RECORD_VERSION,
+    type: "end",
+    verdict: "unverified",
+    reason: "Baseline captured before planning.",
+    finalAttempt: 0,
+    repairs: 0,
+    finalDigest: "unknown",
+    endedAt: RUN_ENDED_AT,
+  };
+  return [resultRecord, endRecord];
+}
+
 /** Creates a valid private historical evidence baseline run under birdHome. */
 export async function createRealBaselineRun(
   options: Readonly<{
@@ -187,28 +214,10 @@ export async function createRealBaselineRun(
     checkpoint,
     startedAt: RUN_STARTED_AT,
   });
-  const resultRecord = {
-    version: LEDGER_RECORD_VERSION,
-    type: "result" as const,
-    ...makeOrdinaryResult({
-      phase: "baseline",
-      attempt: 0,
-      id: "dates",
-      digest: baselineDigest,
-      exitCode: 1,
-    }),
-  };
-  const endRecord: EndRecord = {
-    version: LEDGER_RECORD_VERSION,
-    type: "end",
-    verdict: "unverified",
-    reason: "Baseline captured before planning.",
-    finalAttempt: 0,
-    repairs: 0,
-    finalDigest: "unknown",
-    endedAt: RUN_ENDED_AT,
-  };
-  const records: LedgerRecord[] = [runRecord, resultRecord, endRecord];
+  const records = [
+    runRecord,
+    ..._createHistoricalResultRecords(baselineDigest),
+  ];
   await writeCraftedLedger({
     selection,
     workspace,

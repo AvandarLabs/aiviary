@@ -10,8 +10,8 @@ import type {
 import { deriveCoverage } from "../records/recordsHelpers.ts";
 import { PLANNING_RECORD_VERSION } from "../records/recordsPathHelpers.ts";
 import {
-  toDecimalFileIdentity,
-  toFileIdentity,
+  createDecimalIdentityFromFileIdentity,
+  createFileIdentityFromDecimalIdentity,
 } from "../sharedHelpers/fileIdentityHelpers.ts";
 import { decodeStrictJsonObject } from "../sharedHelpers/jsonObjectHelpers.ts";
 import type {
@@ -29,7 +29,7 @@ import {
   MAX_PROGRESS_BYTES,
   NEW_RUN_REMEDY,
   PROGRESS_FILENAME,
-} from "./storeConstants.ts";
+} from "./store.constants.ts";
 import {
   assertPlanFileAbsent,
   doesPlanFileExist,
@@ -38,6 +38,7 @@ import {
   assertDecisionMatchesPlan,
   assertFrozenDraftMatchesProgress,
 } from "./storeDraftDecisionSemanticsHelpers.ts";
+import { createPinnedFileRefFromPublication } from "./storePrimitivesHelpers.ts";
 import {
   FROZEN_DRAFT_RECORD_SCHEMA,
   PLAN_DECISION_RECORD_SCHEMA,
@@ -73,7 +74,7 @@ function _decodeAndVerifyDraftBytes(
   return {
     draft,
     fileRef: {
-      identity: toDecimalFileIdentity(options.identity),
+      identity: createDecimalIdentityFromFileIdentity(options.identity),
       sha256: options.sha256,
     },
     byteLength: BigInt(options.rawBytes.byteLength),
@@ -102,7 +103,9 @@ async function _readAndVerifyDraft(
     filePath: draftPath,
     label: "planning draft",
     maxBytes: MAX_DRAFT_BYTES,
-    expectedIdentity: toFileIdentity(options.progress.draftPin.identity),
+    expectedIdentity: createFileIdentityFromDecimalIdentity(
+      options.progress.draftPin.identity,
+    ),
     io: makeEffectiveLedgerIo(options.io),
   });
   if (sha256 !== options.progress.draftPin.sha256) {
@@ -159,7 +162,7 @@ async function _readAndVerifyDecision(
   });
   return {
     decision,
-    fileRef: { identity: toDecimalFileIdentity(identity), sha256 },
+    fileRef: createPinnedFileRefFromPublication({ identity, sha256 }),
     byteLength: BigInt(rawBytes.byteLength),
   };
 }
@@ -195,7 +198,7 @@ export async function readValidatedProgressFile(
   return {
     progress,
     progressRef: {
-      identity: toDecimalFileIdentity(progressRead.identity),
+      identity: createDecimalIdentityFromFileIdentity(progressRead.identity),
       sha256: progressRead.sha256,
     },
     progressBytes: BigInt(progressRead.rawBytes.byteLength),

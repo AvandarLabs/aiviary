@@ -128,8 +128,15 @@ function _recordPolicyBlock(
 async function _verifyEnumeratedPresentPath(
   options: Readonly<RunPlanningAdmissionOptions>,
 ): Promise<ToolCallEventResult | undefined> {
-  const { workspace, ctx, planning, rawPath, run, checkLiveness } = options;
-  await assertPlanningScopeLive({ workspace, ctx, planning });
+  const {
+    workspace,
+    ctx: context,
+    planning,
+    rawPath,
+    run,
+    checkLiveness,
+  } = options;
+  await assertPlanningScopeLive({ workspace, ctx: context, planning });
   const afterScope = checkLiveness();
   if (afterScope !== undefined) {
     return afterScope;
@@ -215,7 +222,14 @@ async function _verifyLeafResolutionAndRecheck(
 async function _verifyWalkAndIdentity(
   options: Readonly<RunPlanningAdmissionOptions>,
 ): Promise<GuardToolCallOutcome> {
-  const { workspace, ctx, planning, rawPath, run, checkLiveness } = options;
+  const {
+    workspace,
+    ctx: context,
+    planning,
+    rawPath,
+    run,
+    checkLiveness,
+  } = options;
   const segments = validateRelativePathSegments(rawPath);
   const parentBlock = await walkPlanningParents({
     workspace,
@@ -237,7 +251,7 @@ async function _verifyWalkAndIdentity(
   }
   return _verifyLeafResolutionAndRecheck({
     workspace,
-    ctx,
+    ctx: context,
     toolCallId: options.toolCallId,
     rawPath,
     offset: options.offset,
@@ -288,7 +302,7 @@ type ReadyPlanningContextResult =
 function _getReadyPlanningContext(
   options: Readonly<EvaluateToolCallOptions>,
 ): ReadyPlanningContextResult {
-  const { toolContext, ctx } = options;
+  const { toolContext, ctx: context } = options;
   const planning = toolContext.planning;
   const run = toolContext.getActiveRun();
   if (planning === undefined || run === undefined) {
@@ -315,7 +329,7 @@ function _getReadyPlanningContext(
     return checkPlanningLiveness({
       toolContext,
       run,
-      ctx,
+      ctx: context,
       planning,
       expectedWorkspace: workspace,
     });

@@ -104,10 +104,10 @@ describe("parseExploration depth and byte bounds", () => {
     const multibytePayload = createExplorationPayload({
       findings: [createFinding({ observation: "é".repeat(100) })],
     });
-    const exact64KiB = padJsonToExactUtf8Bytes(
-      multibytePayload,
-      MAX_PLANNING_RESPONSE_BYTES,
-    );
+    const exact64KiB = padJsonToExactUtf8Bytes({
+      payload: multibytePayload,
+      targetBytes: MAX_PLANNING_RESPONSE_BYTES,
+    });
     expect(Buffer.byteLength(exact64KiB, "utf8")).toBe(
       MAX_PLANNING_RESPONSE_BYTES,
     );

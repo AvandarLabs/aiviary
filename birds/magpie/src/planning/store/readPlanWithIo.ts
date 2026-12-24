@@ -3,7 +3,7 @@ import type {
   FileIdentity,
   WorkspaceScope,
 } from "../../guards/safety/safety.types.ts";
-import { toDecimalFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createDecimalIdentityFromFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   ApprovalReceipt,
   EffectivePlanStoreIo,
@@ -20,7 +20,7 @@ import {
   DECISION_FILENAME,
   DRAFT_FILENAME,
   PROGRESS_FILENAME,
-} from "./storeConstants.ts";
+} from "./store.constants.ts";
 import {
   assertCleanRunDirectoryEntries,
   assertNoBlockingMarker,
@@ -162,10 +162,10 @@ function _assembleSavedPlan(
     runId: options.runId,
     state,
     directories: {
-      plansDirectoryIdentity: toDecimalFileIdentity(
+      plansDirectoryIdentity: createDecimalIdentityFromFileIdentity(
         options.directories.plansDirectoryIdentity,
       ),
-      runDirectoryIdentity: toDecimalFileIdentity(
+      runDirectoryIdentity: createDecimalIdentityFromFileIdentity(
         options.directories.runDirectoryIdentity,
       ),
     },

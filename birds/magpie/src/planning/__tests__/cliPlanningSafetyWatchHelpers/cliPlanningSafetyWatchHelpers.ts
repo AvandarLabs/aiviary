@@ -3,18 +3,18 @@ import { watch } from "node:fs";
 import { lstat, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "vitest";
-import { runCheckpointGit } from "../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
+import { runCheckpointGit } from "../../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import {
   waitForProbeEvent,
   waitForWatchQuiet,
-} from "./cliPlanningSafetyWatchQuietHelpers.ts";
-import {
-  WATCH_PROBE_FILENAME,
-  type FixtureTreeSnapshot,
-  type FixtureWatcher,
-  type TreeEntrySnapshot,
-  type WatchEventRecord,
-} from "./cliPlanningSafetyTestTypes.ts";
+} from "../cliPlanningSafetyWatchQuietHelpers/cliPlanningSafetyWatchQuietHelpers.ts";
+import { WATCH_PROBE_FILENAME } from "../cliPlanningSafetyFixtures.ts";
+import type {
+  FixtureTreeSnapshot,
+  FixtureWatcher,
+  TreeEntrySnapshot,
+  WatchEventRecord,
+} from "../cliPlanningSafety.types.ts";
 
 /** Sleeps for `delayMs` milliseconds. */
 export function sleep(delayMs: number): Promise<void> {
@@ -216,9 +216,9 @@ type WatchHandlesState = {
 
 /** Creates the measurement callback used by fixture directory watchers. */
 export function createMeasuredWatchCallback(
-  target: string,
-  events: WatchEventRecord[],
+  options: Readonly<{ target: string; events: WatchEventRecord[] }>,
 ): (eventType: string, filename: string | Buffer | null) => void {
+  const { target, events } = options;
   return (eventType, filename) => {
     events.push({
       target,
@@ -237,16 +237,19 @@ function _createDirectoryWatchHandles(
   let probeEventCount = 0;
   let isMeasuring = false;
   const watchers = targets.map((targetPath) => {
-    const record = createMeasuredWatchCallback(targetPath, measuredEvents);
+    const record = createMeasuredWatchCallback({
+      target: targetPath,
+      events: measuredEvents,
+    });
     return watch(targetPath, { persistent: false }, (eventType, filename) => {
-      if (!isMeasuring) {
+      if (isMeasuring) {
+        record(eventType, filename);
+      } else {
         probeEventCount += 1;
         wakeListeners.forEach((wake) => {
           wake();
         });
-        return;
       }
-      record(eventType, filename);
     });
   });
   return {

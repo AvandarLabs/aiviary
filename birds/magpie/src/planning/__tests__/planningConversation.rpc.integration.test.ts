@@ -20,7 +20,7 @@ import {
   createVisibleReadTracker,
   verifyFindings,
 } from "../citations/citationsHelpers.ts";
-import { buildPlanningChildArgvSuffix } from "../readPolicy/readPolicyArgvHelpers.ts";
+import { buildPlanningChildArgvSuffixFromIdentity } from "../readPolicy/readPolicyArgvHelpers.ts";
 import { createPlanningScope } from "../workspace/workspaceHelpers.ts";
 import {
   PLANNING_CONV_CORRELATION,
@@ -37,7 +37,7 @@ afterEach(async () => {
 });
 
 describe("planningConversation real RPC driver integration", () => {
-  it("exercises ready and monotonic settled statuses via withRpcDriver with controlled paged reads and grounded citations", async () => {
+  it("reports monotonic RPC settlement and verifies citations against paged reads", async () => {
     const fixture = await createTrackedFixture({
       tracked: fixtures,
       handlers: {
@@ -71,7 +71,7 @@ describe("planningConversation real RPC driver integration", () => {
       home: fixture.birdHome,
       create: false,
     });
-    const extraArgs = buildPlanningChildArgvSuffix({
+    const extraArgs = buildPlanningChildArgvSuffixFromIdentity({
       runId: PLANNING_CONV_RUN_ID,
       correlation: PLANNING_CONV_CORRELATION,
     }).slice(2);
@@ -228,7 +228,7 @@ describe("planningConversation real RPC driver integration", () => {
     });
     const markerPath = join(fixture.root, "fail-magpie-startup-marker");
     await writeFile(markerPath, "FAIL\n", "utf8");
-    const extraArgs = buildPlanningChildArgvSuffix({
+    const extraArgs = buildPlanningChildArgvSuffixFromIdentity({
       runId: PLANNING_CONV_RUN_ID,
       correlation: PLANNING_CONV_CORRELATION,
     }).slice(2);

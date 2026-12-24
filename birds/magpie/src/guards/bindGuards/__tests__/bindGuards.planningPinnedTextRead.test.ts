@@ -40,7 +40,7 @@ describe("bindGuards planning pinned text reads", () => {
       planningOverrides: { openReadFileFn: openSpy.openReadFileFn },
     });
     const { harness } = bundle;
-    await startPromptTurn(harness, 0);
+    await startPromptTurn({ harness, turnIndex: 0 });
 
     // 1. Normal paged text read uses one O_NOFOLLOW open and closes once.
     const pagedResult = (await admitAndExecutePlanningRead({
@@ -97,7 +97,7 @@ describe("bindGuards planning pinned text reads", () => {
       fixture,
       planningOverrides: { openReadFileFn: midAbortSpy.openReadFileFn },
     });
-    await startPromptTurn(midAbortBundle.harness, 0);
+    await startPromptTurn({ harness: midAbortBundle.harness, turnIndex: 0 });
     await expect(
       admitAndExecutePlanningRead({
         harness: midAbortBundle.harness,
@@ -179,7 +179,8 @@ describe("bindGuards planning pinned text reads", () => {
       ),
     ).rejects.toThrow(/Blocked planning read/i);
 
-    // 7. Hardlink added AFTER admission fails fstat nlink===1 and closes handle.
+    // 7. Hardlink added AFTER admission fails fstat nlink===1 and closes
+    // handle.
     await unlink(datePath);
     await writeFile(datePath, "export function parseDate() { return null; }\n");
     expect(
@@ -209,7 +210,8 @@ describe("bindGuards planning pinned text reads", () => {
     expect(openSpy.records[hardlinkOpenIndex]?.closeCount).toBe(1);
     await unlink(hardAlias);
 
-    // 8. Inode swap AFTER admission fails fstat identity check and closes handle.
+    // 8. Inode swap AFTER admission fails fstat identity check and closes
+    // handle.
     expect(
       await harness.ext.emit(
         "tool_call",
@@ -266,7 +268,8 @@ describe("bindGuards planning pinned text reads", () => {
     await unlink(join(fixture.cwd, "src"));
     await rename(movedSrc, join(fixture.cwd, "src"));
 
-    // 10. FIFO swap AFTER admission fails fstat regular-file check without hang.
+    // 10. FIFO swap AFTER admission fails fstat regular-file check without
+    // hang.
     expect(
       await harness.ext.emit(
         "tool_call",
@@ -308,7 +311,7 @@ describe("bindGuards planning pinned text reads", () => {
       fixture,
       planningOverrides: { openReadFileFn: midReadSpy.openReadFileFn },
     });
-    await startPromptTurn(midReadBundle.harness, 0);
+    await startPromptTurn({ harness: midReadBundle.harness, turnIndex: 0 });
     const served = (await admitAndExecutePlanningRead({
       harness: midReadBundle.harness,
       toolCallId: "mid-read-text-swap",

@@ -1,7 +1,7 @@
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { Resolution } from "../applyAnswers/applyAnswers.ts";
 import { PLANNING_RECORD_VERSION } from "../records/recordsPathHelpers.ts";
-import { toFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
+import { createFileIdentityFromDecimalIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
   EffectivePlanStoreIo,
   HeldPlanLock,
@@ -9,7 +9,7 @@ import type {
   PlanProgressRecord,
   SavedPlan,
 } from "./store.types.ts";
-import { MAX_PROGRESS_BYTES, NEW_RUN_REMEDY } from "./storeConstants.ts";
+import { MAX_PROGRESS_BYTES, NEW_RUN_REMEDY } from "./store.constants.ts";
 import {
   cleanupEmptyCreatedRunDirectory,
   createNewRunDirectory,
@@ -17,11 +17,11 @@ import {
 import { withPlanRunLock } from "./storeLockHelpers.ts";
 import {
   arePinnedFileRefsEqual,
-  toPinnedFileRef,
+  createPinnedFileRefFromPublication,
 } from "./storePrimitivesHelpers.ts";
 import { replaceProgressAtomically } from "./storePublishHelpers.ts";
-import { readPlanWithIo } from "./storeReadHelpers.ts";
-import { revalidateWorkspaceAndBaseline } from "./storeRevalidateHelpers.ts";
+import { readPlanWithIo } from "./readPlanWithIo.ts";
+import { revalidateWorkspaceAndBaseline } from "./revalidateWorkspaceAndBaseline.ts";
 import { PLAN_PROGRESS_RECORD_SCHEMA } from "./storeSchemaHelpers.ts";
 import {
   assertMatchesExpectedPlan,
@@ -61,7 +61,7 @@ export function assertProgressUpdateValid(
     next: Readonly<PlanProgressRecord>;
   }>,
 ): void {
-  const { current, next } = options;
+  const { current, next: updatedProgress } = options;
   if (current.draftPin !== undefined) {
     throw new Error(
       `Cannot update progress after draft publication. ${NEW_RUN_REMEDY}`,
@@ -69,14 +69,14 @@ export function assertProgressUpdateValid(
   }
   if (
     _serializeImmutableProgressFields(current) !==
-    _serializeImmutableProgressFields(next)
+    _serializeImmutableProgressFields(updatedProgress)
   ) {
     throw new Error(
       "Progress updates may only advance resolutions, not alter pinned inputs or context.",
     );
   }
   const nextById = new Map<string, Resolution>();
-  next.resolutions.forEach((resolution) => {
+  updatedProgress.resolutions.forEach((resolution) => {
     nextById.set(resolution.questionId, resolution);
   });
   const preservesPrior = current.resolutions.every((prior) => {
@@ -86,7 +86,7 @@ export function assertProgressUpdateValid(
   });
   if (
     !preservesPrior ||
-    next.resolutions.length <= current.resolutions.length
+    updatedProgress.resolutions.length <= current.resolutions.length
   ) {
     throw new Error(
       "Progress update must preserve existing answers and resolve at least one new question.",
@@ -130,7 +130,10 @@ async function _publishAndReadBackProgress(
     saved.files.draft !== undefined ||
     saved.files.decision !== undefined ||
     saved.receipt !== undefined ||
-    !arePinnedFileRefsEqual(saved.files.progress, toPinnedFileRef(published))
+    !arePinnedFileRefsEqual({
+      left: saved.files.progress,
+      right: createPinnedFileRefFromPublication(published),
+    })
   ) {
     throw new Error("Read-back progress state, identity, or SHA-256 mismatch.");
   }
@@ -185,7 +188,7 @@ async function _createNewPlanRun(
 }
 
 /** Creates a validated `PlanProgressRecord` from parsed input and clocks. */
-export function createProgressRecord(
+export function createProgressRecordFromInput(
   options: Readonly<{
     parsedInput: Readonly<ParsedPlanProgressInput>;
     createdAt: string;
@@ -250,10 +253,10 @@ export async function updateExistingProgress(
   return withPlanRunLock({
     scope: options.scope,
     runId: options.expected.runId,
-    expectedPlansIdentity: toFileIdentity(
+    expectedPlansIdentity: createFileIdentityFromDecimalIdentity(
       options.expected.directories.plansDirectoryIdentity,
     ),
-    expectedRunIdentity: toFileIdentity(
+    expectedRunIdentity: createFileIdentityFromDecimalIdentity(
       options.expected.directories.runDirectoryIdentity,
     ),
     io: options.io,
@@ -273,7 +276,7 @@ export async function saveInitialProgress(
     gitEnv?: Record<string, string>;
   }>,
 ): Promise<SavedPlan> {
-  const record = createProgressRecord({
+  const record = createProgressRecordFromInput({
     parsedInput: options.parsedInput,
     createdAt: options.parsedInput.createdAt ?? options.timestamp,
     updatedAt: options.timestamp,
