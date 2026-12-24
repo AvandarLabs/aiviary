@@ -110,11 +110,17 @@ describe("magpie --magpie-plan real PTY integration", () => {
     });
     expect(result.code, result.stderr).toBe(0);
     assertCleanPtyTelemetry(result);
+    // ANSI escape sequences are stripped to inspect visible menu rows.
+    // oxlint-disable-next-line no-control-regex
     const clean = result.stderr.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
     const menu = clean.slice(clean.indexOf("Choose an answer for Q1"));
     expect(menu).toContain("Choose an answer for Q1");
     const rows = menu.split(/\r?\n/).slice(0, 5);
-    expect(rows.every((row) => Array.from(row).length <= 60)).toBe(true);
+    expect(
+      rows.every((row) => {
+        return Array.from(row).length <= 60;
+      }),
+    ).toBe(true);
     expect(
       parseSingleStdoutPayload(result.stdout).review.assumptions,
     ).toMatchObject([{ questionId: "Q1", optionId: "B", source: "dismissed" }]);
