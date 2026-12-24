@@ -3582,7 +3582,7 @@ it also sees a command after a continued line.
 | `git`                                    | Allowed: `status`, `diff`, `log`, `show`, `blame`, `grep`, `ls-files`, `ls-tree`, `rev-parse`, `rev-list`, `merge-base`, `cat-file`, `describe`, `shortlog`. Any other, missing, or computed subcommand is refused |
 | `gh`, `glab`, `hub`                      | Always refused, even to read                                                                                                                                                                                       |
 | Package tools                            | `publish` with npm, pnpm, yarn, bun, cargo, uv, or poetry, npm's staged publishing, `twine upload`, and `gem push`                                                                                                 |
-| `docker`, `docker-compose`, and `podman` | `push` of an image, manifest, plugin, or model, `scout push`, Compose `push` and `publish`, `buildx imagetools create`, and an image build that pushes its result                                                  |
+| `docker`, `docker-compose`, and `podman` | The push and publish commands of Docker 29, Compose, and their plugins, such as `push`, `compose publish`, `scout push`, and `buildx imagetools create`, and an image build that pushes its result                 |
 
 - **The Git list is short on purpose:** Commands that can both read and write,
   such as `git branch` and `git stash list`, are refused in every form. So is
@@ -3614,7 +3614,9 @@ Package runners are followed too: `npx`, `npm exec`, `pnpx`, `pnpm dlx`,
 `pnpm exec`, `yarn dlx`, `yarn exec`, `bunx`, `bun x`, `corepack`, `uvx`,
 `uv run`, `uv tool run`, `pipx run`, and `poetry run`. So are `pnpm <program>` and
 `bun run <program>`, which run any program on the `PATH`. A version after the tool's
-name, as in `npx npm@latest publish`, makes no difference.
+name, as in `npx npm@latest publish`, makes no difference. Neither do the other names
+of a subcommand, such as `pnpm m` for `pnpm recursive` or `docker builder` for
+`docker buildx`.
 
 The word after an option that the policy does not know may be the option's value or
 the command, so both are checked. That can refuse a harmless command. Any of these
@@ -3637,8 +3639,8 @@ scripts can still move Git or publish:
 - **Other tools:** `npm version` commits and tags, and a publishing tool that is
   not in the list is not recognized.
 - **Hidden command names:** `$TOOL push`, `$(which git) push`, `echo ... | sh`,
-  `trap '...' EXIT`, starters that are not listed, such as `ssh` or
-  `npx -c '...'`, and a tool that a runner loads from a URL or under another
+  `trap '...' EXIT`, starters that are not listed, such as `ssh`, `npx -c '...'`,
+  or `bun exec '...'`, and a tool that a runner loads from a URL or under another
   package name.
 - **Hidden options:** Options that come from a variable or that `xargs` reads from
   its input, such as `--output` for an allowed Git command.

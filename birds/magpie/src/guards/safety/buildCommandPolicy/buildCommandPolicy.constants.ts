@@ -1,4 +1,7 @@
-/** Operands that must follow a command name, in order. `*` matches any one. */
+/**
+ * Operands that must follow a command name, in order. `a|b` lists the names of
+ * one subcommand, and `*` matches any operand.
+ */
 export type OperandPath = string[];
 
 /** Git subcommands that only read. A build refuses every other one. */
@@ -26,35 +29,30 @@ export const CODE_HOST_COMMANDS: ReadonlySet<string> = new Set([
   "hub",
 ]);
 
-/** npm accepts any unambiguous start of a command name. */
-const _NPM_PUBLISH_NAMES = ["pu", "pub", "publ", "publi", "publis", "publish"];
-
 /** `docker compose` is also the program `docker-compose`. */
-const _COMPOSE_PUBLISH_PATHS: OperandPath[] = [["push"], ["publish"]];
+const _COMPOSE_PUBLISH_PATHS: OperandPath[] = [["push|publish"]];
 
 const _COMPOSE_BUILD_PATHS: OperandPath[] = [["build"]];
 
+/** How Docker 29 and its plugins push. `docker builder` is `docker buildx`. */
 const _IMAGE_PUSH_PATHS: OperandPath[] = [
   ["push"],
-  ["image", "push"],
-  ["manifest", "push"],
-  ["model", "push"],
-  ["plugin", "push"],
-  ["scout", "push"],
-  ["buildx", "imagetools", "create"],
+  ["image|manifest|model|plugin|scout", "push"],
+  ["agent", "share", "push"],
+  ["buildx|builder", "imagetools", "create"],
+  ["mcp", "catalog|profile", "push"],
+  ["scout", "policy", "publish"],
   ..._COMPOSE_PUBLISH_PATHS.map((path) => {
     return ["compose", ...path];
   }),
 ];
 
 const _IMAGE_BUILD_PATHS: OperandPath[] = [
-  ["build"],
-  ["bake"],
+  ["build|bake"],
   ["image", "build"],
-  ["builder", "build"],
-  ["buildx", "build"],
-  ["buildx", "b"],
-  ["buildx", "bake"],
+  ["buildx|builder", "build|b|bake|f"],
+  ["buildx|builder", "dap|debug", "build"],
+  ["model", "package"],
   ..._COMPOSE_BUILD_PATHS.map((path) => {
     return ["compose", ...path];
   }),
@@ -63,17 +61,12 @@ const _IMAGE_BUILD_PATHS: OperandPath[] = [
 /** Operands with which a tool publishes a package or an image. */
 export const PUBLISH_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
   new Map<string, OperandPath[]>([
+    // npm and gem accept any unambiguous start of a command name.
     [
       "npm",
-      [
-        ..._NPM_PUBLISH_NAMES.map((name) => {
-          return [name];
-        }),
-        ["stage", "publish"],
-        ["stage", "approve"],
-      ],
+      [["pu|pub|publ|publi|publis|publish"], ["stag|stage", "publish|approve"]],
     ],
-    ["pnpm", [["publish"], ["recursive", "publish"]]],
+    ["pnpm", [["publish"], ["recursive|multi|m", "publish"]]],
     [
       "yarn",
       [
@@ -89,7 +82,7 @@ export const PUBLISH_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
     ["uv", [["publish"]]],
     ["poetry", [["publish"]]],
     ["twine", [["upload"]]],
-    ["gem", [["push"]]],
+    ["gem", [["pu|pus|push"]]],
     ["docker", _IMAGE_PUSH_PATHS],
     ["docker-compose", _COMPOSE_PUBLISH_PATHS],
     ["podman", _IMAGE_PUSH_PATHS],
@@ -115,14 +108,14 @@ export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
     ["-p", [[]]],
     ["function", [["*"]]],
     ["{", [[]]],
-    ["bun", [["x"], ["run"]]],
+    ["bun", [["x|run"]]],
     ["bunx", [[]]],
     ["corepack", [[]]],
-    ["npm", [["exec"], ["x"]]],
+    ["npm", [["exe|exec|x"]]],
     ["npx", [[]]],
     ["pipx", [["run"]]],
     // pnpm runs a program for a command that it does not know.
-    ["pnpm", [[], ["dlx"], ["exec"], ["recursive", "exec"]]],
+    ["pnpm", [[], ["dlx|exec"], ["recursive|multi|m", "exec"]]],
     ["pnpx", [[]]],
     ["poetry", [["run"]]],
     ["uv", [["run"], ["tool", "run"]]],
@@ -130,8 +123,7 @@ export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
     [
       "yarn",
       [
-        ["dlx"],
-        ["exec"],
+        ["dlx|exec"],
         ["workspace", "*", "exec"],
         ["workspaces", "foreach", "exec"],
       ],

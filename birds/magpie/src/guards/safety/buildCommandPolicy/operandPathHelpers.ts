@@ -81,13 +81,14 @@ export function listStartsAfterPath(
   const { name, args, path } = options;
   return path.reduce<ReadonlySet<number>>(
     (starts, operand) => {
+      const operandNames = operand.split("|");
       const laterStarts = listOperandsFrom({ name, args, starts }).flatMap(
         ({ index, isCertain }) => {
           const word = args[index];
           const isMatch =
             word !== undefined &&
             (operand === "*" ||
-              word.value === operand ||
+              operandNames.includes(word.value) ||
               (isCertain && isDynamicWord(word)));
           return isMatch ? [index + 1] : [];
         },

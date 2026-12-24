@@ -210,7 +210,14 @@ export function findXargsCommand(
 ): { words: ShellWord[]; extra: ShellAction[] } {
   const { args, ctx } = options;
   const extra: ShellAction[] = [];
-  const scanned = _scanXargsOptionsAt({ args, index: 0 });
+  // GNU xargs takes an optional value only after `=`, but the scan would also
+  // take the next word, which is another option or already the command.
+  const scanArgs = args.map((word) => {
+    return _XARGS_LONG_OPTIONAL.has(word.value)
+      ? { ...word, value: `${word.value}=` }
+      : word;
+  });
+  const scanned = _scanXargsOptionsAt({ args: scanArgs, index: 0 });
   if (!scanned.ok) {
     recordUnrecognizedWrapperOption({
       wrapper: "xargs",
@@ -220,11 +227,7 @@ export function findXargsCommand(
     });
     return { words: [], extra };
   }
-  // GNU xargs takes an optional value only after `=`, so the word that the
-  // scan skipped as the value of `--replace` is the command itself.
-  const possibleFlag = args[scanned.subcommandIndex - 2]?.value ?? "";
-  const skippedWords = _XARGS_LONG_OPTIONAL.has(possibleFlag) ? 1 : 0;
-  return { words: args.slice(scanned.subcommandIndex - skippedWords), extra };
+  return { words: args.slice(scanned.subcommandIndex), extra };
 }
 
 /**
