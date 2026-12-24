@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { lstat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { promisify } from "node:util";
 import { createOmissionTracker } from "../../guards/checkpoint/enumerateWorkspaceHelpers/enumeratePathHelpers.ts";
@@ -13,6 +14,7 @@ import {
   assertCapturedScopeIntact,
   compareCodeUnits,
 } from "../../guards/checkpoint/treeIdentity/treeIdentityHelpers.ts";
+import { getErrnoCodeFromError } from "../../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { GitPins } from "../records/delivery.types.ts";
 
@@ -26,14 +28,47 @@ const _BRANCH_REF_PREFIX = "refs/heads/";
 const _STATUS_FILE_PATTERN =
   /^(?:1 (?:[^ ]+ ){7}|u (?:[^ ]+ ){9}|\? )(?<path>.+)$/s;
 
+const _ACCESS_WARNING_PATTERN =
+  /^warning: (?:could not open directory|unable to access) '/;
+
+/** A line `<path>: <message>`. The path can hold a colon, the message cannot. */
+const _PATH_MESSAGE_PATTERN = /^(?<path>.+): (?<message>.+)$/;
+
 /**
- * A line in which Git says that it could not read a folder or file.
- *
- * Git prints a tracked file that it skipped as `<path>: <system message>`, with
- * no prefix. The messages listed here are those of a path that does exist.
+ * What macOS and Linux (glibc, musl) say if a file that may exist cannot be
+ * looked up. Git runs with `LC_ALL=C`, so they are never translated.
  */
-const _FAILED_READ_PATTERN =
-  /^warning: (?:could not open directory|unable to access) '|: (?:Permission denied|Operation not permitted|Input\/output error|Stale (?:NFS )?file handle)$/;
+const _FAILED_LOOKUP_MESSAGES: ReadonlySet<string> = new Set([
+  "Permission denied",
+  "Operation not permitted",
+  "Input/output error",
+  "I/O error",
+  "Too many levels of symbolic links",
+  "Symbolic link loop",
+  "File name too long",
+  "Filename too long",
+  "Stale NFS file handle",
+  "Stale file handle",
+  "Operation timed out",
+  "Connection timed out",
+  "Resource deadlock avoided",
+  "Resource deadlock would occur",
+  "Device not configured",
+  "No such device or address",
+  "Operation not supported by device",
+  "No such device",
+  "Socket is not connected",
+  "Transport endpoint is not connected",
+  "Host is down",
+  "No route to host",
+]);
+
+/** Codes of a path that does not exist, or never could. */
+const _MISSING_PATH_CODES: ReadonlySet<string | undefined> = new Set([
+  "ENOENT",
+  "ENOTDIR",
+  "ENAMETOOLONG",
+]);
 
 type GitReadOptions = {
   scope: WorkspaceScope;
@@ -114,6 +149,36 @@ function _createIncompleteListingError(
 }
 
 /**
+ * Tells whether a line means that Git could not read a folder or file.
+ *
+ * `git status` leaves out a tracked file that it cannot look up, unless the file
+ * is just missing, and prints `<path>: <system message>`. A clean filter can
+ * print lines of that form too. A line therefore counts if the message is a
+ * known one, or if the same path cannot be looked up here either.
+ */
+async function _isFailedRead(
+  options: Readonly<{ topLevel: string; line: string }>,
+): Promise<boolean> {
+  const { topLevel, line } = options;
+  if (_ACCESS_WARNING_PATTERN.test(line)) {
+    return true;
+  }
+  const { path, message } = _PATH_MESSAGE_PATTERN.exec(line)?.groups ?? {};
+  if (path === undefined || message === undefined) {
+    return false;
+  }
+  if (_FAILED_LOOKUP_MESSAGES.has(message)) {
+    return true;
+  }
+  try {
+    await lstat(join(topLevel, path));
+    return false;
+  } catch (error: unknown) {
+    return !_MISSING_PATH_CODES.has(getErrnoCodeFromError(error));
+  }
+}
+
+/**
  * Refuses a listing that skipped anything except paths that no scan covers.
  *
  * Other messages leave the listing complete, so they are ignored. `git status`
@@ -124,22 +189,21 @@ async function _assertCompleteListing(
   options: Readonly<GitReadOptions & { stderr: string }>,
 ): Promise<void> {
   const { scope, topLevel, stderr } = options;
-  const failedReadLines = stderr.split(/\r?\n/).filter((line) => {
-    return _FAILED_READ_PATTERN.test(line);
-  });
-  for (const warningLine of failedReadLines) {
-    try {
-      await validateGitListingStderr({
-        workspace: scope,
-        stderrText: warningLine,
-        omissionTracker: createOmissionTracker(),
-      });
-    } catch (error: unknown) {
-      throw _createIncompleteListingError({
-        topLevel,
-        warningLine,
-        cause: error,
-      });
+  for (const line of stderr.split(/\r?\n/)) {
+    if (await _isFailedRead({ topLevel, line })) {
+      try {
+        await validateGitListingStderr({
+          workspace: scope,
+          stderrText: line,
+          omissionTracker: createOmissionTracker(),
+        });
+      } catch (error: unknown) {
+        throw _createIncompleteListingError({
+          topLevel,
+          warningLine: line,
+          cause: error,
+        });
+      }
     }
   }
 }

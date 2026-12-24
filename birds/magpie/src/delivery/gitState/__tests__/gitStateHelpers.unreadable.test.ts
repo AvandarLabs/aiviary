@@ -1,4 +1,11 @@
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -128,6 +135,48 @@ describe("readGitPins with unreadable paths", () => {
     );
   });
 
+  it.each([
+    ["", ""],
+    [" that Git ignores", "/data\n"],
+  ])(
+    "names a tracked file behind a link to itself%s",
+    async (_name, gitignore) => {
+      const { repositoryDirectory, scope } = await _createSubfolderProject();
+      await _writeFolder(join(repositoryDirectory, "data"));
+      await runCheckpointGit({ repositoryDirectory, args: ["add", "data"] });
+      await rm(join(repositoryDirectory, "data"), { recursive: true });
+      await symlink("data", join(repositoryDirectory, "data"));
+      await writeFile(join(repositoryDirectory, ".gitignore"), gitignore);
+
+      await expect(readGitPins({ scope })).rejects.toEqual(
+        _createRefusalMatcher({
+          repositoryDirectory,
+          reason: "data/a.db: Too many levels of symbolic links",
+        }),
+      );
+    },
+  );
+
+  it.each([
+    "src/date.ts: Operation timed out",
+    "src/date.ts: Resource deadlock avoided",
+    "src/date.ts: Device not configured",
+    "src/date.ts: File name too long",
+    "loop/a.db: A message that Magpie does not know",
+  ])("refuses a list from which Git left out %s", async (reason) => {
+    const { root, repositoryDirectory, scope } =
+      await _createSubfolderProject();
+    await symlink("loop", join(repositoryDirectory, "loop"));
+    const gitEnv = await writeFakeGit({
+      root,
+      script: `case "$*" in *status*) echo "${reason}" >&2; exit 0;; esac`,
+    });
+
+    await expect(readGitPins({ scope, gitEnv })).rejects.toEqual(
+      _createRefusalMatcher({ repositoryDirectory, reason }),
+    );
+  });
+
   it("accepts a warning about a pattern in .gitattributes", async () => {
     const { repositoryDirectory, scope } = await _createSubfolderProject();
     await _editDateFileWithAttributes({
@@ -140,6 +189,8 @@ describe("readGitPins with unreadable paths", () => {
 
   it.each([
     ["prints a line", "echo 'src/date.ts: cleaned' >&2; cat"],
+    ["prints a line number", "echo 'src/date.ts/1: cleaned' >&2; cat"],
+    ["prints a long line", "printf '%0300d: cleaned\\n' 1 >&2; cat"],
     ["fails", "cat >/dev/null; exit 1"],
   ])("accepts a clean filter that %s", async (_name, command) => {
     const { repositoryDirectory, scope } = await _createSubfolderProject();

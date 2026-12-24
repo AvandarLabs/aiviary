@@ -3511,9 +3511,13 @@ ID and process ID.
   path lies outside the workspace, where M4's scan never looks. The error quotes
   Git's message with the path. The way out is to make it readable, or to ignore
   it if Git does not track it. Unreadable paths that M4 leaves out of a
-  workspace, such as `node_modules`, do not count. Git's other messages are
-  ignored, because the list is still complete. Examples are a warning about a
-  pattern in `.gitattributes` and the output of a clean filter.
+  workspace, such as `node_modules`, do not count.
+- **Git's messages:** `git status` also succeeds when it leaves out a tracked file
+  that it cannot look up. It only prints `<path>: <system message>`. Such a line
+  counts as unreadable if Magpie knows the system message, or if it cannot look
+  up the path either. Other messages are ignored, because the list is still
+  complete. Examples are a warning about a pattern in `.gitattributes` and the
+  output of a clean filter.
 - **Working files:** `captureTreeState()` uses M4's scan and leaves out the same
   protected paths. Given an earlier state, it looks up every path of it again, so
   a file that Git ignores by now is still compared and a deleted one is listed as
