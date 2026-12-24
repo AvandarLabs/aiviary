@@ -77,6 +77,31 @@ describe("planChecksForFix", () => {
     ]);
   });
 
+  it("ignores a reproduction that measured only one declared check", () => {
+    const finding = createFinding({ id: "R1F1" });
+    const slowFinding = createFinding({
+      id: "R1F2",
+      checkId: "slow",
+      command: slowCheck?.command,
+    });
+    const build = createBuildBeforeReview({
+      rounds: [createRound({ findings: [finding, slowFinding] })],
+    });
+    build.steps.push(
+      createStep({
+        stepNumber: 6,
+        label: "reproduce R1F2",
+        rows: createRows({ slow: 1 }),
+      }),
+    );
+    expect(planChecksForFix({ finding, build }).checks).toEqual([
+      _createFixCheck("R1F1"),
+      datesCheck,
+      typesCheck,
+      lintCheck,
+    ]);
+  });
+
   it("ignores a full run that was interrupted", () => {
     const finding = createFinding({ id: "R1F1" });
     const build = createBuildBeforeReview({

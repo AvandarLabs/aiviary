@@ -263,7 +263,7 @@ function _refineRound(
  *
  * Only an open round may hold unsettled findings, so ending one settles them
  * in the same save. `endReason` says why the whole review loop ended in this
- * round, so a round that another one follows has none.
+ * round. A round that another one follows is therefore ended and has none.
  */
 export const ROUND_RECORD_SCHEMA = z
   .strictObject({
@@ -338,10 +338,13 @@ const _TASKS_SCHEMA = z
 const _ROUNDS_SCHEMA = z.array(ROUND_RECORD_SCHEMA).refine(
   (rounds) => {
     return rounds.every((round, index) => {
-      return round.round === index + 1;
+      const isLast = index === rounds.length - 1;
+      const isFollowable =
+        round.status === "ended" && round.endReason === undefined;
+      return round.round === index + 1 && (isLast || isFollowable);
     });
   },
-  { message: "Review rounds must be in order without gaps." },
+  { message: "Rounds must be in order, each ended before the next one." },
 );
 
 /**

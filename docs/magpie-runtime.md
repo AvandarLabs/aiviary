@@ -3405,18 +3405,20 @@ The rules above depend on how the controller fills in the record:
 - **Review rounds:** Save a round once the reviewer has answered. Its status stays
   `open` while findings are `proposed` or `reproduced`, so the save that ends a
   round also settles them: one still `reproduced` becomes `open`. The schema
-  refuses any other round with unsettled findings. `endReason` means that the
-  whole loop ended there, so a round that another one follows has none. The
-  controller saves `LOOP_END_REASONS.guardBudget` itself, because the record cannot
-  show why a guard stopped.
+  refuses any other round with unsettled findings. The controller ends round 1 in
+  the save that adds round 2, or earlier: only the last round may be `open` or
+  `incomplete`, because `findNextStage` reads only that one. `endReason` means
+  that the whole loop ended there, so the schema also refuses it on a round that
+  another one follows. The controller saves `LOOP_END_REASONS.guardBudget` itself,
+  because the record cannot show why a guard stopped.
 - **Saved files:** `isTreeSaved` is `false` from the start of a step until the files
   after it are saved. A crash therefore leaves `false`, which marks later
   differences as coming from an unknown source.
 
 The schemas reject unknown keys, step numbers that do not increase, tasks or
-rounds out of order, a finding ID that is duplicated or names another round, two
-rows for one check, a row with both or neither of `exitCode` and `failureKind`,
-paths that are not canonical and relative, checks that M5 would refuse, and a
-published build without its pull request URL. A reviewer's text is limited to 2
-KiB per field. Text that the controller writes is not, so a long list of manual
-steps can always be saved.
+rounds out of order, a round added before the one before it ended, a finding ID
+that is duplicated or names another round, two rows for one check, a row with
+both or neither of `exitCode` and `failureKind`, paths that are not canonical
+and relative, checks that M5 would refuse, and a published build without its
+pull request URL. A reviewer's text is limited to 2 KiB per field. Text that the
+controller writes is not, so a long list of manual steps can always be saved.

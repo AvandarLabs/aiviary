@@ -184,4 +184,24 @@ describe("BUILD_RECORD_SCHEMA structure", () => {
       }),
     ).toEqual([]);
   });
+
+  it.each<[string, Partial<RoundRecord>]>([
+    ["open", { status: "open" }],
+    ["incomplete", { status: "incomplete" }],
+    ["ended with an end reason", { status: "ended", endReason: "Budget." }],
+  ])("allows a round that is %s only as the last one", (_name, overrides) => {
+    const round = createRound({
+      ...overrides,
+      findings: [createFinding({ id: "R1F1", status: "fixed" })],
+    });
+    const findPathsForRounds = (rounds: RoundRecord[]) => {
+      return findIssuePaths((build) => {
+        build.rounds = rounds;
+      });
+    };
+    expect(findPathsForRounds([round])).toEqual([]);
+    expect(findPathsForRounds([round, createRound({ round: 2 })])).toEqual([
+      "rounds",
+    ]);
+  });
 });
