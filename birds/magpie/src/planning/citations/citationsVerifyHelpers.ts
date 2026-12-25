@@ -10,6 +10,23 @@ import type {
 
 const _NEW_RUN_REMEDY = "Start a new planning run with --magpie-plan.";
 
+/**
+ * Says that citations did not hold up, as opposed to an unreadable project.
+ *
+ * `failures` has the reason for each one, without advice for planning.
+ */
+export class CitationError extends Error {
+  readonly failures: readonly string[];
+
+  constructor(
+    options: Readonly<{ message: string; failures: readonly string[] }>,
+  ) {
+    super(options.message);
+    this.name = "CitationError";
+    this.failures = options.failures;
+  }
+}
+
 /** Validates caller `VisibleRead` records and rejects duplicate IDs. */
 export function filterValidUniqueReads(
   reads: readonly VisibleRead[],
@@ -150,13 +167,15 @@ function _assertVerificationOutcome(
     return;
   }
   if (survivedCount === 0) {
-    throw new Error(
-      `No grounded planning findings survived citation verification (${failures[0]}). ${_NEW_RUN_REMEDY}`,
-    );
+    throw new CitationError({
+      message: `No grounded planning findings survived citation verification (${failures[0]}). ${_NEW_RUN_REMEDY}`,
+      failures,
+    });
   }
-  throw new Error(
-    `Planning citation verification failed (${failures[0]}). ${_NEW_RUN_REMEDY}`,
-  );
+  throw new CitationError({
+    message: `Planning citation verification failed (${failures[0]}). ${_NEW_RUN_REMEDY}`,
+    failures,
+  });
 }
 
 /**

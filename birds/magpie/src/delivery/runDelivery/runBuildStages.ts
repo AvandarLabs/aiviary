@@ -1,14 +1,10 @@
-import type {
-  BuildConversation,
-  BuildProgress,
-} from "../conversation/buildConversation.types.ts";
-import { openBuildConversation } from "../conversation/openBuildConversation.ts";
 import type { RoundRecord } from "../records/delivery.types.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
 import { findNextStage } from "../schedule/findNextStage.ts";
 import type { Stage } from "../schedule/schedule.types.ts";
 import { closeConversation, saveStop } from "./buildStopHelpers.ts";
+import { openStageConversation } from "./openStageConversation.ts";
 import type { SavedStop } from "./runDelivery.types.ts";
 import {
   runTaskStage,
@@ -27,37 +23,6 @@ const _SKIPPED_REVIEW: RoundRecord = {
   findings: [],
   leftOutOfDiff: [],
 };
-
-/** Prints what the child does as one line. Its text is already escaped. */
-function _reportProgress(
-  context: DeliveryContext,
-  progress: Readonly<BuildProgress>,
-): void {
-  if (progress.kind === "compaction") {
-    context.report("  Shortening the conversation...");
-    return;
-  }
-  const { name, target } = progress;
-  context.report(`  ${target === undefined ? name : `${name} ${target}`}`);
-}
-
-/** Opens a guarded child for the build. */
-async function _openConversation(
-  context: DeliveryContext,
-): Promise<BuildConversation> {
-  const { entry, scope, signal, env, askConsent, getBuild } = context;
-  return openBuildConversation({
-    entry,
-    scope,
-    buildId: getBuild().record.buildId,
-    askConsent,
-    onProgress: (progress) => {
-      _reportProgress(context, progress);
-    },
-    signal,
-    env,
-  });
-}
 
 /** Finds the next unfinished stage, without the review. */
 function _findStage(context: DeliveryContext): Stage {
@@ -103,7 +68,7 @@ async function _runInOneConversation(context: DeliveryContext): Promise<void> {
   if (_findTaskStage(context) === undefined) {
     return;
   }
-  const conversation = await _openConversation(context);
+  const conversation = await openStageConversation(context);
   try {
     await _runTaskStages({ context, conversation, hasPlan: false });
   } finally {

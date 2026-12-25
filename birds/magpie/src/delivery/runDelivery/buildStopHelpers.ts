@@ -35,9 +35,9 @@ function _toReason(error: unknown): string {
   });
 }
 
-/** Closes a build child, which must never keep a build from stopping. */
+/** Closes a child, which must never keep a build from stopping. */
 export async function closeConversation(
-  conversation: Readonly<BuildConversation>,
+  conversation: Readonly<Pick<BuildConversation, "close">>,
 ): Promise<void> {
   await conversation.close().catch(() => {
     return undefined;

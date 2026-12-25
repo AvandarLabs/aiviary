@@ -1,0 +1,73 @@
+import { describe, expect, it } from "vitest";
+import { parseReviewResponse, type RawFinding } from "../reviewSchemas.ts";
+
+const _FINDING: RawFinding = {
+  title: "February 30 is accepted",
+  criterionId: "C1",
+  path: "src/date.ts",
+  line: 1,
+  excerpt: "return null",
+  expected: "An invalid date is refused.",
+  observed: "It returns null.",
+  command: "node test/february.mjs",
+};
+
+/** Builds the text of a review response. */
+function _buildResponse(
+  findings: readonly unknown[],
+  extra: Readonly<Record<string, unknown>> = {},
+): string {
+  return JSON.stringify({ version: 1, findings, ...extra });
+}
+
+describe("parseReviewResponse", () => {
+  it.each([0, 4])("accepts %i findings", (count) => {
+    const findings = Array.from({ length: count }, () => {
+      return _FINDING;
+    });
+    expect(parseReviewResponse(_buildResponse(findings))).toEqual({ findings });
+  });
+
+  it("accepts a finding without a criterion", () => {
+    const { criterionId: _criterionId, ...finding } = _FINDING;
+    expect(parseReviewResponse(_buildResponse([finding]))).toEqual({
+      findings: [finding],
+    });
+  });
+
+  it.each<[string, string]>([
+    ["five findings", _buildResponse(new Array(5).fill(_FINDING))],
+    ["an extra key", _buildResponse([], { summary: "Looks good." })],
+    [
+      "an extra key in a finding",
+      _buildResponse([{ ..._FINDING, status: "reproduced" }]),
+    ],
+    [
+      "an unknown criterion",
+      _buildResponse([{ ..._FINDING, criterionId: "C99" }]),
+    ],
+    [
+      "a two-line command",
+      _buildResponse([{ ..._FINDING, command: "node a.mjs\nnode b.mjs" }]),
+    ],
+    ["a blank title", _buildResponse([{ ..._FINDING, title: " " }])],
+    ["line 0", _buildResponse([{ ..._FINDING, line: 0 }])],
+    [
+      "a path outside the project",
+      _buildResponse([{ ..._FINDING, path: "../secret.ts" }]),
+    ],
+    [
+      "a text above 2 KiB",
+      _buildResponse([{ ..._FINDING, observed: "x".repeat(2_049) }]),
+    ],
+    ["another version", JSON.stringify({ version: 2, findings: [] })],
+    ["trailing prose", `${_buildResponse([])}\nThat is all.`],
+    ["a Markdown fence", `\`\`\`json\n${_buildResponse([])}\n\`\`\``],
+    ["prose only", "The change looks good to me."],
+    ["a repeated key", '{"version":1,"findings":[],"findings":[]}'],
+  ])("refuses %s", (_name, text) => {
+    expect(() => {
+      return parseReviewResponse(text);
+    }).toThrow(/invalid review response/i);
+  });
+});

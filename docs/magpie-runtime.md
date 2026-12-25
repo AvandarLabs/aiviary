@@ -2937,6 +2937,8 @@ capture, timeouts, and reaping behind them are shared with builds: see
   truncated-away, or ineligible citation rejects with an actionable
   `--magpie-plan` remedy, including an explicit failure when no grounded
   finding survives.
+  Citations that do not hold up throw a `CitationError`, whose `failures` lists the
+  plain reasons. Every other error means that the project could not be checked.
 
 ### Opt-In Planning CLI, Review Rendering, and Single Approval Gate
 
@@ -3249,7 +3251,8 @@ build records with it, as described under "M7 Saved Builds and Pins".
 ```text
 <MAGPIE_HOME>/
   plans/<id>/    progress.json, draft.json, decision.json
-  builds/<id>/   build.json, step.json, handoff.json, publication.json, undone/
+  builds/<id>/   build.json, step.json, handoff.json, publication.json, undone/,
+                 review-diff/
   builds/        .workspace-<hash>.lock while a build runs
 ```
 
@@ -3265,7 +3268,7 @@ build records with it, as described under "M7 Saved Builds and Pins".
 - **Closed list of names:** `RECORD_FILE_NAMES` lists the files each collection
   may read and write. Any other name, including a directory's, is refused before
   anything is touched. `RECORD_SUBDIRECTORY_NAMES` lists the directories a
-  record may also hold: only `undone/`, for builds. Any other entry found on
+  record may also hold: only `undone/` and `review-diff/`, for builds. Any other entry found on
   disk counts as an interrupted artifact and closes the record, so a store that
   adds a file must list it first.
 - **Two ways to write:** `replaceRecordFile()` swaps a file with `rename`.
@@ -3565,7 +3568,9 @@ ID and process ID.
 
 Magpie never deletes a build record. `builds/<id>/` stays until the person removes
 it, and it can hold paths, check commands, and quoted source lines. After an undo it also
-holds whole project files in `undone/`. Delete it only when no build is running. A crash can leave two kinds of files in `builds/`. A
+holds whole project files in `undone/`. Delete it only when no build is running. A crash
+during a review can leave two versions of one project file in `review-diff/`, which the next
+review of that build deletes. A crash can also leave two kinds of files in `builds/` itself. A
 `.workspace-<hash>.lock` is taken over by the next build in that folder. A file
 ending in `.claim` is rare and can be deleted. If the crash also left the lock
 itself unreadable, the next build says so and names the file to delete.
@@ -3949,6 +3954,81 @@ the step:
   a measurement may never change one.
 - **What the caller still does:** Check `evidence.isComplete` of a measurement, save the
   build's `stopped` state and its `stop`, and close the child after its last step.
+
+## M7 Reviewing a Build
+
+After the post-task run a second model reads the changes and reports problems.
+`birds/magpie/src/delivery/review/` holds this. `runReview()` asks for findings, and
+`reproduceFindings()` runs their commands. No command calls them yet.
+
+| File                                            | Holds                                                    |
+| ----------------------------------------------- | -------------------------------------------------------- |
+| `buildReviewDiff.ts`, `reviewDiffGitHelpers.ts` | The diff between the start of the build and now          |
+| `reviewMessageHelpers.ts`                       | What the reviewer is told                                |
+| `reviewSchemas.ts`                              | The strict form of its answer                            |
+| `runReview.ts`                                  | One round: diff, message, answer, citations, saved round |
+| `reproduceFindings.ts`                          | One measurement per finding, and what it proves          |
+| `saveRound.ts`                                  | Saves a round, and ends the one before it                |
+| `../evidence/readSnapshotBlob.ts`               | A verified stored file, also used by the undo            |
+| `../runDelivery/openStageConversation.ts`       | A build child that prints its progress                   |
+
+### The diff
+
+- **Source:** The older files come from the snapshot of the last starting run, checked against
+  their hashes. The current ones are copied without following links. Both go to the
+  private folder `builds/<id>/review-diff/`, one file at a time, and the folder is deleted
+  afterwards. A folder that a crash left behind does not block the build.
+- **Git compares only those copies.** No attribute, filter, pager, or setting of the project
+  or the person applies. The header that names the private files is replaced with
+  `a/<path>` and `b/<path>`, where control characters are escaped.
+- **Limit:** 64 KiB, in whole files and in path order. The first file that does not fit ends
+  the diff, even if a later one would fit. `leftOut` names every other file with a reason:
+  no room, binary or not UTF-8, or Git could not compare it.
+- **What it never holds:** Files that M4 snapshots skip, such as an ignored `.env`.
+- **What stops the build:** A damaged snapshot, or a changed file that cannot be read.
+
+### The reviewer
+
+Each round opens one new planning child from M6. It can read eligible files, but has no
+tool to write or to run a command. It gets one message, and is gone before any command
+runs. The message lists, in this order: criteria without passing evidence, the other
+criteria, the newest check results, changed paths, the diff, and the files left out. A
+second round adds the earlier findings and what became of them. A list of paths stops at
+200 and counts the rest.
+
+The whole answer must be one JSON object with at most four findings. Prose around it, an
+unknown key, or a criterion that the plan does not have makes it invalid.
+
+| Result                                                      | What is saved                          |
+| ----------------------------------------------------------- | -------------------------------------- |
+| A valid answer                                              | An `open` round with its findings      |
+| An invalid answer, a lost child, or a timeout               | An `incomplete` round, without a retry |
+| An interruption                                             | Nothing, so a resume asks again        |
+| A finding whose line was not read, or has changed           | That finding as `unverified`           |
+| A command that M5 refuses, or that repeats one of the round | That finding as `unverified`           |
+
+An incomplete round never counts as "no findings", and no findings are never called proof.
+
+### Reproducing findings
+
+All commands of a round run in one build child, each as a measurement labelled
+`reproduce R1F2`. They run in the real project under the normal guards. A command that
+equals a declared check keeps the ID of that check.
+
+- **Reproduced:** The command ended with exit 1 to 125, its output was kept, and no file
+  changed.
+- **Unverified, with a reason:** It succeeded, could not run (126 or 127), was killed,
+  refused, or timed out, or its output was lost. A finding that repeats one an earlier
+  round reproduced is `unverified` too, without running.
+- **A command that changes files stops the build.** The stop names the files, and the
+  finding becomes `unverified`, so that a resume does not run it again. Magpie cannot tell
+  whether a person made the change at that moment.
+- **Resuming:** Each result is saved at once. Only findings that are still `proposed` run.
+
+Each finding is printed once it is settled, and the report of the build lists them all.
+The round stays `open`. The caller fixes what is `reproduced` and then ends the round. Magpie
+cannot prove that a command shows the problem that its finding describes. It only proves
+that the command fails.
 
 ## M7 Undoing a Fix
 

@@ -5,6 +5,8 @@ import {
   GUARD_RUN_ID,
   createBuild,
   createBuildBeforeReview,
+  createFinding,
+  createRound,
   createRows,
 } from "../../__tests__/buildRecordTestHelpers.ts";
 import type { BuildRecord } from "../../records/delivery.types.ts";
@@ -120,6 +122,32 @@ describe("createInterruptedRecord", () => {
 });
 
 describe("formatReportForTerminal", () => {
+  it("lists findings, and why one could not be shown", () => {
+    const findings = [
+      createFinding({
+        id: "R1F1",
+        status: "open",
+        title: "\u001b[2JLeap **years**",
+        path: "src/\u202edate.ts",
+      }),
+      createFinding({
+        id: "R1F2",
+        status: "unverified",
+        reason: "The command succeeded.",
+      }),
+    ];
+    const text = formatReportForTerminal(
+      _createResult(
+        createBuildBeforeReview({ rounds: [createRound({ findings })] }),
+      ),
+    );
+    _expectNoControls(text);
+    expect(text).toMatch(/^Findings:\n {2}R1F1: open: .*Leap \*\*years\*\*/m);
+    expect(text).toContain(
+      "  R1F2: unverified: Problem R1F2 (src/date.ts:1)\n    Reason: The command succeeded.\n",
+    );
+  });
+
   it("names what was and was not verified", () => {
     const record = createBuildBeforeReview({
       state: "stopped",

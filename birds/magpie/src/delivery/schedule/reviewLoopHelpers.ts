@@ -50,6 +50,17 @@ function _isReproduced(finding: Readonly<FindingRecord>): boolean {
   return finding.status !== "proposed" && finding.status !== "unverified";
 }
 
+/** Lists the findings of some rounds whose commands really failed. */
+export function findTriedFindings(
+  rounds: ReadonlyArray<Readonly<RoundRecord>>,
+): FindingRecord[] {
+  return rounds
+    .flatMap((round) => {
+      return round.findings;
+    })
+    .filter(_isReproduced);
+}
+
 /** Finds why the review loop ends after `round`, if it does. */
 function _findLoopEndReason(
   options: Readonly<{
@@ -67,11 +78,7 @@ function _findLoopEndReason(
   if (round.findings.length === 0) {
     return LOOP_END_REASONS.noFindings;
   }
-  const tried = earlierRounds
-    .flatMap((earlierRound) => {
-      return earlierRound.findings;
-    })
-    .filter(_isReproduced);
+  const tried = findTriedFindings(earlierRounds);
   const hasRepeat = round.findings.some((finding) => {
     return isRepeatedFinding({ finding, tried });
   });

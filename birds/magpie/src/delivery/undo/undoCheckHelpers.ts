@@ -3,9 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { OmissionKind } from "../../guards/checkpoint/checkpoint.types.ts";
 import { enumerateDetailed } from "../../guards/checkpoint/enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
 import { readCheckpointManifest } from "../../guards/checkpoint/storageHelpers/manifestStorageHelpers.ts";
-import { assertPrivateRealDirectory } from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
-import { readBoundedPrivateFile } from "../../guards/evidence/ledgerIoHelpers/ledgerIoHelpers.ts";
 import { assertPrivateBaselineDirectoryChain } from "../../planning/baseline/baselineFileHelpers.ts";
+import { readSnapshotBlob } from "../evidence/readSnapshotBlob.ts";
 import type {
   TreeChange,
   TreeFile,
@@ -214,22 +213,7 @@ async function _readStoredFile(
   if (!isDeepStrictEqual({ path: file.path, mode, size, sha256 }, file)) {
     throw new Error("another version is listed.");
   }
-  const filesDirectory = join(snapshotDirectory, "files");
-  await assertPrivateRealDirectory({
-    directoryPath: filesDirectory,
-    label: "files directory of the snapshot",
-    io,
-  });
-  const stored = await readBoundedPrivateFile({
-    filePath: join(filesDirectory, entry.id),
-    label: "stored file",
-    maxBytes: size,
-    io,
-  });
-  if (stored.rawBytes.byteLength !== size || stored.sha256 !== sha256) {
-    throw new Error("the stored file is damaged.");
-  }
-  return stored.rawBytes;
+  return readSnapshotBlob({ snapshotDirectory, entry, io });
 }
 
 /**

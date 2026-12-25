@@ -38,14 +38,16 @@ export const RECORD_FILE_NAMES: Readonly<
 /**
  * Directories each collection may keep beside its record files.
  *
- * `undone` holds the file versions that an undo removed. These names are
- * never valid file names for the record functions.
+ * `undone` holds the file versions that an undo removed. `review-diff` holds
+ * the two versions of a file while a review compares them, so only a crash
+ * leaves it behind. These names are never valid file names for the record
+ * functions.
  */
 export const RECORD_SUBDIRECTORY_NAMES: Readonly<
   Record<RecordCollection, readonly string[]>
 > = {
   plans: [],
-  builds: ["undone"],
+  builds: ["undone", "review-diff"],
 };
 
 /** Words each collection uses in labels and errors. */

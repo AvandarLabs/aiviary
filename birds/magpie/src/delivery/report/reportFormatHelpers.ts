@@ -2,6 +2,7 @@ import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import type {
   BuildRecord,
   CheckRow,
+  FindingRecord,
   HandEdit,
   StopRecord,
   TaskRecord,
@@ -81,6 +82,20 @@ function _formatCheck(check: Readonly<ReportedCheck>): string {
   return `  ${check.id}: ${results.length === 0 ? "no full run yet" : results.join(", ")}`;
 }
 
+/**
+ * Formats one review finding, with the reason if it could not be shown.
+ *
+ * The reviewer wrote the title and path. The reason was escaped when it was
+ * saved.
+ */
+export function formatFinding(finding: Readonly<FindingRecord>): string[] {
+  const { id, status, title, path, line, reason } = finding;
+  return [
+    `  ${id}: ${status}: ${escapeForDisplay(title)} (${escapeForDisplay(path)}:${line})`,
+    ...(reason === undefined ? [] : [`    Reason: ${reason}`]),
+  ];
+}
+
 /** Formats the changes that a person accepted on one resume. */
 function _formatHandEdit(edit: Readonly<HandEdit>): string {
   const paths = edit.changes.map((change) => {
@@ -113,14 +128,15 @@ export function formatReportForTerminal(
   result: Readonly<DeliveryResult>,
 ): string {
   const { buildId, state, report, nextCommand } = result;
-  const { goal, tasks, criteria, checks, handEdits, stop, directories } =
-    report;
+  const { goal, tasks, criteria, checks, findings, handEdits } = report;
+  const { stop, directories } = report;
   const lines = [
     `Build ${buildId} is ${state}.`,
     `Goal: ${escapeForDisplay(goal)}`,
     ..._formatSection("Tasks:", tasks.flatMap(_formatTask)),
     ..._formatSection("Criteria:", criteria.flatMap(_formatCriterion)),
     ..._formatSection("Checks:", checks.map(_formatCheck)),
+    ..._formatSection("Findings:", findings.flatMap(formatFinding)),
     ..._formatSection("Accepted changes:", handEdits.map(_formatHandEdit)),
     ...(stop === undefined
       ? []
