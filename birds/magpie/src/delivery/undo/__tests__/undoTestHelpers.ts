@@ -47,6 +47,8 @@ type RejectedFixOptions = {
   git?: boolean;
   /** Files before the fix, by path. `src/date.ts` always exists. */
   files?: Readonly<Record<string, string>>;
+  /** Adds what is not a plain file, such as a link, before the snapshot. */
+  prepare?: (cwd: string) => Promise<void>;
   /** What the fix does. Defaults to one change of every kind. */
   applyFix?: (cwd: string) => Promise<void>;
 };
@@ -83,9 +85,15 @@ async function _applyDefaultFix(cwd: string): Promise<void> {
 export async function createRejectedFix(
   options: Readonly<RejectedFixOptions> = {},
 ): Promise<RejectedFix> {
-  const { git, files = _DEFAULT_FILES, applyFix = _applyDefaultFix } = options;
+  const {
+    git,
+    files = _DEFAULT_FILES,
+    prepare,
+    applyFix = _applyDefaultFix,
+  } = options;
   const { root, cwd, home, scope } = await createPlanHarness({ git });
   await writeFiles(cwd, files);
+  await prepare?.(cwd);
   if (git === true) {
     const commit = [
       ["add", "."],

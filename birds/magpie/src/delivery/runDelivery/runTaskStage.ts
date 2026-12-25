@@ -75,6 +75,17 @@ async function _measure(
     : stopAfterStep({ context, conversation, result });
 }
 
+/** Checks whether every check of a run has an exit code and its output. */
+function _hasEveryResult(
+  options: Readonly<{
+    checks: TaskCheckPlan["measured"];
+    result: Readonly<StepResult>;
+  }>,
+): boolean {
+  const { checks, result } = options;
+  return checks.length === 0 || result.evidence?.isComplete === true;
+}
+
 /** Measures every declared check, and stops the build if one has no result. */
 async function _measureEveryCheck(
   options: Readonly<{ session: BuildSession; label: string }>,
@@ -83,7 +94,7 @@ async function _measureEveryCheck(
   const { context, conversation } = session;
   const { checks } = context.getBuild().record;
   const result = await _measure({ session, label, checks });
-  return checks.length === 0 || result.evidence?.isComplete === true
+  return _hasEveryResult({ checks, result })
     ? result
     : stopAfterStep({ context, conversation, result });
 }
@@ -321,7 +332,9 @@ async function _runFullRun(
     return {
       ...current,
       [rowsField]: result.step.rows,
-      isRerunDue: false,
+      isRerunDue: _hasEveryResult({ checks, result })
+        ? false
+        : current.isRerunDue,
     };
   });
   await _assertRequiredChecksPassed({ session, result, mustPassIds });

@@ -1,5 +1,7 @@
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { OmissionKind } from "../../guards/checkpoint/checkpoint.types.ts";
+import { enumerateDetailed } from "../../guards/checkpoint/enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
 import { readCheckpointManifest } from "../../guards/checkpoint/storageHelpers/manifestStorageHelpers.ts";
 import { assertPrivateRealDirectory } from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
 import { readBoundedPrivateFile } from "../../guards/evidence/ledgerIoHelpers/ledgerIoHelpers.ts";
@@ -15,7 +17,15 @@ import {
   diffTreeStates,
 } from "../treeState/treeStateHelpers.ts";
 import type { UndoRun } from "./undo.types.ts";
-import { listParentFolders } from "./undoPathHelpers.ts";
+import { lstatIfPresent } from "./undoPathHelpers.ts";
+
+/** What a fix can turn into a plain file. It may well add `node_modules`. */
+const _COMPARED_OMISSIONS: readonly OmissionKind[] = [
+  "symlink",
+  "hardlink",
+  "special",
+  "nested-repo",
+];
 
 /** Lists the paths of some changes. */
 function _listPaths(changes: readonly TreeChange[]): string[] {
@@ -24,25 +34,37 @@ function _listPaths(changes: readonly TreeChange[]): string[] {
   });
 }
 
+/** Checks whether snapshots leave out what is at a path now, such as a link. */
+async function _isLeftOut(
+  options: Readonly<{ run: UndoRun; path: string }>,
+): Promise<boolean> {
+  const { run, path } = options;
+  const filePath = join(run.scope.cwd, path);
+  const stats = await lstatIfPresent({ run, filePath });
+  return stats !== undefined && (!stats.isFile() || stats.nlink > 1n);
+}
+
 /**
  * Reads every file that the project had before or after the fix.
  *
- * A file of the fix can have the name of an older folder. An earlier undo may
- * have put that folder back, and a folder cannot be compared with a file, so
- * such a file is only found by the scan itself.
+ * A file of the fix can have the name of an older folder or link. An earlier
+ * undo or a person may have put that back, and neither can be compared with a
+ * file, so such a file is only found by the scan itself.
  */
-async function _captureCurrentFiles(
-  run: Readonly<UndoRun>,
-): Promise<TreeState> {
+async function _captureCurrentFiles(run: UndoRun): Promise<TreeState> {
   const { before, after } = run.pending;
-  const oldFolders = new Set(
-    before.files.flatMap((file) => {
-      return listParentFolders(file.path);
+  const oldPaths = new Set(
+    before.files.map((file) => {
+      return file.path;
     }),
   );
-  const fixFiles = after.files.filter((file) => {
-    return !oldFolders.has(file.path);
-  });
+  const fixFiles: TreeFile[] = [];
+  for (const file of after.files) {
+    const { path } = file;
+    if (oldPaths.has(path) || !(await _isLeftOut({ run, path }))) {
+      fixFiles.push(file);
+    }
+  }
   const current = await captureTreeState({
     scope: run.scope,
     retained: {
@@ -95,17 +117,65 @@ export async function checkProjectFiles(run: UndoRun): Promise<void> {
   }
 }
 
-/** Requires exactly the files from before the fix. */
+/**
+ * Requires exactly the files from before the fix.
+ *
+ * A path that Git tracks and that is missing only now was a link or something
+ * else that snapshots leave out.
+ */
 export async function checkRestoredFiles(run: UndoRun): Promise<void> {
   const { before } = run.pending;
-  const differences = diffTreeStates({
-    before,
-    after: await captureTreeState({ scope: run.scope, retained: before }),
+  const current = await captureTreeState({
+    scope: run.scope,
+    retained: before,
+  });
+  const absentBefore = new Set(before.absent);
+  const missingPaths = current.absent.filter((path) => {
+    return !absentBefore.has(path);
+  });
+  const paths = new Set([
+    ..._listPaths(diffTreeStates({ before, after: current })),
+    ...missingPaths,
+  ]);
+  if (paths.size > 0) {
+    run.unsettledPaths = paths;
+    run.missingPaths = new Set(missingPaths);
+    throw new Error(
+      `After the undo, these files are not as they were before the fix: ${[...paths].join(", ")}.`,
+    );
+  }
+}
+
+/** Describes a changed count of one kind, or returns nothing. */
+function _formatOmissionChange(
+  options: Readonly<{ kind: string; before: number; now: number }>,
+): string[] {
+  const { kind, before, now } = options;
+  return before === now
+    ? []
+    : [`${kind}: ${before} before the fix, ${now} now`];
+}
+
+/**
+ * Refuses to go on if links or other files outside of snapshots changed.
+ *
+ * A link that the fix turned into a plain file looks like a file that the fix
+ * added. Removing it would lose something that existed before.
+ */
+export async function checkOmittedFiles(run: UndoRun): Promise<void> {
+  const { scope, omissionsBefore } = run;
+  const { omissions } = await enumerateDetailed({ workspace: scope });
+  const differences = _COMPARED_OMISSIONS.flatMap((kind) => {
+    return _formatOmissionChange({
+      kind,
+      before: omissionsBefore[kind] ?? 0,
+      now: omissions[kind] ?? 0,
+    });
   });
   if (differences.length > 0) {
-    run.unsettledPaths = new Set(_listPaths(differences));
+    run.hasOmissionChanges = true;
     throw new Error(
-      `After the undo, these files are not as they were before the fix${formatChanges(differences)}`,
+      `Links or other files that snapshots leave out have changed (${differences.join("; ")}), so Magpie cannot tell which files the fix added.`,
     );
   }
 }
@@ -122,6 +192,7 @@ export async function loadSnapshotEntries(run: UndoRun): Promise<void> {
   if (manifest.cwd !== scope.cwd) {
     throw new Error("The snapshot of the fix belongs to another folder.");
   }
+  run.omissionsBefore = manifest.omissions;
   run.entryByPath = new Map(
     manifest.entries.flatMap((entry) => {
       return entry.status === "present" ? [[entry.path, entry] as const] : [];

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanupCheckpointTestFixtures } from "../../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import {
+  createBuildBeforeReview,
   createRows,
   createStep,
 } from "../../__tests__/buildRecordTestHelpers.ts";
@@ -217,6 +218,31 @@ describe("runTaskStage", () => {
 
     expect(_getRecord(session.context).isRerunDue).toBe(false);
   });
+
+  it.each<[string, TaskStage]>([
+    ["post-task-run", { kind: "post-task-run" }],
+    ["final-run", { kind: "final-run" }],
+  ])(
+    "still needs a rerun if a %s has no result for a check",
+    async (_kind, stage) => {
+      const session = await _createSession();
+      const { context } = session;
+      // No task links `slow`, and it failed at the start, so it may fail.
+      const { steps } = createBuildBeforeReview();
+      await context.save((record) => {
+        return { ...record, steps, isRerunDue: true };
+      });
+      const rows: StepRecord["rows"] = [
+        ...createRows({ dates: 0, types: 0, lint: 0 }),
+        { id: "slow", failureKind: "denied" },
+      ];
+      _mockStep({ step: { rows }, isComplete: false });
+      await runTaskStage({ session, stage });
+
+      expect(_getRecord(context).finalRows).toEqual(rows);
+      expect(_getRecord(context).isRerunDue).toBe(true);
+    },
+  );
 
   it("saves the rows of a final run even if a check fails", async () => {
     const session = await _createSession();

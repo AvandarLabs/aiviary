@@ -39,7 +39,7 @@ export type UndoChange = {
   tempPath: string;
 };
 
-/** One undo while it runs. Its last three fields change on the way. */
+/** One undo while it runs. Its last seven fields change on the way. */
 export type UndoRun = {
   readonly scope: WorkspaceScope;
   readonly buildId: string;
@@ -50,10 +50,18 @@ export type UndoRun = {
   readonly copiesDirectory: string;
   /** Paths that still differ from before the fix, as far as it is known. */
   unsettledPaths: Set<string>;
+  /** Tracked paths that are missing, though they were not before the fix. */
+  missingPaths: Set<string>;
   /** What the snapshot stores. A file that turned out damaged is removed. */
   entryByPath: Map<string, ManifestPresentEntry>;
-  /** Whether every version that the fix left is in `copiesDirectory`. */
-  hasCopies: boolean;
+  /** What the snapshot left out, by kind, such as `symlink`. */
+  omissionsBefore: Readonly<Record<string, number>>;
+  /** Whether something that snapshots leave out changed since then. */
+  hasOmissionChanges: boolean;
+  /** Paths whose version from the fix is intact in `copiesDirectory`. */
+  copiedPaths: Set<string>;
+  /** Whether `files.json` lists the modes of exactly those copies. */
+  hasCopyList: boolean;
 };
 
 /** What the disk says about a file that nobody may touch any more. */

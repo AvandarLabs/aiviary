@@ -3,6 +3,8 @@ import {
   link,
   mkdir,
   readFile,
+  readdir,
+  readlink,
   rename,
   rm,
   symlink,
@@ -289,6 +291,81 @@ describe("undoFix refuses before it changes a file", () => {
   });
 });
 
+describe("undoFix and files that snapshots leave out", () => {
+  /** Turns a link into a file with the same content, as `cp` does. */
+  const _replaceLink = async (cwd: string): Promise<void> => {
+    await rm(join(cwd, "AGENTS.md"));
+    await writeFiles(cwd, { "AGENTS.md": "rules\n", "src/new.ts": "new\n" });
+  };
+
+  /** Creates a project with a link that the fix turns into a file. */
+  const _createLinkFix = async (git: boolean): Promise<RejectedFix> => {
+    return createRejectedFix({
+      git,
+      files: { "CLAUDE.md": "rules\n" },
+      prepare: (cwd) => {
+        return symlink("CLAUDE.md", join(cwd, "AGENTS.md"));
+      },
+      applyFix: _replaceLink,
+    });
+  };
+
+  it.each([
+    ["a plain folder", false],
+    ["a Git repository", true],
+  ])("keeps a file that was a link before, in %s", async (_name, git) => {
+    const fix = await _createLinkFix(git);
+    const { reason, steps } = await _expectUntouched(fix);
+
+    expect(reason).toMatch(/symlink: 1 before the fix, 0 now/);
+    expect(steps).toMatch(/AGENTS\.md out of the project if the fix added it/);
+
+    // The person follows the steps, and the same undo then succeeds.
+    await rm(join(fix.cwd, "AGENTS.md"));
+    await symlink("CLAUDE.md", join(fix.cwd, "AGENTS.md"));
+    await expectUndone(fix, await fix.undo());
+    expect(await readlink(join(fix.cwd, "AGENTS.md"))).toBe("CLAUDE.md");
+  });
+
+  it("keeps files that shared their content before", async () => {
+    const fix = await createRejectedFix({
+      files: { "a.txt": "shared\n" },
+      prepare: (cwd) => {
+        return link(join(cwd, "a.txt"), join(cwd, "b.txt"));
+      },
+      applyFix: async (cwd) => {
+        await writeFiles(cwd, { "a.tmp": "rewritten\n" });
+        await rename(join(cwd, "a.tmp"), join(cwd, "a.txt"));
+      },
+    });
+    const { reason } = await _expectUntouched(fix);
+    expect(reason).toMatch(/hardlink: 2 before the fix, 0 now/);
+  });
+
+  it("does not succeed if a tracked link is missing in the end", async () => {
+    const fix = await createRejectedFix({
+      git: true,
+      files: { "CLAUDE.md": "rules\n" },
+      prepare: (cwd) => {
+        return symlink("CLAUDE.md", join(cwd, "AGENTS.md"));
+      },
+      applyFix: async (cwd) => {
+        // Another link hides from a count that this one is gone.
+        await _replaceLink(cwd);
+        await symlink("CLAUDE.md", join(cwd, "OTHER.md"));
+      },
+    });
+    const result = await fix.undo();
+    expect(result).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("AGENTS.md"),
+    });
+    expect(
+      await readFile(join(fix.copiesDirectory, "files/AGENTS.md"), "utf8"),
+    ).toBe("rules\n");
+  });
+});
+
 describe("undoFix stops for a change between two files", () => {
   /** Runs an undo and calls `change` once, right before a matching step. */
   const _undoWithChange = async (
@@ -374,6 +451,29 @@ describe("undoFix stops for a change between two files", () => {
     expect(await readFile(join(fix.root, "moved/date.ts"), "utf8")).toBe(
       "return undefined\n",
     );
+  });
+
+  it("creates no folder behind a link that appeared", async () => {
+    const fix = await createRejectedFix({
+      files: { "data/deep/a.txt": "a\n" },
+      applyFix: (cwd) => {
+        return rm(join(cwd, "data"), { recursive: true });
+      },
+    });
+    const outside = join(fix.root, "outside");
+    await mkdir(outside);
+    const result = await _undoWithChange({
+      fix,
+      isMoment: ({ kind, path }) => {
+        return kind === "mkdir" && path === join(fix.cwd, "data");
+      },
+      change: () => {
+        return symlink(outside, join(fix.cwd, "data"));
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(await readdir(outside)).toEqual([]);
   });
 
   it("does not delete through a folder that a link replaced", async () => {

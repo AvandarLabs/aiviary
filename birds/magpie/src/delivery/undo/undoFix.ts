@@ -11,13 +11,14 @@ import type {
   UndoRun,
 } from "./undo.types.ts";
 import {
+  checkOmittedFiles,
   checkProjectFiles,
   checkRestoredFiles,
   checkSnapshotFiles,
   loadSnapshotEntries,
   readSnapshotFile,
 } from "./undoCheckHelpers.ts";
-import { copyFixVersions } from "./undoCopyHelpers.ts";
+import { copyFixVersions, findCopiedVersions } from "./undoCopyHelpers.ts";
 import { isIgnoreFile } from "./undoPathHelpers.ts";
 import { restoreFiles } from "./undoRestoreHelpers.ts";
 
@@ -68,9 +69,30 @@ function _createUndoRun(options: Readonly<UndoFixOptions>): UndoRun {
         return change.path;
       }),
     ),
+    missingPaths: new Set(),
     entryByPath: new Map(),
-    hasCopies: false,
+    omissionsBefore: {},
+    hasOmissionChanges: false,
+    copiedPaths: new Set(),
+    hasCopyList: false,
   };
+}
+
+/** Says what to do with a path that the snapshot does not hold. */
+function _describeUnknownPath(run: Readonly<UndoRun>, path: string): string {
+  const name = escapeForDisplay(path);
+  if (run.missingPaths.has(path)) {
+    return `Put back ${name}. It was a link or something else that snapshots leave out.`;
+  }
+  if (run.hasOmissionChanges) {
+    return `Move ${name} out of the project if the fix added it. If it was a link before the fix, put that link back.`;
+  }
+  const hasNewIgnoreRules = run.changes.some((change) => {
+    return isIgnoreFile(change.path);
+  });
+  return hasNewIgnoreRules
+    ? `Move ${name} out of the project if the fix added it. The fix also changed ignore rules, so the file may have been there before.`
+    : `Move ${name} out of the project, because it was not there before the fix.`;
 }
 
 /** Says how a person gives one path the state from before the fix. */
@@ -80,12 +102,7 @@ function _describeManualRestore(run: Readonly<UndoRun>, path: string): string {
     return candidate.path === path;
   });
   if (file === undefined) {
-    const hasNewIgnoreRules = run.changes.some((change) => {
-      return isIgnoreFile(change.path);
-    });
-    return hasNewIgnoreRules
-      ? `Move ${name} out of the project if the fix added it. The fix also changed ignore rules, so the file may have been there before.`
-      : `Move ${name} out of the project, because it was not there before the fix.`;
+    return _describeUnknownPath(run, path);
   }
   const entry = run.entryByPath.get(path);
   return entry === undefined || entry.sha256 !== file.sha256
@@ -93,15 +110,44 @@ function _describeManualRestore(run: Readonly<UndoRun>, path: string): string {
     : `Put back ${name} with mode ${file.mode} from ${escapeForDisplay(join(run.snapshotDirectory, "files", entry.id))}.`;
 }
 
+/** Says which versions that the fix left are safe in private storage. */
+function _describeCopies(run: Readonly<UndoRun>): string[] {
+  const { copiesDirectory, copiedPaths, hasCopyList } = run;
+  const versions = run.changes.flatMap(({ after }) => {
+    return after === undefined ? [] : [after];
+  });
+  const copies = versions.filter((file) => {
+    return copiedPaths.has(file.path);
+  });
+  const directory = escapeForDisplay(join(copiesDirectory, "files"));
+  if (versions.length === 0) {
+    return [];
+  }
+  if (copies.length === 0) {
+    return [
+      "The files as the fix left them were not copied. Save those that you want to keep too.",
+    ];
+  }
+  if (copies.length === versions.length && hasCopyList) {
+    return [
+      `The files as the fix left them are in ${directory}. Their modes are in files.json beside that folder.`,
+    ];
+  }
+  const names = copies.map(({ path, mode }) => {
+    return `${escapeForDisplay(path)} (mode ${mode})`;
+  });
+  return [
+    `Only these files are as the fix left them in ${directory}: ${names.join(", ")}. Save any others that you want to keep too.`,
+  ];
+}
+
 /** Lists the steps with which a person can finish the undo. */
 function _buildManualSteps(run: Readonly<UndoRun>): string[] {
-  const { snapshotDirectory, copiesDirectory, hasCopies } = run;
+  const { snapshotDirectory } = run;
   return [
     "First save your own version of every file below that you edited, because the next steps replace it.",
     `The snapshot from before the fix is in ${escapeForDisplay(snapshotDirectory)}.`,
-    hasCopies
-      ? `The files as the fix left them are in ${escapeForDisplay(join(copiesDirectory, "files"))}. Their modes are in files.json beside that folder.`
-      : "The files as the fix left them were not copied completely. Save those that you want to keep too.",
+    ..._describeCopies(run),
     ...Array.from(run.unsettledPaths, (path) => {
       return _describeManualRestore(run, path);
     }),
@@ -133,6 +179,7 @@ async function _undo(run: UndoRun): Promise<void> {
   // A person who put every file back needs no intact snapshot any more.
   if (run.unsettledPaths.size > 0) {
     await loadSnapshotEntries(run);
+    await checkOmittedFiles(run);
     await checkSnapshotFiles(run);
   }
   const pinnedByPath = await copyFixVersions(run);
@@ -162,6 +209,7 @@ export async function undoFix(
     return { ok: true, copiesDirectory: run.copiesDirectory };
   } catch (error: unknown) {
     await _findIntactFiles(run);
+    await findCopiedVersions(run);
     return {
       ok: false,
       reason: sanitizeReasonText({

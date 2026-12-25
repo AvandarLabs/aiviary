@@ -3408,8 +3408,8 @@ build repeats a failed run instead of skipping it.
 
 After a person accepted changed files, `rerun` comes before any stage that needs the
 model. The acceptance saves `isRerunDue: true`, and only a run that gave every check a
-result clears it. Saved results of a starting, post-task, or final run clear it too, so
-nothing runs twice. No clock is compared, and a crash between the acceptance and the rerun
+result clears it. A starting, post-task, or final run with a result for every check clears
+it too, so nothing runs twice. No clock is compared, and a crash between the acceptance and the rerun
 loses nothing.
 
 ### What a build record must contain
@@ -3967,18 +3967,25 @@ command calls it yet.
 1. **Check the project.** Every file must be as the fix left it, or already as before the
    fix. Any other difference is someone's edit, and the undo stops.
 2. **Check the snapshot.** The fix's own M4 snapshot must hold an intact version of every
-   file that has to go back, with the same mode, size, and SHA-256.
+   file that has to go back, with the same mode, size, and SHA-256. The project must also
+   hold as many links, hard links, special files, and nested repositories as the snapshot
+   counted. A link that the fix turned into a plain file looks like an added file, and
+   removing it would lose the link.
 3. **Copy the fix's versions** to `builds/<id>/undone/<finding>/files/`. Each copy is synced
-   and read back. All copies are private, so `files.json` beside them lists the real modes.
+   and read back. All copies are private, so `files.json` beside them lists the real modes
+   of the copies that exist. A file that is already as before the fix is not copied.
 4. **Restore.** Ignore rules go first, then added files are removed, then older versions
    return. Each is written to a temporary file in the same folder and renamed. Directly
    before a rename or a removal, the folders above the file and the file itself are
    checked again. Folders that only the fix needed are removed if they are empty.
-5. **Check the result.** A new scan must match the state from before the fix exactly.
+5. **Check the result.** A new scan must match the state from before the fix exactly, and
+   no path that Git tracks may be missing that was not missing before.
 
 If a check fails, nothing more changes. `undoFix()` never throws: it returns the reason and
 manual steps. They name the snapshot, the copies, and what to do with each remaining path.
-Stored files are checked again first, so the steps never point to a damaged one.
+Stored files and copies are checked again first, so the steps never point to a damaged one.
+Copies that an earlier, interrupted undo made are named too, because they can be the only
+ones left.
 
 - **It can be repeated:** After a crash or a full disk the same call goes on, and leaves
   alone what is already restored. It also succeeds after a person followed the manual
@@ -3995,8 +4002,12 @@ An undo does not cover:
 
 - **What M4 snapshots leave out:** ignored files, installed dependencies, protected paths,
   links, and special files.
+- **Links that only moved:** If the fix turns one link into a file and adds another link, the
+  counts agree. Git still shows that a tracked link is missing. A folder without Git does
+  not.
 - **More than bytes and permission bits:** owners, timestamps, extended attributes, folder
-  modes, and empty folders that the fix removed.
+  modes, and empty folders. One that the fix removed does not come back, and one that was
+  there before is removed if the fix's files were the only ones in it.
 - **A file that only the fix's ignore rules showed:** It stays, because Magpie cannot tell
   whether the fix or a person made it.
 - **A file that the fix replaced with a folder:** `captureTreeState()` cannot compare the

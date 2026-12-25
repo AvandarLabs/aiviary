@@ -179,33 +179,85 @@ async function _copyVersion(
   return pinned;
 }
 
-/** Lists the modes of the copied files, which are all private themselves. */
-async function _saveFileList(run: UndoRun): Promise<void> {
-  const { io, pending, copiesDirectory } = run;
-  const files = run.changes.flatMap((change) => {
-    return change.after === undefined ? [] : [change.after];
+/** Checks whether private storage holds the fix's version of a file. */
+async function _hasIntactCopy(
+  options: Readonly<{ run: UndoRun; file: Readonly<TreeFile> }>,
+): Promise<boolean> {
+  const { run, file } = options;
+  try {
+    const copy = await readBoundedPrivateFile({
+      filePath: join(run.copiesDirectory, "files", file.path),
+      label: `private copy of ${file.path}`,
+      maxBytes: file.size,
+      io: run.io,
+    });
+    return copy.sha256 === file.sha256;
+  } catch {
+    return false;
+  }
+}
+
+/** Encodes the paths and modes of the copies, for `files.json`. */
+function _encodeCopyList(run: Readonly<UndoRun>): Buffer {
+  const files = run.changes.flatMap(({ path, after }) => {
+    return after !== undefined && run.copiedPaths.has(path) ? [after] : [];
   });
-  const list = { version: 1, guardRunId: pending.guardRunId, files };
-  const payload = Buffer.from(`${JSON.stringify(list, undefined, 2)}\n`);
-  const listPath = join(copiesDirectory, "files.json");
-  if ((await lstatIfPresent({ run, filePath: listPath })) === undefined) {
+  const list = { version: 1, guardRunId: run.pending.guardRunId, files };
+  return Buffer.from(`${JSON.stringify(list, undefined, 2)}\n`);
+}
+
+/** Checks whether `files.json` lists exactly the copies that exist. */
+async function _hasCopyList(run: UndoRun): Promise<boolean> {
+  const payload = _encodeCopyList(run);
+  try {
+    const { rawBytes } = await readBoundedPrivateFile({
+      filePath: join(run.copiesDirectory, "files.json"),
+      label: "list of undone files",
+      maxBytes: payload.byteLength,
+      io: run.io,
+    });
+    return rawBytes.equals(payload);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lists the modes of the copied files, which are all private themselves.
+ *
+ * An older list is replaced if an earlier undo copied fewer files.
+ */
+async function _saveCopyList(run: UndoRun): Promise<void> {
+  if (!(await _hasCopyList(run))) {
+    const payload = _encodeCopyList(run);
     await _writePrivateFile({
       run,
-      targetPath: listPath,
+      targetPath: join(run.copiesDirectory, "files.json"),
       write: (fileHandle) => {
         return writeAllFileBytes({ collection: "builds", fileHandle, payload });
       },
     });
+    if (!(await _hasCopyList(run))) {
+      throw new Error("The list of undone files is damaged.");
+    }
   }
-  const { rawBytes } = await readBoundedPrivateFile({
-    filePath: listPath,
-    label: "list of undone files",
-    maxBytes: payload.byteLength,
-    io,
-  });
-  if (!rawBytes.equals(payload)) {
-    throw new Error("The list of undone files is damaged.");
+  run.hasCopyList = true;
+}
+
+/**
+ * Looks up which versions of the fix private storage holds by now.
+ *
+ * An earlier undo can have copied them and put the older files back before it
+ * was interrupted. Its copies are then the only ones. It never throws.
+ */
+export async function findCopiedVersions(run: UndoRun): Promise<void> {
+  run.copiedPaths = new Set();
+  for (const { path, after } of run.changes) {
+    if (after !== undefined && (await _hasIntactCopy({ run, file: after }))) {
+      run.copiedPaths.add(path);
+    }
   }
+  run.hasCopyList = await _hasCopyList(run);
 }
 
 /**
@@ -220,12 +272,18 @@ export async function copyFixVersions(
   const context = await _openCopyFolders(run);
   const pinnedByPath = new Map<string, PinnedStats>();
   for (const { path, after } of run.changes) {
-    if (after !== undefined && run.unsettledPaths.has(path)) {
+    if (after === undefined) {
+      continue;
+    }
+    if (run.unsettledPaths.has(path)) {
       const pinned = await _copyVersion({ ...context, file: after });
       pinnedByPath.set(path, pinned);
+      run.copiedPaths.add(path);
+    } else if (await _hasIntactCopy({ run, file: after })) {
+      run.copiedPaths.add(path);
     }
   }
-  await _saveFileList(run);
+  await _saveCopyList(run);
   for (const [directoryPath, expectedIdentity] of [
     ...context.folders,
   ].reverse()) {
@@ -236,6 +294,5 @@ export async function copyFixVersions(
       io: run.io,
     });
   }
-  run.hasCopies = true;
   return pinnedByPath;
 }

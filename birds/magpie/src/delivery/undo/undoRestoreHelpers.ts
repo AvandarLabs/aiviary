@@ -75,6 +75,8 @@ async function _ensureParentFolders(
         throw error;
       }
     }
+    // Refuses a link that appeared, before a folder is created behind it.
+    await readParentIdentities(options);
   }
   const parents = await readParentIdentities(options);
   if (parents === undefined) {
