@@ -72,6 +72,9 @@ export type BuildGuardRuntime = PinnedReadiness & {
   /** Reads the step of a new run and refuses any but the expected one. */
   beginStep: (run: Run) => Promise<BuildStep>;
   getStep: (run: Run) => BuildStep | undefined;
+  /** Marks a run that may only run checks, before it reads its step. */
+  markMeasurement: (run: Run) => void;
+  isMeasurement: (run: Run) => boolean;
   markNotReproduced: (run: Run) => void;
   isNotReproduced: (run: Run) => boolean;
   /** Returns the step of a run once, so it settles at most once. */

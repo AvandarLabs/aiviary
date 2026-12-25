@@ -22,6 +22,7 @@ import {
   isEvidenceBound,
   type GuardController,
 } from "./guardContextHelpers.ts";
+import { registerMeasurementCommand } from "./measurementHelpers.ts";
 import {
   onMessageEndHook,
   onMessageStartHook,
@@ -352,6 +353,7 @@ export function bindGuards(options: Readonly<BindGuardsOptions>): void {
     _registerMessageHooks(controller);
     _registerToolHooks(controller);
     registerPlanningReadTool(controller);
+    registerMeasurementCommand(controller);
   } catch (error: unknown) {
     disposeController(controller);
     throw error;

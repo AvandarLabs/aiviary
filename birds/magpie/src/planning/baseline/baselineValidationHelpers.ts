@@ -64,8 +64,12 @@ export function prepareBaselineInputs(
   };
 }
 
-/** Independently builds the expected Run row from scope, manifest, checks. */
-function _buildExpectedRunRecord(
+/**
+ * Independently builds the expected Run row from scope, manifest, and checks.
+ *
+ * Shared with the reader of build steps, which also accepts incomplete passes.
+ */
+export function createExpectedRunRecord(
   options: Readonly<{
     prepared: PreparedBaselineInputs;
     manifestData: LoadedManifestData;
@@ -182,7 +186,7 @@ export function validateBaselineRecords(
   if (firstRecord === undefined || firstRecord.type !== "run") {
     throw new Error("Ledger must begin with a Run record.");
   }
-  const expectedRun = _buildExpectedRunRecord({
+  const expectedRun = createExpectedRunRecord({
     prepared,
     manifestData: files.manifestData,
     startedAt: prepared.expectedPin?.startedAt ?? firstRecord.startedAt,

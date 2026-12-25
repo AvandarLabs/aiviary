@@ -120,6 +120,15 @@ describe("parseBuildStep", () => {
       reason: /must fail first/,
     },
     {
+      name: "a measurement with a check that must fail",
+      step: makeBuildStep({
+        kind: "measurement",
+        checks: makeNumberedChecks(1),
+        requiresFailing: "check-1",
+      }),
+      reason: /Only a model step/,
+    },
+    {
       name: "another version",
       step: { ...makeBuildStep(), version: 2 },
       reason: /not valid/,
@@ -137,7 +146,11 @@ describe("parseBuildStep", () => {
 });
 
 describe("assertExpectedStep", () => {
-  const launch = { buildId: BUILD_TEST_ID, nonce: BUILD_TEST_NONCE };
+  const launch = {
+    buildId: BUILD_TEST_ID,
+    nonce: BUILD_TEST_NONCE,
+    expectedKind: "model" as const,
+  };
 
   it.each([
     { stepNumber: 7, previousStepNumber: undefined },
@@ -164,4 +177,21 @@ describe("assertExpectedStep", () => {
       });
     }).toThrow("expected step 8");
   });
+
+  it.each([
+    { kind: "model", expectedKind: "measurement" },
+    { kind: "measurement", expectedKind: "model" },
+  ] as const)(
+    "refuses a $kind step for a $expectedKind",
+    ({ kind, expectedKind }) => {
+      expect(() => {
+        assertExpectedStep({
+          ...launch,
+          step: makeBuildStep({ kind }),
+          expectedKind,
+          previousStepNumber: undefined,
+        });
+      }).toThrow(`is a ${kind} step`);
+    },
+  );
 });

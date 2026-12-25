@@ -11,6 +11,7 @@ import { RECORD_ID_PATTERN } from "../../privateRecords/privateRecords.constants
 import type { RecordIo } from "../../privateRecords/privateRecords.types.ts";
 import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { readRecordFile } from "../../privateRecords/recordReadHelpers.ts";
+import type { StepKind } from "../records/delivery.types.ts";
 import { STEP_KIND_SCHEMA } from "../records/deliverySchemas.ts";
 import { createBuildRef } from "../store/storeHelpers.ts";
 import type { BuildStep } from "./buildChild.types.ts";
@@ -24,7 +25,7 @@ export const MAX_STEP_BYTES = 64 * 1024;
 
 /** Finds what is wrong with a step's checks, or returns `undefined`. */
 function _findStepCheckProblem(step: Readonly<BuildStep>): string | undefined {
-  const { checks, declarationDigest, requiresFailing } = step;
+  const { kind, checks, declarationDigest, requiresFailing } = step;
   const selection =
     checks.length === 0
       ? undefined
@@ -34,6 +35,9 @@ function _findStepCheckProblem(step: Readonly<BuildStep>): string | undefined {
   }
   if (makeDeclarationDigestFromChecks(checks) !== declarationDigest) {
     return "Its digest does not match its checks.";
+  }
+  if (kind === "measurement" && requiresFailing !== undefined) {
+    return "Only a model step can name a check that must fail first.";
   }
   const isRequiredCheckKnown =
     requiresFailing === undefined ||
@@ -76,8 +80,8 @@ export function parseBuildStep(rawStep: unknown): BuildStep {
 }
 
 /**
- * Refuses a step that belongs to another build or child, or that is not the
- * one after `previousStepNumber`.
+ * Refuses a step that belongs to another build or child, that is not the one
+ * after `previousStepNumber`, or that is not of the kind that was asked for.
  *
  * A child may start in the middle of a build, so its first step sets the
  * number.
@@ -87,10 +91,11 @@ export function assertExpectedStep(
     step: BuildStep;
     buildId: string;
     nonce: string;
+    expectedKind: StepKind;
     previousStepNumber: number | undefined;
   }>,
 ): void {
-  const { step, buildId, nonce, previousStepNumber } = options;
+  const { step, buildId, nonce, expectedKind, previousStepNumber } = options;
   if (step.buildId !== buildId) {
     throw new Error("The build step belongs to another build.");
   }
@@ -103,6 +108,11 @@ export function assertExpectedStep(
   ) {
     throw new Error(
       `The build step is number ${step.stepNumber}, but Magpie expected step ${previousStepNumber + 1}.`,
+    );
+  }
+  if (step.kind !== expectedKind) {
+    throw new Error(
+      `The build step is a ${step.kind} step, but Magpie was asked for a ${expectedKind} step.`,
     );
   }
 }

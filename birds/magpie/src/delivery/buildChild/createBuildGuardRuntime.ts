@@ -15,6 +15,7 @@ type BuildRuntimeState = {
   latestRun: Run | undefined;
   previousStepNumber: number | undefined;
   readonly begunSteps: WeakMap<Run, BegunStep>;
+  readonly measurementRuns: WeakSet<Run>;
   readonly notReproducedRuns: WeakSet<Run>;
   readonly settledRuns: WeakSet<Run>;
 };
@@ -47,6 +48,7 @@ async function _beginStep(
     step,
     buildId: binding.buildId,
     nonce: binding.nonce,
+    expectedKind: state.measurementRuns.has(run) ? "measurement" : "model",
     previousStepNumber: state.previousStepNumber,
   });
   state.previousStepNumber = step.stepNumber;
@@ -67,6 +69,7 @@ export function createBuildGuardRuntime(
     latestRun: undefined,
     previousStepNumber: undefined,
     begunSteps: new WeakMap(),
+    measurementRuns: new WeakSet(),
     notReproducedRuns: new WeakSet(),
     settledRuns: new WeakSet(),
   };
@@ -81,6 +84,12 @@ export function createBuildGuardRuntime(
     },
     getStep: (run) => {
       return state.begunSteps.get(run)?.step;
+    },
+    markMeasurement: (run) => {
+      state.measurementRuns.add(run);
+    },
+    isMeasurement: (run) => {
+      return state.measurementRuns.has(run);
     },
     markNotReproduced: (run) => {
       state.notReproducedRuns.add(run);

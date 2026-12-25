@@ -8,6 +8,9 @@ import type { BuildStatus } from "./buildChild.types.ts";
 /** Dedicated RPC `ctx.ui.setStatus` key emitted by a build child. */
 export const MAGPIE_BUILD_STATUS_KEY = "magpie-build" as const;
 
+/** Command that runs a build step's checks without a model request. */
+export const MAGPIE_BUILD_MEASURE_COMMAND = "magpie-build-measure" as const;
+
 const _MAX_REASON_CHARACTERS = 1_024;
 
 const _SHARED_FIELDS = {

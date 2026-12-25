@@ -1,5 +1,7 @@
 import type {
+  ExtensionAPI,
   ExtensionContext,
+  RegisteredCommand,
   ToolCallEvent,
   ToolDefinition,
   ToolResultEvent,
@@ -26,13 +28,14 @@ export {
   type CreateStubCheckpointOptions,
 } from "./bindGuardsCheckpointTestHelpers.ts";
 
-/** Extended fake extension harness capturing `appendEntry` and tools. */
+/** Extended fake extension capturing `appendEntry`, tools, and commands. */
 export type GuardTestExtension = ReturnType<typeof createFakeExtension> & {
   appendEntry: ReturnType<
     typeof vi.fn<(customType: string, data?: unknown) => void>
   >;
   registerTool: ReturnType<typeof vi.fn<(tool: ToolDefinition) => void>>;
   registeredTools: Map<string, ToolDefinition>;
+  registeredCommands: Map<string, RegisteredCommand["handler"]>;
 };
 
 /** Extended fake context harness with `cwd`, `hasUI`, `confirm`, and queue. */
@@ -47,6 +50,7 @@ export type GuardTestContext = FakeContextHandle & {
     >
   >;
   setPendingMessages: (pending: boolean) => void;
+  setIdle: (isIdle: boolean) => void;
 };
 
 /** Full unit-test harness for standalone `bindGuards` verification. */
@@ -113,7 +117,7 @@ function _isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-/** Builds a fake `ExtensionAPI` adding `appendEntry` and `registerTool`. */
+/** Builds a fake `ExtensionAPI` that records entries, tools, and commands. */
 export function createGuardTestExtension(): GuardTestExtension {
   const base = createFakeExtension();
   const appendEntry = vi.fn<(customType: string, data?: unknown) => void>();
@@ -121,9 +125,21 @@ export function createGuardTestExtension(): GuardTestExtension {
   const registerTool = vi.fn<(tool: ToolDefinition) => void>((tool) => {
     registeredTools.set(tool.name, tool);
   });
+  const registeredCommands: GuardTestExtension["registeredCommands"] =
+    new Map();
+  const registerCommand: ExtensionAPI["registerCommand"] = (name, command) => {
+    registeredCommands.set(name, command.handler);
+  };
   base.pi.appendEntry = appendEntry;
   base.pi.registerTool = registerTool as typeof base.pi.registerTool;
-  return { ...base, appendEntry, registerTool, registeredTools };
+  base.pi.registerCommand = registerCommand;
+  return {
+    ...base,
+    appendEntry,
+    registerTool,
+    registeredTools,
+    registeredCommands,
+  };
 }
 
 /** Builds a fake `ExtensionContext` on top of `createFakeContext`. */
@@ -139,6 +155,7 @@ export function createGuardTestContext(
   } = options;
   const base = createFakeContext({ mode, signal });
   let pendingMessages = initialPending;
+  let isSessionIdle = true;
   const confirm = vi.fn(
     options.confirm ??
       (async () => {
@@ -156,11 +173,17 @@ export function createGuardTestContext(
   base.ctx["hasPendingMessages"] = () => {
     return pendingMessages;
   };
+  base.ctx["isIdle"] = () => {
+    return isSessionIdle;
+  };
   return {
     ...base,
     confirm,
     setPendingMessages: (pending: boolean) => {
       pendingMessages = pending;
+    },
+    setIdle: (isIdle) => {
+      isSessionIdle = isIdle;
     },
   };
 }

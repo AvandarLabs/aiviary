@@ -57,9 +57,14 @@ function _continueActiveRun(
   }>,
 ): void {
   const { controller, activeRun, ctx: context } = options;
+  const { planning, build } = controller.toolContext;
+  if (build?.isMeasurement(activeRun)) {
+    // A measurement never prompts the model, so this prompt is not part of it.
+    abortContextSafely(context);
+    return;
+  }
   activeRun.setContext(context);
-  const pinnedMode =
-    controller.toolContext.planning ?? controller.toolContext.build;
+  const pinnedMode = planning ?? build;
   if (pinnedMode !== undefined && !pinnedMode.isReady()) {
     abortContextSafely(context);
     return;

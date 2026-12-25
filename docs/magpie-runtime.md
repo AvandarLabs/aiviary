@@ -3725,6 +3725,8 @@ child yet.
 | `delivery/buildChild/buildStatusHelpers.ts`      | The `magpie-build` status that the child sends            |
 | `delivery/buildChild/createBuildGuardRuntime.ts` | Which step a run has, and whether it settled              |
 | `guards/bindGuards/buildHooksHelpers.ts`         | Turns a verdict into a step outcome                       |
+| `guards/bindGuards/measurementHelpers.ts`        | Runs a step's checks without the model                    |
+| `delivery/evidence/readStepEvidence.ts`          | Reads a step's ledger in the parent                       |
 | `guards/bindGuards/pinnedMode/`                  | Startup checks and refusals that planning and build share |
 | `rpcChild/childLaunchArgvHelpers.ts`             | The argument parser that planning and build share         |
 
@@ -3754,8 +3756,8 @@ run. The parent must write a new step before each prompt.
 - **What is refused:** Another build or nonce, a digest that does not match, more
   than 16 checks, and any number but the next one. The first step sets the number,
   because a child can start in the middle of a build.
-- **No checks:** An empty list is valid. The step ends as `omitted`, since the first
-  tasks may have nothing due yet.
+- **No checks:** An empty list is valid. A model step then ends as `omitted`, since
+  the first tasks may have nothing due yet.
 - **`requiresFailing`:** A fix names the check that shows its finding. If that check
   does not exit with 1 to 125 before the model starts, the run ends as
   `not-reproduced` without a model request. Higher codes mean that the command could
@@ -3764,8 +3766,23 @@ run. The parent must write a new step before each prompt.
 - **A late read changes nothing:** If a newer run began meanwhile, the older run's
   step is dropped and its number is not used up.
 
-The child does not act on `kind` yet, so a prompt runs the model even for a
-`measurement` step.
+A step is of one of two kinds, and each is started in its own way:
+
+| Kind          | Started by              | What runs                                                                              |
+| ------------- | ----------------------- | -------------------------------------------------------------------------------------- |
+| `model`       | A prompt                | The checks, the model, and the checks again, with up to two repairs                    |
+| `measurement` | `/magpie-build-measure` | The checks once, with no model request. Without checks, only the snapshot of the files |
+
+- **The command answers when the step is over:** pi replies `handled` after the
+  handler returns, so `settled` and the ledger are there by then.
+- **A mismatch is refused:** The wrong kind runs no check, sends no model request,
+  and does not use up the step number. So does a command with arguments, or one that
+  arrives while the child is busy or not ready.
+- **How a refusal looks:** pi still replies `handled` and sends an `extension_error`
+  with the reason. There is no `settled`.
+- **An abort works as in a model step:** RPC `abort` ends the running check and its
+  processes. A prompt that arrives during a measurement is aborted before it reaches
+  the model.
 
 ### Statuses
 
@@ -3777,12 +3794,47 @@ can read it at once. `guardRunId` names the folder with the ledger.
 | -------------------- | ---------------------------------------------------------------------------- |
 | `verified`, `failed` | M5's verdict                                                                 |
 | `unverified`         | M5's verdict, and the ledger ends with the same one                          |
+| `measured`           | A measurement whose ledger, or snapshot without checks, can be read          |
 | `omitted`            | No checks, and the model's answer ended normally                             |
 | `not-reproduced`     | The check in `requiresFailing` did not fail                                  |
 | `stopped`            | A guard stop, an abort, a broken-off answer without checks, or a lost ledger |
 
 A refused step and a runtime failure, such as a lost model, send no `settled`. The
 parent must treat a missing status as a failure.
+
+`measured` does not mean that every check finished. A refusal, a timeout, or a check
+that changed files also ends as `measured`, with the reason, and the evidence says
+which rows are missing. The ledger of a measurement always ends as `unverified`,
+because M5 verifies only work that came after a first pass.
+
+### Reading a step's evidence
+
+The parent never takes a result from the status. `readStepEvidence()` reads the
+ledger that `guardRunId` names and builds the expected Run row from the parent's own
+folder and checks. A missing or altered ledger, or one of another run, throws.
+
+| Field                | Meaning                                                                  |
+| -------------------- | ------------------------------------------------------------------------ |
+| `startRows`          | The pass before any model work                                           |
+| `rows`, `results`    | The last pass, as exit codes or failure kinds, and with the output tails |
+| `verdict`, `repairs` | From the ledger's End                                                    |
+| `isComplete`         | Every check has an exit code, and no output was lost                     |
+| `isTreeStable`       | No known scan of the last pass differs from another                      |
+| `isCurrent`          | The working files are still the ones that the child scanned last         |
+
+- **An incomplete pass is returned:** The parent has to tell a refused check from a
+  red one, so only `loadBaseline()` insists on a complete pass.
+- **A first check that never ran:** Its row has no scan, so `isCurrent` compares the
+  files with the snapshot of the run.
+- **A step without checks has no ledger:** Only its snapshot exists, so the reader
+  refuses an empty list.
+- **Known gap, a file that came and went:** The child's scans also list each path
+  that it saw and that is gone. The parent knows only the paths of the snapshot. If a
+  model step makes a file, the child scans it, and the step deletes it again,
+  `isCurrent` is `false` although nothing is wrong. This never accepts a changed tree.
+- **What cannot be detected:** The ledger has no signature. A program that can write
+  to Magpie's home could change an exit code under an `unverified` End. Under
+  `verified` or `failed`, a changed row is refused when it contradicts the End.
 
 ### Check limits
 

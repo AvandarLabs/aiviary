@@ -112,6 +112,33 @@ function _wasAbortedFromOutside(
   return !didGateAbort && isRunAbortedAtSettle(options);
 }
 
+/**
+ * Decides how a measurement ended.
+ *
+ * It is `measured` once the parent can read its result: a ledger with an End,
+ * or a snapshot when the step has no checks. The reason then says why a pass
+ * is incomplete.
+ */
+function _createMeasurementResult(
+  options: Readonly<{ run: Run; verdict: Verdict }>,
+): BuildStepResult {
+  const { run, verdict } = options;
+  const { baselineFailure, startupFailure, cwdDriftFailure } = run.evidence;
+  const reason =
+    cwdDriftFailure ?? baselineFailure?.reason ?? startupFailure?.reason;
+  const isReadable =
+    cwdDriftFailure === undefined &&
+    (verdict.kind === "omitted"
+      ? run.getCheckpoint() !== undefined
+      : run.evidence.persistedEndVerdict === "unverified");
+  return isReadable
+    ? { outcome: "measured", reason }
+    : {
+        outcome: "stopped",
+        reason: reason ?? "The measurement could not be recorded.",
+      };
+}
+
 /** Maps a verdict without a guard stop to a step outcome. */
 function _createResultFromVerdict(
   options: Readonly<SettledStepOptions & { build: BuildGuardRuntime }>,
@@ -128,6 +155,9 @@ function _createResultFromVerdict(
   }
   if (verdict.kind === "suppressed") {
     return _LOST_RUN_RESULT;
+  }
+  if (build.isMeasurement(run)) {
+    return _createMeasurementResult({ run, verdict });
   }
   if (verdict.kind === "omitted") {
     const { lastAssistantStopReason } = run.evidence.completion;

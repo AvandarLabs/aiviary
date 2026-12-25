@@ -265,7 +265,9 @@ async function _settleWithEvidenceGate(
     await _reportSettledGuardStop({ controller, run, ctx, mode });
     return stepResult;
   }
-  reportChecks({ ctx, mode, verdict, controller });
+  if (stepResult?.outcome !== "measured") {
+    reportChecks({ ctx, mode, verdict, controller });
+  }
   return stepResult;
 }
 

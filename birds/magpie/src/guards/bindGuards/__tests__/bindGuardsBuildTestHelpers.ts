@@ -1,6 +1,9 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionCommandContext,
+  ToolCallEvent,
+} from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
 import {
   BUILD_TEST_ID,
@@ -12,6 +15,7 @@ import type {
   BuildStep,
 } from "../../../delivery/buildChild/buildChild.types.ts";
 import {
+  MAGPIE_BUILD_MEASURE_COMMAND,
   MAGPIE_BUILD_STATUS_KEY,
   parseBuildStatusText,
 } from "../../../delivery/buildChild/buildStatusHelpers.ts";
@@ -264,4 +268,21 @@ export async function runBuildPrompt(
     : await _runModelTurns({ harness, toolCalls, stopReason });
   await emitSettled(harness, wasAborted);
   return { isHandled: false, ...turns };
+}
+
+/** Runs the measurement command the way pi does, with its text arguments. */
+export async function runMeasurement(
+  harness: Readonly<GuardTestHarness>,
+  commandArgs = "",
+): Promise<void> {
+  const { ext, ctxHandle } = harness;
+  const handler = ext.registeredCommands.get(MAGPIE_BUILD_MEASURE_COMMAND);
+  if (handler === undefined) {
+    throw new Error("The child registered no measurement command.");
+  }
+  // The fake context has only the parts of pi's command context that guards use.
+  await handler(
+    commandArgs,
+    ctxHandle.ctx as unknown as ExtensionCommandContext,
+  );
 }

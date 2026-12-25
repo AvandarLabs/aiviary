@@ -156,6 +156,7 @@ export function createPlanningLockMockPi(
     setModel,
     registerFlag,
     registerTool,
+    registerCommand: vi.fn(),
     getFlag,
   } as unknown as ExtensionAPI;
   return {
