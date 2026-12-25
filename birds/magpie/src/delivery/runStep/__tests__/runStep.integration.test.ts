@@ -6,6 +6,7 @@ import { makeControlledCancelCheckCommand } from "../../../guards/__tests__/cliE
 import { waitForFileExists } from "../../../guards/__tests__/cliEvidenceHelpers.ts";
 import {
   closeTrackedFixtures,
+  createGuardSseTurn,
   createScriptedChatHandler,
   createTextReplyStep,
   createToolCallStep,
@@ -383,6 +384,70 @@ describe("runStep with a real build child", () => {
           }),
         );
         expect(stop.reason).toMatch(/Files changed while.*made\.txt/);
+      },
+    });
+  }, 60_000);
+});
+
+describe("files that the build did not change", () => {
+  it.each([
+    ["with checks", [DATES_CHECK]],
+    ["without checks", []],
+  ])(
+    "keeps a late edit out of a measurement %s",
+    async (_label, checks) => {
+      await _withBuild({
+        test: async ({ fixture, context, conversation, run }) => {
+          await run({ kind: "measurement", checks });
+          const { savedTree } = context.getBuild().record;
+          const stop = await _getStop(
+            run({
+              kind: "measurement",
+              checks,
+              conversation: {
+                ...conversation,
+                sendStep: async (step) => {
+                  await writeFile(join(fixture.project, "late.txt"), "late\n");
+                  return conversation.sendStep(step);
+                },
+              },
+            }),
+          );
+
+          expect(stop.reason).toMatch(/^Files changed.*late\.txt/);
+          expect(context.getBuild().record).toMatchObject({
+            savedTree,
+            isTreeSaved: true,
+          });
+        },
+      });
+    },
+    60_000,
+  );
+
+  it("gives the real reason when a repair is cut off", async () => {
+    await _withBuild({
+      chatSteps: [
+        createTextReplyStep("Done."),
+        createToolCallStep(_FIX_DATE),
+        (request) => {
+          return createGuardSseTurn({
+            body: request.body,
+            text: "I will now",
+            finishReason: "length",
+          });
+        },
+      ],
+      test: async ({ run }) => {
+        const result = await run({});
+
+        expect(result.step).toMatchObject({
+          outcome: "unverified",
+          repairs: 1,
+          rows: [{ id: "dates", exitCode: 1 }],
+          changes: [{ path: "src/date.ts", change: "changed" }],
+        });
+        expect(result.reason).toMatch(/output token limit/);
       },
     });
   }, 60_000);

@@ -10,6 +10,7 @@ import {
 import { readStepSnapshotFiles } from "../evidence/readStepSnapshotFiles.ts";
 import { findGitDrift, readGitPins } from "../gitState/gitStateHelpers.ts";
 import type {
+  BuildRecord,
   StepOutcome,
   StepRecord,
   TreeChange,
@@ -26,23 +27,46 @@ import {
   findEvidenceProblem,
   findSnapshotProblem,
   findStatusProblem,
+  formatChanges,
 } from "./stepProblemHelpers.ts";
 
-/** One step while it runs. Its last four fields fill up on the way. */
+/** One step while it runs. Its last five fields fill up on the way. */
 type StepRun = {
   readonly request: Readonly<RunStepOptions>;
   readonly stepNumber: number;
   readonly startedAt: string;
+  /** The files as the build last left them, if it knows them. */
+  readonly lastFiles: TreeState | undefined;
+  /**
+   * Files to save after a stop instead of the current ones.
+   *
+   * Set when something else changed files. A resume then still finds those
+   * changes and shows them, instead of taking them for the build's own work.
+   */
+  keptFiles: TreeState | undefined;
   before: TreeState | undefined;
   status: SettledBuildStatus | undefined;
   after: TreeState | undefined;
   evidence: StepEvidence | undefined;
 };
 
+/**
+ * Returns the files that the build left behind, or `undefined` if unknown.
+ *
+ * After a crash or an unreadable stop, any difference can be its own work.
+ */
+function _getLastFiles(record: Readonly<BuildRecord>): TreeState | undefined {
+  const { steps, isTreeSaved, savedTree, startTree } = record;
+  return isTreeSaved || steps.length === 0
+    ? (savedTree ?? startTree)
+    : undefined;
+}
+
 /** Marks the saved files as out of date and numbers the step. */
 async function _startStep(request: Readonly<RunStepOptions>): Promise<StepRun> {
   const { context } = request;
-  const lastStep = context.getBuild().record.steps.at(-1);
+  const { record: lastRecord } = context.getBuild();
+  const lastStep = lastRecord.steps.at(-1);
   const startedAt = new Date().toISOString();
   await context.save((record) => {
     return { ...record, isTreeSaved: false };
@@ -51,6 +75,8 @@ async function _startStep(request: Readonly<RunStepOptions>): Promise<StepRun> {
     request,
     stepNumber: (lastStep?.stepNumber ?? 0) + 1,
     startedAt,
+    lastFiles: _getLastFiles(lastRecord),
+    keptFiles: undefined,
     before: undefined,
     status: undefined,
     after: undefined,
@@ -102,6 +128,28 @@ function _getChanges(
     : diffTreeStates({ before, after });
 }
 
+/** Reads the files before the step, which must be as the build left them. */
+async function _captureBeforeStep(run: StepRun): Promise<TreeState> {
+  const { request, lastFiles } = run;
+  const { context, label } = request;
+  const { savedTree, startTree } = context.getBuild().record;
+  const before = await captureTreeState({
+    scope: context.scope,
+    retained: savedTree ?? startTree,
+  });
+  const edits =
+    lastFiles === undefined
+      ? []
+      : diffTreeStates({ before: lastFiles, after: before });
+  if (edits.length > 0) {
+    run.keptFiles = lastFiles;
+    throw new Error(
+      `Files changed before ${label} started${formatChanges(edits)}`,
+    );
+  }
+  return before;
+}
+
 /** Writes `step.json`, runs the step, and reads what it left behind. */
 async function _executeStep(run: StepRun): Promise<SettledBuildStatus> {
   const { request, stepNumber } = run;
@@ -121,10 +169,7 @@ async function _executeStep(run: StepRun): Promise<SettledBuildStatus> {
       requiresFailing,
     },
   });
-  const before = await captureTreeState({
-    scope,
-    retained: record.savedTree ?? record.startTree,
-  });
+  const before = await _captureBeforeStep(run);
   run.before = before;
   const status = await conversation.sendStep({
     stepNumber,
@@ -158,6 +203,32 @@ async function _findUncheckedProblem(
         ? undefined
         : await readStepSnapshotFiles({ scope, guardRunId }),
   });
+}
+
+/**
+ * Finds an edit between the parent's scan and the checks of a measurement.
+ *
+ * The checks changed nothing if their record is in order, and a measurement
+ * without checks runs nothing. A change then came from somewhere else.
+ */
+function _findLateEditProblem(
+  options: Readonly<{ run: StepRun; recordProblem: string | undefined }>,
+): string | undefined {
+  const { run, recordProblem } = options;
+  const { label, kind, checks } = run.request;
+  const changes = _getChanges(run);
+  const isLateEdit =
+    kind === "measurement" &&
+    changes.length > 0 &&
+    (checks.length === 0 || recordProblem === undefined);
+  if (!isLateEdit) {
+    return recordProblem;
+  }
+  run.keptFiles = run.before;
+  return (
+    recordProblem ??
+    `Files changed before the checks of ${label} ran${formatChanges(changes)}`
+  );
 }
 
 /** Finds a branch, commit, or index that moved since the build started. */
@@ -202,7 +273,9 @@ async function _findStepProblem(
           evidence,
           changes: _getChanges(run),
         });
-  return recordProblem ?? (await _findGitProblem(run));
+  return (
+    _findLateEditProblem({ run, recordProblem }) ?? (await _findGitProblem(run))
+  );
 }
 
 /** Saves the step's record, and the files after it unless they are unknown. */
@@ -284,7 +357,7 @@ async function _createStop(
 ): Promise<BuildStopError> {
   const { context, label } = run.request;
   await _closeChild(run);
-  run.after = await _captureAfterStop(run);
+  run.after = run.keptFiles ?? (await _captureAfterStop(run));
   const saveProblem = await _saveStep(run, "stopped").then(
     () => {
       return "";

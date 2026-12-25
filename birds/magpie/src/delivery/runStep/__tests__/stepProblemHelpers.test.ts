@@ -12,16 +12,23 @@ const _TIMED_OUT: CheckRow = { id: "dates", failureKind: "timeout" };
 /** Creates evidence of a fix that turned `dates` green. */
 function _makeEvidence(
   overrides: Readonly<
-    Partial<StepEvidence> & { lastPhase?: CheckResult["phase"] }
+    Partial<StepEvidence> & {
+      lastPhase?: CheckResult["phase"];
+      lastAttempt?: number;
+    }
   > = {},
 ): StepEvidence {
-  const { lastPhase = "completion", ...evidence } = overrides;
+  const {
+    lastPhase = "completion",
+    lastAttempt = lastPhase === "completion" ? 1 : 0,
+    ...evidence
+  } = overrides;
   return {
     verdict: "verified",
     startRows: [_RED],
     rows: [_GREEN],
-    // Only the phase of a result is read here.
-    results: [{ phase: lastPhase } as CheckResult],
+    // Only the phase and attempt of a result are read here.
+    results: [{ phase: lastPhase, attempt: lastAttempt } as CheckResult],
     repairs: 0,
     isComplete: true,
     isTreeStable: true,
@@ -87,6 +94,22 @@ describe("findEvidenceProblem", () => {
         }),
       }),
     ).toBeUndefined();
+  });
+
+  it("does not blame the model's own repair that no check followed", () => {
+    const brokenOff = { verdict: "unverified", isCurrent: false } as const;
+    expect(
+      _findProblem({
+        outcome: "unverified",
+        evidence: _makeEvidence({ ...brokenOff, rows: [_RED], repairs: 1 }),
+      }),
+    ).toBeUndefined();
+    expect(
+      _findProblem({
+        outcome: "unverified",
+        evidence: _makeEvidence({ ...brokenOff, repairs: 1, lastAttempt: 2 }),
+      }),
+    ).toMatch(/changed after/);
   });
 
   it.each<[string, StepOutcome, Partial<StepEvidence>, RegExp]>([

@@ -13,6 +13,7 @@ import type {
   BuildConversation,
   SettledBuildStatus,
 } from "../../conversation/buildConversation.types.ts";
+import { captureTreeState } from "../../treeState/treeStateHelpers.ts";
 import { BuildStopError } from "../buildStopError.ts";
 import { runStep } from "../runStep.ts";
 import type { DeliveryContext, RunStepOptions } from "../runStep.types.ts";
@@ -23,6 +24,10 @@ type FakeStep = {
   onStep: (cwd: string) => Promise<Partial<SettledBuildStatus>>;
   signal?: AbortSignal;
   request?: Partial<RunStepOptions>;
+  /** Saves the files of the workspace as those that the build starts from. */
+  hasStartTree?: boolean;
+  /** Runs after the build was saved and before the step starts. */
+  beforeStep?: (cwd: string) => Promise<void>;
 };
 
 type FakeStepResult = {
@@ -46,6 +51,13 @@ async function _runFakeStep(
     entry: "/unused/main.ts",
     signal: options.signal,
   });
+  if (options.hasStartTree === true) {
+    const startTree = await captureTreeState({ scope });
+    await context.save((record) => {
+      return { ...record, startTree };
+    });
+  }
+  await options.beforeStep?.(scope.cwd);
   const close = vi.fn(async () => {
     return undefined;
   });
@@ -77,6 +89,40 @@ async function _runFakeStep(
     return undefined;
   });
   return { context, close, result };
+}
+
+/** Runs a second step in the same build and returns how often it was sent. */
+function _runNextStep(context: Readonly<DeliveryContext>): {
+  sendStep: ReturnType<typeof vi.fn>;
+  result: ReturnType<typeof runStep>;
+} {
+  const sendStep = vi.fn(async () => {
+    return {
+      phase: "settled",
+      buildId: context.getBuild().record.buildId,
+      nonce: BUILD_TEST_NONCE,
+      cwd: context.scope.cwd,
+      stepNumber: 2,
+      outcome: "omitted",
+    } as const;
+  });
+  return {
+    sendStep,
+    result: runStep({
+      context,
+      conversation: {
+        nonce: BUILD_TEST_NONCE,
+        sendStep,
+        close: async () => {
+          return undefined;
+        },
+      },
+      label: "T2",
+      kind: "model",
+      checks: [],
+      message: "Build T2.",
+    }),
+  };
 }
 
 /** Returns the stop that ended the step. */
@@ -169,29 +215,74 @@ describe("runStep saves each step", () => {
     const { savedTree } = context.getBuild().record;
     await rm(join(context.scope.cwd, "src", "date.ts"));
     await symlink("elsewhere", join(context.scope.cwd, "src", "date.ts"));
-    const sendStep = vi.fn();
-    const stop = await _getStop(
-      runStep({
-        context,
-        conversation: {
-          nonce: BUILD_TEST_NONCE,
-          sendStep,
-          close: async () => {
-            return undefined;
-          },
-        },
-        label: "T2",
-        kind: "model",
-        checks: [],
-        message: "Build T2.",
-      }),
-    );
+    const { sendStep, result: nextResult } = _runNextStep(context);
+    const stop = await _getStop(nextResult);
 
     expect(stop.reason).toContain("src/date.ts");
     expect(sendStep).not.toHaveBeenCalled();
     expect(context.getBuild().record).toMatchObject({
       savedTree,
       isTreeSaved: false,
+    });
+  });
+
+  it("stops when files changed since the last step", async () => {
+    const { context, result } = await _runFakeStep({
+      onStep: async () => {
+        return {};
+      },
+    });
+    await result;
+    const { savedTree } = context.getBuild().record;
+    await writeFile(join(context.scope.cwd, "late.txt"), "late\n");
+    const { sendStep, result: nextResult } = _runNextStep(context);
+
+    expect((await _getStop(nextResult)).reason).toBe(
+      "Files changed before T2 started: late.txt.",
+    );
+    expect(sendStep).not.toHaveBeenCalled();
+    const { record } = context.getBuild();
+    expect(record).toMatchObject({ savedTree, isTreeSaved: true });
+    expect(record.steps.at(-1)).toMatchObject({
+      outcome: "stopped",
+      changes: [],
+    });
+  });
+
+  it("stops when files changed before the first step", async () => {
+    const { context, result } = await _runFakeStep({
+      onStep: async () => {
+        return {};
+      },
+      hasStartTree: true,
+      beforeStep: async (cwd) => {
+        await writeFile(join(cwd, "late.txt"), "late\n");
+      },
+    });
+
+    expect((await _getStop(result)).reason).toContain("late.txt");
+    const { startTree, savedTree } = context.getBuild().record;
+    expect(savedTree).toEqual(startTree);
+  });
+
+  it("goes on after the build's own partial work", async () => {
+    const { context, result } = await _runFakeStep({
+      onStep: async (cwd) => {
+        await writeFile(join(cwd, "half.ts"), "half done\n");
+        throw new Error("Build RPC child exited early.");
+      },
+    });
+    await _getStop(result);
+    await expect(_runNextStep(context).result).resolves.toMatchObject({
+      step: { outcome: "omitted", changes: [] },
+    });
+
+    await context.save((record) => {
+      return { ...record, isTreeSaved: false };
+    });
+    await writeFile(join(context.scope.cwd, "half.ts"), "after a crash\n");
+    await expect(_runNextStep(context).result).resolves.toMatchObject({
+      step: { outcome: "omitted", changes: [] },
     });
   });
 

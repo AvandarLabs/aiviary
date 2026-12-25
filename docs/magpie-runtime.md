@@ -3889,7 +3889,8 @@ and `runStep()` runs one step in it. No command calls them yet.
 ### What `runStep` does
 
 1. Mark the saved files as out of date (`isTreeSaved: false`).
-2. Write `step.json`, scan the files, and send the step.
+2. Write `step.json`, scan the files, compare them with the last saved ones, and
+   send the step.
 3. Scan the files again, read the ledger, and compare the Git state with `startGit`.
 4. Save the step's record together with the new files.
 
@@ -3903,6 +3904,7 @@ the step:
 | Its status does not fit                 | `omitted` although the step had checks                |
 | Its ledger disagrees or was changed     | The End says `failed`, the status `verified`          |
 | Files changed while or after checks ran | A check wrote a file, or a process it left behind did |
+| Files changed before the step           | A person edited a file while the build was running    |
 | A fix does not match its first check    | The model worked although the finding's check passed  |
 | Git moved                               | `Git HEAD changed during T2.`                         |
 
@@ -3910,6 +3912,14 @@ the step:
   recorded as `stopped`, so the build's own partial work is not taken for a hand edit.
   If the files before the step could not be read, the last saved ones stay and
   `isTreeSaved` stays `false`.
+- **Edits by someone else:** `Files changed before T2 started: late.txt.` names files that
+  changed since the last step, or since `startTree` before the first one. The saved files
+  stay as they were, so a resume shows the edit and asks for it to be accepted. The same
+  goes for an edit just before the checks of a measurement. After a crash the saved files
+  are out of date, so nothing is compared until a resume has saved new ones. An edit
+  during a model step looks like the model's work.
+- **A repair that was cut off:** If the model's turn ends early, no check follows its last
+  edits. The step is `unverified` with the reason, not a stop because of changed files.
 - **Checks that did not finish:** The reason names the check, for example
   `Check dates did not finish (denied).` A refusal is never reported as changed files.
 - **Steps without checks:** They have no ledger. The child's snapshot must list the files

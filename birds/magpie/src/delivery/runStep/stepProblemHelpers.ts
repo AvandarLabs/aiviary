@@ -27,7 +27,7 @@ const _EXPECTED_VERDICTS: Readonly<
 };
 
 /** Joins changed paths to the end of a sentence. */
-function _formatChanges(changes: readonly TreeChange[]): string {
+export function formatChanges(changes: readonly TreeChange[]): string {
   const paths = changes.map((change) => {
     return change.path;
   });
@@ -117,7 +117,7 @@ function _findFileProblem(
     return undefined;
   }
   // Only a step without a model shows which files its checks changed.
-  const paths = kind === "measurement" ? _formatChanges(changes) : ".";
+  const paths = kind === "measurement" ? formatChanges(changes) : ".";
   const problem = isTreeStable
     ? `Files changed after the last check scan of ${label}${paths}`
     : `Files changed while the checks of ${label} ran${paths}`;
@@ -130,8 +130,9 @@ function _findFileProblem(
 /**
  * Finds where the ledger or the files contradict what the child said.
  *
- * A model step whose checks never ran again is only `unverified`, so its files
- * may differ from the last scan.
+ * A model step can end before its checks run again, after the first pass or
+ * after a repair. It is then only `unverified`, and its files may differ from the
+ * last scan.
  */
 export function findEvidenceProblem(
   options: Readonly<{
@@ -162,6 +163,10 @@ export function findEvidenceProblem(
       ? `The ledger of ${label} has no checks after the model's work.`
       : undefined;
   }
+  const lastAttempt = evidence.results.at(-1)?.attempt;
+  if (outcome === "unverified" && lastAttempt === evidence.repairs) {
+    return undefined;
+  }
   const fileProblem = _findFileProblem(options);
   if (fileProblem !== undefined) {
     return fileProblem;
@@ -191,7 +196,7 @@ export function findSnapshotProblem(
     changes.length > 0 &&
     (kind === "measurement" || snapshotFiles === undefined)
   ) {
-    return `Files changed during ${label} without a record${_formatChanges(changes)}`;
+    return `Files changed during ${label} without a record${formatChanges(changes)}`;
   }
   if (snapshotFiles === undefined) {
     return kind === "measurement"
