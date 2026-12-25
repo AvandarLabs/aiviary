@@ -1,7 +1,10 @@
 import { setTimeout as wait } from "node:timers/promises";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
-import { createInterruptedRecord } from "../report/reportHelpers.ts";
+import {
+  buildResumeCommand,
+  createInterruptedRecord,
+} from "../report/reportHelpers.ts";
 import { assertPlanPins } from "../store/planPinHelpers.ts";
 import {
   NEW_BUILD_REMEDY,
@@ -68,11 +71,11 @@ export async function readBuildToShow(
 }
 
 /** Refuses a build that has already ended for good. */
-function _assertClosable(record: Readonly<BuildRecord>): void {
+export function assertBuildIsOpen(record: Readonly<BuildRecord>): void {
   const { buildId, state } = record;
   if (state === "closed" || state === "published") {
     throw Object.assign(new Error(`Build ${buildId} is already ${state}.`), {
-      fix: NEW_BUILD_REMEDY,
+      fix: `See it with \`${buildResumeCommand(buildId)} --status\`. ${NEW_BUILD_REMEDY}`,
     });
   }
 }
@@ -94,7 +97,7 @@ export async function closeBuild(
     run: async () => {
       const build = await readBuild(options);
       const { record } = build;
-      _assertClosable(record);
+      assertBuildIsOpen(record);
       const { draft } = await _createReportedBuild({ scope, record });
       const closedBuild = await updateBuild({
         scope,

@@ -3,9 +3,45 @@ import type {
   CheckRow,
   RoundRecord,
 } from "../records/delivery.types.ts";
+import { buildStageLabel } from "./buildStageLabel.ts";
 import { decideAfterRound } from "./reviewLoopHelpers.ts";
 import type { Stage } from "./schedule.types.ts";
 import { planFinalChecks } from "./scheduleHelpers.ts";
+
+/** Labels of the steps that measure every declared check. */
+const _FULL_RUN_LABELS: ReadonlySet<string> = new Set(
+  (["start", "rerun", "post-task-run", "final-run"] as const).map((kind) => {
+    return buildStageLabel({ kind });
+  }),
+);
+
+/** Stages that measure every declared check themselves, or run nothing. */
+const _STAGES_WITHOUT_RERUN: ReadonlySet<Stage["kind"]> = new Set([
+  "start",
+  "post-task-run",
+  "final-run",
+  "handoff",
+] as const);
+
+/**
+ * Checks whether the last accepted changes still need a run of every check.
+ *
+ * The record shows it by itself, so an interruption between the acceptance and
+ * the run cannot lose it. A plan without checks has nothing to run.
+ */
+function _isRerunDue(build: Readonly<BuildRecord>): boolean {
+  const lastEdit = build.handEdits.at(-1);
+  if (lastEdit === undefined || build.checks.length === 0) {
+    return false;
+  }
+  return !build.steps.some((step) => {
+    return (
+      _FULL_RUN_LABELS.has(step.label) &&
+      step.outcome === "measured" &&
+      step.startedAt >= lastEdit.acceptedAt
+    );
+  });
+}
 
 /** Checks whether the starting run has an exit code for every check. */
 function _isStartRunFinished(build: Readonly<BuildRecord>): boolean {
@@ -81,21 +117,8 @@ function _findReviewStage(build: Readonly<BuildRecord>): Stage | undefined {
   return decision.kind === "review" ? decision : undefined;
 }
 
-/**
- * Finds the first piece of work that a build has not finished.
- *
- * It reads only what was saved, so a build resumes at the stage a crash or a
- * stop interrupted. A full run counts as finished only when its required checks
- * passed, so a resume cannot skip a failed one. A published or closed build is
- * `done`, whatever else its record holds.
- */
-export function findNextStage(build: Readonly<BuildRecord>): Stage {
-  if (build.state === "published" || build.state === "closed") {
-    return { kind: "done" };
-  }
-  if (build.pendingUndo !== undefined) {
-    return { kind: "undo", findingId: build.pendingUndo.findingId };
-  }
+/** Finds the first unfinished stage of an open build without a pending undo. */
+function _findUnfinishedStage(build: Readonly<BuildRecord>): Stage {
   if (!_isStartRunFinished(build)) {
     return { kind: "start" };
   }
@@ -118,4 +141,26 @@ export function findNextStage(build: Readonly<BuildRecord>): Stage {
   return _isFullRunFinished({ build, rows: build.finalRows })
     ? { kind: "handoff" }
     : { kind: "final-run" };
+}
+
+/**
+ * Finds the first piece of work that a build has not finished.
+ *
+ * It reads only what was saved, so a build resumes at the stage a crash or a
+ * stop interrupted. A full run counts as finished only when its required checks
+ * passed, so a resume cannot skip a failed one. After accepted changes, every
+ * check runs again before anything that needs the model. A published or closed
+ * build is `done`, whatever else its record holds.
+ */
+export function findNextStage(build: Readonly<BuildRecord>): Stage {
+  if (build.state === "published" || build.state === "closed") {
+    return { kind: "done" };
+  }
+  if (build.pendingUndo !== undefined) {
+    return { kind: "undo", findingId: build.pendingUndo.findingId };
+  }
+  const stage = _findUnfinishedStage(build);
+  return !_STAGES_WITHOUT_RERUN.has(stage.kind) && _isRerunDue(build)
+    ? { kind: "rerun" }
+    : stage;
 }

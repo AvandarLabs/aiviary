@@ -3,9 +3,11 @@ import type {
   BuildProgress,
 } from "../conversation/buildConversation.types.ts";
 import { openBuildConversation } from "../conversation/openBuildConversation.ts";
+import type { RoundRecord } from "../records/delivery.types.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
 import { findNextStage } from "../schedule/findNextStage.ts";
+import type { Stage } from "../schedule/schedule.types.ts";
 import { closeConversation, saveStop } from "./buildStopHelpers.ts";
 import type { SavedStop } from "./runDelivery.types.ts";
 import {
@@ -13,6 +15,18 @@ import {
   type BuildSession,
   type TaskStage,
 } from "./runTaskStage.ts";
+
+/**
+ * Stands for the review, which does not exist yet.
+ *
+ * With it, a build whose tasks are done goes straight to its final run.
+ */
+const _SKIPPED_REVIEW: RoundRecord = {
+  round: 1,
+  status: "incomplete",
+  findings: [],
+  leftOutOfDiff: [],
+};
 
 /** Prints what the child does as one line. Its text is already escaped. */
 function _reportProgress(
@@ -45,12 +59,22 @@ async function _openConversation(
   });
 }
 
-/** Returns the next stage if it comes before the review. */
+/** Finds the next unfinished stage, without the review. */
+function _findStage(context: DeliveryContext): Stage {
+  return findNextStage({
+    ...context.getBuild().record,
+    rounds: [_SKIPPED_REVIEW],
+  });
+}
+
+/** Returns the next stage if it runs in the build child. */
 function _findTaskStage(context: DeliveryContext): TaskStage | undefined {
-  const stage = findNextStage(context.getBuild().record);
+  const stage = _findStage(context);
   switch (stage.kind) {
     case "start":
+    case "rerun":
     case "post-task-run":
+    case "final-run":
       return { kind: stage.kind };
     case "task":
     case "measure-task":
@@ -60,7 +84,7 @@ function _findTaskStage(context: DeliveryContext): TaskStage | undefined {
   }
 }
 
-/** Runs one stage after another until the review is next. */
+/** Runs one stage after another until none is left. */
 async function _runTaskStages(session: BuildSession): Promise<void> {
   const { context } = session;
   const stage = _findTaskStage(context);
@@ -74,7 +98,7 @@ async function _runTaskStages(session: BuildSession): Promise<void> {
   await _runTaskStages(session);
 }
 
-/** Runs the stages before the review in one child, which is always closed. */
+/** Runs the stages that are left in one child, which is always closed. */
 async function _runInOneConversation(context: DeliveryContext): Promise<void> {
   if (_findTaskStage(context) === undefined) {
     return;
@@ -102,7 +126,6 @@ export async function runBuildStages(
       return {
         ...record,
         state: "ready",
-        finalRows: record.postTaskRows,
         stop: undefined,
       };
     });
@@ -111,7 +134,7 @@ export async function runBuildStages(
     return saveStop({
       context,
       error,
-      stage: buildStageLabel(findNextStage(context.getBuild().record)),
+      stage: buildStageLabel(_findStage(context)),
     });
   }
 }

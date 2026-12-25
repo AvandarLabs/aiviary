@@ -12,6 +12,7 @@ import {
   createDeliveryResult,
   formatResultAsJson,
 } from "../report/reportHelpers.ts";
+import { resumeBuild } from "./resumeBuild.ts";
 import type { FinishedBuild, RunDeliveryOptions } from "./runDelivery.types.ts";
 import { closeBuild, readBuildToShow } from "./savedBuildHelpers.ts";
 import { startBuild } from "./startBuild.ts";
@@ -21,11 +22,18 @@ type WorkRequest = Exclude<DeliveryRequest, { kind: "help" | "version" }>;
 const _COMMAND = "magpie --magpie-build";
 
 /** Reports an error that happened outside a saved build's own stages. */
-function _printError(error: unknown): void {
+function _printError(
+  error: unknown,
+  request: Readonly<DeliveryRequest> | undefined,
+): void {
+  const defaultFix =
+    request !== undefined && "buildId" in request
+      ? `See the build with \`${buildResumeCommand(request.buildId)} --status\`.`
+      : "Run `magpie --magpie-build --help` to see how builds work.";
   const fix =
     error instanceof Error && "fix" in error && typeof error.fix === "string"
       ? error.fix
-      : "Run `magpie --magpie-build --help` to see how builds work.";
+      : defaultFix;
   const message = error instanceof Error ? error.message : String(error);
   Output.error({
     command: _COMMAND,
@@ -34,18 +42,23 @@ function _printError(error: unknown): void {
   });
 }
 
-/** Refuses the requests that this version cannot carry out yet. */
-function _createUnsupportedError(
-  request: Readonly<Extract<WorkRequest, { kind: "resume" | "open-pr" }>>,
-): Error {
-  const { kind, buildId } = request;
-  const problem =
-    kind === "resume"
-      ? `Build ${buildId} cannot be resumed by this version of Magpie.`
-      : `Build ${buildId} cannot be published by this version of Magpie.`;
+/** Refuses to publish, which this version cannot do yet. */
+function _createUnsupportedError(buildId: string): Error {
+  const problem = `Build ${buildId} cannot be published by this version of Magpie.`;
   return Object.assign(new Error(problem), {
     fix: `Show it with \`${buildResumeCommand(buildId)} --status\`, or end it with --close.`,
   });
+}
+
+/** Checks whether a person can answer questions of this command. */
+function _isInteractive(
+  request: Readonly<Extract<WorkRequest, { kind: "new" | "resume" }>>,
+): boolean {
+  return (
+    !request.isNonInteractive &&
+    process.stdin.isTTY === true &&
+    process.stderr.isTTY === true
+  );
 }
 
 /** Carries out one valid request. */
@@ -56,8 +69,8 @@ async function _runRequest(
   }>,
 ): Promise<FinishedBuild> {
   const { request, runOptions } = options;
-  if (request.kind === "resume" || request.kind === "open-pr") {
-    throw _createUnsupportedError(request);
+  if (request.kind === "open-pr") {
+    throw _createUnsupportedError(request.buildId);
   }
   const { cwd, home, env } = runOptions;
   const scope = await createPlanningScope({ cwd, home, env, create: false });
@@ -71,10 +84,14 @@ async function _runRequest(
         request,
         runOptions,
         scope,
-        isInteractive:
-          !request.isNonInteractive &&
-          process.stdin.isTTY === true &&
-          process.stderr.isTTY === true,
+        isInteractive: _isInteractive(request),
+      });
+    case "resume":
+      return resumeBuild({
+        request,
+        runOptions,
+        scope,
+        isInteractive: _isInteractive(request),
       });
   }
 }
@@ -121,8 +138,9 @@ export async function runDelivery(
   // Without a listener, the next line on stderr would end the process first.
   // It stays, because a failed write is reported only after this returns.
   process.stderr.on("error", _ignoreLostOutput);
+  let request: DeliveryRequest | undefined;
   try {
-    const request = parseDeliveryArgs(options.argv);
+    request = parseDeliveryArgs(options.argv);
     if (request.kind === "help") {
       process.stdout.write(buildDeliveryHelp());
       return 0;
@@ -135,7 +153,7 @@ export async function runDelivery(
       await _runRequest({ request, runOptions: options }),
     );
   } catch (error: unknown) {
-    _printError(error);
+    _printError(error, request);
     return 1;
   }
 }

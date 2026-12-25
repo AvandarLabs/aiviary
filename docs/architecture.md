@@ -338,11 +338,13 @@ is refused and never becomes a coding session. The workflow lives in
 | Command                                        | What it does                                            |
 | ---------------------------------------------- | ------------------------------------------------------- |
 | `magpie --magpie-build <plan-id>`              | Builds an approved plan task by task                    |
+| `magpie --magpie-build --resume <id>`          | Goes on with a stopped build at its first open step     |
 | `magpie --magpie-build --resume <id> --status` | Shows a saved build without a model server              |
 | `magpie --magpie-build --resume <id> --close`  | Ends a build without a model server and keeps its files |
 
-`--accept-changes`, `--open-pr <digest>`, `--base`, `--remote`, and a plain
-`--resume` are part of the grammar. Resuming and publishing are still refused.
+If files changed since the build stopped, a resume lists them and asks. Without a
+terminal it needs `--accept-changes`. `--base` and `--remote` are saved for the pull
+request. `--open-pr <digest>` is part of the grammar, but publishing is still refused.
 
 - **The parent decides, the child works:** The parent owns the terminal, the
   records, and every decision. One guarded child holds one conversation for all

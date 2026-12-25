@@ -161,6 +161,33 @@ export function createWriteTurns(
   ];
 }
 
+/** Creates the turns of a model that writes the failing date test for T1. */
+export function createTestTurns(
+  source: string = DATE_TEST_SOURCE,
+): ScriptedChatStep[] {
+  return createWriteTurns({ path: "test/date.test.mjs", content: source });
+}
+
+/** Runs a new build whose T2 never makes its check pass, and returns its ID. */
+export async function stopBuildAtFix(
+  options: Readonly<{ project: DeliveryProject; testSource?: string }>,
+): Promise<string> {
+  const { project, testSource } = options;
+  const claim = createTextReplyStep("Everything passes now.");
+  const run = await project.runBuild({
+    args: [project.plan.runId, "--non-interactive"],
+    chatSteps: [
+      ...createTestTurns(testSource),
+      ...createWriteTurns({ path: "src/date.ts", content: "still wrong\n" }),
+      claim,
+      claim,
+    ],
+  });
+  const stderr = readDeliveryFailure(run);
+  expect(stderr).toMatch(/stopped at T2/);
+  return findResumeId(stderr);
+}
+
 /** Reads the one JSON object that a successful command prints. */
 export function readDeliveryResult(
   result: Readonly<RunCliResult>,

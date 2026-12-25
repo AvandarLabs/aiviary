@@ -3,7 +3,7 @@ import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { createDecimalIdentityFromFileIdentity } from "../../planning/sharedHelpers/fileIdentityHelpers.ts";
 import type { DeliveryRequest } from "../args/args.types.ts";
 import { readGitPins } from "../gitState/gitStateHelpers.ts";
-import { buildFirstTaskMessage } from "../messages/taskMessageHelpers.ts";
+import { assertPlanFitsFirstMessage } from "../messages/taskMessageHelpers.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
 import { DELIVERY_RECORD_VERSION } from "../records/deliverySchemas.ts";
 import { formatPaths } from "../report/reportFormatHelpers.ts";
@@ -152,7 +152,7 @@ export async function startBuild(
   const { request, scope } = options;
   const plan = await openApprovedPlan({ scope, planId: request.planId });
   // Refuses a plan that the model could never be given, before any work.
-  buildFirstTaskMessage({ draft: plan.draft, taskIndex: 0 });
+  assertPlanFitsFirstMessage(plan.draft);
   const buildId = allocateBuildId();
   return withWorkspaceBuildLock({
     scope,

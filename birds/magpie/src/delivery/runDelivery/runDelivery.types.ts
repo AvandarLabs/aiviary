@@ -3,6 +3,17 @@ import type { Draft } from "../../planning/records/records.types.ts";
 import type { RunPlanningOptions } from "../../planning/runPlanning/runPlanning.types.ts";
 import type { BuildRecord, StopRecord } from "../records/delivery.types.ts";
 
+/** Asks a person to pick one answer. It is `undefined` if they cancel. */
+export type DeliveryTerminal = {
+  select: (
+    options: Readonly<{
+      question: string;
+      options: readonly string[];
+      signal: AbortSignal;
+    }>,
+  ) => Promise<number | undefined>;
+};
+
 /** Options of `runDelivery`, the same as for planning. */
 export type RunDeliveryOptions = RunPlanningOptions;
 

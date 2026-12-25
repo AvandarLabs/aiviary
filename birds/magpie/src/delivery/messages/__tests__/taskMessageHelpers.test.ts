@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DELIVERY_TASKS } from "../../__tests__/buildRecordTestHelpers.ts";
 import {
   MAX_FIRST_MESSAGE_BYTES,
+  assertPlanFitsFirstMessage,
   buildFirstTaskMessage,
   buildNextTaskMessage,
   type TaskMessageDraft,
@@ -95,6 +96,69 @@ describe("buildFirstTaskMessage", () => {
       omittedFindings: 1,
       findings: [{ observation: "first" }, { observation: "second" }],
     });
+  });
+
+  it("says what is finished and which changes to keep on a resume", () => {
+    const acceptedChanges = [
+      { path: "src/date.ts", change: "changed" as const },
+    ];
+    const message = buildFirstTaskMessage({
+      draft: _createDraft(),
+      taskIndex: 1,
+      earlierWork: { finishedTasks: ["T1"], acceptedChanges },
+    });
+
+    expect(message).toMatch(/do not repeat them/i);
+    expect(message).toMatch(/acceptedChanges.*Keep them/);
+    expect(_readData(message)).toMatchObject({
+      finishedTasks: ["T1"],
+      acceptedChanges,
+      omittedAcceptedChanges: 0,
+      currentTask: "T2",
+    });
+  });
+
+  it("drops accepted changes only after every finding", () => {
+    const acceptedChanges = Array.from({ length: 5_000 }, (_value, index) => {
+      return { path: `src/file-${index}.ts`, change: "added" as const };
+    });
+    const message = buildFirstTaskMessage({
+      draft: _createDraft(),
+      taskIndex: 1,
+      earlierWork: { finishedTasks: ["T1"], acceptedChanges },
+    });
+
+    const size = Buffer.byteLength(message);
+    expect(size).toBeLessThanOrEqual(MAX_FIRST_MESSAGE_BYTES);
+    expect(size).toBeGreaterThan(MAX_FIRST_MESSAGE_BYTES - 100);
+    const data = _readData(message);
+    const kept = data["acceptedChanges"] as unknown[];
+    expect(kept).toEqual(acceptedChanges.slice(0, kept.length));
+    expect(data).toMatchObject({
+      findings: [],
+      omittedFindings: 3,
+      omittedAcceptedChanges: 5_000 - kept.length,
+    });
+  });
+
+  it("refuses at the start a plan that would not fit on a resume", () => {
+    const createDraftWithoutFindings = (goal: string): TaskMessageDraft => {
+      return { ..._createDraft(goal), findings: [] };
+    };
+    const emptySize = Buffer.byteLength(
+      buildFirstTaskMessage({
+        draft: createDraftWithoutFindings(""),
+        taskIndex: 0,
+      }),
+    );
+    const goal = "a".repeat(MAX_FIRST_MESSAGE_BYTES - emptySize);
+    const draft = createDraftWithoutFindings(goal);
+
+    buildFirstTaskMessage({ draft, taskIndex: 0 });
+    expect(() => {
+      assertPlanFitsFirstMessage(draft);
+    }).toThrow(/too long for one message/);
+    assertPlanFitsFirstMessage(createDraftWithoutFindings("Fix the date."));
   });
 
   it("refuses a plan that does not fit even without findings", () => {

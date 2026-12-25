@@ -3406,6 +3406,11 @@ closed build is `done`, whatever else its record holds. A post-task or final run
 counts as finished only when its required checks passed, so resuming a stopped
 build repeats a failed run instead of skipping it.
 
+After a person accepted changed files, `rerun` comes before any stage that needs the
+model. It is due until a full run that started after the last acceptance was measured.
+A starting, post-task, or final run is such a run itself, so nothing runs twice. The
+record alone shows this, so a crash between the acceptance and the rerun loses nothing.
+
 ### What a build record must contain
 
 The rules above depend on how the controller fills in the record:
@@ -3459,6 +3464,7 @@ meanwhile. They start no child and run no check.
 | `store/workspaceLockHelpers.ts`   | The one build that may work in a folder                   |
 | `store/planPinHelpers.ts`         | The approved plan at the start, and its pins on a resume  |
 | `gitState/gitStateHelpers.ts`     | Branch, commit, index, and uncommitted files              |
+| `gitState/gitMoveHelpers.ts`      | What moved in Git since the start, and how to undo it     |
 | `gitState/gitCommandHelpers.ts`   | Runs the Git commands and refuses an incomplete list      |
 | `gitState/hiddenChangeHelpers.ts` | Changed files that `git status` is told to hide           |
 | `treeState/treeStateHelpers.ts`   | Mode, size, and hash of the working files, and their diff |
@@ -3948,22 +3954,26 @@ the step:
 `birds/magpie/src/delivery/runDelivery/` parses the request, runs it, and prints how it
 ended.
 
-| File                                                | Holds                                                        |
-| --------------------------------------------------- | ------------------------------------------------------------ |
-| `args/argsHelpers.ts`                               | The grammar and the help text                                |
-| `runDelivery/startBuild.ts`                         | A new build, from the approved plan to the first record      |
-| `runDelivery/runBuildStages.ts`                     | Runs stages in one child until the build is ready or stops   |
-| `runDelivery/runTaskStage.ts`                       | The starting run, a task, its measurement, the post-task run |
-| `runDelivery/buildStopHelpers.ts`                   | Saves the last files and why the build stopped               |
-| `runDelivery/savedBuildHelpers.ts`                  | `--status` and `--close`                                     |
-| `runDelivery/createAskConsent.ts`                   | The question about a risky command                           |
-| `messages/taskMessageHelpers.ts`                    | What the model is told                                       |
-| `report/reportHelpers.ts`, `reportFormatHelpers.ts` | One report for the terminal, JSON, and `--status`            |
+| File                                                | Holds                                                       |
+| --------------------------------------------------- | ----------------------------------------------------------- |
+| `args/argsHelpers.ts`                               | The grammar and the help text                               |
+| `runDelivery/startBuild.ts`                         | A new build, from the approved plan to the first record     |
+| `runDelivery/resumeBuild.ts`                        | A saved build, from its checks to the next unfinished stage |
+| `runDelivery/acceptChanges.ts`                      | Lists changed files and has a person accept them            |
+| `runDelivery/createDeliveryTerminal.ts`             | The menu on a real terminal                                 |
+| `runDelivery/runBuildStages.ts`                     | Runs stages in one child until the build is ready or stops  |
+| `runDelivery/runTaskStage.ts`                       | One stage: a full run, a task, or its measurement           |
+| `runDelivery/buildStopHelpers.ts`                   | Saves the last files and why the build stopped              |
+| `runDelivery/savedBuildHelpers.ts`                  | `--status` and `--close`                                    |
+| `runDelivery/createAskConsent.ts`                   | The question about a risky command                          |
+| `messages/taskMessageHelpers.ts`                    | What the model is told                                      |
+| `messages/earlierWorkHelpers.ts`                    | What a resumed build tells it about earlier work            |
+| `report/reportHelpers.ts`, `reportFormatHelpers.ts` | One report for the terminal, JSON, and `--status`           |
 
 ### From an approved plan to a running build
 
 1. Open the folder and the approved plan. Files that changed since the approval refuse it.
-2. Refuse a plan that is too long for one message.
+2. Refuse a plan that is too long for one message, now or on a later resume.
 3. Take the workspace lock.
 4. Save the first record with the Git state and the current files.
 5. Warn about uncommitted files, a folder without Git, and a plan without checks.
@@ -3981,6 +3991,9 @@ All tasks share one child and one conversation.
   assumptions, criteria, exclusions, findings, every task, and the current one. It holds
   at most 96 KiB. Findings are dropped from the end to fit, and `omittedFindings` counts
   them. Later messages carry one task with its files and criteria.
+- **First message of a resumed build:** It adds `finishedTasks` and `acceptedChanges`, and
+  tells the model to repeat no finished task and to keep the accepted changes. Accepted
+  paths are dropped only after every finding, and `omittedAcceptedChanges` counts them.
 - **A task is done** when its due checks pass after at most two repairs. A task without due
   checks is done too, but not verified. Its other linked checks are then measured. A
   measured check may fail or be refused, but it must not change files.
@@ -3991,6 +4004,38 @@ All tasks share one child and one conversation.
 
 The build is then `ready`. The review will come between that run and `ready`. Until it
 exists, the results of the post-task run are also saved as the final results.
+
+### Resuming a build
+
+`magpie --magpie-build --resume <id>` goes on at the first unfinished stage, in a new child
+with a new conversation. These checks come first, and a refusal changes nothing:
+
+1. Take the workspace lock. The lock of a process that is gone is taken over.
+2. Refuse a `published` or `closed` build, and a plan that is no longer the approved one.
+3. Refuse a branch, commit, or index that moved since the build started. The error names
+   what moved and the command that puts it back. A build that started in a folder without
+   Git has nothing to compare.
+4. Compare the files with the last saved ones. Without a difference nothing is asked.
+
+If files differ, every added, changed, and deleted path is listed. A terminal offers "Stop
+here" first, so Enter, Escape, and Ctrl-C accept nothing. Without a terminal, or with
+`--non-interactive`, only `--accept-changes` goes on.
+
+- **Who changed them:** An accepted change is saved in `handEdits` as `hand` if the build
+  stopped normally, because it saved the files after its child ended. It is `unknown` after
+  a crash, or if files changed between two steps. The build's own work can be among those.
+- **One save accepts them:** It adds the hand edit, saves the new files, and removes the
+  final results and the hand-off digest. A crash cannot leave a `ready` build with results
+  that no longer hold.
+- **Then every declared check runs again,** before any model request. A check may fail
+  there, because the unfinished stage can still repair it. A check that changes files stops
+  the build.
+- **A `ready` build** without changed files only repeats its report and saves a new `--base`
+  or `--remote`. With accepted changes it repeats only the final run. If that fails, the
+  build is `stopped`, and a resume tries the final run again.
+- **A crash during a step** loses that step's record. Its partial work is listed as coming
+  from an unknown source, and its stage starts again. The guard folder of that step stays
+  on disk, but `--status` cannot list it.
 
 ### How a build stops
 

@@ -1,6 +1,7 @@
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import type { PlanTask } from "../../planning/records/records.types.ts";
 import type { BuildConversation } from "../conversation/buildConversation.types.ts";
+import { findEarlierWork } from "../messages/earlierWorkHelpers.ts";
 import {
   buildFirstTaskMessage,
   buildNextTaskMessage,
@@ -26,12 +27,20 @@ export type BuildSession = {
   hasPlan: boolean;
 };
 
-/** A stage that runs before the review. */
+/** A run of every declared check that must prove the result. */
+type FullRunKind = "post-task-run" | "final-run";
+
+/** A stage that runs in the build child. */
 export type TaskStage =
-  | { kind: "start" | "post-task-run" }
+  | { kind: "start" | "rerun" | FullRunKind }
   | { kind: "task" | "measure-task"; taskIndex: number };
 
 type TaskPosition = { session: BuildSession; taskIndex: number };
+
+const _FULL_RUN_NOTICES: Readonly<Record<FullRunKind, string>> = {
+  "post-task-run": "Running every declared check after the last task...",
+  "final-run": "Running every check on the final files...",
+};
 
 /** Prints one line per check result. */
 function _reportRows(
@@ -86,6 +95,33 @@ async function _runStart(session: BuildSession): Promise<void> {
       ...record,
       startRows: result.step.rows,
       startTree: record.savedTree,
+    };
+  });
+}
+
+/**
+ * Repeats every declared check on files that a person accepted.
+ *
+ * A check may fail here, because the unfinished work can still repair it.
+ */
+async function _runRerun(session: BuildSession): Promise<void> {
+  const { context } = session;
+  const { checks } = context.getBuild().record;
+  context.report("Running every declared check on the accepted changes...");
+  const { step } = await _measure({
+    session,
+    label: buildStageLabel({ kind: "rerun" }),
+    checks,
+  });
+  await context.save((record) => {
+    return {
+      ...record,
+      // A clock that was set back must not make this run due forever.
+      handEdits: record.handEdits.map((edit) => {
+        return edit.acceptedAt > step.startedAt
+          ? { ...edit, acceptedAt: step.startedAt }
+          : edit;
+      }),
     };
   });
 }
@@ -148,23 +184,33 @@ function _reportTask(context: DeliveryContext, task: Readonly<TaskRecord>) {
   }
 }
 
+/** Builds the message of a task: the whole plan, unless the child has it. */
+function _buildTaskMessage(options: Readonly<TaskPosition>): string {
+  const { session, taskIndex } = options;
+  const { plan, getBuild } = session.context;
+  const { draft } = plan;
+  return session.hasPlan
+    ? buildNextTaskMessage({ draft, taskIndex })
+    : buildFirstTaskMessage({
+        draft,
+        taskIndex,
+        earlierWork: findEarlierWork({ record: getBuild().record, taskIndex }),
+      });
+}
+
 /** Runs the model on one task, which must pass the checks that are due. */
 async function _runTask(options: Readonly<TaskPosition>): Promise<void> {
   const { session, taskIndex } = options;
   const { context, conversation } = session;
-  const { draft } = context.plan;
   const { task, gating, measured } = _planTask(options);
   context.report(`${task.id}: ${escapeForDisplay(task.action)}`);
-  const buildMessage = session.hasPlan
-    ? buildNextTaskMessage
-    : buildFirstTaskMessage;
   const result = await runStep({
     context,
     conversation,
     label: buildStageLabel({ kind: "task", taskIndex }),
     kind: "model",
     checks: gating,
-    message: buildMessage({ draft, taskIndex }),
+    message: _buildTaskMessage(options),
   });
   session.hasPlan = true;
   const { outcome, rows } = result.step;
@@ -239,16 +285,25 @@ async function _assertRequiredChecksPassed(
   }
 }
 
-/** Runs every declared check on the result of all tasks. */
-async function _runPostTaskRun(session: BuildSession): Promise<void> {
+/**
+ * Runs every declared check on the result of all tasks, or once more at the
+ * end, and stops the build if one fails that must pass.
+ */
+async function _runFullRun(
+  options: Readonly<{ session: BuildSession; kind: FullRunKind }>,
+): Promise<void> {
+  const { session, kind } = options;
   const { context, conversation } = session;
   const { record } = context.getBuild();
-  // The review and its fixes come later, so they add no checks here.
-  const { checks, mustPassIds } = planFinalChecks({ ...record, rounds: [] });
-  context.report("Running every declared check after the last task...");
+  const rowsField = kind === "final-run" ? "finalRows" : "postTaskRows";
+  // Fixes come after the post-task run, so they add no checks to it.
+  const { checks, mustPassIds } = planFinalChecks(
+    kind === "final-run" ? record : { ...record, rounds: [] },
+  );
+  context.report(_FULL_RUN_NOTICES[kind]);
   const result = await _measure({
     session,
-    label: buildStageLabel({ kind: "post-task-run" }),
+    label: buildStageLabel({ kind }),
     checks,
   });
   if (_hasLostOutput(result)) {
@@ -260,12 +315,16 @@ async function _runPostTaskRun(session: BuildSession): Promise<void> {
     });
   }
   await context.save((current) => {
-    return { ...current, postTaskRows: result.step.rows };
+    return { ...current, [rowsField]: result.step.rows };
   });
   await _assertRequiredChecksPassed({ session, result, mustPassIds });
+  // Without a review nothing changes the files after the post-task run.
+  await context.save((current) => {
+    return { ...current, finalRows: result.step.rows };
+  });
 }
 
-/** Runs one stage before the review, or throws if the build must stop. */
+/** Runs one stage in the build child, or throws if the build must stop. */
 export async function runTaskStage(
   options: Readonly<{ session: BuildSession; stage: Readonly<TaskStage> }>,
 ): Promise<void> {
@@ -273,11 +332,14 @@ export async function runTaskStage(
   switch (stage.kind) {
     case "start":
       return _runStart(session);
+    case "rerun":
+      return _runRerun(session);
     case "task":
       return _runTask({ session, taskIndex: stage.taskIndex });
     case "measure-task":
       return _measureTask({ session, taskIndex: stage.taskIndex });
     case "post-task-run":
-      return _runPostTaskRun(session);
+    case "final-run":
+      return _runFullRun({ session, kind: stage.kind });
   }
 }

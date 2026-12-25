@@ -1,5 +1,6 @@
 import type { PlanTask } from "../../planning/records/records.types.ts";
 import type { FrozenDraftRecord } from "../../planning/store/store.types.ts";
+import type { EarlierWork } from "./earlierWorkHelpers.ts";
 
 /** Largest first message of a build child, in UTF-8 bytes. */
 export const MAX_FIRST_MESSAGE_BYTES = 96 * 1024;
@@ -16,7 +17,14 @@ type TaskMessageOptions = {
   taskIndex: number;
 };
 
-const _FIRST_MESSAGE_PREFIX = `You are building an approved plan, one task at a time. BUILD_DATA below holds the whole plan.
+type FirstTaskMessageOptions = TaskMessageOptions & {
+  /** What a resumed build did before this conversation. */
+  earlierWork?: Readonly<EarlierWork>;
+};
+
+type MessageCounts = { findingCount: number; changeCount: number };
+
+const _FIRST_MESSAGE_RULES = `You are building an approved plan, one task at a time. BUILD_DATA below holds the whole plan.
 
 - Do only the task that currentTask names. The other tasks follow in later messages.
 - If the wording of a task is unclear, the criteria win over it.
@@ -24,9 +32,12 @@ const _FIRST_MESSAGE_PREFIX = `You are building an approved plan, one task at a 
 - Do nothing that the exclusions rule out.
 - Magpie runs the declared checks after you finish, and shows you what failed. Never claim that a check passed.
 - Magpie handles Git. Never stage, commit, switch branches, push, or open a pull request.
-- When the task is done, stop and say in a few words what you changed.
+- When the task is done, stop and say in a few words what you changed.`;
 
-BUILD_DATA=`;
+const _EARLIER_WORK_RULES = `
+- An earlier session worked on this plan. The tasks in finishedTasks are done, so do not repeat them.
+- The files may already hold a part of currentTask. Read them before you change them.
+- A person accepted the changes in acceptedChanges. Keep them: never undo or overwrite them.`;
 
 const _NEXT_MESSAGE_PREFIX = `Here is the next task of the same plan. The rules from the first message still apply.
 
@@ -41,11 +52,11 @@ function _getTask(options: Readonly<TaskMessageOptions>): PlanTask {
   return task;
 }
 
-/** Builds the first message with only the first `findingCount` findings. */
-function _buildWithFindings(
-  options: Readonly<TaskMessageOptions & { findingCount: number }>,
+/** Builds the first message with only so many findings and changes. */
+function _buildWithCounts(
+  options: Readonly<FirstTaskMessageOptions & MessageCounts>,
 ): string {
-  const { draft, findingCount } = options;
+  const { draft, earlierWork, findingCount, changeCount } = options;
   const data = {
     goal: draft.spec.goal,
     chosenApproach: draft.selectedApproach,
@@ -57,18 +68,73 @@ function _buildWithFindings(
     tasks: draft.plan.tasks,
     currentTask: _getTask(options).id,
   };
-  return `${_FIRST_MESSAGE_PREFIX}${JSON.stringify(data)}`;
+  if (earlierWork === undefined) {
+    return `${_FIRST_MESSAGE_RULES}\n\nBUILD_DATA=${JSON.stringify(data)}`;
+  }
+  const { finishedTasks, acceptedChanges } = earlierWork;
+  const resumedData = {
+    ...data,
+    finishedTasks,
+    acceptedChanges: acceptedChanges.slice(0, changeCount),
+    omittedAcceptedChanges: acceptedChanges.length - changeCount,
+  };
+  return `${_FIRST_MESSAGE_RULES}${_EARLIER_WORK_RULES}\n\nBUILD_DATA=${JSON.stringify(resumedData)}`;
 }
 
-/** Drops findings from the end until the message fits. */
-function _buildWithinLimit(
-  options: Readonly<TaskMessageOptions & { findingCount: number }>,
-): string {
-  const message = _buildWithFindings(options);
-  if (Buffer.byteLength(message, "utf8") <= MAX_FIRST_MESSAGE_BYTES) {
-    return message;
+/** Checks a message against the limit in bytes. */
+function _doesFit(message: string): boolean {
+  return Buffer.byteLength(message, "utf8") <= MAX_FIRST_MESSAGE_BYTES;
+}
+
+/** Finds the largest count that fits, or `lowest` if none does. */
+function _findLargestCount(
+  options: Readonly<{
+    lowest: number;
+    highest: number;
+    fits: (count: number) => boolean;
+  }>,
+): number {
+  const { lowest, highest, fits } = options;
+  if (lowest === highest) {
+    return lowest;
   }
-  if (options.findingCount === 0) {
+  const middle = Math.ceil((lowest + highest) / 2);
+  return fits(middle)
+    ? _findLargestCount({ ...options, lowest: middle })
+    : _findLargestCount({ ...options, highest: middle - 1 });
+}
+
+/**
+ * Builds the first message of a build child: the rules and the whole plan.
+ *
+ * It holds at most 96 KiB. Findings are dropped from the end to fit, and then
+ * accepted changes. `omittedFindings` and `omittedAcceptedChanges` count them.
+ * A plan that is too long without both throws an error with a `fix`.
+ */
+export function buildFirstTaskMessage(
+  options: Readonly<FirstTaskMessageOptions>,
+): string {
+  const { draft, earlierWork } = options;
+  const numChanges = earlierWork?.acceptedChanges.length ?? 0;
+  const build = (counts: Readonly<MessageCounts>): string => {
+    return _buildWithCounts({ ...options, ...counts });
+  };
+  const findingCount = _findLargestCount({
+    lowest: 0,
+    highest: draft.findings.length,
+    fits: (count) => {
+      return _doesFit(build({ findingCount: count, changeCount: numChanges }));
+    },
+  });
+  const changeCount = _findLargestCount({
+    lowest: 0,
+    highest: numChanges,
+    fits: (count) => {
+      return _doesFit(build({ findingCount, changeCount: count }));
+    },
+  });
+  const message = build({ findingCount, changeCount });
+  if (!_doesFit(message)) {
     throw Object.assign(
       new Error("This plan is too long for one message to the model."),
       {
@@ -76,25 +142,27 @@ function _buildWithinLimit(
       },
     );
   }
-  return _buildWithinLimit({
-    ...options,
-    findingCount: options.findingCount - 1,
-  });
+  return message;
 }
 
 /**
- * Builds the first message of a build child: the rules and the whole plan.
+ * Refuses a plan that the model could not be given at every point of a build.
  *
- * It holds at most 96 KiB. Findings are dropped from the end to fit, and
- * `omittedFindings` counts them. A plan that is too long without any findings
- * throws an error with a `fix`.
+ * The longest first message is the one of a resume before the last task.
  */
-export function buildFirstTaskMessage(
-  options: Readonly<TaskMessageOptions>,
-): string {
-  return _buildWithinLimit({
-    ...options,
-    findingCount: options.draft.findings.length,
+export function assertPlanFitsFirstMessage(
+  draft: Readonly<TaskMessageDraft>,
+): void {
+  const { tasks } = draft.plan;
+  buildFirstTaskMessage({
+    draft,
+    taskIndex: tasks.length - 1,
+    earlierWork: {
+      finishedTasks: tasks.map((task) => {
+        return task.id;
+      }),
+      acceptedChanges: [],
+    },
   });
 }
 

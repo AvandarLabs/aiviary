@@ -136,6 +136,50 @@ describe("runTaskStage", () => {
     ).toContain("late.txt");
   });
 
+  it("accepts a red check when it repeats the checks after an edit", async () => {
+    const session = await _createSession();
+    const { context } = session;
+    // The clock was set back between the acceptance and the run.
+    await context.save((record) => {
+      return {
+        ...record,
+        handEdits: [
+          {
+            acceptedAt: "2030-01-01T00:00:00.000Z",
+            source: "hand",
+            changes: [],
+          },
+        ],
+      };
+    });
+    const startedAt = "2029-12-31T23:00:00.000Z";
+    const rows = createRows({ dates: 1, types: 0, lint: 0, slow: 1 });
+    _mockStep({ step: { rows, startedAt }, isComplete: true });
+    await runTaskStage({ session, stage: { kind: "rerun" } });
+
+    expect(vi.mocked(runStep).mock.calls[0]?.[0]).toMatchObject({
+      label: "rerun after accepted changes",
+      kind: "measurement",
+      checks: _getRecord(context).checks,
+    });
+    // Otherwise this run would be due again, forever.
+    expect(_getRecord(context).handEdits).toMatchObject([
+      { acceptedAt: startedAt },
+    ]);
+  });
+
+  it("saves the rows of a final run even if a check fails", async () => {
+    const session = await _createSession();
+    const rows = createRows({ dates: 1, types: 0, lint: 0, slow: 0 });
+    _mockStep({ step: { rows }, isComplete: true });
+    const stop = await _getStop({ session, stage: { kind: "final-run" } });
+
+    expect(stop).toMatchObject({ stage: "final run", failingIds: ["dates"] });
+    const record = _getRecord(session.context);
+    expect(record.finalRows).toEqual(rows);
+    expect(record.postTaskRows).toBeUndefined();
+  });
+
   it("does not count a last run whose output was lost", async () => {
     const session = await _createSession();
     _mockStep({ step: { rows: _ALL_PASS }, isComplete: false });

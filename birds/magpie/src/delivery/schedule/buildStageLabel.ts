@@ -14,6 +14,8 @@ export function buildStageLabel(stage: Readonly<Stage>): string {
   switch (stage.kind) {
     case "start":
       return STARTING_RUN_LABEL;
+    case "rerun":
+      return "rerun after accepted changes";
     case "task":
       return `T${stage.taskIndex + 1}`;
     case "measure-task":

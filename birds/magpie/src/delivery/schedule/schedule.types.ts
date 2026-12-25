@@ -42,6 +42,8 @@ export type RoundDecision =
 /** The next piece of work in a build. */
 export type Stage =
   | { kind: "start" | "post-task-run" | "final-run" | "handoff" | "done" }
+  /** Every declared check once more, on files that a person accepted. */
+  | { kind: "rerun" }
   | { kind: "undo"; findingId: string }
   | { kind: "task" | "measure-task"; taskIndex: number }
   | { kind: "review"; round: 1 | 2 }

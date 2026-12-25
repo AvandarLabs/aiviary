@@ -134,6 +134,13 @@ describe("formatReportForTerminal", () => {
     if (firstTask === undefined || secondTask === undefined) {
       throw new Error("The example has two tasks.");
     }
+    record.handEdits = (["hand", "unknown"] as const).map((source) => {
+      return {
+        acceptedAt: "2026-12-24T10:00:00.000Z",
+        source,
+        changes: [{ path: `src/${source}\u202e.ts`, change: "changed" }],
+      };
+    });
     firstTask.outsidePlan = ["notes\u202e.md"];
     secondTask.changedPaths = [];
     const text = formatReportForTerminal(
@@ -142,6 +149,8 @@ describe("formatReportForTerminal", () => {
 
     expect(text).toContain("Goal: Goal \\x1b[31m");
     expect(text).toContain("Outside the plan: notes\\u202e.md");
+    expect(text).toContain("Edited by hand: src/hand\\u202e.ts");
+    expect(text).toContain("From an unknown source: src/unknown\\u202e.ts");
     expect(text).toMatch(/T2: done, checks passed, no files changed/);
     expect(text).toMatch(/C1: not verified/);
     expect(text).toMatch(/dates: exit 1 at the start/);

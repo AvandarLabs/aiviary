@@ -85,9 +85,10 @@ describe("magpie --magpie-build", () => {
 
     expect(await readBuildStatus({ project, buildId })).toEqual(result);
 
-    const resumed = await project.runBuild({ args: ["--resume", buildId] });
-    expect(readDeliveryFailure(resumed)).toContain("cannot be resumed");
-    expect(resumed.requests).toEqual([]);
+    const openArgs = ["--resume", buildId, "--open-pr", "a".repeat(64)];
+    const opened = await project.runBuild({ args: openArgs });
+    expect(readDeliveryFailure(opened)).toContain("cannot be published");
+    expect(opened.requests).toEqual([]);
 
     const closeArgs = ["--resume", buildId, "--close"];
     const closed = await project.runBuild({

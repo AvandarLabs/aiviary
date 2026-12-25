@@ -7,6 +7,7 @@ import {
   createFinding,
   createRound,
   createRows,
+  createStep,
   createTreeState,
 } from "../../__tests__/buildRecordTestHelpers.ts";
 import type {
@@ -209,6 +210,70 @@ describe("findNextStage", () => {
     ];
     closedBuilds.forEach((build) => {
       expect(findNextStage(build)).toEqual({ kind: "done" });
+    });
+  });
+
+  describe("after a person accepted changed files", () => {
+    const acceptedAt = "2026-12-24T10:00:00.000Z";
+    const handEdits: BuildRecord["handEdits"] = [
+      { acceptedAt, source: "hand", changes: [] },
+    ];
+    const rerun = createStep({
+      stepNumber: 9,
+      label: "rerun after accepted changes",
+      startedAt: acceptedAt,
+    });
+
+    it.each<[string, BuildRecord, Stage]>([
+      [
+        "every check before a task",
+        _createBuildWithTasks("done", "pending"),
+        { kind: "rerun" },
+      ],
+      [
+        "every check before a review",
+        createBuildBeforeReview(),
+        { kind: "rerun" },
+      ],
+      ["only the starting run", createBuild(), { kind: "start" }],
+      [
+        "only the post-task run",
+        createBuildBeforeReview({ postTaskRows: undefined }),
+        { kind: "post-task-run" },
+      ],
+      ["only the final run", reviewedBuild, { kind: "final-run" }],
+      [
+        "nothing for a plan without checks",
+        {
+          ..._createBuildWithTasks("done", "pending"),
+          checks: [],
+          startRows: [],
+        },
+        { kind: "task", taskIndex: 1 },
+      ],
+    ])("runs %s", (_name, build, stage) => {
+      expect(findNextStage({ ...build, handEdits })).toEqual(stage);
+    });
+
+    it("goes on once a full run started after the last acceptance", () => {
+      const build = { ..._createBuildWithTasks("done", "pending"), handEdits };
+      const labels = ["rerun after accepted changes", "starting run"];
+      labels.forEach((label) => {
+        const steps = [{ ...rerun, label }];
+        expect(findNextStage({ ...build, steps })).toEqual({
+          kind: "task",
+          taskIndex: 1,
+        });
+      });
+      [
+        { ...rerun, outcome: "stopped" as const },
+        { ...rerun, startedAt: "2026-12-24T09:59:59.999Z" },
+        { ...rerun, label: "measure T1" },
+      ].forEach((step) => {
+        expect(findNextStage({ ...build, steps: [step] })).toEqual({
+          kind: "rerun",
+        });
+      });
     });
   });
 

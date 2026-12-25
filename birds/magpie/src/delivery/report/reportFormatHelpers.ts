@@ -2,6 +2,7 @@ import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import type {
   BuildRecord,
   CheckRow,
+  HandEdit,
   StopRecord,
   TaskRecord,
 } from "../records/delivery.types.ts";
@@ -80,6 +81,16 @@ function _formatCheck(check: Readonly<ReportedCheck>): string {
   return `  ${check.id}: ${results.length === 0 ? "no full run yet" : results.join(", ")}`;
 }
 
+/** Formats the changes that a person accepted on one resume. */
+function _formatHandEdit(edit: Readonly<HandEdit>): string {
+  const paths = edit.changes.map((change) => {
+    return change.path;
+  });
+  const source =
+    edit.source === "hand" ? "Edited by hand" : "From an unknown source";
+  return `  ${source}: ${formatPaths(paths)}`;
+}
+
 /** Names the checks that stopped a build, if any did. */
 function _formatFailingIds(stop: Readonly<StopRecord>): string[] {
   return stop.failingIds.length === 0
@@ -102,13 +113,15 @@ export function formatReportForTerminal(
   result: Readonly<DeliveryResult>,
 ): string {
   const { buildId, state, report, nextCommand } = result;
-  const { goal, tasks, criteria, checks, stop, directories } = report;
+  const { goal, tasks, criteria, checks, handEdits, stop, directories } =
+    report;
   const lines = [
     `Build ${buildId} is ${state}.`,
     `Goal: ${escapeForDisplay(goal)}`,
     ..._formatSection("Tasks:", tasks.flatMap(_formatTask)),
     ..._formatSection("Criteria:", criteria.flatMap(_formatCriterion)),
     ..._formatSection("Checks:", checks.map(_formatCheck)),
+    ..._formatSection("Accepted changes:", handEdits.map(_formatHandEdit)),
     ...(stop === undefined
       ? []
       : [
@@ -160,7 +173,9 @@ export function formatStopForTerminal(
     ..._formatFailingIds(stop),
     ...(changedPaths.length === 0
       ? []
-      : [`  Files changed by this build: ${formatPaths(changedPaths)}`]),
+      : [
+          `  Files changed since the build started: ${formatPaths(changedPaths)}`,
+        ]),
     snapshotDirectory === undefined
       ? "  Snapshot: none is known for this stop."
       : `  Snapshot: ${escapeForDisplay(snapshotDirectory)}`,
