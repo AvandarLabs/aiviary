@@ -31,6 +31,7 @@ export { finishAndValidateEnd } from "./settlementVerificationHelpers.ts";
 export {
   isCheckReportSuppressed,
   isOneShotTerminalLengthStop,
+  isRunAbortedAtSettle,
 } from "./unverifiedDetailsHelpers.ts";
 
 /** Extracts a live verified or exhausted-red settlement target if eligible. */

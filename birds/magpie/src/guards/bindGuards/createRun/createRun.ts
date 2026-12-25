@@ -43,6 +43,7 @@ function _createRunEvidenceState(): RunEvidenceState {
     ledger: undefined,
     ledgerClosePromise: undefined,
     ledgerEndAttempted: false,
+    persistedEndVerdict: undefined,
     selection: undefined,
     launchCwd: undefined,
     startupFailure: undefined,

@@ -9,7 +9,10 @@ import {
 } from "../../checkpoint/storageHelpers/storageHelpers.ts";
 import { areIdentitiesEqual } from "../../safety/pathsWalkHelpers/pathLexicalHelpers.ts";
 import type { FileIdentity, Workspace } from "../../safety/safety.types.ts";
-import { parseChecks } from "../declarations/declarationsHelpers.ts";
+import {
+  MAX_LEDGER_CHECKS,
+  createSelectionFromChecks,
+} from "../declarations/declarationsHelpers.ts";
 import {
   MAX_LEDGER_BYTES,
   extractRetainedSpills,
@@ -22,7 +25,7 @@ import {
   LEDGER_FILENAME,
   LEDGER_RECORD_VERSION,
   MANIFEST_RELATIVE_PATH,
-  RUN_RECORD_SCHEMA,
+  createRunRecordSchema,
   decodeLedgerLines,
   type DeclaredSelection,
   type ResultRecord,
@@ -81,7 +84,10 @@ export function makeExpectedRunRecordFromRun(
   if (selection.kind !== "declared") {
     throw new Error("Evidence ledger requires a declared check selection.");
   }
-  const reparsed = parseChecks(JSON.stringify(selection.checks));
+  const reparsed = createSelectionFromChecks({
+    checks: selection.checks,
+    maxChecks: MAX_LEDGER_CHECKS,
+  });
   if (
     reparsed.kind !== "declared" ||
     reparsed.declarationDigest !== selection.declarationDigest
@@ -92,7 +98,7 @@ export function makeExpectedRunRecordFromRun(
   if (basename(checkpoint.directory) !== expectedDirectoryName) {
     throw new Error("Checkpoint directory basename does not match runId.");
   }
-  return RUN_RECORD_SCHEMA.parse({
+  return createRunRecordSchema(MAX_LEDGER_CHECKS).parse({
     version: LEDGER_RECORD_VERSION,
     type: "run",
     runId: checkpoint.tree.runId,
@@ -279,7 +285,7 @@ export async function readAndValidateEvidenceWithArtifacts(
     guardsDirectoryIdentity,
     manifestByteLength,
   } = await _loadVerifiedLedgerBytes({ expected, tracker, io });
-  const records = decodeLedgerLines(rawBytes);
+  const records = decodeLedgerLines(rawBytes, MAX_LEDGER_CHECKS);
   const validated = validateLedgerRecordSequence({ records, expectedRun });
   const spillsDirectoryIdentity = await verifySpillsAndDirectoryChain({
     expected,

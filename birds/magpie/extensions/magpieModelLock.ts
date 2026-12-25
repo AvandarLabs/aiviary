@@ -2,9 +2,16 @@ import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Output, assertBirdSession } from "@avandar/aiviary-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { BuildArgvParseResult } from "../src/delivery/buildChild/buildChild.types.ts";
+import {
+  MAGPIE_BUILD_RPC_FLAG,
+  parseBuildLaunchFromArgv,
+} from "../src/delivery/buildChild/buildChildArgvHelpers.ts";
+import { readStepFile } from "../src/delivery/buildChild/stepFileHelpers.ts";
 import { bindGuards } from "../src/guards/bindGuards/bindGuards.ts";
 import type { ReadChecksResult } from "../src/guards/bindGuards/bindGuards.types.ts";
 import { parseChecks } from "../src/guards/evidence/declarations/declarationsHelpers.ts";
+import type { PlanningArgvParseResult } from "../src/planning/readPolicy/readPolicy.types.ts";
 import {
   MAGPIE_PLAN_RPC_FLAG,
   parsePlanningLaunchFromArgv,
@@ -16,6 +23,7 @@ import {
 } from "../src/runtime/bindSession/bindSession.ts";
 import { MAGPIE_RUNTIME_STATUS_KEY } from "../src/runtime/session/buildStatus.ts";
 import { MAGPIE_PLAN_PIN_SYMBOL } from "../src/runtime/bindSession/bindSession.constants.ts";
+import type { RpcChildHooks } from "../src/rpcChild/rpcChild.types.ts";
 import type {
   ChildSession,
   SessionOwner,
@@ -31,10 +39,21 @@ type LaunchChecksPin = {
   resolvedPromise: Promise<ReadChecksResult> | undefined;
 };
 
-type PlanningProcessPin =
+type PinnedModeLabel = RpcChildHooks["label"];
+
+type ProcessModePin =
   | { kind: "ordinary" }
-  | { kind: "planning"; token: string }
-  | { kind: "failed"; reason: string };
+  | { kind: "pinned"; mode: PinnedModeLabel };
+
+type PinnedLaunch =
+  | Exclude<PlanningArgvParseResult, { kind: "invalid" }>
+  | Exclude<BuildArgvParseResult, { kind: "invalid" }>
+  | { kind: "invalid"; mode: PinnedModeLabel; reason: string };
+
+const _PINNED_MODE_FIXES: Readonly<Record<PinnedModeLabel, string>> = {
+  planning: "Start a new planning invocation with `magpie --magpie-plan`.",
+  build: "Resume the build with `magpie --magpie-build --resume <build-id>`.",
+};
 
 /** Reads `PI_PACKAGE_DIR` at the child extension entry boundary. */
 function _readPackageDir(): string | undefined {
@@ -112,14 +131,14 @@ function _readPinnedChecks(
   return options.pin.resolvedPromise;
 }
 
-/** Returns the process-wide planning pin store keyed by owner. */
-function _getPlanningPinStore(): WeakMap<SessionOwner, PlanningProcessPin> {
+/** Returns the process-wide mode pin store keyed by owner. */
+function _getModePinStore(): WeakMap<SessionOwner, ProcessModePin> {
   const existing: unknown = Reflect.get(globalThis, MAGPIE_PLAN_PIN_SYMBOL);
   if (existing instanceof WeakMap) {
     // Runtime instanceof cannot prove WeakMap type params for this symbol.
     return existing;
   }
-  const created = new WeakMap<SessionOwner, PlanningProcessPin>();
+  const created = new WeakMap<SessionOwner, ProcessModePin>();
   Reflect.set(globalThis, MAGPIE_PLAN_PIN_SYMBOL, created);
   return created;
 }
@@ -144,22 +163,40 @@ function _verifyPinnedPlanningFlags(
   return { ok: true };
 }
 
-type FailPlanningLaunchOptions = {
+/**
+ * Confirms that pi parsed the pinned build token and no flag of another mode.
+ */
+function _verifyPinnedBuildFlags(
+  options: Readonly<{ pi: ExtensionAPI; expectedToken: string }>,
+): { ok: true } | { ok: false; reason: string } {
+  const { pi, expectedToken } = options;
+  const mixedFlag = [_MAGPIE_CHECKS_FLAG, MAGPIE_PLAN_RPC_FLAG].find((flag) => {
+    return pi.getFlag(flag) !== undefined;
+  });
+  if (mixedFlag !== undefined) {
+    return {
+      ok: false,
+      reason: `Mixed build RPC and --${mixedFlag} mode is not permitted.`,
+    };
+  }
+  return pi.getFlag(MAGPIE_BUILD_RPC_FLAG) === expectedToken
+    ? { ok: true }
+    : {
+        ok: false,
+        reason: `Parsed --${MAGPIE_BUILD_RPC_FLAG} flag did not match the pinned build token.`,
+      };
+}
+
+type FailPinnedLaunchOptions = {
   pi: ExtensionAPI;
-  owner: SessionOwner;
   session: ChildSession;
+  mode: PinnedModeLabel;
   code: string;
   reason: string;
 };
 
-/** Latches a planning launch or replacement failure without coding fallback. */
-function _failPlanningLaunch(
-  options: Readonly<FailPlanningLaunchOptions>,
-): void {
-  _getPlanningPinStore().set(options.owner, {
-    kind: "failed",
-    reason: options.reason,
-  });
+/** Latches a pinned launch or replacement failure without coding fallback. */
+function _failPinnedLaunch(options: Readonly<FailPinnedLaunchOptions>): void {
   options.pi.on("session_start", async (_event, context) => {
     context.ui.setStatus(
       MAGPIE_RUNTIME_STATUS_KEY,
@@ -170,13 +207,12 @@ function _failPlanningLaunch(
     available: false,
     code: options.code,
     message: options.reason,
-    fix: "Start a new planning invocation with `magpie --magpie-plan`.",
+    fix: _PINNED_MODE_FIXES[options.mode],
   });
 }
 
 type BindPlanningGuardsOptions = {
   pi: ExtensionAPI;
-  owner: SessionOwner;
   session: ChildSession;
   runId: string;
   correlation: string;
@@ -187,8 +223,7 @@ type BindPlanningGuardsOptions = {
 function _bindPlanningGuards(
   options: Readonly<BindPlanningGuardsOptions>,
 ): void {
-  const { pi, owner, session, runId, correlation, token } = options;
-  _getPlanningPinStore().set(owner, { kind: "planning", token });
+  const { pi, session, runId, correlation, token } = options;
   bindGuards({
     pi,
     session,
@@ -208,7 +243,40 @@ function _bindPlanningGuards(
   });
 }
 
-/** Binds ordinary evidence guards for a non-planning child process. */
+/** Binds build mode once for a pinned build child. */
+function _bindBuildGuards(
+  options: Readonly<{
+    pi: ExtensionAPI;
+    session: ChildSession;
+    buildId: string;
+    nonce: string;
+    token: string;
+  }>,
+): void {
+  const { pi, session, buildId, nonce, token } = options;
+  bindGuards({
+    pi,
+    session,
+    packageDir: _readPackageDir(),
+    build: {
+      buildId,
+      nonce,
+      launchCwd: _readInitialProcessCwd(),
+      verifyLaunchFlags: () => {
+        return _verifyPinnedBuildFlags({ pi, expectedToken: token });
+      },
+      readStep: ({ scope }) => {
+        return readStepFile({ scope, buildId });
+      },
+    },
+    reportError: Output.error,
+    reportSuccess: Output.success,
+    reportWarning: Output.warning,
+    onOneShotFailure: _markOneShotExit,
+  });
+}
+
+/** Binds ordinary evidence guards for a child without a pinned mode. */
 function _bindOrdinaryGuards(
   options: Readonly<{
     pi: ExtensionAPI;
@@ -232,7 +300,65 @@ function _bindOrdinaryGuards(
   });
 }
 
-/** Pins planning or ordinary mode once per owner and binds guards. */
+/** Reads which mode the child's arguments ask for. */
+function _parsePinnedLaunch(argv: readonly string[]): PinnedLaunch {
+  const planning = parsePlanningLaunchFromArgv(argv);
+  if (planning.kind !== "ordinary") {
+    return planning.kind === "invalid"
+      ? { ...planning, mode: "planning" }
+      : planning;
+  }
+  const build = parseBuildLaunchFromArgv(argv);
+  return build.kind === "invalid" ? { ...build, mode: "build" } : build;
+}
+
+/** Returns the pinned mode that `launch` asks for, even if it is invalid. */
+function _getLaunchMode(
+  launch: Readonly<PinnedLaunch>,
+): PinnedModeLabel | undefined {
+  if (launch.kind === "ordinary") {
+    return undefined;
+  }
+  return launch.kind === "invalid" ? launch.mode : launch.kind;
+}
+
+/** Binds the guards of a child's first session in the mode it asked for. */
+function _bindFirstSession(
+  options: Readonly<{
+    pi: ExtensionAPI;
+    owner: SessionOwner;
+    session: ChildSession;
+    launch: PinnedLaunch;
+  }>,
+): void {
+  const { pi, owner, session, launch } = options;
+  if (launch.kind === "invalid") {
+    _failPinnedLaunch({
+      pi,
+      session,
+      mode: launch.mode,
+      code: `${launch.mode}-launch-invalid`,
+      reason: `Magpie refused invalid ${launch.mode} RPC launch: ${launch.reason}`,
+    });
+    return;
+  }
+  if (launch.kind === "planning") {
+    _bindPlanningGuards({ pi, session, ...launch });
+    return;
+  }
+  if (launch.kind === "build") {
+    _bindBuildGuards({ pi, session, ...launch });
+    return;
+  }
+  _bindOrdinaryGuards({ pi, owner, session });
+}
+
+/**
+ * Pins planning, build, or ordinary mode once per owner and binds guards.
+ *
+ * A planning or build child has one session. Any later one is refused, even if
+ * its arguments changed, so it can never become an ordinary session.
+ */
 function _bindModeGuards(
   options: Readonly<{
     pi: ExtensionAPI;
@@ -241,48 +367,43 @@ function _bindModeGuards(
   }>,
 ): void {
   const { pi, owner, session } = options;
-  const planStore = _getPlanningPinStore();
-  const existingPlanPin = planStore.get(owner);
-  const argvPlan = parsePlanningLaunchFromArgv(process.argv.slice(2));
-  if (existingPlanPin !== undefined) {
-    if (existingPlanPin.kind !== "ordinary" || argvPlan.kind !== "ordinary") {
-      _failPlanningLaunch({
-        pi,
-        owner,
-        session,
-        code: "planning-replacement-refused",
-        reason: "Magpie refused session replacement in planning mode.",
-      });
-      return;
-    }
+  const pinStore = _getModePinStore();
+  const existingPin = pinStore.get(owner);
+  const launch = _parsePinnedLaunch(process.argv.slice(2));
+  const launchMode = _getLaunchMode(launch);
+  if (existingPin === undefined) {
+    pinStore.set(
+      owner,
+      launchMode === undefined
+        ? { kind: "ordinary" }
+        : { kind: "pinned", mode: launchMode },
+    );
+    _bindFirstSession({ ...options, launch });
+    return;
+  }
+  const refusedMode =
+    existingPin.kind === "pinned" ? existingPin.mode : launchMode;
+  if (refusedMode === undefined) {
     _bindOrdinaryGuards(options);
     return;
   }
-  if (argvPlan.kind === "invalid") {
-    _failPlanningLaunch({
-      pi,
-      owner,
-      session,
-      code: "planning-launch-invalid",
-      reason: `Magpie refused invalid planning RPC launch: ${argvPlan.reason}`,
-    });
-    return;
-  }
-  if (argvPlan.kind === "planning") {
-    _bindPlanningGuards({ ...options, ...argvPlan });
-    return;
-  }
-  planStore.set(owner, { kind: "ordinary" });
-  _bindOrdinaryGuards(options);
+  pinStore.set(owner, { kind: "pinned", mode: refusedMode });
+  _failPinnedLaunch({
+    pi,
+    session,
+    mode: refusedMode,
+    code: `${refusedMode}-replacement-refused`,
+    reason: `Magpie refused session replacement in ${refusedMode} mode.`,
+  });
 }
 
 /**
  * Called by pi to keep Magpie on its fixed local model, block session switches
  * outside its validated session directory before open, guard direct chat
  * attempts, coordinate the child lease and footer, latch runtime failures,
- * register the `--magpie-checks` and internal `--magpie-plan-rpc` flags, and
- * bind run guards and either evidence checks or read-only planning once per
- * session.
+ * register the `--magpie-checks` flag and the internal `--magpie-plan-rpc` and
+ * `--magpie-build-rpc` flags, and bind run guards with evidence checks,
+ * read-only planning, or a build's steps once per session.
  */
 export default function magpieModelLock(pi: ExtensionAPI): void {
   const owner = getProcessSessionOwner();
@@ -303,6 +424,10 @@ export default function magpieModelLock(pi: ExtensionAPI): void {
     pi.registerFlag(MAGPIE_PLAN_RPC_FLAG, {
       type: "string",
       description: "Internal Magpie planning RPC correlation token",
+    });
+    pi.registerFlag(MAGPIE_BUILD_RPC_FLAG, {
+      type: "string",
+      description: "Internal Magpie build RPC launch token",
     });
     _bindModeGuards({ pi, owner, session });
   } catch (error: unknown) {

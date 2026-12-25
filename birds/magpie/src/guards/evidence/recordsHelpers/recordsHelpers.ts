@@ -1,8 +1,13 @@
+import type { z } from "zod";
+import {
+  MAX_DECLARED_CHECKS,
+  MAX_LEDGER_CHECKS,
+} from "../declarations/declarationsHelpers.ts";
 import {
   MAX_LEDGER_LINE_BYTES,
   type LedgerRecord,
 } from "./recordPrimitivesHelpers.ts";
-import { LEDGER_RECORD_SCHEMA } from "./recordSchemaHelpers.ts";
+import { createLedgerRecordSchema } from "./recordSchemaHelpers.ts";
 
 export {
   LEDGER_FILENAME,
@@ -31,9 +36,9 @@ export {
 } from "./recordPrimitivesHelpers.ts";
 export {
   END_RECORD_SCHEMA,
-  LEDGER_RECORD_SCHEMA,
   RESULT_RECORD_SCHEMA,
-  RUN_RECORD_SCHEMA,
+  createLedgerRecordSchema,
+  createRunRecordSchema,
 } from "./recordSchemaHelpers.ts";
 
 const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
@@ -41,15 +46,17 @@ const _STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
   ignoreBOM: true,
 });
 
+const _WRITTEN_RECORD_SCHEMA = createLedgerRecordSchema(MAX_LEDGER_CHECKS);
+
 /**
- * Validates `record` with `LEDGER_RECORD_SCHEMA` and encodes one bounded
+ * Validates `record` against the ledger limits and encodes one bounded
  * newline-terminated UTF-8 JSONL line.
  *
  * Called by `ledgerHelpers` before every append so malformed or oversized
  * records never reach disk.
  */
 export function encodeLedgerRecordLine(record: Readonly<LedgerRecord>): Buffer {
-  const validated = LEDGER_RECORD_SCHEMA.parse(record);
+  const validated = _WRITTEN_RECORD_SCHEMA.parse(record);
   const serialized = JSON.stringify(validated);
   if (serialized.includes("\n") || serialized.includes("\r")) {
     throw new Error("Encoded ledger record contains an unescaped line break.");
@@ -64,7 +71,10 @@ export function encodeLedgerRecordLine(record: Readonly<LedgerRecord>): Buffer {
 }
 
 /** Decodes and Zod-validates one non-empty line within the 128 KiB cap. */
-function _parseOneLedgerLine(line: string): LedgerRecord {
+function _parseOneLedgerLine(
+  options: Readonly<{ line: string; schema: z.ZodType<LedgerRecord> }>,
+): LedgerRecord {
+  const { line, schema } = options;
   if (line.length === 0 || line.includes("\r")) {
     throw new Error("Ledger contains an empty or CR-terminated line.");
   }
@@ -78,18 +88,21 @@ function _parseOneLedgerLine(line: string): LedgerRecord {
       throw new Error("Ledger contains malformed JSON.", { cause: error });
     }
   })();
-  return LEDGER_RECORD_SCHEMA.parse(parsedJson);
+  return schema.parse(parsedJson);
 }
 
 /**
  * Strictly decodes UTF-8 JSONL bytes from a ledger into validated records.
  *
  * Rejects empty buffers, missing trailing newlines, invalid UTF-8 bytes,
- * blank or CR lines, lines over 128 KiB, and any schema violation.
+ * blank or CR lines, lines over 128 KiB, a run with more than `maxChecks`
+ * checks, and any other schema violation.
  */
 export function decodeLedgerLines(
   rawBytes: Readonly<Uint8Array>,
+  maxChecks = MAX_DECLARED_CHECKS,
 ): LedgerRecord[] {
+  const schema = createLedgerRecordSchema(maxChecks);
   if (rawBytes.byteLength === 0) {
     throw new Error("Ledger file is empty.");
   }
@@ -109,6 +122,6 @@ export function decodeLedgerLines(
     .slice(0, -1)
     .split("\n")
     .map((line) => {
-      return _parseOneLedgerLine(line);
+      return _parseOneLedgerLine({ line, schema });
     });
 }

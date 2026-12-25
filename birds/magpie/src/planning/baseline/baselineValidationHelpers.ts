@@ -1,9 +1,10 @@
+import { MAX_DECLARED_CHECKS } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import { assertValidStorageId } from "../../guards/checkpoint/storageHelpers/storageHelpers.ts";
 import { makeEffectiveLedgerIo } from "../../guards/evidence/ledgerIoHelpers/ledgerIoHelpers.ts";
 import {
   LEDGER_RECORD_VERSION,
   MANIFEST_RELATIVE_PATH,
-  RUN_RECORD_SCHEMA,
+  createRunRecordSchema,
   type ResultRecord,
   type RunRecord,
 } from "../../guards/evidence/recordsHelpers/recordsHelpers.ts";
@@ -34,7 +35,11 @@ export function prepareBaselineInputs(
   if (options.sourceId === undefined) {
     throw new Error("Expected explicit baseline sourceId.");
   }
-  const selection = assertDeclaredSelection(options.selection);
+  const { maxChecks = MAX_DECLARED_CHECKS } = options;
+  const selection = assertDeclaredSelection({
+    selection: options.selection,
+    maxChecks,
+  });
   const sourceId = assertValidStorageId({
     identifier: options.sourceId,
     label: "baseline run",
@@ -46,13 +51,14 @@ export function prepareBaselineInputs(
   const expectedPin =
     options.expected === undefined
       ? undefined
-      : parseExpectedPin({ expected: options.expected, sourceId });
+      : parseExpectedPin({ expected: options.expected, sourceId, maxChecks });
   return {
     scope: options.scope,
     selection,
     sourceId,
     sourceMode,
     expectedPin,
+    maxChecks,
     io: makeEffectiveLedgerIo(options.io),
     gitEnv: options.gitEnv,
   };
@@ -67,7 +73,7 @@ function _buildExpectedRunRecord(
   }>,
 ): RunRecord {
   const { prepared, manifestData, startedAt } = options;
-  return RUN_RECORD_SCHEMA.parse({
+  return createRunRecordSchema(prepared.maxChecks).parse({
     version: LEDGER_RECORD_VERSION,
     type: "run",
     runId: prepared.sourceId,

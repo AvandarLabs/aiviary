@@ -1,11 +1,14 @@
 import { Output } from "@avandar/aiviary-core";
+import { createBuildGuardRuntime } from "../../delivery/buildChild/createBuildGuardRuntime.ts";
 import { createPlanningGuardRuntime } from "../../planning/readPolicy/readPolicyRuntimeHelpers.ts";
 import { capture } from "../checkpoint/capture.ts";
 import { openLedger } from "../evidence/ledger/ledgerHelpers.ts";
 import { runChecks } from "../evidence/runChecks/runChecks.ts";
 import { authorize } from "../safety/authorize.ts";
+import { authorizeBuildCommand } from "../safety/buildCommandPolicy/buildCommandPolicy.ts";
 import { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import type { BindGuardsOptions } from "./bindGuards.types.ts";
+import { createBuildPinnedMode } from "./buildHooksHelpers.ts";
 import {
   onBeforeSettleChecks,
   onSessionStartChecks,
@@ -16,6 +19,7 @@ import {
   disposeController,
   disposeControllerAsync,
   getCanonicalPathFromCwd,
+  isEvidenceBound,
   type GuardController,
 } from "./guardContextHelpers.ts";
 import {
@@ -23,8 +27,10 @@ import {
   onMessageStartHook,
   onMessageUpdateHook,
 } from "./messageHookHelpers.ts";
+import type { PinnedMode } from "./pinnedMode/pinnedMode.types.ts";
+import { registerPinnedModeHooks } from "./pinnedMode/registerPinnedModeHooks.ts";
 import {
-  registerPlanningLifecycleHooks,
+  createPlanningPinnedMode,
   registerPlanningReadTool,
 } from "./planningHooksHelpers.ts";
 import {
@@ -66,8 +72,8 @@ function _onObservedSessionAbort(controller: GuardController): void {
   });
 }
 
-/** Registers optional evidence lifecycle hooks when `readChecks` exists. */
-function _registerEvidenceLifecycleHooks(controller: GuardController): void {
+/** Registers the hooks that load `readChecks` once and observe aborts. */
+function _registerLaunchChecksHooks(controller: GuardController): void {
   const { pi, readChecks } = controller.options;
   if (readChecks === undefined) {
     return;
@@ -91,20 +97,23 @@ function _registerEvidenceLifecycleHooks(controller: GuardController): void {
       return onSessionStartChecks({ controller, ctx });
     }),
   });
-  _trackHook({
-    controller,
-    unsubscribe: pi.on("agent_before_settle", (event, ctx) => {
-      return onBeforeSettleChecks({ controller, event, ctx });
-    }),
-  });
 }
 
-/** Registers run, turn, and settlement lifecycle hooks on `pi`. */
-function _registerRunLifecycleHooks(controller: GuardController): void {
-  const { pi, readChecks } = controller.options;
-  _registerEvidenceLifecycleHooks(controller);
-  registerPlanningLifecycleHooks({
+/** Registers the hooks of a planning or build child, if this is one. */
+function _registerPinnedModeHooks(controller: GuardController): void {
+  const { planning, build } = controller.toolContext;
+  const mode: PinnedMode | undefined =
+    planning !== undefined
+      ? createPlanningPinnedMode(planning)
+      : build !== undefined
+        ? createBuildPinnedMode(build)
+        : undefined;
+  if (mode === undefined) {
+    return;
+  }
+  registerPinnedModeHooks({
     controller,
+    mode,
     onObservedAbort: () => {
       _onObservedSessionAbort(controller);
     },
@@ -112,13 +121,37 @@ function _registerRunLifecycleHooks(controller: GuardController): void {
       _trackHook({ controller, unsubscribe });
     },
   });
+}
+
+/** Registers the completion check hook when runs must pass checks. */
+function _registerCompletionCheckHook(controller: GuardController): void {
+  if (!isEvidenceBound(controller)) {
+    return;
+  }
+  _trackHook({
+    controller,
+    unsubscribe: controller.options.pi.on(
+      "agent_before_settle",
+      (event, ctx) => {
+        return onBeforeSettleChecks({ controller, event, ctx });
+      },
+    ),
+  });
+}
+
+/** Registers run, turn, and settlement lifecycle hooks on `pi`. */
+function _registerRunLifecycleHooks(controller: GuardController): void {
+  const { pi } = controller.options;
+  _registerLaunchChecksHooks(controller);
+  _registerPinnedModeHooks(controller);
+  _registerCompletionCheckHook(controller);
   const subscriptions: Array<(() => void) | undefined> = [
     pi.on("before_agent_start", (_event, ctx) => {
       onRunStartHook({ controller, ctx });
     }),
     pi.on("agent_start", (_event, ctx) => {
       onRunStartHook({ controller, ctx });
-      return readChecks !== undefined ? startChecks(controller) : undefined;
+      return isEvidenceBound(controller) ? startChecks(controller) : undefined;
     }),
     pi.on("turn_start", (_event, ctx) => {
       onTurnStartHook({ controller, ctx });
@@ -195,7 +228,12 @@ function _registerToolHooks(controller: GuardController): void {
   });
 }
 
-/** Builds the `GuardToolContext` passed to tool-call and tool-result hooks. */
+/**
+ * Builds the `GuardToolContext` passed to tool-call and tool-result hooks.
+ *
+ * Build mode always authorizes with the build policy, for model commands and
+ * declared checks alike.
+ */
 function _createGuardToolContext(
   options: Readonly<{
     bindOptions: BindGuardsOptions;
@@ -208,7 +246,9 @@ function _createGuardToolContext(
     session: bindOptions.session,
     packageDir: bindOptions.packageDir,
     createWorkspaceFn: bindOptions.createWorkspaceFn ?? createWorkspace,
-    authorizeFn: bindOptions.authorizeFn ?? authorize,
+    authorizeFn:
+      bindOptions.authorizeFn ??
+      (bindOptions.build !== undefined ? authorizeBuildCommand : authorize),
     captureFn: bindOptions.captureFn ?? capture,
     getActiveRun: () => {
       return getController().activeRun;
@@ -222,6 +262,10 @@ function _createGuardToolContext(
             binding: bindOptions.planning,
             resolveRealCwdFn,
           })
+        : undefined,
+    build:
+      bindOptions.build !== undefined
+        ? createBuildGuardRuntime(bindOptions.build)
         : undefined,
   };
 }
@@ -265,6 +309,24 @@ function _createGuardController(
   return controller;
 }
 
+/** Refuses a binding that mixes ordinary, planning, and build modes. */
+function _assertSingleMode(options: Readonly<BindGuardsOptions>): void {
+  const { planning, readChecks, build } = options;
+  if (planning !== undefined && readChecks !== undefined) {
+    throw new Error(
+      "Magpie cannot bind planning mode together with evidence readChecks.",
+    );
+  }
+  if (
+    build !== undefined &&
+    (planning !== undefined || readChecks !== undefined)
+  ) {
+    throw new Error(
+      "Magpie cannot bind build mode together with planning mode or evidence readChecks.",
+    );
+  }
+}
+
 /**
  * Binds Magpie's run guards (safety, checkpoints, repetition detection, edit
  * observations, shell bounds, fixed budgets, and settlement hand-back) once
@@ -273,11 +335,7 @@ function _createGuardController(
  * Called by `magpieModelLock` during extension startup.
  */
 export function bindGuards(options: Readonly<BindGuardsOptions>): void {
-  if (options.planning !== undefined && options.readChecks !== undefined) {
-    throw new Error(
-      "Magpie cannot bind planning mode together with evidence readChecks.",
-    );
-  }
+  _assertSingleMode(options);
   if (options.session.signal.aborted) {
     return;
   }

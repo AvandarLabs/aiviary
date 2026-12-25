@@ -5,6 +5,7 @@ import type {
 import type { Pass } from "../../evidence/runChecks/runChecks.ts";
 import type { Workspace } from "../../safety/safety.types.ts";
 import type { LoadedChecksBinding, Run } from "../bindGuards.types.ts";
+import { findNotReproducedReason } from "../buildHooksHelpers.ts";
 import { abortContextSafely } from "../createRun/runTimerHelpers.ts";
 import {
   ALIEN_CWD_REASON,
@@ -238,6 +239,29 @@ async function _openRunLedger(
     : undefined;
 }
 
+/** Accepts a complete baseline, unless a fix has nothing to reproduce. */
+function _acceptCompleteBaseline(
+  options: Readonly<ApplyBaselinePassResultOptions>,
+): void {
+  const { controller, run, pass } = options;
+  const { build } = controller.toolContext;
+  const reason =
+    build === undefined
+      ? undefined
+      : findNotReproducedReason({ build, run, results: pass.results });
+  if (reason === undefined) {
+    run.evidence.completion.baselineComplete = true;
+    return;
+  }
+  build?.markNotReproduced(run);
+  abortRunForBaselineFailure({
+    controller,
+    run,
+    reason,
+    results: pass.results,
+  });
+}
+
 /** Validates live gate before accepting baseline or recording its failure. */
 async function _applyBaselinePassResult(
   options: Readonly<ApplyBaselinePassResultOptions>,
@@ -254,7 +278,7 @@ async function _applyBaselinePassResult(
       expectedWorkspaceCwd: evidenceRun.workspace.cwd,
     });
     if (gatePassed) {
-      run.evidence.completion.baselineComplete = true;
+      _acceptCompleteBaseline(options);
     }
     return;
   }
@@ -333,7 +357,7 @@ export async function runStartupBaseline(
       run,
       reason: binding.selection.reason,
       fix: binding.selection.fix,
-      isInvalidDeclaration: true,
+      isInvalidDeclaration: controller.toolContext.build === undefined,
     });
     return;
   }

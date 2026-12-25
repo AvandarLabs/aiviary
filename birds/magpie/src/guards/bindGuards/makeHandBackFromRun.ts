@@ -14,7 +14,7 @@ import {
 } from "./guardContextHelpers.ts";
 
 /** Maps a terminal `StopReason` to a concise sanitized diagnostic label. */
-function _formatStopReason(snapshot: Readonly<RunSnapshot>): string {
+export function formatStopReason(snapshot: Readonly<RunSnapshot>): string {
   const { stopReason } = snapshot;
   if (stopReason === "wall-time") {
     return "wall-time budget exhausted (60m limit)";
@@ -141,7 +141,7 @@ export async function makeHandBackFromRun(
       ? `${baseCounts}, checkpoint_blocks=${snapshot.checkpointBlocks}`
       : baseCounts;
   const messageSegments = [
-    `Magpie stopped the run: ${_formatStopReason(snapshot)}`,
+    `Magpie stopped the run: ${formatStopReason(snapshot)}`,
     `elapsed=${_formatElapsedMs(snapshot.elapsedMs)}`,
     `turns=${snapshot.turns}/${MAX_RUN_TURNS}`,
     unchangedSummary,

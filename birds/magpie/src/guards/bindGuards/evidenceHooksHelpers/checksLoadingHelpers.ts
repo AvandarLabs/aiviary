@@ -1,6 +1,9 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { BuildGuardRuntime } from "../../../delivery/buildChild/buildChild.types.ts";
 import {
   MAGPIE_CHECKS_FIX_EXAMPLE,
+  MAX_LEDGER_CHECKS,
+  createSelectionFromChecks,
   parseChecks,
   type Selection,
 } from "../../evidence/declarations/declarationsHelpers.ts";
@@ -15,6 +18,7 @@ import type {
 import type { PassOptions } from "../../evidence/runChecks/runChecks.ts";
 import { isPlainRecord } from "../../shell/footerHelpers.ts";
 import type { LoadedChecksBinding, Run } from "../bindGuards.types.ts";
+import { buildResumeFix } from "../buildHooksHelpers.ts";
 import { abortContextSafely } from "../createRun/runTimerHelpers.ts";
 import {
   isRunOwnedActive,
@@ -62,12 +66,15 @@ export type AbortBaselineFailureOptions = {
 };
 
 /** Builds a frozen invalid `LoadedChecksBinding` without echoing input. */
-function _createInvalidLoadedBinding(reason: string): LoadedChecksBinding {
+function _createInvalidLoadedBinding(
+  reason: string,
+  fix = INVALID_CHECK_LOAD_FIX,
+): LoadedChecksBinding {
   return {
     selection: Object.freeze({
       kind: "invalid" as const,
       reason,
-      fix: INVALID_CHECK_LOAD_FIX,
+      fix,
     }),
     launchCwd: "",
     canonicalLaunchCwd: undefined,
@@ -181,18 +188,63 @@ async function _readRawChecksPayload(
   }
 }
 
-/** Reads and validates `readChecks` once, converting failures to invalid. */
+/** Creates a binding for a selection that needs no launch cwd. */
+function _createUndeclaredBinding(
+  options: Readonly<{ selection: Selection; launchCwd: string }>,
+): LoadedChecksBinding {
+  return {
+    ...options,
+    canonicalLaunchCwd: undefined,
+    launchCwdError: undefined,
+  };
+}
+
+/** Begins the active run's build step and loads the checks it names. */
+async function _loadBuildStepChecks(
+  options: Readonly<{
+    controller: GuardController;
+    build: BuildGuardRuntime;
+  }>,
+): Promise<LoadedChecksBinding> {
+  const { controller, build } = options;
+  const run = controller.activeRun;
+  try {
+    if (run === undefined) {
+      throw new Error("There is no active run for the build step.");
+    }
+    const { checks } = await build.beginStep(run);
+    const { launchCwd } = build;
+    const selection: Selection =
+      checks.length === 0
+        ? Object.freeze({ kind: "omitted" as const })
+        : createSelectionFromChecks({ checks, maxChecks: MAX_LEDGER_CHECKS });
+    return selection.kind === "declared"
+      ? await _canonicalizeDeclaredBinding({ controller, selection, launchCwd })
+      : _createUndeclaredBinding({ selection, launchCwd });
+  } catch (error: unknown) {
+    return _createInvalidLoadedBinding(
+      error instanceof Error
+        ? error.message
+        : "The build step could not be read.",
+      buildResumeFix(build),
+    );
+  }
+}
+
+/** Reads and validates checks once, converting failures to invalid. */
 async function _readAndValidateChecks(
   controller: GuardController,
 ): Promise<LoadedChecksBinding> {
+  const { build } = controller.toolContext;
+  if (build !== undefined) {
+    return _loadBuildStepChecks({ controller, build });
+  }
   const readChecks = controller.options.readChecks;
   if (readChecks === undefined) {
-    return {
+    return _createUndeclaredBinding({
       selection: Object.freeze({ kind: "omitted" as const }),
       launchCwd: "",
-      canonicalLaunchCwd: undefined,
-      launchCwdError: undefined,
-    };
+    });
   }
   const loadedResult = await _readRawChecksPayload(readChecks);
   if (!loadedResult.ok) {
@@ -202,12 +254,10 @@ async function _readAndValidateChecks(
     return _createInvalidLoadedBinding("Declared checks selection is invalid.");
   }
   if (loadedResult.selection.kind !== "declared") {
-    return {
+    return _createUndeclaredBinding({
       selection: loadedResult.selection,
       launchCwd: loadedResult.launchCwd,
-      canonicalLaunchCwd: undefined,
-      launchCwdError: undefined,
-    };
+    });
   }
   return _canonicalizeDeclaredBinding({
     controller,
@@ -217,22 +267,26 @@ async function _readAndValidateChecks(
 }
 
 /**
- * Ensures `readChecks` is awaited once per controller binding.
+ * Ensures checks are loaded once: per controller binding for `readChecks`, and
+ * per run for a build step.
  *
  * Shared by session start, baseline initialization, and run settlement.
  */
 export function ensureChecksLoaded(
   controller: GuardController,
 ): Promise<LoadedChecksBinding> {
-  if (controller.checksLoadPromise === undefined) {
-    controller.checksLoadPromise = _readAndValidateChecks(controller).then(
-      (binding) => {
-        controller.checksBinding = binding;
-        return binding;
-      },
-    );
+  if (controller.checksLoadPromise !== undefined) {
+    return controller.checksLoadPromise;
   }
-  return controller.checksLoadPromise;
+  const loadPromise = _readAndValidateChecks(controller).then((binding) => {
+    // A newer build run may have replaced this load while it was pending.
+    if (controller.checksLoadPromise === loadPromise) {
+      controller.checksBinding = binding;
+    }
+    return binding;
+  });
+  controller.checksLoadPromise = loadPromise;
+  return loadPromise;
 }
 
 /**

@@ -122,9 +122,10 @@ function _buildUnverifiedCopy(verdict: Readonly<UnverifiedVerdict>): {
     ...(safeLedger !== undefined ? [`evidence=${safeLedger}`] : []),
   ];
   const fix =
-    safeLedger !== undefined
+    verdict.fix ??
+    (safeLedger !== undefined
       ? `Inspect evidence at ${safeLedger} and workspace state with \`git status\` and \`git diff\`, then rerun and verify checks manually.`
-      : "Inspect workspace state with `git status` and `git diff`, then rerun and verify checks manually.";
+      : "Inspect workspace state with `git status` and `git diff`, then rerun and verify checks manually.");
   return {
     message: stripUnsafeControlCharacters(`${segments.join("; ")}.`),
     fix: stripUnsafeControlCharacters(fix),
@@ -163,7 +164,9 @@ export function reportChecks(options: Readonly<ReportChecksOptions>): void {
   }
   if (verdict.kind === "omitted") {
     const message =
-      "Checks unverified: no checks were declared with --magpie-checks.";
+      controller.toolContext.build === undefined
+        ? "Checks unverified: no checks were declared with --magpie-checks."
+        : "Checks unverified: this build step has no checks yet.";
     controller.reportWarning(message);
     notifyUiSafely({ ctx, mode, text: message, level: "warning" });
     return;

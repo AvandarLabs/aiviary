@@ -64,12 +64,18 @@ export type BaselinePin = {
   rows?: BaselineRow[];
 };
 
-/** Options for loading and optionally revalidating a historical baseline. */
+/**
+ * Options for loading and optionally revalidating a historical baseline.
+ *
+ * `maxChecks` defaults to the 8 checks a caller may declare. Only a reader of
+ * build ledgers raises it.
+ */
 export type LoadBaselineOptions = {
   scope: WorkspaceScope;
   selection: Selection;
   sourceId?: string;
   expected?: Readonly<BaselinePin>;
+  maxChecks?: number;
   io?: Readonly<LedgerIo>;
   gitEnv?: Record<string, string>;
 };
@@ -100,6 +106,7 @@ export type PreparedBaselineInputs = {
   sourceId: string;
   sourceMode: "git" | "plain";
   expectedPin: ParsedExpectedPin | undefined;
+  maxChecks: number;
   io: EffectiveLedgerIo;
   gitEnv: Record<string, string> | undefined;
 };

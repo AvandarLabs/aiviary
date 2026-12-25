@@ -1,8 +1,8 @@
 import { z } from "zod";
 import {
   MAX_DECLARED_CHECKS,
+  createSelectionFromChecks,
   makeDeclarationDigestFromChecks,
-  parseChecks,
   type Selection,
 } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import {
@@ -79,17 +79,21 @@ const _BASELINE_PIN_SCHEMA = z.strictObject({
     manifest: PINNED_BASELINE_FILE_SCHEMA,
     ledger: PINNED_BASELINE_FILE_SCHEMA,
   }),
-  rows: z.array(BASELINE_ROW_SCHEMA).min(1).max(MAX_DECLARED_CHECKS).optional(),
+  rows: z.array(BASELINE_ROW_SCHEMA).min(1).optional(),
 });
 
 /** Validates that `selection` is declared and matches its own digest. */
 export function assertDeclaredSelection(
-  selection: Readonly<Selection>,
+  options: Readonly<{ selection: Selection; maxChecks?: number }>,
 ): DeclaredSelection {
+  const { selection, maxChecks } = options;
   if (selection.kind !== "declared") {
     throw new Error("Historical baseline requires declared --magpie-checks.");
   }
-  const reparsed = parseChecks(JSON.stringify(selection.checks));
+  const reparsed = createSelectionFromChecks({
+    checks: selection.checks,
+    maxChecks,
+  });
   if (
     reparsed.kind !== "declared" ||
     reparsed.declarationDigest !== selection.declarationDigest ||
@@ -101,11 +105,26 @@ export function assertDeclaredSelection(
   return selection;
 }
 
+/** Refuses a pin with more rows than the ledger may have checks. */
+function _assertPinRowLimit(
+  options: Readonly<{ rows: BaselinePin["rows"]; maxChecks: number }>,
+): void {
+  if ((options.rows?.length ?? 0) > options.maxChecks) {
+    throw new Error(`Pinned baseline has more than ${options.maxChecks} rows.`);
+  }
+}
+
 /** Validates and normalizes an optional saved `BaselinePin` for reload. */
 export function parseExpectedPin(
-  options: Readonly<{ expected: Readonly<BaselinePin>; sourceId: string }>,
+  options: Readonly<{
+    expected: Readonly<BaselinePin>;
+    sourceId: string;
+    maxChecks?: number;
+  }>,
 ): ParsedExpectedPin {
+  const { maxChecks = MAX_DECLARED_CHECKS } = options;
   const parsed = _BASELINE_PIN_SCHEMA.parse(options.expected);
+  _assertPinRowLimit({ rows: parsed.rows, maxChecks });
   if (parsed.sourceId !== options.sourceId) {
     throw new Error("Pinned baseline sourceId does not match requested ID.");
   }

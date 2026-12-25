@@ -54,26 +54,6 @@ export type CheckPlanningLivenessOptions = {
   expectedWorkspace: Workspace;
 };
 
-/** Internal scanned CLI flag token produced by argv inspection. */
-export type ScannedFlagToken = {
-  kind: "flag";
-  flag: string;
-  rawArg: string;
-  value: string | undefined;
-  hasEquals: boolean;
-};
-
-/** Internal scanned CLI token before the `--` delimiter. */
-export type ScannedArgvToken =
-  | ScannedFlagToken
-  | { kind: "other"; rawArg: string };
-
-/** Internal summary of child argv scanned before `--`. */
-export type ArgvScanSummary = {
-  tokens: ScannedArgvToken[];
-  sawDelimiter: boolean;
-};
-
 /** Internal bundled context for async planning read verification. */
 export type RunPlanningAdmissionOptions = {
   toolContext: GuardToolContext;

@@ -176,6 +176,7 @@ async function _readValidatedLedgerFile(
   options: Readonly<{
     runDirectory: string;
     expectedLedger: PinnedFileExpectation | undefined;
+    maxChecks: number;
     io: EffectiveLedgerIo;
   }>,
 ): Promise<LoadedLedgerData> {
@@ -193,7 +194,7 @@ async function _readValidatedLedgerFile(
   ) {
     throw new Error("Evidence ledger SHA-256 does not match pinned baseline.");
   }
-  const records = decodeLedgerLines(rawBytes);
+  const records = decodeLedgerLines(rawBytes, options.maxChecks);
   return {
     records,
     ledgerPath,
@@ -224,6 +225,7 @@ export async function readVerifiedBaselineFiles(
   const ledgerData = await _readValidatedLedgerFile({
     runDirectory: directories.runDirectory,
     expectedLedger: prepared.expectedPin?.ledger,
+    maxChecks: prepared.maxChecks,
     io: prepared.io,
   });
   await assertPrivateBaselineDirectoryChain({

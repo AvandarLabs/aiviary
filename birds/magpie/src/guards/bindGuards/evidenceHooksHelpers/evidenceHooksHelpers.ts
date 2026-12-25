@@ -91,7 +91,7 @@ function _settleNonDeclaredSelection(
     fix:
       run.evidence.startupFailure?.fix ??
       (selection.kind === "invalid" ? selection.fix : INVALID_CHECK_LOAD_FIX),
-    isInvalidDeclaration: true,
+    isInvalidDeclaration: controller.toolContext.build === undefined,
     attempts: 0,
     repairs: 0,
     results: [],
@@ -109,6 +109,13 @@ async function _settleLoadedRunChecks(
 ): Promise<Verdict> {
   const { controller, run, event } = options;
   if (!isRunOwned({ controller, run })) {
+    return { kind: "suppressed" };
+  }
+  const isStepUnread =
+    controller.toolContext.build !== undefined &&
+    run.evidence.selection === undefined;
+  if (isStepUnread) {
+    // Settlement must not read, and so use up, a step that never began.
     return { kind: "suppressed" };
   }
   const binding =
@@ -158,7 +165,7 @@ export async function onSessionStartChecks(
  * Validates launch checks and runs the memoized baseline once before work
  * on the active run's awaited `agent_start`.
  *
- * Called by `bindGuards` when `readChecks` is supplied.
+ * Called by `bindGuards` when `readChecks` or `build` is supplied.
  */
 export async function startChecks(controller: GuardController): Promise<void> {
   try {
@@ -251,7 +258,7 @@ export async function onBeforeSettleChecks(
  * freezes guards only after terminal publication, closes the ledger once, and
  * returns the run `Verdict`.
  *
- * Called by `settlementHelpers` on `agent_settled` when `readChecks` is bound.
+ * Called by `settlementHelpers` on `agent_settled` when checks are bound.
  */
 export async function settleChecks(
   options: Readonly<{

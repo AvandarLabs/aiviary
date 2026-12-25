@@ -2,8 +2,8 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import {
   MAX_DECLARED_CHECKS,
+  createSelectionFromChecks,
   makeDeclarationDigestFromChecks,
-  parseChecks,
   type Check,
 } from "../declarations/declarationsHelpers.ts";
 import {
@@ -120,12 +120,19 @@ export const CHECK_FAILURE_KIND_SCHEMA: z.ZodType<CheckFailureKind> = z.enum([
   "storage-error",
 ]);
 
-/** Validates a Run record's declared checks and digest via `parseChecks`. */
+/** Validates a Run record's declared checks and their digest. */
 function _refineRunRecordChecks(
-  record: Readonly<{ checks: readonly Check[]; declarationDigest: string }>,
-  ctx: z.RefinementCtx,
+  options: Readonly<{
+    record: Readonly<{ checks: readonly Check[]; declarationDigest: string }>;
+    maxChecks: number;
+    ctx: z.RefinementCtx;
+  }>,
 ): void {
-  const parsed = parseChecks(JSON.stringify(record.checks));
+  const { record, maxChecks, ctx } = options;
+  const parsed = createSelectionFromChecks({
+    checks: record.checks,
+    maxChecks,
+  });
   if (parsed.kind !== "declared") {
     ctx.addIssue({
       code: "custom",
@@ -145,36 +152,43 @@ function _refineRunRecordChecks(
   }
 }
 
-const _RUN_RECORD_SCHEMA = z
-  .strictObject({
-    version: z.literal(LEDGER_RECORD_VERSION),
-    type: z.literal("run"),
-    runId: z.string().regex(_RUN_ID_PATTERN),
-    cwd: z
-      .string()
-      .min(1)
-      .refine((cwd) => {
-        return (
-          isAbsolute(cwd) && _isWellFormedUtf16(cwd) && !cwd.includes("\0")
-        );
-      }),
-    cwdIdentity: _SERIALIZED_FILE_IDENTITY_SCHEMA,
-    sourceMode: z.enum(["git", "plain"]),
-    omissions: z.record(z.string().min(1), _NONNEGATIVE_SAFE_INT),
-    manifest: z.literal(MANIFEST_RELATIVE_PATH),
-    manifestIdentity: _SERIALIZED_FILE_IDENTITY_SCHEMA,
-    manifestSha256: z.string().regex(_SHA256_HEX_PATTERN),
-    checks: z
-      .array(z.strictObject({ id: z.string(), command: z.string() }))
-      .min(1)
-      .max(MAX_DECLARED_CHECKS),
-    declarationDigest: z.string().regex(_SHA256_HEX_PATTERN),
-    startedAt: z.string().refine(isValidIsoTimestamp),
-  })
-  .superRefine(_refineRunRecordChecks);
+const _RUN_RECORD_FIELDS_SCHEMA = z.strictObject({
+  version: z.literal(LEDGER_RECORD_VERSION),
+  type: z.literal("run"),
+  runId: z.string().regex(_RUN_ID_PATTERN),
+  cwd: z
+    .string()
+    .min(1)
+    .refine((cwd) => {
+      return isAbsolute(cwd) && _isWellFormedUtf16(cwd) && !cwd.includes("\0");
+    }),
+  cwdIdentity: _SERIALIZED_FILE_IDENTITY_SCHEMA,
+  sourceMode: z.enum(["git", "plain"]),
+  omissions: z.record(z.string().min(1), _NONNEGATIVE_SAFE_INT),
+  manifest: z.literal(MANIFEST_RELATIVE_PATH),
+  manifestIdentity: _SERIALIZED_FILE_IDENTITY_SCHEMA,
+  manifestSha256: z.string().regex(_SHA256_HEX_PATTERN),
+  checks: z.array(z.strictObject({ id: z.string(), command: z.string() })),
+  declarationDigest: z.string().regex(_SHA256_HEX_PATTERN),
+  startedAt: z.string().refine(isValidIsoTimestamp),
+});
 
-/** Strict Zod schema for version-1 `run` ledger rows. */
-export const RUN_RECORD_SCHEMA: z.ZodType<RunRecord> = _RUN_RECORD_SCHEMA;
+/** Adds the check rules, with their limit, to the Run record's fields. */
+function _createRefinedRunSchema(maxChecks: number) {
+  return _RUN_RECORD_FIELDS_SCHEMA.superRefine((record, ctx) => {
+    _refineRunRecordChecks({ record, maxChecks, ctx });
+  });
+}
+
+/**
+ * Creates the strict Zod schema for version-1 `run` ledger rows with 1 to
+ * `maxChecks` checks. The default is the limit that M6 history was written with.
+ */
+export function createRunRecordSchema(
+  maxChecks = MAX_DECLARED_CHECKS,
+): z.ZodType<RunRecord> {
+  return _createRefinedRunSchema(maxChecks);
+}
 
 /** Validates phase/attempt bounds and exitCode/failureKind mutual exclusion. */
 function _refineResultRecord(
@@ -288,10 +302,16 @@ const _END_RECORD_SCHEMA = z
 /** Strict Zod schema for version-1 `end` ledger rows. */
 export const END_RECORD_SCHEMA: z.ZodType<EndRecord> = _END_RECORD_SCHEMA;
 
-/** Strict discriminated union schema for any version-1 ledger record. */
-export const LEDGER_RECORD_SCHEMA: z.ZodType<LedgerRecord> =
-  z.discriminatedUnion("type", [
-    _RUN_RECORD_SCHEMA,
+/**
+ * Creates the strict discriminated union schema for any version-1 ledger
+ * record, with the same `maxChecks` rule as `createRunRecordSchema`.
+ */
+export function createLedgerRecordSchema(
+  maxChecks = MAX_DECLARED_CHECKS,
+): z.ZodType<LedgerRecord> {
+  return z.discriminatedUnion("type", [
+    _createRefinedRunSchema(maxChecks),
     _RESULT_RECORD_SCHEMA,
     _END_RECORD_SCHEMA,
   ]);
+}

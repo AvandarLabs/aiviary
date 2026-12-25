@@ -58,10 +58,9 @@ function _continueActiveRun(
 ): void {
   const { controller, activeRun, ctx: context } = options;
   activeRun.setContext(context);
-  if (
-    controller.toolContext.planning !== undefined &&
-    !controller.toolContext.planning.isReady()
-  ) {
+  const pinnedMode =
+    controller.toolContext.planning ?? controller.toolContext.build;
+  if (pinnedMode !== undefined && !pinnedMode.isReady()) {
     abortContextSafely(context);
     return;
   }
@@ -74,6 +73,29 @@ function _continueActiveRun(
       activeRun.stop(exhausted);
     }
   }
+}
+
+/** Prepares a planning or build child for `run`, or aborts it if not ready. */
+function _beginPinnedModeRun(
+  options: Readonly<{
+    controller: GuardController;
+    run: Run;
+    ctx: ExtensionContext;
+  }>,
+): void {
+  const { controller, run, ctx: context } = options;
+  const { planning, build } = controller.toolContext;
+  if (build !== undefined) {
+    // Every step has its own checks, so a new run must load them again.
+    controller.checksLoadPromise = undefined;
+    controller.checksBinding = undefined;
+  }
+  const pinnedMode = planning ?? build;
+  if (pinnedMode !== undefined && !pinnedMode.isReady()) {
+    abortContextSafely(context);
+    return;
+  }
+  planning?.registerRunPrompt(run);
 }
 
 /** Starts a new run if none exists, or keeps the active run across retries. */
@@ -108,14 +130,7 @@ export function onRunStartHook(
     createShellFn: controller.options.createShellFn ?? createShell,
   });
   controller.activeRun = run;
-  const planning = controller.toolContext.planning;
-  if (planning !== undefined) {
-    if (planning.isReady()) {
-      planning.registerRunPrompt(run);
-    } else {
-      abortContextSafely(context);
-    }
-  }
+  _beginPinnedModeRun({ controller, run, ctx: context });
   _armWallDeadlineForRun({ controller, run });
 }
 

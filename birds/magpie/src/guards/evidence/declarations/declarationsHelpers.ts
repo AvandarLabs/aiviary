@@ -5,6 +5,14 @@ import { isPlaceholderCommand } from "./placeholderHelpers.ts";
 /** Maximum number of checks permitted in one `--magpie-checks` declaration. */
 export const MAX_DECLARED_CHECKS = 8;
 
+/**
+ * Maximum number of checks in one evidence ledger.
+ *
+ * Higher than `MAX_DECLARED_CHECKS`, because a build step that fixes a finding
+ * also runs the finding's command and those of earlier fixes.
+ */
+export const MAX_LEDGER_CHECKS = 16;
+
 /** Maximum length in characters for one declared check identifier. */
 export const MAX_CHECK_ID_LENGTH = 48;
 
@@ -25,8 +33,7 @@ const _DECLARATION_LIST_SCHEMA = z
       command: z.string(),
     }),
   )
-  .min(1)
-  .max(MAX_DECLARED_CHECKS);
+  .min(1);
 
 /** One caller-declared verification check with exact ID and command bytes. */
 export type Check = Readonly<{
@@ -45,11 +52,14 @@ export type Selection =
     }>;
 
 /** Builds a frozen invalid selection without echoing untrusted raw input. */
-function _createInvalidSelection(reason: string): Selection {
+function _createInvalidSelection(
+  reason: string,
+  maxChecks = MAX_DECLARED_CHECKS,
+): Selection {
   return Object.freeze({
     kind: "invalid" as const,
     reason,
-    fix: `Pass a JSON array of 1 to 8 checks, for example: ${MAGPIE_CHECKS_FIX_EXAMPLE}`,
+    fix: `Pass a JSON array of 1 to ${maxChecks} checks, for example: ${MAGPIE_CHECKS_FIX_EXAMPLE}`,
   });
 }
 
@@ -159,6 +169,39 @@ function _tryParseJson(
 }
 
 /**
+ * Validates a list of 1 to `maxChecks` checks into an immutable `Selection`.
+ *
+ * `parseChecks` uses it for the caller's declaration, and evidence ledgers use
+ * it with their own higher limit.
+ */
+export function createSelectionFromChecks(
+  options: Readonly<{ checks: unknown; maxChecks?: number }>,
+): Selection {
+  const { checks, maxChecks = MAX_DECLARED_CHECKS } = options;
+  const zodResult = _DECLARATION_LIST_SCHEMA.max(maxChecks).safeParse(checks);
+  if (!zodResult.success) {
+    return _createInvalidSelection(
+      `Declared checks must be a JSON array of 1 to ${maxChecks} {id, command} objects.`,
+      maxChecks,
+    );
+  }
+  const validationError = _validateParsedList(zodResult.data);
+  if (validationError !== undefined) {
+    return _createInvalidSelection(validationError, maxChecks);
+  }
+  const frozenChecks = Object.freeze(
+    zodResult.data.map((entry) => {
+      return Object.freeze({ id: entry.id, command: entry.command });
+    }),
+  );
+  return Object.freeze({
+    kind: "declared" as const,
+    checks: frozenChecks,
+    declarationDigest: makeDeclarationDigestFromChecks(frozenChecks),
+  });
+}
+
+/**
  * Parses and validates the caller's `--magpie-checks` flag value into an
  * immutable `Selection`.
  *
@@ -184,24 +227,5 @@ export function parseChecks(raw: unknown): Selection {
   if (!parsedJson.ok) {
     return _createInvalidSelection("Declared checks must be valid JSON.");
   }
-  const zodResult = _DECLARATION_LIST_SCHEMA.safeParse(parsedJson.value);
-  if (!zodResult.success) {
-    return _createInvalidSelection(
-      "Declared checks must be a JSON array of 1 to 8 {id, command} objects.",
-    );
-  }
-  const validationError = _validateParsedList(zodResult.data);
-  if (validationError !== undefined) {
-    return _createInvalidSelection(validationError);
-  }
-  const frozenChecks = Object.freeze(
-    zodResult.data.map((entry) => {
-      return Object.freeze({ id: entry.id, command: entry.command });
-    }),
-  );
-  return Object.freeze({
-    kind: "declared" as const,
-    checks: frozenChecks,
-    declarationDigest: makeDeclarationDigestFromChecks(frozenChecks),
-  });
+  return createSelectionFromChecks({ checks: parsedJson.value });
 }

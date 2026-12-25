@@ -268,6 +268,7 @@ export async function finishAndValidateEnd(
   run.evidence.ledgerEndAttempted = true;
   try {
     const evidence = await ledger.finish(end);
+    run.evidence.persistedEndVerdict = end.verdict;
     if (end.verdict === "unverified") {
       return true;
     }

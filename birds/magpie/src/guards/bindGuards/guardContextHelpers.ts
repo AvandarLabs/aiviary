@@ -195,6 +195,14 @@ export function notifyHandBackSafely(
   notifyUiSafely({ ...options, level: "warning" });
 }
 
+/** Checks whether runs of this binding must pass checks before they finish. */
+export function isEvidenceBound(
+  controller: Readonly<GuardController>,
+): boolean {
+  const { readChecks, build } = controller.options;
+  return readChecks !== undefined || build !== undefined;
+}
+
 /** Checks whether the session is live, current, and unblocked by runtime. */
 export function isSessionActiveAndUnblocked(
   controller: Readonly<GuardController>,

@@ -4,151 +4,22 @@ import type {
   PlanningGuardRuntime,
   Run,
 } from "../../guards/bindGuards/bindGuards.types.ts";
+import { createPinnedReadiness } from "../../guards/bindGuards/pinnedMode/createPinnedReadiness.ts";
+import type { PinnedReadiness } from "../../guards/bindGuards/pinnedMode/pinnedMode.types.ts";
 import { enumerateDetailed } from "../../guards/checkpoint/enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
-import {
-  areIdentitiesEqual,
-  isPathWithin,
-} from "../../guards/safety/pathsWalkHelpers/pathLexicalHelpers.ts";
-import type { Workspace } from "../../guards/safety/safety.types.ts";
 import { makeWorkspacePathFromInput } from "../../guards/safety/workspacePathHelpers/workspacePathHelpers.ts";
 import { PLAN_RUN_ID_PATTERN } from "../records/recordsPathHelpers.ts";
 import type { CreatePlanningGuardRuntimeOptions } from "./readPolicy.types.ts";
 import { PLAN_CORRELATION_PATTERN } from "./readPolicyArgvHelpers.ts";
 
 type PlanningRuntimeState = {
-  sessionStartAttempted: boolean;
-  activeWorkspace: Workspace | undefined;
-  failureReason: string | undefined;
+  readonly readiness: PinnedReadiness;
   nextPromptOrdinal: number;
   readonly runOrdinals: WeakMap<Run, number>;
   readonly emittedRuns: WeakSet<Run>;
   readonly admittedReads: WeakMap<Run, Map<string, AdmittedPlanningRead>>;
   readonly seenReadCallIds: WeakMap<Run, Set<string>>;
 };
-
-/** Checks whether `birdHome` overlaps any protected root path or identity. */
-function _hasHomeBoundaryOverlap(
-  options: Readonly<{
-    workspace: Workspace;
-    protectedRoots: readonly string[];
-  }>,
-): boolean {
-  const { workspace, protectedRoots } = options;
-  const isCaseInsensitive = workspace.isCaseInsensitive;
-  const overlapsPath = protectedRoots.some((rootPath) => {
-    return (
-      isPathWithin({
-        parent: rootPath,
-        child: workspace.birdHome,
-        isCaseInsensitive,
-      }) ||
-      isPathWithin({
-        parent: workspace.birdHome,
-        child: rootPath,
-        isCaseInsensitive,
-      })
-    );
-  });
-  const collidesIdentity =
-    areIdentitiesEqual({
-      left: workspace.birdHomeIdentity,
-      right: workspace.cwdIdentity,
-    }) ||
-    workspace.gitIdentities.some((gitIdentity) => {
-      return areIdentitiesEqual({
-        left: workspace.birdHomeIdentity,
-        right: gitIdentity,
-      });
-    });
-  return overlapsPath || collidesIdentity;
-}
-
-/**
- * Validates that a `createWorkspace()` snapshot is safe for read-only planning
- * (valid Git discovery, cwd outside Git admin dirs, and non-overlapping home).
- */
-export function validatePlanningWorkspaceBoundary(
-  workspace: Readonly<Workspace>,
-): string | undefined {
-  if (workspace.git.status === "error") {
-    return workspace.git.reason;
-  }
-  const isCaseInsensitive = workspace.isCaseInsensitive;
-  const protectedRoots = [workspace.cwd, workspace.lexicalCwd];
-  if (workspace.git.status === "repo") {
-    const { topLevel, gitDir, gitCommonDir } = workspace.git;
-    if (
-      isPathWithin({
-        parent: gitDir,
-        child: workspace.cwd,
-        isCaseInsensitive,
-      }) ||
-      isPathWithin({
-        parent: gitCommonDir,
-        child: workspace.cwd,
-        isCaseInsensitive,
-      })
-    ) {
-      return "Planning workspace cwd must not reside inside a Git admin directory.";
-    }
-    if (
-      !isPathWithin({
-        parent: topLevel,
-        child: workspace.cwd,
-        isCaseInsensitive,
-      })
-    ) {
-      return "Planning workspace cwd lies outside its Git top-level.";
-    }
-    protectedRoots.push(topLevel, gitDir, gitCommonDir);
-  }
-  return _hasHomeBoundaryOverlap({ workspace, protectedRoots })
-    ? "Bird home must not overlap workspace cwd, repository, or Git admin roots."
-    : undefined;
-}
-
-/** Builds readiness and workspace-activation methods for planning runtime. */
-function _createPlanningStateMethods(
-  state: PlanningRuntimeState,
-): Pick<
-  PlanningGuardRuntime,
-  | "isReady"
-  | "getWorkspace"
-  | "markSessionStartAttempted"
-  | "activateReady"
-  | "markFailed"
-  | "getFailureReason"
-> {
-  return {
-    isReady: () => {
-      return (
-        state.failureReason === undefined && state.activeWorkspace !== undefined
-      );
-    },
-    getWorkspace: () => {
-      return state.activeWorkspace;
-    },
-    markSessionStartAttempted: () => {
-      if (state.sessionStartAttempted) {
-        return false;
-      }
-      state.sessionStartAttempted = true;
-      return true;
-    },
-    activateReady: (workspace) => {
-      if (state.failureReason === undefined) {
-        state.activeWorkspace = workspace;
-      }
-    },
-    markFailed: (reason) => {
-      state.failureReason ??= reason;
-      state.activeWorkspace = undefined;
-    },
-    getFailureReason: () => {
-      return state.failureReason;
-    },
-  };
-}
 
 /** Builds per-prompt ordinal registration and single-emission methods. */
 function _createPlanningOrdinalMethods(
@@ -159,10 +30,7 @@ function _createPlanningOrdinalMethods(
 > {
   return {
     registerRunPrompt: (run) => {
-      if (
-        state.failureReason !== undefined ||
-        state.activeWorkspace === undefined
-      ) {
+      if (!state.readiness.isReady()) {
         return undefined;
       }
       state.nextPromptOrdinal += 1;
@@ -195,9 +63,8 @@ function _recordRunAdmittedRead(
 ): boolean {
   const { state, run, toolCallId, admission } = options;
   if (
-    state.failureReason !== undefined ||
-    state.activeWorkspace === undefined ||
-    state.activeWorkspace !== admission.workspace ||
+    !state.readiness.isReady() ||
+    state.readiness.getWorkspace() !== admission.workspace ||
     state.runOrdinals.get(run) === undefined ||
     toolCallId.trim() === ""
   ) {
@@ -227,8 +94,7 @@ function _createPlanningAdmissionMethods(
     },
     consumeAdmittedRead: ({ run, toolCallId }) => {
       if (
-        state.failureReason !== undefined ||
-        state.activeWorkspace === undefined ||
+        !state.readiness.isReady() ||
         state.runOrdinals.get(run) === undefined
       ) {
         return undefined;
@@ -236,7 +102,8 @@ function _createPlanningAdmissionMethods(
       const pending = state.admittedReads.get(run);
       const entry = pending?.get(toolCallId);
       pending?.delete(toolCallId);
-      return entry !== undefined && entry.workspace === state.activeWorkspace
+      return entry !== undefined &&
+        entry.workspace === state.readiness.getWorkspace()
         ? entry
         : undefined;
     },
@@ -254,10 +121,9 @@ export function createPlanningGuardRuntime(
   if (!PLAN_CORRELATION_PATTERN.test(binding.correlation)) {
     throw new Error("Planning guard binding requires a valid correlation.");
   }
+  const readiness = createPinnedReadiness();
   const state: PlanningRuntimeState = {
-    sessionStartAttempted: false,
-    activeWorkspace: undefined,
-    failureReason: undefined,
+    readiness,
     nextPromptOrdinal: 0,
     runOrdinals: new WeakMap(),
     emittedRuns: new WeakSet(),
@@ -275,7 +141,7 @@ export function createPlanningGuardRuntime(
       binding.makeWorkspacePathFromInputFn ?? makeWorkspacePathFromInput,
     openReadFileFn: binding.openReadFileFn ?? open,
     resolveRealCwdFn,
-    ..._createPlanningStateMethods(state),
+    ...readiness,
     ..._createPlanningOrdinalMethods(state),
     ..._createPlanningAdmissionMethods(state),
   };

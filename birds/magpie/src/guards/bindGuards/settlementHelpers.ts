@@ -6,12 +6,18 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { recordAssistantStopReason } from "../evidence/completion/completionHelpers.ts";
 import type { Run } from "./bindGuards.types.ts";
+import {
+  createBuildStepResult,
+  emitBuildStepSettled,
+  type BuildStepResult,
+} from "./buildHooksHelpers.ts";
 import { isRunReportable } from "./evidenceEligibilityHelpers.ts";
 import { settleChecks } from "./evidenceHooksHelpers/evidenceHooksHelpers.ts";
 import {
   findExhaustedBudget,
   hasPendingContextMessages,
   isContextAborted,
+  isEvidenceBound,
   isSessionActiveAndUnblocked,
   notifyHandBackSafely,
   rememberControllerSessionManager,
@@ -234,21 +240,33 @@ async function _settleGuardOnlyRun(
   await _reportSettledGuardStop({ controller, run, ctx: context, mode });
 }
 
-/** Settles a run when evidence checks are bound via `readChecks`. */
+/**
+ * Settles a run when evidence checks are bound, and reports its verdict.
+ *
+ * Returns how the step ended in build mode, and `undefined` otherwise.
+ */
 async function _settleWithEvidenceGate(
   options: Readonly<SettleWithEvidenceGateOptions>,
-): Promise<void> {
+): Promise<BuildStepResult | undefined> {
   const { controller, run, event, ctx, mode } = options;
   const verdict = await settleChecks({ controller, run, event });
   const snapshot = run.freeze();
+  const stepResult = createBuildStepResult({
+    controller,
+    run,
+    event,
+    verdict,
+    snapshot,
+  });
   if (!isRunReportable({ controller, run })) {
-    return;
+    return stepResult;
   }
   if (snapshot.stopReason !== undefined) {
     await _reportSettledGuardStop({ controller, run, ctx, mode });
-    return;
+    return stepResult;
   }
   reportChecks({ ctx, mode, verdict, controller });
+  return stepResult;
 }
 
 /**
@@ -276,18 +294,26 @@ export async function onAgentSettledHook(
   rememberControllerSessionManager({ controller, ctx });
   run.setContext(ctx);
   const mode = run.getMode();
+  let stepResult: BuildStepResult | undefined;
   try {
-    if (controller.options.readChecks === undefined) {
+    if (!isEvidenceBound(controller)) {
       await _settleGuardOnlyRun({ controller, run, event, ctx, mode });
       return;
     }
-    await _settleWithEvidenceGate({ controller, run, event, ctx, mode });
+    stepResult = await _settleWithEvidenceGate({
+      controller,
+      run,
+      event,
+      ctx,
+      mode,
+    });
   } finally {
     controller.settlingRuns.delete(run);
     if (controller.activeRun === run) {
       controller.activeRun = undefined;
     }
     await run.closeLedgerOnce();
+    emitBuildStepSettled({ controller, run, ctx, result: stepResult });
     run.dispose();
   }
 }

@@ -3293,8 +3293,9 @@ stores the record ID under `runId` for both collections.
 
 `birds/magpie/src/rpcChild/` holds the parent-side process code that M6 wrote for
 planning, so that a build child is launched, read, and stopped the same way
-instead of by a second copy. This is only the process layer: planning uses it
-today, and no build child exists yet.
+instead of by a second copy. Planning uses it today, and nothing starts a
+[build child](#m7-build-mode) yet. One file, `childLaunchArgvHelpers.ts`, runs in
+the child: it checks the fixed launch arguments of both modes.
 
 | Shared code owns                                              | Each workflow keeps                                         |
 | ------------------------------------------------------------- | ----------------------------------------------------------- |
@@ -3558,7 +3559,7 @@ itself unreadable, the next build says so and names the file to delete.
 During a build, only Magpie itself commits and publishes. The model's `bash`
 calls, the declared checks, and a reviewer's commands may read Git, but not write
 it. `birds/magpie/src/guards/safety/buildCommandPolicy/` holds that rule.
-Nothing binds it yet, so ordinary and planning launches behave as before.
+[Build mode](#m7-build-mode) always uses it. Ordinary and planning launches do not.
 
 | File                              | Holds                                                                   |
 | --------------------------------- | ----------------------------------------------------------------------- |
@@ -3676,7 +3677,9 @@ These are the known gaps:
 - **Scripts:** `bash release.sh`, `make release`, `npm run release`, and code run
   by an interpreter.
 - **Other tools:** `npm version` commits and tags, and a publishing tool that is
-  not in the list is not recognized.
+  not in the list is not recognized. Neither are some commands of listed tools that
+  change what is published: `podman artifact push`, `podman farm build`,
+  `npm unpublish`, `npm dist-tag`, `cargo yank`, and `gem yank`.
 - **Hidden command names:** `$TOOL push`, `$(which git) push`, `echo ... | sh`,
   `trap '...' EXIT`, starters that are not listed, such as `ssh`, `npx -c '...'`,
   or `bun exec '...'`, a script from a variable behind a runner, as in
@@ -3688,8 +3691,18 @@ These are the known gaps:
   `sh -c "$1" _ 'git push'` or `bash <<< "$1"`, and a `shift` by more than five.
 - **Unusual spellings:** `{git,push}`, which Bash expands to a command, a command
   substitution that starts like arithmetic, as in `(echo $((git push) ))`, and an
-  array with a shell keyword, as in `A=(case in a) git push`. Also a redirect behind
-  two closing brackets, as in `( (cat) ) < <(git push)`.
+  array with a shell keyword, as in `A=(case in a) git push`.
+- **Redirects after some subshells:** A substitution in a redirect is missed when
+  the subshell's `)` follows a newline, a `;`, or another `)`, as in
+  `(cat;) < <(git push)` and `( (cat) ) < <(git push)`. This includes the usual
+  layout with the `)` on its own line:
+
+  ```sh
+  (
+    cat
+  ) < <(git push)
+  ```
+
 - **Hidden options:** Options that come from a variable or that `xargs` reads from
   its input, such as `--output` for an allowed Git command.
 - **Pushes outside the command line:** A bake or Compose file that pushes on its
@@ -3697,3 +3710,82 @@ These are the known gaps:
   sends to a registry.
 - **Configured programs:** An allowed Git command can start a program that the Git
   configuration, a `-c` option, or a variable such as `GIT_EXTERNAL_DIFF` names.
+
+## M7 Build Mode
+
+A build runs all its tasks in one child process, but each task has its own checks.
+Build mode binds M4's guards and M5's evidence gate to such a child and takes the
+checks from a file that the parent writes before each prompt. No parent starts this
+child yet.
+
+| File under `birds/magpie/src/`                   | Holds                                                     |
+| ------------------------------------------------ | --------------------------------------------------------- |
+| `delivery/buildChild/buildChildArgvHelpers.ts`   | The fixed launch arguments                                |
+| `delivery/buildChild/stepFileHelpers.ts`         | Reads and validates `step.json`                           |
+| `delivery/buildChild/buildStatusHelpers.ts`      | The `magpie-build` status that the child sends            |
+| `delivery/buildChild/createBuildGuardRuntime.ts` | Which step a run has, and whether it settled              |
+| `guards/bindGuards/buildHooksHelpers.ts`         | Turns a verdict into a step outcome                       |
+| `guards/bindGuards/pinnedMode/`                  | Startup checks and refusals that planning and build share |
+| `rpcChild/childLaunchArgvHelpers.ts`             | The argument parser that planning and build share         |
+
+### Launch
+
+The child accepts exactly
+`--mode rpc --no-session --magpie-build-rpc <buildId>.<nonce>`, after the flags that
+Magpie's own launcher adds. The nonce is new for each child. The lock extension pins
+the mode when it first loads and confirms the flag that pi parsed at
+`session_start`.
+
+- **No way back to coding:** Malformed arguments, `--magpie-checks`, a planning
+  flag, and a second session all block model chat for the rest of the process. A
+  reload that lost its arguments is refused too.
+- **Refused in a ready child:** Session switches and direct shell commands. Both
+  also fail the child, so it takes no more prompts.
+- **What stays ordinary:** The model, tools, and extension list. Only the command
+  policy differs, for the model's commands and the declared checks alike.
+
+### Steps
+
+`builds/<id>/step.json` holds the build ID, nonce, step number, kind, checks, and
+their digest, in at most 64 KiB. The child reads it once at the start of every run,
+before any command or model request, and keeps the checks for all repairs of that
+run. The parent must write a new step before each prompt.
+
+- **What is refused:** Another build or nonce, a digest that does not match, more
+  than 16 checks, and any number but the next one. The first step sets the number,
+  because a child can start in the middle of a build.
+- **No checks:** An empty list is valid. The step ends as `omitted`, since the first
+  tasks may have nothing due yet.
+- **`requiresFailing`:** A fix names the check that shows its finding. If that check
+  does not exit with 1 to 125 before the model starts, the run ends as
+  `not-reproduced` without a model request. Higher codes mean that the command could
+  not run or was killed.
+- **A late read changes nothing:** If a newer run began meanwhile, the older run's
+  step is dropped and its number is not used up.
+
+The child does not act on `kind` yet, so a prompt runs the model even for a
+`measurement` step.
+
+### Statuses
+
+The child sends `ready` once, after it validated the workspace, and one `settled`
+for each step it accepted. `settled` comes after the ledger is closed, so the parent
+can read it at once. `guardRunId` names the folder with the ledger.
+
+| Outcome              | Meaning                                                                      |
+| -------------------- | ---------------------------------------------------------------------------- |
+| `verified`, `failed` | M5's verdict                                                                 |
+| `unverified`         | M5's verdict, and the ledger ends with the same one                          |
+| `omitted`            | No checks, and the model's answer ended normally                             |
+| `not-reproduced`     | The check in `requiresFailing` did not fail                                  |
+| `stopped`            | A guard stop, an abort, a broken-off answer without checks, or a lost ledger |
+
+A refused step and a runtime failure, such as a lost model, send no `settled`. The
+parent must treat a missing status as a failure.
+
+### Check limits
+
+A ledger may hold 16 checks, because a fix also runs the finding's command and those
+of earlier fixes. `--magpie-checks`, saved plans, and M6's baselines keep their limit
+of 8. `loadBaseline()` and `decodeLedgerLines()` use 8 unless the caller passes
+`maxChecks`, so a reader of build ledgers must pass `MAX_LEDGER_CHECKS`.
