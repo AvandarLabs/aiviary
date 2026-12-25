@@ -1,8 +1,6 @@
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
-import type {
-  ConversationSpawnFn,
-  RpcChildState,
-} from "../../rpcChild/rpcChild.types.ts";
+import type { ConversationSpawnFn } from "../../rpcChild/rpcChild.types.ts";
+import type { RpcConversationState } from "../../rpcChild/rpcConversationHelpers.ts";
 import type {
   VisibleRead,
   VisibleReadTracker,
@@ -58,20 +56,11 @@ export type ActivePromptState = {
   reject: (error: Error) => void;
 };
 
-/** Pending startup readiness promise. */
-export type StartupState = {
-  resolve: () => void;
-  reject: (error: Error) => void;
-};
-
 /** Shared child state plus what one planning conversation tracks itself. */
-export type ConversationState = RpcChildState & {
+export type ConversationState = RpcConversationState & {
   readonly scope: WorkspaceScope;
   readonly runId: string;
   readonly correlation: string;
-  sawRuntimeStartupStatus: boolean;
   promptOrdinal: number;
-  startup: StartupState | undefined;
   activePrompt: ActivePromptState | undefined;
-  closePromise: Promise<void> | undefined;
 };

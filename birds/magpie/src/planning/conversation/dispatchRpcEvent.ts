@@ -1,15 +1,17 @@
 import {
+  checkPromptResponse,
+  completeRpcStartup,
+  onRpcRuntimeStatus,
+} from "../../rpcChild/rpcConversationHelpers.ts";
+import {
   clearRpcChildDeadline,
   failRpcChild,
-  failStartupWithStderr,
 } from "../../rpcChild/rpcProcessHelpers.ts";
-import { clearStartupStderr } from "../../rpcChild/rpcStderrHelpers.ts";
 import { MAGPIE_RUNTIME_STATUS_KEY } from "../../runtime/session/buildStatus.ts";
 import {
   MAGPIE_PLAN_STATUS_KEY,
   parsePlanningStatusText,
 } from "../readPolicy/readPolicyStatusHelpers.ts";
-import { isPlainRecord } from "../sharedHelpers/jsonObjectHelpers.ts";
 import type {
   ActivePromptState,
   ConversationState,
@@ -25,22 +27,6 @@ const _FORBIDDEN_DIALOG_METHODS = new Set([
   "input",
   "editor",
 ]);
-
-/** Completes startup once authentic `magpie-plan` ready (ordinal 0) arrives. */
-function _completeStartupIfReady(
-  state: ConversationState,
-  matchesReady: boolean,
-): void {
-  if (!matchesReady || state.startup === undefined) {
-    return;
-  }
-  const startup = state.startup;
-  clearRpcChildDeadline(state);
-  state.startup = undefined;
-  state.phase = "idle";
-  clearStartupStderr(state);
-  startup.resolve();
-}
 
 /** Records one authenticated `settled` planning status on `activePrompt`. */
 function _recordSettledPlanningStatus(
@@ -73,10 +59,13 @@ function _onPlanningStatusUpdate(
     payload.correlation === state.correlation &&
     payload.cwd === state.scope.cwd;
   if (state.phase === "starting") {
-    _completeStartupIfReady(
-      state,
-      matchesMeta && payload.phase === "ready" && payload.promptOrdinal === 0,
-    );
+    if (
+      matchesMeta &&
+      payload.phase === "ready" &&
+      payload.promptOrdinal === 0
+    ) {
+      completeRpcStartup(state);
+    }
     return;
   }
   if (payload?.phase === "ready") {
@@ -94,33 +83,6 @@ function _onPlanningStatusUpdate(
   ) {
     _recordSettledPlanningStatus(state.activePrompt, payload.promptOrdinal);
   }
-}
-
-/** Tracks `magpie-runtime` progression and fails on latched blocks. */
-function _onRuntimeStatusUpdate(
-  state: ConversationState,
-  statusText: unknown,
-): void {
-  if (typeof statusText !== "string") {
-    return;
-  }
-  if (statusText.startsWith("ready ·") || statusText.startsWith("waiting ·")) {
-    state.sawRuntimeStartupStatus = true;
-    return;
-  }
-  if (!statusText.startsWith("blocked ·")) {
-    return;
-  }
-  if (state.phase === "starting" && !state.sawRuntimeStartupStatus) {
-    state.sawRuntimeStartupStatus = true;
-    return;
-  }
-  const fallbackMessage = `Magpie planning runtime preflight or session blocked: ${statusText}`;
-  if (state.phase === "starting") {
-    failStartupWithStderr({ state, fallbackMessage, sendAbort: true });
-    return;
-  }
-  failRpcChild({ state, error: new Error(fallbackMessage) });
 }
 
 /** Handles one `extension_ui_request` event from the RPC stream. */
@@ -142,7 +104,7 @@ function _onExtensionUiRequest(
     return;
   }
   if (event["statusKey"] === MAGPIE_RUNTIME_STATUS_KEY) {
-    _onRuntimeStatusUpdate(state, event["statusText"]);
+    onRpcRuntimeStatus({ state, statusText: event["statusText"] });
     return;
   }
   if (event["statusKey"] === MAGPIE_PLAN_STATUS_KEY) {
@@ -150,86 +112,26 @@ function _onExtensionUiRequest(
   }
 }
 
-/** Validates a correlated `prompt` RPC response for `activePrompt`. */
-function _acceptPromptResponse(
-  state: ConversationState,
-  activePrompt: ActivePromptState,
-  event: Readonly<Record<string, unknown>>,
-): void {
-  if (activePrompt.responseReceived) {
-    failRpcChild({
-      state,
-      error: new Error(
-        "Received duplicate RPC response for active planning prompt.",
-      ),
-    });
-    return;
-  }
-  activePrompt.responseReceived = true;
-  if (event["success"] !== true) {
-    const errorMessage =
-      typeof event["error"] === "string"
-        ? event["error"]
-        : "Prompt preflight failed.";
-    failRpcChild({
-      state,
-      error: new Error(`Planning prompt rejected: ${errorMessage}`),
-    });
-    return;
-  }
-  const data = event["data"];
-  const disposition = isPlainRecord(data) ? data["disposition"] : undefined;
-  if (disposition !== "started") {
-    failRpcChild({
-      state,
-      error: new Error(
-        `Planning prompt was not started (disposition=${String(disposition)}).`,
-      ),
-    });
-    return;
-  }
-  activePrompt.started = true;
-}
-
 /** Validates an incoming RPC `response` line against the active prompt. */
 function _onRpcResponse(
   state: ConversationState,
   event: Readonly<Record<string, unknown>>,
 ): void {
-  const id = event["id"];
-  if (
-    event["command"] === "abort" &&
-    typeof id === "string" &&
-    state.abortCommandIds.has(id)
-  ) {
+  const { activePrompt } = state;
+  const result = checkPromptResponse({
+    state,
+    event,
+    activePrompt,
+    expectedDisposition: "started",
+  });
+  if (result.kind === "failed") {
+    failRpcChild({ state, error: new Error(result.reason) });
     return;
   }
-  if (event["command"] === "parse" && event["success"] === false) {
-    failRpcChild({
-      state,
-      error: new Error("Planning RPC child reported a protocol parse fault."),
-    });
-    return;
+  if (result.kind === "accepted" && activePrompt !== undefined) {
+    activePrompt.responseReceived = true;
+    activePrompt.started = true;
   }
-  if (state.phase !== "prompting" || state.activePrompt === undefined) {
-    failRpcChild({
-      state,
-      error: new Error(
-        "Received unexpected RPC response while no prompt was active.",
-      ),
-    });
-    return;
-  }
-  if (id !== state.activePrompt.commandId || event["command"] !== "prompt") {
-    failRpcChild({
-      state,
-      error: new Error(
-        "Received mismatched RPC command response during prompt.",
-      ),
-    });
-    return;
-  }
-  _acceptPromptResponse(state, state.activePrompt, event);
 }
 
 /** Validates complete authenticated settlement on `agent_settled`. */

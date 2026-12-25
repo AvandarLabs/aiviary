@@ -10,16 +10,14 @@ import type {
 } from "../../rpcChild/rpcChild.types.ts";
 import { attachRpcChildListeners } from "../../rpcChild/rpcListenerHelpers.ts";
 import {
-  armRpcChildDeadline,
-  failRpcChild,
-  failStartupWithStderr,
-  teardownAndReap,
-  writeJsonLineSafely,
-} from "../../rpcChild/rpcProcessHelpers.ts";
+  awaitRpcReadiness,
+  closeRpcConversation,
+  findPromptProblem,
+  sendRpcPrompt,
+} from "../../rpcChild/rpcConversationHelpers.ts";
 import { createVisibleReadTracker } from "../citations/citationsHelpers.ts";
 import { PLAN_CORRELATION_PATTERN } from "../readPolicy/readPolicyArgvHelpers.ts";
 import { PLAN_RUN_ID_PATTERN } from "../records/recordsPathHelpers.ts";
-import { isWellFormedUtf16 } from "../sharedHelpers/jsonObjectHelpers.ts";
 import type {
   ActivePromptState,
   Conversation,
@@ -86,39 +84,6 @@ function _assertValidOpenInputs(
   }
 }
 
-/** Checks preconditions before sending a serial prompt on `state`. */
-function _validatePromptPreconditions(
-  state: ConversationState,
-  message: string,
-): Error | undefined {
-  if (
-    typeof message !== "string" ||
-    message.trim().length === 0 ||
-    !isWellFormedUtf16(message)
-  ) {
-    return new Error("Planning prompt message must be nonblank valid Unicode.");
-  }
-  if (state.idleFailure !== undefined) {
-    return state.idleFailure;
-  }
-  if (state.phase === "prompting") {
-    return new Error(
-      "Planning conversation allows only one active prompt at a time.",
-    );
-  }
-  if (state.phase !== "idle") {
-    return new Error(
-      "Planning conversation is closed and cannot accept prompts.",
-    );
-  }
-  if (state.signal?.aborted) {
-    const cancelError = new Error("Planning conversation was cancelled.");
-    failRpcChild({ state, error: cancelError });
-    return cancelError;
-  }
-  return undefined;
-}
-
 /** Creates fresh per-prompt mutable tracking state. */
 function _createActivePromptState(
   options: Readonly<CreateActivePromptStateOptions>,
@@ -139,29 +104,12 @@ function _createActivePromptState(
   };
 }
 
-/** Fails the conversation when prompt `ordinal` does not settle in time. */
-function _armPromptDeadline(state: ConversationState, ordinal: number): void {
-  const { promptTimeoutMs } = state.timeouts;
-  armRpcChildDeadline({
-    state,
-    timeoutMs: promptTimeoutMs,
-    onExpired: () => {
-      failRpcChild({
-        state,
-        error: new Error(
-          `Planning prompt ${ordinal} timed out after ${promptTimeoutMs} ms.`,
-        ),
-      });
-    },
-  });
-}
-
 /** Sends one serial planning prompt and awaits authenticated settlement. */
 async function _sendPlanningPrompt(
   state: ConversationState,
   message: string,
 ): Promise<ConversationPromptResult> {
-  const preError = _validatePromptPreconditions(state, message);
+  const preError = findPromptProblem({ state, message });
   if (preError !== undefined) {
     if (state.teardownPromise !== undefined) {
       await state.teardownPromise;
@@ -178,60 +126,8 @@ async function _sendPlanningPrompt(
       resolve,
       reject,
     });
-    state.phase = "prompting";
-    _armPromptDeadline(state, ordinal);
-    if (
-      !writeJsonLineSafely({
-        state,
-        payload: { id: commandId, type: "prompt", message },
-      })
-    ) {
-      failRpcChild({
-        state,
-        error: new Error("Failed to write prompt to planning RPC child stdin."),
-        sendAbort: false,
-      });
-    }
+    sendRpcPrompt({ state, ordinal, commandId, message });
   });
-}
-
-/** Closes the planning RPC conversation idempotently and rejects bad exits. */
-function _closePlanningConversation(state: ConversationState): Promise<void> {
-  if (state.closePromise !== undefined) {
-    return state.closePromise;
-  }
-  state.closePromise = (async (): Promise<void> => {
-    if (state.phase === "prompting") {
-      failRpcChild({
-        state,
-        error: new Error("Planning conversation closed before prompt settled."),
-      });
-    }
-    if (state.failedByOperation) {
-      await teardownAndReap({ state, sendAbort: false });
-      return;
-    }
-    if (state.idleFailure !== undefined) {
-      await teardownAndReap({ state, sendAbort: true });
-      throw state.idleFailure;
-    }
-    const outcome = await teardownAndReap({ state, sendAbort: false });
-    if (outcome.spawnError !== undefined) {
-      throw new Error("Planning RPC child process errored during shutdown.", {
-        cause: outcome.spawnError,
-      });
-    }
-    if (
-      state.escalatedToSignal ||
-      outcome.signal !== undefined ||
-      outcome.code !== 0
-    ) {
-      throw new Error(
-        `Planning RPC child exited abnormally (code=${String(outcome.code)}, signal=${String(outcome.signal)}).`,
-      );
-    }
-  })();
-  return state.closePromise;
 }
 
 /** Rejects whichever startup or prompt is pending once the child is gone. */
@@ -276,25 +172,6 @@ function _createConversationState(
   return state;
 }
 
-/** Arms the startup deadline and returns the readiness promise. */
-function _awaitReadiness(state: ConversationState): Promise<void> {
-  const { startupTimeoutMs } = state.timeouts;
-  armRpcChildDeadline({
-    state,
-    timeoutMs: startupTimeoutMs,
-    onExpired: () => {
-      failStartupWithStderr({
-        state,
-        fallbackMessage: `Planning RPC child timed out waiting for readiness after ${startupTimeoutMs} ms.`,
-        sendAbort: true,
-      });
-    },
-  });
-  return new Promise<void>((resolve, reject) => {
-    state.startup = { resolve, reject };
-  });
-}
-
 /**
  * Spawns one isolated Magpie planning RPC child with the fixed planning RPC
  * argv suffix, fresh correlation nonce, canonical cwd/home, private pipes,
@@ -324,7 +201,7 @@ export async function openConversation(
     isDetached,
     timeouts,
   });
-  const readyPromise = _awaitReadiness(state);
+  const readyPromise = awaitRpcReadiness(state);
   attachRpcChildListeners(state);
   await readyPromise;
   return {
@@ -332,7 +209,7 @@ export async function openConversation(
       return _sendPlanningPrompt(state, message);
     },
     close: () => {
-      return _closePlanningConversation(state);
+      return closeRpcConversation(state);
     },
   };
 }

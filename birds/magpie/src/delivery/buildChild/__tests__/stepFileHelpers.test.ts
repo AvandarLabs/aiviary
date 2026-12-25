@@ -1,4 +1,4 @@
-import { chmod, symlink, writeFile } from "node:fs/promises";
+import { chmod, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -13,6 +13,7 @@ import {
   assertExpectedStep,
   parseBuildStep,
   readStepFile,
+  writeStepFile,
 } from "../stepFileHelpers.ts";
 import {
   BUILD_TEST_ID,
@@ -194,4 +195,33 @@ describe("assertExpectedStep", () => {
       }).toThrow(`is a ${kind} step`);
     },
   );
+});
+
+describe("writeStepFile", () => {
+  it("replaces the step with one that the child can read", async () => {
+    const { scope, buildFolder } = await _createStepFixture();
+    const secondStep = makeBuildStep({
+      stepNumber: 2,
+      checks: makeNumberedChecks(1),
+    });
+    await writeStepFile({ scope, step: makeBuildStep() });
+    await writeStepFile({ scope, step: secondStep });
+
+    expect(await readStepFile({ scope, buildId: BUILD_TEST_ID })).toEqual(
+      secondStep,
+    );
+    const { mode } = await stat(join(buildFolder, STEP_FILE_NAME));
+    expect(mode & 0o777).toBe(0o600);
+  });
+
+  it("does not write a step that the child would refuse", async () => {
+    const { scope } = await _createStepFixture();
+    const step = makeBuildStep({ checks: makeNumberedChecks(1) });
+    await writeStepFile({ scope, step });
+
+    await expect(
+      writeStepFile({ scope, step: { ...step, checks: [] } }),
+    ).rejects.toThrow(/digest/);
+    expect(await readStepFile({ scope, buildId: BUILD_TEST_ID })).toEqual(step);
+  });
 });

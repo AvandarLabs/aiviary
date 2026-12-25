@@ -44,8 +44,10 @@ const _LOST_RUN_RESULT: BuildStepResult = {
   reason: "Magpie lost the run before it could check the step.",
 };
 
-/** Builds the advice shown when a build child stops. */
-export function buildResumeFix(build: Readonly<BuildGuardRuntime>): string {
+/** Builds the advice shown when a build stops. */
+export function buildResumeFix(
+  build: Readonly<Pick<BuildGuardRuntime, "buildId">>,
+): string {
   return `Resume the build with \`magpie --magpie-build --resume ${build.buildId}\`.`;
 }
 

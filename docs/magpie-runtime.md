@@ -3293,9 +3293,9 @@ stores the record ID under `runId` for both collections.
 
 `birds/magpie/src/rpcChild/` holds the parent-side process code that M6 wrote for
 planning, so that a build child is launched, read, and stopped the same way
-instead of by a second copy. Planning uses it today, and nothing starts a
-[build child](#m7-build-mode) yet. One file, `childLaunchArgvHelpers.ts`, runs in
-the child: it checks the fixed launch arguments of both modes.
+instead of by a second copy. Planning uses it, and so does the parent of a
+[build child](#m7-running-a-build-step). One file, `childLaunchArgvHelpers.ts`, runs
+in the child: it checks the fixed launch arguments of both modes.
 
 | Shared code owns                                              | Each workflow keeps                                         |
 | ------------------------------------------------------------- | ----------------------------------------------------------- |
@@ -3333,10 +3333,14 @@ the child: it checks the fixed launch arguments of both modes.
   prefix, so planning errors and its `plan-abort-<n>` commands are exactly those of
   M6, and build errors read "Build RPC child ...".
 
+- **Conversations:** `rpcConversationHelpers.ts` holds what every serial conversation
+  does the same way: wait for readiness, watch the runtime status, send one prompt at
+  a time, match its response, and close. `RpcConversationState` is `RpcChildState` plus
+  the fields for that.
+
 In `birds/magpie/src/planning/conversation/`, `openConversation()`,
 `dispatchRpcEvent()`, and `spawnPlanningChildProcess()` keep their signatures and
-messages. `ConversationState` is the shared `RpcChildState` plus planning's own
-fields.
+messages. `ConversationState` is `RpcConversationState` plus planning's own fields.
 
 ## M7 Build Records and Check Schedule
 
@@ -3715,13 +3719,13 @@ These are the known gaps:
 
 A build runs all its tasks in one child process, but each task has its own checks.
 Build mode binds M4's guards and M5's evidence gate to such a child and takes the
-checks from a file that the parent writes before each prompt. No parent starts this
-child yet.
+checks from a file that the parent writes before each prompt. The parent's side is in
+[Running a Build Step](#m7-running-a-build-step).
 
 | File under `birds/magpie/src/`                   | Holds                                                     |
 | ------------------------------------------------ | --------------------------------------------------------- |
 | `delivery/buildChild/buildChildArgvHelpers.ts`   | The fixed launch arguments                                |
-| `delivery/buildChild/stepFileHelpers.ts`         | Reads and validates `step.json`                           |
+| `delivery/buildChild/stepFileHelpers.ts`         | Writes, reads, and validates `step.json`                  |
 | `delivery/buildChild/buildStatusHelpers.ts`      | The `magpie-build` status that the child sends            |
 | `delivery/buildChild/createBuildGuardRuntime.ts` | Which step a run has, and whether it settled              |
 | `guards/bindGuards/buildHooksHelpers.ts`         | Turns a verdict into a step outcome                       |
@@ -3853,3 +3857,63 @@ A ledger may hold 16 checks, because a fix also runs the finding's command and t
 of earlier fixes. `--magpie-checks`, saved plans, and M6's baselines keep their limit
 of 8. `loadBaseline()` and `decodeLedgerLines()` use 8 unless the caller passes
 `maxChecks`, so a reader of build ledgers must pass `MAX_LEDGER_CHECKS`.
+
+## M7 Running a Build Step
+
+The parent's side of a step is in `birds/magpie/src/delivery/conversation/` and
+`birds/magpie/src/delivery/runStep/`. `openBuildConversation()` starts one build child,
+and `runStep()` runs one step in it. No command calls them yet.
+
+### Talking to the child
+
+| Step        | What is sent            | What must arrive                                               |
+| ----------- | ----------------------- | -------------------------------------------------------------- |
+| Model       | The task's message      | Response `started`, one `settled` status, then `agent_settled` |
+| Measurement | `/magpie-build-measure` | One `settled` status, then response `handled`                  |
+
+- **Every status must fit:** Its build ID, nonce, folder, and step number must be those
+  of the running step. A second status, or model work after it, fails the step.
+- **Anything unexpected closes the child:** This covers `select`, `input`, and `editor`
+  requests, an extension error, a protocol fault, and an early exit. The step is
+  rejected only after the child has exited.
+- **Aborted runs:** A guard stop also aborts the run. An aborted run may therefore end
+  as `stopped`, `not-reproduced`, or `unverified`, but not with another outcome.
+- **Consent:** `askConsent` shows the question. Only `true` approves. A refusal, an
+  error, the end of the step, or 60 seconds without an answer refuse the command, and
+  the `signal` of the question then aborts.
+- **Progress:** `onProgress` receives tool names with their path or command, escaped and
+  cut to one line, and compactions. It never receives message text or reasoning.
+- **Time limit:** The parent waits 65 minutes for a step. The child stops itself after
+  60, so its own report arrives first.
+
+### What `runStep` does
+
+1. Mark the saved files as out of date (`isTreeSaved: false`).
+2. Write `step.json`, scan the files, and send the step.
+3. Scan the files again, read the ledger, and compare the Git state with `startGit`.
+4. Save the step's record together with the new files.
+
+A step that did not pass is returned with its outcome, evidence, and a reason. The
+caller decides what follows. `runStep` throws a `BuildStopError` when it cannot trust
+the step:
+
+| Problem                                 | Example                                               |
+| --------------------------------------- | ----------------------------------------------------- |
+| The child was lost or cancelled         | It exited early or sent something unexpected          |
+| Its status does not fit                 | `omitted` although the step had checks                |
+| Its ledger disagrees or was changed     | The End says `failed`, the status `verified`          |
+| Files changed while or after checks ran | A check wrote a file, or a process it left behind did |
+| A fix does not match its first check    | The model worked although the finding's check passed  |
+| Git moved                               | `Git HEAD changed during T2.`                         |
+
+- **After a stop:** The child is closed first. Then the files are saved and the step is
+  recorded as `stopped`, so the build's own partial work is not taken for a hand edit.
+  If the files before the step could not be read, the last saved ones stay and
+  `isTreeSaved` stays `false`.
+- **Checks that did not finish:** The reason names the check, for example
+  `Check dates did not finish (denied).` A refusal is never reported as changed files.
+- **Steps without checks:** They have no ledger. The child's snapshot must list the files
+  that the parent saw before the step. Without a snapshot no file may have changed, and
+  a measurement may never change one.
+- **What the caller still does:** Check `evidence.isComplete` of a measurement, save the
+  build's `stopped` state and its `stop`, and close the child after its last step.

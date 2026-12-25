@@ -1,0 +1,302 @@
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanupCheckpointTestFixtures,
+  createCheckpointTempFixture,
+} from "../../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
+import type { Check } from "../../../guards/evidence/declarations/declarationsHelpers.ts";
+import { createWorkspace } from "../../../guards/safety/workspacePathHelpers/launchLayoutHelpers.ts";
+import { BUILD_TEST_NONCE } from "../../buildChild/__tests__/buildChildTestHelpers.ts";
+import { readStepFile } from "../../buildChild/stepFileHelpers.ts";
+import type {
+  BuildConversation,
+  SettledBuildStatus,
+} from "../../conversation/buildConversation.types.ts";
+import { BuildStopError } from "../buildStopError.ts";
+import { runStep } from "../runStep.ts";
+import type { DeliveryContext, RunStepOptions } from "../runStep.types.ts";
+import { DATES_CHECK, createDeliveryContext } from "./runStepTestHelpers.ts";
+
+type FakeStep = {
+  /** What the fake child does in place of a real step. */
+  onStep: (cwd: string) => Promise<Partial<SettledBuildStatus>>;
+  signal?: AbortSignal;
+  request?: Partial<RunStepOptions>;
+};
+
+type FakeStepResult = {
+  context: DeliveryContext;
+  close: ReturnType<typeof vi.fn>;
+  result: ReturnType<typeof runStep>;
+};
+
+afterEach(cleanupCheckpointTestFixtures);
+
+/** Runs a step against a fake child in a real workspace and build record. */
+async function _runFakeStep(
+  options: Readonly<FakeStep>,
+): Promise<FakeStepResult> {
+  const fixture = await createCheckpointTempFixture();
+  await mkdir(join(fixture.cwd, "src"), { recursive: true });
+  await writeFile(join(fixture.cwd, "src", "date.ts"), "return null\n");
+  const scope = await createWorkspace(fixture);
+  const context = await createDeliveryContext({
+    scope,
+    entry: "/unused/main.ts",
+    signal: options.signal,
+  });
+  const close = vi.fn(async () => {
+    return undefined;
+  });
+  const conversation: BuildConversation = {
+    nonce: BUILD_TEST_NONCE,
+    sendStep: async ({ stepNumber }) => {
+      return {
+        phase: "settled",
+        buildId: context.getBuild().record.buildId,
+        nonce: BUILD_TEST_NONCE,
+        cwd: scope.cwd,
+        stepNumber,
+        outcome: "omitted",
+        ...(await options.onStep(scope.cwd)),
+      };
+    },
+    close,
+  };
+  const result = runStep({
+    context,
+    conversation,
+    label: "T1",
+    kind: "model",
+    checks: [],
+    message: "Build T1.",
+    ...options.request,
+  });
+  result.catch(() => {
+    return undefined;
+  });
+  return { context, close, result };
+}
+
+/** Returns the stop that ended the step. */
+async function _getStop(
+  result: ReturnType<typeof runStep>,
+): Promise<BuildStopError["stop"]> {
+  const error = await result.then(
+    () => {
+      return undefined;
+    },
+    (cause: unknown) => {
+      return cause;
+    },
+  );
+  if (!(error instanceof BuildStopError)) {
+    throw new Error("The step did not stop the build.", { cause: error });
+  }
+  return error.stop;
+}
+
+describe("runStep saves each step", () => {
+  it("writes the step first and saves the files last", async () => {
+    let savedDuringStep: unknown;
+    let stepFile: unknown;
+    const { context, result } = await _runFakeStep({
+      onStep: async () => {
+        const { scope, getBuild } = context;
+        const { record } = getBuild();
+        savedDuringStep = record.isTreeSaved;
+        stepFile = await readStepFile({ scope, buildId: record.buildId });
+        return {};
+      },
+    });
+    const { step } = await result;
+
+    expect(savedDuringStep).toBe(false);
+    expect(stepFile).toMatchObject({
+      stepNumber: 1,
+      nonce: BUILD_TEST_NONCE,
+      kind: "model",
+      checks: [],
+    });
+    expect(step).toMatchObject({
+      stepNumber: 1,
+      label: "T1",
+      kind: "model",
+      outcome: "omitted",
+      changes: [],
+    });
+    const { record } = context.getBuild();
+    expect(record.steps).toEqual([step]);
+    expect(record.isTreeSaved).toBe(true);
+    expect(record.savedTree?.files).toMatchObject([{ path: "src/date.ts" }]);
+  });
+
+  it("stops when the child is lost, and keeps its partial work", async () => {
+    const { context, close, result } = await _runFakeStep({
+      onStep: async (cwd) => {
+        await writeFile(join(cwd, "src", "date.ts"), "half done\n");
+        throw new Error("Build RPC child exited early.");
+      },
+    });
+
+    expect(await _getStop(result)).toEqual({
+      stage: "T1",
+      reason: "Build RPC child exited early.",
+      fix: expect.stringContaining(
+        `--resume ${context.getBuild().record.buildId}`,
+      ),
+      failingIds: [],
+    });
+    expect(close).toHaveBeenCalled();
+    const { record } = context.getBuild();
+    expect(record.isTreeSaved).toBe(true);
+    expect(record.steps).toMatchObject([
+      {
+        outcome: "stopped",
+        changes: [{ path: "src/date.ts", change: "changed" }],
+      },
+    ]);
+  });
+
+  it("keeps the last saved files when the step never began", async () => {
+    const { context, result } = await _runFakeStep({
+      onStep: async () => {
+        return {};
+      },
+    });
+    await result;
+    const { savedTree } = context.getBuild().record;
+    await rm(join(context.scope.cwd, "src", "date.ts"));
+    await symlink("elsewhere", join(context.scope.cwd, "src", "date.ts"));
+    const sendStep = vi.fn();
+    const stop = await _getStop(
+      runStep({
+        context,
+        conversation: {
+          nonce: BUILD_TEST_NONCE,
+          sendStep,
+          close: async () => {
+            return undefined;
+          },
+        },
+        label: "T2",
+        kind: "model",
+        checks: [],
+        message: "Build T2.",
+      }),
+    );
+
+    expect(stop.reason).toContain("src/date.ts");
+    expect(sendStep).not.toHaveBeenCalled();
+    expect(context.getBuild().record).toMatchObject({
+      savedTree,
+      isTreeSaved: false,
+    });
+  });
+
+  it("closes the child before it saves a stopped step", async () => {
+    const { close, result } = await _runFakeStep({
+      onStep: async () => {
+        return { outcome: "stopped", reason: "The run was aborted." };
+      },
+    });
+
+    await expect(result).resolves.toMatchObject({
+      step: { outcome: "stopped" },
+      reason: "The run was aborted.",
+    });
+    expect(close).toHaveBeenCalled();
+  });
+});
+
+describe("runStep doubts what the child says", () => {
+  const _CHECKS: readonly Check[] = [DATES_CHECK];
+
+  it.each<[string, Partial<SettledBuildStatus>, Partial<RunStepOptions>]>([
+    ["omitted checks", { outcome: "omitted" }, { checks: _CHECKS }],
+    ["a pass without checks", { outcome: "verified" }, {}],
+    ["a measured model step", { outcome: "measured" }, {}],
+    [
+      "a verified measurement",
+      { outcome: "verified" },
+      { kind: "measurement", checks: _CHECKS, message: undefined },
+    ],
+    [
+      "an unreproduced finding that nobody asked for",
+      { outcome: "not-reproduced" },
+      { checks: _CHECKS },
+    ],
+    ["a pass without a ledger", { outcome: "verified" }, { checks: _CHECKS }],
+    [
+      "a ledger that does not exist",
+      {
+        outcome: "verified",
+        guardRunId: "0".repeat(32),
+        ledgerSha256: "0".repeat(64),
+      },
+      { checks: _CHECKS },
+    ],
+    [
+      "a snapshot that does not exist",
+      { outcome: "omitted", guardRunId: "0".repeat(32) },
+      {},
+    ],
+    [
+      "a measurement without a snapshot",
+      { outcome: "measured" },
+      { kind: "measurement", message: undefined },
+    ],
+  ])("stops on %s", async (_label, status, request) => {
+    const { context, close, result } = await _runFakeStep({
+      onStep: async () => {
+        return status;
+      },
+      request,
+    });
+
+    expect((await _getStop(result)).stage).toBe("T1");
+    expect(close).toHaveBeenCalled();
+    expect(context.getBuild().record.steps).toMatchObject([
+      { outcome: "stopped" },
+    ]);
+  });
+
+  it("stops when files changed without a snapshot", async () => {
+    const { result } = await _runFakeStep({
+      onStep: async (cwd) => {
+        await writeFile(join(cwd, "made.ts"), "new\n");
+        return { outcome: "omitted" };
+      },
+    });
+
+    expect((await _getStop(result)).reason).toContain("made.ts");
+  });
+
+  it("does not accept an omitted step after an abort", async () => {
+    const controller = new AbortController();
+    const { result } = await _runFakeStep({
+      signal: controller.signal,
+      onStep: async () => {
+        controller.abort();
+        return { outcome: "omitted" };
+      },
+    });
+
+    expect((await _getStop(result)).reason).toContain("aborted");
+  });
+
+  it("leaves the workspace as the step left it", async () => {
+    const { context, result } = await _runFakeStep({
+      onStep: async (cwd) => {
+        await writeFile(join(cwd, "src", "date.ts"), "half done\n");
+        return { outcome: "verified" };
+      },
+    });
+    await _getStop(result);
+
+    expect(
+      await readFile(join(context.scope.cwd, "src", "date.ts"), "utf8"),
+    ).toBe("half done\n");
+  });
+});

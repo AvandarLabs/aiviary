@@ -1,0 +1,340 @@
+import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
+import { makeDeclarationDigestFromChecks } from "../../guards/evidence/declarations/declarationsHelpers.ts";
+import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
+import { writeStepFile } from "../buildChild/stepFileHelpers.ts";
+import type { SettledBuildStatus } from "../conversation/buildConversation.types.ts";
+import {
+  readStepEvidence,
+  type StepEvidence,
+} from "../evidence/readStepEvidence.ts";
+import { readStepSnapshotFiles } from "../evidence/readStepSnapshotFiles.ts";
+import { findGitDrift, readGitPins } from "../gitState/gitStateHelpers.ts";
+import type {
+  StepOutcome,
+  StepRecord,
+  TreeChange,
+  TreeState,
+} from "../records/delivery.types.ts";
+import {
+  captureTreeState,
+  diffTreeStates,
+} from "../treeState/treeStateHelpers.ts";
+import { BuildStopError } from "./buildStopError.ts";
+import type { RunStepOptions, StepResult } from "./runStep.types.ts";
+import {
+  describeUnfinishedCheck,
+  findEvidenceProblem,
+  findSnapshotProblem,
+  findStatusProblem,
+} from "./stepProblemHelpers.ts";
+
+/** One step while it runs. Its last four fields fill up on the way. */
+type StepRun = {
+  readonly request: Readonly<RunStepOptions>;
+  readonly stepNumber: number;
+  readonly startedAt: string;
+  before: TreeState | undefined;
+  status: SettledBuildStatus | undefined;
+  after: TreeState | undefined;
+  evidence: StepEvidence | undefined;
+};
+
+/** Marks the saved files as out of date and numbers the step. */
+async function _startStep(request: Readonly<RunStepOptions>): Promise<StepRun> {
+  const { context } = request;
+  const lastStep = context.getBuild().record.steps.at(-1);
+  const startedAt = new Date().toISOString();
+  await context.save((record) => {
+    return { ...record, isTreeSaved: false };
+  });
+  return {
+    request,
+    stepNumber: (lastStep?.stepNumber ?? 0) + 1,
+    startedAt,
+    before: undefined,
+    status: undefined,
+    after: undefined,
+    evidence: undefined,
+  };
+}
+
+/** Closes the child and waits for its exit, however it ends. */
+async function _closeChild(run: StepRun): Promise<void> {
+  await run.request.conversation.close().catch(() => {
+    return undefined;
+  });
+}
+
+/** Reads the ledger of a step with checks. */
+async function _readEvidence(
+  run: Readonly<StepRun>,
+): Promise<StepEvidence | undefined> {
+  const { request, status } = run;
+  const { guardRunId, ledgerSha256 } = status ?? {};
+  if (
+    request.checks.length === 0 ||
+    guardRunId === undefined ||
+    ledgerSha256 === undefined
+  ) {
+    return undefined;
+  }
+  const evidence = readStepEvidence({
+    scope: request.context.scope,
+    checks: request.checks,
+    guardRunId,
+    ledgerSha256,
+  });
+  // A stopped step proves nothing, so its ledger is only shown if it is intact.
+  return status?.outcome === "stopped"
+    ? evidence.catch(() => {
+        return undefined;
+      })
+    : evidence;
+}
+
+/** Lists the files that changed during the step, as far as it is known. */
+function _getChanges(
+  run: Readonly<Pick<StepRun, "before" | "after">>,
+): TreeChange[] {
+  const { before, after } = run;
+  return before === undefined || after === undefined
+    ? []
+    : diffTreeStates({ before, after });
+}
+
+/** Writes `step.json`, runs the step, and reads what it left behind. */
+async function _executeStep(run: StepRun): Promise<SettledBuildStatus> {
+  const { request, stepNumber } = run;
+  const { context, conversation, kind, checks, requiresFailing } = request;
+  const { scope } = context;
+  const { record } = context.getBuild();
+  await writeStepFile({
+    scope,
+    step: {
+      version: 1,
+      buildId: record.buildId,
+      nonce: conversation.nonce,
+      stepNumber,
+      kind,
+      checks: [...checks],
+      declarationDigest: makeDeclarationDigestFromChecks(checks),
+      requiresFailing,
+    },
+  });
+  const before = await captureTreeState({
+    scope,
+    retained: record.savedTree ?? record.startTree,
+  });
+  run.before = before;
+  const status = await conversation.sendStep({
+    stepNumber,
+    message: request.message,
+  });
+  run.status = status;
+  if (status.outcome === "stopped") {
+    await _closeChild(run);
+  }
+  run.after = await captureTreeState({ scope, retained: before });
+  return status;
+}
+
+/** Compares a step without checks with its snapshot and the parent's scans. */
+async function _findUncheckedProblem(
+  options: Readonly<{ run: Readonly<StepRun>; status: SettledBuildStatus }>,
+): Promise<string | undefined> {
+  const { run, status } = options;
+  const { request, before } = run;
+  const { scope, signal } = request.context;
+  if (signal.aborted || before === undefined) {
+    return `The run was aborted during ${request.label}.`;
+  }
+  const { guardRunId } = status;
+  return findSnapshotProblem({
+    request,
+    before,
+    changes: _getChanges(run),
+    snapshotFiles:
+      guardRunId === undefined
+        ? undefined
+        : await readStepSnapshotFiles({ scope, guardRunId }),
+  });
+}
+
+/** Finds a branch, commit, or index that moved since the build started. */
+async function _findGitProblem(
+  run: Readonly<StepRun>,
+): Promise<string | undefined> {
+  const { context, label } = run.request;
+  const { startGit } = context.getBuild().record;
+  if (startGit === undefined) {
+    return undefined;
+  }
+  const currentGit = await readGitPins({ scope: context.scope });
+  const drift =
+    currentGit && findGitDrift({ before: startGit, after: currentGit });
+  return drift === undefined
+    ? undefined
+    : `Git ${drift} changed during ${label}.`;
+}
+
+/** Finds the first reason not to accept what the child said. */
+async function _findStepProblem(
+  options: Readonly<{ run: StepRun; status: SettledBuildStatus }>,
+): Promise<string | undefined> {
+  const { run, status } = options;
+  const { request } = run;
+  const { outcome } = status;
+  const statusProblem = findStatusProblem({ request, status });
+  if (statusProblem !== undefined) {
+    return statusProblem;
+  }
+  const evidence = await _readEvidence(run);
+  run.evidence = evidence;
+  if (outcome === "stopped") {
+    return _findGitProblem(run);
+  }
+  const recordProblem =
+    evidence === undefined
+      ? await _findUncheckedProblem({ run, status })
+      : findEvidenceProblem({
+          request,
+          outcome,
+          evidence,
+          changes: _getChanges(run),
+        });
+  return recordProblem ?? (await _findGitProblem(run));
+}
+
+/** Saves the step's record, and the files after it unless they are unknown. */
+async function _saveStep(
+  run: Readonly<StepRun>,
+  outcome: StepOutcome,
+): Promise<StepRecord> {
+  const { request, status, evidence, after } = run;
+  const step: StepRecord = {
+    stepNumber: run.stepNumber,
+    kind: request.kind,
+    label: request.label,
+    outcome,
+    guardRunId: status?.guardRunId,
+    startRows: evidence?.startRows ?? [],
+    rows: evidence?.rows ?? [],
+    repairs: evidence?.repairs ?? 0,
+    changes: _getChanges(run),
+    startedAt: run.startedAt,
+    endedAt: new Date().toISOString(),
+  };
+  await request.context.save((record) => {
+    return {
+      ...record,
+      steps: [...record.steps, step],
+      ...(after === undefined ? {} : { savedTree: after, isTreeSaved: true }),
+    };
+  });
+  return step;
+}
+
+/**
+ * Reads the files after a stop, or returns `undefined` if they are unknown.
+ *
+ * If the files before the step could not be read, a new scan could miss a path
+ * that they knew. The last saved files then stay, marked as out of date.
+ */
+async function _captureAfterStop(
+  run: Readonly<StepRun>,
+): Promise<TreeState | undefined> {
+  const { request, before } = run;
+  if (before === undefined) {
+    return undefined;
+  }
+  return captureTreeState({
+    scope: request.context.scope,
+    retained: before,
+  }).catch(() => {
+    return undefined;
+  });
+}
+
+/** Says why a step did not pass, and names the check that did not finish. */
+function _createReason(
+  options: Readonly<{
+    status: SettledBuildStatus;
+    evidence: StepEvidence | undefined;
+  }>,
+): string | undefined {
+  const { status, evidence } = options;
+  const parts = [
+    evidence && describeUnfinishedCheck(evidence),
+    status.reason,
+  ].filter((part) => {
+    return part !== undefined;
+  });
+  return parts.length === 0 ? undefined : parts.join(" ");
+}
+
+/**
+ * Closes the child, saves the step as stopped, and creates the build's stop.
+ *
+ * The files are read after the child's exit, so that its own partial work is
+ * never taken for a hand edit later.
+ */
+async function _createStop(
+  run: StepRun,
+  cause: unknown,
+): Promise<BuildStopError> {
+  const { context, label } = run.request;
+  await _closeChild(run);
+  run.after = await _captureAfterStop(run);
+  const saveProblem = await _saveStep(run, "stopped").then(
+    () => {
+      return "";
+    },
+    () => {
+      return " Magpie could not save the result of this step.";
+    },
+  );
+  const rawReason = cause instanceof Error ? cause.message : String(cause);
+  return new BuildStopError({
+    stop: {
+      stage: label,
+      reason: `${sanitizeReasonText({ rawReason, fallback: "Unknown error." })}${saveProblem}`,
+      fix: buildResumeFix(context.getBuild().record),
+      failingIds: (run.evidence?.rows ?? []).flatMap((row) => {
+        return row.exitCode === 0 ? [] : [row.id];
+      }),
+    },
+    cause,
+  });
+}
+
+/**
+ * Runs one step in an open build child and saves what it proved.
+ *
+ * Only the ledger, the parent's own scans, and Git decide the outcome. A step
+ * that did not pass is returned with its real outcome, for example `failed` or
+ * `stopped`. If the child is lost or its records do not add up, the step is
+ * saved as `stopped` and a `BuildStopError` is thrown.
+ */
+export async function runStep(
+  options: Readonly<RunStepOptions>,
+): Promise<StepResult> {
+  const run = await _startStep(options);
+  const status = await (async () => {
+    try {
+      const settledStatus = await _executeStep(run);
+      const problem = await _findStepProblem({ run, status: settledStatus });
+      if (problem !== undefined) {
+        throw new Error(problem);
+      }
+      return settledStatus;
+    } catch (error: unknown) {
+      throw await _createStop(run, error);
+    }
+  })();
+  const { evidence } = run;
+  return {
+    step: await _saveStep(run, status.outcome),
+    evidence,
+    reason: _createReason({ status, evidence }),
+  };
+}

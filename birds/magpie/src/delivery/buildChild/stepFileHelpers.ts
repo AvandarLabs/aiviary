@@ -9,7 +9,9 @@ import { decodeStrictJsonObject } from "../../planning/sharedHelpers/jsonObjectH
 import { SHA256_HEX_SCHEMA } from "../../planning/store/storeSchemaHelpers.ts";
 import { RECORD_ID_PATTERN } from "../../privateRecords/privateRecords.constants.ts";
 import type { RecordIo } from "../../privateRecords/privateRecords.types.ts";
+import { withRecordLock } from "../../privateRecords/recordLockHelpers.ts";
 import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
+import { replaceRecordFile } from "../../privateRecords/recordPublishHelpers.ts";
 import { readRecordFile } from "../../privateRecords/recordReadHelpers.ts";
 import type { StepKind } from "../records/delivery.types.ts";
 import { STEP_KIND_SCHEMA } from "../records/deliverySchemas.ts";
@@ -115,6 +117,37 @@ export function assertExpectedStep(
       `The build step is a ${step.kind} step, but Magpie was asked for a ${expectedKind} step.`,
     );
   }
+}
+
+/**
+ * Replaces the current step of a build.
+ *
+ * Called by the parent before each prompt. It refuses a step that the child
+ * would refuse, so that nothing is sent for it.
+ */
+export async function writeStepFile(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    step: BuildStep;
+    io?: Readonly<RecordIo>;
+  }>,
+): Promise<void> {
+  const step = parseBuildStep(options.step);
+  const io = makeEffectiveRecordIo(options.io);
+  const ref = createBuildRef({ scope: options.scope, buildId: step.buildId });
+  await withRecordLock({
+    ref,
+    io,
+    run: (lock) => {
+      return replaceRecordFile({
+        ref,
+        lock,
+        fileName: STEP_FILE_NAME,
+        payload: Buffer.from(`${JSON.stringify(step)}\n`, "utf8"),
+        io,
+      });
+    },
+  });
 }
 
 /** Reads the current step of a build from its private folder. */
