@@ -193,6 +193,7 @@ describe("bindGuards build outcomes", () => {
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "stopped",
       reason: expect.stringContaining("wall-time budget"),
+      guardStop: "wall-time",
     });
   });
 

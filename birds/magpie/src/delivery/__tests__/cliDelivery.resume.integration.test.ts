@@ -17,6 +17,7 @@ import type { StepRecord } from "../records/delivery.types.ts";
 import { readBuild } from "../store/storeHelpers.ts";
 import {
   DATE_TEST_SOURCE,
+  EMPTY_REVIEW,
   createDeliveryProject,
   createTestTurns,
   createWriteTurns,
@@ -86,7 +87,7 @@ describe("resuming a build whose files were edited by hand", () => {
 
     const resumed = await project.runBuild({
       args: ["--resume", buildId, "--accept-changes"],
-      chatSteps: [_DONE],
+      chatSteps: [_DONE, ...EMPTY_REVIEW],
     });
     const { state, report } = readDeliveryResult(resumed);
     expect(state).toBe("ready");
@@ -94,7 +95,7 @@ describe("resuming a build whose files were edited by hand", () => {
     expect(report.handEdits).toMatchObject([
       { source: "hand", changes: [{ path: "src/date.ts", change: "changed" }] },
     ]);
-    expect(resumed.chatRequests).toHaveLength(1);
+    expect(resumed.chatRequests).toHaveLength(2);
     const message = JSON.stringify(resumed.chatRequests[0]?.body);
     expect(message).toContain('\\"finishedTasks\\":[\\"T1\\"]');
     expect(message).toMatch(/acceptedChanges[^\]]*src\/date\.ts/);
@@ -104,6 +105,7 @@ describe("resuming a build whose files were edited by hand", () => {
       "rerun after accepted changes",
       "T2",
       "post-task run",
+      "final run",
     ]);
     expect(await findLiveProcessesByArgMarker(buildId)).toEqual([]);
   }, 180_000);
@@ -128,7 +130,7 @@ describe("resuming a build whose files were edited by hand", () => {
 
     const accepted = await project.runBuild({
       args: ["--resume", buildId],
-      chatSteps: [_DONE],
+      chatSteps: [_DONE, ...EMPTY_REVIEW],
       pty: {
         steps: [
           { ...waitForMenu, send: "\u001b[B" },
@@ -149,6 +151,7 @@ describe("resuming a ready build", () => {
       chatSteps: [
         ...createTestTurns(),
         ...createWriteTurns({ path: "src/date.ts", content: "fixed\n" }),
+        ...EMPTY_REVIEW,
       ],
     });
     const { buildId, report } = readDeliveryResult(built);
@@ -180,8 +183,9 @@ describe("resuming a ready build", () => {
     expect(stderr).toMatch(/Failing checks: dates/);
     const last = await readBuild({ scope: project.scope, buildId });
     expect(last.record.state).toBe("stopped");
-    expect(_listLabels(last.record.steps).slice(-3)).toEqual([
+    expect(_listLabels(last.record.steps).slice(-4)).toEqual([
       "post-task run",
+      "final run",
       "final run",
       "final run",
     ]);

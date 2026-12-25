@@ -11,6 +11,7 @@ import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.t
 import {
   DATE_TEST,
   DATE_TEST_SOURCE,
+  EMPTY_REVIEW,
   TEST_FIRST_TASKS,
   createDeliveryProject,
   createWriteTurns,
@@ -42,7 +43,7 @@ describe("magpie --magpie-build", () => {
     const project = await createDeliveryProject({ tracked: _fixtures });
     const run = await project.runBuild({
       args: [project.plan.runId, "--non-interactive"],
-      chatSteps: [..._WRITE_TEST, ..._WRITE_FIX],
+      chatSteps: [..._WRITE_TEST, ..._WRITE_FIX, ...EMPTY_REVIEW],
     });
     const result = readDeliveryResult(run);
     const { buildId, report } = result;
@@ -76,7 +77,7 @@ describe("magpie --magpie-build", () => {
         return criterion.isVerified;
       }),
     ).toEqual([true, false]);
-    expect(run.chatRequests).toHaveLength(4);
+    expect(run.chatRequests).toHaveLength(5);
     expect(JSON.stringify(run.chatRequests[2]?.body)).toContain("TASK_DATA=");
     expect(run.stderr).toMatch(/T1: Write the failing date test\./);
     expect(run.stderr).toMatch(/write test\/date\.test\.mjs/);
@@ -115,6 +116,7 @@ describe("magpie --magpie-build", () => {
       chatSteps: [
         ...createWriteTurns({ path: "notes.md", content: "Notes.\n" }),
         ..._WRITE_FIX,
+        ...EMPTY_REVIEW,
       ],
     });
     const { report } = readDeliveryResult(run);
@@ -160,7 +162,11 @@ describe("magpie --magpie-build", () => {
     });
     const run = await project.runBuild({
       args: [project.plan.runId, "--non-interactive"],
-      chatSteps: [..._WRITE_FIX, createTextReplyStep("Nothing to do.")],
+      chatSteps: [
+        ..._WRITE_FIX,
+        createTextReplyStep("Nothing to do."),
+        ...EMPTY_REVIEW,
+      ],
     });
     const { state, report } = readDeliveryResult(run);
 
@@ -177,6 +183,8 @@ describe("magpie --magpie-build", () => {
     expect(run.stderr).toMatch(/no declared checks/i);
     expect(run.stderr).toMatch(/not a Git repository/i);
     expect(run.stderr).toMatch(/T2 changed no files/i);
+    // Without a check there is nothing to run at the end either.
+    expect(run.stderr).not.toMatch(/every check on the final files/i);
   }, 90_000);
 });
 

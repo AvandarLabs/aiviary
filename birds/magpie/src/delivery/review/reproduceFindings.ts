@@ -1,8 +1,7 @@
-import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
 import type { BuildConversation } from "../conversation/buildConversation.types.ts";
 import type { FindingRecord, RoundRecord } from "../records/delivery.types.ts";
-import { formatFinding } from "../report/reportFormatHelpers.ts";
 import {
+  assertNotInterrupted,
   closeConversation,
   stopAfterStep,
 } from "../runDelivery/buildStopHelpers.ts";
@@ -15,7 +14,7 @@ import {
   isRepeatedFinding,
 } from "../schedule/reviewLoopHelpers.ts";
 import { createCheckFromFinding } from "../schedule/scheduleHelpers.ts";
-import { saveRound } from "./saveRound.ts";
+import { settleFinding } from "./settleFinding.ts";
 
 type ReproduceOptions = { context: DeliveryContext; round: RoundRecord };
 
@@ -53,37 +52,18 @@ function _findDoubt(result: Readonly<StepResult>): string | undefined {
     : "The output of the command was not kept completely.";
 }
 
-/** Saves what became of one finding and prints it. */
+/** Saves whether a command showed its finding. */
 async function _settleFinding(
   options: Readonly<
     ReproduceOptions & { finding: FindingRecord; doubt: string | undefined }
   >,
 ): Promise<RoundRecord> {
-  const { context, round, finding, doubt } = options;
-  const settledFinding: FindingRecord =
-    doubt === undefined
-      ? { ...finding, status: "reproduced" }
-      : {
-          ...finding,
-          status: "unverified",
-          reason: sanitizeReasonText({
-            rawReason: doubt,
-            fallback: "Unknown reason.",
-          }),
-        };
-  const savedRound = await saveRound({
-    context,
-    round: {
-      ...round,
-      findings: round.findings.map((candidate) => {
-        return candidate.id === finding.id ? settledFinding : candidate;
-      }),
-    },
+  const { doubt, ...findingOptions } = options;
+  return settleFinding({
+    ...findingOptions,
+    status: doubt === undefined ? "reproduced" : "unverified",
+    reason: doubt,
   });
-  formatFinding(settledFinding).forEach((line) => {
-    context.report(line);
-  });
-  return savedRound;
 }
 
 /**
@@ -120,9 +100,7 @@ async function _reproduceFinding(
   >,
 ): Promise<RoundRecord> {
   const { context, conversation, round, finding } = options;
-  if (context.signal.aborted) {
-    throw new Error("The build was interrupted.");
-  }
+  assertNotInterrupted(context);
   const { checks } = context.getBuild().record;
   const label = buildStageLabel({
     kind: "reproduce",

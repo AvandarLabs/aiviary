@@ -1,3 +1,4 @@
+import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import type {
   BuildRecord,
@@ -9,7 +10,11 @@ import type {
 } from "../records/delivery.types.ts";
 import type { CriterionStatus } from "../schedule/schedule.types.ts";
 import { diffTreeStates } from "../treeState/treeStateHelpers.ts";
-import type { DeliveryResult, ReportedCheck } from "./report.types.ts";
+import type {
+  DeliveryResult,
+  ReportedCheck,
+  ReportedRound,
+} from "./report.types.ts";
 import { getGuardRunDirectory } from "./reportHelpers.ts";
 
 const _MAX_LISTED_PATHS = 20;
@@ -96,6 +101,12 @@ export function formatFinding(finding: Readonly<FindingRecord>): string[] {
   ];
 }
 
+/** Formats one review round, with the reason if the review ended in it. */
+function _formatRound(round: Readonly<ReportedRound>): string {
+  const { round: roundNumber, status, endReason } = round;
+  return `  Round ${roundNumber}: ${status}${endReason === undefined ? "" : `. ${endReason}`}`;
+}
+
 /** Formats the changes that a person accepted on one resume. */
 function _formatHandEdit(edit: Readonly<HandEdit>): string {
   const paths = edit.changes.map((change) => {
@@ -111,6 +122,18 @@ function _formatFailingIds(stop: Readonly<StopRecord>): string[] {
   return stop.failingIds.length === 0
     ? []
     : [`  Failing checks: ${stop.failingIds.join(", ")}`];
+}
+
+/** Lists what a person has to do, unless it is only to resume the build. */
+function _formatFix(
+  options: Readonly<{ stop: Readonly<StopRecord>; buildId: string }>,
+): string[] {
+  const { stop, buildId } = options;
+  return stop.fix === buildResumeFix({ buildId })
+    ? []
+    : stop.fix.split("\n").map((line) => {
+        return `  ${line}`;
+      });
 }
 
 /** Formats a titled list, or nothing for an empty one. */
@@ -129,13 +152,14 @@ export function formatReportForTerminal(
 ): string {
   const { buildId, state, report, nextCommand } = result;
   const { goal, tasks, criteria, checks, findings, handEdits } = report;
-  const { stop, directories } = report;
+  const { reviewRounds, stop, directories } = report;
   const lines = [
     `Build ${buildId} is ${state}.`,
     `Goal: ${escapeForDisplay(goal)}`,
     ..._formatSection("Tasks:", tasks.flatMap(_formatTask)),
     ..._formatSection("Criteria:", criteria.flatMap(_formatCriterion)),
     ..._formatSection("Checks:", checks.map(_formatCheck)),
+    ..._formatSection("Review:", reviewRounds.map(_formatRound)),
     ..._formatSection("Findings:", findings.flatMap(formatFinding)),
     ..._formatSection("Accepted changes:", handEdits.map(_formatHandEdit)),
     ...(stop === undefined
@@ -143,6 +167,7 @@ export function formatReportForTerminal(
       : [
           `Stopped at ${stop.stage}: ${stop.reason}`,
           ..._formatFailingIds(stop),
+          ..._formatFix({ stop, buildId }),
         ]),
     ..._formatSection(
       "Private records:",

@@ -454,5 +454,6 @@ export async function runStep(
     step: await _saveStep(run, status.outcome),
     evidence,
     reason: _createReason({ status, evidence }),
+    guardStop: status.guardStop,
   };
 }

@@ -9,6 +9,7 @@ import {
   createRound,
   createRows,
 } from "../../__tests__/buildRecordTestHelpers.ts";
+import { buildResumeFix } from "../../../guards/bindGuards/buildHooksHelpers.ts";
 import type { BuildRecord } from "../../records/delivery.types.ts";
 import type { DeliveryResult } from "../report.types.ts";
 import {
@@ -122,6 +123,47 @@ describe("createInterruptedRecord", () => {
 });
 
 describe("formatReportForTerminal", () => {
+  it("says how each review round went", () => {
+    const result = _createResult(
+      createBuildBeforeReview({
+        rounds: [
+          createRound({ status: "ended" }),
+          createRound({
+            round: 2,
+            status: "incomplete",
+            endReason: "The review ended without a usable answer.",
+          }),
+        ],
+      }),
+    );
+    expect(result.report.reviewRounds).toEqual([
+      { round: 1, status: "ended", endReason: undefined },
+      {
+        round: 2,
+        status: "incomplete",
+        endReason: "The review ended without a usable answer.",
+      },
+    ]);
+    expect(formatReportForTerminal(result)).toContain(
+      "Review:\n  Round 1: ended\n  Round 2: incomplete. The review ended without a usable answer.\n",
+    );
+  });
+
+  it("lists manual steps, but not the advice to only resume", () => {
+    const stop = { stage: "undo R1F1", reason: "It failed.", failingIds: [] };
+    const record = createBuildBeforeReview({ state: "stopped" });
+    const resumeFix = buildResumeFix(record);
+    const format = (fix: string): string => {
+      return formatReportForTerminal(
+        _createResult({ ...record, stop: { ...stop, fix } }),
+      );
+    };
+    expect(format(`Put back src/date.ts.\n${resumeFix}`)).toContain(
+      `Stopped at undo R1F1: It failed.\n  Put back src/date.ts.\n  ${resumeFix}\n`,
+    );
+    expect(format(resumeFix)).not.toContain(resumeFix);
+  });
+
   it("lists findings, and why one could not be shown", () => {
     const findings = [
       createFinding({

@@ -350,6 +350,10 @@ request. `--open-pr <digest>` is part of the grammar, but publishing is still re
   records, and every decision. One guarded child holds one conversation for all
   tasks. It edits files under the M4 guards and runs the plan's checks through
   the M5 gate, before and after each task.
+- **A second model reviews the result:** It can only read. The parent runs the
+  command of each problem it reports, and only a command that really fails starts a
+  fix, in a child of its own. A fix that does not pass its checks is undone. There
+  are at most two rounds.
 - **Only records count:** The parent reads each step's ledger, scans the files,
   and compares the Git state itself. What the model says proves nothing.
 - **A build never touches Git:** The child refuses commits, pushes, and `gh`. A

@@ -28,13 +28,19 @@ const _SETTLED: BuildStatus = {
 };
 
 describe("buildStatusHelpers", () => {
-  it.each([_READY, _SNAPSHOT, _SETTLED])(
-    "round-trips a $phase status",
-    (status) => {
-      const statusText = formatBuildStatusText(status);
-      expect(parseBuildStatusText(statusText)).toEqual(status);
+  it.each([
+    _READY,
+    _SNAPSHOT,
+    _SETTLED,
+    {
+      ..._SETTLED,
+      outcome: "stopped" as const,
+      guardStop: "turn-limit" as const,
     },
-  );
+  ])("round-trips a $phase status", (status) => {
+    const statusText = formatBuildStatusText(status);
+    expect(parseBuildStatusText(statusText)).toEqual(status);
+  });
 
   it.each([
     { name: "a relative folder", status: { ..._READY, cwd: "project" } },
@@ -46,6 +52,7 @@ describe("buildStatusHelpers", () => {
     },
     { name: "step zero", status: { ..._SETTLED, stepNumber: 0 } },
     { name: "an unknown outcome", status: { ..._SETTLED, outcome: "ok" } },
+    { name: "an unknown guard", status: { ..._SETTLED, guardStop: "tired" } },
     {
       name: "a long reason",
       status: { ..._SETTLED, reason: "x".repeat(1025) },

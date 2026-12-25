@@ -5,15 +5,23 @@ import { readGitPins } from "../gitState/gitStateHelpers.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
 import { buildResumeCommand } from "../report/reportHelpers.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
+import { buildStageLabel } from "../schedule/buildStageLabel.ts";
+import { findNextStage } from "../schedule/findNextStage.ts";
 import { assertPlanPins } from "../store/planPinHelpers.ts";
 import { readBuild } from "../store/storeHelpers.ts";
 import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
 import { acceptChanges } from "./acceptChanges.ts";
+import { saveStop } from "./buildStopHelpers.ts";
 import { createDeliveryContext } from "./createDeliveryContext.ts";
 import { createDeliveryTerminal } from "./createDeliveryTerminal.ts";
 import { runBuildStages } from "./runBuildStages.ts";
-import type { FinishedBuild, RunDeliveryOptions } from "./runDelivery.types.ts";
+import type {
+  FinishedBuild,
+  RunDeliveryOptions,
+  SavedStop,
+} from "./runDelivery.types.ts";
 import { assertBuildIsOpen } from "./savedBuildHelpers.ts";
+import { finishPendingUndo } from "./undoRejectedFix.ts";
 
 type ResumeBuildOptions = {
   request: Readonly<Extract<DeliveryRequest, { kind: "resume" }>>;
@@ -78,6 +86,24 @@ async function _requireAcceptedFiles(
   }
 }
 
+/**
+ * Finishes an interrupted undo before anyone is asked about changed files.
+ *
+ * Until then the files differ from the saved ones because of the undo itself.
+ * Returns why the build stays stopped if the undo fails again.
+ */
+async function _finishUndo(
+  context: DeliveryContext,
+): Promise<SavedStop | undefined> {
+  try {
+    await finishPendingUndo(context);
+    return undefined;
+  } catch (error: unknown) {
+    const stage = buildStageLabel(findNextStage(context.getBuild().record));
+    return saveStop({ context, error, stage });
+  }
+}
+
 /** Checks a stopped build and runs it on. The caller holds the lock. */
 async function _continueBuild(
   options: Readonly<ResumeBuildOptions>,
@@ -95,6 +121,12 @@ async function _continueBuild(
     build,
     isInteractive,
   });
+  const { draft } = plan;
+  const undoStop = await _finishUndo(context);
+  if (undoStop !== undefined) {
+    const { record } = context.getBuild();
+    return { scope, draft, record, savedStop: undoStop };
+  }
   await _requireAcceptedFiles({ ...options, context });
   await context.save((record) => {
     return {
@@ -107,7 +139,7 @@ async function _continueBuild(
   });
   const savedStop = await runBuildStages(context);
   const { record } = context.getBuild();
-  return { scope, draft: plan.draft, record, savedStop };
+  return { scope, draft, record, savedStop };
 }
 
 /**

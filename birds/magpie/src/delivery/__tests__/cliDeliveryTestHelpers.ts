@@ -149,6 +149,11 @@ export async function createDeliveryProject(
   };
 }
 
+/** Turns of a reviewer that finds nothing, which ends the review. */
+export const EMPTY_REVIEW: ScriptedChatStep[] = [
+  createTextReplyStep('{"version":1,"findings":[]}'),
+];
+
 /** Creates the turns of a model that writes one file and then stops. */
 export function createWriteTurns(
   options: Readonly<{ path: string; content: string }>,

@@ -9,6 +9,24 @@ export type EarlierWork = {
   acceptedChanges: TreeChange[];
 };
 
+/** Lists the last change of each path that a person accepted, by path. */
+export function findAcceptedChanges(
+  record: Readonly<Pick<BuildRecord, "handEdits">>,
+): TreeChange[] {
+  const changeByPath = new Map(
+    record.handEdits
+      .flatMap((edit) => {
+        return edit.changes;
+      })
+      .map((change) => {
+        return [change.path, change];
+      }),
+  );
+  return Array.from(changeByPath.values()).sort((left, right) => {
+    return compareCodeUnits(left.path, right.path);
+  });
+}
+
 /**
  * Finds what a new conversation has to know before it starts a task.
  *
@@ -19,28 +37,18 @@ export function findEarlierWork(
   options: Readonly<{ record: Readonly<BuildRecord>; taskIndex: number }>,
 ): EarlierWork | undefined {
   const { record, taskIndex } = options;
-  const { tasks, steps, handEdits } = record;
+  const { tasks, steps } = record;
   const wasStarted = steps.some((step) => {
     return step.label === tasks[taskIndex]?.taskId;
   });
-  const changeByPath = new Map(
-    handEdits
-      .flatMap((edit) => {
-        return edit.changes;
-      })
-      .map((change) => {
-        return [change.path, change];
-      }),
-  );
-  if (taskIndex === 0 && !wasStarted && changeByPath.size === 0) {
+  const acceptedChanges = findAcceptedChanges(record);
+  if (taskIndex === 0 && !wasStarted && acceptedChanges.length === 0) {
     return undefined;
   }
   return {
     finishedTasks: tasks.slice(0, taskIndex).map((task) => {
       return task.taskId;
     }),
-    acceptedChanges: Array.from(changeByPath.values()).sort((left, right) => {
-      return compareCodeUnits(left.path, right.path);
-    }),
+    acceptedChanges,
   };
 }

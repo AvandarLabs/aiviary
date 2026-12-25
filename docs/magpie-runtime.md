@@ -3817,7 +3817,8 @@ accepted, it sends up to one `snapshot` and then one `settled`.
   without checks takes its snapshot only before the first change.
 - **`settled`** comes after the ledger is closed, so the parent can read it at once.
   `guardRunId` names the folder with the ledger, and `ledgerSha256` is the hash of
-  what the child wrote to it.
+  what the child wrote to it. `guardStop` names the guard that ended a `stopped` step,
+  such as `turn-limit`. Without it the run was lost or aborted.
 
 | Outcome              | Meaning                                                                      |
 | -------------------- | ---------------------------------------------------------------------------- |
@@ -3869,6 +3870,8 @@ folder and checks. A missing ledger, one of another run, or one whose hash is no
   made and deleted again, or that Git ignores by now. The child saves the paths that it
   scanned in `seen-paths.json` in the run's folder. The parent looks each one up itself,
   so a wrong or missing list can only make it refuse more.
+- **An older step:** `readStepResults()` returns the first pass of a step whose ledger hash
+  nobody saved. It only shows output, and never decides what a step proved.
 - **An edited ledger:** A process that a check left behind could still write to Magpie's
   home. The hash comes from the child's memory, not from the file, so an edit after the
   step is noticed. A program that also forges the child's messages is not.
@@ -3959,7 +3962,8 @@ the step:
 
 After the post-task run a second model reads the changes and reports problems.
 `birds/magpie/src/delivery/review/` holds this. `runReview()` asks for findings, and
-`reproduceFindings()` runs their commands. No command calls them yet.
+`reproduceFindings()` runs their commands. "M7 Review Rounds and Fixes" explains when they
+run.
 
 | File                                            | Holds                                                    |
 | ----------------------------------------------- | -------------------------------------------------------- |
@@ -3969,6 +3973,7 @@ After the post-task run a second model reads the changes and reports problems.
 | `runReview.ts`                                  | One round: diff, message, answer, citations, saved round |
 | `reproduceFindings.ts`                          | One measurement per finding, and what it proves          |
 | `saveRound.ts`                                  | Saves a round, and ends the one before it                |
+| `settleFinding.ts`                              | Saves and prints what became of one finding              |
 | `../evidence/readSnapshotBlob.ts`               | A verified stored file, also used by the undo            |
 | `../runDelivery/openStageConversation.ts`       | A build child that prints its progress                   |
 
@@ -4033,15 +4038,15 @@ equals a declared check keeps the ID of that check.
 - **Resuming:** Each result is saved at once. Only findings that are still `proposed` run.
 
 Each finding is printed once it is settled, and the report of the build lists them all.
-The round stays `open`. The caller fixes what is `reproduced` and then ends the round. Magpie
+The round stays `open` until every `reproduced` finding has had its fix. Magpie
 cannot prove that a command shows the problem that its finding describes. It only proves
 that the command fails.
 
 ## M7 Undoing a Fix
 
 A fix from the review can fail its command or break another check. `undoFix()` in
-`birds/magpie/src/delivery/undo/` then puts back the files from before that fix. No
-command calls it yet.
+`birds/magpie/src/delivery/undo/` then puts back the files from before that fix.
+`runDelivery/undoRejectedFix.ts` calls it.
 
 | File                    | Holds                                                       |
 | ----------------------- | ----------------------------------------------------------- |
@@ -4104,6 +4109,80 @@ An undo does not cover:
 - **An edit in the instant between the last check and the rename:** No file system call can
   notice it.
 
+## M7 Review Rounds and Fixes
+
+Between the post-task run and the final run, `runReviewRounds()` reviews the build and fixes
+what the review proves. It asks `findNextStage()` for one stage after another. Each stage
+opens and closes its own child and is saved, so a resume goes on with the first unfinished
+one.
+
+| File                                 | Holds                                         |
+| ------------------------------------ | --------------------------------------------- |
+| `runDelivery/runReviewRounds.ts`     | The loop, and the final run after it          |
+| `runDelivery/runFixStage.ts`         | One fix, and whether it is kept               |
+| `runDelivery/undoRejectedFix.ts`     | The saved undo of a rejected fix              |
+| `messages/fixMessageHelpers.ts`      | What the model is told about one finding      |
+| `evidence/readReproductionOutput.ts` | The end of what the finding's command printed |
+
+1. **Review** the changes and save the findings.
+2. **Reproduce** each finding with its own command.
+3. **Fix** each reproduced finding, in order.
+4. **Decide** whether a second round follows.
+
+### One fix
+
+The message of a fix holds the finding, its criterion, its command, and up to 4 KiB of the
+output from the reproduction. The output comes from the ledger, so a resumed build has it
+too. If the ledger is damaged, the message says that the output is gone. The model is also
+told to keep the changes that a person accepted.
+
+The finding's command must fail again before the model starts. Afterwards it must pass, and
+so must every declared check that passed before and the command of every kept fix.
+
+| How the step ends                                                     | Files     | Finding                       |
+| --------------------------------------------------------------------- | --------- | ----------------------------- |
+| `verified`                                                            | Kept      | `fixed`                       |
+| `not-reproduced`: the command passes before the fix                   | Unchanged | `unverified`                  |
+| `failed`, `unverified`, or stopped by a guard                         | Undone    | `open`, with the reason       |
+| A lost child, an interruption, a moved Git state, or a damaged ledger | Kept      | `reproduced`, the build stops |
+
+- **Lost output:** A check that passed but whose output was lost does not count, so the fix
+  is undone. The reason says that the output was lost, not that the check failed.
+- **The undo is saved first:** One save marks the finding `open`, stores `pendingUndo`, and,
+  after a budget stop, ends the round. A crash during the undo therefore loses neither. An
+  interruption does not cut an undo short. The build stops after it.
+- **A failed undo** stops the build at `undo R1F1` with the manual steps, which `--status`
+  shows too. A resume tries the undo again before it asks about changed files, and accepts
+  files that a person has put back.
+- **An interrupted fix is not undone.** Its files stay as partial work, and a resume tries
+  the fix again. If they already make the command pass, the finding is `unverified` and the
+  files stay, because no check ever judged that repair. If the second try is undone, the
+  partial work of the first one comes back.
+
+### When the review ends
+
+A second round starts only after a round with a kept fix. In every other case the reason is
+saved as the round's `endReason`, printed, and shown in the report. The final run follows.
+None of these reasons stops the build.
+
+| End                | When                                                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| No findings        | The reviewer reported none. That is no proof.                                                                                                          |
+| No usable answer   | The round is `incomplete`                                                                                                                              |
+| Nothing reproduced | Every finding is `unverified`                                                                                                                          |
+| A repeated finding | It has the command, or the path, excerpt, and criterion, of one that an earlier round reproduced. The other findings of the round still get their fix. |
+| No kept fix        | Every fix of the round was undone                                                                                                                      |
+| Two rounds         | The highest number                                                                                                                                     |
+| No guard budget    | A fix ran into the time, turn, or unchanged-turn limit. Findings that were not tried are `open`.                                                       |
+
+A guard that stopped a repeated tool call or answer rejects only that fix, and the next
+finding still gets its own.
+
+**The final run** measures every declared check and the command of every kept fix. If one
+that must pass does not, the build is `stopped`. Otherwise its results become the final
+results and the build is `ready`. It runs even if the review changed nothing. Only a build
+without any check skips it.
+
 ## M7 Build Command
 
 `magpie --magpie-build <plan-id>` builds an approved plan. `runDelivery()` in
@@ -4117,7 +4196,7 @@ ended.
 | `runDelivery/resumeBuild.ts`                        | A saved build, from its checks to the next unfinished stage |
 | `runDelivery/acceptChanges.ts`                      | Lists changed files and has a person accept them            |
 | `runDelivery/createDeliveryTerminal.ts`             | The menu on a real terminal                                 |
-| `runDelivery/runBuildStages.ts`                     | Runs stages in one child until the build is ready or stops  |
+| `runDelivery/runBuildStages.ts`                     | Runs the tasks, the review, and the final run               |
 | `runDelivery/runTaskStage.ts`                       | One stage: a full run, a task, or its measurement           |
 | `runDelivery/buildStopHelpers.ts`                   | Saves the last files and why the build stopped              |
 | `runDelivery/savedBuildHelpers.ts`                  | `--status` and `--close`                                    |
@@ -4158,20 +4237,21 @@ All tasks share one child and one conversation.
 - **After the last task** every declared check runs once more. Only a check that no task
   links and that already failed at the start may still fail.
 
-The build is then `ready`. The review will come between that run and `ready`. Until it
-exists, the results of the post-task run are also saved as the final results.
+The review and the final run follow, as "M7 Review Rounds and Fixes" explains. The build is
+then `ready`.
 
 ### Resuming a build
 
 `magpie --magpie-build --resume <id>` goes on at the first unfinished stage, in a new child
-with a new conversation. These checks come first, and a refusal changes nothing:
+with a new conversation. These steps come first, and a refusal changes nothing except by finishing that undo:
 
 1. Take the workspace lock. The lock of a process that is gone is taken over.
 2. Refuse a `published` or `closed` build, and a plan that is no longer the approved one.
 3. Refuse a branch, commit, or index that moved since the build started. The error names
    what moved and the command that puts it back. A build that started in a folder without
    Git has nothing to compare.
-4. Compare the files with the last saved ones. Without a difference nothing is asked.
+4. Finish the undo of a rejected fix, if one was cut off.
+5. Compare the files with the last saved ones. Without a difference nothing is asked.
 
 If files differ, every added, changed, and deleted path is listed. A terminal offers "Stop
 here" first, so Enter, Escape, and Ctrl-C accept nothing. Without a terminal, or with

@@ -99,6 +99,9 @@ export function createDeliveryResult(
         finalRows: record.finalRows ?? [],
       }),
       checks: _createReportedChecks(record),
+      reviewRounds: rounds.map(({ round, status, endReason }) => {
+        return { round, status, endReason };
+      }),
       findings: rounds.flatMap((round) => {
         return round.findings;
       }),

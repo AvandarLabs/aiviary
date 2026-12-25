@@ -2,7 +2,10 @@ import type {
   PinnedReadiness,
   VerifyLaunchFlags,
 } from "../../guards/bindGuards/pinnedMode/pinnedMode.types.ts";
-import type { Run } from "../../guards/bindGuards/bindGuards.types.ts";
+import type {
+  Run,
+  StopReason,
+} from "../../guards/bindGuards/bindGuards.types.ts";
 import type { Check } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { StepKind, StepOutcome } from "../records/delivery.types.ts";
@@ -45,6 +48,8 @@ export type BuildStatus =
       cwd: string;
       stepNumber: number;
       outcome: StepOutcome;
+      /** The guard that ended a `stopped` step. Without it the run was lost. */
+      guardStop?: StopReason;
       guardRunId?: string;
       /** Hash of the finished ledger, so that a later edit is noticed. */
       ledgerSha256?: string;

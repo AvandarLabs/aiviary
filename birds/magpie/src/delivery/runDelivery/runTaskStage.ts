@@ -43,7 +43,7 @@ const _FULL_RUN_NOTICES: Readonly<Record<FullRunKind, string>> = {
 };
 
 /** Prints one line per check result. */
-function _reportRows(
+export function reportRows(
   context: DeliveryContext,
   rows: readonly CheckRow[],
 ): void {
@@ -69,7 +69,7 @@ async function _measure(
     kind: "measurement",
     checks,
   });
-  _reportRows(context, result.step.rows);
+  reportRows(context, result.step.rows);
   return result.step.outcome === "measured"
     ? result
     : stopAfterStep({ context, conversation, result });
@@ -228,7 +228,7 @@ async function _runTask(options: Readonly<TaskPosition>): Promise<void> {
   });
   session.hasPlan = true;
   const { outcome, rows } = result.step;
-  _reportRows(context, rows);
+  reportRows(context, rows);
   if (outcome !== "verified" && outcome !== "omitted") {
     await stopAfterStep({ context, conversation, result });
   }
@@ -338,10 +338,6 @@ async function _runFullRun(
     };
   });
   await _assertRequiredChecksPassed({ session, result, mustPassIds });
-  // Without a review nothing changes the files after the post-task run.
-  await context.save((current) => {
-    return { ...current, finalRows: result.step.rows };
-  });
 }
 
 /** Runs one stage in the build child, or throws if the build must stop. */

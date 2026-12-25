@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import type { StopReason } from "../../guards/bindGuards/bindGuards.types.ts";
 import { SHA256_HEX_SCHEMA } from "../../planning/store/storeSchemaHelpers.ts";
 import { RECORD_ID_PATTERN } from "../../privateRecords/privateRecords.constants.ts";
 import { STEP_OUTCOME_SCHEMA } from "../records/deliverySchemas.ts";
@@ -13,6 +14,14 @@ export const MAGPIE_BUILD_STATUS_KEY = "magpie-build" as const;
 export const MAGPIE_BUILD_MEASURE_COMMAND = "magpie-build-measure" as const;
 
 const _MAX_REASON_CHARACTERS = 1_024;
+
+const _GUARD_STOP_SCHEMA = z.enum([
+  "wall-time",
+  "turn-limit",
+  "unchanged-turns",
+  "tool-repetition",
+  "assistant-repetition",
+] as const satisfies readonly StopReason[]);
 
 const _SHARED_FIELDS = {
   buildId: z.string().regex(RECORD_ID_PATTERN),
@@ -37,6 +46,7 @@ const _BUILD_STATUS_SCHEMA: z.ZodType<BuildStatus> = z.discriminatedUnion(
       ..._SHARED_FIELDS,
       stepNumber: z.int().positive(),
       outcome: STEP_OUTCOME_SCHEMA,
+      guardStop: _GUARD_STOP_SCHEMA.optional(),
       guardRunId: z.string().regex(RECORD_ID_PATTERN).optional(),
       ledgerSha256: SHA256_HEX_SCHEMA.optional(),
       reason: z.string().min(1).max(_MAX_REASON_CHARACTERS).optional(),

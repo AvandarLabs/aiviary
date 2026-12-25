@@ -219,12 +219,12 @@ describe("runTaskStage", () => {
     expect(_getRecord(session.context).isRerunDue).toBe(false);
   });
 
-  it.each<[string, TaskStage]>([
-    ["post-task-run", { kind: "post-task-run" }],
-    ["final-run", { kind: "final-run" }],
-  ])(
-    "still needs a rerun if a %s has no result for a check",
-    async (_kind, stage) => {
+  it.each([
+    { kind: "post-task-run", field: "postTaskRows", otherField: "finalRows" },
+    { kind: "final-run", field: "finalRows", otherField: "postTaskRows" },
+  ] as const)(
+    "still needs a rerun if a $kind has no result for a check",
+    async ({ kind, field, otherField }) => {
       const session = await _createSession();
       const { context } = session;
       // No task links `slow`, and it failed at the start, so it may fail.
@@ -237,10 +237,12 @@ describe("runTaskStage", () => {
         { id: "slow", failureKind: "denied" },
       ];
       _mockStep({ step: { rows }, isComplete: false });
-      await runTaskStage({ session, stage });
+      await runTaskStage({ session, stage: { kind } });
 
-      expect(_getRecord(context).finalRows).toEqual(rows);
-      expect(_getRecord(context).isRerunDue).toBe(true);
+      const record = _getRecord(context);
+      expect(record[field]).toEqual(rows);
+      expect(record[otherField]).toBeUndefined();
+      expect(record.isRerunDue).toBe(true);
     },
   );
 

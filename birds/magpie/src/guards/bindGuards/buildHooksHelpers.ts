@@ -14,7 +14,12 @@ import type { EvidenceRun } from "../evidence/ledger/ledgerHelpers.ts";
 import { getFinishedLedgerSha256 } from "../evidence/ledger/ledgerReadHelpers.ts";
 import type { CheckResult } from "../evidence/recordsHelpers/recordsHelpers.ts";
 import type { Pass } from "../evidence/runChecks/runChecks.ts";
-import type { Run, RunSnapshot, Verdict } from "./bindGuards.types.ts";
+import type {
+  Run,
+  RunSnapshot,
+  StopReason,
+  Verdict,
+} from "./bindGuards.types.ts";
 import { isRunAborted, isRunReportable } from "./evidenceEligibilityHelpers.ts";
 import { isRunAbortedAtSettle } from "./evidenceSettleHelpers/evidenceSettleHelpers.ts";
 import type { GuardController } from "./guardContextHelpers.ts";
@@ -22,7 +27,12 @@ import { formatStopReason } from "./makeHandBackFromRun.ts";
 import type { PinnedMode } from "./pinnedMode/pinnedMode.types.ts";
 
 /** How a build step ended, before it is sent to the parent. */
-export type BuildStepResult = { outcome: StepOutcome; reason?: string };
+export type BuildStepResult = {
+  outcome: StepOutcome;
+  reason?: string;
+  /** The guard that ended a `stopped` step, if one did. */
+  guardStop?: StopReason;
+};
 
 type SettledStepOptions = {
   controller: GuardController;
@@ -235,7 +245,11 @@ export function createBuildStepResult(
     return undefined;
   }
   if (snapshot.stopReason !== undefined) {
-    return { outcome: "stopped", reason: formatStopReason(snapshot) };
+    return {
+      outcome: "stopped",
+      reason: formatStopReason(snapshot),
+      guardStop: snapshot.stopReason,
+    };
   }
   return isRunReportable({ controller, run })
     ? _createResultFromVerdict({ ...options, build })
@@ -355,6 +369,7 @@ export function emitBuildStepSettled(
       cwd: begunStep.cwd,
       stepNumber: begunStep.step.stepNumber,
       outcome: result.outcome,
+      guardStop: result.guardStop,
       guardRunId: tree?.runId,
       ledgerSha256: tree && getFinishedLedgerSha256(tree),
       reason:

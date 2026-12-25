@@ -61,14 +61,17 @@ export type StepEvidence = {
   isCurrent: boolean | undefined;
 };
 
-type ReadStepEvidenceOptions = {
+type StepLedgerOptions = {
   scope: WorkspaceScope;
   /** The step's checks, as the parent knows them. */
   checks: readonly Check[];
   guardRunId: string;
+  gitEnv?: Record<string, string>;
+};
+
+type ReadStepEvidenceOptions = StepLedgerOptions & {
   /** Hash of the finished ledger, from the step's `settled` status. */
   ledgerSha256: string;
-  gitEnv?: Record<string, string>;
 };
 
 /** Refuses ledger contents that do not belong to the parent's own step. */
@@ -98,6 +101,12 @@ function _validateStepRecords(
 function _resultToCheckRow(result: Readonly<ResultRecord>): CheckRow {
   const { id, exitCode, failureKind } = result;
   return exitCode === undefined ? { id, failureKind } : { id, exitCode };
+}
+
+/** Drops the ledger's own fields from a result. */
+function _toCheckResult(record: Readonly<ResultRecord>): CheckResult {
+  const { version: _version, type: _type, ...result } = record;
+  return result;
 }
 
 /** Lists the known scans of one pass and its End, oldest first. */
@@ -182,9 +191,7 @@ function _createEvidenceFromRecords(
     verdict: end.verdict,
     startRows: baseline.map(_resultToCheckRow),
     rows: pass.map(_resultToCheckRow),
-    results: pass.map(({ version: _version, type: _type, ...result }) => {
-      return result;
-    }),
+    results: pass.map(_toCheckResult),
     repairs: end.repairs,
     isComplete:
       pass.length === run.checks.length &&
@@ -196,18 +203,15 @@ function _createEvidenceFromRecords(
   };
 }
 
-/**
- * Reads what a step's checks showed, without trusting the child that ran them.
- *
- * Called by the parent after each step with checks. It returns a pass that did
- * not finish, so that the caller can tell a refusal or a timeout from a red
- * check. It throws when the ledger is missing, was altered since the child
- * finished it, or belongs to another run, folder, or list of checks.
- */
-export async function readStepEvidence(
-  options: Readonly<ReadStepEvidenceOptions>,
-): Promise<StepEvidence> {
-  const { scope, checks, guardRunId, gitEnv } = options;
+/** Reads the ledger of a step and checks its private files. */
+async function _readStepRecords(
+  options: Readonly<StepLedgerOptions & { ledgerSha256?: string }>,
+): Promise<{
+  prepared: PreparedBaselineInputs;
+  files: VerifiedBaselineFiles;
+  records: ValidatedLedgerRecords;
+}> {
+  const { scope, checks, guardRunId, ledgerSha256, gitEnv } = options;
   if (checks.length === 0) {
     throw new Error("A step without checks has no evidence to read.");
   }
@@ -222,13 +226,46 @@ export async function readStepEvidence(
     gitEnv,
   });
   const files = await readVerifiedBaselineFiles(prepared);
-  const { directories, manifestData, ledgerData } = files;
-  if (ledgerData.sha256 !== options.ledgerSha256) {
+  const { directories, ledgerData } = files;
+  if (ledgerSha256 !== undefined && ledgerData.sha256 !== ledgerSha256) {
     throw new Error("The ledger was changed after the step ended.");
   }
   const records = _validateStepRecords({ prepared, files });
-  const { baseline, completions, results, end } = records;
-  await verifyBaselineSpills({ prepared, directories, results });
+  await verifyBaselineSpills({
+    prepared,
+    directories,
+    results: records.results,
+  });
+  return { prepared, files, records };
+}
+
+/**
+ * Reads the first pass of an older step, with the end of each check's output.
+ *
+ * It says nothing about the files of today, and nobody saved the ledger's hash.
+ * Use it to show output, never to decide what a step proved.
+ */
+export async function readStepResults(
+  options: Readonly<StepLedgerOptions>,
+): Promise<CheckResult[]> {
+  const { records } = await _readStepRecords(options);
+  return records.baseline.map(_toCheckResult);
+}
+
+/**
+ * Reads what a step's checks showed, without trusting the child that ran them.
+ *
+ * Called by the parent after each step with checks. It returns a pass that did
+ * not finish, so that the caller can tell a refusal or a timeout from a red
+ * check. It throws when the ledger is missing, was altered since the child
+ * finished it, or belongs to another run, folder, or list of checks.
+ */
+export async function readStepEvidence(
+  options: Readonly<ReadStepEvidenceOptions>,
+): Promise<StepEvidence> {
+  const { prepared, files, records } = await _readStepRecords(options);
+  const { manifestData } = files;
+  const { baseline, completions, end } = records;
   const lastCompletion = completions.at(-1);
   const pass = lastCompletion ?? baseline;
   const digests = _getKnownDigests({ pass, finalDigest: end.finalDigest });

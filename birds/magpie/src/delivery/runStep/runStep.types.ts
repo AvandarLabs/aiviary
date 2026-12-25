@@ -1,3 +1,4 @@
+import type { StopReason } from "../../guards/bindGuards/bindGuards.types.ts";
 import type { Check } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type {
@@ -49,4 +50,6 @@ export type StepResult = {
   evidence?: StepEvidence;
   /** Why the step did not pass, such as the limit that stopped it. */
   reason?: string;
+  /** The guard that ended a `stopped` step. Without it the run was lost. */
+  guardStop?: StopReason;
 };

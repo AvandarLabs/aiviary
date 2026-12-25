@@ -28,11 +28,20 @@ function _findProblemIds(step: Readonly<StepRecord>): string[] {
 }
 
 /** Turns any thrown value into text that is safe to print and save. */
-function _toReason(error: unknown): string {
+export function toReason(error: unknown): string {
   return sanitizeReasonText({
     rawReason: error instanceof Error ? error.message : String(error),
     fallback: "Unknown error.",
   });
+}
+
+/** Stops a build between two stages if the person interrupted it. */
+export function assertNotInterrupted(
+  context: Readonly<Pick<DeliveryContext, "signal">>,
+): void {
+  if (context.signal.aborted) {
+    throw new Error("The build was interrupted.");
+  }
 }
 
 /** Closes a child, which must never keep a build from stopping. */
@@ -132,7 +141,7 @@ export async function saveStop(
       ? error.stop
       : {
           stage,
-          reason: _toReason(error),
+          reason: toReason(error),
           fix: buildResumeFix(context.getBuild().record),
           failingIds: [],
         };
@@ -148,7 +157,7 @@ export async function saveStop(
     });
     return { stop, stopGuardRunId };
   } catch (saveError: unknown) {
-    const reason = `${stop.reason} Magpie could not save this stop: ${_toReason(saveError)}`;
+    const reason = `${stop.reason} Magpie could not save this stop: ${toReason(saveError)}`;
     return { stop: { ...stop, reason }, stopGuardRunId };
   }
 }

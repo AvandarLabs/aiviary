@@ -13,6 +13,7 @@ import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.t
 import { readBuild, updateBuild } from "../store/storeHelpers.ts";
 import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
 import {
+  EMPTY_REVIEW,
   createDeliveryProject,
   createTestTurns,
   createWriteTurns,
@@ -117,7 +118,7 @@ describe("resuming after a crash", () => {
 
     const resumed = await project.runBuild({
       args: ["--resume", buildId, "--accept-changes"],
-      chatSteps: _WRITE_FIX,
+      chatSteps: [..._WRITE_FIX, ...EMPTY_REVIEW],
     });
     const { state, report } = readDeliveryResult(resumed);
     expect(state).toBe("ready");
@@ -153,7 +154,7 @@ describe("resuming when something else moved", () => {
 
     const resumed = await project.runBuild({
       args: ["--resume", buildId, "--non-interactive"],
-      chatSteps: _WRITE_FIX,
+      chatSteps: [..._WRITE_FIX, ...EMPTY_REVIEW],
     });
     const { state, report } = readDeliveryResult(resumed);
     expect(state).toBe("ready");

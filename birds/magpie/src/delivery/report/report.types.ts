@@ -2,6 +2,7 @@ import type {
   BuildRecord,
   CheckRow,
   FindingRecord,
+  RoundRecord,
   StopRecord,
   TaskRecord,
 } from "../records/delivery.types.ts";
@@ -15,12 +16,16 @@ export type ReportedCheck = {
   final?: CheckRow;
 };
 
+/** How one review round went. Its findings are listed on their own. */
+export type ReportedRound = Pick<RoundRecord, "round" | "status" | "endReason">;
+
 /** What a build did and proved. The terminal, JSON and `--status` share it. */
 export type DeliveryReport = {
   goal: string;
   tasks: TaskRecord[];
   criteria: CriterionStatus[];
   checks: ReportedCheck[];
+  reviewRounds: ReportedRound[];
   findings: FindingRecord[];
   handEdits: BuildRecord["handEdits"];
   stop?: StopRecord;

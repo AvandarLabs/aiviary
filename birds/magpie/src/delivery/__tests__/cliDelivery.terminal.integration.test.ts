@@ -19,6 +19,7 @@ import type {
 import { readBuild } from "../store/storeHelpers.ts";
 import {
   DATE_TEST_SOURCE,
+  EMPTY_REVIEW,
   TEST_FIRST_TASKS,
   createDeliveryProject,
   createWriteTurns,
@@ -179,10 +180,17 @@ describe("consent on a terminal", () => {
     });
     const run = await project.runBuild({
       args: [project.plan.runId],
-      chatSteps: _TURNS,
+      chatSteps: [..._TURNS, ...EMPTY_REVIEW],
       pty: {
-        // The start, T1's measurement, T2 before and after, the last run.
-        steps: [..._ALLOW, ..._REFUSE, ..._ALLOW, ..._ALLOW, ..._ALLOW],
+        // The start, T1's measurement, T2 before and after, both last runs.
+        steps: [
+          ..._ALLOW,
+          ..._REFUSE,
+          ..._ALLOW,
+          ..._ALLOW,
+          ..._ALLOW,
+          ..._ALLOW,
+        ],
       },
     });
 
