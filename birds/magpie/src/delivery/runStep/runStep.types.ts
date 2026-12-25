@@ -10,6 +10,7 @@ import type {
   BuildRecord,
   StepKind,
   StepRecord,
+  TreeState,
 } from "../records/delivery.types.ts";
 import type { ApprovedPlan } from "../store/planPinHelpers.ts";
 import type { SavedBuild } from "../store/storeHelpers.ts";
@@ -29,6 +30,15 @@ export type DeliveryContext = {
   report: (line: string) => void;
 };
 
+/** A step that ended by itself, just before it is saved. */
+export type FinishedStep = {
+  /** The record that is about to be saved, with the step and its files. */
+  record: BuildRecord;
+  result: StepResult;
+  before: TreeState;
+  after: TreeState;
+};
+
 /** One step to run in an open build child. */
 export type RunStepOptions = {
   context: DeliveryContext;
@@ -41,6 +51,14 @@ export type RunStepOptions = {
   requiresFailing?: string;
   /** The prompt of a model step. A measurement has none. */
   message?: string;
+  /**
+   * Adds what follows from the result to the save of the step itself, so that
+   * no crash can come between the two.
+   *
+   * The child is then closed before the files after the step are read, so no
+   * other step can follow in it. A step that throws does not call this.
+   */
+  completeRecord?: (finishedStep: Readonly<FinishedStep>) => BuildRecord;
 };
 
 /** A finished step and what its checks showed. */

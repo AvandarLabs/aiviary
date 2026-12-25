@@ -132,7 +132,8 @@ function _findFileProblem(
  *
  * A model step can end before its checks run again, after the first pass or
  * after a repair. It is then only `unverified`, and its files may differ from the
- * last scan.
+ * last scan. The files of a fix that did not pass may change at any time, because
+ * all of them are put back anyway.
  */
 export function findEvidenceProblem(
   options: Readonly<{
@@ -163,8 +164,12 @@ export function findEvidenceProblem(
       ? `The ledger of ${label} has no checks after the model's work.`
       : undefined;
   }
+  const isUnverified = outcome === "unverified";
+  const isRejectedFix =
+    request.requiresFailing !== undefined &&
+    (isUnverified || (outcome === "failed" && evidence.isComplete));
   const lastAttempt = evidence.results.at(-1)?.attempt;
-  if (outcome === "unverified" && lastAttempt === evidence.repairs) {
+  if (isRejectedFix || (isUnverified && lastAttempt === evidence.repairs)) {
     return undefined;
   }
   const fileProblem = _findFileProblem(options);

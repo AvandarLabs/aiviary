@@ -1,10 +1,9 @@
 import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import type {
+  BuildRecord,
   FindingRecord,
   RoundRecord,
-  StepRecord,
-  TreeState,
 } from "../records/delivery.types.ts";
 import {
   createRoundWithFinding,
@@ -12,70 +11,30 @@ import {
   reportFinding,
 } from "../review/settleFinding.ts";
 import { BuildStopError } from "../runStep/buildStopError.ts";
-import type { DeliveryContext } from "../runStep/runStep.types.ts";
+import type {
+  DeliveryContext,
+  FinishedStep,
+} from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
-import {
-  captureTreeState,
-  diffTreeStates,
-} from "../treeState/treeStateHelpers.ts";
+import { diffTreeStates } from "../treeState/treeStateHelpers.ts";
 import { undoFix } from "../undo/undoFix.ts";
-import { toReason } from "./buildStopHelpers.ts";
 
 /** A fix that did not prove itself. Its child must have exited. */
-export type RejectedFix = {
-  context: DeliveryContext;
-  round: RoundRecord;
+type RejectedFix = {
   finding: FindingRecord;
-  /** The step of the fix, whose snapshot has the files from before it. */
-  step: Readonly<StepRecord>;
-  /** The files as the build knew them before the fix. */
-  before: TreeState;
   reason: string;
   /** Set if no other fix may start, for example without guard budget. */
   loopEndReason?: string;
 };
-
-/** Reads what the fix left, or stops the build without an undo. */
-async function _captureAfterFix(
-  options: Readonly<RejectedFix>,
-): Promise<TreeState> {
-  const { context, step, before } = options;
-  const createStop = (reason: string, cause?: unknown): BuildStopError => {
-    return new BuildStopError({
-      stop: {
-        stage: step.label,
-        reason,
-        fix: buildResumeFix(context.getBuild().record),
-        failingIds: [],
-      },
-      guardRunId: step.guardRunId,
-      cause,
-    });
-  };
-  const after = await captureTreeState({
-    scope: context.scope,
-    retained: before,
-  }).catch((error: unknown) => {
-    throw createStop(
-      `Magpie did not undo the rejected fix, because it could not read the files. ${toReason(error)}`,
-      error,
-    );
-  });
-  const didChange = diffTreeStates({ before, after }).length > 0;
-  if (didChange && step.guardRunId === undefined) {
-    throw createStop(
-      "Magpie cannot undo the rejected fix, because it has no snapshot from before it.",
-    );
-  }
-  return after;
-}
 
 /**
  * Creates the round after a rejected fix.
  *
  * If the loop ends here, the findings that nobody tried are open problems too.
  */
-function _createRoundAfterReject(options: Readonly<RejectedFix>): RoundRecord {
+function _createRoundAfterReject(
+  options: Readonly<RejectedFix & { round: RoundRecord }>,
+): RoundRecord {
   const { round, finding, reason, loopEndReason } = options;
   const rejectedRound = createRoundWithFinding({
     round,
@@ -146,41 +105,62 @@ export async function finishPendingUndo(
 }
 
 /**
- * Marks the finding of a rejected fix as open and puts its files back.
+ * Marks the finding of a rejected fix as open and plans to put its files back.
  *
- * The undo is saved before it changes a file, together with what became of the
- * findings, so a resume only has to finish it. A signal does not cut it short.
+ * All of it belongs into the save of the step itself, together with the end of
+ * the review, so that a crash loses none of it. Without a snapshot there is
+ * nothing to undo from. The finding then stays, and the older files are kept as
+ * the saved ones, so that a resume lists the difference.
+ */
+export function createRecordAfterReject(
+  options: Readonly<RejectedFix & { finishedStep: Readonly<FinishedStep> }>,
+): BuildRecord {
+  const { finding, finishedStep } = options;
+  const { record, result, before, after } = finishedStep;
+  const { guardRunId } = result.step;
+  const hasChanges = diffTreeStates({ before, after }).length > 0;
+  if (hasChanges && guardRunId === undefined) {
+    return { ...record, savedTree: before, isTreeSaved: false };
+  }
+  return {
+    ...record,
+    rounds: record.rounds.map((round, index) => {
+      return index === record.rounds.length - 1
+        ? _createRoundAfterReject({ ...options, round })
+        : round;
+    }),
+    pendingUndo:
+      hasChanges && guardRunId !== undefined
+        ? { findingId: finding.id, guardRunId, before, after }
+        : undefined,
+  };
+}
+
+/**
+ * Puts the files of a rejected fix back and prints what became of the findings.
+ *
+ * The record already says all of this, so a resume only has to finish the undo.
+ * A signal does not cut it short.
  */
 export async function undoRejectedFix(
-  options: Readonly<RejectedFix>,
+  options: Readonly<{
+    context: DeliveryContext;
+    /** The round as it was before the fix. */
+    round: RoundRecord;
+    finding: FindingRecord;
+  }>,
 ): Promise<void> {
-  const { context, round, finding, step, before } = options;
-  const after = await _captureAfterFix(options);
-  const { guardRunId } = step;
-  const hasChanges = diffTreeStates({ before, after }).length > 0;
-  const settledRound = _createRoundAfterReject(options);
-  await context.save((record) => {
-    return {
-      ...record,
-      savedTree: after,
-      isTreeSaved: true,
-      rounds: record.rounds.map((candidate) => {
-        return candidate.round === round.round ? settledRound : candidate;
-      }),
-      pendingUndo:
-        hasChanges && guardRunId !== undefined
-          ? { findingId: finding.id, guardRunId, before, after }
-          : undefined,
-    };
-  });
-  if (hasChanges) {
-    await finishPendingUndo(context);
-  } else {
+  const { context, round, finding } = options;
+  const { pendingUndo, rounds } = context.getBuild().record;
+  if (pendingUndo === undefined) {
     context.report(
       `The fix of ${finding.id} was rejected. It left no changes.`,
     );
+  } else {
+    await finishPendingUndo(context);
   }
-  settledRound.findings
+  const settledFindings = rounds.at(-1)?.findings ?? [];
+  settledFindings
     .filter((candidate, index) => {
       return candidate.status !== round.findings[index]?.status;
     })

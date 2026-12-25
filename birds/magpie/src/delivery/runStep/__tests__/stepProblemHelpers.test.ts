@@ -112,6 +112,40 @@ describe("findEvidenceProblem", () => {
     ).toMatch(/changed after/);
   });
 
+  it("accepts a rejected fix whose own checks changed files", () => {
+    const evidence = _makeEvidence({
+      verdict: "unverified",
+      startRows: [{ id: "dates", exitCode: 1 }],
+      isTreeStable: false,
+    });
+    expect(
+      _findProblem({
+        outcome: "unverified",
+        requiresFailing: "dates",
+        evidence,
+      }),
+    ).toBeUndefined();
+    expect(_findProblem({ outcome: "unverified", evidence })).toMatch(
+      /changed while/,
+    );
+  });
+
+  it("accepts a failed fix whose files changed after its checks", () => {
+    const evidence = _makeEvidence({
+      verdict: "failed",
+      startRows: [{ id: "dates", exitCode: 1 }],
+      isCurrent: false,
+    });
+    const fix = { outcome: "failed", requiresFailing: "dates" } as const;
+    expect(_findProblem({ ...fix, evidence })).toBeUndefined();
+    expect(_findProblem({ outcome: "failed", evidence })).toMatch(
+      /changed after/,
+    );
+    expect(
+      _findProblem({ ...fix, evidence: { ...evidence, isComplete: false } }),
+    ).toMatch(/not complete|changed after/);
+  });
+
   it.each<[string, StepOutcome, Partial<StepEvidence>, RegExp]>([
     ["another verdict", "verified", { verdict: "failed" }, /says failed/],
     ["an incomplete pass", "verified", { isComplete: false }, /not complete/],

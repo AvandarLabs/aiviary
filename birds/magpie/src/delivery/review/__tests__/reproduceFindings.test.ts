@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanupCheckpointTestFixtures } from "../../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import {
   DELIVERY_CHECKS,
+  GUARD_RUN_ID,
   createFinding,
   createRound,
   createStep,
@@ -56,6 +57,21 @@ function _createResult(
     },
     ...(reason === undefined ? {} : { reason }),
   };
+}
+
+/** Creates the stop of a build child that was lost. */
+function _createStop(
+  options: Readonly<{ guardRunId?: string }>,
+): BuildStopError {
+  return new BuildStopError({
+    ...options,
+    stop: {
+      stage: "reproduce R1F1",
+      reason: "The child is gone.",
+      fix: "Resume the build.",
+      failingIds: [],
+    },
+  });
 }
 
 /** Creates a finding whose command has not run. */
@@ -235,7 +251,7 @@ describe("reproduceFindings", () => {
     });
     vi.mocked(runStep)
       .mockResolvedValueOnce(_createResult({ row: { exitCode: 1 } }))
-      .mockRejectedValueOnce(new Error("The child is gone."));
+      .mockRejectedValueOnce(_createStop({ guardRunId: GUARD_RUN_ID }));
     await expect(run()).rejects.toThrow("The child is gone.");
     const [savedRound] = context.getBuild().record.rounds;
     expect(savedRound?.findings).toMatchObject([
@@ -258,6 +274,38 @@ describe("reproduceFindings", () => {
       { status: "unverified", reason: expect.stringMatching(/succeeded/) },
     ]);
     expect(runStep).toHaveBeenCalledTimes(3);
+  });
+
+  it.each<[string, () => Promise<StepResult>]>([
+    [
+      "the step stops before it takes a snapshot",
+      async () => {
+        throw _createStop({});
+      },
+    ],
+    [
+      "the step cannot be saved",
+      async () => {
+        throw new Error("The disk is full.");
+      },
+    ],
+    [
+      "a guard stops it before it takes a snapshot",
+      async () => {
+        const { step } = _createResult({ row: { exitCode: 1 } });
+        return { step: { ...step, outcome: "stopped", guardRunId: undefined } };
+      },
+    ],
+  ])("runs a command later if %s", async (...testCase) => {
+    const [, settle] = testCase;
+    const { context, run } = await _reproduce({
+      rounds: [createRound({ findings: [_createProposed({ id: "R1F1" })] })],
+    });
+    vi.mocked(runStep).mockImplementation(settle);
+    await expect(run()).rejects.toThrow();
+    expect(context.getBuild().record.rounds[0]?.findings).toMatchObject([
+      { status: "proposed" },
+    ]);
   });
 
   it("stops the build if a guard cut the command off", async () => {
@@ -312,7 +360,9 @@ describe("reproduceFindings", () => {
     const { context } = await _reproduce({
       rounds: [createRound({ findings: [_createProposed({ id: "R1F1" })] })],
     });
-    vi.mocked(runStep).mockRejectedValue(new Error("The child is gone."));
+    vi.mocked(runStep).mockRejectedValue(
+      _createStop({ guardRunId: GUARD_RUN_ID }),
+    );
     const brokenContext = {
       ...context,
       save: async () => {

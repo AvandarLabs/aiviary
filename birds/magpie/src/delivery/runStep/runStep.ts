@@ -191,7 +191,7 @@ async function _executeStep(run: StepRun): Promise<SettledBuildStatus> {
     },
   });
   run.status = status;
-  if (status.outcome === "stopped") {
+  if (status.outcome === "stopped" || request.completeRecord !== undefined) {
     await _closeChild(run);
   }
   run.after = await captureTreeState({ scope, retained: before });
@@ -298,18 +298,13 @@ function _getGuardRunId(run: Readonly<StepRun>): string | undefined {
   return run.status?.guardRunId ?? run.snapshotRunId;
 }
 
-/**
- * Saves the step's record, and the files after it unless they are unknown.
- *
- * Kept files stay marked as out of date, because nobody knows who changed the
- * current ones.
- */
-async function _saveStep(
+/** Creates the record of a step from what it has proved so far. */
+function _createStepRecord(
   run: Readonly<StepRun>,
   outcome: StepOutcome,
-): Promise<StepRecord> {
-  const { request, evidence, after, keptFiles } = run;
-  const step: StepRecord = {
+): StepRecord {
+  const { request, evidence } = run;
+  return {
     stepNumber: run.stepNumber,
     kind: request.kind,
     label: request.label,
@@ -322,16 +317,32 @@ async function _saveStep(
     startedAt: run.startedAt,
     endedAt: new Date().toISOString(),
   };
-  await request.context.save((record) => {
-    return {
-      ...record,
-      steps: [...record.steps, step],
+}
+
+/**
+ * Saves the step's record, and the files after it unless they are unknown.
+ *
+ * Kept files stay marked as out of date, because nobody knows who changed the
+ * current ones. The caller of a step that ended by itself can add to the save.
+ */
+async function _saveStep(
+  options: Readonly<{ run: StepRun; step: StepRecord; result?: StepResult }>,
+): Promise<void> {
+  const { run, step, result } = options;
+  const { request, before, after, keptFiles } = run;
+  const { context, completeRecord } = request;
+  await context.save((current) => {
+    const record: BuildRecord = {
+      ...current,
+      steps: [...current.steps, step],
       ...(after === undefined
         ? {}
         : { savedTree: after, isTreeSaved: keptFiles === undefined }),
     };
+    return result === undefined || before === undefined || after === undefined
+      ? record
+      : (completeRecord?.({ record, result, before, after }) ?? record);
   });
-  return step;
 }
 
 /**
@@ -368,6 +379,23 @@ function _keepFilesOfMeasurement(run: StepRun): void {
   }
 }
 
+/**
+ * Keeps the older files if a fix ended but its files could not be read.
+ *
+ * Nobody could judge or undo that fix. A resume then lists its files instead of
+ * taking them for work that the build wants to keep.
+ */
+function _keepFilesOfUnreadFix(run: StepRun): void {
+  const { request, status, after } = run;
+  if (
+    request.completeRecord !== undefined &&
+    status !== undefined &&
+    after === undefined
+  ) {
+    run.keptFiles = run.before;
+  }
+}
+
 /** Says why a step did not pass, and names the check that did not finish. */
 function _createReason(
   options: Readonly<{
@@ -397,9 +425,11 @@ async function _createStop(
 ): Promise<BuildStopError> {
   const { context, label } = run.request;
   await _closeChild(run);
+  _keepFilesOfUnreadFix(run);
   run.after = run.keptFiles ?? (await _captureAfterStop(run));
   _keepFilesOfMeasurement(run);
-  const saveProblem = await _saveStep(run, "stopped").then(
+  const step = _createStepRecord(run, "stopped");
+  const saveProblem = await _saveStep({ run, step }).then(
     () => {
       return "";
     },
@@ -450,10 +480,12 @@ export async function runStep(
   if (status.outcome === "stopped") {
     _keepFilesOfMeasurement(run);
   }
-  return {
-    step: await _saveStep(run, status.outcome),
+  const result: StepResult = {
+    step: _createStepRecord(run, status.outcome),
     evidence,
     reason: _createReason({ status, evidence }),
     guardStop: status.guardStop,
   };
+  await _saveStep({ run, step: result.step, result });
+  return result;
 }

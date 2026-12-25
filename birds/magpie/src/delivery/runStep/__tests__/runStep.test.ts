@@ -94,6 +94,23 @@ async function _runFakeStep(
   return { context, close, result };
 }
 
+/** Creates a `completeRecord` that keeps what it was given and marks its save. */
+function _createCompletion(): {
+  completeRecord: NonNullable<RunStepOptions["completeRecord"]>;
+  finished: Array<Parameters<NonNullable<RunStepOptions["completeRecord"]>>[0]>;
+} {
+  const finished: Array<
+    Parameters<NonNullable<RunStepOptions["completeRecord"]>>[0]
+  > = [];
+  return {
+    finished,
+    completeRecord: (step) => {
+      finished.push(step);
+      return { ...step.record, base: "added-by-the-caller" };
+    },
+  };
+}
+
 /** Runs a second step in the same build and returns how often it was sent. */
 function _runNextStep(context: Readonly<DeliveryContext>): {
   sendStep: ReturnType<typeof vi.fn>;
@@ -451,5 +468,54 @@ describe("runStep doubts what the child says", () => {
     expect(
       await readFile(join(context.scope.cwd, "src", "date.ts"), "utf8"),
     ).toBe("half done\n");
+  });
+});
+
+describe("completeRecord", () => {
+  it("adds to the save of the step, after the child has exited", async () => {
+    const { completeRecord, finished } = _createCompletion();
+    let projectFile = "";
+    const { context, close, result } = await _runFakeStep({
+      onStep: async (cwd) => {
+        projectFile = join(cwd, "src", "date.ts");
+        return { outcome: "stopped", guardStop: "wall-time" };
+      },
+      request: { completeRecord },
+    });
+    // A command that the model left running writes until the child is gone.
+    close.mockImplementation(async () => {
+      await writeFile(projectFile, "written at the exit\n");
+      return undefined;
+    });
+    const { step } = await result;
+
+    const { record } = context.getBuild();
+    expect(record.steps).toEqual([step]);
+    expect(record.base).toBe("added-by-the-caller");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]?.result).toMatchObject({ step, guardStop: "wall-time" });
+    expect(finished[0]?.before).not.toEqual(finished[0]?.after);
+    expect(record.savedTree).toEqual(finished[0]?.after);
+    expect(finished[0]?.after).toEqual(
+      await captureTreeState({ scope: context.scope }),
+    );
+  });
+
+  it("does not take files that it could not read for the build's", async () => {
+    const { completeRecord, finished } = _createCompletion();
+    const { context, result } = await _runFakeStep({
+      onStep: async (cwd) => {
+        const path = join(cwd, "src", "date.ts");
+        await rm(path);
+        await symlink("elsewhere", path);
+        return { outcome: "stopped", guardStop: "wall-time" };
+      },
+      request: { completeRecord },
+    });
+    await _getStopError(result);
+    const { record } = context.getBuild();
+    expect(finished).toEqual([]);
+    expect(record.isTreeSaved).toBe(false);
+    expect(record.savedTree?.files).toHaveLength(1);
   });
 });

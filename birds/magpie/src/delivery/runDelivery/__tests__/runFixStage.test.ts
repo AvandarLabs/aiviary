@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanupCheckpointTestFixtures } from "../../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
@@ -47,6 +47,8 @@ type FakeFix = {
   content?: string;
   result?: Partial<Omit<StepResult, "step">>;
   exitCode?: number;
+  /** Run with the snapshot of the step. `undefined` means that it has none. */
+  guardRunId?: string | undefined;
 };
 
 type FixHarness = {
@@ -107,7 +109,9 @@ async function _createHarness(
 /** Makes the next step end like a scripted fix, and saves it like a real one. */
 function _mockFix(harness: Readonly<FixHarness>, fix: Readonly<FakeFix>): void {
   const { cwd } = harness;
-  vi.mocked(runStep).mockImplementationOnce(async ({ context, label }) => {
+  vi.mocked(runStep).mockImplementationOnce(async (request) => {
+    const { context, label, completeRecord } = request;
+    const before = await captureTreeState({ scope: context.scope });
     if (fix.content !== undefined) {
       await writeFile(join(cwd, "src/date.ts"), fix.content);
     }
@@ -116,13 +120,17 @@ function _mockFix(harness: Readonly<FixHarness>, fix: Readonly<FakeFix>): void {
       label,
       kind: "model",
       outcome: fix.outcome,
-      guardRunId: GUARD_RUN_ID,
+      guardRunId: "guardRunId" in fix ? fix.guardRunId : GUARD_RUN_ID,
       rows: [{ id: "types", exitCode: fix.exitCode ?? 0 }],
     });
-    await context.save((record) => {
-      return { ...record, steps: [...record.steps, step] };
+    const result: StepResult = { step, ...fix.result };
+    const after = await captureTreeState({ scope: context.scope });
+    await context.save((current) => {
+      const steps = [...current.steps, step];
+      const record = { ...current, steps, savedTree: after };
+      return completeRecord?.({ record, result, before, after }) ?? record;
     });
-    return { step, ...fix.result };
+    return result;
   });
 }
 
@@ -344,21 +352,65 @@ describe("runFixStage", () => {
     expect(harness.context.getBuild().record.pendingUndo).toBeUndefined();
   });
 
-  it("stops without an undo if it cannot read what the fix left", async () => {
+  it("shows the files of a rejected fix that has no snapshot", async () => {
     const harness = await _createHarness();
-    _mockFix(harness, { outcome: "failed" });
-    vi.mocked(_CONVERSATION.close).mockImplementationOnce(async () => {
-      const path = join(harness.cwd, "src/date.ts");
-      await rm(path);
-      await mkdir(path);
+    const { context, before } = harness;
+    _mockFix(harness, {
+      outcome: "failed",
+      content: "broken\n",
+      guardRunId: undefined,
     });
     await expect(harness.run()).rejects.toMatchObject({
       stop: {
         stage: "fix R1F1",
-        reason: expect.stringMatching(/did not undo the rejected fix/),
+        reason: expect.stringMatching(/cannot undo.*no snapshot/),
       },
     });
     expect(undoFix).not.toHaveBeenCalled();
+    // A resume finds the difference and asks about it.
+    expect(context.getBuild().record).toMatchObject({
+      savedTree: before,
+      isTreeSaved: false,
+    });
+  });
+
+  it("says that the checks of a rejected fix changed files", async () => {
+    const harness = await _createHarness();
+    _mockFix(harness, {
+      outcome: "unverified",
+      content: "return date\n",
+      result: {
+        evidence: {
+          results: [_createCheckResult({})],
+          isTreeStable: false,
+        } as StepResult["evidence"],
+      },
+    });
+    await harness.run();
+    expect(undoFix).toHaveBeenCalledTimes(1);
+    expect(_getFindings(harness.context)[0]).toMatchObject({
+      status: "open",
+      reason: expect.stringMatching(/Files changed while its checks ran/),
+    });
+  });
+
+  it("says that an interrupted try left files behind", async () => {
+    const step = createStep({
+      stepNumber: 8,
+      label: "fix R1F1",
+      kind: "model",
+      outcome: "stopped",
+      changes: [{ path: "src/date.ts", change: "changed" }],
+    });
+    const harness = await _createHarness({ overrides: { steps: [step] } });
+    _mockFix(harness, { outcome: "failed", content: "broken\n" });
+    await harness.run();
+    expect(_getFindings(harness.context)[0]).toMatchObject({
+      status: "open",
+      reason: expect.stringMatching(
+        /undo does not cover.*earlier, interrupted try/,
+      ),
+    });
   });
 
   it("finishes an undo that a signal interrupts", async () => {

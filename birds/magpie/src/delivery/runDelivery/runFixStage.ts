@@ -3,18 +3,26 @@ import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import { readReproductionOutput } from "../evidence/readReproductionOutput.ts";
 import { findAcceptedChanges } from "../messages/earlierWorkHelpers.ts";
 import { buildFixMessage } from "../messages/fixMessageHelpers.ts";
-import type { FindingRecord, RoundRecord } from "../records/delivery.types.ts";
+import type {
+  BuildRecord,
+  FindingRecord,
+  RoundRecord,
+} from "../records/delivery.types.ts";
 import { formatCheckRow } from "../report/reportFormatHelpers.ts";
 import { settleFinding } from "../review/settleFinding.ts";
 import { runStep } from "../runStep/runStep.ts";
-import type { DeliveryContext, StepResult } from "../runStep/runStep.types.ts";
+import type {
+  DeliveryContext,
+  FinishedStep,
+  StepResult,
+} from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
 import { LOOP_END_REASONS } from "../schedule/reviewLoopHelpers.ts";
 import { planChecksForFix } from "../schedule/scheduleHelpers.ts";
 import { closeConversation, stopAfterStep } from "./buildStopHelpers.ts";
 import { openStageConversation } from "./openStageConversation.ts";
 import { reportRows } from "./runTaskStage.ts";
-import { undoRejectedFix } from "./undoRejectedFix.ts";
+import { createRecordAfterReject, undoRejectedFix } from "./undoRejectedFix.ts";
 
 type FixOptions = {
   context: DeliveryContext;
@@ -73,29 +81,6 @@ function _wasCutOff(
     : outcome === "unverified" && context.signal.aborted;
 }
 
-/** Runs the model on one finding in a child of its own. */
-async function _runFixStep(options: Readonly<FixOptions>): Promise<StepResult> {
-  const { context, finding } = options;
-  const message = await _buildMessage(options);
-  const conversation = await openStageConversation(context);
-  try {
-    const result = await runStep({
-      context,
-      conversation,
-      label: _buildLabel(options),
-      kind: "model",
-      ...planChecksForFix({ finding, build: context.getBuild().record }),
-      message,
-    });
-    reportRows(context, result.step.rows);
-    return _wasCutOff({ context, result })
-      ? await stopAfterStep({ context, conversation, result })
-      : result;
-  } finally {
-    await closeConversation(conversation);
-  }
-}
-
 /** Says why a fix does not count, with the checks that did not pass. */
 function _describeRejection(result: Readonly<StepResult>): string {
   const { step, evidence, reason, guardStop } = result;
@@ -111,6 +96,7 @@ function _describeRejection(result: Readonly<StepResult>): string {
     const isLost = row.exitCode === 0 && row.spill.status === "lost";
     return hasFinalPass && isLost ? [row.id] : [];
   });
+  const didChecksChangeFiles = hasFinalPass && evidence?.isTreeStable === false;
   const parts = [
     ...(guardStop === undefined
       ? []
@@ -129,10 +115,108 @@ function _describeRejection(result: Readonly<StepResult>): string {
       : [
           `These checks passed after the fix, but their output was lost, so they do not count: ${lostIds.join(", ")}.`,
         ]),
+    ...(didChecksChangeFiles
+      ? ["Files changed while its checks ran, so their results do not count."]
+      : []),
   ];
   return parts.length === 0
     ? `The fix could not be checked. ${reason ?? `It ended as ${step.outcome}.`}`
     : parts.join(" ");
+}
+
+/**
+ * Says that an undo of this fix keeps the files of an earlier try.
+ *
+ * Nobody judged that try, because it was interrupted. Its files were there
+ * before the rejected one started.
+ */
+function _describeEarlierTry(
+  options: Readonly<{ record: BuildRecord; step: StepResult["step"] }>,
+): string {
+  const { record, step } = options;
+  const hasEarlierFiles = record.steps.some((candidate) => {
+    return (
+      candidate.label === step.label &&
+      candidate.stepNumber !== step.stepNumber &&
+      candidate.changes.length > 0
+    );
+  });
+  return hasEarlierFiles
+    ? " The undo does not cover the changes of an earlier, interrupted try at this fix."
+    : "";
+}
+
+/** Adds the rejection of a fix to its record, unless nobody judged the fix. */
+function _judgeFix(
+  options: Readonly<FixOptions & { finishedStep: Readonly<FinishedStep> }>,
+): BuildRecord {
+  const { context, finding, finishedStep } = options;
+  const { record, result } = finishedStep;
+  const { step, guardStop } = result;
+  if (
+    step.outcome === "verified" ||
+    step.outcome === "not-reproduced" ||
+    _wasCutOff({ context, result })
+  ) {
+    return record;
+  }
+  const isBudgetStop = guardStop !== undefined && _BUDGET_STOPS.has(guardStop);
+  return createRecordAfterReject({
+    finding,
+    finishedStep,
+    reason: `${_describeRejection(result)}${_describeEarlierTry({ record, step })}`,
+    loopEndReason: isBudgetStop ? LOOP_END_REASONS.guardBudget : undefined,
+  });
+}
+
+/** Checks whether the record already says that this fix was rejected. */
+function _isRejected(options: Readonly<FixOptions>): boolean {
+  const { context, finding } = options;
+  const round = context.getBuild().record.rounds.at(-1);
+  return (
+    round?.findings.some((candidate) => {
+      return candidate.id === finding.id && candidate.status === "open";
+    }) === true
+  );
+}
+
+/**
+ * Runs the model on one finding in a child of its own.
+ *
+ * A fix that nobody judged, or that cannot be undone, stops the build.
+ */
+async function _runFixStep(options: Readonly<FixOptions>): Promise<StepResult> {
+  const { context, finding } = options;
+  const message = await _buildMessage(options);
+  const conversation = await openStageConversation(context);
+  try {
+    const result = await runStep({
+      context,
+      conversation,
+      label: _buildLabel(options),
+      kind: "model",
+      ...planChecksForFix({ finding, build: context.getBuild().record }),
+      message,
+      completeRecord: (finishedStep) => {
+        return _judgeFix({ ...options, finishedStep });
+      },
+    });
+    reportRows(context, result.step.rows);
+    const { outcome } = result.step;
+    if (
+      outcome === "verified" ||
+      outcome === "not-reproduced" ||
+      _isRejected(options)
+    ) {
+      return result;
+    }
+    const reason = _wasCutOff({ context, result })
+      ? undefined
+      : "Magpie cannot undo the rejected fix, because it has no snapshot from before it.";
+    return await stopAfterStep({ context, conversation, result, reason });
+  } finally {
+    await closeConversation(conversation);
+  }
 }
 
 /**
@@ -195,17 +279,13 @@ export async function runFixStage(
   if (_isAlreadyFixed(options)) {
     return _keepFix(options);
   }
-  const { savedTree: before } = context.getBuild().record;
-  if (before === undefined) {
-    throw new Error("The build does not know the files from before the fix.");
-  }
   context.report(`Fixing ${finding.id}: ${escapeForDisplay(finding.title)}`);
   const result = await _runFixStep(options);
-  const { step, guardStop } = result;
-  if (step.outcome === "verified") {
+  const { outcome } = result.step;
+  if (outcome === "verified") {
     return _keepFix(options);
   }
-  if (step.outcome === "not-reproduced") {
+  if (outcome === "not-reproduced") {
     await settleFinding({
       ...options,
       status: "unverified",
@@ -213,12 +293,5 @@ export async function runFixStage(
     });
     return;
   }
-  const isBudgetStop = guardStop !== undefined && _BUDGET_STOPS.has(guardStop);
-  await undoRejectedFix({
-    ...options,
-    step,
-    before,
-    reason: _describeRejection(result),
-    loopEndReason: isBudgetStop ? LOOP_END_REASONS.guardBudget : undefined,
-  });
+  await undoRejectedFix(options);
 }

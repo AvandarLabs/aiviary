@@ -3920,6 +3920,10 @@ and `runStep()` runs one step in it. The next section covers the command that ca
 3. Scan the files again, read the ledger, and compare the Git state with `startGit`.
 4. Save the step's record together with the new files.
 
+`completeRecord` adds the caller's own changes to that last save, so that no crash can
+come between a result and what follows from it. A fix uses it to save its undo. The child
+is then closed before step 3 scans the files, and no other step can follow in it.
+
 A step that did not pass is returned with its outcome, evidence, and a reason. The
 caller decides what follows. `runStep` throws a `BuildStopError` when it cannot trust
 the step:
@@ -3948,6 +3952,9 @@ the step:
   not change files. It can be a person's edit or the work of a check. After a crash the
   saved files are out of date, so nothing is compared until a resume has saved new ones.
   An edit during a model step looks like the model's work.
+- **A fix that did not pass:** Its checks may have changed files, because the undo puts all
+  of them back. If the files after a finished fix cannot be read, the older ones stay saved
+  with `isTreeSaved: false`, so a resume asks about the difference.
 - **A repair that was cut off:** If the model's turn ends early, no check follows its last
   edits. The step is `unverified` with the reason, not a stop because of changed files.
 - **Checks that did not finish:** The reason names the check, for example
@@ -4033,8 +4040,8 @@ equals a declared check keeps the ID of that check.
   tell whether a person made the change at that moment. A command also stops the build if
   it moves the Git index or ends the build child.
 - **Every such stop settles its finding** as `unverified`, so that a resume does not run the
-  command again and stop forever. Only an interruption by the person leaves the finding
-  `proposed`.
+  command again and stop forever. The finding stays `proposed` if the person interrupted
+  it, or if the build stopped before the snapshot, because then the command never ran.
 - **Resuming:** Each result is saved at once. Only findings that are still `proposed` run.
 
 Each finding is printed once it is settled, and the report of the build lists them all.
@@ -4148,16 +4155,21 @@ so must every declared check that passed before and the command of every kept fi
 
 - **Lost output:** A check that passed but whose output was lost does not count, so the fix
   is undone. The reason says that the output was lost, not that the check failed.
-- **The undo is saved first:** One save marks the finding `open`, stores `pendingUndo`, and,
-  after a budget stop, ends the round. A crash during the undo therefore loses neither. An
-  interruption does not cut an undo short. The build stops after it.
+- **Checks that change files:** A fix whose checks wrote a file is undone together with that
+  file. The reason says that files changed, so the results do not count.
+- **The undo is saved with the step:** One save holds the result of the step, marks the
+  finding `open`, stores `pendingUndo`, and, after a budget stop, ends the round. A crash
+  after the result therefore loses none of them. An interruption does not cut an undo
+  short. The build stops after it.
+- **No snapshot:** If a rejected fix changed files but has no snapshot, nothing can be
+  undone. The build stops, and a resume asks about the changed files.
 - **A failed undo** stops the build at `undo R1F1` with the manual steps, which `--status`
   shows too. A resume tries the undo again before it asks about changed files, and accepts
   files that a person has put back.
 - **An interrupted fix is not undone.** Its files stay as partial work, and a resume tries
   the fix again. If they already make the command pass, the finding is `unverified` and the
   files stay, because no check ever judged that repair. If the second try is undone, the
-  partial work of the first one comes back.
+  partial work of the first one comes back, and the reason of the finding says so.
 
 ### When the review ends
 

@@ -51,6 +51,48 @@ afterEach(async () => {
   await closeTrackedFixtures(_fixtures);
 });
 
+describe("a fix whose checks write a file", () => {
+  it("is undone together with that file", async () => {
+    const project = await createRoundsProject({
+      tracked: _fixtures,
+      extraChecks: [{ id: "snap", command: "node ../snap.cjs" }],
+      files: {
+        "../snap.cjs": `const { readFileSync, writeFileSync } = require("node:fs");
+if (readFileSync("src/date.ts", "utf8").includes("snapshot")) {
+  writeFileSync("test/date.snap", "written by a check\\n");
+}
+`,
+      },
+    });
+    const { project: folder } = project.fixture;
+    const run = await project.runBuild({
+      args: [project.plan.runId, "--non-interactive"],
+      chatSteps: [
+        ...BUILD_TURNS,
+        ...createReviewTurns([createBugFinding("bug one")]),
+        ...createSourceTurns("fixed\nsnapshot\nbug two\n"),
+        _CLAIM,
+        _CLAIM,
+      ],
+    });
+    const { buildId, report } = readDeliveryResult(run);
+
+    expect(report.findings).toMatchObject([
+      {
+        status: "open",
+        reason: expect.stringMatching(/Files changed while its checks ran/),
+      },
+    ]);
+    expect(await readFile(join(folder, "src/date.ts"), "utf8")).toBe(
+      BUILT_SOURCE,
+    );
+    await expect(readFile(join(folder, "test/date.snap"))).rejects.toThrow(
+      /ENOENT/,
+    );
+    expectSettled(await readRecord(project, buildId));
+  }, 180_000);
+});
+
 describe("review rounds", () => {
   it("keeps a verified fix and undoes one that breaks a check", async () => {
     const project = await createRoundsProject({ tracked: _fixtures });

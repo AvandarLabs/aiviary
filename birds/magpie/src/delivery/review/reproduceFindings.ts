@@ -6,6 +6,7 @@ import {
   stopAfterStep,
 } from "../runDelivery/buildStopHelpers.ts";
 import { openStageConversation } from "../runDelivery/openStageConversation.ts";
+import { BuildStopError } from "../runStep/buildStopError.ts";
 import { runStep } from "../runStep/runStep.ts";
 import type { DeliveryContext, StepResult } from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
@@ -70,16 +71,22 @@ async function _settleFinding(
  * Settles a finding whose command stopped the build.
  *
  * If the finding stayed `proposed`, every resume would run the same command and
- * could stop again. Only a person's own interruption leaves it for a resume. A
- * failure here must not hide the stop.
+ * could stop again. It stays for a resume only if a person interrupted it, or
+ * if there is no snapshot, because then the command never ran. A failure here
+ * must not hide the stop.
  */
 async function _settleAfterStop(
   options: Readonly<
-    ReproduceOptions & { finding: FindingRecord; reason: string | undefined }
+    ReproduceOptions & {
+      finding: FindingRecord;
+      reason: string | undefined;
+      /** Run of the snapshot that every command waits for. */
+      guardRunId: string | undefined;
+    }
   >,
 ): Promise<void> {
-  const { context, reason } = options;
-  if (context.signal.aborted) {
+  const { context, reason, guardRunId } = options;
+  if (context.signal.aborted || guardRunId === undefined) {
     return;
   }
   const doubt = `Its command stopped the build and will not run again. ${reason ?? ""}`;
@@ -114,13 +121,16 @@ async function _reproduceFinding(
     kind: "measurement",
     checks: [createCheckFromFinding({ finding, checks })],
   }).catch(async (error: unknown) => {
-    const reason = error instanceof Error ? error.message : String(error);
-    await _settleAfterStop({ context, round, finding, reason });
+    if (error instanceof BuildStopError) {
+      const { message: reason, guardRunId } = error;
+      await _settleAfterStop({ context, round, finding, reason, guardRunId });
+    }
     throw error;
   });
   if (result.step.outcome !== "measured") {
-    const { reason } = result;
-    await _settleAfterStop({ context, round, finding, reason });
+    const { reason, step } = result;
+    const { guardRunId } = step;
+    await _settleAfterStop({ context, round, finding, reason, guardRunId });
     return stopAfterStep({ context, conversation, result });
   }
   return _settleFinding({ ...options, doubt: _findDoubt(result) });
@@ -154,7 +164,8 @@ async function _settleRepeats(
  * as a refused or missing command, makes it `unverified` with the reason. Each
  * result is saved at once, so a resume repeats none. The round stays open. A
  * command that stops the build, for example because it changed files, leaves its
- * finding `unverified`.
+ * finding `unverified`. If the build stops before the command runs, the finding
+ * stays `proposed`.
  */
 export async function reproduceFindings(
   options: Readonly<ReproduceOptions>,
