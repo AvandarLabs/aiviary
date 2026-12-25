@@ -3,11 +3,11 @@ import type {
   BuildProgress,
 } from "../conversation/buildConversation.types.ts";
 import { openBuildConversation } from "../conversation/openBuildConversation.ts";
-import type { StopRecord } from "../records/delivery.types.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
 import { findNextStage } from "../schedule/findNextStage.ts";
 import { closeConversation, saveStop } from "./buildStopHelpers.ts";
+import type { SavedStop } from "./runDelivery.types.ts";
 import {
   runTaskStage,
   type BuildSession,
@@ -95,7 +95,7 @@ async function _runInOneConversation(context: DeliveryContext): Promise<void> {
  */
 export async function runBuildStages(
   context: DeliveryContext,
-): Promise<StopRecord | undefined> {
+): Promise<SavedStop | undefined> {
   try {
     await _runInOneConversation(context);
     await context.save((record) => {

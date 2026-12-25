@@ -19,6 +19,7 @@ import { MAGPIE_BUILD_MEASURE_COMMAND } from "../buildChild/buildStatusHelpers.t
 import type {
   BuildConversation,
   BuildConversationState,
+  BuildStepRequest,
   OpenBuildConversationOptions,
   SettledBuildStatus,
 } from "./buildConversation.types.ts";
@@ -107,11 +108,7 @@ function _createState(
 
 /** Sends one step and waits until its status and its run have both ended. */
 async function _sendStep(
-  options: Readonly<{
-    state: BuildConversationState;
-    stepNumber: number;
-    message?: string;
-  }>,
+  options: Readonly<BuildStepRequest & { state: BuildConversationState }>,
 ): Promise<SettledBuildStatus> {
   const { state, stepNumber } = options;
   const isMeasurement = options.message === undefined;
@@ -129,9 +126,11 @@ async function _sendStep(
       isMeasurement,
       consentIds: new Set(),
       endController: new AbortController(),
+      onSnapshot: options.onSnapshot,
       resolve,
       reject,
       responseReceived: false,
+      snapshotRunId: undefined,
       settledStatus: undefined,
     };
     sendRpcPrompt({ state, ordinal: stepNumber, commandId, message });

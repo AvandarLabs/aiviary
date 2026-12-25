@@ -373,7 +373,8 @@ const _ROUNDS_SCHEMA = z.array(ROUND_RECORD_SCHEMA).refine(
  * `finalRows` must describe the current files, because they lead straight to
  * the hand-off. Accepting changed files must remove them in the same save.
  * `isTreeSaved` is `false` from the start of a step until the files after it
- * are saved, so a crash leaves `false`.
+ * are saved, so a crash leaves `false`. It also stays `false` if files changed
+ * outside of a step, because nobody knows who changed them.
  */
 export const BUILD_RECORD_SCHEMA = z
   .strictObject({

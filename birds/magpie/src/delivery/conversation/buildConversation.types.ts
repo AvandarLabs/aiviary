@@ -24,12 +24,21 @@ export type BuildProgress =
 /** How a child says that one step ended. */
 export type SettledBuildStatus = Extract<BuildStatus, { phase: "settled" }>;
 
+/** What a build child needs to run the step in `step.json`. */
+export type BuildStepRequest = {
+  stepNumber: number;
+  /** The prompt of a model step. A measurement has none. */
+  message?: string;
+  /** Receives the run whose snapshot holds the files from before the step. */
+  onSnapshot?: (guardRunId: string) => void;
+};
+
 /** One guarded build child that runs steps one after another. */
 export type BuildConversation = {
   nonce: string;
   /** Runs the step in `step.json`: a prompt, or only checks without one. */
   sendStep: (
-    options: Readonly<{ stepNumber: number; message?: string }>,
+    options: Readonly<BuildStepRequest>,
   ) => Promise<SettledBuildStatus>;
   close: () => Promise<void>;
 };
@@ -58,9 +67,11 @@ export type ActiveStep = {
   readonly consentIds: Set<string>;
   /** Aborts when the step ends, which withdraws an open question. */
   readonly endController: AbortController;
+  readonly onSnapshot: BuildStepRequest["onSnapshot"];
   readonly resolve: (status: SettledBuildStatus) => void;
   readonly reject: (error: Error) => void;
   responseReceived: boolean;
+  snapshotRunId: string | undefined;
   settledStatus: SettledBuildStatus | undefined;
 };
 

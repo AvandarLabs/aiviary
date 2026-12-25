@@ -3434,8 +3434,9 @@ The rules above depend on how the controller fills in the record:
   another one follows. The controller saves `LOOP_END_REASONS.guardBudget` itself,
   because the record cannot show why a guard stopped.
 - **Saved files:** `isTreeSaved` is `false` from the start of a step until the files
-  after it are saved. A crash therefore leaves `false`, which marks later
-  differences as coming from an unknown source.
+  after it are saved. A crash therefore leaves `false`, and so does a stop because of
+  files that changed between steps. It marks the differences that a resume finds as
+  coming from an unknown source.
 
 The schemas reject unknown keys, step numbers that do not increase, tasks or
 rounds out of order, a round added before the one before it ended, a finding ID
@@ -3796,10 +3797,15 @@ A step is of one of two kinds, and each is started in its own way:
 
 ### Statuses
 
-The child sends `ready` once, after it validated the workspace, and one `settled`
-for each step it accepted. `settled` comes after the ledger is closed, so the parent
-can read it at once. `guardRunId` names the folder with the ledger, and
-`ledgerSha256` is the hash of what the child wrote to it.
+The child sends `ready` once, after it validated the workspace. For each step it
+accepted, it sends up to one `snapshot` and then one `settled`.
+
+- **`snapshot`** names the run's folder as soon as its snapshot exists. The parent
+  can therefore still find it when the child is lost before it settles. A model step
+  without checks takes its snapshot only before the first change.
+- **`settled`** comes after the ledger is closed, so the parent can read it at once.
+  `guardRunId` names the folder with the ledger, and `ledgerSha256` is the hash of
+  what the child wrote to it.
 
 | Outcome              | Meaning                                                                      |
 | -------------------- | ---------------------------------------------------------------------------- |
@@ -3876,7 +3882,8 @@ and `runStep()` runs one step in it. The next section covers the command that ca
 | Measurement | `/magpie-build-measure` | One `settled` status, then response `handled`                  |
 
 - **Every status must fit:** Its build ID, nonce, folder, and step number must be those
-  of the running step. A second status, or model work after it, fails the step.
+  of the running step. A second `settled` or `snapshot`, a `settled` of another run than
+  the snapshot, or model work after it, fails the step.
 - **Anything unexpected closes the child:** This covers `select`, `input`, and `editor`
   requests, an extension error, a protocol fault, and an early exit. The step is
   rejected only after the child has exited.
@@ -3914,14 +3921,17 @@ the step:
 
 - **After a stop:** The child is closed first. Then the files are saved and the step is
   recorded as `stopped`, so the build's own partial work is not taken for a hand edit.
+  The step keeps the ID of its snapshot even if the child never settled.
   If the files before the step could not be read, the last saved ones stay and
   `isTreeSaved` stays `false`.
-- **Edits by someone else:** `Files changed before T2 started: late.txt.` names files that
-  changed since the last step, or since `startTree` before the first one. The saved files
-  stay as they were, so a resume shows the edit and asks for it to be accepted. The same
-  goes for an edit just before the checks of a measurement. After a crash the saved files
-  are out of date, so nothing is compared until a resume has saved new ones. An edit
-  during a model step looks like the model's work.
+- **Changes between steps:** `Files changed before T2 started: late.txt.` names files that
+  changed since the last step, or since `startTree` before the first one. A person can
+  have written them, or a command that the model left running, such as a watcher. Nobody
+  can tell, and Magpie stops no process. The saved files therefore stay as they were with
+  `isTreeSaved: false`, so a resume shows the changes as coming from an unknown source.
+  The same goes for a change just before the checks of a measurement. After a crash the
+  saved files are out of date, so nothing is compared until a resume has saved new ones.
+  An edit during a model step looks like the model's work.
 - **A repair that was cut off:** If the model's turn ends early, no check follows its last
   edits. The step is `unverified` with the reason, not a stop because of changed files.
 - **Checks that did not finish:** The reason names the check, for example
@@ -3986,11 +3996,14 @@ exists, the results of the post-task run are also saved as the final results.
 
 Any problem ends the build with exit code 1 and empty stdout. The child is closed first.
 Then the files are saved once more, because a command that the model left running could
-still write. Stderr names the stage, the failing checks, the changed files, the latest
-snapshot, and the commands for resuming and for `--status`.
+still write. Stderr names the stage, the failing checks, the changed files, the snapshot
+from before the stopped step, and the commands for resuming and for `--status`.
 
-- **A person's edit stays visible:** After an edit between two steps the saved files are
-  left alone, as "M7 Running a Build Step" explains.
+- **The snapshot is the stopped step's own:** Restoring the one of an earlier step would
+  throw away verified work. If the step took none, or stopped before it began, stderr
+  says that none is known. `--status` lists the folders of all recorded steps.
+- **Changes between steps stay visible:** The saved files are then left alone, as
+  "M7 Running a Build Step" explains.
 - **An interruption** by Ctrl-C, or by closing the terminal, is saved like any other stop.
   A failed write to a lost terminal does not end the process.
 - **A process that was killed** leaves its record `running`. `--status` shows it as stopped

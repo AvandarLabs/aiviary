@@ -27,6 +27,12 @@ const _BUILD_STATUS_SCHEMA: z.ZodType<BuildStatus> = z.discriminatedUnion(
   [
     z.strictObject({ phase: z.literal("ready"), ..._SHARED_FIELDS }),
     z.strictObject({
+      phase: z.literal("snapshot"),
+      ..._SHARED_FIELDS,
+      stepNumber: z.int().positive(),
+      guardRunId: z.string().regex(RECORD_ID_PATTERN),
+    }),
+    z.strictObject({
       phase: z.literal("settled"),
       ..._SHARED_FIELDS,
       stepNumber: z.int().positive(),

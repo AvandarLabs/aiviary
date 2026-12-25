@@ -107,6 +107,7 @@ it("runs one step at a time in the real child", async () => {
       expect(_findBuildStatus(ready)).toMatchObject({ cwd: scope.cwd });
 
       expect(await runStep(1)).toMatchObject([
+        { phase: "snapshot", stepNumber: 1 },
         { phase: "settled", stepNumber: 1, outcome: "verified" },
       ]);
       expect(chat).toHaveBeenCalledTimes(2);

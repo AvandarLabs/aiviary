@@ -21,7 +21,10 @@ import { DATES_CHECK, createDeliveryContext } from "./runStepTestHelpers.ts";
 
 type FakeStep = {
   /** What the fake child does in place of a real step. */
-  onStep: (cwd: string) => Promise<Partial<SettledBuildStatus>>;
+  onStep: (
+    cwd: string,
+    step: Parameters<BuildConversation["sendStep"]>[0],
+  ) => Promise<Partial<SettledBuildStatus>>;
   signal?: AbortSignal;
   request?: Partial<RunStepOptions>;
   /** Saves the files of the workspace as those that the build starts from. */
@@ -63,15 +66,15 @@ async function _runFakeStep(
   });
   const conversation: BuildConversation = {
     nonce: BUILD_TEST_NONCE,
-    sendStep: async ({ stepNumber }) => {
+    sendStep: async (step) => {
       return {
         phase: "settled",
         buildId: context.getBuild().record.buildId,
         nonce: BUILD_TEST_NONCE,
         cwd: scope.cwd,
-        stepNumber,
+        stepNumber: step.stepNumber,
         outcome: "omitted",
-        ...(await options.onStep(scope.cwd)),
+        ...(await options.onStep(scope.cwd, step)),
       };
     },
     close,
@@ -125,10 +128,10 @@ function _runNextStep(context: Readonly<DeliveryContext>): {
   };
 }
 
-/** Returns the stop that ended the step. */
-async function _getStop(
+/** Returns the error that ended the step. */
+async function _getStopError(
   result: ReturnType<typeof runStep>,
-): Promise<BuildStopError["stop"]> {
+): Promise<BuildStopError> {
   const error = await result.then(
     () => {
       return undefined;
@@ -140,7 +143,14 @@ async function _getStop(
   if (!(error instanceof BuildStopError)) {
     throw new Error("The step did not stop the build.", { cause: error });
   }
-  return error.stop;
+  return error;
+}
+
+/** Returns the stop that ended the step. */
+async function _getStop(
+  result: ReturnType<typeof runStep>,
+): Promise<BuildStopError["stop"]> {
+  return (await _getStopError(result)).stop;
 }
 
 describe("runStep saves each step", () => {
@@ -205,6 +215,19 @@ describe("runStep saves each step", () => {
     ]);
   });
 
+  it("names the snapshot of a child that was lost", async () => {
+    const guardRunId = "a".repeat(32);
+    const { context, result } = await _runFakeStep({
+      onStep: async (_cwd, { onSnapshot }) => {
+        onSnapshot?.(guardRunId);
+        throw new Error("Build RPC child exited early.");
+      },
+    });
+
+    expect((await _getStopError(result)).guardRunId).toBe(guardRunId);
+    expect(context.getBuild().record.steps).toMatchObject([{ guardRunId }]);
+  });
+
   it("keeps the last saved files when the step never began", async () => {
     const { context, result } = await _runFakeStep({
       onStep: async () => {
@@ -236,13 +259,16 @@ describe("runStep saves each step", () => {
     const { savedTree } = context.getBuild().record;
     await writeFile(join(context.scope.cwd, "late.txt"), "late\n");
     const { sendStep, result: nextResult } = _runNextStep(context);
+    const { stop, guardRunId } = await _getStopError(nextResult);
 
-    expect((await _getStop(nextResult)).reason).toBe(
-      "Files changed before T2 started: late.txt.",
+    expect(stop.reason).toBe(
+      "Files changed before T2 started: late.txt. A person, or a process that this build left running, may have written them.",
     );
+    expect(guardRunId).toBeUndefined();
     expect(sendStep).not.toHaveBeenCalled();
     const { record } = context.getBuild();
-    expect(record).toMatchObject({ savedTree, isTreeSaved: true });
+    // Nobody knows who changed them, so they must not count as a hand edit.
+    expect(record).toMatchObject({ savedTree, isTreeSaved: false });
     expect(record.steps.at(-1)).toMatchObject({
       outcome: "stopped",
       changes: [],

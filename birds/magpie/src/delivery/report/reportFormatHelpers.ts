@@ -126,16 +126,23 @@ export function formatReportForTerminal(
   return `${lines.join("\n")}\n`;
 }
 
-/** Formats why a build stopped, with the evidence that a person needs next. */
+/**
+ * Formats why a build stopped, with the evidence that a person needs next.
+ *
+ * It names only the snapshot of the step that stopped. Restoring the one of an
+ * earlier step would throw away work that was already verified.
+ */
 export function formatStopForTerminal(
   options: Readonly<{
     birdHome: string;
     record: Readonly<BuildRecord>;
     stop: Readonly<StopRecord>;
+    /** Run of the step that stopped, if it took a snapshot. */
+    guardRunId?: string;
   }>,
 ): string {
-  const { birdHome, record, stop } = options;
-  const { buildId, startTree, savedTree, steps } = record;
+  const { birdHome, record, stop, guardRunId } = options;
+  const { buildId, startTree, savedTree } = record;
   const changedPaths =
     startTree === undefined || savedTree === undefined
       ? []
@@ -144,19 +151,18 @@ export function formatStopForTerminal(
             return change.path;
           },
         );
-  const lastStep = steps.findLast((step) => {
-    return step.guardRunId !== undefined;
+  const snapshotDirectory = getGuardRunDirectory({
+    birdHome,
+    step: { guardRunId },
   });
-  const snapshotDirectory =
-    lastStep && getGuardRunDirectory({ birdHome, step: lastStep });
   return [
     `Build ${buildId} stopped at ${stop.stage}: ${stop.reason}`,
     ..._formatFailingIds(stop),
     ...(changedPaths.length === 0
       ? []
       : [`  Files changed by this build: ${formatPaths(changedPaths)}`]),
-    ...(snapshotDirectory === undefined
-      ? []
-      : [`  Snapshot: ${escapeForDisplay(snapshotDirectory)}`]),
+    snapshotDirectory === undefined
+      ? "  Snapshot: none is known for this stop."
+      : `  Snapshot: ${escapeForDisplay(snapshotDirectory)}`,
   ].join("\n");
 }

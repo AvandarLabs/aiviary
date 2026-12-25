@@ -5,6 +5,7 @@ import type { StepRecord, StopRecord } from "../records/delivery.types.ts";
 import { BuildStopError } from "../runStep/buildStopError.ts";
 import type { DeliveryContext, StepResult } from "../runStep/runStep.types.ts";
 import { captureTreeState } from "../treeState/treeStateHelpers.ts";
+import type { SavedStop } from "./runDelivery.types.ts";
 import { createTasksWithPaths } from "./taskPathHelpers.ts";
 
 /**
@@ -89,6 +90,7 @@ export async function stopAfterStep(
       fix: buildResumeFix(context.getBuild().record),
       failingIds: options.failingIds ?? _findProblemIds(step),
     },
+    guardRunId: step.guardRunId,
   });
 }
 
@@ -105,8 +107,10 @@ export async function saveStop(
     /** Where the build was, unless the error knows it better. */
     stage: string;
   }>,
-): Promise<StopRecord> {
+): Promise<SavedStop> {
   const { context, error, stage } = options;
+  const stopGuardRunId =
+    error instanceof BuildStopError ? error.guardRunId : undefined;
   const stop: StopRecord =
     error instanceof BuildStopError
       ? error.stop
@@ -126,11 +130,9 @@ export async function saveStop(
         stop,
       };
     });
-    return stop;
+    return { stop, stopGuardRunId };
   } catch (saveError: unknown) {
-    return {
-      ...stop,
-      reason: `${stop.reason} Magpie could not save this stop: ${_toReason(saveError)}`,
-    };
+    const reason = `${stop.reason} Magpie could not save this stop: ${_toReason(saveError)}`;
+    return { stop: { ...stop, reason }, stopGuardRunId };
   }
 }

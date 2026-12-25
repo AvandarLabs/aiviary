@@ -30,6 +30,15 @@ export type BuildStep = {
 export type BuildStatus =
   | { phase: "ready"; buildId: string; nonce: string; cwd: string }
   | {
+      /** Sent at once, so that a child that is lost later still named it. */
+      phase: "snapshot";
+      buildId: string;
+      nonce: string;
+      cwd: string;
+      stepNumber: number;
+      guardRunId: string;
+    }
+  | {
       phase: "settled";
       buildId: string;
       nonce: string;

@@ -86,12 +86,13 @@ async function _runRequest(
  * succeeded.
  */
 function _printFinishedBuild(finishedBuild: Readonly<FinishedBuild>): number {
-  const { scope, draft, record, stop } = finishedBuild;
+  const { scope, draft, record, savedStop } = finishedBuild;
   const { birdHome } = scope;
-  if (stop !== undefined) {
+  if (savedStop !== undefined) {
+    const { stop, stopGuardRunId: guardRunId } = savedStop;
     Output.error({
       command: _COMMAND,
-      message: formatStopForTerminal({ birdHome, record, stop }),
+      message: formatStopForTerminal({ birdHome, record, stop, guardRunId }),
       fix: `${stop.fix} See the report with \`${buildResumeCommand(record.buildId)} --status\`.`,
     });
     return 1;

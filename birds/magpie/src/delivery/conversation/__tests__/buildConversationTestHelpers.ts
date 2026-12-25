@@ -103,6 +103,23 @@ export function makeSettledStatus(
   };
 }
 
+/** Builds the status that names the snapshot of step 1. */
+export function makeSnapshotStatus(
+  overrides: Readonly<
+    Partial<Extract<BuildStatus, { phase: "snapshot" }>>
+  > = {},
+): Extract<BuildStatus, { phase: "snapshot" }> {
+  return {
+    phase: "snapshot",
+    buildId: BUILD_TEST_ID,
+    nonce: BUILD_TEST_NONCE,
+    cwd: CONVERSATION_CANONICAL_CWD,
+    stepNumber: 1,
+    guardRunId: "a".repeat(32),
+    ...overrides,
+  };
+}
+
 /** Opens a build conversation whose fake child is ready. */
 export async function openReadyFakeBuild(
   options: Readonly<OpenFakeBuildOptions>,

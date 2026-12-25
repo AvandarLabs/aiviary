@@ -149,14 +149,16 @@ describe("magpieModelLock build child", () => {
           nonce: BUILD_TEST_NONCE,
           cwd: fixture.cwd,
         };
+        const guardRunId = expect.stringMatching(/^[0-9a-f]{32}$/);
         expect(session.getStatuses()).toEqual([
           { phase: "ready", ...shared },
+          { phase: "snapshot", ...shared, stepNumber: 3, guardRunId },
           {
             phase: "settled",
             ...shared,
             stepNumber: 3,
             outcome: "omitted",
-            guardRunId: expect.stringMatching(/^[0-9a-f]{32}$/),
+            guardRunId,
           },
         ]);
         await session.emit("session_shutdown", { reason: "quit" });

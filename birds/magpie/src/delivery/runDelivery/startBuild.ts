@@ -136,12 +136,12 @@ async function _runNewBuild(
     build,
     isInteractive,
   });
-  const stop = await runBuildStages(context);
+  const savedStop = await runBuildStages(context);
   return {
     scope,
     draft: plan.draft,
     record: context.getBuild().record,
-    stop,
+    savedStop,
   };
 }
 

@@ -79,10 +79,8 @@ export type BuildPromptResult = {
   toolOutcomes: unknown[];
 };
 
-/** Reads every `magpie-build` status that the child emitted. */
-export function getBuildStatuses(
-  harness: Readonly<GuardTestHarness>,
-): BuildStatus[] {
+/** Lists every `magpie-build` status that the child sent. */
+function _listStatuses(harness: Readonly<GuardTestHarness>): BuildStatus[] {
   return harness.ctxHandle.setStatus.mock.calls.flatMap((call) => {
     if (call[0] !== MAGPIE_BUILD_STATUS_KEY) {
       return [];
@@ -92,6 +90,35 @@ export function getBuildStatuses(
       throw new Error("The child emitted an invalid build status.");
     }
     return [status];
+  });
+}
+
+/** Lists the statuses that say when the child was ready and a step settled. */
+export function getBuildStatuses(
+  harness: Readonly<GuardTestHarness>,
+): BuildStatus[] {
+  return _listStatuses(harness).filter((status) => {
+    return status.phase !== "snapshot";
+  });
+}
+
+/** Lists the snapshots that the child named, each before its step settled. */
+export function getNamedSnapshots(
+  harness: Readonly<GuardTestHarness>,
+): Array<{ stepNumber: number; guardRunId: string }> {
+  const statuses = _listStatuses(harness);
+  return statuses.flatMap((status, index) => {
+    if (status.phase !== "snapshot") {
+      return [];
+    }
+    const { stepNumber, guardRunId } = status;
+    const didSettleBefore = statuses.slice(0, index).some((earlier) => {
+      return earlier.phase === "settled" && earlier.stepNumber === stepNumber;
+    });
+    if (didSettleBefore) {
+      throw new Error("The child named a snapshot after its step settled.");
+    }
+    return [{ stepNumber, guardRunId }];
   });
 }
 

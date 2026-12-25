@@ -264,6 +264,62 @@ export async function saveBuildSeenPaths(
   });
 }
 
+/** Names the snapshot of a running step to the parent. */
+function _emitStepSnapshot(
+  options: Readonly<{ build: BuildGuardRuntime; run: Run; guardRunId: string }>,
+): void {
+  const { build, run, guardRunId } = options;
+  const step = build.getStep(run);
+  const cwd = run.getWorkspace()?.cwd;
+  if (step === undefined || cwd === undefined || run.isSettling()) {
+    return;
+  }
+  try {
+    run.getContext()?.ui.setStatus(
+      MAGPIE_BUILD_STATUS_KEY,
+      formatBuildStatusText({
+        phase: "snapshot",
+        buildId: build.buildId,
+        nonce: build.nonce,
+        cwd,
+        stepNumber: step.stepNumber,
+        guardRunId,
+      }),
+    );
+  } catch {
+    // The settled status names the same run, if there still is one.
+  }
+}
+
+/**
+ * Wraps the function that takes a run's snapshot, so that a build child names
+ * the snapshot as soon as it exists.
+ *
+ * The parent can then point to it even if the child is lost during the step.
+ */
+export function createBuildCapture(
+  options: Readonly<{
+    captureFn: GuardController["toolContext"]["captureFn"];
+    getController: () => GuardController;
+  }>,
+): GuardController["toolContext"]["captureFn"] {
+  return async (workspace) => {
+    const run = options.getController().activeRun;
+    const checkpoint = await options.captureFn(workspace);
+    const { activeRun, isDisposed, toolContext } = options.getController();
+    const { build } = toolContext;
+    if (
+      build !== undefined &&
+      run !== undefined &&
+      run === activeRun &&
+      !isDisposed
+    ) {
+      _emitStepSnapshot({ build, run, guardRunId: checkpoint.tree.runId });
+    }
+    return checkpoint;
+  };
+}
+
 /**
  * Sends the single `settled` status of a step that began.
  *

@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -22,6 +22,7 @@ import {
   createDeliveryProject,
   createWriteTurns,
   findResumeId,
+  readBuildStatus,
   readDeliveryFailure,
   readDeliveryResult,
   type DeliveryProject,
@@ -77,6 +78,10 @@ describe("Ctrl-C during a build", () => {
     assertCleanPtyTelemetry(run);
     const stderr = readDeliveryFailure(run);
     await _expectInterrupted({ project, stderr, stage: "T1" });
+    // The model changed nothing yet, so T1 has no snapshot. The one of the
+    // starting run must not be offered instead.
+    expect(stderr).toContain("Snapshot: none is known for this stop.");
+    expect(stderr).not.toContain("guards/run-");
   }, 90_000);
 
   it("stops during a check", async () => {
@@ -104,6 +109,19 @@ describe("Ctrl-C during a build", () => {
     const stderr = readDeliveryFailure(run);
     expect(run.chatRequests).toEqual([]);
     await _expectInterrupted({ project, stderr, stage: "starting run" });
+    const { birdHome } = project.fixture;
+    const runNames = (await readdir(join(birdHome, "guards"))).filter(
+      (name) => {
+        return name.startsWith("run-");
+      },
+    );
+    expect(runNames).toHaveLength(1);
+    expect(stderr).toMatch(new RegExp(`Snapshot: .*/guards/${runNames[0]}`));
+    const { report } = await readBuildStatus({
+      project,
+      buildId: findResumeId(stderr),
+    });
+    expect(report.directories.at(-1)).toMatch(new RegExp(`${runNames[0]}$`));
     expect(await findLiveProcessesByArgMarker(startedFile)).toEqual([]);
   }, 90_000);
 });

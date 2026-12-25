@@ -13,6 +13,7 @@ import {
   MAGPIE_BUILD_STATUS_KEY,
   parseBuildStatusText,
 } from "../buildChild/buildStatusHelpers.ts";
+import type { BuildStatus } from "../buildChild/buildChild.types.ts";
 import type { StepOutcome } from "../records/delivery.types.ts";
 import type {
   ActiveStep,
@@ -62,7 +63,45 @@ function _completeStep(
   step.resolve(status);
 }
 
-/** Accepts this launch's ready status and the active step's settled one. */
+/**
+ * Accepts the snapshot of the active step and then its settled status.
+ *
+ * A step has one run, so both must name the same one.
+ */
+function _onStepStatus(
+  state: BuildConversationState,
+  status: Exclude<BuildStatus, { phase: "ready" }>,
+): void {
+  const { activeStep } = state;
+  if (activeStep === undefined || activeStep.settledStatus !== undefined) {
+    _fail(state, "The build child sent a status that no step expects.");
+    return;
+  }
+  if (status.stepNumber !== activeStep.stepNumber) {
+    _fail(
+      state,
+      `The build child sent the status of step ${status.stepNumber} during step ${activeStep.stepNumber}.`,
+    );
+    return;
+  }
+  const { snapshotRunId } = activeStep;
+  if (status.phase === "snapshot") {
+    if (snapshotRunId !== undefined) {
+      _fail(state, "The build child sent a second snapshot of one step.");
+      return;
+    }
+    activeStep.snapshotRunId = status.guardRunId;
+    activeStep.onSnapshot?.(status.guardRunId);
+    return;
+  }
+  if (snapshotRunId !== undefined && status.guardRunId !== snapshotRunId) {
+    _fail(state, "The build child sent the status of another run.");
+    return;
+  }
+  activeStep.settledStatus = status;
+}
+
+/** Accepts this launch's ready status and those of the active step. */
 function _onBuildStatus(
   state: BuildConversationState,
   statusText: unknown,
@@ -85,19 +124,7 @@ function _onBuildStatus(
     _fail(state, "The build child sent a second ready status.");
     return;
   }
-  const { activeStep } = state;
-  if (activeStep === undefined || activeStep.settledStatus !== undefined) {
-    _fail(state, "The build child sent a status that no step expects.");
-    return;
-  }
-  if (status.stepNumber !== activeStep.stepNumber) {
-    _fail(
-      state,
-      `The build child sent the status of step ${status.stepNumber} during step ${activeStep.stepNumber}.`,
-    );
-    return;
-  }
-  activeStep.settledStatus = status;
+  _onStepStatus(state, status);
 }
 
 /** Shows a consent question of the running step and sends the answer back. */

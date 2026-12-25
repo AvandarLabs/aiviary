@@ -16,6 +16,7 @@ import {
   emitRunStart,
   emitSettled,
   getBuildStatuses,
+  getNamedSnapshots,
   runBuildPrompt,
   runMeasurement,
 } from "./bindGuardsBuildTestHelpers.ts";
@@ -66,6 +67,9 @@ describe("bindGuards build measurement", () => {
           .update(await readFile(ledger.path))
           .digest("hex"),
       }),
+    ]);
+    expect(getNamedSnapshots(harness)).toEqual([
+      { stepNumber: 1, guardRunId: ledger.ref.checkpoint.tree.runId },
     ]);
     expect(getBuildStatuses(harness).at(-1)).not.toHaveProperty("reason");
     expect(harness.reportError).not.toHaveBeenCalled();
@@ -122,6 +126,7 @@ describe("bindGuards build measurement", () => {
       outcome: "stopped",
       reason: expect.stringContaining("capture workspace checkpoint"),
     });
+    expect(getNamedSnapshots(harness)).toEqual([]);
   });
 
   it("says why a measurement is incomplete", async () => {

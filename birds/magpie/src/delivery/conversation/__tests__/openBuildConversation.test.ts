@@ -15,6 +15,7 @@ import {
   emitPromptResponse,
   makeReadyStatus,
   makeSettledStatus,
+  makeSnapshotStatus,
   openFakeBuild,
   openReadyFakeBuild,
 } from "./buildConversationTestHelpers.ts";
@@ -35,7 +36,7 @@ afterEach(() => {
 /** Sends step 1 to a ready fake child. */
 async function _sendFirstStep(
   options: Readonly<
-    { message?: string } & Omit<
+    { message?: string; onSnapshot?: (guardRunId: string) => void } & Omit<
       Parameters<typeof openReadyFakeBuild>[0],
       "harness"
     >
@@ -46,6 +47,7 @@ async function _sendFirstStep(
   const step = conversation.sendStep({
     stepNumber: 1,
     message: options.message,
+    onSnapshot: options.onSnapshot,
   });
   // A failing step rejects before some tests look at it.
   step.catch(() => {
@@ -203,6 +205,32 @@ describe("a measurement", () => {
   });
 });
 
+describe("the snapshot of a step", () => {
+  it("is named even if the child is lost before it settles", async () => {
+    const onSnapshot = vi.fn();
+    const { harness, step } = await _sendFirstStep({
+      message: _MESSAGE,
+      onSnapshot,
+    });
+    emitBuildStatus(harness, makeSnapshotStatus());
+    harness.finishProcess(1);
+
+    await expect(step).rejects.toThrow();
+    expect(onSnapshot.mock.calls).toEqual([["a".repeat(32)]]);
+  });
+
+  it("belongs to the run that settles", async () => {
+    const { harness, step } = await _sendFirstStep();
+    const guardRunId = "a".repeat(32);
+    const status = makeSettledStatus({ outcome: "measured", guardRunId });
+    emitBuildStatus(harness, makeSnapshotStatus());
+    emitBuildStatus(harness, status);
+    emitPromptResponse(harness, "handled");
+
+    await expect(step).resolves.toEqual(status);
+  });
+});
+
 describe("anything unexpected during a step", () => {
   it.each<[string, (harness: FakeChildHarness) => void]>([
     [
@@ -222,6 +250,33 @@ describe("anything unexpected during a step", () => {
       (harness) => {
         emitBuildStatus(harness, makeSettledStatus());
         emitBuildStatus(harness, makeSettledStatus());
+      },
+    ],
+    [
+      "a snapshot of another step",
+      (harness) => {
+        emitBuildStatus(harness, makeSnapshotStatus({ stepNumber: 2 }));
+      },
+    ],
+    [
+      "a second snapshot",
+      (harness) => {
+        emitBuildStatus(harness, makeSnapshotStatus());
+        emitBuildStatus(harness, makeSnapshotStatus());
+        emitBuildStatus(
+          harness,
+          makeSettledStatus({ guardRunId: "a".repeat(32) }),
+        );
+      },
+    ],
+    [
+      "a status of another run than its snapshot",
+      (harness) => {
+        emitBuildStatus(harness, makeSnapshotStatus());
+        emitBuildStatus(
+          harness,
+          makeSettledStatus({ guardRunId: "b".repeat(32) }),
+        );
       },
     ],
     [

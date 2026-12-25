@@ -30,7 +30,7 @@ import {
   formatChanges,
 } from "./stepProblemHelpers.ts";
 
-/** One step while it runs. Its last five fields fill up on the way. */
+/** One step while it runs. Its last six fields fill up on the way. */
 type StepRun = {
   readonly request: Readonly<RunStepOptions>;
   readonly stepNumber: number;
@@ -40,15 +40,26 @@ type StepRun = {
   /**
    * Files to save after a stop instead of the current ones.
    *
-   * Set when something else changed files. A resume then still finds those
-   * changes and shows them, instead of taking them for the build's own work.
+   * Set when files changed outside of a step. A resume then still finds those
+   * changes and shows them, because a person may have made them.
    */
   keptFiles: TreeState | undefined;
+  /** Run whose snapshot the child has named, even if it is lost later. */
+  snapshotRunId: string | undefined;
   before: TreeState | undefined;
   status: SettledBuildStatus | undefined;
   after: TreeState | undefined;
   evidence: StepEvidence | undefined;
 };
+
+/**
+ * Says who can have changed files outside of a step.
+ *
+ * A command that the model left running outlives its step, so such a change is
+ * not proof of a hand edit.
+ */
+const _UNKNOWN_WRITER =
+  "A person, or a process that this build left running, may have written them.";
 
 /**
  * Returns the files that the build left behind, or `undefined` if unknown.
@@ -77,6 +88,7 @@ async function _startStep(request: Readonly<RunStepOptions>): Promise<StepRun> {
     startedAt,
     lastFiles: _getLastFiles(lastRecord),
     keptFiles: undefined,
+    snapshotRunId: undefined,
     before: undefined,
     status: undefined,
     after: undefined,
@@ -144,7 +156,7 @@ async function _captureBeforeStep(run: StepRun): Promise<TreeState> {
   if (edits.length > 0) {
     run.keptFiles = lastFiles;
     throw new Error(
-      `Files changed before ${label} started${formatChanges(edits)}`,
+      `Files changed before ${label} started${formatChanges(edits)} ${_UNKNOWN_WRITER}`,
     );
   }
   return before;
@@ -174,6 +186,9 @@ async function _executeStep(run: StepRun): Promise<SettledBuildStatus> {
   const status = await conversation.sendStep({
     stepNumber,
     message: request.message,
+    onSnapshot: (guardRunId) => {
+      run.snapshotRunId = guardRunId;
+    },
   });
   run.status = status;
   if (status.outcome === "stopped") {
@@ -225,10 +240,10 @@ function _findLateEditProblem(
     return recordProblem;
   }
   run.keptFiles = run.before;
-  return (
+  const problem =
     recordProblem ??
-    `Files changed before the checks of ${label} ran${formatChanges(changes)}`
-  );
+    `Files changed before the checks of ${label} ran${formatChanges(changes)}`;
+  return `${problem} ${_UNKNOWN_WRITER}`;
 }
 
 /** Finds a branch, commit, or index that moved since the build started. */
@@ -278,18 +293,28 @@ async function _findStepProblem(
   );
 }
 
-/** Saves the step's record, and the files after it unless they are unknown. */
+/** Returns the run of the step, whose snapshot has the files from before it. */
+function _getGuardRunId(run: Readonly<StepRun>): string | undefined {
+  return run.status?.guardRunId ?? run.snapshotRunId;
+}
+
+/**
+ * Saves the step's record, and the files after it unless they are unknown.
+ *
+ * Kept files stay marked as out of date, because nobody knows who changed the
+ * current ones.
+ */
 async function _saveStep(
   run: Readonly<StepRun>,
   outcome: StepOutcome,
 ): Promise<StepRecord> {
-  const { request, status, evidence, after } = run;
+  const { request, evidence, after, keptFiles } = run;
   const step: StepRecord = {
     stepNumber: run.stepNumber,
     kind: request.kind,
     label: request.label,
     outcome,
-    guardRunId: status?.guardRunId,
+    guardRunId: _getGuardRunId(run),
     startRows: evidence?.startRows ?? [],
     rows: evidence?.rows ?? [],
     repairs: evidence?.repairs ?? 0,
@@ -301,7 +326,9 @@ async function _saveStep(
     return {
       ...record,
       steps: [...record.steps, step],
-      ...(after === undefined ? {} : { savedTree: after, isTreeSaved: true }),
+      ...(after === undefined
+        ? {}
+        : { savedTree: after, isTreeSaved: keptFiles === undefined }),
     };
   });
   return step;
@@ -376,6 +403,7 @@ async function _createStop(
         return row.exitCode === 0 ? [] : [row.id];
       }),
     },
+    guardRunId: _getGuardRunId(run),
     cause,
   });
 }

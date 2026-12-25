@@ -9,7 +9,10 @@ import {
 } from "../../__tests__/buildRecordTestHelpers.ts";
 import type { BuildRecord } from "../../records/delivery.types.ts";
 import type { DeliveryResult } from "../report.types.ts";
-import { formatReportForTerminal } from "../reportFormatHelpers.ts";
+import {
+  formatReportForTerminal,
+  formatStopForTerminal,
+} from "../reportFormatHelpers.ts";
 import {
   createDeliveryResult,
   createInterruptedRecord,
@@ -147,5 +150,24 @@ describe("formatReportForTerminal", () => {
       "Stopped at T2: Checks failed: dates \\x1b.\n  Failing checks: dates\n",
     );
     _expectNoControls(text);
+  });
+});
+
+describe("formatStopForTerminal", () => {
+  it("never names the snapshot of another step", () => {
+    const stop = { stage: "T2", reason: "Lost.", fix: "", failingIds: [] };
+    const options = {
+      birdHome: _BIRD_HOME,
+      record: createBuildBeforeReview(),
+      stop,
+    };
+
+    const text = formatStopForTerminal(options);
+    expect(text).toContain("Snapshot: none is known for this stop.");
+    expect(text).not.toContain(GUARD_RUN_ID);
+    const guardRunId = "e".repeat(32);
+    expect(formatStopForTerminal({ ...options, guardRunId })).toContain(
+      `Snapshot: ${_BIRD_HOME}/guards/run-${guardRunId}`,
+    );
   });
 });

@@ -12,6 +12,12 @@ const _READY: BuildStatus = {
   nonce: BUILD_TEST_NONCE,
   cwd: "/project",
 };
+const _SNAPSHOT: BuildStatus = {
+  ..._READY,
+  phase: "snapshot",
+  stepNumber: 2,
+  guardRunId: "0".repeat(32),
+};
 const _SETTLED: BuildStatus = {
   ..._READY,
   phase: "settled",
@@ -22,14 +28,22 @@ const _SETTLED: BuildStatus = {
 };
 
 describe("buildStatusHelpers", () => {
-  it.each([_READY, _SETTLED])("round-trips a $phase status", (status) => {
-    expect(parseBuildStatusText(formatBuildStatusText(status))).toEqual(status);
-  });
+  it.each([_READY, _SNAPSHOT, _SETTLED])(
+    "round-trips a $phase status",
+    (status) => {
+      const statusText = formatBuildStatusText(status);
+      expect(parseBuildStatusText(statusText)).toEqual(status);
+    },
+  );
 
   it.each([
     { name: "a relative folder", status: { ..._READY, cwd: "project" } },
     { name: "a short nonce", status: { ..._READY, nonce: "abc" } },
     { name: "an extra field", status: { ..._READY, stepNumber: 1 } },
+    {
+      name: "a snapshot without a run",
+      status: { ..._SNAPSHOT, guardRunId: undefined },
+    },
     { name: "step zero", status: { ..._SETTLED, stepNumber: 0 } },
     { name: "an unknown outcome", status: { ..._SETTLED, outcome: "ok" } },
     {

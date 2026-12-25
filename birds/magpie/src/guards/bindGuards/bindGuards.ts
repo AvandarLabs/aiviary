@@ -8,7 +8,10 @@ import { authorize } from "../safety/authorize.ts";
 import { authorizeBuildCommand } from "../safety/buildCommandPolicy/buildCommandPolicy.ts";
 import { createWorkspace } from "../safety/workspacePathHelpers/launchLayoutHelpers.ts";
 import type { BindGuardsOptions } from "./bindGuards.types.ts";
-import { createBuildPinnedMode } from "./buildHooksHelpers.ts";
+import {
+  createBuildCapture,
+  createBuildPinnedMode,
+} from "./buildHooksHelpers.ts";
 import {
   onBeforeSettleChecks,
   onSessionStartChecks,
@@ -243,6 +246,7 @@ function _createGuardToolContext(
   }>,
 ): GuardController["toolContext"] {
   const { bindOptions, resolveRealCwdFn, getController } = options;
+  const captureFn = bindOptions.captureFn ?? capture;
   return {
     session: bindOptions.session,
     packageDir: bindOptions.packageDir,
@@ -250,7 +254,10 @@ function _createGuardToolContext(
     authorizeFn:
       bindOptions.authorizeFn ??
       (bindOptions.build !== undefined ? authorizeBuildCommand : authorize),
-    captureFn: bindOptions.captureFn ?? capture,
+    captureFn:
+      bindOptions.build === undefined
+        ? captureFn
+        : createBuildCapture({ captureFn, getController }),
     getActiveRun: () => {
       return getController().activeRun;
     },

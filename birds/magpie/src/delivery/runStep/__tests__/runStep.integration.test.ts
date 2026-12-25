@@ -415,9 +415,10 @@ describe("files that the build did not change", () => {
           );
 
           expect(stop.reason).toMatch(/^Files changed.*late\.txt/);
+          expect(stop.reason).toMatch(/process that this build left running/);
           expect(context.getBuild().record).toMatchObject({
             savedTree,
-            isTreeSaved: true,
+            isTreeSaved: false,
           });
         },
       });
