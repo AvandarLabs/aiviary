@@ -239,21 +239,28 @@ async function _openRunLedger(
     : undefined;
 }
 
-/** Accepts a complete baseline, unless a fix has nothing to reproduce. */
-function _acceptCompleteBaseline(
+/**
+ * Accepts a complete baseline, or records why the model must not start: the
+ * pass is incomplete, or a fix has nothing to reproduce.
+ */
+function _recordBaselinePass(
   options: Readonly<ApplyBaselinePassResultOptions>,
 ): void {
   const { controller, run, pass } = options;
   const { build } = controller.toolContext;
-  const reason =
+  const notReproducedReason =
     build === undefined
       ? undefined
-      : findNotReproducedReason({ build, run, results: pass.results });
+      : findNotReproducedReason({ build, run, pass });
+  if (notReproducedReason !== undefined) {
+    build?.markNotReproduced(run);
+  }
+  const reason =
+    notReproducedReason ?? (pass.complete ? undefined : pass.reason);
   if (reason === undefined) {
     run.evidence.completion.baselineComplete = true;
     return;
   }
-  build?.markNotReproduced(run);
   abortRunForBaselineFailure({
     controller,
     run,
@@ -277,17 +284,11 @@ async function _applyBaselinePassResult(
       binding,
       expectedWorkspaceCwd: evidenceRun.workspace.cwd,
     });
-    if (gatePassed) {
-      _acceptCompleteBaseline(options);
+    if (!gatePassed) {
+      return;
     }
-    return;
   }
-  abortRunForBaselineFailure({
-    controller,
-    run,
-    reason: pass.reason,
-    results: pass.results,
-  });
+  _recordBaselinePass(options);
 }
 
 /** Runs baseline attempt 0 on an opened ledger and updates run state. */

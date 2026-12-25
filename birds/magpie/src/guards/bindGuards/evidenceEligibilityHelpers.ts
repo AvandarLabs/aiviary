@@ -99,6 +99,11 @@ export function isRunReportable(
   );
 }
 
+/** Returns true when the run's evidence signal or context is aborted. */
+export function isRunAborted(run: Run): boolean {
+  return run.getEvidenceSignal().aborted || isContextAborted(run.getContext());
+}
+
 /** Applies a wall-time stop if budget expired on a live non-aborted run. */
 export function stopIfWallExpired(
   options: Readonly<StopIfWallExpiredOptions>,

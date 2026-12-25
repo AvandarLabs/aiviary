@@ -1,3 +1,5 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
 import {
@@ -5,6 +7,9 @@ import {
   readEvidence,
   type Ledger,
 } from "../../evidence/ledger/ledgerHelpers.ts";
+import { makeBashToolResult } from "../../evidence/runChecks/__tests__/runChecksTestHelpers.ts";
+import { runChecks } from "../../evidence/runChecks/runChecks.ts";
+import type { CreateBashToolFunction } from "../../evidence/runChecks/runChecks.types.ts";
 import { MAGPIE_BUILD_STATUS_KEY } from "../../../delivery/buildChild/buildStatusHelpers.ts";
 import { WALL_BUDGET_MS } from "../bindGuards.types.ts";
 import { abortFakeAgentSession } from "./bindGuardsEvidenceTestHelpers.ts";
@@ -22,6 +27,22 @@ afterEach(buildGuardSuite.cleanupAll);
 const _DATES = { id: "dates", command: "pnpm test dates" };
 const _FINDING = { id: "finding", command: "pnpm test finding" };
 const _HEX_ID = expect.stringMatching(/^[0-9a-f]{32}$/);
+
+/** Creates a bash tool that times out on one command and passes the others. */
+function _createBashToolWithTimeout(
+  slowCommand: string,
+): CreateBashToolFunction {
+  return () => {
+    return {
+      execute: async (_toolCallId, { command }) => {
+        if (command.includes(slowCommand)) {
+          throw new Error("(no output)\n\nCommand timed out after 5 seconds");
+        }
+        return makeBashToolResult({ exitCode: 0, text: "ok" });
+      },
+    };
+  };
+}
 
 describe("bindGuards build outcomes", () => {
   it("reports a check that stays red as failed", async () => {
@@ -132,6 +153,69 @@ describe("bindGuards build outcomes", () => {
         openLedgerFn: async (run) => {
           await abortFakeAgentSession(harness.ctxHandle.ctx["sessionManager"]);
           return openLedger(run);
+        },
+      },
+    });
+
+    await emitRunStart(harness);
+    await emitSettled(harness, true);
+
+    expect(getBuildStatuses(harness).at(-1)).toMatchObject({
+      outcome: "stopped",
+      reason: "The run was aborted.",
+    });
+  });
+
+  it.each([{}, { requiresFailing: _DATES.id }])(
+    "reports an abort inside a first check as stopped, with $requiresFailing",
+    async (stepOverrides) => {
+      const { harness, openLedgerFn } = await createBuildHarness({
+        steps: [makeBuildStep({ checks: [_DATES], ...stepOverrides })],
+        bindOverrides: {
+          runChecksFn: runChecks,
+          createBashToolFn: () => {
+            return {
+              execute: async () => {
+                await abortFakeAgentSession(
+                  harness.ctxHandle.ctx["sessionManager"],
+                );
+                throw new Error("(no output)\n\nCommand aborted");
+              },
+            };
+          },
+        },
+      });
+
+      await emitRunStart(harness);
+      await emitSettled(harness, true);
+
+      expect(getBuildStatuses(harness).at(-1)).toMatchObject({
+        outcome: "stopped",
+        reason: "The run was aborted.",
+      });
+      const ledger = await openLedgerFn.mock.results[0]?.value;
+      const evidence = await readEvidence(ledger.ref);
+      expect(evidence.baseline).toMatchObject([{ failureKind: "aborted" }]);
+      expect(await readFile(ledger.path, "utf8")).not.toContain(
+        "not reproduced",
+      );
+    },
+  );
+
+  it("reports an aborted first pass as stopped", async () => {
+    const { harness } = await createBuildHarness({
+      steps: [makeBuildStep({ checks: [_DATES] })],
+      bindOverrides: {
+        runChecksFn: async ({ phase, attempt }) => {
+          await abortFakeAgentSession(harness.ctxHandle.ctx["sessionManager"]);
+          return {
+            complete: false,
+            phase,
+            attempt,
+            reason: "Check execution was aborted.",
+            failureKind: "aborted",
+            results: [],
+          };
         },
       },
     });
@@ -269,6 +353,93 @@ describe("bindGuards build fixes", () => {
     expect(modelRequests).toBe(1);
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "verified",
+    });
+  });
+
+  it.each([
+    {
+      name: "times out",
+      finding: { id: "finding", command: "sleep 5" },
+      detail: "Check timed out after 5s.",
+    },
+    {
+      name: "is refused",
+      finding: { id: "finding", command: "git push" },
+      detail: "Blocked git",
+    },
+  ])("does not start a fix whose check $name", async ({ finding, detail }) => {
+    const { harness } = await createBuildHarness({
+      steps: [
+        makeBuildStep({
+          checks: [_DATES, finding],
+          requiresFailing: finding.id,
+        }),
+      ],
+      bindOverrides: {
+        runChecksFn: runChecks,
+        createBashToolFn: _createBashToolWithTimeout("sleep 5"),
+      },
+    });
+
+    const { modelRequests } = await runBuildPrompt({ harness });
+
+    expect(modelRequests).toBe(0);
+    expect(getBuildStatuses(harness).at(-1)).toMatchObject({
+      outcome: "not-reproduced",
+      reason: expect.stringContaining(`finding was not reproduced. ${detail}`),
+    });
+  });
+
+  it("reports a fix as unverified when an earlier check did not finish", async () => {
+    const { harness } = await createBuildHarness({
+      steps: [
+        makeBuildStep({
+          checks: [_DATES, _FINDING],
+          requiresFailing: _FINDING.id,
+        }),
+      ],
+      bindOverrides: {
+        runChecksFn: runChecks,
+        createBashToolFn: _createBashToolWithTimeout(_DATES.command),
+      },
+    });
+
+    const { modelRequests } = await runBuildPrompt({ harness });
+
+    expect(modelRequests).toBe(0);
+    expect(getBuildStatuses(harness).at(-1)).toMatchObject({
+      outcome: "unverified",
+      reason: expect.stringContaining("timed out"),
+    });
+  });
+
+  it("reports a fix as unverified when its check changed files", async () => {
+    const { fixture, harness } = await createBuildHarness({
+      steps: [
+        makeBuildStep({
+          checks: [_FINDING],
+          requiresFailing: _FINDING.id,
+        }),
+      ],
+      bindOverrides: {
+        runChecksFn: runChecks,
+        createBashToolFn: () => {
+          return {
+            execute: async () => {
+              await writeFile(join(fixture.cwd, "src", "date.ts"), "changed\n");
+              return makeBashToolResult({ exitCode: 0, text: "ok" });
+            },
+          };
+        },
+      },
+    });
+
+    const { modelRequests } = await runBuildPrompt({ harness });
+
+    expect(modelRequests).toBe(0);
+    expect(getBuildStatuses(harness).at(-1)).toMatchObject({
+      outcome: "unverified",
+      reason: expect.stringContaining("changed during check execution"),
     });
   });
 });

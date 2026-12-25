@@ -158,6 +158,9 @@ export type RunEvidenceStartupFailure = {
 export type RunEvidenceBaselineFailure = {
   reason: string;
   results: CheckResult[];
+
+  /** Whether the run was aborted before the gate recorded this failure. */
+  wasAlreadyAborted: boolean;
 };
 
 /** Async observer subscription for pi `AgentSession.prototype.abort`. */

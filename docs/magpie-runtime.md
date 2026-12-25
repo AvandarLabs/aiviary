@@ -3759,7 +3759,8 @@ run. The parent must write a new step before each prompt.
 - **`requiresFailing`:** A fix names the check that shows its finding. If that check
   does not exit with 1 to 125 before the model starts, the run ends as
   `not-reproduced` without a model request. Higher codes mean that the command could
-  not run or was killed.
+  not run or was killed. A check that was refused or timed out counts too. If an
+  earlier check did not finish, or the check changed files, the step is `unverified`.
 - **A late read changes nothing:** If a newer run began meanwhile, the older run's
   step is dropped and its number is not used up.
 

@@ -174,7 +174,9 @@ const _RUN_RECORD_FIELDS_SCHEMA = z.strictObject({
 });
 
 /** Adds the check rules, with their limit, to the Run record's fields. */
-function _createRefinedRunSchema(maxChecks: number) {
+function _createRefinedRunSchema(
+  maxChecks: number,
+): typeof _RUN_RECORD_FIELDS_SCHEMA {
   return _RUN_RECORD_FIELDS_SCHEMA.superRefine((record, ctx) => {
     _refineRunRecordChecks({ record, maxChecks, ctx });
   });

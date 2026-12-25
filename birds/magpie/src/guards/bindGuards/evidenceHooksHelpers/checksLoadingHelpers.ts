@@ -21,6 +21,7 @@ import type { LoadedChecksBinding, Run } from "../bindGuards.types.ts";
 import { buildResumeFix } from "../buildHooksHelpers.ts";
 import { abortContextSafely } from "../createRun/runTimerHelpers.ts";
 import {
+  isRunAborted,
   isRunOwnedActive,
   stopIfWallExpired,
   verifyLiveRunCwd,
@@ -396,7 +397,11 @@ export function abortRunForBaselineFailure(
   if (!isRunOwnedActive({ controller, run })) {
     return;
   }
-  run.evidence.baselineFailure = { reason, results: [...results] };
+  run.evidence.baselineFailure = {
+    reason,
+    results: [...results],
+    wasAlreadyAborted: isRunAborted(run),
+  };
   if (stopIfWallExpired({ controller, run })) {
     return;
   }

@@ -9,9 +9,9 @@ import {
 } from "../../delivery/buildChild/buildStatusHelpers.ts";
 import type { StepOutcome } from "../../delivery/records/delivery.types.ts";
 import { sanitizeReasonText } from "../evidence/completion/completionHelpers.ts";
-import type { CheckResult } from "../evidence/recordsHelpers/recordsHelpers.ts";
+import type { Pass } from "../evidence/runChecks/runChecks.ts";
 import type { Run, RunSnapshot, Verdict } from "./bindGuards.types.ts";
-import { isRunReportable } from "./evidenceEligibilityHelpers.ts";
+import { isRunAborted, isRunReportable } from "./evidenceEligibilityHelpers.ts";
 import { isRunAbortedAtSettle } from "./evidenceSettleHelpers/evidenceSettleHelpers.ts";
 import type { GuardController } from "./guardContextHelpers.ts";
 import { formatStopReason } from "./makeHandBackFromRun.ts";
@@ -66,23 +66,34 @@ export function createBuildPinnedMode(build: BuildGuardRuntime): PinnedMode {
  * fail.
  *
  * Exit codes above 125 mean that the shell could not run the command or that
- * a signal ended it, so they do not show the finding either.
+ * a signal ended it, so they do not show the finding either. The same goes for
+ * a check that was refused or timed out. An incomplete pass says nothing about
+ * the finding when the run was aborted, when an earlier check ended the pass,
+ * or when the check itself exited but changed files.
  */
 export function findNotReproducedReason(
   options: Readonly<{
     build: BuildGuardRuntime;
     run: Run;
-    results: readonly CheckResult[];
+    pass: Readonly<Pass>;
   }>,
 ): string | undefined {
-  const { build, run, results } = options;
+  const { build, run, pass } = options;
   const requiredId = build.getStep(run)?.requiresFailing;
   if (requiredId === undefined) {
     return undefined;
   }
-  const exitCode = results.find((row) => {
+  const requiredRow = pass.results.find((row) => {
     return row.id === requiredId;
-  })?.exitCode;
+  });
+  const exitCode = requiredRow?.exitCode;
+  if (!pass.complete) {
+    return requiredRow === undefined ||
+      exitCode !== undefined ||
+      isRunAborted(run)
+      ? undefined
+      : `Check ${requiredId} did not finish before the fix, so the finding was not reproduced. ${pass.reason}`;
+  }
   return exitCode !== undefined && exitCode >= 1 && exitCode <= 125
     ? undefined
     : `Check ${requiredId} did not fail before the fix (exit ${exitCode ?? "unknown"}), so the finding was not reproduced.`;
@@ -96,7 +107,7 @@ function _wasAbortedFromOutside(
     options.run.evidence;
   const didGateAbort =
     startupFailure !== undefined ||
-    baselineFailure !== undefined ||
+    baselineFailure?.wasAlreadyAborted === false ||
     cwdDriftFailure !== undefined;
   return !didGateAbort && isRunAbortedAtSettle(options);
 }

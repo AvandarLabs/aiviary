@@ -91,6 +91,20 @@ export function getBuildStatuses(
   });
 }
 
+/** Creates a step reader that returns each step once, in order. */
+function _createStepReader(
+  steps: readonly BuildStep[],
+): BuildHarness["readStep"] {
+  const pendingSteps = [...steps];
+  return vi.fn<BuildGuardBinding["readStep"]>(async () => {
+    const step = pendingSteps.shift();
+    if (step === undefined) {
+      throw new Error("The test has no more steps.");
+    }
+    return step;
+  });
+}
+
 /** Creates a disposable project with a build child bound to it. */
 export async function createBuildHarness(
   options: Readonly<CreateBuildHarnessOptions> = {},
@@ -99,14 +113,7 @@ export async function createBuildHarness(
   buildGuardSuite.trackCleanup(fixture.cleanup);
   await mkdir(join(fixture.cwd, "src"), { recursive: true });
   await writeFile(join(fixture.cwd, "src", "date.ts"), "return null\n", "utf8");
-  const pendingSteps = [...(options.steps ?? [])];
-  const readStep = vi.fn<BuildGuardBinding["readStep"]>(async () => {
-    const step = pendingSteps.shift();
-    if (step === undefined) {
-      throw new Error("The test has no more steps.");
-    }
-    return step;
-  });
+  const readStep = _createStepReader(options.steps ?? []);
   const openLedgerFn = vi.fn((run: Readonly<EvidenceRun>) => {
     return openLedger(run);
   });
