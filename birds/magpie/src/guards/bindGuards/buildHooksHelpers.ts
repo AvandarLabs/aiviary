@@ -9,6 +9,8 @@ import {
 } from "../../delivery/buildChild/buildStatusHelpers.ts";
 import type { StepOutcome } from "../../delivery/records/delivery.types.ts";
 import { sanitizeReasonText } from "../evidence/completion/completionHelpers.ts";
+import type { EvidenceRun } from "../evidence/ledger/ledgerHelpers.ts";
+import type { CheckResult } from "../evidence/recordsHelpers/recordsHelpers.ts";
 import type { Pass } from "../evidence/runChecks/runChecks.ts";
 import type { Run, RunSnapshot, Verdict } from "./bindGuards.types.ts";
 import { isRunAborted, isRunReportable } from "./evidenceEligibilityHelpers.ts";
@@ -26,6 +28,13 @@ type SettledStepOptions = {
   event: AgentSettledEvent;
   verdict: Verdict;
   snapshot: RunSnapshot;
+};
+
+/** The first pass of a step, which may have to show a finding. */
+type FindingPassOptions = {
+  build: BuildGuardRuntime;
+  run: Run;
+  pass: Readonly<Pass>;
 };
 
 const _LOST_RUN_RESULT: BuildStepResult = {
@@ -61,35 +70,65 @@ export function createBuildPinnedMode(build: BuildGuardRuntime): PinnedMode {
   };
 }
 
+/** Finds the result of the check that must fail before a fix. */
+function _findRequiredRow(
+  options: Readonly<FindingPassOptions>,
+): CheckResult | undefined {
+  const { build, run, pass } = options;
+  const requiredId = build.getStep(run)?.requiresFailing;
+  return pass.results.find((row) => {
+    return row.id === requiredId;
+  });
+}
+
+/**
+ * Checks whether files changed while the finding's check ran into its timeout.
+ *
+ * The evidence gate does not scan again after a timeout, so this does. Files
+ * that cannot be scanned count as changed.
+ */
+export async function didTimeoutChangeFiles(
+  options: Readonly<FindingPassOptions & { evidenceRun: EvidenceRun }>,
+): Promise<boolean> {
+  const { pass, evidenceRun } = options;
+  const requiredRow = _findRequiredRow(options);
+  if (pass.complete || requiredRow?.failureKind !== "timeout") {
+    return false;
+  }
+  try {
+    const { checkpoint, selection } = evidenceRun;
+    const digest = await checkpoint.tree.scan(selection.declarationDigest);
+    return digest !== requiredRow.beforeDigest;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Finds why a fix must not start: the check that shows the finding did not
  * fail.
  *
  * Exit codes above 125 mean that the shell could not run the command or that
  * a signal ended it, so they do not show the finding either. The same goes for
- * a check that was refused or timed out. An incomplete pass says nothing about
- * the finding when the run was aborted, when an earlier check ended the pass,
- * or when the check itself exited but changed files.
+ * a check that was refused or timed out. Any other incomplete pass says nothing
+ * about the finding: an abort, an earlier check that ended the pass, a moved
+ * working directory, a failed scan, or files that changed.
  */
 export function findNotReproducedReason(
-  options: Readonly<{
-    build: BuildGuardRuntime;
-    run: Run;
-    pass: Readonly<Pass>;
-  }>,
+  options: Readonly<FindingPassOptions & { didFilesChange: boolean }>,
 ): string | undefined {
-  const { build, run, pass } = options;
+  const { build, run, pass, didFilesChange } = options;
   const requiredId = build.getStep(run)?.requiresFailing;
   if (requiredId === undefined) {
     return undefined;
   }
-  const requiredRow = pass.results.find((row) => {
-    return row.id === requiredId;
-  });
-  const exitCode = requiredRow?.exitCode;
+  const { exitCode, failureKind } = _findRequiredRow(options) ?? {};
   if (!pass.complete) {
-    return requiredRow === undefined ||
-      exitCode !== undefined ||
+    const wasRefusedOrTimedOut =
+      failureKind === "denied" || failureKind === "timeout";
+    return !wasRefusedOrTimedOut ||
+      didFilesChange ||
+      run.evidence.cwdDriftFailure !== undefined ||
       isRunAborted(run)
       ? undefined
       : `Check ${requiredId} did not finish before the fix, so the finding was not reproduced. ${pass.reason}`;

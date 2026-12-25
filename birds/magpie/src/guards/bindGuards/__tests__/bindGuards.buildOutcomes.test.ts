@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
@@ -11,6 +11,7 @@ import { makeBashToolResult } from "../../evidence/runChecks/__tests__/runChecks
 import { runChecks } from "../../evidence/runChecks/runChecks.ts";
 import type { CreateBashToolFunction } from "../../evidence/runChecks/runChecks.types.ts";
 import { MAGPIE_BUILD_STATUS_KEY } from "../../../delivery/buildChild/buildStatusHelpers.ts";
+import { authorizeBuildCommand } from "../../safety/buildCommandPolicy/buildCommandPolicy.ts";
 import { WALL_BUDGET_MS } from "../bindGuards.types.ts";
 import { abortFakeAgentSession } from "./bindGuardsEvidenceTestHelpers.ts";
 import {
@@ -20,6 +21,7 @@ import {
   emitSettled,
   getBuildStatuses,
   runBuildPrompt,
+  type BuildHarness,
 } from "./bindGuardsBuildTestHelpers.ts";
 
 afterEach(buildGuardSuite.cleanupAll);
@@ -42,6 +44,72 @@ function _createBashToolWithTimeout(
       },
     };
   };
+}
+
+/** What an interrupted check did before pi gave up on it. */
+type FindingInterruption = {
+  name: string;
+  /** Runs when the finding's check is authorized. */
+  onAuthorize?: (setup: Readonly<BuildHarness>) => Promise<void>;
+  /** Runs as the finding's command. */
+  onExecute?: (setup: Readonly<BuildHarness>) => Promise<void>;
+  isTimeout?: boolean;
+  reason: string;
+};
+
+/** Returns the source file that the build fixtures share. */
+function _getDatePath(setup: Readonly<BuildHarness>): string {
+  return join(setup.fixture.cwd, "src", "date.ts");
+}
+
+/** Replaces a scanned file with a link, so that no later scan can finish. */
+async function _breakScans(setup: Readonly<BuildHarness>): Promise<void> {
+  await rm(_getDatePath(setup));
+  await symlink("elsewhere.ts", _getDatePath(setup));
+}
+
+/** Runs a fix whose finding check is interrupted, with M5's real checks. */
+async function _runInterruptedFix(
+  interruption: Readonly<FindingInterruption>,
+): Promise<{ setup: BuildHarness; modelRequests: number }> {
+  const { onAuthorize, onExecute, isTimeout = false } = interruption;
+  const setup = await createBuildHarness({
+    steps: [
+      makeBuildStep({
+        checks: [_DATES, _FINDING],
+        requiresFailing: _FINDING.id,
+      }),
+    ],
+    bindOverrides: {
+      runChecksFn: runChecks,
+      authorizeFn: async (options) => {
+        const admission = await authorizeBuildCommand(options);
+        const { input } = options.event;
+        if ("command" in input && input.command === _FINDING.command) {
+          await onAuthorize?.(setup);
+        }
+        return admission;
+      },
+      createBashToolFn: () => {
+        return {
+          execute: async (_toolCallId, { command }) => {
+            const isFinding = command.includes(_FINDING.command);
+            if (isFinding) {
+              await onExecute?.(setup);
+            }
+            if (isFinding && isTimeout) {
+              throw new Error(
+                "(no output)\n\nCommand timed out after 5 seconds",
+              );
+            }
+            return makeBashToolResult({ exitCode: isFinding ? 1 : 0 });
+          },
+        };
+      },
+    },
+  });
+  const { modelRequests } = await runBuildPrompt({ harness: setup.harness });
+  return { setup, modelRequests };
 }
 
 describe("bindGuards build outcomes", () => {
@@ -387,6 +455,53 @@ describe("bindGuards build fixes", () => {
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "not-reproduced",
       reason: expect.stringContaining(`finding was not reproduced. ${detail}`),
+    });
+  });
+
+  it.each<FindingInterruption>([
+    {
+      name: "files changed before its check",
+      onAuthorize: (setup) => {
+        return writeFile(_getDatePath(setup), "changed\n");
+      },
+      reason: "changed between checks",
+    },
+    {
+      name: "the files cannot be scanned after its check",
+      onExecute: _breakScans,
+      reason: "scan failed after check execution",
+    },
+    {
+      name: "its check changed files and timed out",
+      onExecute: (setup) => {
+        return writeFile(_getDatePath(setup), "changed\n");
+      },
+      isTimeout: true,
+      reason: "timed out",
+    },
+    {
+      name: "its check timed out and the files cannot be scanned",
+      onExecute: _breakScans,
+      isTimeout: true,
+      reason: "timed out",
+    },
+    {
+      name: "the working directory moved",
+      onAuthorize: async ({ fixture, harness }) => {
+        harness.ctxHandle.ctx["cwd"] = join(fixture.cwd, "src");
+      },
+      reason: "switching away from the launch working directory",
+    },
+  ])("reports a fix as unverified when $name", async (interruption) => {
+    const { setup, modelRequests } = await _runInterruptedFix(interruption);
+
+    expect(modelRequests).toBe(0);
+    expect(getBuildStatuses(setup.harness).at(-1)).toMatchObject({
+      outcome: "unverified",
+      reason: expect.stringContaining(interruption.reason),
+    });
+    expect(getBuildStatuses(setup.harness).at(-1)).not.toMatchObject({
+      reason: expect.stringContaining("not reproduced"),
     });
   });
 

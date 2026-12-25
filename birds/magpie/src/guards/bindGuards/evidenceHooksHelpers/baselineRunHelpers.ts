@@ -5,7 +5,10 @@ import type {
 import type { Pass } from "../../evidence/runChecks/runChecks.ts";
 import type { Workspace } from "../../safety/safety.types.ts";
 import type { LoadedChecksBinding, Run } from "../bindGuards.types.ts";
-import { findNotReproducedReason } from "../buildHooksHelpers.ts";
+import {
+  didTimeoutChangeFiles,
+  findNotReproducedReason,
+} from "../buildHooksHelpers.ts";
 import { abortContextSafely } from "../createRun/runTimerHelpers.ts";
 import {
   ALIEN_CWD_REASON,
@@ -244,14 +247,16 @@ async function _openRunLedger(
  * pass is incomplete, or a fix has nothing to reproduce.
  */
 function _recordBaselinePass(
-  options: Readonly<ApplyBaselinePassResultOptions>,
+  options: Readonly<
+    ApplyBaselinePassResultOptions & { didFilesChange: boolean }
+  >,
 ): void {
-  const { controller, run, pass } = options;
+  const { controller, run, pass, didFilesChange } = options;
   const { build } = controller.toolContext;
   const notReproducedReason =
     build === undefined
       ? undefined
-      : findNotReproducedReason({ build, run, pass });
+      : findNotReproducedReason({ build, run, pass, didFilesChange });
   if (notReproducedReason !== undefined) {
     build?.markNotReproduced(run);
   }
@@ -287,8 +292,14 @@ async function _applyBaselinePassResult(
     if (!gatePassed) {
       return;
     }
+    _recordBaselinePass({ ...options, didFilesChange: false });
+    return;
   }
-  _recordBaselinePass(options);
+  const { build } = controller.toolContext;
+  const didFilesChange =
+    build !== undefined &&
+    (await didTimeoutChangeFiles({ build, run, pass, evidenceRun }));
+  _recordBaselinePass({ ...options, didFilesChange });
 }
 
 /** Runs baseline attempt 0 on an opened ledger and updates run state. */
