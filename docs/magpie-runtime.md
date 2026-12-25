@@ -3564,8 +3564,8 @@ ID and process ID.
 ### Retention
 
 Magpie never deletes a build record. `builds/<id>/` stays until the person removes
-it, and it can hold paths, check commands, and quoted source lines. Delete it only
-when no build is running. A crash can leave two kinds of files in `builds/`. A
+it, and it can hold paths, check commands, and quoted source lines. After an undo it also
+holds whole project files in `undone/`. Delete it only when no build is running. A crash can leave two kinds of files in `builds/`. A
 `.workspace-<hash>.lock` is taken over by the next build in that folder. A file
 ending in `.claim` is rare and can be deleted. If the crash also left the lock
 itself unreadable, the next build says so and names the file to delete.
@@ -3949,6 +3949,62 @@ the step:
   a measurement may never change one.
 - **What the caller still does:** Check `evidence.isComplete` of a measurement, save the
   build's `stopped` state and its `stop`, and close the child after its last step.
+
+## M7 Undoing a Fix
+
+A fix from the review can fail its command or break another check. `undoFix()` in
+`birds/magpie/src/delivery/undo/` then puts back the files from before that fix. No
+command calls it yet.
+
+| File                    | Holds                                                       |
+| ----------------------- | ----------------------------------------------------------- |
+| `undoFix.ts`            | The order of the undo, and the manual steps if it stops     |
+| `undoCheckHelpers.ts`   | What must be true before the first write and after the last |
+| `undoCopyHelpers.ts`    | Private copies of the versions that the fix left            |
+| `undoRestoreHelpers.ts` | Writes and removes files in the project                     |
+| `undoPathHelpers.ts`    | Notices replaced folders and touched files                  |
+
+1. **Check the project.** Every file must be as the fix left it, or already as before the
+   fix. Any other difference is someone's edit, and the undo stops.
+2. **Check the snapshot.** The fix's own M4 snapshot must hold an intact version of every
+   file that has to go back, with the same mode, size, and SHA-256.
+3. **Copy the fix's versions** to `builds/<id>/undone/<finding>/files/`. Each copy is synced
+   and read back. All copies are private, so `files.json` beside them lists the real modes.
+4. **Restore.** Ignore rules go first, then added files are removed, then older versions
+   return. Each is written to a temporary file in the same folder and renamed. Directly
+   before a rename or a removal, the folders above the file and the file itself are
+   checked again. Folders that only the fix needed are removed if they are empty.
+5. **Check the result.** A new scan must match the state from before the fix exactly.
+
+If a check fails, nothing more changes. `undoFix()` never throws: it returns the reason and
+manual steps. They name the snapshot, the copies, and what to do with each remaining path.
+Stored files are checked again first, so the steps never point to a damaged one.
+
+- **It can be repeated:** After a crash or a full disk the same call goes on, and leaves
+  alone what is already restored. It also succeeds after a person followed the manual
+  steps.
+- **What the caller does:** Close the child, and only then scan the files for
+  `pendingUndo.after`. Save `pendingUndo` before the call. Afterwards clear it and save
+  `pendingUndo.before` as `savedTree` in one update. Otherwise the next step stops, because
+  files changed between steps. A resume finishes a `pendingUndo` before anything else.
+- **No record lock:** The copies are made without the build record's `.lock`. A crash would
+  leave that lock behind and block the build for good. The workspace lock already keeps
+  other builds out of the folder.
+
+An undo does not cover:
+
+- **What M4 snapshots leave out:** ignored files, installed dependencies, protected paths,
+  links, and special files.
+- **More than bytes and permission bits:** owners, timestamps, extended attributes, folder
+  modes, and empty folders that the fix removed.
+- **A file that only the fix's ignore rules showed:** It stays, because Magpie cannot tell
+  whether the fix or a person made it.
+- **A file that the fix replaced with a folder:** `captureTreeState()` cannot compare the
+  two, so the scan after the fix fails and there is no state to undo from.
+- **An edit made while the fix ran:** It looks like part of the fix. The private copy keeps
+  it.
+- **An edit in the instant between the last check and the rename:** No file system call can
+  notice it.
 
 ## M7 Build Command
 
