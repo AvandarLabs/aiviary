@@ -1,11 +1,11 @@
 import { getErrnoCodeFromError } from "../../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { revalidatePlan } from "../../planning/decision/decisionHelpers.ts";
-import type { Draft } from "../../planning/records/records.types.ts";
 import { buildNextCommandFromSavedPlan } from "../../planning/review/reviewHelpers.ts";
 import { NEW_RUN_REMEDY } from "../../planning/store/store.constants.ts";
 import type {
   ApprovalReceipt,
+  FrozenDraftRecord,
   PlanState,
   SavedPlan,
 } from "../../planning/store/store.types.ts";
@@ -17,7 +17,7 @@ import { NEW_BUILD_REMEDY } from "./storeHelpers.ts";
 /** A saved plan that a person approved, with its draft and receipt. */
 export type ApprovedPlan = {
   plan: SavedPlan;
-  draft: Draft;
+  draft: FrozenDraftRecord;
   receipt: ApprovalReceipt;
 };
 

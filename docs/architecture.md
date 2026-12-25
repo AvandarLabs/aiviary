@@ -320,15 +320,43 @@ within `birds/magpie/src/planning/` (`invocationHelpers.ts`, `args/`,
   readiness and settlement statuses. The parent closes and reaps the child on
   pause, failure, and before publishing any draft. `conversation/` launches,
   reads, and stops that child through `birds/magpie/src/rpcChild/`, the process
-  code that M7 build children will share. `store/` keeps the private state
+  code that M7 build children share. `store/` keeps the private state
   through `birds/magpie/src/privateRecords/`, the file code that also saves M7
   build records under `<MAGPIE_HOME>/builds/<id>/`.
 - **M7 handoff boundary:** Planning never mutates the workspace, executes
   project checks, unlocks editing tools, or starts a build. Approving a pending
   draft writes one exclusive digest-bound `decision.json` receipt and exits;
-  M7 build execution must independently verify and revalidate the approved
-  receipt, frozen draft, targets, and current workspace tree before running its
-  own checks.
+  a build independently verifies and revalidates the approved receipt, frozen
+  draft, targets, and current workspace tree before running its own checks.
+
+### Opt-in Magpie build workflow (`--magpie-build`)
+
+`main.ts` reserves a leading `--magpie-build` in the same way. A malformed form
+is refused and never becomes a coding session. The workflow lives in
+`birds/magpie/src/delivery/`, and is imported only for this command.
+
+| Command                                        | What it does                                            |
+| ---------------------------------------------- | ------------------------------------------------------- |
+| `magpie --magpie-build <plan-id>`              | Builds an approved plan task by task                    |
+| `magpie --magpie-build --resume <id> --status` | Shows a saved build without a model server              |
+| `magpie --magpie-build --resume <id> --close`  | Ends a build without a model server and keeps its files |
+
+`--accept-changes`, `--open-pr <digest>`, `--base`, `--remote`, and a plain
+`--resume` are part of the grammar. Resuming and publishing are still refused.
+
+- **The parent decides, the child works:** The parent owns the terminal, the
+  records, and every decision. One guarded child holds one conversation for all
+  tasks. It edits files under the M4 guards and runs the plan's checks through
+  the M5 gate, before and after each task.
+- **Only records count:** The parent reads each step's ledger, scans the files,
+  and compares the Git state itself. What the model says proves nothing.
+- **A build never touches Git:** The child refuses commits, pushes, and `gh`. A
+  branch, commit, or index that moves anyway stops the build.
+- **State:** Each build is one private record under `<MAGPIE_HOME>/builds/<id>/`.
+  One build at a time may work in a folder.
+
+See "M7 Build Command" in [`docs/magpie-runtime.md`](magpie-runtime.md) for the
+stage order, the messages, and how a build stops.
 
 ### Ordinary opt-in vs frozen baseline vs evaluation-only paths
 

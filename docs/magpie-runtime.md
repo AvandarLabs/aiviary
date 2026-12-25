@@ -3346,7 +3346,7 @@ messages. `ConversationState` is `RpcConversationState` plus planning's own fiel
 
 `birds/magpie/src/delivery/` starts with the parts of a build that need no
 process: the shape of `build.json` and the rules that read it. The next section
-covers how it is saved. Nothing runs a build yet.
+covers how it is saved, and "M7 Build Command" how it runs.
 
 | File                                              | Holds                                               |
 | ------------------------------------------------- | --------------------------------------------------- |
@@ -3354,6 +3354,7 @@ covers how it is saved. Nothing runs a build yet.
 | `schedule/scheduleHelpers.ts`                     | Which checks a step runs, and which criteria passed |
 | `schedule/reviewLoopHelpers.ts`                   | Repeated findings, and when the review loop ends    |
 | `schedule/findNextStage.ts`, `schedule.types.ts`  | The first unfinished piece of work                  |
+| `schedule/buildStageLabel.ts`                     | The name of a stage, which is also its step's label |
 
 The rules are pure functions. They read no file and no clock, so a resumed build
 decides exactly what an uninterrupted one would.
@@ -3449,7 +3450,7 @@ controller writes is not, so a long list of manual steps can always be saved.
 
 A build can stop at any point and continue later in another process. Three
 folders under `birds/magpie/src/delivery/` save it and notice what changed
-meanwhile. They start no child and run no check. Nothing calls them yet.
+meanwhile. They start no child and run no check.
 
 | File                              | Holds                                                     |
 | --------------------------------- | --------------------------------------------------------- |
@@ -3492,6 +3493,9 @@ ID and process ID.
 | A damaged lock, or one with unsafe modes     | Retries for about 100 ms, then refuses with the path    |
 | Its own lock gone or replaced after the work | Fails, because another build may have changed the files |
 
+- **Asking changes nothing:** `isBuildRunning()` says whether a live process holds the
+  lock for one build. It never creates or takes over a lock. If the lock cannot be read,
+  the build counts as running.
 - **Checking a process sends nothing:** Signal 0 only asks whether the ID exists.
   A process of another user, or an unrelated program that reuses the ID, counts
   as alive. The person decides, by deleting the lock file.
@@ -3862,7 +3866,7 @@ of 8. `loadBaseline()` and `decodeLedgerLines()` use 8 unless the caller passes
 
 The parent's side of a step is in `birds/magpie/src/delivery/conversation/` and
 `birds/magpie/src/delivery/runStep/`. `openBuildConversation()` starts one build child,
-and `runStep()` runs one step in it. No command calls them yet.
+and `runStep()` runs one step in it. The next section covers the command that calls them.
 
 ### Talking to the child
 
@@ -3927,3 +3931,80 @@ the step:
   a measurement may never change one.
 - **What the caller still does:** Check `evidence.isComplete` of a measurement, save the
   build's `stopped` state and its `stop`, and close the child after its last step.
+
+## M7 Build Command
+
+`magpie --magpie-build <plan-id>` builds an approved plan. `runDelivery()` in
+`birds/magpie/src/delivery/runDelivery/` parses the request, runs it, and prints how it
+ended.
+
+| File                                                | Holds                                                        |
+| --------------------------------------------------- | ------------------------------------------------------------ |
+| `args/argsHelpers.ts`                               | The grammar and the help text                                |
+| `runDelivery/startBuild.ts`                         | A new build, from the approved plan to the first record      |
+| `runDelivery/runBuildStages.ts`                     | Runs stages in one child until the build is ready or stops   |
+| `runDelivery/runTaskStage.ts`                       | The starting run, a task, its measurement, the post-task run |
+| `runDelivery/buildStopHelpers.ts`                   | Saves the last files and why the build stopped               |
+| `runDelivery/savedBuildHelpers.ts`                  | `--status` and `--close`                                     |
+| `runDelivery/createAskConsent.ts`                   | The question about a risky command                           |
+| `messages/taskMessageHelpers.ts`                    | What the model is told                                       |
+| `report/reportHelpers.ts`, `reportFormatHelpers.ts` | One report for the terminal, JSON, and `--status`            |
+
+### From an approved plan to a running build
+
+1. Open the folder and the approved plan. Files that changed since the approval refuse it.
+2. Refuse a plan that is too long for one message.
+3. Take the workspace lock.
+4. Save the first record with the Git state and the current files.
+5. Warn about uncommitted files, a folder without Git, and a plan without checks.
+6. Measure every declared check before the first model request.
+
+A refusal in steps 1 to 3 saves no build. The starting run needs a result for every check,
+because later steps depend on which ones passed. A refused check, a timeout, or a check
+that changes files stops the build there, without a model request.
+
+### Tasks
+
+All tasks share one child and one conversation.
+
+- **First message:** Fixed rules and one JSON block with the goal, the chosen approach,
+  assumptions, criteria, exclusions, findings, every task, and the current one. It holds
+  at most 96 KiB. Findings are dropped from the end to fit, and `omittedFindings` counts
+  them. Later messages carry one task with its files and criteria.
+- **A task is done** when its due checks pass after at most two repairs. A task without due
+  checks is done too, but not verified. Its other linked checks are then measured. A
+  measured check may fail or be refused, but it must not change files.
+- **Files:** The record lists what each task changed and which of those files its plan does
+  not name. A task that changed nothing is reported.
+- **After the last task** every declared check runs once more. Only a check that no task
+  links and that already failed at the start may still fail.
+
+The build is then `ready`. The review will come between that run and `ready`. Until it
+exists, the results of the post-task run are also saved as the final results.
+
+### How a build stops
+
+Any problem ends the build with exit code 1 and empty stdout. The child is closed first.
+Then the files are saved once more, because a command that the model left running could
+still write. Stderr names the stage, the failing checks, the changed files, the latest
+snapshot, and the commands for resuming and for `--status`.
+
+- **A person's edit stays visible:** After an edit between two steps the saved files are
+  left alone, as "M7 Running a Build Step" explains.
+- **An interruption** by Ctrl-C, or by closing the terminal, is saved like any other stop.
+  A failed write to a lost terminal does not end the process.
+- **A process that was killed** leaves its record `running`. `--status` shows it as stopped
+  and changes nothing, and `--close` can end it.
+- **A stop that cannot be saved** is still printed, and its reason says so.
+
+### Consent
+
+The question about a risky command shows "Refuse" first, so Enter allows nothing. Escape
+and Ctrl-C refuse the command, not the build. Without a terminal, or with
+`--non-interactive`, every such command is refused and named on stderr.
+
+### Output
+
+A command that succeeds prints one JSON object on stdout, after the lock is released.
+Progress and the report go to stderr. Saved text can hold control characters, so the
+terminal shows them escaped. JSON writes them as `\uXXXX`, which leaves the data unchanged.

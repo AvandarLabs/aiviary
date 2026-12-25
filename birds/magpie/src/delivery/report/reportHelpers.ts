@@ -1,0 +1,147 @@
+import { join } from "node:path";
+import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
+import type { Draft } from "../../planning/records/records.types.ts";
+import { MAGPIE_BUILD_FLAG } from "../invocationHelpers.ts";
+import type {
+  BuildRecord,
+  CheckRow,
+  StepRecord,
+} from "../records/delivery.types.ts";
+import { buildStageLabel } from "../schedule/buildStageLabel.ts";
+import { findNextStage } from "../schedule/findNextStage.ts";
+import { deriveCriterionStatuses } from "../schedule/scheduleHelpers.ts";
+import type { DeliveryResult, ReportedCheck } from "./report.types.ts";
+
+type CreateDeliveryResultOptions = {
+  /** Magpie's private home, which holds the reported folders. */
+  birdHome: string;
+  record: Readonly<BuildRecord>;
+  draft: Readonly<Draft>;
+};
+
+/**
+ * Characters that JSON leaves as they are but that can change how a terminal
+ * shows text: C1 controls, invisible characters, and direction marks.
+ */
+const _UNSAFE_JSON_CHARACTERS =
+  /[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/gu;
+
+/** Builds the command that goes on with a build. */
+export function buildResumeCommand(buildId: string): string {
+  return `magpie ${MAGPIE_BUILD_FLAG} --resume ${buildId}`;
+}
+
+/** Returns the folder with the ledger and snapshot of a step, if it is known. */
+export function getGuardRunDirectory(
+  options: Readonly<{
+    birdHome: string;
+    step: Readonly<Pick<StepRecord, "guardRunId">>;
+  }>,
+): string | undefined {
+  const { guardRunId } = options.step;
+  return guardRunId === undefined
+    ? undefined
+    : join(options.birdHome, "guards", `run-${guardRunId}`);
+}
+
+/** Lists the private folders that a build has used so far. */
+function _listDirectories(
+  options: Readonly<CreateDeliveryResultOptions>,
+): string[] {
+  const { birdHome, record } = options;
+  const guardRunDirectories = record.steps.flatMap((step) => {
+    return getGuardRunDirectory({ birdHome, step }) ?? [];
+  });
+  return [
+    join(birdHome, "builds", record.buildId),
+    ...new Set(guardRunDirectories),
+  ];
+}
+
+/** Pairs each declared check with its first and its final result. */
+function _createReportedChecks(record: Readonly<BuildRecord>): ReportedCheck[] {
+  const { checks, startRows = [], finalRows = [] } = record;
+  const findRow = (
+    rows: readonly CheckRow[],
+    checkId: string,
+  ): CheckRow | undefined => {
+    return rows.find((row) => {
+      return row.id === checkId;
+    });
+  };
+  return checks.map(({ id, command }) => {
+    return {
+      id,
+      command,
+      start: findRow(startRows, id),
+      final: findRow(finalRows, id),
+    };
+  });
+}
+
+/** Creates the result of a build from its saved record and its plan. */
+export function createDeliveryResult(
+  options: Readonly<CreateDeliveryResultOptions>,
+): DeliveryResult {
+  const { record, draft } = options;
+  const { buildId, planId, state, tasks, rounds, handEdits, stop } = record;
+  const canGoOn = state === "stopped" || state === "ready";
+  return {
+    version: 1,
+    buildId,
+    planId,
+    state,
+    report: {
+      goal: draft.spec.goal,
+      tasks,
+      criteria: deriveCriterionStatuses({
+        draft,
+        finalRows: record.finalRows ?? [],
+      }),
+      checks: _createReportedChecks(record),
+      findings: rounds.flatMap((round) => {
+        return round.findings;
+      }),
+      handEdits,
+      stop,
+      directories: _listDirectories(options),
+      pullRequestUrl: record.pullRequestUrl,
+    },
+    nextCommand: canGoOn ? buildResumeCommand(buildId) : undefined,
+  };
+}
+
+/**
+ * Turns the record of a build whose process is gone into a stopped one.
+ *
+ * Only for showing and closing it. The saved record still says `running`.
+ */
+export function createInterruptedRecord(
+  record: Readonly<BuildRecord>,
+): BuildRecord {
+  return {
+    ...record,
+    state: "stopped",
+    stop: {
+      stage: buildStageLabel(findNextStage(record)),
+      reason: "The process that ran this build ended without saving why.",
+      fix: buildResumeFix(record),
+      failingIds: [],
+    },
+  };
+}
+
+/**
+ * Formats a result as one line of JSON that is safe to show on a terminal.
+ *
+ * Saved text can hold characters that hide or reorder what follows them. They
+ * are written as `\uXXXX`, which every JSON parser turns back.
+ */
+export function formatResultAsJson(result: Readonly<DeliveryResult>): string {
+  return JSON.stringify(result).replace(
+    _UNSAFE_JSON_CHARACTERS,
+    (character) => {
+      return `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    },
+  );
+}

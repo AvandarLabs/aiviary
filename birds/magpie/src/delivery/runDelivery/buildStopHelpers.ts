@@ -1,0 +1,136 @@
+import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
+import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
+import type { BuildConversation } from "../conversation/buildConversation.types.ts";
+import type { StepRecord, StopRecord } from "../records/delivery.types.ts";
+import { BuildStopError } from "../runStep/buildStopError.ts";
+import type { DeliveryContext, StepResult } from "../runStep/runStep.types.ts";
+import { captureTreeState } from "../treeState/treeStateHelpers.ts";
+import { createTasksWithPaths } from "./taskPathHelpers.ts";
+
+/**
+ * Names the checks that kept a step from being good enough.
+ *
+ * A measurement may show a failing check, so there only a check without a
+ * result counts.
+ */
+function _findProblemIds(step: Readonly<StepRecord>): string[] {
+  return step.rows.flatMap((row) => {
+    const isProblem =
+      step.kind === "measurement"
+        ? row.exitCode === undefined
+        : row.exitCode !== 0;
+    return isProblem ? [row.id] : [];
+  });
+}
+
+/** Turns any thrown value into text that is safe to print and save. */
+function _toReason(error: unknown): string {
+  return sanitizeReasonText({
+    rawReason: error instanceof Error ? error.message : String(error),
+    fallback: "Unknown error.",
+  });
+}
+
+/** Closes a build child, which must never keep a build from stopping. */
+export async function closeConversation(
+  conversation: Readonly<BuildConversation>,
+): Promise<void> {
+  await conversation.close().catch(() => {
+    return undefined;
+  });
+}
+
+/**
+ * Reads the files again once the child is gone, and saves them.
+ *
+ * A command that the model left running can still write after its step. Those
+ * files are the build's own work, so a resume must not ask about them.
+ */
+async function _saveFilesAfterExit(context: DeliveryContext): Promise<void> {
+  const { savedTree: retained } = context.getBuild().record;
+  const savedTree = await captureTreeState({
+    scope: context.scope,
+    retained,
+  }).catch(() => {
+    return undefined;
+  });
+  await context.save((record) => {
+    return savedTree === undefined
+      ? { ...record, isTreeSaved: false }
+      : { ...record, savedTree, isTreeSaved: true };
+  });
+}
+
+/**
+ * Ends the build after a step whose result is not good enough.
+ *
+ * Closes the child first, so that the saved files are the last ones.
+ */
+export async function stopAfterStep(
+  options: Readonly<{
+    context: DeliveryContext;
+    conversation: BuildConversation;
+    result: StepResult;
+    /** Replaces the step's own reason. It must be safe to print. */
+    reason?: string;
+    /** Replaces the checks that the step's own rows blame. */
+    failingIds?: string[];
+  }>,
+): Promise<never> {
+  const { context, conversation, result } = options;
+  const { step } = result;
+  await closeConversation(conversation);
+  await _saveFilesAfterExit(context);
+  throw new BuildStopError({
+    stop: {
+      stage: step.label,
+      reason:
+        options.reason ?? result.reason ?? `The step ended as ${step.outcome}.`,
+      fix: buildResumeFix(context.getBuild().record),
+      failingIds: options.failingIds ?? _findProblemIds(step),
+    },
+  });
+}
+
+/**
+ * Saves a build as stopped and returns why.
+ *
+ * Any error stops a build, so that no failure can leave it `running`. If even
+ * this cannot be saved, the returned reason says so.
+ */
+export async function saveStop(
+  options: Readonly<{
+    context: DeliveryContext;
+    error: unknown;
+    /** Where the build was, unless the error knows it better. */
+    stage: string;
+  }>,
+): Promise<StopRecord> {
+  const { context, error, stage } = options;
+  const stop: StopRecord =
+    error instanceof BuildStopError
+      ? error.stop
+      : {
+          stage,
+          reason: _toReason(error),
+          fix: buildResumeFix(context.getBuild().record),
+          failingIds: [],
+        };
+  const { tasks: planTasks } = context.plan.draft.plan;
+  try {
+    await context.save((record) => {
+      return {
+        ...record,
+        state: "stopped",
+        tasks: createTasksWithPaths({ record, planTasks }),
+        stop,
+      };
+    });
+    return stop;
+  } catch (saveError: unknown) {
+    return {
+      ...stop,
+      reason: `${stop.reason} Magpie could not save this stop: ${_toReason(saveError)}`,
+    };
+  }
+}

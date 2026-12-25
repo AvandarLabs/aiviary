@@ -284,6 +284,37 @@ async function _releaseLock(
 }
 
 /**
+ * Checks whether a live process is working on this build right now.
+ *
+ * It only reads, so asking about a build changes nothing. A lock that cannot be
+ * read may belong to a build that is just starting or ending, so the build then
+ * counts as running.
+ */
+export async function isBuildRunning(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    buildId: string;
+    isProcessAlive?: ProcessProbe;
+    io?: Readonly<RecordIo>;
+  }>,
+): Promise<boolean> {
+  const { scope, buildId, isProcessAlive = _isProcessAlive } = options;
+  const io = makeEffectiveRecordIo(options.io);
+  const lockPath = join(
+    scope.birdHome,
+    createBuildRef({ scope, buildId }).collection,
+    _buildLockFileName(scope.cwdIdentity),
+  );
+  try {
+    const identity = await io.lstat(lockPath, { bigint: true });
+    const owner = await _readLockOwner({ lockPath, identity, io });
+    return owner.buildId === buildId && isProcessAlive(owner.processId);
+  } catch (error: unknown) {
+    return getErrnoCodeFromError(error) !== "ENOENT";
+  }
+}
+
+/**
  * Runs `run` while this process holds the workspace's only build lock.
  *
  * The lock belongs to the directory itself, so the same folder reached by

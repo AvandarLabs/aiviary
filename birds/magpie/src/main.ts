@@ -5,6 +5,10 @@ import { fileURLToPath } from "node:url";
 import { Output, runBird } from "@avandar/aiviary-core";
 import { MAGPIE_BRAND } from "./brand.ts";
 import {
+  MAGPIE_BUILD_FLAG,
+  isBuildInvocation,
+} from "./delivery/invocationHelpers.ts";
+import {
   checkMagpieModel,
   writeMagpieModelsConfig,
 } from "./model/MagpieModelHelpers/MagpieModelHelpers.ts";
@@ -14,6 +18,7 @@ import {
   isPlanningInvocation,
   isPlanningRpcChildArgv,
 } from "./planning/invocationHelpers.ts";
+import type { RunPlanningOptions } from "./planning/runPlanning/runPlanning.types.ts";
 
 /**
  * `magpie`: Magpie, an isolated local-model pi harness.
@@ -30,8 +35,8 @@ const { version } = JSON.parse(
 ) as { version: string };
 const rawArgv = process.argv.slice(2);
 
-/** Passes `MAGPIE_HOME` through safely so planning rejects `..` and NUL. */
-function _buildPlanningHomeArg(
+/** Passes `MAGPIE_HOME` through safely so workflows reject `..` and NUL. */
+function _buildWorkflowHomeArg(
   env: Readonly<Record<string, string | undefined>>,
   cwd: string,
 ): string | undefined {
@@ -45,7 +50,10 @@ function _buildPlanningHomeArg(
   return resolve(cwd, rawHome);
 }
 
-if (isPlanningInvocation(rawArgv)) {
+/** Runs a workflow with a signal that aborts when a person or system stops it. */
+async function _runWithSignals(
+  run: (signal: AbortSignal) => Promise<number>,
+): Promise<number> {
   const controller = new AbortController();
   const onSignal = (): void => {
     controller.abort();
@@ -54,25 +62,46 @@ if (isPlanningInvocation(rawArgv)) {
   process.on("SIGTERM", onSignal);
   process.on("SIGHUP", onSignal);
   try {
-    const { runPlanning } =
-      await import("./planning/runPlanning/runPlanning.ts");
-    const cwd = process.cwd();
-    const planningArgv =
-      rawArgv[0] === MAGPIE_PLAN_FLAG ? rawArgv.slice(1) : rawArgv;
-    process.exitCode = await runPlanning({
-      argv: planningArgv,
-      entry: entryPath,
-      cwd,
-      home: _buildPlanningHomeArg(process.env, cwd),
-      env: process.env,
-      version,
-      signal: controller.signal,
-    });
+    return await run(controller.signal);
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
     process.off("SIGHUP", onSignal);
   }
+}
+
+/** Creates the options that planning and building share. */
+function _createWorkflowOptions(
+  options: Readonly<{ flag: string; signal: AbortSignal }>,
+): RunPlanningOptions {
+  const cwd = process.cwd();
+  return {
+    argv: rawArgv[0] === options.flag ? rawArgv.slice(1) : rawArgv,
+    entry: entryPath,
+    cwd,
+    home: _buildWorkflowHomeArg(process.env, cwd),
+    env: process.env,
+    version,
+    signal: options.signal,
+  };
+}
+
+if (isPlanningInvocation(rawArgv)) {
+  process.exitCode = await _runWithSignals(async (signal) => {
+    const { runPlanning } =
+      await import("./planning/runPlanning/runPlanning.ts");
+    return runPlanning(
+      _createWorkflowOptions({ flag: MAGPIE_PLAN_FLAG, signal }),
+    );
+  });
+} else if (isBuildInvocation(rawArgv)) {
+  process.exitCode = await _runWithSignals(async (signal) => {
+    const { runDelivery } =
+      await import("./delivery/runDelivery/runDelivery.ts");
+    return runDelivery(
+      _createWorkflowOptions({ flag: MAGPIE_BUILD_FLAG, signal }),
+    );
+  });
 } else {
   const checkModelDependencies = {
     now: Date.now,

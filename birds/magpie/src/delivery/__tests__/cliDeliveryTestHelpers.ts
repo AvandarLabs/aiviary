@@ -1,0 +1,202 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { expect } from "vitest";
+import {
+  createScriptedChatHandler,
+  createTextReplyStep,
+  createToolCallStep,
+  createTrackedFixture,
+  makeWriteToolCallFromOptions,
+  type ScriptedChatStep,
+} from "../../guards/__tests__/cliGuardsHelpers.ts";
+import {
+  initCheckpointGitRepo,
+  runCheckpointGit,
+} from "../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
+import type { Check } from "../../guards/evidence/declarations/declarationsHelpers.ts";
+import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
+import type { PlanTask } from "../../planning/records/records.types.ts";
+import type { SavedPlan } from "../../planning/store/store.types.ts";
+import { createPlanningScope } from "../../planning/workspace/workspaceHelpers.ts";
+import type {
+  CliFixture,
+  RunCliOptions,
+  RunCliResult,
+} from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
+import type { DeliveryResult } from "../report/report.types.ts";
+import { seedApprovedPlan } from "./deliveryTestHelpers.ts";
+
+/** Check that fails until T1 wrote the test and T2 wrote the fix. */
+export const DATE_TEST: Check = {
+  id: "dates",
+  command: "node test/date.test.mjs",
+};
+
+/** Source of a test that passes once `src/date.ts` holds the fix. */
+export const DATE_TEST_SOURCE = `import { readFileSync } from "node:fs";
+process.exit(readFileSync("src/date.ts", "utf8").includes("fixed") ? 0 : 1);
+`;
+
+/** A test-first plan whose first task writes the check that the second fixes. */
+export const TEST_FIRST_TASKS: PlanTask[] = [
+  {
+    id: "T1",
+    action: "Write the failing date test.",
+    files: ["test/date.test.mjs"],
+    links: [{ criterionId: "C1", checkId: "dates" }],
+  },
+  {
+    id: "T2",
+    action: "Make the date test pass.",
+    files: ["src/date.ts"],
+    links: [
+      { criterionId: "C1", checkId: "dates" },
+      {
+        criterionId: "C2",
+        manual: { steps: "Read the message.", expected: "It names the date." },
+      },
+    ],
+  },
+];
+
+/** A project with an approved plan, driven through the real CLI. */
+export type DeliveryProject = {
+  fixture: CliFixture;
+  scope: WorkspaceScope;
+  plan: SavedPlan;
+  /** Runs `magpie --magpie-build <args>` with a scripted model. */
+  runBuild: (
+    options: Readonly<
+      Omit<RunCliOptions, "handlers"> & { chatSteps?: ScriptedChatStep[] }
+    >,
+  ) => Promise<RunCliResult>;
+};
+
+type CreateDeliveryProjectOptions = {
+  tracked: CliFixture[];
+  checks?: readonly Check[];
+  tasks?: readonly PlanTask[];
+  isGitRepo?: boolean;
+  /** Extra files by path relative to the project. */
+  files?: Readonly<Record<string, string>>;
+  /** Files that are written after the commit but before the plan. */
+  uncommittedFiles?: Readonly<Record<string, string>>;
+};
+
+/** Commits every file of a new repository in the project. */
+async function _commitProject(project: string): Promise<void> {
+  await initCheckpointGitRepo(project);
+  await runCheckpointGit({ repositoryDirectory: project, args: ["add", "."] });
+  await runCheckpointGit({
+    repositoryDirectory: project,
+    args: ["commit", "-m", "source"],
+  });
+}
+
+/** Writes files by their path relative to the project. */
+async function _writeProjectFiles(
+  project: string,
+  files: Readonly<Record<string, string>>,
+): Promise<void> {
+  await Promise.all(
+    Object.entries(files).map(async ([path, content]) => {
+      const filePath = join(project, path);
+      await mkdir(dirname(filePath), { recursive: true });
+      await writeFile(filePath, content);
+    }),
+  );
+}
+
+/** Creates a project whose date bug an approved plan wants to fix. */
+export async function createDeliveryProject(
+  options: Readonly<CreateDeliveryProjectOptions>,
+): Promise<DeliveryProject> {
+  const {
+    tracked,
+    checks = [DATE_TEST],
+    tasks = TEST_FIRST_TASKS,
+    isGitRepo = true,
+    files = {},
+    uncommittedFiles = {},
+  } = options;
+  const fixture = await createTrackedFixture({ tracked });
+  const { project } = fixture;
+  await _writeProjectFiles(project, {
+    "src/date.ts": "return null\n",
+    ...files,
+  });
+  if (isGitRepo) {
+    await _commitProject(project);
+  }
+  await _writeProjectFiles(project, uncommittedFiles);
+  const scope = await createPlanningScope({
+    cwd: project,
+    home: fixture.birdHome,
+    create: true,
+  });
+  return {
+    fixture,
+    scope,
+    plan: await seedApprovedPlan({ fixture: { scope }, checks, tasks }),
+    runBuild: ({ args, chatSteps = [], ...runOptions }) => {
+      return fixture.runCli({
+        timeoutMs: 90_000,
+        ...runOptions,
+        args: ["--magpie-build", ...args],
+        handlers: { chat: createScriptedChatHandler(chatSteps) },
+      });
+    },
+  };
+}
+
+/** Creates the turns of a model that writes one file and then stops. */
+export function createWriteTurns(
+  options: Readonly<{ path: string; content: string }>,
+): ScriptedChatStep[] {
+  return [
+    createToolCallStep(
+      makeWriteToolCallFromOptions({ id: "call_write", ...options }),
+    ),
+    createTextReplyStep(`Wrote ${options.path}.`),
+  ];
+}
+
+/** Reads the one JSON object that a successful command prints. */
+export function readDeliveryResult(
+  result: Readonly<RunCliResult>,
+): DeliveryResult {
+  expect(result.stderr).not.toContain("\u274c");
+  expect(result.code).toBe(0);
+  expect(result.stdout.endsWith("\n")).toBe(true);
+  expect(result.stdout.trimEnd().split("\n")).toHaveLength(1);
+  return JSON.parse(result.stdout) as DeliveryResult;
+}
+
+/** Requires a refusal or stop, and returns what it said. */
+export function readDeliveryFailure(result: Readonly<RunCliResult>): string {
+  expect(result.timedOut).toBe(false);
+  expect(result.code).toBe(1);
+  expect(result.stdout).toBe("");
+  return result.stderr;
+}
+
+/** Returns the build ID that a stopped command tells the person to resume. */
+export function findResumeId(stderr: string): string {
+  const buildId = /--resume ([0-9a-f]{32})/.exec(stderr)?.[1];
+  if (buildId === undefined) {
+    throw new Error(`No build ID to resume in:\n${stderr}`);
+  }
+  return buildId;
+}
+
+/** Reads a build with `--status`, which must not contact Ollama. */
+export async function readBuildStatus(
+  options: Readonly<{ project: DeliveryProject; buildId: string }>,
+): Promise<DeliveryResult> {
+  const result = await options.project.runBuild({
+    args: ["--resume", options.buildId, "--status"],
+    ollamaUnavailable: true,
+  });
+  expect(result.requests).toEqual([]);
+  return readDeliveryResult(result);
+}

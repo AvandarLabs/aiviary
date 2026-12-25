@@ -1,0 +1,162 @@
+import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
+import type {
+  BuildRecord,
+  CheckRow,
+  StopRecord,
+  TaskRecord,
+} from "../records/delivery.types.ts";
+import type { CriterionStatus } from "../schedule/schedule.types.ts";
+import { diffTreeStates } from "../treeState/treeStateHelpers.ts";
+import type { DeliveryResult, ReportedCheck } from "./report.types.ts";
+import { getGuardRunDirectory } from "./reportHelpers.ts";
+
+const _MAX_LISTED_PATHS = 20;
+
+/** Lists paths for a terminal, at most 20 of them. */
+export function formatPaths(paths: readonly string[]): string {
+  const listedPaths = paths.slice(0, _MAX_LISTED_PATHS).map(escapeForDisplay);
+  const numHidden = paths.length - listedPaths.length;
+  return numHidden === 0
+    ? listedPaths.join(", ")
+    : `${listedPaths.join(", ")}, and ${numHidden} more`;
+}
+
+/** Says how a check ended: its exit code, or why it has none. */
+export function formatCheckRow(row: Readonly<CheckRow>): string {
+  return row.exitCode === undefined
+    ? `no result (${row.failureKind ?? "unknown"})`
+    : `exit ${row.exitCode}`;
+}
+
+/** Says in a few words how far a task got and what its checks proved. */
+function _formatTaskStatus(task: Readonly<TaskRecord>): string {
+  if (task.status === "pending") {
+    return "not finished";
+  }
+  const verdict = task.isVerified ? "checks passed" : "no checks were due";
+  return `${task.status}, ${verdict}`;
+}
+
+/** Formats one task with its files and the checks it only measured. */
+function _formatTask(task: Readonly<TaskRecord>): string[] {
+  const { changedPaths, outsidePlan, measuredRows } = task;
+  const isIdle = task.status !== "pending" && changedPaths.length === 0;
+  return [
+    `  ${task.taskId}: ${_formatTaskStatus(task)}${isIdle ? ", no files changed" : ""}`,
+    ...(changedPaths.length === 0
+      ? []
+      : [`    Files: ${formatPaths(changedPaths)}`]),
+    ...(outsidePlan.length === 0
+      ? []
+      : [`    Outside the plan: ${formatPaths(outsidePlan)}`]),
+    ...measuredRows.map((row) => {
+      return `    ${row.id}: ${formatCheckRow(row)}, not due yet`;
+    }),
+  ];
+}
+
+/** Formats one criterion with each manual step that a person must still do. */
+function _formatCriterion(criterion: Readonly<CriterionStatus>): string[] {
+  const { criterionId, isVerified, statement, links } = criterion;
+  return [
+    `  ${criterionId}: ${isVerified ? "verified" : "not verified"}: ${escapeForDisplay(statement)}`,
+    ...links.flatMap((link) => {
+      return "manual" in link
+        ? [
+            `    To check by hand: ${escapeForDisplay(link.manual.steps)} Expected: ${escapeForDisplay(link.manual.expected)}`,
+          ]
+        : [];
+    }),
+  ];
+}
+
+/** Formats one check with the results that are known. */
+function _formatCheck(check: Readonly<ReportedCheck>): string {
+  const { start, final } = check;
+  const results = [
+    ...(start === undefined ? [] : [`${formatCheckRow(start)} at the start`]),
+    ...(final === undefined ? [] : [`${formatCheckRow(final)} at the end`]),
+  ];
+  return `  ${check.id}: ${results.length === 0 ? "no full run yet" : results.join(", ")}`;
+}
+
+/** Names the checks that stopped a build, if any did. */
+function _formatFailingIds(stop: Readonly<StopRecord>): string[] {
+  return stop.failingIds.length === 0
+    ? []
+    : [`  Failing checks: ${stop.failingIds.join(", ")}`];
+}
+
+/** Formats a titled list, or nothing for an empty one. */
+function _formatSection(title: string, lines: readonly string[]): string[] {
+  return lines.length === 0 ? [] : [title, ...lines];
+}
+
+/**
+ * Formats a build's report for a terminal.
+ *
+ * All saved text is escaped here, except the stop, which was escaped before it
+ * was saved.
+ */
+export function formatReportForTerminal(
+  result: Readonly<DeliveryResult>,
+): string {
+  const { buildId, state, report, nextCommand } = result;
+  const { goal, tasks, criteria, checks, stop, directories } = report;
+  const lines = [
+    `Build ${buildId} is ${state}.`,
+    `Goal: ${escapeForDisplay(goal)}`,
+    ..._formatSection("Tasks:", tasks.flatMap(_formatTask)),
+    ..._formatSection("Criteria:", criteria.flatMap(_formatCriterion)),
+    ..._formatSection("Checks:", checks.map(_formatCheck)),
+    ...(stop === undefined
+      ? []
+      : [
+          `Stopped at ${stop.stage}: ${stop.reason}`,
+          ..._formatFailingIds(stop),
+        ]),
+    ..._formatSection(
+      "Private records:",
+      directories.map((directory) => {
+        return `  ${escapeForDisplay(directory)}`;
+      }),
+    ),
+    ...(nextCommand === undefined ? [] : [`Continue with: ${nextCommand}`]),
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+/** Formats why a build stopped, with the evidence that a person needs next. */
+export function formatStopForTerminal(
+  options: Readonly<{
+    birdHome: string;
+    record: Readonly<BuildRecord>;
+    stop: Readonly<StopRecord>;
+  }>,
+): string {
+  const { birdHome, record, stop } = options;
+  const { buildId, startTree, savedTree, steps } = record;
+  const changedPaths =
+    startTree === undefined || savedTree === undefined
+      ? []
+      : diffTreeStates({ before: startTree, after: savedTree }).map(
+          (change) => {
+            return change.path;
+          },
+        );
+  const lastStep = steps.findLast((step) => {
+    return step.guardRunId !== undefined;
+  });
+  const snapshotDirectory =
+    lastStep && getGuardRunDirectory({ birdHome, step: lastStep });
+  return [
+    `Build ${buildId} stopped at ${stop.stage}: ${stop.reason}`,
+    ..._formatFailingIds(stop),
+    ...(changedPaths.length === 0
+      ? []
+      : [`  Files changed by this build: ${formatPaths(changedPaths)}`]),
+    ...(snapshotDirectory === undefined
+      ? []
+      : [`  Snapshot: ${escapeForDisplay(snapshotDirectory)}`]),
+  ].join("\n");
+}

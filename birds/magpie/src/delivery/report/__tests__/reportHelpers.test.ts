@@ -1,0 +1,151 @@
+import { describe, expect, it } from "vitest";
+import type { Draft } from "../../../planning/records/records.types.ts";
+import {
+  DELIVERY_TASKS,
+  GUARD_RUN_ID,
+  createBuild,
+  createBuildBeforeReview,
+  createRows,
+} from "../../__tests__/buildRecordTestHelpers.ts";
+import type { BuildRecord } from "../../records/delivery.types.ts";
+import type { DeliveryResult } from "../report.types.ts";
+import { formatReportForTerminal } from "../reportFormatHelpers.ts";
+import {
+  createDeliveryResult,
+  createInterruptedRecord,
+  formatResultAsJson,
+} from "../reportHelpers.ts";
+
+const _BIRD_HOME = "/home/me/.magpie";
+
+/** Requires that a text cannot move the cursor, recolor, or reorder. */
+function _expectNoControls(text: string): void {
+  ["\u001b", "\u009b", "\u202e"].forEach((character) => {
+    expect(text).not.toContain(character);
+  });
+}
+
+/** Creates the result of a build of the shared example. */
+function _createResult(
+  record: BuildRecord,
+  goal = "Refuse impossible dates.",
+): DeliveryResult {
+  const draft = {
+    spec: {
+      goal,
+      criteria: [
+        { id: "C1", statement: "February 30 is refused." },
+        { id: "C2", statement: "The message names the date." },
+      ],
+      exclusions: ["Do not add time zones."],
+    },
+    plan: { tasks: DELIVERY_TASKS },
+  } as unknown as Draft;
+  return createDeliveryResult({ birdHome: _BIRD_HOME, record, draft });
+}
+
+describe("createDeliveryResult", () => {
+  it("reports tasks, criteria, checks, and directories", () => {
+    const finalRows = createRows({ dates: 0, types: 0, lint: 0, slow: 1 });
+    const record = createBuildBeforeReview({ state: "ready", finalRows });
+    const { report, ...result } = _createResult(record);
+
+    expect(result).toEqual({
+      version: 1,
+      buildId: record.buildId,
+      planId: record.planId,
+      state: "ready",
+      nextCommand: `magpie --magpie-build --resume ${record.buildId}`,
+    });
+    expect(report).toMatchObject({
+      goal: "Refuse impossible dates.",
+      tasks: record.tasks,
+      criteria: [
+        { criterionId: "C1", isVerified: true },
+        { criterionId: "C2", isVerified: false },
+      ],
+      findings: [],
+      handEdits: [],
+      directories: [
+        `${_BIRD_HOME}/builds/${record.buildId}`,
+        `${_BIRD_HOME}/guards/run-${GUARD_RUN_ID}`,
+      ],
+    });
+    expect(report.checks).toContainEqual({
+      id: "slow",
+      command: "node --test test/slow.test.ts",
+      start: { id: "slow", exitCode: 1 },
+      final: { id: "slow", exitCode: 1 },
+    });
+  });
+
+  it.each([
+    ["running", false],
+    ["stopped", true],
+    ["ready", true],
+    ["closed", false],
+  ] as const)("knows if a %s build can go on", (state, canGoOn) => {
+    const { nextCommand } = _createResult(createBuild({ state }));
+    expect(nextCommand !== undefined).toBe(canGoOn);
+  });
+
+  it("keeps terminal controls out of the JSON without changing it", () => {
+    const goal = "Red \u001b[31m, \u009b31m, \u202ereversed, and é.";
+    const result = _createResult(createBuild(), goal);
+    const json = formatResultAsJson(result);
+
+    _expectNoControls(json);
+    expect(json).toContain("é");
+    expect(JSON.parse(json)).toEqual(result);
+  });
+});
+
+describe("createInterruptedRecord", () => {
+  it("turns a running record without a process into a stopped one", () => {
+    const record = createInterruptedRecord(
+      createBuildBeforeReview({ postTaskRows: undefined }),
+    );
+    expect(record).toMatchObject({
+      state: "stopped",
+      stop: {
+        stage: "post-task run",
+        reason: expect.stringContaining("ended without saving"),
+        fix: expect.stringContaining(`--resume ${record.buildId}`),
+      },
+    });
+  });
+});
+
+describe("formatReportForTerminal", () => {
+  it("names what was and was not verified", () => {
+    const record = createBuildBeforeReview({
+      state: "stopped",
+      stop: {
+        stage: "T2",
+        reason: "Checks failed: dates \\x1b.",
+        fix: "Resume it.",
+        failingIds: ["dates"],
+      },
+    });
+    const [firstTask, secondTask] = record.tasks;
+    if (firstTask === undefined || secondTask === undefined) {
+      throw new Error("The example has two tasks.");
+    }
+    firstTask.outsidePlan = ["notes\u202e.md"];
+    secondTask.changedPaths = [];
+    const text = formatReportForTerminal(
+      _createResult(record, "Goal \u001b[31m"),
+    );
+
+    expect(text).toContain("Goal: Goal \\x1b[31m");
+    expect(text).toContain("Outside the plan: notes\\u202e.md");
+    expect(text).toMatch(/T2: done, checks passed, no files changed/);
+    expect(text).toMatch(/C1: not verified/);
+    expect(text).toMatch(/dates: exit 1 at the start/);
+    // The reason was escaped when it was saved.
+    expect(text).toContain(
+      "Stopped at T2: Checks failed: dates \\x1b.\n  Failing checks: dates\n",
+    );
+    _expectNoControls(text);
+  });
+});
