@@ -3997,7 +3997,9 @@ second round adds the earlier findings and what became of them. A list of paths 
 200 and counts the rest.
 
 The whole answer must be one JSON object with at most four findings. Prose around it, an
-unknown key, or a criterion that the plan does not have makes it invalid.
+unknown key, or a criterion that the plan does not have makes it invalid. So does a title,
+expected result, or observed result that is blank or above 2 KiB. A bad citation or
+command costs only its own finding, and the record keeps it as the reviewer wrote it.
 
 | Result                                                      | What is saved                          |
 | ----------------------------------------------------------- | -------------------------------------- |
@@ -4005,7 +4007,9 @@ unknown key, or a criterion that the plan does not have makes it invalid.
 | An invalid answer, a lost child, or a timeout               | An `incomplete` round, without a retry |
 | An interruption                                             | Nothing, so a resume asks again        |
 | A finding whose line was not read, or has changed           | That finding as `unverified`           |
+| A path outside the project, line 0, or a two-line excerpt   | That finding as `unverified`           |
 | A command that M5 refuses, or that repeats one of the round | That finding as `unverified`           |
+| A command of two lines or above 2 KiB                       | That finding as `unverified`           |
 
 An incomplete round never counts as "no findings", and no findings are never called proof.
 
@@ -4020,9 +4024,12 @@ equals a declared check keeps the ID of that check.
 - **Unverified, with a reason:** It succeeded, could not run (126 or 127), was killed,
   refused, or timed out, or its output was lost. A finding that repeats one an earlier
   round reproduced is `unverified` too, without running.
-- **A command that changes files stops the build.** The stop names the files, and the
-  finding becomes `unverified`, so that a resume does not run it again. Magpie cannot tell
-  whether a person made the change at that moment.
+- **A command that changes files stops the build.** The stop names the files. Magpie cannot
+  tell whether a person made the change at that moment. A command also stops the build if
+  it moves the Git index or ends the build child.
+- **Every such stop settles its finding** as `unverified`, so that a resume does not run the
+  command again and stop forever. Only an interruption by the person leaves the finding
+  `proposed`.
 - **Resuming:** Each result is saved at once. Only findings that are still `proposed` run.
 
 Each finding is printed once it is settled, and the report of the build lists them all.

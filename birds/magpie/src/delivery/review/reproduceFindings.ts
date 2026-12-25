@@ -15,10 +15,6 @@ import {
   isRepeatedFinding,
 } from "../schedule/reviewLoopHelpers.ts";
 import { createCheckFromFinding } from "../schedule/scheduleHelpers.ts";
-import {
-  captureTreeState,
-  diffTreeStates,
-} from "../treeState/treeStateHelpers.ts";
 import { saveRound } from "./saveRound.ts";
 
 type ReproduceOptions = { context: DeliveryContext; round: RoundRecord };
@@ -91,47 +87,24 @@ async function _settleFinding(
 }
 
 /**
- * Checks whether files changed while a stopped step ran its command.
+ * Settles a finding whose command stopped the build.
  *
- * A step that stopped before its command could run has no snapshot. The saved
- * files are still the ones from before the step.
- */
-async function _didFilesChangeDuring(
-  options: Readonly<{ context: DeliveryContext; label: string }>,
-): Promise<boolean> {
-  const { context, label } = options;
-  const { steps, savedTree } = context.getBuild().record;
-  const step = steps.at(-1);
-  if (
-    step?.label !== label ||
-    step.guardRunId === undefined ||
-    savedTree === undefined
-  ) {
-    return false;
-  }
-  const files = await captureTreeState({
-    scope: context.scope,
-    retained: savedTree,
-  });
-  return diffTreeStates({ before: savedTree, after: files }).length > 0;
-}
-
-/**
- * Settles a finding whose command left other files behind.
- *
- * The build stops anyway. If the finding stayed `proposed`, every resume would
- * run the same command and stop again. A failure here must not hide the stop.
+ * If the finding stayed `proposed`, every resume would run the same command and
+ * could stop again. Only a person's own interruption leaves it for a resume. A
+ * failure here must not hide the stop.
  */
 async function _settleAfterStop(
   options: Readonly<
-    ReproduceOptions & { finding: FindingRecord; label: string }
+    ReproduceOptions & { finding: FindingRecord; reason: string | undefined }
   >,
 ): Promise<void> {
+  const { context, reason } = options;
+  if (context.signal.aborted) {
+    return;
+  }
+  const doubt = `Its command stopped the build and will not run again. ${reason ?? ""}`;
   try {
-    if (await _didFilesChangeDuring(options)) {
-      const doubt = "Files changed while its command ran.";
-      await _settleFinding({ ...options, doubt });
-    }
+    await _settleFinding({ ...options, doubt });
   } catch {
     // The caller throws the stop itself, and saving that reports a full disk.
   }
@@ -163,10 +136,13 @@ async function _reproduceFinding(
     kind: "measurement",
     checks: [createCheckFromFinding({ finding, checks })],
   }).catch(async (error: unknown) => {
-    await _settleAfterStop({ context, round, finding, label });
+    const reason = error instanceof Error ? error.message : String(error);
+    await _settleAfterStop({ context, round, finding, reason });
     throw error;
   });
   if (result.step.outcome !== "measured") {
+    const { reason } = result;
+    await _settleAfterStop({ context, round, finding, reason });
     return stopAfterStep({ context, conversation, result });
   }
   return _settleFinding({ ...options, doubt: _findDoubt(result) });
@@ -199,7 +175,8 @@ async function _settleRepeats(
  * Only an exit from 1 to 125 makes a finding `reproduced`. Anything else, such
  * as a refused or missing command, makes it `unverified` with the reason. Each
  * result is saved at once, so a resume repeats none. The round stays open. A
- * command that changes files stops the build, and its finding is `unverified`.
+ * command that stops the build, for example because it changed files, leaves its
+ * finding `unverified`.
  */
 export async function reproduceFindings(
   options: Readonly<ReproduceOptions>,

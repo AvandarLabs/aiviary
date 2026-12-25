@@ -35,6 +35,22 @@ describe("parseReviewResponse", () => {
     });
   });
 
+  it.each<[string, Partial<RawFinding>]>([
+    ["a path outside the project", { path: "../secret.ts" }],
+    ["an absolute path", { path: "/project/src/date.ts" }],
+    ["line 0", { line: 0 }],
+    ["half a line", { line: 1.5 }],
+    ["a two-line excerpt", { excerpt: "return null\nreturn date" }],
+    ["an empty excerpt", { excerpt: "" }],
+    ["an excerpt above 2 KiB", { excerpt: "x".repeat(2_049) }],
+    ["a two-line command", { command: "node a.mjs\nnode b.mjs" }],
+    ["an empty command", { command: "" }],
+    ["a command above 2 KiB", { command: "x".repeat(2_049) }],
+  ])("leaves %s to the check of that finding", (_name, overrides) => {
+    const findings = [{ ..._FINDING, ...overrides }, _FINDING];
+    expect(parseReviewResponse(_buildResponse(findings))).toEqual({ findings });
+  });
+
   it.each<[string, string]>([
     ["five findings", _buildResponse(new Array(5).fill(_FINDING))],
     ["an extra key", _buildResponse([], { summary: "Looks good." })],
@@ -46,15 +62,10 @@ describe("parseReviewResponse", () => {
       "an unknown criterion",
       _buildResponse([{ ..._FINDING, criterionId: "C99" }]),
     ],
-    [
-      "a two-line command",
-      _buildResponse([{ ..._FINDING, command: "node a.mjs\nnode b.mjs" }]),
-    ],
     ["a blank title", _buildResponse([{ ..._FINDING, title: " " }])],
-    ["line 0", _buildResponse([{ ..._FINDING, line: 0 }])],
     [
-      "a path outside the project",
-      _buildResponse([{ ..._FINDING, path: "../secret.ts" }]),
+      "a finding without a line",
+      _buildResponse([{ ..._FINDING, line: undefined }]),
     ],
     [
       "a text above 2 KiB",

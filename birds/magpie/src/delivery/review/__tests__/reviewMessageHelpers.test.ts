@@ -101,6 +101,8 @@ describe("buildReviewMessage", () => {
       /must fail now .* pass .* once the problem is fixed/s,
     );
     expect(rules).toContain('"version":1');
+    expect(rules).toMatch(/path is relative to the project/);
+    expect(rules).toMatch(/at most 2 KiB/);
     expect(rules).not.toContain("earlierFindings");
   });
 

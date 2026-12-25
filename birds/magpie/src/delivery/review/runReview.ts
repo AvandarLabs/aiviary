@@ -17,6 +17,7 @@ import type {
   FindingRecord,
   RoundRecord,
 } from "../records/delivery.types.ts";
+import { findFindingFormProblem } from "../records/deliverySchemas.ts";
 import { formatFinding } from "../report/reportFormatHelpers.ts";
 import { closeConversation } from "../runDelivery/buildStopHelpers.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
@@ -178,6 +179,7 @@ async function _createFindings(
       checks,
     });
     const problem =
+      findFindingFormProblem(finding) ??
       _findCommandProblem({ check, earlier: findings }) ??
       (await _findCitationProblem({ context, finding, reads: answer.reads }));
     findings.push({

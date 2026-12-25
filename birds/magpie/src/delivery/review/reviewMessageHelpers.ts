@@ -39,9 +39,10 @@ const _REVIEW_RULES = `You are reviewing changes that another session made for a
 - Read the code before you report anything. You can read files, but you cannot run commands or change files.
 - leftOutOfDiff names changed files that the diff does not show. Read those that matter.
 - Report at most ${MAX_ROUND_FINDINGS} findings, the most important first. Leave out style and guesses.
-- path, line, and excerpt must point at a line that you read with the read tool. The excerpt is an exact part of that one line.
+- path, line, and excerpt must point at a line that you read with the read tool. The path is relative to the project folder. The excerpt is an exact part of that one line.
 - command is a single line that Magpie runs in the project folder. It must fail now (exit code 1 to 125) because of the problem, and pass (exit code 0) once the problem is fixed. It must not change any file. Give each finding its own command.
 - criterionId is optional. If you give one, it must be in REVIEW_DATA.
+- Every text is at most 2 KiB. title, excerpt, and command are one line each.
 
 Reply with exactly one JSON object and nothing else, without a Markdown fence:
 ${_EXAMPLE_RESPONSE}

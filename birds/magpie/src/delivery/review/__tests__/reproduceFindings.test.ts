@@ -228,6 +228,7 @@ describe("reproduceFindings", () => {
     const findings = [
       _createProposed({ id: "R1F1" }),
       _createProposed({ id: "R1F2" }),
+      _createProposed({ id: "R1F3" }),
     ];
     const { context, run } = await _reproduce({
       rounds: [createRound({ findings })],
@@ -239,6 +240,7 @@ describe("reproduceFindings", () => {
     const [savedRound] = context.getBuild().record.rounds;
     expect(savedRound?.findings).toMatchObject([
       { status: "reproduced" },
+      { status: "unverified", reason: expect.stringMatching(/child is gone/) },
       { status: "proposed" },
     ]);
     expect(_CONVERSATION.close).toHaveBeenCalled();
@@ -253,6 +255,7 @@ describe("reproduceFindings", () => {
     expect(round.findings).toMatchObject([
       { status: "reproduced" },
       { status: "unverified" },
+      { status: "unverified", reason: expect.stringMatching(/succeeded/) },
     ]);
     expect(runStep).toHaveBeenCalledTimes(3);
   });
@@ -268,8 +271,61 @@ describe("reproduceFindings", () => {
     });
     await expect(run()).rejects.toThrow(BuildStopError);
     expect(context.getBuild().record.rounds[0]?.findings).toMatchObject([
-      { status: "proposed" },
+      { status: "unverified", reason: expect.stringMatching(/guard stopped/) },
     ]);
+  });
+
+  it.each<[string, (step: StepResult["step"]) => Promise<StepResult>]>([
+    [
+      "throws",
+      async () => {
+        throw new Error("The run was aborted.");
+      },
+    ],
+    [
+      "is stopped",
+      async (step) => {
+        return { step: { ...step, outcome: "stopped" } };
+      },
+    ],
+  ])(
+    "runs a command again if the person aborted it and it %s",
+    async (...testCase) => {
+      const [, settle] = testCase;
+      const controller = new AbortController();
+      const { context, run } = await _reproduce({
+        rounds: [createRound({ findings: [_createProposed({ id: "R1F1" })] })],
+        signal: controller.signal,
+      });
+      vi.mocked(runStep).mockImplementation(async () => {
+        controller.abort();
+        return settle(_createResult({ row: { exitCode: 1 } }).step);
+      });
+      await expect(run()).rejects.toThrow();
+      expect(context.getBuild().record.rounds[0]?.findings).toMatchObject([
+        { status: "proposed" },
+      ]);
+    },
+  );
+
+  it("reports the stop even if the finding cannot be saved", async () => {
+    const { context } = await _reproduce({
+      rounds: [createRound({ findings: [_createProposed({ id: "R1F1" })] })],
+    });
+    vi.mocked(runStep).mockRejectedValue(new Error("The child is gone."));
+    const brokenContext = {
+      ...context,
+      save: async () => {
+        throw new Error("The disk is full.");
+      },
+    };
+    const [round] = context.getBuild().record.rounds;
+    await expect(
+      reproduceFindings({
+        context: brokenContext,
+        round: round ?? createRound(),
+      }),
+    ).rejects.toThrow("The child is gone.");
   });
 
   it("runs nothing after an interruption", async () => {

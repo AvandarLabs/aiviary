@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createFinding } from "../../__tests__/buildRecordTestHelpers.ts";
-import type { BuildRecord } from "../delivery.types.ts";
+import type { BuildRecord, FindingRecord } from "../delivery.types.ts";
 import {
   findIssuePaths,
   findIssues,
@@ -218,7 +218,7 @@ describe("BUILD_RECORD_SCHEMA values", () => {
     ["startTree.files.0.mode", "644"],
     ["startTree.files.0.size", -1],
     ["startTree.files.0.sha256", "A".repeat(64)],
-    ["rounds.0.findings.0.line", 0],
+    ["rounds.0.findings.0.line", "1"],
     ["rounds.0.findings.0.checkId", "fix R1F1"],
     ["handEdits.0.acceptedAt", "09:00"],
     ["pendingUndo.guardRunId", "run-1"],
@@ -239,17 +239,34 @@ describe("BUILD_RECORD_SCHEMA values", () => {
     const paths = findIssuePaths((build) => {
       Object.assign(build.rounds[0]?.findings[0] ?? {}, {
         title: "two\nlines",
-        excerpt: " ",
-        command: "npm test\nnpm run lint",
         expected: tooLong,
         observed: "",
       });
       Object.assign(build.stop ?? {}, { fix: tooLong.repeat(4) });
     });
     expect(paths).toEqual(
-      ["title", "excerpt", "expected", "observed", "command"].map((field) => {
+      ["title", "expected", "observed"].map((field) => {
         return `rounds.0.findings.0.${field}`;
       }),
     );
+  });
+
+  it.each<[string, Partial<FindingRecord>]>([
+    ["path", { path: "../secret.ts" }],
+    ["line", { line: 0 }],
+    ["excerpt", { excerpt: "two\nlines" }],
+    ["command", { command: "npm test\nnpm run lint" }],
+  ])("keeps a bad %s only in an unverified finding", (_name, overrides) => {
+    const listIssues = (status: FindingRecord["status"]): string[] => {
+      return findIssuePaths((build) => {
+        Object.assign(build.rounds[0]?.findings[0] ?? {}, {
+          ...overrides,
+          status,
+        });
+      });
+    };
+    expect(listIssues("unverified")).toEqual([]);
+    expect(listIssues("fixed")).toEqual(["rounds.0.findings.0"]);
+    expect(listIssues("open")).toEqual(["rounds.0.findings.0"]);
   });
 });

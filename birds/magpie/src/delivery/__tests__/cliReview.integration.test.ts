@@ -278,4 +278,46 @@ describe("a review with real children", () => {
         : [],
     ).toEqual([{ path: "src/date.ts", change: "changed" }]);
   }, 120_000);
+
+  it.each([
+    ["stages files", "git add -A\nexit 1\n", /git/i],
+    [
+      "puts a link in the place of a file",
+      "rm src/date.ts\nln -s ../.gitignore src/date.ts\nexit 1\n",
+      /./,
+    ],
+    ["kills the child", "kill -9 $PPID\nsleep 5\n", /./],
+  ])(
+    "runs a command that %s only once",
+    async (_name, script, reason) => {
+      const { context, fixture } = await _createHarness([]);
+      const scriptPath = join(fixture.root, "finding.sh");
+      await writeFile(scriptPath, script);
+      const round = await saveRound({
+        context,
+        round: createRound({
+          findings: [
+            createFinding({
+              id: "R1F1",
+              status: "proposed",
+              command: `sh '${scriptPath}'`,
+            }),
+          ],
+        }),
+      });
+      await expect(reproduceFindings({ context, round })).rejects.toMatchObject(
+        {
+          name: "BuildStopError",
+          stop: {
+            stage: "reproduce R1F1",
+            reason: expect.stringMatching(reason),
+          },
+        },
+      );
+      expect(context.getBuild().record.rounds[0]?.findings).toMatchObject([
+        { status: "unverified", reason: expect.stringMatching(reason) },
+      ]);
+    },
+    120_000,
+  );
 });

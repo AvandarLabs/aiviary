@@ -11,6 +11,7 @@ import {
   createRound,
 } from "../../__tests__/buildRecordTestHelpers.ts";
 import { buildReviewDiff } from "../buildReviewDiff.ts";
+import type { RawFinding } from "../reviewSchemas.ts";
 import { runReview } from "../runReview.ts";
 import {
   START_GUARD_RUN_ID,
@@ -160,6 +161,33 @@ describe("runReview", () => {
     expect(findings).toMatchObject([
       { status: "unverified", reason: expect.stringMatching(reason) },
     ]);
+  });
+
+  it.each<[string, Partial<RawFinding>, RegExp]>([
+    ["a path outside the project", { path: "../secret.ts" }, /path/],
+    ["line 0", { line: 0 }, /line/],
+    ["a two-line excerpt", { excerpt: "return null\nreturn" }, /excerpt/],
+    ["a two-line command", { command: "node a.mjs\nnode b.mjs" }, /command/],
+    ["a command above 2 KiB", { command: "x".repeat(2_049) }, /command/],
+  ])("keeps the other findings beside one with %s", async (...testCase) => {
+    const [, overrides, reason] = testCase;
+    const { context } = await createReviewContext();
+    const malformed = createRawFinding({ command: "a", ...overrides });
+    _answer(buildReviewResponse([malformed, createRawFinding()]));
+    const round = await runReview({ context, round: 1 });
+
+    expect(round).toMatchObject({
+      status: "open",
+      findings: [
+        {
+          ...malformed,
+          status: "unverified",
+          reason: expect.stringMatching(reason),
+        },
+        { status: "proposed" },
+      ],
+    });
+    expect(context.getBuild().record.rounds).toEqual([round]);
   });
 
   it("cannot check a citation of a protected file", async () => {

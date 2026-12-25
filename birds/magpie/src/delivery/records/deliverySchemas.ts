@@ -214,26 +214,71 @@ export const FINDING_STATUS_SCHEMA = z.enum([
   "open",
 ]);
 
+const _UNICODE_SCHEMA = z.string().refine(isWellFormedUtf16, {
+  message: "Text must be well-formed Unicode.",
+});
+
+/**
+ * Strict Zod schema for a finding as the reviewer wrote it.
+ *
+ * It accepts any citation and command. `findFindingFormProblem` checks those,
+ * so one bad finding never costs the others.
+ */
+export const RAW_FINDING_SCHEMA = z.strictObject({
+  title: _LINE_SCHEMA,
+  criterionId: CRITERION_ID_SCHEMA.optional(),
+  path: _UNICODE_SCHEMA,
+  line: z.number(),
+  excerpt: _UNICODE_SCHEMA,
+  expected: _PROSE_SCHEMA,
+  observed: _PROSE_SCHEMA,
+  command: _UNICODE_SCHEMA,
+});
+
+type FindingForm = Pick<
+  z.infer<typeof RAW_FINDING_SCHEMA>,
+  "path" | "line" | "excerpt" | "command"
+>;
+
+/** Says which part of a citation or command has a wrong form, if one does. */
+export function findFindingFormProblem(
+  finding: Readonly<FindingForm>,
+): string | undefined {
+  const { path, line, excerpt, command } = finding;
+  if (!RELATIVE_PATH_SCHEMA.safeParse(path).success) {
+    return "Its path is not a relative path inside the project.";
+  }
+  if (!FINDING_SCHEMA.shape.line.safeParse(line).success) {
+    return "Its line is not a whole number from 1.";
+  }
+  if (!isValidExcerpt(excerpt)) {
+    return "Its excerpt is not one nonblank line within 2 KiB.";
+  }
+  return isValidExcerpt(command)
+    ? undefined
+    : "Its command is not one nonblank line within 2 KiB.";
+}
+
 /**
  * Strict Zod schema for one review finding.
  *
- * It also holds findings that were refused for a bad citation or command, so
- * it checks the form of both but not whether they are usable.
+ * An `unverified` finding keeps whatever the reviewer cited, because a bad
+ * citation or command can be the reason why it is unverified.
  */
-export const FINDING_RECORD_SCHEMA = z.strictObject({
+export const FINDING_RECORD_SCHEMA = RAW_FINDING_SCHEMA.extend({
   id: _FINDING_ID_SCHEMA,
   checkId: _CHECK_ID_SCHEMA,
-  title: _LINE_SCHEMA,
-  criterionId: CRITERION_ID_SCHEMA.optional(),
-  path: RELATIVE_PATH_SCHEMA,
-  line: FINDING_SCHEMA.shape.line,
-  excerpt: FINDING_SCHEMA.shape.excerpt,
-  expected: _PROSE_SCHEMA,
-  observed: _PROSE_SCHEMA,
-  command: _LINE_SCHEMA,
   status: FINDING_STATUS_SCHEMA,
   reason: _CONTROLLER_TEXT_SCHEMA.optional(),
-});
+}).refine(
+  (finding) => {
+    return (
+      finding.status === "unverified" ||
+      findFindingFormProblem(finding) === undefined
+    );
+  },
+  { message: "Only an unverified finding can hold a bad citation or command." },
+);
 
 type RoundSummary = {
   round: number;
