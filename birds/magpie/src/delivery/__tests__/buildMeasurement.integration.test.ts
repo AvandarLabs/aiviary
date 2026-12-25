@@ -150,13 +150,20 @@ async function _withBuildChild(
   });
 }
 
-/** Returns the run ID of the single settled status. */
-function _getGuardRunId(result: Readonly<PromptResult>): string {
+/** Returns what the single settled status says about the step's ledger. */
+function _getLedgerRef(
+  result: Readonly<PromptResult>,
+): Pick<Parameters<typeof readStepEvidence>[0], "guardRunId" | "ledgerSha256"> {
   const status = result.statuses[0];
-  if (status?.phase !== "settled" || status.guardRunId === undefined) {
-    throw new Error("The step has no settled status with a run ID.");
+  if (
+    status?.phase !== "settled" ||
+    status.guardRunId === undefined ||
+    status.ledgerSha256 === undefined
+  ) {
+    throw new Error("The step has no settled status with a ledger.");
   }
-  return status.guardRunId;
+  const { guardRunId, ledgerSha256 } = status;
+  return { guardRunId, ledgerSha256 };
 }
 
 describe("a measurement in the real build child", () => {
@@ -182,7 +189,7 @@ describe("a measurement in the real build child", () => {
       const evidence = await readStepEvidence({
         scope,
         checks,
-        guardRunId: _getGuardRunId(result),
+        ..._getLedgerRef(result),
       });
       expect(evidence.rows).toEqual([
         { id: "dates", exitCode: 1 },
@@ -214,7 +221,7 @@ describe("a measurement in the real build child", () => {
         return readStepEvidence({
           scope,
           checks,
-          guardRunId: _getGuardRunId(result),
+          ..._getLedgerRef(result),
         });
       };
 
@@ -304,7 +311,7 @@ describe("a measurement in the real build child", () => {
       const evidence = await readStepEvidence({
         scope,
         checks,
-        guardRunId: _getGuardRunId(result),
+        ..._getLedgerRef(result),
       });
       expect(evidence.rows).toEqual([{ id: "slow", failureKind: "aborted" }]);
       expect(evidence.isComplete).toBe(false);

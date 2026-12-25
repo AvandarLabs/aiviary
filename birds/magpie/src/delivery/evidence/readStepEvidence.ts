@@ -35,6 +35,7 @@ import {
 } from "../../planning/baseline/baselineValidationHelpers.ts";
 import { scanPlanTree } from "../../planning/workspace/workspaceHelpers.ts";
 import type { CheckRow } from "../records/delivery.types.ts";
+import { readSeenPaths } from "./seenPathsHelpers.ts";
 
 /** What the checks of one step showed, read from its ledger. */
 export type StepEvidence = {
@@ -51,8 +52,13 @@ export type StepEvidence = {
   isComplete: boolean;
   /** Whether no known scan of the last pass differs from another. */
   isTreeStable: boolean;
-  /** Whether the working files are still the ones that were last scanned. */
-  isCurrent: boolean;
+  /**
+   * Whether the working files are still the ones that were last scanned.
+   *
+   * It is `undefined` if the last pass has no scan to compare with, for example
+   * because its first check was refused. That does not mean that files changed.
+   */
+  isCurrent: boolean | undefined;
 };
 
 type ReadStepEvidenceOptions = {
@@ -60,6 +66,8 @@ type ReadStepEvidenceOptions = {
   /** The step's checks, as the parent knows them. */
   checks: readonly Check[];
   guardRunId: string;
+  /** Hash of the finished ledger, from the step's `settled` status. */
+  ledgerSha256: string;
   gitEnv?: Record<string, string>;
 };
 
@@ -129,21 +137,30 @@ function _buildSnapshotDigest(
   });
 }
 
-/** Compares the working files with `expectedDigest`, then rechecks files. */
+/**
+ * Compares the working files with `expectedDigest`, then rechecks files.
+ *
+ * The child's digests also cover files that came and went, or that Git ignores
+ * by now. The child saved their paths, and the scan here looks each one up.
+ */
 async function _isTreeCurrent(
   options: Readonly<{
     prepared: PreparedBaselineInputs;
     files: VerifiedBaselineFiles;
-    expectedDigest: string | undefined;
+    expectedDigest: string;
   }>,
 ): Promise<boolean> {
   const { prepared, files, expectedDigest } = options;
   const { scope, sourceId, selection, gitEnv, io } = prepared;
+  const seenPaths = await readSeenPaths({
+    runDirectory: files.directories.runDirectory,
+    io,
+  });
   const currentTree = await scanPlanTree({
     scope,
     runId: sourceId,
     declarationDigest: selection.declarationDigest,
-    retainedPaths: files.manifestData.manifestPaths,
+    retainedPaths: [...seenPaths, ...files.manifestData.manifestPaths],
     gitEnv,
   });
   await assertPrivateArtifactsStillIntact({ scope, sourceId, io, ...files });
@@ -156,7 +173,7 @@ function _createEvidenceFromRecords(
     records: ValidatedLedgerRecords;
     pass: readonly ResultRecord[];
     digests: readonly string[];
-    isCurrent: boolean;
+    isCurrent: boolean | undefined;
   }>,
 ): StepEvidence {
   const { records, pass, digests, isCurrent } = options;
@@ -184,8 +201,8 @@ function _createEvidenceFromRecords(
  *
  * Called by the parent after each step with checks. It returns a pass that did
  * not finish, so that the caller can tell a refusal or a timeout from a red
- * check. It throws when the ledger is missing, was altered, or belongs to
- * another run, folder, or list of checks.
+ * check. It throws when the ledger is missing, was altered since the child
+ * finished it, or belongs to another run, folder, or list of checks.
  */
 export async function readStepEvidence(
   options: Readonly<ReadStepEvidenceOptions>,
@@ -205,7 +222,10 @@ export async function readStepEvidence(
     gitEnv,
   });
   const files = await readVerifiedBaselineFiles(prepared);
-  const { directories, manifestData } = files;
+  const { directories, manifestData, ledgerData } = files;
+  if (ledgerData.sha256 !== options.ledgerSha256) {
+    throw new Error("The ledger was changed after the step ended.");
+  }
   const records = _validateStepRecords({ prepared, files });
   const { baseline, completions, results, end } = records;
   await verifyBaselineSpills({ prepared, directories, results });
@@ -219,6 +239,9 @@ export async function readStepEvidence(
     (lastCompletion === undefined
       ? _buildSnapshotDigest({ prepared, manifestData })
       : undefined);
-  const isCurrent = await _isTreeCurrent({ prepared, files, expectedDigest });
+  const isCurrent =
+    expectedDigest === undefined
+      ? undefined
+      : await _isTreeCurrent({ prepared, files, expectedDigest });
   return _createEvidenceFromRecords({ records, pass, digests, isCurrent });
 }

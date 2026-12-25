@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { appendFile, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -37,6 +38,7 @@ import {
 import { createPlanningScope } from "../../../planning/workspace/workspaceHelpers.ts";
 import { makeNumberedChecks } from "../../buildChild/__tests__/buildChildTestHelpers.ts";
 import { readStepEvidence, type StepEvidence } from "../readStepEvidence.ts";
+import { SEEN_PATHS_FILE_NAME, saveSeenPaths } from "../seenPathsHelpers.ts";
 
 afterEach(cleanupCheckpointTestFixtures);
 
@@ -45,6 +47,13 @@ const _TYPES = { id: "types", command: "pnpm type-check" };
 const _CHECKS = [_DATES, _TYPES];
 
 type StepHarness = Awaited<ReturnType<typeof _createStepHarness>>;
+
+/** Hashes a file as it is now. */
+async function _hashFile(path: string): Promise<string> {
+  return createHash("sha256")
+    .update(await readFile(path))
+    .digest("hex");
+}
 
 /** Captures a disposable project the way the child does before its checks. */
 async function _createStepHarness(
@@ -76,6 +85,7 @@ async function _createStepHarness(
     checkpoint,
     startedAt: RUN_STARTED_AT,
   });
+  const ledgerPath = join(checkpoint.directory, "ledger.jsonl");
   return {
     cwd,
     run,
@@ -87,13 +97,27 @@ async function _createStepHarness(
     writeLedger: async (records: readonly LedgerRecord[]) => {
       const content = encodeRecords(records);
       await writeCraftedLedger({ selection, workspace, checkpoint, content });
-      return join(checkpoint.directory, "ledger.jsonl");
+      return ledgerPath;
     },
-    read: (readChecks: readonly Check[] = checks) => {
+    saveSeenPaths: () => {
+      return saveSeenPaths(checkpoint);
+    },
+    /** Reads with the hash of the ledger as it is now, unless one is given. */
+    read: async (
+      overrides: Readonly<{
+        checks?: readonly Check[];
+        ledgerSha256?: string;
+      }> = {},
+    ) => {
       return readStepEvidence({
         scope,
-        checks: readChecks,
+        checks: overrides.checks ?? checks,
         guardRunId: checkpoint.tree.runId,
+        ledgerSha256:
+          overrides.ledgerSha256 ??
+          (await _hashFile(ledgerPath).catch(() => {
+            return "0".repeat(64);
+          })),
       });
     },
   };
@@ -344,7 +368,7 @@ describe("readStepEvidence of an incomplete pass", () => {
     });
   });
 
-  it("cannot call an unknown completion pass current", async () => {
+  it("does not call files changed when a completion check was refused", async () => {
     const harness = await _createStepHarness({ checks: [_DATES] });
     const digest = await harness.scanDigest();
     await harness.writeLedger([
@@ -354,11 +378,14 @@ describe("readStepEvidence of an incomplete pass", () => {
       _makeEnd({ finalAttempt: 1 }),
     ]);
 
-    expect(await harness.read()).toMatchObject({
+    const evidence = await harness.read();
+
+    expect(evidence).toMatchObject({
       rows: [{ id: "dates", failureKind: "denied" }],
       isComplete: false,
-      isCurrent: false,
+      isTreeStable: true,
     });
+    expect(evidence.isCurrent).toBeUndefined();
   });
 });
 
@@ -430,7 +457,103 @@ describe("readStepEvidence and the working files", () => {
   });
 });
 
+describe("readStepEvidence and paths that only the child saw", () => {
+  /** Ends a step whose files are the ones on disk now. */
+  const writeStep = async (harness: Readonly<StepHarness>): Promise<void> => {
+    const digest = await harness.scanDigest();
+    await harness.writeLedger([
+      harness.run,
+      _makeRow({ id: "dates", digest, exitCode: 1 }),
+      makeUnverifiedBaselineEnd(),
+    ]);
+    await harness.saveSeenPaths();
+  };
+
+  it("accepts a file that came and went during the step", async () => {
+    const harness = await _createStepHarness({ checks: [_DATES] });
+    const scratchPath = join(harness.cwd, "scratch.txt");
+    await writeFile(scratchPath, "temporary\n");
+    await harness.scanDigest();
+    await rm(scratchPath);
+    await writeStep(harness);
+
+    expect((await harness.read()).isCurrent).toBe(true);
+
+    await writeFile(scratchPath, "back again\n");
+    expect((await harness.read()).isCurrent).toBe(false);
+  });
+
+  it("still sees that a new file was changed or deleted", async () => {
+    const harness = await _createStepHarness({ checks: [_DATES] });
+    const newPath = join(harness.cwd, "new.txt");
+    await writeFile(newPath, "new\n");
+    await writeStep(harness);
+    expect((await harness.read()).isCurrent).toBe(true);
+
+    await writeFile(newPath, "edited\n");
+    expect((await harness.read()).isCurrent).toBe(false);
+    await rm(newPath);
+    expect((await harness.read()).isCurrent).toBe(false);
+  });
+
+  it("looks up a new file that Git ignores by now", async () => {
+    const harness = await _createStepHarness({
+      checks: [_DATES],
+      useGit: true,
+    });
+    const logPath = join(harness.cwd, "out.log");
+    await writeFile(logPath, "log\n");
+    await harness.scanDigest();
+    await writeFile(join(harness.cwd, ".gitignore"), "*.log\n");
+    await writeStep(harness);
+    expect((await harness.read()).isCurrent).toBe(true);
+
+    await appendFile(logPath, "more\n");
+    expect((await harness.read()).isCurrent).toBe(false);
+  });
+
+  it("never accepts more files when the saved list is missing", async () => {
+    const harness = await _createStepHarness({ checks: [_DATES] });
+    const scratchPath = join(harness.cwd, "scratch.txt");
+    await writeFile(scratchPath, "temporary\n");
+    await harness.scanDigest();
+    await rm(scratchPath);
+    await writeStep(harness);
+    const listPath = join(harness.checkpoint.directory, SEEN_PATHS_FILE_NAME);
+    await rm(listPath);
+
+    expect((await harness.read()).isCurrent).toBe(false);
+  });
+
+  it("refuses a damaged list", async () => {
+    const harness = await _createStepHarness({ checks: [_DATES] });
+    await writeStep(harness);
+    const listPath = join(harness.checkpoint.directory, SEEN_PATHS_FILE_NAME);
+
+    await writeFile(listPath, '{"version":1,"paths":["../outside"]}\n');
+    await expect(harness.read()).rejects.toThrow();
+    await writeFile(listPath, '{"version":1,"paths":');
+    await expect(harness.read()).rejects.toThrow(/list of paths/);
+  });
+});
+
 describe("readStepEvidence of an untrusted ledger", () => {
+  it("refuses a row that was edited after the step ended", async () => {
+    const harness = await _createStepHarness();
+    const { ledgerPath } = await _writeMeasurement(harness);
+    const ledgerSha256 = await _hashFile(ledgerPath);
+    expect((await harness.read({ ledgerSha256 })).rows[0]?.exitCode).toBe(1);
+    const content = await readFile(ledgerPath, "utf8");
+    await writeFile(
+      ledgerPath,
+      content.replace('"exitCode":1', '"exitCode":0'),
+    );
+
+    await expect(harness.read({ ledgerSha256 })).rejects.toThrow(
+      /changed after the step ended/,
+    );
+  });
+
   it.each<{
     name: string;
     tamper: (records: readonly LedgerRecord[]) => LedgerRecord[];
@@ -501,11 +624,13 @@ describe("readStepEvidence of an untrusted ledger", () => {
     const harness = await _createStepHarness();
     await _writeMeasurement(harness);
 
-    await expect(harness.read([_DATES])).rejects.toThrow(
+    await expect(harness.read({ checks: [_DATES] })).rejects.toThrow(
       /does not match the expected run/,
     );
     await expect(
-      harness.read([_DATES, { id: "types", command: "pnpm lint" }]),
+      harness.read({
+        checks: [_DATES, { id: "types", command: "pnpm lint" }],
+      }),
     ).rejects.toThrow(/does not match the expected run/);
   });
 
@@ -519,7 +644,7 @@ describe("readStepEvidence of an untrusted ledger", () => {
     const harness = await _createStepHarness();
     await _writeMeasurement(harness);
 
-    await expect(harness.read([])).rejects.toThrow(/no evidence/);
+    await expect(harness.read({ checks: [] })).rejects.toThrow(/no evidence/);
   });
 
   it("refuses saved output that was changed", async () => {

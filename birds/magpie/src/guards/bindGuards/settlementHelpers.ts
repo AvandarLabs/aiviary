@@ -9,6 +9,7 @@ import type { Run } from "./bindGuards.types.ts";
 import {
   createBuildStepResult,
   emitBuildStepSettled,
+  saveBuildSeenPaths,
   type BuildStepResult,
 } from "./buildHooksHelpers.ts";
 import { isRunReportable } from "./evidenceEligibilityHelpers.ts";
@@ -315,6 +316,7 @@ export async function onAgentSettledHook(
       controller.activeRun = undefined;
     }
     await run.closeLedgerOnce();
+    await saveBuildSeenPaths({ controller, run });
     emitBuildStepSettled({ controller, run, ctx, result: stepResult });
     run.dispose();
   }

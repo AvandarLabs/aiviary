@@ -37,6 +37,8 @@ export type BuildStatus =
       stepNumber: number;
       outcome: StepOutcome;
       guardRunId?: string;
+      /** Hash of the finished ledger, so that a later edit is noticed. */
+      ledgerSha256?: string;
       reason?: string;
     };
 

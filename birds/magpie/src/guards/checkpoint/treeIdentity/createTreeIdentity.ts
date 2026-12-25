@@ -142,5 +142,8 @@ export function createTreeIdentity(
     scan: (declarationDigest) => {
       return _scanWorkspaceTree({ context: scanContext, declarationDigest });
     },
+    getSeenPaths: () => {
+      return Array.from(retainedTracker.snapshotPaths());
+    },
   });
 }

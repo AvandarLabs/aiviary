@@ -44,6 +44,17 @@ export const LEDGER_TRACKERS = new WeakMap<
   LedgerWrittenTracker
 >();
 
+/**
+ * Returns the SHA-256 of the bytes that this process wrote to a run's ledger,
+ * once its End is written.
+ */
+export function getFinishedLedgerSha256(
+  tree: TreeIdentity,
+): string | undefined {
+  const tracker = LEDGER_TRACKERS.get(tree);
+  return tracker?.isFinished() === true ? tracker.getSha256() : undefined;
+}
+
 type ExpectedRunRecordOptions = {
   selection: DeclaredSelection;
   workspace: Workspace;

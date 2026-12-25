@@ -7,9 +7,11 @@ import {
   MAGPIE_BUILD_STATUS_KEY,
   formatBuildStatusText,
 } from "../../delivery/buildChild/buildStatusHelpers.ts";
+import { saveSeenPaths } from "../../delivery/evidence/seenPathsHelpers.ts";
 import type { StepOutcome } from "../../delivery/records/delivery.types.ts";
 import { sanitizeReasonText } from "../evidence/completion/completionHelpers.ts";
 import type { EvidenceRun } from "../evidence/ledger/ledgerHelpers.ts";
+import { getFinishedLedgerSha256 } from "../evidence/ledger/ledgerReadHelpers.ts";
 import type { CheckResult } from "../evidence/recordsHelpers/recordsHelpers.ts";
 import type { Pass } from "../evidence/runChecks/runChecks.ts";
 import type { Run, RunSnapshot, Verdict } from "./bindGuards.types.ts";
@@ -239,6 +241,28 @@ export function createBuildStepResult(
 }
 
 /**
+ * Saves the paths that a build step's scans saw, for the parent's own scan.
+ *
+ * Without the list the parent can only refuse more, so a failure is ignored.
+ */
+export async function saveBuildSeenPaths(
+  options: Readonly<{ controller: GuardController; run: Run }>,
+): Promise<void> {
+  const { controller, run } = options;
+  const checkpoint = run.getCheckpoint();
+  if (
+    controller.toolContext.build === undefined ||
+    checkpoint === undefined ||
+    run.evidence.ledger === undefined
+  ) {
+    return;
+  }
+  await saveSeenPaths(checkpoint).catch(() => {
+    return undefined;
+  });
+}
+
+/**
  * Sends the single `settled` status of a step that began.
  *
  * Called after the ledger is closed, so the parent can read it at once. A
@@ -264,6 +288,7 @@ export function emitBuildStepSettled(
   ) {
     return;
   }
+  const tree = run.getCheckpoint()?.tree;
   try {
     const statusText = formatBuildStatusText({
       phase: "settled",
@@ -272,7 +297,8 @@ export function emitBuildStepSettled(
       cwd: begunStep.cwd,
       stepNumber: begunStep.step.stepNumber,
       outcome: result.outcome,
-      guardRunId: run.getCheckpoint()?.tree.runId,
+      guardRunId: tree?.runId,
+      ledgerSha256: tree && getFinishedLedgerSha256(tree),
       reason:
         result.reason === undefined
           ? undefined

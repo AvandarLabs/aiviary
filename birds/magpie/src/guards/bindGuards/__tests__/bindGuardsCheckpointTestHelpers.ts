@@ -60,6 +60,9 @@ function _createStubTree(
       sourceMode: stubOptions.sourceMode ?? "plain",
       omissions: Object.freeze({ ...(stubOptions.omissions ?? {}) }),
       scan,
+      getSeenPaths: () => {
+        return [];
+      },
     }),
     scan,
   };

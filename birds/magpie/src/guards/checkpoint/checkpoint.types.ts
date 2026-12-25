@@ -140,6 +140,8 @@ export type TreeIdentity = Readonly<{
   sourceMode: "git" | "plain";
   omissions: Readonly<Record<string, number>>;
   scan: (declarationDigest: string) => Promise<string>;
+  /** Lists every path that a digest may cover, even if it is gone by now. */
+  getSeenPaths: () => string[];
 }>;
 
 /** Captured private workspace checkpoint and progress measurement handle. */

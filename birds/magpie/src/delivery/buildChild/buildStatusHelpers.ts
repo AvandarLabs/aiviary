@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import { SHA256_HEX_SCHEMA } from "../../planning/store/storeSchemaHelpers.ts";
 import { RECORD_ID_PATTERN } from "../../privateRecords/privateRecords.constants.ts";
 import { STEP_OUTCOME_SCHEMA } from "../records/deliverySchemas.ts";
 import { BUILD_NONCE_PATTERN } from "./buildChildArgvHelpers.ts";
@@ -31,6 +32,7 @@ const _BUILD_STATUS_SCHEMA: z.ZodType<BuildStatus> = z.discriminatedUnion(
       stepNumber: z.int().positive(),
       outcome: STEP_OUTCOME_SCHEMA,
       guardRunId: z.string().regex(RECORD_ID_PATTERN).optional(),
+      ledgerSha256: SHA256_HEX_SCHEMA.optional(),
       reason: z.string().min(1).max(_MAX_REASON_CHARACTERS).optional(),
     }),
   ],

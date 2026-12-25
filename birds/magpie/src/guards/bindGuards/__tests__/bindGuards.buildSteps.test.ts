@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -216,6 +217,10 @@ describe("bindGuards build steps", () => {
 
     expect(readStep.mock.calls[0]?.[0].scope.birdHome).toBe(fixture.birdHome);
     const checkpoint = openLedgerFn.mock.calls[0]?.[0].checkpoint;
+    const ledger = await readFile(
+      join(checkpoint?.directory ?? "", "ledger.jsonl"),
+      "utf8",
+    );
     expect(getBuildStatuses(harness).at(-1)).toEqual({
       phase: "settled",
       buildId: BUILD_TEST_ID,
@@ -224,11 +229,8 @@ describe("bindGuards build steps", () => {
       stepNumber: 1,
       outcome: "verified",
       guardRunId: checkpoint?.tree.runId,
+      ledgerSha256: createHash("sha256").update(ledger).digest("hex"),
     });
-    const ledger = await readFile(
-      join(checkpoint?.directory ?? "", "ledger.jsonl"),
-      "utf8",
-    );
     expect(ledger).toContain('"type":"end","verdict":"verified"');
   });
 });

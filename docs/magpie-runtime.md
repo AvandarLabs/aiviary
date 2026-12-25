@@ -3790,7 +3790,8 @@ A step is of one of two kinds, and each is started in its own way:
 
 The child sends `ready` once, after it validated the workspace, and one `settled`
 for each step it accepted. `settled` comes after the ledger is closed, so the parent
-can read it at once. `guardRunId` names the folder with the ledger.
+can read it at once. `guardRunId` names the folder with the ledger, and
+`ledgerSha256` is the hash of what the child wrote to it.
 
 | Outcome              | Meaning                                                                      |
 | -------------------- | ---------------------------------------------------------------------------- |
@@ -3813,16 +3814,17 @@ because M5 verifies only work that came after a first pass.
 
 The parent never takes a result from the status. `readStepEvidence()` reads the
 ledger that `guardRunId` names and builds the expected Run row from the parent's own
-folder and checks. A missing or altered ledger, or one of another run, throws.
+folder and checks. A missing ledger, one of another run, or one whose hash is not
+`ledgerSha256` throws.
 
-| Field                | Meaning                                                                  |
-| -------------------- | ------------------------------------------------------------------------ |
-| `startRows`          | The pass before any model work                                           |
-| `rows`, `results`    | The last pass, as exit codes or failure kinds, and with the output tails |
-| `verdict`, `repairs` | From the ledger's End                                                    |
-| `isComplete`         | Every check has an exit code, and no output was lost                     |
-| `isTreeStable`       | No known scan of the last pass differs from another                      |
-| `isCurrent`          | The working files are still the ones that the child scanned last         |
+| Field                | Meaning                                                                                                    |
+| -------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `startRows`          | The pass before any model work                                                                             |
+| `rows`, `results`    | The last pass, as exit codes or failure kinds, and with the output tails                                   |
+| `verdict`, `repairs` | From the ledger's End                                                                                      |
+| `isComplete`         | Every check has an exit code, and no output was lost                                                       |
+| `isTreeStable`       | No known scan of the last pass differs from another                                                        |
+| `isCurrent`          | The working files are still the ones that the child scanned last, or `undefined` without a scan to compare |
 
 - **An incomplete pass is returned:** The parent has to tell a refused check from a
   red one, so only `loadBaseline()` insists on a complete pass.
@@ -3830,13 +3832,20 @@ folder and checks. A missing or altered ledger, or one of another run, throws.
   files with the snapshot of the run.
 - **A step without checks has no ledger:** Only its snapshot exists, so the reader
   refuses an empty list.
-- **Known gap, a file that came and went:** The child's scans also list each path
-  that it saw and that is gone. The parent knows only the paths of the snapshot. If a
-  model step makes a file, the child scans it, and the step deletes it again,
-  `isCurrent` is `false` although nothing is wrong. This never accepts a changed tree.
-- **What cannot be detected:** The ledger has no signature. A program that can write
-  to Magpie's home could change an exit code under an `unverified` End. Under
-  `verified` or `failed`, a changed row is refused when it contradicts the End.
+- **A refused completion check:** If the first check of a later pass never ran, no scan
+  followed the model's work. `isCurrent` is then `undefined`, not `false`, because
+  nothing shows that files changed.
+- **All three together:** Only `isComplete`, `isTreeStable`, and `isCurrent` together
+  mean that a pass is usable. A pass can be complete although its last check changed a
+  file, and a check that changed a file before its timeout leaves `isTreeStable` as
+  `true`.
+- **Files that only the child saw:** The child's digests also cover a file that a step
+  made and deleted again, or that Git ignores by now. The child saves the paths that it
+  scanned in `seen-paths.json` in the run's folder. The parent looks each one up itself,
+  so a wrong or missing list can only make it refuse more.
+- **An edited ledger:** A process that a check left behind could still write to Magpie's
+  home. The hash comes from the child's memory, not from the file, so an edit after the
+  step is noticed. A program that also forges the child's messages is not.
 
 ### Check limits
 

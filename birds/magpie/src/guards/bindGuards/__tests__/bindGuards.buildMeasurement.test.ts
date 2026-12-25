@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
+import { SEEN_PATHS_FILE_NAME } from "../../../delivery/evidence/seenPathsHelpers.ts";
 import { MAGPIE_BUILD_MEASURE_COMMAND } from "../../../delivery/buildChild/buildStatusHelpers.ts";
 import { createDeferred } from "../../../runtime/bindSession/__tests__/bindSessionHarnessHelpers.ts";
 import { readEvidence } from "../../evidence/ledger/ledgerHelpers.ts";
@@ -58,10 +62,32 @@ describe("bindGuards build measurement", () => {
         stepNumber: 1,
         outcome: "measured",
         guardRunId: ledger.ref.checkpoint.tree.runId,
+        ledgerSha256: createHash("sha256")
+          .update(await readFile(ledger.path))
+          .digest("hex"),
       }),
     ]);
     expect(getBuildStatuses(harness).at(-1)).not.toHaveProperty("reason");
     expect(harness.reportError).not.toHaveBeenCalled();
+  });
+
+  it("saves the paths that its scans saw", async () => {
+    const { harness, openLedgerFn } = await createBuildHarness({
+      steps: [_makeMeasurementStep({ checks: [_DATES] })],
+      exits: { baseline: [1] },
+    });
+
+    await runMeasurement(harness);
+
+    const ledger = await openLedgerFn.mock.results[0]?.value;
+    const listPath = join(
+      ledger.ref.checkpoint.directory,
+      SEEN_PATHS_FILE_NAME,
+    );
+    expect(JSON.parse(await readFile(listPath, "utf8"))).toEqual({
+      version: 1,
+      paths: ["src/date.ts"],
+    });
   });
 
   it("only takes a snapshot when the step has no checks", async () => {
@@ -77,6 +103,7 @@ describe("bindGuards build measurement", () => {
       outcome: "measured",
       guardRunId: _HEX_ID,
     });
+    expect(getBuildStatuses(harness).at(-1)).not.toHaveProperty("ledgerSha256");
   });
 
   it("reports a snapshot that could not be taken as stopped", async () => {
