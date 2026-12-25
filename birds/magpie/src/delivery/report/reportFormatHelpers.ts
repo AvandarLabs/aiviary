@@ -1,5 +1,6 @@
 import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
+import { formatOffer } from "../handoff/handoffFormatHelpers.ts";
 import type {
   BuildRecord,
   CheckRow,
@@ -141,6 +142,21 @@ function _formatSection(title: string, lines: readonly string[]): string[] {
   return lines.length === 0 ? [] : [title, ...lines];
 }
 
+/** Formats the pull request of a ready build, or why it has none. */
+function _formatResultOffer(result: Readonly<DeliveryResult>): string[] {
+  const { offer, handoff, handoffSha256: sha256 } = result;
+  if (offer === undefined) {
+    return [];
+  }
+  return formatOffer({
+    offer,
+    savedHandoff:
+      handoff === undefined || sha256 === undefined
+        ? undefined
+        : { handoff, sha256 },
+  });
+}
+
 /**
  * Formats a build's report for a terminal.
  *
@@ -175,6 +191,7 @@ export function formatReportForTerminal(
         return `  ${escapeForDisplay(directory)}`;
       }),
     ),
+    ..._formatResultOffer(result),
     ...(nextCommand === undefined ? [] : [`Continue with: ${nextCommand}`]),
   ];
   return `${lines.join("\n")}\n`;

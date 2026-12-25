@@ -1,3 +1,4 @@
+import { createHandoff } from "../handoff/createHandoff.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
 import { findNextStage } from "../schedule/findNextStage.ts";
@@ -71,6 +72,7 @@ export async function runBuildStages(
     await _runTasksInOneConversation(context);
     await runReviewRounds(context);
     await runFinalChecks(context);
+    await createHandoff(context);
     await context.save((record) => {
       return {
         ...record,

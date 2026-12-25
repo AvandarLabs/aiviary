@@ -54,10 +54,11 @@ function _createPlanPins({ plan }: ApprovedPlan): BuildRecord["planPins"] {
 async function _createFirstRecord(
   options: Readonly<NewBuildInputs>,
 ): Promise<BuildRecord> {
-  const { request, scope, buildId, plan } = options;
+  const { request, runOptions, scope, buildId, plan } = options;
   const { cwd, cwdIdentity } = scope;
   const now = new Date().toISOString();
-  const startGit = await readGitPins({ scope });
+  const personEnv = runOptions.env ?? process.env;
+  const startGit = await readGitPins({ scope, personEnv });
   const startTree = await captureTreeState({ scope });
   return {
     version: DELIVERY_RECORD_VERSION,

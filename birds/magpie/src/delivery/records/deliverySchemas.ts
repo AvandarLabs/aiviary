@@ -361,6 +361,30 @@ export const PENDING_UNDO_SCHEMA = z.strictObject({
   after: TREE_STATE_SCHEMA,
 });
 
+/**
+ * Strict Zod schema for whether a ready build can become a pull request.
+ *
+ * `none` names what a person has to repair first, and `draft` what is uncertain.
+ */
+export const OFFER_SCHEMA = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("none"),
+    reasons: z
+      .array(
+        z.strictObject({
+          reason: _CONTROLLER_TEXT_SCHEMA,
+          fix: _CONTROLLER_TEXT_SCHEMA,
+        }),
+      )
+      .min(1),
+  }),
+  z.strictObject({
+    kind: z.literal("draft"),
+    reasons: z.array(_CONTROLLER_TEXT_SCHEMA).min(1),
+  }),
+  z.strictObject({ kind: z.literal("ready") }),
+]);
+
 /** Strict Zod schema for the lifecycle state of a build. */
 export const BUILD_STATE_SCHEMA = z.enum([
   "running",
@@ -416,7 +440,8 @@ const _ROUNDS_SCHEMA = z.array(ROUND_RECORD_SCHEMA).refine(
  * `startRows`, `postTaskRows` and `finalRows` hold the full check runs. A
  * missing one has not finished, and a plan without checks saves empty lists.
  * `finalRows` must describe the current files, because they lead straight to
- * the hand-off. Accepting changed files must remove them in the same save.
+ * the hand-off. Accepting changed files must remove them in the same save, with
+ * `offer` and `handoffSha256`, the digest of the saved pull request.
  * `isTreeSaved` is `false` from the start of a step until the files after it
  * are saved, so a crash leaves `false`. It also stays `false` if files changed
  * outside of a step, because nobody knows who changed them. `isRerunDue` is
@@ -453,6 +478,7 @@ export const BUILD_RECORD_SCHEMA = z
     isRerunDue: z.boolean().optional(),
     pendingUndo: PENDING_UNDO_SCHEMA.optional(),
     stop: STOP_RECORD_SCHEMA.optional(),
+    offer: OFFER_SCHEMA.optional(),
     handoffSha256: SHA256_HEX_SCHEMA.optional(),
     pullRequestUrl: z.url({ protocol: /^https$/ }).optional(),
   })

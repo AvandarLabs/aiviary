@@ -7,6 +7,7 @@ import type {
   FINDING_STATUS_SCHEMA,
   GIT_PINS_SCHEMA,
   HAND_EDIT_SCHEMA,
+  OFFER_SCHEMA,
   PENDING_UNDO_SCHEMA,
   ROUND_RECORD_SCHEMA,
   STEP_KIND_SCHEMA,
@@ -54,6 +55,9 @@ export type FindingRecord = z.infer<typeof FINDING_RECORD_SCHEMA>;
 
 /** One review round, saved once the reviewer has answered. */
 export type RoundRecord = z.infer<typeof ROUND_RECORD_SCHEMA>;
+
+/** Whether a ready build can become a pull request, and why not. */
+export type Offer = z.infer<typeof OFFER_SCHEMA>;
 
 /** Changes that a person accepted when the build resumed. */
 export type HandEdit = z.infer<typeof HAND_EDIT_SCHEMA>;

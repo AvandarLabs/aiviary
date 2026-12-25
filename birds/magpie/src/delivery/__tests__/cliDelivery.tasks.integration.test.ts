@@ -88,7 +88,7 @@ describe("magpie --magpie-build", () => {
 
     const openArgs = ["--resume", buildId, "--open-pr", "a".repeat(64)];
     const opened = await project.runBuild({ args: openArgs });
-    expect(readDeliveryFailure(opened)).toContain("cannot be published");
+    expect(readDeliveryFailure(opened)).toMatch(/has no pull request/);
     expect(opened.requests).toEqual([]);
 
     const closeArgs = ["--resume", buildId, "--close"];

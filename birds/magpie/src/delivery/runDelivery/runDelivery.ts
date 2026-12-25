@@ -3,6 +3,10 @@ import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import { createPlanningScope } from "../../planning/workspace/workspaceHelpers.ts";
 import type { DeliveryRequest } from "../args/args.types.ts";
 import { buildDeliveryHelp, parseDeliveryArgs } from "../args/argsHelpers.ts";
+import { confirmHandoff } from "../handoff/confirmHandoff.ts";
+import type { SavedHandoff } from "../handoff/handoff.types.ts";
+import { readHandoff } from "../handoff/handoffStoreHelpers.ts";
+import { openPullRequest } from "../handoff/openPullRequest.ts";
 import {
   formatReportForTerminal,
   formatStopForTerminal,
@@ -12,8 +16,13 @@ import {
   createDeliveryResult,
   formatResultAsJson,
 } from "../report/reportHelpers.ts";
+import { createDeliveryTerminal } from "./createDeliveryTerminal.ts";
 import { resumeBuild } from "./resumeBuild.ts";
-import type { FinishedBuild, RunDeliveryOptions } from "./runDelivery.types.ts";
+import type {
+  FinishedBuild,
+  RunDeliveryOptions,
+  SavedStop,
+} from "./runDelivery.types.ts";
 import { closeBuild, readBuildToShow } from "./savedBuildHelpers.ts";
 import { startBuild } from "./startBuild.ts";
 
@@ -42,19 +51,10 @@ function _printError(
   });
 }
 
-/** Refuses to publish, which this version cannot do yet. */
-function _createUnsupportedError(buildId: string): Error {
-  const problem = `Build ${buildId} cannot be published by this version of Magpie.`;
-  return Object.assign(new Error(problem), {
-    fix: `Show it with \`${buildResumeCommand(buildId)} --status\`, or end it with --close.`,
-  });
-}
-
 /** Checks whether a person can answer questions of this command. */
-function _isInteractive(
-  request: Readonly<Extract<WorkRequest, { kind: "new" | "resume" }>>,
-): boolean {
+function _isInteractive(request: Readonly<WorkRequest>): boolean {
   return (
+    "isNonInteractive" in request &&
     !request.isNonInteractive &&
     process.stdin.isTTY === true &&
     process.stderr.isTTY === true
@@ -69,9 +69,6 @@ async function _runRequest(
   }>,
 ): Promise<FinishedBuild> {
   const { request, runOptions } = options;
-  if (request.kind === "open-pr") {
-    throw _createUnsupportedError(request.buildId);
-  }
   const { cwd, home, env } = runOptions;
   const scope = await createPlanningScope({ cwd, home, env, create: false });
   switch (request.kind) {
@@ -79,6 +76,13 @@ async function _runRequest(
       return readBuildToShow({ scope, buildId: request.buildId });
     case "close":
       return closeBuild({ scope, buildId: request.buildId });
+    case "open-pr":
+      return openPullRequest({
+        scope,
+        env: env ?? process.env,
+        buildId: request.buildId,
+        handoffSha256: request.handoffSha256,
+      });
     case "new":
       return startBuild({
         request,
@@ -96,27 +100,119 @@ async function _runRequest(
   }
 }
 
+/** Prints why a build stopped. Nothing goes to stdout. */
+function _printStop(
+  finishedBuild: Readonly<FinishedBuild>,
+  savedStop: Readonly<SavedStop>,
+): void {
+  const { scope, record } = finishedBuild;
+  const { stop, stopGuardRunId: guardRunId } = savedStop;
+  Output.error({
+    command: _COMMAND,
+    message: formatStopForTerminal({
+      birdHome: scope.birdHome,
+      record,
+      stop,
+      guardRunId,
+    }),
+    fix: `${stop.fix} See the report with \`${buildResumeCommand(record.buildId)} --status\`.`,
+  });
+}
+
+/** Reads the pull request that a ready build saved, unless it was changed. */
+async function _readSavedHandoff(
+  finishedBuild: Readonly<FinishedBuild>,
+): Promise<SavedHandoff | undefined> {
+  const { scope, record } = finishedBuild;
+  const { buildId, state, handoffSha256 } = record;
+  if (state !== "ready" || handoffSha256 === undefined) {
+    return undefined;
+  }
+  const savedHandoff = await readHandoff({ scope, buildId }).catch(() => {
+    return undefined;
+  });
+  if (savedHandoff?.sha256 === handoffSha256) {
+    return savedHandoff;
+  }
+  Output.warning(
+    `The saved pull request of build ${buildId} is missing or was changed. Prepare it again with \`${buildResumeCommand(buildId)}\`.`,
+  );
+  return undefined;
+}
+
 /**
- * Prints how a build ended and returns the exit code.
+ * Asks what should happen with a ready build and does it.
  *
- * A stop goes only to stderr, so stdout holds JSON exactly when the command
- * succeeded.
+ * Each answer runs what its flag runs, with the same checks. The build has
+ * already released its lock, so nobody is kept waiting for the answer.
  */
-function _printFinishedBuild(finishedBuild: Readonly<FinishedBuild>): number {
-  const { scope, draft, record, savedStop } = finishedBuild;
-  const { birdHome } = scope;
+async function _askAboutBuild(
+  options: Readonly<{
+    finishedBuild: FinishedBuild;
+    savedHandoff: SavedHandoff | undefined;
+    runOptions: Readonly<RunDeliveryOptions>;
+  }>,
+): Promise<FinishedBuild> {
+  const { finishedBuild, savedHandoff, runOptions } = options;
+  const { scope, record } = finishedBuild;
+  const { buildId, offer } = record;
+  if (offer === undefined) {
+    return finishedBuild;
+  }
+  const choice = await confirmHandoff({
+    offer,
+    signal: runOptions.signal ?? new AbortController().signal,
+    terminal: createDeliveryTerminal(),
+  });
+  if (choice === "close") {
+    return closeBuild({ scope, buildId });
+  }
+  return choice === "open" && savedHandoff !== undefined
+    ? openPullRequest({
+        scope,
+        env: runOptions.env ?? process.env,
+        buildId,
+        handoffSha256: savedHandoff.sha256,
+      })
+    : finishedBuild;
+}
+
+/**
+ * Prints how a command left its build and returns the exit code.
+ *
+ * On a terminal it also asks what should happen with a ready build. A stop goes
+ * only to stderr, so stdout holds JSON exactly when the command succeeded.
+ */
+async function _finishCommand(
+  options: Readonly<{
+    request: Readonly<WorkRequest>;
+    runOptions: Readonly<RunDeliveryOptions>;
+    finishedBuild: FinishedBuild;
+  }>,
+): Promise<number> {
+  const { request, runOptions, finishedBuild } = options;
+  const { scope, savedStop } = finishedBuild;
   if (savedStop !== undefined) {
-    const { stop, stopGuardRunId: guardRunId } = savedStop;
-    Output.error({
-      command: _COMMAND,
-      message: formatStopForTerminal({ birdHome, record, stop, guardRunId }),
-      fix: `${stop.fix} See the report with \`${buildResumeCommand(record.buildId)} --status\`.`,
-    });
+    _printStop(finishedBuild, savedStop);
     return 1;
   }
-  const result = createDeliveryResult({ birdHome, record, draft });
+  const { birdHome } = scope;
+  const savedHandoff = await _readSavedHandoff(finishedBuild);
+  const result = createDeliveryResult({
+    ...finishedBuild,
+    birdHome,
+    savedHandoff,
+  });
   process.stderr.write(formatReportForTerminal(result));
-  process.stdout.write(`${formatResultAsJson(result)}\n`);
+  const isAsking = result.state === "ready" && _isInteractive(request);
+  const lastBuild = isAsking
+    ? await _askAboutBuild({ finishedBuild, savedHandoff, runOptions })
+    : finishedBuild;
+  const lastResult =
+    lastBuild === finishedBuild
+      ? result
+      : createDeliveryResult({ ...lastBuild, birdHome });
+  process.stdout.write(`${formatResultAsJson(lastResult)}\n`);
   return 0;
 }
 
@@ -149,9 +245,12 @@ export async function runDelivery(
       process.stdout.write(`magpie ${options.version}\n`);
       return 0;
     }
-    return _printFinishedBuild(
-      await _runRequest({ request, runOptions: options }),
-    );
+    const finishedBuild = await _runRequest({ request, runOptions: options });
+    return await _finishCommand({
+      request,
+      runOptions: options,
+      finishedBuild,
+    });
   } catch (error: unknown) {
     _printError(error, request);
     return 1;

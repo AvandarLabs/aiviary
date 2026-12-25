@@ -17,6 +17,8 @@ export type BoundedGitCommandOptions = {
   timeoutMs?: number;
   maxStdoutBytes?: number;
   baseEnv?: Record<string, string>;
+  /** Replaces the clean environment, for a read with the person's settings. */
+  exactEnv?: Readonly<Record<string, string>>;
 };
 
 /** Decoded stdout entries and bounded stderr text from a Git command. */
@@ -252,6 +254,7 @@ export function runBoundedGitNulCommand(
     timeoutMs = _GIT_LIST_TIMEOUT_MS,
     maxStdoutBytes = _GIT_MAX_STDOUT_BYTES,
     baseEnv,
+    exactEnv,
   } = options;
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(
@@ -259,7 +262,7 @@ export function runBoundedGitNulCommand(
       ["--no-optional-locks", "-c", "core.fsmonitor=false", ...gitArguments],
       {
         cwd,
-        env: makeSanitizedGitEnvironment(baseEnv),
+        env: exactEnv ?? makeSanitizedGitEnvironment(baseEnv),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );

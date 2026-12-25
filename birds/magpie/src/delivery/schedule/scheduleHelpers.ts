@@ -242,7 +242,7 @@ export function planFinalChecks(build: Readonly<BuildRecord>): {
 /** Lists the evidence that a draft's tasks link to one criterion. */
 function _findCriterionLinks(
   options: Readonly<{
-    draft: Readonly<Draft>;
+    draft: Readonly<Pick<Draft, "spec" | "plan">>;
     criterionId: string;
     finalRows: readonly CheckRow[];
   }>,
@@ -278,7 +278,7 @@ function _findCriterionLinks(
  */
 export function deriveCriterionStatuses(
   options: Readonly<{
-    draft: Readonly<Draft>;
+    draft: Readonly<Pick<Draft, "spec" | "plan">>;
     finalRows: readonly CheckRow[];
   }>,
 ): CriterionStatus[] {

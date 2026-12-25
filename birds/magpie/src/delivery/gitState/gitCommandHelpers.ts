@@ -11,6 +11,7 @@ import {
 } from "../../guards/checkpoint/enumerateWorkspaceHelpers/gitSubprocessHelpers.ts";
 import { getErrnoCodeFromError } from "../../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
+import { createPersonGitEnvironment } from "./createPersonGitEnvironment.ts";
 
 const _execFileAsync = promisify(execFile);
 
@@ -65,6 +66,11 @@ export type GitReadOptions = {
   /** Root of the repository, which can lie above the workspace. */
   topLevel: string;
   gitEnv?: Record<string, string>;
+  /**
+   * The person's own environment. With it, Git uses their settings instead of
+   * none, for example to know which files they ignore.
+   */
+  personEnv?: Readonly<Record<string, string | undefined>>;
 };
 
 /** Tells Git's quiet "no such value" answer apart from a real failure. */
@@ -91,14 +97,17 @@ export async function readGitText(
     }
   >,
 ): Promise<string | undefined> {
-  const { topLevel, gitEnv, gitArguments, timeoutMs } = options;
+  const { topLevel, gitEnv, personEnv, gitArguments, timeoutMs } = options;
   try {
     const { stdout } = await _execFileAsync(
       "git",
       ["--no-optional-locks", ...gitArguments],
       {
         cwd: topLevel,
-        env: makeSanitizedGitEnvironment(gitEnv),
+        env:
+          personEnv === undefined
+            ? makeSanitizedGitEnvironment(gitEnv)
+            : createPersonGitEnvironment(personEnv),
         timeout: timeoutMs ?? _TEXT_TIMEOUT_MS,
         maxBuffer: _TEXT_MAX_BUFFER_BYTES,
         encoding: "buffer",
@@ -199,10 +208,15 @@ async function _assertCompleteListing(
 export async function listGitEntries(
   options: Readonly<GitReadOptions & { gitArguments: readonly string[] }>,
 ): Promise<string[]> {
+  const { topLevel, gitArguments, gitEnv, personEnv } = options;
   const { entries, stderr } = await runBoundedGitNulCommand({
-    cwd: options.topLevel,
-    gitArguments: options.gitArguments,
-    baseEnv: options.gitEnv,
+    cwd: topLevel,
+    gitArguments,
+    baseEnv: gitEnv,
+    exactEnv:
+      personEnv === undefined
+        ? undefined
+        : createPersonGitEnvironment(personEnv),
   });
   await _assertCompleteListing({ ...options, stderr });
   return entries;

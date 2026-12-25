@@ -23,8 +23,8 @@ const _INDEX_ENTRY_PATTERN =
 
 type RepositoryOptions = Omit<GitReadOptions, "scope">;
 
-/** A tracked file whose changes `git status` does not report. */
-type HiddenFile = {
+/** A file as Git stored it, to compare with the one on the disk. */
+export type StoredFile = {
   /** Path relative to the repository root. */
   path: string;
   mode: string;
@@ -34,7 +34,7 @@ type HiddenFile = {
 };
 
 /** `unknown` means that only the content is left to compare. */
-type HiddenFileState = "same" | "changed" | "unknown";
+type StoredFileState = "same" | "changed" | "unknown";
 
 /** The bytes to hash: those of the file, or what `git add` makes of them. */
 type HashedContent = "raw" | "converted";
@@ -45,7 +45,7 @@ type HashedContent = "raw" | "converted";
  * The tag is `S` for `--skip-worktree`, and in lower case for
  * `--assume-unchanged`.
  */
-function _parseHiddenFile(entry: string): HiddenFile[] {
+function _parseHiddenFile(entry: string): StoredFile[] {
   const { tag, mode, objectId, path } =
     _INDEX_ENTRY_PATTERN.exec(entry)?.groups ?? {};
   if (
@@ -95,14 +95,14 @@ async function _hasSameTarget(
   return targetId === objectId;
 }
 
-/** Compares everything about a hidden file except the content. */
-async function _compareHiddenFile(
+/** Compares everything about a stored file except the content. */
+async function _compareStoredFile(
   options: Readonly<{
     topLevel: string;
-    file: HiddenFile;
+    file: StoredFile;
     areModesTracked: boolean;
   }>,
-): Promise<HiddenFileState> {
+): Promise<StoredFileState> {
   const { topLevel, file, areModesTracked } = options;
   const absolutePath = join(topLevel, file.path);
   const stats = await _lookUp({ topLevel, path: file.path });
@@ -145,12 +145,13 @@ async function _hashFiles(
     RepositoryOptions & { paths: readonly string[]; content: HashedContent }
   >,
 ): Promise<string[]> {
-  const { topLevel, gitEnv, paths, content } = options;
+  const { topLevel, gitEnv, personEnv, paths, content } = options;
   const filterArguments = content === "raw" ? ["--no-filters"] : [];
   try {
     const text = await readGitText({
       topLevel,
       gitEnv,
+      personEnv,
       gitArguments: ["hash-object", ...filterArguments, "--", ...paths],
       timeoutMs: _HASH_TIMEOUT_MS,
     });
@@ -160,7 +161,7 @@ async function _hashFiles(
       error instanceof Error && "stderr" in error ? String(error.stderr) : "";
     const reason = stderr.trim().split("\n").at(-1) || "it did not finish";
     throw new Error(
-      `Git could not compare the hidden files in the repository ${topLevel}: ${reason}`,
+      `Git could not compare the files in the repository ${topLevel}: ${reason}`,
       { cause: error },
     );
   }
@@ -170,19 +171,25 @@ async function _hashFiles(
 async function _findMismatches(
   options: Readonly<
     RepositoryOptions & {
-      files: readonly HiddenFile[];
+      files: readonly StoredFile[];
       content: HashedContent;
     }
   >,
-): Promise<HiddenFile[]> {
-  const { topLevel, gitEnv, files, content } = options;
-  const mismatches: HiddenFile[] = [];
+): Promise<StoredFile[]> {
+  const { topLevel, gitEnv, personEnv, files, content } = options;
+  const mismatches: StoredFile[] = [];
   for (let start = 0; start < files.length; start += _HASH_BATCH_SIZE) {
     const batch = files.slice(start, start + _HASH_BATCH_SIZE);
     const paths = batch.map((file) => {
       return file.path;
     });
-    const objectIds = await _hashFiles({ topLevel, gitEnv, paths, content });
+    const objectIds = await _hashFiles({
+      topLevel,
+      gitEnv,
+      personEnv,
+      paths,
+      content,
+    });
     mismatches.push(
       ...batch.filter((file, index) => {
         return objectIds[index] !== file.objectId;
@@ -193,17 +200,56 @@ async function _findMismatches(
 }
 
 /**
- * Finds the files whose content differs from the index.
+ * Finds the files whose content differs from the stored one.
  *
  * A file with the same bytes is unedited, even if Git would convert them now.
  * Git keeps CRLF, for example, in a file that was committed with it. The others
  * are compared again after the conversion of line endings and clean filters.
  */
 async function _findEditedFiles(
-  options: Readonly<RepositoryOptions & { files: readonly HiddenFile[] }>,
-): Promise<HiddenFile[]> {
+  options: Readonly<RepositoryOptions & { files: readonly StoredFile[] }>,
+): Promise<StoredFile[]> {
   const files = await _findMismatches({ ...options, content: "raw" });
   return _findMismatches({ ...options, files, content: "converted" });
+}
+
+/**
+ * Lists the files that a commit would store differently.
+ *
+ * It compares type, mode, and content, not the sizes and times that let
+ * `git status` report a file whose content is the same.
+ */
+export async function listEditedFiles(
+  options: Readonly<RepositoryOptions & { files: readonly StoredFile[] }>,
+): Promise<StoredFile[]> {
+  const { topLevel, gitEnv, personEnv, files } = options;
+  if (files.length === 0) {
+    return [];
+  }
+  const fileModeSetting = await readGitText({
+    topLevel,
+    gitEnv,
+    personEnv,
+    gitArguments: ["config", "--type=bool", "core.fileMode"],
+  });
+  const areModesTracked = fileModeSetting !== "false";
+  const states = await Promise.all(
+    files.map((file) => {
+      return _compareStoredFile({ topLevel, file, areModesTracked });
+    }),
+  );
+  const editedFiles = await _findEditedFiles({
+    topLevel,
+    gitEnv,
+    personEnv,
+    files: files.filter((_file, index) => {
+      return states[index] === "unknown";
+    }),
+  });
+  const changedFiles = files.filter((_file, index) => {
+    return states[index] === "changed";
+  });
+  return [...changedFiles, ...editedFiles];
 }
 
 /**
@@ -216,33 +262,11 @@ async function _findEditedFiles(
 export async function listHiddenChanges(
   options: Readonly<RepositoryOptions & { indexEntries: readonly string[] }>,
 ): Promise<string[]> {
-  const { topLevel, gitEnv, indexEntries } = options;
-  const hiddenFiles = indexEntries.flatMap(_parseHiddenFile);
-  if (hiddenFiles.length === 0) {
-    return [];
-  }
-  const fileModeSetting = await readGitText({
-    topLevel,
-    gitEnv,
-    gitArguments: ["config", "--type=bool", "core.fileMode"],
+  const editedFiles = await listEditedFiles({
+    ...options,
+    files: options.indexEntries.flatMap(_parseHiddenFile),
   });
-  const areModesTracked = fileModeSetting !== "false";
-  const states = await Promise.all(
-    hiddenFiles.map((file) => {
-      return _compareHiddenFile({ topLevel, file, areModesTracked });
-    }),
-  );
-  const editedFiles = await _findEditedFiles({
-    topLevel,
-    gitEnv,
-    files: hiddenFiles.filter((_file, index) => {
-      return states[index] === "unknown";
-    }),
-  });
-  const changedFiles = hiddenFiles.filter((_file, index) => {
-    return states[index] === "changed";
-  });
-  return [...changedFiles, ...editedFiles].map((file) => {
+  return editedFiles.map((file) => {
     return file.path;
   });
 }

@@ -1,7 +1,9 @@
+import type { Handoff } from "../handoff/handoff.types.ts";
 import type {
   BuildRecord,
   CheckRow,
   FindingRecord,
+  Offer,
   RoundRecord,
   StopRecord,
   TaskRecord,
@@ -41,6 +43,11 @@ export type DeliveryResult = {
   planId: string;
   state: BuildRecord["state"];
   report: DeliveryReport;
+  /** Whether a ready build can become a pull request, and why not. */
+  offer?: Offer;
+  /** The exact pull request that `handoffSha256` confirms. */
+  handoff?: Handoff;
+  handoffSha256?: string;
   /** The command that goes on with this build, if there is one. */
   nextCommand?: string;
 };

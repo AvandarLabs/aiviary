@@ -3536,6 +3536,12 @@ ID and process ID.
   `..` the same for a folder above it. Git can spell the workspace folder
   differently from the disk, for example after a rename that only changes case.
   `readGitPins()` compares the folder itself, not its name.
+- **Whose settings:** Git normally runs without the person's settings here. The branch,
+  commit, and index do not depend on them, but `dirtyPaths` does. Without their global
+  ignore rules, line endings, and filters, a `.DS_Store` or a file in Git LFS looks
+  uncommitted. With `personEnv`, `readGitPins()` therefore lists what the person's own Git
+  would. The start of a build and its hand-off use it. `createPersonGitEnvironment()` drops
+  only variables such as `GIT_DIR`, which would point Git at another repository.
 - **Hidden files:** `git status` says nothing about a tracked file marked
   `--assume-unchanged` or `--skip-worktree`, but a commit can still include it.
   `dirtyPaths` therefore lists such a file too if its type, mode, or content
@@ -4208,7 +4214,7 @@ ended.
 | `runDelivery/resumeBuild.ts`                        | A saved build, from its checks to the next unfinished stage |
 | `runDelivery/acceptChanges.ts`                      | Lists changed files and has a person accept them            |
 | `runDelivery/createDeliveryTerminal.ts`             | The menu on a real terminal                                 |
-| `runDelivery/runBuildStages.ts`                     | Runs the tasks, the review, and the final run               |
+| `runDelivery/runBuildStages.ts`                     | Runs the tasks, the review, the final run, and the hand-off |
 | `runDelivery/runTaskStage.ts`                       | One stage: a full run, a task, or its measurement           |
 | `runDelivery/buildStopHelpers.ts`                   | Saves the last files and why the build stopped              |
 | `runDelivery/savedBuildHelpers.ts`                  | `--status` and `--close`                                    |
@@ -4273,13 +4279,13 @@ here" first, so Enter, Escape, and Ctrl-C accept nothing. Without a terminal, or
   stopped normally, because it saved the files after its child ended. It is `unknown` after
   a crash, or if files changed between two steps. The build's own work can be among those.
 - **One save accepts them:** It adds the hand edit, saves the new files, and removes the
-  final results and the hand-off digest. A crash cannot leave a `ready` build with results
+  final results, the offer, and the hand-off digest. A crash cannot leave a `ready` build with results
   that no longer hold.
 - **Then every declared check runs again,** before any model request. A check may fail
   there, because the unfinished stage can still repair it. A check that changes files, is
   refused, or times out stops the build, and the next resume runs them all again.
-- **A `ready` build** without changed files only repeats its report and saves a new `--base`
-  or `--remote`. With accepted changes it repeats only the final run. If that fails, the
+- **A `ready` build** without changed files saves a new `--base` or `--remote`, prepares its
+  pull request again, and repeats its report. With accepted changes it repeats only the final run. If that fails, the
   build is `stopped`, and a resume tries the final run again.
 - **A crash during a step** loses that step's record. Its partial work is listed as coming
   from an unknown source, and its stage starts again. The guard folder of that step stays
@@ -4311,6 +4317,88 @@ and Ctrl-C refuse the command, not the build. Without a terminal, or with
 
 ### Output
 
-A command that succeeds prints one JSON object on stdout, after the lock is released.
+A command that succeeds prints one JSON object on stdout, after the lock is released and
+any question about the finished build is answered.
 Progress and the report go to stderr. Saved text can hold control characters, so the
 terminal shows them escaped. JSON writes them as `\uXXXX`, which leaves the data unchanged.
+
+## M7 Pull Request Hand-off
+
+After the final run, a build prepares the one pull request that it could become. Nothing in
+this step changes Git, uses the network, asks a model, or runs `gh`.
+`birds/magpie/src/delivery/handoff/` holds it.
+
+| File                                           | Holds                                                  |
+| ---------------------------------------------- | ------------------------------------------------------ |
+| `prepareHandoff.ts`                            | Checks files and Git, and puts everything together     |
+| `readGitHubContext.ts`, `findCommandPath.ts`   | Remote, base, commits ahead, and whether `gh` is there |
+| `listHandoffFiles.ts`                          | Which files a commit would hold, and which stay out    |
+| `offerHelpers.ts`                              | Whether to offer a pull request, a draft, or nothing   |
+| `handoffTextHelpers.ts`, `quoteTextHelpers.ts` | Title, branch name, and description, with quoted text  |
+| `createHandoff.ts`, `handoffStoreHelpers.ts`   | Saves `handoff.json` and its digest                    |
+| `confirmHandoff.ts`                            | The question on a terminal                             |
+| `openPullRequest.ts`                           | What `--open-pr` checks before anything is published   |
+
+### What is offered
+
+`deriveOffer()` decides, and the record keeps the result as `offer`, so `--status` shows it
+too.
+
+| Situation                                                                               | Offer        |
+| --------------------------------------------------------------------------------------- | ------------ |
+| A declared check fails or has no result, also if it failed before the build             | None         |
+| No repository at the start, a detached `HEAD`, or no commit                             | None         |
+| No GitHub remote, no known base, no `gh`, or nothing to commit                          | None         |
+| An unverified criterion, an open or unverified finding, or an incomplete review         | Draft        |
+| A file with uncommitted edits from before the build, or uncommitted files that stay out | Draft        |
+| A plan without checks                                                                   | Draft        |
+| None of these                                                                           | Pull request |
+
+Each reason for "None" comes with a fix. The reasons of a draft go into the public
+description, so they name IDs and counts, but no file that stays behind.
+
+- **Remote:** `--remote`, else the one that the branch follows, else the only one, else
+  `origin`. Its address must be on `github.com`. A push address that leads anywhere else is
+  shown, without a user name or password.
+- **Base:** `--base`, else the default branch that Git recorded for the remote. The
+  repository must have a copy of it, because the commits that come along are counted from
+  there.
+
+### Which files go in
+
+- **Only files that the build changed,** found by comparing `startTree` with the files now.
+  Changes that a person accepted during the build are among them.
+- **Only real differences:** Each is compared with the last commit by content, because
+  `git status` also reports a file in which only converted line endings differ. The kind of
+  change is relative to that commit, not to the start of the build.
+- **Left out:** Every other uncommitted file, also outside the workspace, and a link that the
+  build made. So is a file from the build that the person's Git ignores, because the checks
+  may have needed it.
+
+### The text
+
+Code writes the title and description from the records. It quotes everything that a model or
+a person wrote as inline code, where GitHub reads no mention, link, HTML, or closing keyword.
+A backslash would not stop a mention. Invisible characters are spelled out. Folders of the
+workspace and the home become relative, and paths in Magpie's own home and IDs of builds,
+plans, and guard runs are replaced. The command of a declared check is never shown, only its
+ID. A description ends at 60,000 characters and says so.
+
+### Confirming
+
+`handoff.json` holds all of it: text, remote, base, branch name, commits ahead, files with
+their hashes, files left out, and the pinned Git state. It holds no time, so preparing the
+same thing again gives the same bytes. The digest is the SHA-256 of the file as it was read
+back, and it is saved in `build.json`. The report and JSON show the same data in full.
+
+- **On a terminal** the question comes after the report, without the workspace lock. "Leave
+  as is" is first. Enter, Escape, and Ctrl-C change nothing, and the build stays `ready`.
+- **In a script** `nextCommand` holds the exact `--open-pr <digest>`. Nothing else counts as
+  confirmation.
+- **Before publishing,** `--open-pr` and the answer on the terminal run the same checks under
+  the lock: the build is `ready`, the digest is the saved one, the file has it, and neither
+  the files nor Git moved. Then everything is prepared again and must have the same digest.
+  That also notices another remote, base, push address, or uncommitted file.
+- **If anything differs,** nothing happens. A resume prepares a new pull request with a new
+  digest. If files changed, they have to be accepted first, and every check runs again.
+- **Publishing is still refused,** after all of these checks.

@@ -20,6 +20,7 @@ import type { SavedPlan } from "../../planning/store/store.types.ts";
 import { createPlanningScope } from "../../planning/workspace/workspaceHelpers.ts";
 import type {
   CliFixture,
+  CliPtyStep,
   RunCliOptions,
   RunCliResult,
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
@@ -148,6 +149,13 @@ export async function createDeliveryProject(
     },
   };
 }
+
+/** Answers the question about a finished build with its first answer. */
+export const LEAVE_BUILD_STEP: CliPtyStep = {
+  waitFor: "What should happen with this build?",
+  delayMs: 200,
+  send: "\r",
+};
 
 /** Turns of a reviewer that finds nothing, which ends the review. */
 export const EMPTY_REVIEW: ScriptedChatStep[] = [

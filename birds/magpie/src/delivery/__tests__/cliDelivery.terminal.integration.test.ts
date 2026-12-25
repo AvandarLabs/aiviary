@@ -20,6 +20,7 @@ import { readBuild } from "../store/storeHelpers.ts";
 import {
   DATE_TEST_SOURCE,
   EMPTY_REVIEW,
+  LEAVE_BUILD_STEP,
   TEST_FIRST_TASKS,
   createDeliveryProject,
   createWriteTurns,
@@ -190,6 +191,7 @@ describe("consent on a terminal", () => {
           ..._ALLOW,
           ..._ALLOW,
           ..._ALLOW,
+          LEAVE_BUILD_STEP,
         ],
       },
     });

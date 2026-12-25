@@ -87,6 +87,7 @@ async function _saveAcceptedChanges(
       isTreeSaved: true,
       isRerunDue: true,
       finalRows: undefined,
+      offer: undefined,
       handoffSha256: undefined,
     };
   });

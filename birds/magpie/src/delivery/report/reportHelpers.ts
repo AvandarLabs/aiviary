@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
 import type { Draft } from "../../planning/records/records.types.ts";
+import type { SavedHandoff } from "../handoff/handoff.types.ts";
 import { MAGPIE_BUILD_FLAG } from "../invocationHelpers.ts";
 import type {
   BuildRecord,
@@ -17,6 +18,8 @@ type CreateDeliveryResultOptions = {
   birdHome: string;
   record: Readonly<BuildRecord>;
   draft: Readonly<Draft>;
+  /** The saved pull request of a ready build, if it has one. */
+  savedHandoff?: Readonly<SavedHandoff>;
 };
 
 /**
@@ -79,13 +82,25 @@ function _createReportedChecks(record: Readonly<BuildRecord>): ReportedCheck[] {
   });
 }
 
+/** Builds the command that goes on with a build, if one can. */
+function _buildNextCommand(
+  options: Readonly<CreateDeliveryResultOptions>,
+): string | undefined {
+  const { record, savedHandoff } = options;
+  const { buildId, state } = record;
+  const resumeCommand = buildResumeCommand(buildId);
+  if (state === "ready" && savedHandoff !== undefined) {
+    return `${resumeCommand} --open-pr ${savedHandoff.sha256}`;
+  }
+  return state === "stopped" || state === "ready" ? resumeCommand : undefined;
+}
+
 /** Creates the result of a build from its saved record and its plan. */
 export function createDeliveryResult(
   options: Readonly<CreateDeliveryResultOptions>,
 ): DeliveryResult {
-  const { record, draft } = options;
+  const { record, draft, savedHandoff } = options;
   const { buildId, planId, state, tasks, rounds, handEdits, stop } = record;
-  const canGoOn = state === "stopped" || state === "ready";
   return {
     version: 1,
     buildId,
@@ -110,7 +125,14 @@ export function createDeliveryResult(
       directories: _listDirectories(options),
       pullRequestUrl: record.pullRequestUrl,
     },
-    nextCommand: canGoOn ? buildResumeCommand(buildId) : undefined,
+    ...(state === "ready"
+      ? {
+          offer: record.offer,
+          handoff: savedHandoff?.handoff,
+          handoffSha256: savedHandoff?.sha256,
+        }
+      : {}),
+    nextCommand: _buildNextCommand(options),
   };
 }
 

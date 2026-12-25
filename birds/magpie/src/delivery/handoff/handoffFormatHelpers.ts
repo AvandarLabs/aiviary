@@ -1,0 +1,80 @@
+import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
+import type { Offer } from "../records/delivery.types.ts";
+import type { SavedHandoff } from "./handoff.types.ts";
+import { toVisibleLine } from "./quoteTextHelpers.ts";
+
+/** Formats a titled list of names, or nothing for an empty one. */
+function _formatList(title: string, names: readonly string[]): string[] {
+  return names.length === 0
+    ? []
+    : [
+        `  ${title}`,
+        ...names.map((name) => {
+          return `    ${escapeForDisplay(name)}`;
+        }),
+      ];
+}
+
+/**
+ * Formats everything that a person confirms with the digest.
+ *
+ * No list is shortened, because whatever is missing here would be confirmed
+ * unseen.
+ */
+function _formatHandoff(savedHandoff: Readonly<SavedHandoff>): string[] {
+  const { handoff, sha256 } = savedHandoff;
+  const { title, body, isDraft, draftReasons, files } = handoff;
+  const { repository, remote, pushAddress, base, branch } = handoff;
+  return [
+    isDraft ? "Draft pull request to confirm:" : "Pull request to confirm:",
+    `  Title: ${escapeForDisplay(title)}`,
+    `  Into: ${escapeForDisplay(`${base} of ${repository} (remote ${remote})`)}`,
+    ...(pushAddress === undefined
+      ? []
+      : [`  Pushed to: ${escapeForDisplay(pushAddress)}`]),
+    `  New branch: ${escapeForDisplay(branch)}`,
+    ..._formatList("A draft, because:", draftReasons),
+    ..._formatList(
+      "Commits that are not in the base yet and come along:",
+      handoff.aheadSubjects,
+    ),
+    ..._formatList(
+      "Files:",
+      files.map(({ change, path }) => {
+        return `${change} ${path}`;
+      }),
+    ),
+    ..._formatList(
+      "Files that already had uncommitted edits before the build:",
+      handoff.mixedPaths,
+    ),
+    ..._formatList("Uncommitted files that stay out:", handoff.leftOutPaths),
+    "  Description:",
+    ...body
+      .trimEnd()
+      .split("\n")
+      .map((line) => {
+        return `    ${toVisibleLine(line)}`.trimEnd();
+      }),
+    `  Digest: ${sha256}`,
+  ];
+}
+
+/** Formats what can be offered for a finished build, or why nothing can. */
+export function formatOffer(
+  options: Readonly<{ offer: Offer; savedHandoff?: SavedHandoff }>,
+): string[] {
+  const { offer, savedHandoff } = options;
+  if (offer.kind === "none") {
+    return [
+      "No pull request can be offered:",
+      ...offer.reasons.flatMap(({ reason, fix }) => {
+        return [
+          `  ${escapeForDisplay(reason)}`,
+          `    Fix: ${escapeForDisplay(fix)}`,
+        ];
+      }),
+    ];
+  }
+  return savedHandoff === undefined ? [] : _formatHandoff(savedHandoff);
+}

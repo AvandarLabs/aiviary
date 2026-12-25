@@ -200,7 +200,7 @@ describe("readGitPins with files that Git is told to hide", () => {
     await git("config", "filter.upper.clean", "exit 1");
     await git("config", "filter.upper.required", "true");
     await expect(readDirtyPaths()).rejects.toThrow(
-      `Git could not compare the hidden files in the repository ${cwd}: fatal: a.up: clean filter 'upper' failed`,
+      `Git could not compare the files in the repository ${cwd}: fatal: a.up: clean filter 'upper' failed`,
     );
   });
 

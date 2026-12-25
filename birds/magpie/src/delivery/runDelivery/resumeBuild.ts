@@ -135,6 +135,9 @@ async function _continueBuild(
       stop: undefined,
       base: base ?? record.base,
       remote: remote ?? record.remote,
+      // Another base or remote is another pull request.
+      offer: undefined,
+      handoffSha256: undefined,
     };
   });
   const savedStop = await runBuildStages(context);
@@ -147,7 +150,7 @@ async function _continueBuild(
  *
  * It takes the workspace lock, so a running build is refused, and one whose
  * process is gone can go on. A refusal changes nothing. A `ready` build without
- * changed files has no stage left, so it only repeats its report.
+ * changed files has no work left, so it only prepares its pull request again.
  */
 export async function resumeBuild(
   options: Readonly<ResumeBuildOptions>,

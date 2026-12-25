@@ -18,6 +18,7 @@ import { readBuild } from "../store/storeHelpers.ts";
 import {
   DATE_TEST_SOURCE,
   EMPTY_REVIEW,
+  LEAVE_BUILD_STEP,
   createDeliveryProject,
   createTestTurns,
   createWriteTurns,
@@ -135,6 +136,7 @@ describe("resuming a build whose files were edited by hand", () => {
         steps: [
           { ...waitForMenu, send: "\u001b[B" },
           { waitFor: "❯ Accept these changes", send: "\r" },
+          LEAVE_BUILD_STEP,
         ],
       },
     });

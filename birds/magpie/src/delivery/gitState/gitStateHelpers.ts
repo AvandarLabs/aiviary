@@ -136,17 +136,18 @@ async function _isWorkspaceFolder(
 }
 
 /**
- * Sorts paths from the repository root and makes them relative to the workspace.
+ * Creates a function that makes repository paths relative to the workspace.
  *
  * A file outside the workspace starts with `../`, so that no uncommitted work
  * goes unreported. The workspace itself is `.`, if it replaced a tracked file.
  *
  * Git can spell the workspace folder differently from the disk: it keeps the old
- * name after a change of case, and composes accents. Each spelling is looked up.
+ * name after a change of case, and composes accents. Each spelling is looked up,
+ * so the function only knows the folders of `repositoryPaths`.
  */
-async function _toWorkspacePaths(
+export async function createWorkspacePathMapper(
   options: Readonly<GitReadOptions & { repositoryPaths: readonly string[] }>,
-): Promise<string[]> {
+): Promise<(repositoryPath: string) => string> {
   const { scope, topLevel, repositoryPaths } = options;
   const workspaceFolder = relative(topLevel, scope.cwd);
   const depth = workspaceFolder === "" ? 0 : workspaceFolder.split(sep).length;
@@ -164,13 +165,21 @@ async function _toWorkspacePaths(
       return areWorkspace[index];
     }),
   );
-  const paths = repositoryPaths.map((path) => {
+  return (path) => {
     const folder = toFolder(path);
     const basePath = workspaceSpellings.has(folder)
       ? join(topLevel, folder)
       : scope.cwd;
     return relative(basePath, join(topLevel, path)) || ".";
-  });
+  };
+}
+
+/** Makes repository paths relative to the workspace, sorted and once each. */
+export async function toWorkspacePaths(
+  options: Readonly<GitReadOptions & { repositoryPaths: readonly string[] }>,
+): Promise<string[]> {
+  const toWorkspacePath = await createWorkspacePathMapper(options);
+  const paths = options.repositoryPaths.map(toWorkspacePath);
   return Array.from(new Set(paths)).sort(compareCodeUnits);
 }
 
@@ -180,11 +189,15 @@ async function _toWorkspacePaths(
  * Returns `undefined` for a folder without Git. It changes nothing, not even
  * the timestamps in the index. `branch` is missing while detached, and `head`
  * before the first commit.
+ *
+ * With `personEnv`, the uncommitted files are those that the person's own Git
+ * would list, with their ignore rules, line endings, and filters. The rest does
+ * not depend on any setting.
  */
 export async function readGitPins(
-  options: Readonly<{ scope: WorkspaceScope; gitEnv?: Record<string, string> }>,
+  options: Readonly<Omit<GitReadOptions, "topLevel">>,
 ): Promise<GitPins | undefined> {
-  const { scope, gitEnv } = options;
+  const { scope, gitEnv, personEnv } = options;
   const { git } = scope;
   if (git.status === "error") {
     throw new Error(git.reason);
@@ -197,7 +210,7 @@ export async function readGitPins(
   if (git.status === "none") {
     return undefined;
   }
-  const readOptions = { scope, topLevel: git.topLevel, gitEnv };
+  const readOptions = { scope, topLevel: git.topLevel, gitEnv, personEnv };
   const [branch, head, indexEntries, reportedPaths] = await Promise.all([
     _readBranch(readOptions),
     _readHeadLine({
@@ -215,7 +228,7 @@ export async function readGitPins(
     ...(branch === undefined ? {} : { branch }),
     ...(head === undefined ? {} : { head }),
     indexSha256: _hashIndexEntries(indexEntries),
-    dirtyPaths: await _toWorkspacePaths({
+    dirtyPaths: await toWorkspacePaths({
       ...readOptions,
       repositoryPaths: [...reportedPaths, ...hiddenPaths],
     }),
