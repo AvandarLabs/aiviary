@@ -5,6 +5,7 @@ import {
   closeTrackedFixtures,
   type ScriptedChatStep,
 } from "../../guards/__tests__/cliGuardsHelpers.ts";
+import { waitForFileExists } from "../../guards/__tests__/cliEvidenceHelpers.ts";
 import { makeControlledCancelCheckCommand } from "../../guards/__tests__/cliEvidenceRpcAbortHelpers.ts";
 import {
   assertCleanPtyTelemetry,
@@ -124,6 +125,39 @@ describe("Ctrl-C during a build", () => {
     expect(report.directories.at(-1)).toMatch(new RegExp(`${runNames[0]}$`));
     expect(await findLiveProcessesByArgMarker(startedFile)).toEqual([]);
   }, 90_000);
+
+  it("shows an edit that a person made while a check ran", async () => {
+    const project = await createDeliveryProject({ tracked: _fixtures });
+    const { root, project: folder } = project.fixture;
+    const startedFile = join(root, "check-started");
+    const editedFile = join(root, "edit-made");
+    const holdFile = join(root, "check-hold");
+    await writeFile(holdFile, "HOLD\n");
+    const command = makeControlledCancelCheckCommand({
+      holdFile,
+      startedFile,
+      delayedFile: join(root, "check-delayed"),
+    });
+    const plan = await seedApprovedPlan({
+      fixture: { scope: project.scope },
+      checks: [{ id: "dates", command }],
+      tasks: TEST_FIRST_TASKS,
+    });
+    const running = project.runBuild({
+      args: [plan.runId],
+      pty: { steps: [{ waitForFile: editedFile, send: "\u0003" }] },
+    });
+    await waitForFileExists({ filePath: startedFile, timeoutMs: 60_000 });
+    await writeFile(join(folder, "src/date.ts"), "edited by hand\n");
+    await writeFile(editedFile, "");
+    const buildId = findResumeId(readDeliveryFailure(await running));
+
+    const resumed = await project.runBuild({ args: ["--resume", buildId] });
+    const stderr = readDeliveryFailure(resumed);
+    expect(stderr).toMatch(/unknown source/);
+    expect(stderr).toMatch(/changed\s+src\/date\.ts/);
+    expect(resumed.requests).toEqual([]);
+  }, 120_000);
 });
 
 describe("consent on a terminal", () => {

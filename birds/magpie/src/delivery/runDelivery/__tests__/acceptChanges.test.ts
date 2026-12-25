@@ -119,6 +119,7 @@ describe("acceptChanges", () => {
     expect(record).toMatchObject({
       state: "running",
       isTreeSaved: true,
+      isRerunDue: true,
       savedTree: await captureTreeState({ scope: context.scope }),
       handEdits: [
         {

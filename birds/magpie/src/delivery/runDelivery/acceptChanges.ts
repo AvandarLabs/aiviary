@@ -85,6 +85,7 @@ async function _saveAcceptedChanges(
       handEdits: [...record.handEdits, { acceptedAt, source, changes }],
       savedTree: files,
       isTreeSaved: true,
+      isRerunDue: true,
       finalRows: undefined,
       handoffSha256: undefined,
     };

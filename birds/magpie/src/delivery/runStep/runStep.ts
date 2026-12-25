@@ -355,6 +355,19 @@ async function _captureAfterStop(
   });
 }
 
+/**
+ * Keeps the older files if a stopped measurement left other ones behind.
+ *
+ * A measurement may not change files, so a person may have written them while
+ * its checks ran. A resume then still finds them and shows them.
+ */
+function _keepFilesOfMeasurement(run: StepRun): void {
+  if (run.request.kind === "measurement" && _getChanges(run).length > 0) {
+    run.keptFiles = run.before;
+    run.after = run.before;
+  }
+}
+
 /** Says why a step did not pass, and names the check that did not finish. */
 function _createReason(
   options: Readonly<{
@@ -375,8 +388,8 @@ function _createReason(
 /**
  * Closes the child, saves the step as stopped, and creates the build's stop.
  *
- * The files are read after the child's exit, so that its own partial work is
- * never taken for a hand edit later.
+ * The files are read after the child's exit, so that the partial work of a
+ * model step is never taken for a hand edit later.
  */
 async function _createStop(
   run: StepRun,
@@ -385,6 +398,7 @@ async function _createStop(
   const { context, label } = run.request;
   await _closeChild(run);
   run.after = run.keptFiles ?? (await _captureAfterStop(run));
+  _keepFilesOfMeasurement(run);
   const saveProblem = await _saveStep(run, "stopped").then(
     () => {
       return "";
@@ -433,6 +447,9 @@ export async function runStep(
     }
   })();
   const { evidence } = run;
+  if (status.outcome === "stopped") {
+    _keepFilesOfMeasurement(run);
+  }
   return {
     step: await _saveStep(run, status.outcome),
     evidence,

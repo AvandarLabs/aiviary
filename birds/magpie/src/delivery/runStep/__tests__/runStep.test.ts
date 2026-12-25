@@ -291,6 +291,42 @@ describe("runStep saves each step", () => {
     expect(savedTree).toEqual(startTree);
   });
 
+  it.each<[string, FakeStep["onStep"]]>([
+    [
+      "is lost",
+      async () => {
+        throw new Error("Build RPC child was cancelled.");
+      },
+    ],
+    [
+      "reports an abort",
+      async () => {
+        return { outcome: "stopped", reason: "The run was aborted." };
+      },
+    ],
+  ])(
+    "keeps the older files when a measurement %s after an edit",
+    async (_name, endStep) => {
+      const { context, result } = await _runFakeStep({
+        onStep: async (cwd, step) => {
+          await writeFile(join(cwd, "src", "date.ts"), "edited by hand\n");
+          return endStep(cwd, step);
+        },
+        hasStartTree: true,
+        request: { kind: "measurement", message: undefined },
+      });
+      await result.catch(() => {
+        return undefined;
+      });
+
+      // A measurement may not change files, so a resume must show the edit.
+      const { record } = context.getBuild();
+      expect(record.steps).toMatchObject([{ outcome: "stopped" }]);
+      expect(record.savedTree).toEqual(record.startTree);
+      expect(record.isTreeSaved).toBe(false);
+    },
+  );
+
   it("goes on after the build's own partial work", async () => {
     const { context, result } = await _runFakeStep({
       onStep: async (cwd) => {

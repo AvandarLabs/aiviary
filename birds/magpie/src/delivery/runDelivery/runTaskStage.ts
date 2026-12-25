@@ -75,6 +75,19 @@ async function _measure(
     : stopAfterStep({ context, conversation, result });
 }
 
+/** Measures every declared check, and stops the build if one has no result. */
+async function _measureEveryCheck(
+  options: Readonly<{ session: BuildSession; label: string }>,
+): Promise<StepResult> {
+  const { session, label } = options;
+  const { context, conversation } = session;
+  const { checks } = context.getBuild().record;
+  const result = await _measure({ session, label, checks });
+  return checks.length === 0 || result.evidence?.isComplete === true
+    ? result
+    : stopAfterStep({ context, conversation, result });
+}
+
 /**
  * Measures every check before the first task.
  *
@@ -82,19 +95,18 @@ async function _measure(
  * which ones passed here.
  */
 async function _runStart(session: BuildSession): Promise<void> {
-  const { context, conversation } = session;
-  const { checks } = context.getBuild().record;
-  const label = buildStageLabel({ kind: "start" });
+  const { context } = session;
   context.report("Running every declared check before the first task...");
-  const result = await _measure({ session, label, checks });
-  if (checks.length > 0 && result.evidence?.isComplete !== true) {
-    await stopAfterStep({ context, conversation, result });
-  }
+  const { step } = await _measureEveryCheck({
+    session,
+    label: buildStageLabel({ kind: "start" }),
+  });
   await context.save((record) => {
     return {
       ...record,
-      startRows: result.step.rows,
+      startRows: step.rows,
       startTree: record.savedTree,
+      isRerunDue: false,
     };
   });
 }
@@ -102,27 +114,18 @@ async function _runStart(session: BuildSession): Promise<void> {
 /**
  * Repeats every declared check on files that a person accepted.
  *
- * A check may fail here, because the unfinished work can still repair it.
+ * A check may fail here, because the unfinished work can still repair it. One
+ * without a result stops the build, and the run stays due.
  */
 async function _runRerun(session: BuildSession): Promise<void> {
   const { context } = session;
-  const { checks } = context.getBuild().record;
   context.report("Running every declared check on the accepted changes...");
-  const { step } = await _measure({
+  await _measureEveryCheck({
     session,
     label: buildStageLabel({ kind: "rerun" }),
-    checks,
   });
   await context.save((record) => {
-    return {
-      ...record,
-      // A clock that was set back must not make this run due forever.
-      handEdits: record.handEdits.map((edit) => {
-        return edit.acceptedAt > step.startedAt
-          ? { ...edit, acceptedAt: step.startedAt }
-          : edit;
-      }),
-    };
+    return { ...record, isRerunDue: false };
   });
 }
 
@@ -315,7 +318,11 @@ async function _runFullRun(
     });
   }
   await context.save((current) => {
-    return { ...current, [rowsField]: result.step.rows };
+    return {
+      ...current,
+      [rowsField]: result.step.rows,
+      isRerunDue: false,
+    };
   });
   await _assertRequiredChecksPassed({ session, result, mustPassIds });
   // Without a review nothing changes the files after the post-task run.

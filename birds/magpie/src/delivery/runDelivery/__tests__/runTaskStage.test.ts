@@ -136,25 +136,48 @@ describe("runTaskStage", () => {
     ).toContain("late.txt");
   });
 
+  it("shows a file that changed while a measurement ended", async () => {
+    const session = await _createSession({
+      onClose: async (cwd) => {
+        await writeFile(join(cwd, "late.txt"), "late\n");
+      },
+    });
+    const { savedTree } = _getRecord(session.context);
+    _mockStep({ step: { outcome: "stopped", rows: [] }, isComplete: false });
+    await _getStop({ session, stage: { kind: "start" } });
+
+    // A measurement writes nothing, so this may be a person's edit.
+    expect(_getRecord(session.context)).toMatchObject({
+      savedTree,
+      isTreeSaved: false,
+    });
+  });
+
+  it("leaves files alone that the step already marked as unknown", async () => {
+    const session = await _createSession();
+    const { context } = session;
+    const { savedTree } = _getRecord(context);
+    await writeFile(join(context.scope.cwd, "date.ts"), "edited\n");
+    await context.save((record) => {
+      return { ...record, isTreeSaved: false };
+    });
+    _mockStep({ step: { outcome: "stopped", rows: [] }, isComplete: false });
+    await _getStop({ session, stage: { kind: "start" } });
+
+    expect(_getRecord(context)).toMatchObject({
+      savedTree,
+      isTreeSaved: false,
+    });
+  });
+
   it("accepts a red check when it repeats the checks after an edit", async () => {
     const session = await _createSession();
     const { context } = session;
-    // The clock was set back between the acceptance and the run.
     await context.save((record) => {
-      return {
-        ...record,
-        handEdits: [
-          {
-            acceptedAt: "2030-01-01T00:00:00.000Z",
-            source: "hand",
-            changes: [],
-          },
-        ],
-      };
+      return { ...record, isRerunDue: true };
     });
-    const startedAt = "2029-12-31T23:00:00.000Z";
     const rows = createRows({ dates: 1, types: 0, lint: 0, slow: 1 });
-    _mockStep({ step: { rows, startedAt }, isComplete: true });
+    _mockStep({ step: { rows }, isComplete: true });
     await runTaskStage({ session, stage: { kind: "rerun" } });
 
     expect(vi.mocked(runStep).mock.calls[0]?.[0]).toMatchObject({
@@ -162,10 +185,37 @@ describe("runTaskStage", () => {
       kind: "measurement",
       checks: _getRecord(context).checks,
     });
-    // Otherwise this run would be due again, forever.
-    expect(_getRecord(context).handEdits).toMatchObject([
-      { acceptedAt: startedAt },
-    ]);
+    expect(_getRecord(context).isRerunDue).toBe(false);
+  });
+
+  it.each<[string, StepRecord["rows"]]>([
+    ["was refused", [{ id: "dates", failureKind: "denied" }]],
+    ["lost its output", _ALL_PASS],
+  ])("repeats the checks again if one %s", async (_name, rows) => {
+    const session = await _createSession();
+    await session.context.save((record) => {
+      return { ...record, isRerunDue: true };
+    });
+    _mockStep({ step: { rows }, isComplete: false });
+    const stop = await _getStop({ session, stage: { kind: "rerun" } });
+
+    expect(stop.stage).toBe("rerun after accepted changes");
+    expect(_getRecord(session.context).isRerunDue).toBe(true);
+  });
+
+  it.each<[TaskStage["kind"], TaskStage]>([
+    ["start", { kind: "start" }],
+    ["post-task-run", { kind: "post-task-run" }],
+    ["final-run", { kind: "final-run" }],
+  ])("needs no rerun after a %s", async (_kind, stage) => {
+    const session = await _createSession();
+    await session.context.save((record) => {
+      return { ...record, isRerunDue: true };
+    });
+    _mockStep({ step: { rows: _ALL_PASS }, isComplete: true });
+    await runTaskStage({ session, stage });
+
+    expect(_getRecord(session.context).isRerunDue).toBe(false);
   });
 
   it("saves the rows of a final run even if a check fails", async () => {

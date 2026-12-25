@@ -3407,9 +3407,10 @@ counts as finished only when its required checks passed, so resuming a stopped
 build repeats a failed run instead of skipping it.
 
 After a person accepted changed files, `rerun` comes before any stage that needs the
-model. It is due until a full run that started after the last acceptance was measured.
-A starting, post-task, or final run is such a run itself, so nothing runs twice. The
-record alone shows this, so a crash between the acceptance and the rerun loses nothing.
+model. The acceptance saves `isRerunDue: true`, and only a run that gave every check a
+result clears it. Saved results of a starting, post-task, or final run clear it too, so
+nothing runs twice. No clock is compared, and a crash between the acceptance and the rerun
+loses nothing.
 
 ### What a build record must contain
 
@@ -3440,8 +3441,8 @@ The rules above depend on how the controller fills in the record:
   because the record cannot show why a guard stopped.
 - **Saved files:** `isTreeSaved` is `false` from the start of a step until the files
   after it are saved. A crash therefore leaves `false`, and so does a stop because of
-  files that changed between steps. It marks the differences that a resume finds as
-  coming from an unknown source.
+  files that changed between steps or during a measurement. It marks the differences that
+  a resume finds as coming from an unknown source.
 
 The schemas reject unknown keys, step numbers that do not increase, tasks or
 rounds out of order, a round added before the one before it ended, a finding ID
@@ -3935,7 +3936,8 @@ the step:
   have written them, or a command that the model left running, such as a watcher. Nobody
   can tell, and Magpie stops no process. The saved files therefore stay as they were with
   `isTreeSaved: false`, so a resume shows the changes as coming from an unknown source.
-  The same goes for a change just before the checks of a measurement. After a crash the
+  The same goes for any change during a measurement that stops, because a measurement may
+  not change files. It can be a person's edit or the work of a check. After a crash the
   saved files are out of date, so nothing is compared until a resume has saved new ones.
   An edit during a model step looks like the model's work.
 - **A repair that was cut off:** If the model's turn ends early, no check follows its last
@@ -4028,8 +4030,8 @@ here" first, so Enter, Escape, and Ctrl-C accept nothing. Without a terminal, or
   final results and the hand-off digest. A crash cannot leave a `ready` build with results
   that no longer hold.
 - **Then every declared check runs again,** before any model request. A check may fail
-  there, because the unfinished stage can still repair it. A check that changes files stops
-  the build.
+  there, because the unfinished stage can still repair it. A check that changes files, is
+  refused, or times out stops the build, and the next resume runs them all again.
 - **A `ready` build** without changed files only repeats its report and saves a new `--base`
   or `--remote`. With accepted changes it repeats only the final run. If that fails, the
   build is `stopped`, and a resume tries the final run again.
@@ -4047,8 +4049,8 @@ from before the stopped step, and the commands for resuming and for `--status`.
 - **The snapshot is the stopped step's own:** Restoring the one of an earlier step would
   throw away verified work. If the step took none, or stopped before it began, stderr
   says that none is known. `--status` lists the folders of all recorded steps.
-- **Changes between steps stay visible:** The saved files are then left alone, as
-  "M7 Running a Build Step" explains.
+- **Changes between steps or during a measurement stay visible:** The saved files are then
+  left alone, as "M7 Running a Build Step" explains.
 - **An interruption** by Ctrl-C, or by closing the terminal, is saved like any other stop.
   A failed write to a lost terminal does not end the process.
 - **A process that was killed** leaves its record `running`. `--status` shows it as stopped

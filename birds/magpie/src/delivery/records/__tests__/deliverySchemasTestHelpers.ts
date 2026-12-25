@@ -53,6 +53,7 @@ export function createFullBuild(): BuildRecord {
       { id: "slow", failureKind: "timeout" },
       { id: "fix-R1F1", exitCode: 0 },
     ],
+    isRerunDue: false,
     pendingUndo: {
       findingId: "R1F2",
       guardRunId: GUARD_RUN_ID,

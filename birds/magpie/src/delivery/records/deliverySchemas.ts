@@ -374,7 +374,8 @@ const _ROUNDS_SCHEMA = z.array(ROUND_RECORD_SCHEMA).refine(
  * the hand-off. Accepting changed files must remove them in the same save.
  * `isTreeSaved` is `false` from the start of a step until the files after it
  * are saved, so a crash leaves `false`. It also stays `false` if files changed
- * outside of a step, because nobody knows who changed them.
+ * outside of a step, because nobody knows who changed them. `isRerunDue` is
+ * `true` from the acceptance of changed files until every check ran on them.
  */
 export const BUILD_RECORD_SCHEMA = z
   .strictObject({
@@ -404,6 +405,7 @@ export const BUILD_RECORD_SCHEMA = z
     startTree: TREE_STATE_SCHEMA.optional(),
     savedTree: TREE_STATE_SCHEMA.optional(),
     isTreeSaved: z.boolean(),
+    isRerunDue: z.boolean().optional(),
     pendingUndo: PENDING_UNDO_SCHEMA.optional(),
     stop: STOP_RECORD_SCHEMA.optional(),
     handoffSha256: SHA256_HEX_SCHEMA.optional(),

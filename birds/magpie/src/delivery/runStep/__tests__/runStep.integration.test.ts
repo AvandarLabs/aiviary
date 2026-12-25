@@ -371,7 +371,7 @@ describe("runStep with a real build child", () => {
 
   it("names the check that changed files", async () => {
     await _withBuild({
-      test: async ({ run }) => {
+      test: async ({ context, run }) => {
         const stop = await _getStop(
           run({
             kind: "measurement",
@@ -384,6 +384,9 @@ describe("runStep with a real build child", () => {
           }),
         );
         expect(stop.reason).toMatch(/Files changed while.*made\.txt/);
+        const { savedTree, isTreeSaved } = context.getBuild().record;
+        expect(isTreeSaved).toBe(false);
+        expect(JSON.stringify(savedTree)).not.toContain("made.txt");
       },
     });
   }, 60_000);

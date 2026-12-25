@@ -3,17 +3,9 @@ import type {
   CheckRow,
   RoundRecord,
 } from "../records/delivery.types.ts";
-import { buildStageLabel } from "./buildStageLabel.ts";
 import { decideAfterRound } from "./reviewLoopHelpers.ts";
 import type { Stage } from "./schedule.types.ts";
 import { planFinalChecks } from "./scheduleHelpers.ts";
-
-/** Labels of the steps that measure every declared check. */
-const _FULL_RUN_LABELS: ReadonlySet<string> = new Set(
-  (["start", "rerun", "post-task-run", "final-run"] as const).map((kind) => {
-    return buildStageLabel({ kind });
-  }),
-);
 
 /** Stages that measure every declared check themselves, or run nothing. */
 const _STAGES_WITHOUT_RERUN: ReadonlySet<Stage["kind"]> = new Set([
@@ -26,21 +18,12 @@ const _STAGES_WITHOUT_RERUN: ReadonlySet<Stage["kind"]> = new Set([
 /**
  * Checks whether the last accepted changes still need a run of every check.
  *
- * The record shows it by itself, so an interruption between the acceptance and
- * the run cannot lose it. A plan without checks has nothing to run.
+ * The record says so itself, so neither an interruption between the acceptance
+ * and the run nor a corrected clock can lose it. A plan without checks has
+ * nothing to run.
  */
 function _isRerunDue(build: Readonly<BuildRecord>): boolean {
-  const lastEdit = build.handEdits.at(-1);
-  if (lastEdit === undefined || build.checks.length === 0) {
-    return false;
-  }
-  return !build.steps.some((step) => {
-    return (
-      _FULL_RUN_LABELS.has(step.label) &&
-      step.outcome === "measured" &&
-      step.startedAt >= lastEdit.acceptedAt
-    );
-  });
+  return build.isRerunDue === true && build.checks.length > 0;
 }
 
 /** Checks whether the starting run has an exit code for every check. */

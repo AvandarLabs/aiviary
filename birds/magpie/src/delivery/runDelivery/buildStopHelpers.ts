@@ -4,7 +4,10 @@ import type { BuildConversation } from "../conversation/buildConversation.types.
 import type { StepRecord, StopRecord } from "../records/delivery.types.ts";
 import { BuildStopError } from "../runStep/buildStopError.ts";
 import type { DeliveryContext, StepResult } from "../runStep/runStep.types.ts";
-import { captureTreeState } from "../treeState/treeStateHelpers.ts";
+import {
+  captureTreeState,
+  diffTreeStates,
+} from "../treeState/treeStateHelpers.ts";
 import type { SavedStop } from "./runDelivery.types.ts";
 import { createTasksWithPaths } from "./taskPathHelpers.ts";
 
@@ -45,20 +48,33 @@ export async function closeConversation(
  * Reads the files again once the child is gone, and saves them.
  *
  * A command that the model left running can still write after its step. Those
- * files are the build's own work, so a resume must not ask about them.
+ * files are the build's own work, so a resume must not ask about them. A
+ * measurement writes nothing, so after one the older files stay and a resume
+ * shows the difference. The same goes for files that the step kept itself.
  */
-async function _saveFilesAfterExit(context: DeliveryContext): Promise<void> {
-  const { savedTree: retained } = context.getBuild().record;
-  const savedTree = await captureTreeState({
+async function _saveFilesAfterExit(
+  options: Readonly<{ context: DeliveryContext; step: Readonly<StepRecord> }>,
+): Promise<void> {
+  const { context, step } = options;
+  const { savedTree: retained, isTreeSaved } = context.getBuild().record;
+  if (!isTreeSaved) {
+    return;
+  }
+  const files = await captureTreeState({
     scope: context.scope,
     retained,
   }).catch(() => {
     return undefined;
   });
+  const isUnexplained =
+    files !== undefined &&
+    retained !== undefined &&
+    step.kind === "measurement" &&
+    diffTreeStates({ before: retained, after: files }).length > 0;
   await context.save((record) => {
-    return savedTree === undefined
+    return files === undefined || isUnexplained
       ? { ...record, isTreeSaved: false }
-      : { ...record, savedTree, isTreeSaved: true };
+      : { ...record, savedTree: files, isTreeSaved: true };
   });
 }
 
@@ -81,7 +97,7 @@ export async function stopAfterStep(
   const { context, conversation, result } = options;
   const { step } = result;
   await closeConversation(conversation);
-  await _saveFilesAfterExit(context);
+  await _saveFilesAfterExit({ context, step });
   throw new BuildStopError({
     stop: {
       stage: step.label,
