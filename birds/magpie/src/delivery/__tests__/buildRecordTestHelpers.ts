@@ -222,3 +222,8 @@ export function createBuildBeforeReview(
     ...overrides,
   });
 }
+
+/** Creates the check that a finding's own command becomes. */
+export function createFixCheck(id: string): { id: string; command: string } {
+  return { id: `fix-${id}`, command: `node --test test/${id}.test.ts` };
+}

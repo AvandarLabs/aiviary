@@ -13,7 +13,7 @@ import {
 import { findLiveProcessesByArgMarker } from "../../planning/__tests__/cliPlanningPtyFixtureHelpers.ts";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import type { FindingRecord } from "../records/delivery.types.ts";
-import { LOOP_END_REASONS } from "../schedule/reviewLoopHelpers.ts";
+import { LOOP_END_REASONS } from "../schedule/reviewLoopHelpers/reviewLoopHelpers.ts";
 import {
   EMPTY_REVIEW,
   readBuildStatus,

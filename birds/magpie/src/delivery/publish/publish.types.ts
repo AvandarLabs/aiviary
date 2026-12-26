@@ -2,7 +2,7 @@ import type { z } from "zod";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { Handoff } from "../handoff/handoff.types.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
-import type { PUBLICATION_SCHEMA } from "./publicationSchemas.ts";
+import type { PUBLICATION_SCHEMA } from "./publicationSchemas/publicationSchemas.ts";
 
 /** How far a confirmed pull request got. */
 export type Publication = z.infer<typeof PUBLICATION_SCHEMA>;

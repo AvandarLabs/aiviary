@@ -5,17 +5,17 @@ import {
   buildResumeCommand,
   createInterruptedRecord,
 } from "../report/reportHelpers.ts";
-import { assertPlanPins } from "../store/planPinHelpers.ts";
+import { assertPlanPins } from "../store/planPinHelpers/planPinHelpers.ts";
 import {
   NEW_BUILD_REMEDY,
   readBuild,
   updateBuild,
   type SavedBuild,
-} from "../store/storeHelpers.ts";
+} from "../store/storeHelpers/storeHelpers.ts";
 import {
   isBuildRunning,
   withWorkspaceBuildLock,
-} from "../store/workspaceLockHelpers.ts";
+} from "../store/workspaceLockHelpers/workspaceLockHelpers.ts";
 import type { FinishedBuild } from "./runDelivery.types.ts";
 
 const _MAX_READ_ATTEMPTS = 5;

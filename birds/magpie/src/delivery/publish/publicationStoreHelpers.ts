@@ -8,9 +8,9 @@ import {
 } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { replaceRecordFile } from "../../privateRecords/recordPublishHelpers.ts";
 import { readRecordFile } from "../../privateRecords/recordReadHelpers.ts";
-import { createBuildRef } from "../store/storeHelpers.ts";
+import { createBuildRef } from "../store/storeHelpers/storeHelpers.ts";
 import type { Publication } from "./publish.types.ts";
-import { PUBLICATION_SCHEMA } from "./publicationSchemas.ts";
+import { PUBLICATION_SCHEMA } from "./publicationSchemas/publicationSchemas.ts";
 
 const _PUBLICATION_FILE_NAME = "publication.json";
 const _MAX_PUBLICATION_BYTES = 64 * 1024;
@@ -22,7 +22,7 @@ export type PublishFileName =
   | "new-paths.txt"
   | "pull-request.md";
 
-type BuildFileOptions = Readonly<{ scope: WorkspaceScope; buildId: string }>;
+type BuildFileOptions = { scope: WorkspaceScope; buildId: string };
 
 /** Replaces one private file of the build and returns its path. */
 async function _replaceFile(
@@ -47,26 +47,26 @@ async function _replaceFile(
 
 /** Reads how far the build was published, or nothing if it never started. */
 export async function readPublication(
-  options: BuildFileOptions,
+  options: Readonly<BuildFileOptions>,
 ): Promise<Publication | undefined> {
   const { buildId } = options;
-  let bytes: Buffer;
-  try {
-    ({ bytes } = await readRecordFile({
-      ref: createBuildRef(options),
-      fileName: _PUBLICATION_FILE_NAME,
-      maxBytes: _MAX_PUBLICATION_BYTES,
-      io: createEffectiveRecordIo(),
-    }));
-  } catch (error: unknown) {
+  const recordFile = await readRecordFile({
+    ref: createBuildRef(options),
+    fileName: _PUBLICATION_FILE_NAME,
+    maxBytes: _MAX_PUBLICATION_BYTES,
+    io: createEffectiveRecordIo(),
+  }).catch((error: unknown) => {
     if (getErrnoCodeFromError(error) === "ENOENT") {
       return undefined;
     }
     throw error;
+  });
+  if (recordFile === undefined) {
+    return undefined;
   }
   const parsed = PUBLICATION_SCHEMA.safeParse(
     decodeStrictJsonObject({
-      rawBytes: bytes,
+      rawBytes: recordFile.bytes,
       label: `publication of build ${buildId}`,
       maxBytes: _MAX_PUBLICATION_BYTES,
     }),

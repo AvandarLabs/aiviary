@@ -113,7 +113,8 @@ async function _classifyBashCommand(
     policy: AuthorizeOptions["policy"];
   }>,
 ): Promise<BashClassification> {
-  const actions = parseShellActions(options.command, {
+  const actions = parseShellActions({
+    command: options.command,
     policy: options.policy,
   });
   const operations: ConfirmableOperation[] = [];
@@ -269,21 +270,11 @@ async function _confirmOperationsSequentially(
 
 /** Builds a prompt-free revalidator for an authorized bash command. */
 function _createBashRevalidator(
-  options: Readonly<{
-    command: string;
-    workspace: Workspace;
-    gitEnv: Record<string, string> | undefined;
-    policy: AuthorizeOptions["policy"];
-    expected: AllowedOrConfirmBash;
-  }>,
+  options: Readonly<Omit<RevalidateBashCommandOptions, "changedReason">>,
 ): () => Promise<RevalidationResult> {
   return () => {
     return _revalidateBashCommand({
-      command: options.command,
-      workspace: options.workspace,
-      gitEnv: options.gitEnv,
-      policy: options.policy,
-      expected: options.expected,
+      ...options,
       changedReason: "Blocked: shell target changed before execution.",
     });
   };

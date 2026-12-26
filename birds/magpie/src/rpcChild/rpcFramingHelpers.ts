@@ -26,6 +26,23 @@ function _failFraming(
   });
 }
 
+/** Parses one frame, or fails the child and returns `undefined`. */
+function _parseFrame(
+  options: Readonly<{ state: RpcChildState; trimmedFrame: Buffer }>,
+): { value: unknown } | undefined {
+  const { state, trimmedFrame } = options;
+  try {
+    return { value: JSON.parse(_STRICT_UTF8_DECODER.decode(trimmedFrame)) };
+  } catch (error: unknown) {
+    _failFraming({
+      state,
+      detail: "stream emitted invalid UTF-8 or malformed JSON.",
+      cause: error,
+    });
+    return undefined;
+  }
+}
+
 /** Decodes one byte-bounded frame buffer as strict UTF-8 JSON object. */
 function _processFrameBuffer(
   options: Readonly<{ state: RpcChildState; rawFrame: Buffer }>,
@@ -42,22 +59,15 @@ function _processFrameBuffer(
   if (trimmedFrame.byteLength === 0) {
     return true;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(_STRICT_UTF8_DECODER.decode(trimmedFrame));
-  } catch (error: unknown) {
-    _failFraming({
-      state,
-      detail: "stream emitted invalid UTF-8 or malformed JSON.",
-      cause: error,
-    });
+  const frame = _parseFrame({ state, trimmedFrame });
+  if (frame === undefined) {
     return false;
   }
-  if (!isPlainRecord(parsed)) {
+  if (!isPlainRecord(frame.value)) {
     _failFraming({ state, detail: "stream emitted a non-object JSONL frame." });
     return false;
   }
-  state.hooks.onEvent(parsed);
+  state.hooks.onEvent(frame.value);
   return state.phase !== "closed";
 }
 

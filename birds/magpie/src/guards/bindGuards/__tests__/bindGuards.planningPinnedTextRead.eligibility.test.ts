@@ -12,7 +12,7 @@ import {
   startPromptTurn,
 } from "./bindGuardsPlanningTestHelpers.ts";
 import type { PlanningHarnessBundle } from "./bindGuardsPlanningTestHelpers.ts";
-import { makeReadToolCallFromPath } from "./bindGuardsTestHelpers.ts";
+import { makeReadToolCallFromPath } from "./bindGuardsTurnTestHelpers.ts";
 
 afterEach(async () => {
   await planningGuardSuite.cleanupAll();

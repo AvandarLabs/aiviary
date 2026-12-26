@@ -53,8 +53,8 @@ const _SPILL_FILENAME_FRAGMENT =
 const _SPILL_PATH_PATTERN =
   /(?:\/[^\s\]"'`<>|;]+)?(?:\/pi-bash-[0-9a-f]{16}\.log|\/spills\/bash-[0-9a-f]{16,64}\.log|\bspills\/bash-[0-9a-f]{16,64}\.log)/g;
 
-/** Escapes regex metacharacters in a literal directory prefix. */
-function _escapeRegExpLiteral(value: string): string {
+/** Escapes a literal text for use in a regular expression. */
+export function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
@@ -199,7 +199,7 @@ function _redactDirectorySpillFiles(
   });
   return variants.reduce((currentText, directory) => {
     const pattern = new RegExp(
-      `${_escapeRegExpLiteral(directory)}/${_SPILL_FILENAME_FRAGMENT}`,
+      `${escapeRegExpLiteral(directory)}/${_SPILL_FILENAME_FRAGMENT}`,
       "g",
     );
     return currentText.replace(pattern, "[redacted]");

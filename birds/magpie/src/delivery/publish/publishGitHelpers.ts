@@ -1,4 +1,4 @@
-import { readRemoteFacts } from "../handoff/readGitHubContext.ts";
+import { readRemoteFacts } from "../handoff/readGitHubContext/readGitHubContext.ts";
 import { formatPaths } from "../report/reportFormatHelpers.ts";
 import type { PublishContext } from "./publish.types.ts";
 import { writePublishFile } from "./publicationStoreHelpers.ts";
@@ -11,7 +11,7 @@ import {
   listUnconfirmedPaths,
   readBranchState,
   readIndexState,
-} from "./publishGitReads.ts";
+} from "./publishGitReadHelpers.ts";
 import {
   buildManualFix,
   buildOtherFilesFix,
@@ -19,7 +19,7 @@ import {
   createCommandStop,
   createPublishStop,
 } from "./publishStopHelpers.ts";
-import { runPublishCommand } from "./runPublishCommand.ts";
+import { runPublishCommand } from "./runPublishCommand/runPublishCommand.ts";
 
 const _LITERAL_PATHSPEC_PREFIX = ":(literal)";
 
@@ -117,7 +117,7 @@ async function _assertFilesConfirmed(
 /** Refuses if anything else is staged now than before the first action. */
 async function _assertOtherEntries(
   options: Readonly<{ context: PublishContext; otherEntriesSha256: string }>,
-): Promise<ReadonlySet<string>> {
+): Promise<Set<string>> {
   const { context, otherEntriesSha256 } = options;
   const index = await readIndexState(context);
   if (index.otherEntriesSha256 !== otherEntriesSha256) {
@@ -137,7 +137,7 @@ async function _assertOtherEntries(
 /** Refuses to commit anything but the confirmed files on the pinned commit. */
 export async function assertReadyToCommit(
   options: Readonly<{ context: PublishContext; otherEntriesSha256: string }>,
-): Promise<ReadonlySet<string>> {
+): Promise<Set<string>> {
   const { context } = options;
   await _assertFilesConfirmed({ context, isCommitted: false });
   return _assertOtherEntries(options);

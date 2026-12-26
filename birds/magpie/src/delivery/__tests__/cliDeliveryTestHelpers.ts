@@ -38,7 +38,9 @@ export const DATE_TEST_SOURCE = `import { readFileSync } from "node:fs";
 process.exit(readFileSync("src/date.ts", "utf8").includes("fixed") ? 0 : 1);
 `;
 
-/** A test-first plan whose first task writes the check that the second fixes. */
+/**
+ * A test-first plan whose first task writes the check that the second fixes.
+ */
 export const TEST_FIRST_TASKS: PlanTask[] = [
   {
     id: "T1",
@@ -187,6 +189,23 @@ export function createTestTurns(
   return createWriteTurns({ path: "test/date.test.mjs", content: source });
 }
 
+/** Requires a refusal or stop, and returns what it said. */
+export function readDeliveryFailure(result: Readonly<RunCliResult>): string {
+  expect(result.timedOut).toBe(false);
+  expect(result.code).toBe(1);
+  expect(result.stdout).toBe("");
+  return result.stderr;
+}
+
+/** Returns the build ID that a stopped command tells the person to resume. */
+export function findResumeId(stderr: string): string {
+  const buildId = /--resume ([0-9a-f]{32})/.exec(stderr)?.[1];
+  if (buildId === undefined) {
+    throw new Error(`No build ID to resume in:\n${stderr}`);
+  }
+  return buildId;
+}
+
 /** Runs a new build whose T2 never makes its check pass, and returns its ID. */
 export async function stopBuildAtFix(
   options: Readonly<{ project: DeliveryProject; testSource?: string }>,
@@ -216,23 +235,6 @@ export function readDeliveryResult(
   expect(result.stdout.endsWith("\n")).toBe(true);
   expect(result.stdout.trimEnd().split("\n")).toHaveLength(1);
   return JSON.parse(result.stdout) as DeliveryResult;
-}
-
-/** Requires a refusal or stop, and returns what it said. */
-export function readDeliveryFailure(result: Readonly<RunCliResult>): string {
-  expect(result.timedOut).toBe(false);
-  expect(result.code).toBe(1);
-  expect(result.stdout).toBe("");
-  return result.stderr;
-}
-
-/** Returns the build ID that a stopped command tells the person to resume. */
-export function findResumeId(stderr: string): string {
-  const buildId = /--resume ([0-9a-f]{32})/.exec(stderr)?.[1];
-  if (buildId === undefined) {
-    throw new Error(`No build ID to resume in:\n${stderr}`);
-  }
-  return buildId;
 }
 
 /** Reads a build with `--status`, which must not contact Ollama. */

@@ -2,18 +2,19 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { closeTrackedFixtures } from "../../guards/__tests__/cliGuardsHelpers.ts";
-import { runCheckpointGit } from "../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import { assertCleanPtyTelemetry } from "../../planning/__tests__/cliPlanningPtyFixtureHelpers.ts";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import type { Publication } from "../publish/publish.types.ts";
 import {
-  readBuildStatus,
   readDeliveryFailure,
   readDeliveryResult,
 } from "./cliDeliveryTestHelpers.ts";
 import {
   INTERRUPT_MAGPIE,
   buildReadyProject,
+  buildProjectPath,
+  expectNothingPublished,
+  runBareGit,
   createReadyBuild,
   expectPublishedOnce,
   getConfirmation,
@@ -43,172 +44,12 @@ afterAll(async () => {
   await closeTrackedFixtures(_fixtures);
 });
 
-/** Runs Git in the repository that receives the pushes. */
-function _bareGit(...args: string[]): Promise<string> {
-  const repositoryDirectory = _build.harness.sandbox.bareDirectory;
-  return runCheckpointGit({ repositoryDirectory, args });
-}
-
-/** Builds the path of a file in the project. */
-function _toProjectPath(path: string): string {
-  return join(_build.harness.project.fixture.project, path);
-}
-
 /** Changes the saved progress, as if Magpie had died at another point. */
 async function _patchPublication(patch: Partial<Publication>): Promise<void> {
   const path = join(_build.recordFolder, "publication.json");
   const publication = JSON.parse(await readFile(path, "utf8")) as Publication;
   await writeFile(path, JSON.stringify({ ...publication, ...patch }));
 }
-
-/** Requires that nothing left this computer. */
-async function _expectNothingPublished(): Promise<void> {
-  expect(await _bareGit("for-each-ref")).toBe("");
-  expect(await _build.harness.sandbox.readPullRequests()).toEqual([]);
-}
-
-/** Removes a hook, because its script can no longer fail then. */
-function _removeHook(name: string): Promise<void> {
-  return _build.writeHook(name, "exit 0");
-}
-
-describe("hooks and signing", () => {
-  it(
-    "stops before the push if a hook edited a file",
-    async () => {
-      await _build.writeHook("pre-commit", "echo hook >> src/date.ts");
-      const stderr = await _build.openAndStop();
-      expect(stderr).toMatch(/not the confirmed ones.*src\/date\.ts/);
-      expect(stderr).toMatch(
-        /local branch magpie\/.* with commit [0-9a-f]{12}/,
-      );
-      expect(await _build.openAndStop()).toMatch(/src\/date\.ts/);
-      await _expectNothingPublished();
-
-      await _build.harness.git("restore", "--", "src/date.ts");
-      await _build.openAndFinish();
-    },
-    _TIMEOUT_MS,
-  );
-
-  it(
-    "stops before the push if a hook rewrote only the commit",
-    async () => {
-      await _build.writeHook(
-        "pre-commit",
-        'blob=$(echo hook | git hash-object -w --stdin)\ngit update-index --cacheinfo "100644,$blob,src/date.ts"',
-      );
-      expect(await _build.openAndStop()).toMatch(
-        /does not hold these files as you confirmed.*src\/date\.ts/,
-      );
-      await _removeHook("pre-commit");
-      expect(await _build.openAndStop()).toMatch(/src\/date\.ts.*--close/s);
-      await _expectNothingPublished();
-    },
-    _TIMEOUT_MS,
-  );
-
-  it(
-    "stops before the push if a hook took a file out of the commit",
-    async () => {
-      // The commit then deletes the file, so its path is still in the changes.
-      const script = "git rm --quiet --cached src/date.ts";
-      await _build.writeHook("pre-commit", script);
-      expect(await _build.openAndStop()).toMatch(
-        /does not hold these files as you confirmed.*src\/date\.ts/,
-      );
-      await _removeHook("pre-commit");
-      expect(await _build.openAndStop()).toMatch(/src\/date\.ts.*--close/s);
-      await _expectNothingPublished();
-    },
-    _TIMEOUT_MS,
-  );
-
-  it(
-    "stops before the push if a hook added a file to the commit",
-    async () => {
-      await _build.writeHook(
-        "pre-commit",
-        "echo made > extra.txt\ngit add extra.txt",
-      );
-      expect(await _build.openAndStop()).toMatch(/also holds extra\.txt/);
-      expect(await _build.openAndStop()).toMatch(/also holds extra\.txt/);
-      await _expectNothingPublished();
-    },
-    _TIMEOUT_MS,
-  );
-
-  it(
-    "stops before the push if a hook staged something else",
-    async () => {
-      // Only a hook after the commit sees the real index of `--only`.
-      await _build.writeHook(
-        "post-commit",
-        'blob=$(echo hook | git hash-object -w --stdin)\ngit update-index --add --cacheinfo "100644,$blob,extra.txt"',
-      );
-      expect(await _build.openAndStop()).toMatch(
-        /staged version of a file outside of this pull request changed/,
-      );
-      await _expectNothingPublished();
-
-      await _build.harness.git("rm", "--quiet", "--cached", "extra.txt");
-      await _build.openAndFinish();
-    },
-    _TIMEOUT_MS,
-  );
-
-  it(
-    "goes on after a hook that rejected the commit",
-    async () => {
-      await _build.writeHook("pre-commit", "echo 'lint failed' >&2\nexit 1");
-      const stderr = await _build.openAndStop();
-      expect(stderr).toMatch(/lint failed/);
-      expect(stderr).toMatch(/`git commit` failed \(exit 1\)/);
-      expect(stderr).toMatch(/without a new commit, nothing was pushed/);
-      expect(stderr).toContain(`--open-pr ${_build.digest}`);
-      await _expectNothingPublished();
-      const { project } = _build.harness;
-      const { buildId, digest } = _build;
-      expect(await readBuildStatus({ project, buildId })).toMatchObject({
-        state: "ready",
-        nextCommand: expect.stringContaining(`--open-pr ${digest}`),
-        publication: { branch: "done", commit: { status: "started" } },
-      });
-
-      await _removeHook("pre-commit");
-      await _build.openAndFinish();
-    },
-    _TIMEOUT_MS,
-  );
-
-  it(
-    "goes on after signing failed",
-    async () => {
-      const { git } = _build.harness;
-      await git("config", "commit.gpgSign", "true");
-      await git("config", "gpg.program", "/usr/bin/false");
-      expect(await _build.openAndStop()).toMatch(/`git commit` failed/);
-      await git("config", "commit.gpgSign", "false");
-      await _build.openAndFinish();
-    },
-    _TIMEOUT_MS,
-  );
-
-  it(
-    "does not change how the patterns of a hook work",
-    async () => {
-      await _build.writeHook(
-        "pre-commit",
-        "git diff --cached --name-only -- '*.ts' > .git/seen-by-hook",
-      );
-      await _build.openAndFinish();
-      expect(await readFile(_toProjectPath(".git/seen-by-hook"), "utf8")).toBe(
-        "src/date.ts\nsrc/new.ts\n",
-      );
-    },
-    _TIMEOUT_MS,
-  );
-});
 
 describe("obstacles in Git and on GitHub", () => {
   it(
@@ -244,10 +85,15 @@ describe("obstacles in Git and on GitHub", () => {
       expect(await _build.openAndStop()).toMatch(
         /`git push` failed.*the push to origin may have arrived/,
       );
-      expect(await _bareGit("rev-parse", branch)).toBe(other);
+      expect(
+        await runBareGit({ build: _build, args: ["rev-parse", branch] }),
+      ).toBe(other);
       expect(await _build.harness.sandbox.readPullRequests()).toEqual([]);
 
-      await _bareGit("update-ref", "-d", `refs/heads/${branch}`);
+      await runBareGit({
+        build: _build,
+        args: ["update-ref", "-d", `refs/heads/${branch}`],
+      });
       await _build.openAndFinish();
     },
     _TIMEOUT_MS,
@@ -262,7 +108,7 @@ describe("obstacles in Git and on GitHub", () => {
       await writeFile(hookPath, "#!/bin/sh\nexit 1\n");
       await chmod(hookPath, 0o755);
       expect(await _build.openAndStop()).toMatch(/`git push` failed/);
-      await _expectNothingPublished();
+      await expectNothingPublished(_build);
       await writeFile(hookPath, "#!/bin/sh\nexit 0\n");
       await _build.openAndFinish();
     },
@@ -281,7 +127,7 @@ describe("obstacles in Git and on GitHub", () => {
       };
       await setAddress("other");
       expect(await _build.openAndStop()).toMatch(/remote origin does not lead/);
-      await _expectNothingPublished();
+      await expectNothingPublished(_build);
       await setAddress("demo");
       await _build.openAndFinish();
     },
@@ -360,7 +206,7 @@ describe("interruptions", () => {
       expect(stderr).toMatch(/Publishing was interrupted/);
       expect(stderr).toMatch(progress);
       expect(await _build.harness.sandbox.readPullRequests()).toEqual([]);
-      await _removeHook(hook);
+      await _build.writeHook(hook, "exit 0");
       // A crash can also hit between an action and its saved result.
       await _patchPublication(unsavedProgress);
       await _build.openAndFinish();
@@ -454,7 +300,7 @@ describe("a build that is partly published", () => {
 
   it("keeps the files of a hook that rewrote them and rejected the commit", async () => {
     const { harness, buildId } = _build;
-    const path = _toProjectPath("src/date.ts");
+    const path = buildProjectPath({ build: _build, path: "src/date.ts" });
     await _build.writeHook(
       "pre-commit",
       "grep -q linted src/date.ts && exit 0\necho 'fixed and linted' > src/date.ts\nexit 1",
@@ -469,7 +315,8 @@ describe("a build that is partly published", () => {
     expect(rejection).toMatch(/`git commit` failed/);
     const refusal = await _build.openAndStop();
     expect(refusal).toMatch(/not the confirmed ones.*src\/date\.ts/);
-    // Nothing is committed yet, so `git restore` would destroy the build's work.
+    // Nothing is committed yet, so `git restore` would destroy the build's
+    // work.
     expect(refusal).toMatch(/do not use `git restore`/i);
     [rejection, refusal].forEach((stderr) => {
       advice.forEach((part) => {

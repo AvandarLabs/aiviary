@@ -10,6 +10,7 @@ import {
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { assertBirdHomeIntactIfPresent } from "../../planning/sharedHelpers/birdHomeHelpers.ts";
 import type {
+  BuildRecord,
   TreeChange,
   TreeFile,
   TreeState,
@@ -46,16 +47,13 @@ function _compareByPath(
   return compareCodeUnits(left.path, right.path);
 }
 
-/** Lists the paths of some files. */
-function _listPaths(files: readonly TreeFile[] = []): string[] {
-  return files.map((file) => {
-    return file.path;
+/** Lists the paths of some files or changes. */
+export function listPaths(
+  items: ReadonlyArray<Readonly<{ path: string }>> = [],
+): string[] {
+  return items.map((item) => {
+    return item.path;
   });
-}
-
-/** Lists every path of an earlier state that a scan has to look up again. */
-function _createRetainedPaths(retained: TreeState | undefined): Set<string> {
-  return new Set([..._listPaths(retained?.files), ...(retained?.absent ?? [])]);
 }
 
 /** Checks whether a path still holds a plain file, without reading it. */
@@ -83,7 +81,7 @@ async function _listStillIgnored(
   }>,
 ): Promise<TreeFile[]> {
   const { scope, retained, files } = options;
-  const listedPaths = new Set(_listPaths(files));
+  const listedPaths = new Set(listPaths(files));
   const stillIgnored: TreeFile[] = [];
   for (const file of retained?.ignored ?? []) {
     if (
@@ -126,9 +124,10 @@ function _createTreeStateFromSnapshot(
  * Reads the mode, size and hash of every working file that Magpie may touch.
  *
  * `files` is the same with and without `retained`, so it always fits what a new
- * process sees. Every other path that `retained` lists is looked up again. It is
- * in `ignored` if Git ignores it by now, and absent once it is gone. Fails if
- * such a path can no longer be compared, for example because it became a symlink.
+ * process sees. Every other path that `retained` lists is looked up again. It
+ * is in `ignored` if Git ignores it by now, and absent once it is gone. Fails
+ * if such a path can no longer be compared, for example because it became a
+ * symlink.
  */
 export async function captureTreeState(
   options: Readonly<CaptureTreeStateOptions>,
@@ -137,7 +136,10 @@ export async function captureTreeState(
   await _assertScopeIntact({ scope, gitEnv });
   const snapshot = await rescanWorkspace({
     workspace: scope,
-    retainedPaths: _createRetainedPaths(retained),
+    retainedPaths: new Set([
+      ...listPaths(retained?.files),
+      ...(retained?.absent ?? []),
+    ]),
     gitEnv,
   });
   await _assertScopeIntact({ scope, gitEnv });
@@ -157,17 +159,17 @@ export async function captureTreeState(
 /**
  * Lists the later files that a comparison with an earlier state covers.
  *
- * Scans do not cover ignored files. One still counts if the earlier state listed
- * it, because whoever ignored it may also have changed it, or if that state did
- * not know it at all. It does not count if it was already ignored, or if it was
- * deleted before and came back only for Git to ignore.
+ * Scans do not cover ignored files. One still counts if the earlier state
+ * listed it, because whoever ignored it may also have changed it, or if that
+ * state did not know it at all. It does not count if it was already ignored, or
+ * if it was deleted before and came back only for Git to ignore.
  */
 export function listComparedFiles(
   options: Readonly<{ before: TreeState; after: TreeState }>,
 ): TreeFile[] {
   const { before, after } = options;
   const uncoveredPaths = new Set([
-    ..._listPaths(before.ignored),
+    ...listPaths(before.ignored),
     ...before.absent,
   ]);
   const ignoredFiles = (after.ignored ?? []).filter((file) => {
@@ -177,7 +179,9 @@ export function listComparedFiles(
 }
 
 /** Indexes files by path. A `Map` also holds a file named `__proto__`. */
-function _createFilesByPath(files: readonly TreeFile[]): Map<string, TreeFile> {
+export function createFilesByPath(
+  files: readonly TreeFile[],
+): Map<string, TreeFile> {
   return new Map(
     files.map((file) => {
       return [file.path, file];
@@ -212,8 +216,8 @@ function _findChange(
 export function diffTreeStates(
   options: Readonly<{ before: TreeState; after: TreeState }>,
 ): TreeChange[] {
-  const beforeByPath = _createFilesByPath(options.before.files);
-  const afterByPath = _createFilesByPath(listComparedFiles(options));
+  const beforeByPath = createFilesByPath(options.before.files);
+  const afterByPath = createFilesByPath(listComparedFiles(options));
   const paths = new Set([...beforeByPath.keys(), ...afterByPath.keys()]);
   return Array.from(paths)
     .sort(compareCodeUnits)
@@ -224,4 +228,21 @@ export function diffTreeStates(
       });
       return change === undefined ? [] : [{ path, change }];
     });
+}
+
+/** Reads the current files, and lists those that differ from the saved ones. */
+export async function compareWithSavedFiles(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    build: Readonly<Pick<BuildRecord, "buildId" | "savedTree">>;
+  }>,
+): Promise<{ files: TreeState; changedPaths: string[] }> {
+  const { scope, build } = options;
+  const { buildId, savedTree } = build;
+  if (savedTree === undefined) {
+    throw new Error(`Build ${buildId} has not saved its files.`);
+  }
+  const files = await captureTreeState({ scope, retained: savedTree });
+  const changes = diffTreeStates({ before: savedTree, after: files });
+  return { files, changedPaths: listPaths(changes) };
 }

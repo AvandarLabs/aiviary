@@ -1,16 +1,12 @@
-import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
 import { Output, assertBirdSession } from "@avandar/aiviary-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { BuildArgvParseResult } from "../src/delivery/buildChild/buildChild.types.ts";
 import {
   MAGPIE_BUILD_RPC_FLAG,
   parseBuildLaunchFromArgv,
-} from "../src/delivery/buildChild/buildChildArgvHelpers.ts";
-import { readStepFile } from "../src/delivery/buildChild/stepFileHelpers.ts";
+} from "../src/delivery/buildChild/buildChildArgvHelpers/buildChildArgvHelpers.ts";
+import { readStepFile } from "../src/delivery/buildChild/stepFileHelpers/stepFileHelpers.ts";
 import { bindGuards } from "../src/guards/bindGuards/bindGuards.ts";
-import type { ReadChecksResult } from "../src/guards/bindGuards/bindGuards.types.ts";
-import { parseChecks } from "../src/guards/evidence/declarations/declarationsHelpers.ts";
 import type { PlanningArgvParseResult } from "../src/planning/readPolicy/readPolicy.types.ts";
 import {
   MAGPIE_PLAN_RPC_FLAG,
@@ -28,16 +24,12 @@ import type {
   ChildSession,
   SessionOwner,
 } from "../src/runtime/session/session.ts";
-
-const _MAGPIE_CHECKS_FLAG = "magpie-checks";
-const _MAGPIE_CHECKS_PIN_SYMBOL = Symbol.for(
-  "avandar.magpie.checksLaunchPin.v1",
-);
-
-type LaunchChecksPin = {
-  rawLaunchCwd: string;
-  resolvedPromise: Promise<ReadChecksResult> | undefined;
-};
+import {
+  MAGPIE_CHECKS_FLAG,
+  readInitialProcessCwd,
+  ensureLaunchChecksPin,
+  readPinnedChecks,
+} from "../src/guards/evidence/launchChecksPinHelpers.ts";
 
 type PinnedModeLabel = RpcChildHooks["label"];
 
@@ -68,69 +60,6 @@ function _markOneShotExit(): void {
   process.exitCode = 1;
 }
 
-/** Safely reads the child process's initial working directory once. */
-function _readInitialProcessCwd(): string {
-  try {
-    return process.cwd();
-  } catch {
-    return "";
-  }
-}
-
-/** Returns the process-wide launch checks pin store keyed by owner. */
-function _getLaunchChecksPinStore(): WeakMap<SessionOwner, LaunchChecksPin> {
-  const existing: unknown = Reflect.get(globalThis, _MAGPIE_CHECKS_PIN_SYMBOL);
-  if (existing instanceof WeakMap) {
-    // Runtime instanceof cannot prove WeakMap type params for this symbol.
-    return existing as WeakMap<SessionOwner, LaunchChecksPin>;
-  }
-  const created = new WeakMap<SessionOwner, LaunchChecksPin>();
-  Reflect.set(globalThis, _MAGPIE_CHECKS_PIN_SYMBOL, created);
-  return created;
-}
-
-/** Pins the launch `process.cwd()` once per child process `SessionOwner`. */
-function _ensureLaunchChecksPin(owner: SessionOwner): LaunchChecksPin {
-  const pinStore = _getLaunchChecksPinStore();
-  const existing = pinStore.get(owner);
-  if (existing !== undefined) {
-    return existing;
-  }
-  const created: LaunchChecksPin = {
-    rawLaunchCwd: _readInitialProcessCwd(),
-    resolvedPromise: undefined,
-  };
-  pinStore.set(owner, created);
-  return created;
-}
-
-/** Parses `--magpie-checks` once and canonicalizes the launch cwd. */
-async function _loadLaunchChecks(
-  options: Readonly<{ pi: ExtensionAPI; rawLaunchCwd: string }>,
-): Promise<ReadChecksResult> {
-  const selection = parseChecks(options.pi.getFlag(_MAGPIE_CHECKS_FLAG));
-  const launchCwd =
-    options.rawLaunchCwd === ""
-      ? ""
-      : await realpath(resolve(options.rawLaunchCwd)).catch(() => {
-          return "";
-        });
-  return Object.freeze({ selection, launchCwd });
-}
-
-/** Reads and pins the first selection and canonical launch cwd for owner. */
-function _readPinnedChecks(
-  options: Readonly<{ pi: ExtensionAPI; pin: LaunchChecksPin }>,
-): Promise<ReadChecksResult> {
-  if (options.pin.resolvedPromise === undefined) {
-    options.pin.resolvedPromise = _loadLaunchChecks({
-      pi: options.pi,
-      rawLaunchCwd: options.pin.rawLaunchCwd,
-    });
-  }
-  return options.pin.resolvedPromise;
-}
-
 /** Returns the process-wide mode pin store keyed by owner. */
 function _getModePinStore(): WeakMap<SessionOwner, ProcessModePin> {
   const existing: unknown = Reflect.get(globalThis, MAGPIE_PLAN_PIN_SYMBOL);
@@ -147,7 +76,7 @@ function _getModePinStore(): WeakMap<SessionOwner, ProcessModePin> {
 function _verifyPinnedPlanningFlags(
   options: Readonly<{ pi: ExtensionAPI; expectedToken: string }>,
 ): { ok: true } | { ok: false; reason: string } {
-  if (options.pi.getFlag(_MAGPIE_CHECKS_FLAG) !== undefined) {
+  if (options.pi.getFlag(MAGPIE_CHECKS_FLAG) !== undefined) {
     return {
       ok: false,
       reason: "Mixed planning RPC and --magpie-checks mode is not permitted.",
@@ -170,7 +99,7 @@ function _verifyPinnedBuildFlags(
   options: Readonly<{ pi: ExtensionAPI; expectedToken: string }>,
 ): { ok: true } | { ok: false; reason: string } {
   const { pi, expectedToken } = options;
-  const mixedFlag = [_MAGPIE_CHECKS_FLAG, MAGPIE_PLAN_RPC_FLAG].find((flag) => {
+  const mixedFlag = [MAGPIE_CHECKS_FLAG, MAGPIE_PLAN_RPC_FLAG].find((flag) => {
     return pi.getFlag(flag) !== undefined;
   });
   if (mixedFlag !== undefined) {
@@ -231,7 +160,7 @@ function _bindPlanningGuards(
     planning: {
       runId,
       correlation,
-      launchCwd: _readInitialProcessCwd(),
+      launchCwd: readInitialProcessCwd(),
       verifyLaunchFlags: () => {
         return _verifyPinnedPlanningFlags({ pi, expectedToken: token });
       },
@@ -243,16 +172,16 @@ function _bindPlanningGuards(
   });
 }
 
+type BindBuildGuardsOptions = {
+  pi: ExtensionAPI;
+  session: ChildSession;
+  buildId: string;
+  nonce: string;
+  token: string;
+};
+
 /** Binds build mode once for a pinned build child. */
-function _bindBuildGuards(
-  options: Readonly<{
-    pi: ExtensionAPI;
-    session: ChildSession;
-    buildId: string;
-    nonce: string;
-    token: string;
-  }>,
-): void {
+function _bindBuildGuards(options: Readonly<BindBuildGuardsOptions>): void {
   const { pi, session, buildId, nonce, token } = options;
   bindGuards({
     pi,
@@ -261,11 +190,11 @@ function _bindBuildGuards(
     build: {
       buildId,
       nonce,
-      launchCwd: _readInitialProcessCwd(),
+      launchCwd: readInitialProcessCwd(),
       verifyLaunchFlags: () => {
         return _verifyPinnedBuildFlags({ pi, expectedToken: token });
       },
-      readStep: ({ scope }) => {
+      readStep: (scope) => {
         return readStepFile({ scope, buildId });
       },
     },
@@ -285,13 +214,13 @@ function _bindOrdinaryGuards(
   }>,
 ): void {
   const { pi, owner, session } = options;
-  const launchPin = _ensureLaunchChecksPin(owner);
+  const launchPin = ensureLaunchChecksPin(owner);
   bindGuards({
     pi,
     session,
     packageDir: _readPackageDir(),
     readChecks: () => {
-      return _readPinnedChecks({ pi, pin: launchPin });
+      return readPinnedChecks({ pi, pin: launchPin });
     },
     reportError: Output.error,
     reportSuccess: Output.success,
@@ -417,7 +346,7 @@ export default function magpieModelLock(pi: ExtensionAPI): void {
     onOneShotFailure: _markOneShotExit,
   });
   try {
-    pi.registerFlag(_MAGPIE_CHECKS_FLAG, {
+    pi.registerFlag(MAGPIE_CHECKS_FLAG, {
       type: "string",
       description: "JSON array of local checks",
     });

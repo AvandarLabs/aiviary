@@ -3,7 +3,7 @@ import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import { createPlanningScope } from "../../planning/workspace/workspaceHelpers.ts";
 import type { DeliveryRequest } from "../args/args.types.ts";
 import { buildDeliveryHelp, parseDeliveryArgs } from "../args/argsHelpers.ts";
-import { confirmHandoff } from "../handoff/confirmHandoff.ts";
+import { confirmHandoff } from "../handoff/confirmHandoff/confirmHandoff.ts";
 import type { SavedHandoff } from "../handoff/handoff.types.ts";
 import { readHandoff } from "../handoff/handoffStoreHelpers.ts";
 import { openPullRequest } from "../handoff/openPullRequest.ts";
@@ -56,17 +56,13 @@ function _printError(
   });
 }
 
-/** Checks whether a person can see and answer questions. */
-function _isOnTerminal(): boolean {
-  return process.stdin.isTTY === true && process.stderr.isTTY === true;
-}
-
 /** Checks whether a person can answer questions of this command. */
 function _isInteractive(request: Readonly<WorkRequest>): boolean {
   return (
     "isNonInteractive" in request &&
     !request.isNonInteractive &&
-    _isOnTerminal()
+    process.stdin.isTTY === true &&
+    process.stderr.isTTY === true
   );
 }
 
@@ -255,11 +251,6 @@ async function _finishCommand(
   return 0;
 }
 
-/** Ignores a failed write to a terminal or pipe that is gone. */
-function _ignoreLostOutput(): void {
-  return undefined;
-}
-
 /**
  * Runs one `magpie --magpie-build ...` command and returns its exit code.
  *
@@ -272,7 +263,9 @@ export async function runDelivery(
   // Closing the terminal ends a build, which must still save why it stopped.
   // Without a listener, the next line on stderr would end the process first.
   // It stays, because a failed write is reported only after this returns.
-  process.stderr.on("error", _ignoreLostOutput);
+  process.stderr.on("error", () => {
+    return undefined;
+  });
   let request: DeliveryRequest | undefined;
   try {
     request = parseDeliveryArgs(options.argv);

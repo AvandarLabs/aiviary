@@ -105,15 +105,6 @@ export function assertDeclaredSelection(
   return selection;
 }
 
-/** Refuses a pin with more rows than the ledger may have checks. */
-function _assertPinRowLimit(
-  options: Readonly<{ rows: BaselinePin["rows"]; maxChecks: number }>,
-): void {
-  if ((options.rows?.length ?? 0) > options.maxChecks) {
-    throw new Error(`Pinned baseline has more than ${options.maxChecks} rows.`);
-  }
-}
-
 /** Validates and normalizes an optional saved `BaselinePin` for reload. */
 export function parseExpectedPin(
   options: Readonly<{
@@ -124,7 +115,9 @@ export function parseExpectedPin(
 ): ParsedExpectedPin {
   const { maxChecks = MAX_DECLARED_CHECKS } = options;
   const parsed = _BASELINE_PIN_SCHEMA.parse(options.expected);
-  _assertPinRowLimit({ rows: parsed.rows, maxChecks });
+  if ((parsed.rows?.length ?? 0) > maxChecks) {
+    throw new Error(`Pinned baseline has more than ${maxChecks} rows.`);
+  }
   if (parsed.sourceId !== options.sourceId) {
     throw new Error("Pinned baseline sourceId does not match requested ID.");
   }

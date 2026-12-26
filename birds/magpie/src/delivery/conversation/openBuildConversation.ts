@@ -13,9 +13,9 @@ import {
   findPromptProblem,
   sendRpcPrompt,
 } from "../../rpcChild/rpcConversationHelpers.ts";
-import { spawnMagpieRpcChild } from "../../rpcChild/spawnMagpieRpcChild.ts";
-import { buildBuildChildArgvSuffix } from "../buildChild/buildChildArgvHelpers.ts";
-import { MAGPIE_BUILD_MEASURE_COMMAND } from "../buildChild/buildStatusHelpers.ts";
+import { spawnMagpieRpcChild } from "../../rpcChild/spawnMagpieRpcChild/spawnMagpieRpcChild.ts";
+import { buildBuildChildArgvSuffix } from "../buildChild/buildChildArgvHelpers/buildChildArgvHelpers.ts";
+import { MAGPIE_BUILD_MEASURE_COMMAND } from "../buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import type {
   BuildConversation,
   BuildConversationState,
@@ -149,13 +149,18 @@ async function _sendStep(
 export async function openBuildConversation(
   options: Readonly<OpenBuildConversationOptions>,
 ): Promise<BuildConversation> {
+  const {
+    generateNonce = () => {
+      return randomBytes(16).toString("hex");
+    },
+  } = options;
   if (options.signal?.aborted) {
     throw new Error("Build conversation was cancelled before launch.");
   }
   if (!isAbsolute(options.entry)) {
     throw new Error("A build child needs the absolute path of Magpie's entry.");
   }
-  const nonce = options.generateNonce?.() ?? randomBytes(16).toString("hex");
+  const nonce = generateNonce();
   const isDetached = process.platform !== "win32";
   const child = _spawnBuildChild({ openOptions: options, nonce, isDetached });
   const state = _createState({

@@ -21,11 +21,15 @@ import {
 /** Image build options that can push, when their value is the next word. */
 const _PUSHING_VALUE_OPTION_PATTERN = /^(?:--output|--set|-[A-Za-z]*o)$/;
 
-/** Matches `--push`, or `--set` of a bake target's `push`, unless turned off. */
+/**
+ * Matches `--push`, or `--set` of a bake target's `push`, unless turned off.
+ */
 const _PUSH_OPTION_PATTERN =
   /^(?:--push$|(?:--push|--set=[^=]*\.push)=(?!(?:false|0)$))/;
 
-/** Matches an image output, or `--set` of a bake target's. Group 1 is its value. */
+/**
+ * Matches an image output, or `--set` of a bake target's. Group 1 is its value.
+ */
 const _OUTPUT_OPTION_PATTERN =
   /^(?:--output=|-[A-Za-z]*?o=?|--set=[^=]*\.output\+?=)(.*)$/;
 
@@ -48,21 +52,19 @@ const _GIT_GREP_TEXT_OPTION_PATTERN = /^-[^-ABCefm]*[ef]$/;
  */
 function _isGrepStartingProgram(args: readonly ShellWord[]): boolean {
   let isText = false;
-  for (const { value } of args) {
-    if (isText) {
-      isText = false;
-    } else if (value === "--") {
-      return false;
-    } else if (_GIT_GREP_PROGRAM_PATTERN.test(value)) {
-      return true;
-    } else {
-      isText = _GIT_GREP_TEXT_OPTION_PATTERN.test(value);
-    }
-  }
-  return false;
+  const lastReadWord = args.find(({ value }) => {
+    const isValue = isText;
+    isText = !isValue && _GIT_GREP_TEXT_OPTION_PATTERN.test(value);
+    return (
+      !isValue && (value === "--" || _GIT_GREP_PROGRAM_PATTERN.test(value))
+    );
+  });
+  return lastReadWord !== undefined && lastReadWord.value !== "--";
 }
 
-/** Refuses an option with which a Git command that reads does more than that. */
+/**
+ * Refuses an option with which a Git command that reads does more than that.
+ */
 function _extractGitOptionRefusals(
   options: Readonly<{ subcommand: string; args: readonly ShellWord[] }>,
 ): ShellAction[] {
@@ -147,7 +149,7 @@ function _isPushingBuild(args: readonly ShellWord[]): boolean {
 }
 
 /** Checks whether arguments make a package or container tool publish. */
-function _isPublishing(options: ToolArguments): boolean {
+function _isPublishing(options: Readonly<ToolArguments>): boolean {
   const { name, args } = options;
   const isPublishPath = (PUBLISH_PATHS.get(name) ?? []).some((path) => {
     return listStartsAfterPath({ name, args, path }).size > 0;
@@ -165,7 +167,7 @@ function _isPublishing(options: ToolArguments): boolean {
  * Called by `shellCommandRuleHelpers` under the `build` policy.
  */
 export function extractBuildRefusals(
-  options: ToolArguments & Readonly<{ ctx: CommandContext }>,
+  options: Readonly<ToolArguments & { ctx: CommandContext }>,
 ): ShellAction[] {
   const { ctx } = options;
   const [, tool, subcommand = ""] =

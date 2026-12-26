@@ -1,7 +1,7 @@
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import type { Offer } from "../records/delivery.types.ts";
 import type { Handoff, SavedHandoff } from "./handoff.types.ts";
-import { textToVisibleLine } from "./quoteTextHelpers.ts";
+import { textToVisibleLine } from "./quoteTextHelpers/quoteTextHelpers.ts";
 
 /** Formats a titled list of names, or nothing for an empty one. */
 function _formatList(

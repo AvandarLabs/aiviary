@@ -90,7 +90,7 @@ describe("createDeliveryResult", () => {
     ["stopped", true],
     ["ready", true],
     ["closed", false],
-  ] as const)("knows if a %s build can go on", (state, canGoOn) => {
+  ] as const)("says whether a %s build can go on: %s", (state, canGoOn) => {
     const { nextCommand } = _createResult({ record: createBuild({ state }) });
     expect(nextCommand !== undefined).toBe(canGoOn);
   });

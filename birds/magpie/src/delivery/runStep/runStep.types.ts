@@ -12,8 +12,8 @@ import type {
   StepRecord,
   TreeState,
 } from "../records/delivery.types.ts";
-import type { ApprovedPlan } from "../store/planPinHelpers.ts";
-import type { SavedBuild } from "../store/storeHelpers.ts";
+import type { ApprovedPlan } from "../store/planPinHelpers/planPinHelpers.ts";
+import type { SavedBuild } from "../store/storeHelpers/storeHelpers.ts";
 
 /** What every stage of one build works with. */
 export type DeliveryContext = {

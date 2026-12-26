@@ -13,7 +13,7 @@ import {
   buildBranchRef,
   readBranchState,
   readIndexState,
-} from "./publishGitReads.ts";
+} from "./publishGitReadHelpers.ts";
 import {
   readPublication,
   writePublication,

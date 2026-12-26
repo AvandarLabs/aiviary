@@ -10,8 +10,8 @@ import type {
   StepRecord,
 } from "../records/delivery.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
-import { findNextStage } from "../schedule/findNextStage.ts";
-import { deriveCriterionStatuses } from "../schedule/scheduleHelpers.ts";
+import { findNextStage } from "../schedule/findNextStage/findNextStage.ts";
+import { deriveCriterionStatuses } from "../schedule/scheduleHelpers/scheduleHelpers.ts";
 import type { DeliveryResult, ReportedCheck } from "./report.types.ts";
 
 type CreateDeliveryResultOptions = {
@@ -37,7 +37,9 @@ export function buildResumeCommand(buildId: string): string {
   return `magpie ${MAGPIE_BUILD_FLAG} --resume ${buildId}`;
 }
 
-/** Returns the folder with the ledger and snapshot of a step, if it is known. */
+/**
+ * Returns the folder with the ledger and snapshot of a step, if it is known.
+ */
 export function getGuardRunDirectory(
   options: Readonly<{
     birdHome: string;

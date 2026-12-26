@@ -68,15 +68,6 @@ export function getConfirmation(
   return { handoff, digest };
 }
 
-/** Reads one repository of the test. */
-function _createGit(
-  repositoryDirectory: string,
-): (...args: string[]) => Promise<string> {
-  return (...args) => {
-    return runCheckpointGit({ repositoryDirectory, args });
-  };
-}
-
 /** Requires that the arguments of all commands hold nothing forbidden. */
 async function _expectNoForbiddenArguments(
   harness: Readonly<HandoffProject>,
@@ -99,7 +90,12 @@ async function _expectOneCommit(
   const { harness, handoff } = options;
   const { git, sandbox } = harness;
   const { branch, head, files } = handoff;
-  const bareGit = _createGit(sandbox.bareDirectory);
+  const bareGit = (...args: string[]): Promise<string> => {
+    return runCheckpointGit({
+      repositoryDirectory: sandbox.bareDirectory,
+      args,
+    });
+  };
   const listBranches = ["for-each-ref", "--format=%(refname:short)"];
   expect(await git(...listBranches, "refs/heads")).toBe(`${branch}\nmain`);
   expect(await bareGit(...listBranches)).toBe(branch);
@@ -255,4 +251,29 @@ export async function buildReadyProject(
     ],
   });
   return createReadyBuild({ harness, result: readDeliveryResult(run) });
+}
+
+/** Runs Git in the repository that receives the pushes. */
+export function runBareGit(
+  options: Readonly<{ build: ReadyBuild; args: string[] }>,
+): Promise<string> {
+  const { build, args } = options;
+  const repositoryDirectory = build.harness.sandbox.bareDirectory;
+  return runCheckpointGit({ repositoryDirectory, args });
+}
+
+/** Builds the path of a file in the project. */
+export function buildProjectPath(
+  options: Readonly<{ build: ReadyBuild; path: string }>,
+): string {
+  const { build, path } = options;
+  return join(build.harness.project.fixture.project, path);
+}
+
+/** Requires that nothing left this computer. */
+export async function expectNothingPublished(
+  build: Readonly<ReadyBuild>,
+): Promise<void> {
+  expect(await runBareGit({ build, args: ["for-each-ref"] })).toBe("");
+  expect(await build.harness.sandbox.readPullRequests()).toEqual([]);
 }

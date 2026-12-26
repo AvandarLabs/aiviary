@@ -101,7 +101,7 @@ describe("the hand-off of a finished build", () => {
     expect(await harness.sandbox.readGhLog()).toEqual([]);
   }, 120_000);
 
-  it("refuses a wrong digest and every kind of drift", async () => {
+  it("refuses a wrong digest, drifted files, index, branch, or remote, and an edited hand-off", async () => {
     const harness = await createHandoffProject({ tracked: _fixtures });
     const { project: folder } = harness.project.fixture;
     const sourcePath = join(folder, "src/date.ts");

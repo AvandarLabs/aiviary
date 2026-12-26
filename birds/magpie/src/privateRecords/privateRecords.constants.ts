@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import type {
   RecordCollection,
   RecordWording,
@@ -20,6 +21,13 @@ export const PRIVATE_DIR_MODE = 0o700;
 
 /** Private file permission mode (`0600`) for records, locks, and markers. */
 export const PRIVATE_FILE_MODE = 0o600;
+
+/** Flags that create a new file, and never follow a link or reuse a file. */
+export const EXCLUSIVE_WRITE_FLAGS =
+  fsConstants.O_WRONLY |
+  fsConstants.O_CREAT |
+  fsConstants.O_EXCL |
+  fsConstants.O_NOFOLLOW;
 
 /**
  * Files each collection may read and write in a record directory.

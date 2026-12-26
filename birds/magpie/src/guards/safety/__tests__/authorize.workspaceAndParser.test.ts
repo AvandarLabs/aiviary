@@ -208,7 +208,7 @@ describe("parseShellActions", () => {
   ])(
     "classifies $name into expected action kinds",
     ({ command, expectedKinds }) => {
-      const actions = parseShellActions(command);
+      const actions = parseShellActions({ command });
       expect(
         actions.map((action) => {
           return action.kind;
@@ -232,7 +232,7 @@ describe("parseShellActions", () => {
     ];
 
     parserCases.forEach(({ command, expectedTargets }) => {
-      const actions = parseShellActions(command);
+      const actions = parseShellActions({ command });
       expect(
         actions.map((action) => {
           return action.target;

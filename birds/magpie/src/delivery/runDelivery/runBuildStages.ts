@@ -1,7 +1,7 @@
 import { createHandoff } from "../handoff/createHandoff.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
-import { findNextStage } from "../schedule/findNextStage.ts";
+import { findNextStage } from "../schedule/findNextStage/findNextStage.ts";
 import {
   assertNotInterrupted,
   closeConversation,
@@ -14,7 +14,7 @@ import {
   runTaskStage,
   type BuildSession,
   type TaskStage,
-} from "./runTaskStage.ts";
+} from "./runTaskStage/runTaskStage.ts";
 
 /** Returns the next stage if it belongs to the plan's tasks. */
 function _findTaskStage(context: DeliveryContext): TaskStage | undefined {

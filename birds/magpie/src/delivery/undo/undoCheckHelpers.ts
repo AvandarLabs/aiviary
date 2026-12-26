@@ -2,19 +2,18 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { OmissionKind } from "../../guards/checkpoint/checkpoint.types.ts";
 import { enumerateDetailed } from "../../guards/checkpoint/enumerateWorkspaceHelpers/enumerateWorkspaceHelpers.ts";
-import { readCheckpointManifest } from "../../guards/checkpoint/storageHelpers/manifestStorageHelpers.ts";
-import { assertPrivateBaselineDirectoryChain } from "../../planning/baseline/baselineFileHelpers.ts";
 import { readSnapshotBlob } from "../evidence/readSnapshotBlob.ts";
-import type {
-  TreeChange,
-  TreeFile,
-  TreeState,
-} from "../records/delivery.types.ts";
-import { formatChanges } from "../runStep/stepProblemHelpers.ts";
+import {
+  createSnapshotEntriesByPath,
+  openSnapshot,
+} from "../evidence/snapshotHelpers.ts";
+import type { TreeFile, TreeState } from "../records/delivery.types.ts";
+import { formatChanges } from "../runStep/stepProblemHelpers/stepProblemHelpers.ts";
 import {
   captureTreeState,
   diffTreeStates,
   listComparedFiles,
+  listPaths,
 } from "../treeState/treeStateHelpers.ts";
 import type { UndoRun } from "./undo.types.ts";
 import { lstatIfPresent } from "./undoPathHelpers.ts";
@@ -26,13 +25,6 @@ const _COMPARED_OMISSIONS: readonly OmissionKind[] = [
   "special",
   "nested-repo",
 ];
-
-/** Lists the paths of some changes. */
-function _listPaths(changes: readonly TreeChange[]): string[] {
-  return changes.map((change) => {
-    return change.path;
-  });
-}
 
 /** Checks whether snapshots leave out what is at a path now, such as a link. */
 async function _isLeftOut(
@@ -53,11 +45,7 @@ async function _isLeftOut(
  */
 async function _captureCurrentFiles(run: UndoRun): Promise<TreeState> {
   const { before, after } = run.pending;
-  const oldPaths = new Set(
-    before.files.map((file) => {
-      return file.path;
-    }),
-  );
+  const oldPaths = new Set(listPaths(before.files));
   const fixFiles: TreeFile[] = [];
   for (const file of after.files) {
     const { path } = file;
@@ -96,14 +84,10 @@ export async function checkProjectFiles(run: UndoRun): Promise<void> {
   const { before, after } = run.pending;
   const currentTree = await _captureCurrentFiles(run);
   const unsettledPaths = new Set(
-    _listPaths(diffTreeStates({ before, after: currentTree })),
+    listPaths(diffTreeStates({ before, after: currentTree })),
   );
   run.unsettledPaths = unsettledPaths;
-  const fixPaths = new Set(
-    run.changes.map((change) => {
-      return change.path;
-    }),
-  );
+  const fixPaths = new Set(listPaths(run.changes));
   const outsideChanges = diffTreeStates({
     before: after,
     after: currentTree,
@@ -135,7 +119,7 @@ export async function checkRestoredFiles(run: UndoRun): Promise<void> {
     return !absentBefore.has(path);
   });
   const paths = new Set([
-    ..._listPaths(diffTreeStates({ before, after: currentTree })),
+    ...listPaths(diffTreeStates({ before, after: currentTree })),
     ...missingPaths,
   ]);
   if (paths.size > 0) {
@@ -184,21 +168,14 @@ export async function checkOmittedFiles(run: UndoRun): Promise<void> {
 /** Reads what the fix's own snapshot stores for each path. */
 export async function loadSnapshotEntries(run: UndoRun): Promise<void> {
   const { scope, pending, io } = run;
-  const { runDirectory } = await assertPrivateBaselineDirectoryChain({
+  const { manifest } = await openSnapshot({
     scope,
-    sourceId: pending.guardRunId,
+    guardRunId: pending.guardRunId,
+    label: "fix",
     io,
   });
-  const manifest = await readCheckpointManifest(runDirectory);
-  if (manifest.cwd !== scope.cwd) {
-    throw new Error("The snapshot of the fix belongs to another folder.");
-  }
   run.omissionsBefore = manifest.omissions;
-  run.entryByPath = new Map(
-    manifest.entries.flatMap((entry) => {
-      return entry.status === "present" ? [[entry.path, entry] as const] : [];
-    }),
-  );
+  run.entryByPath = createSnapshotEntriesByPath(manifest);
 }
 
 /** Reads one stored file, which must be exactly the version before the fix. */

@@ -1,3 +1,4 @@
+import { getErrnoCodeFromError } from "../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
 import type { ProcessExitOutcome, RpcChildState } from "./rpcChild.types.ts";
 import { RPC_CHILD_WORDING } from "./rpcChild.constants.ts";
 import {
@@ -14,12 +15,7 @@ export function defaultKillProcessGroup(
   try {
     process.kill(-pid, signal);
   } catch (error: unknown) {
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === "ESRCH"
-    ) {
+    if (getErrnoCodeFromError(error) === "ESRCH") {
       return;
     }
     throw error;

@@ -17,8 +17,8 @@ import {
   buildReviewResponse,
   createRawFinding,
 } from "../review/__tests__/reviewTestHelpers.ts";
-import type { RawFinding } from "../review/reviewSchemas.ts";
-import { readBuild } from "../store/storeHelpers.ts";
+import type { RawFinding } from "../review/reviewSchemas/reviewSchemas.ts";
+import { readBuild } from "../store/storeHelpers/storeHelpers.ts";
 import {
   DATE_TEST,
   DATE_TEST_SOURCE,

@@ -21,9 +21,9 @@ import {
 } from "./bindGuardsEvidenceStubHelpers.ts";
 import {
   createGuardTestHarness,
-  emitTurnWithTools,
   type GuardTestHarness,
 } from "./bindGuardsTestHelpers.ts";
+import { emitTurnWithTools } from "./bindGuardsTurnTestHelpers.ts";
 
 export {
   abortFakeAgentSession,

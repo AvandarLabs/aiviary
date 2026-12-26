@@ -14,7 +14,7 @@ import type {
   CliPtyStep,
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import type { StepRecord } from "../records/delivery.types.ts";
-import { readBuild } from "../store/storeHelpers.ts";
+import { readBuild } from "../store/storeHelpers/storeHelpers.ts";
 import {
   DATE_TEST_SOURCE,
   EMPTY_REVIEW,

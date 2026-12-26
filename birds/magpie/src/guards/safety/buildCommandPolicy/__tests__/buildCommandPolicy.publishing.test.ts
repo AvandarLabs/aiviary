@@ -153,13 +153,10 @@ describe("build command policy for publishing", () => {
 
   it("asks for a literal subcommand when it cannot know it", () => {
     expect(findBuildRefusal("cargo $STEP")).toBe(
-      "Blocked publishing with cargo: Magpie handles Git and publishing " +
-        "during a build. If this does not publish, write the subcommand " +
-        "literally instead of using an expansion.",
+      "Blocked publishing with cargo: Magpie handles Git and publishing during a build. If this does not publish, write the subcommand literally instead of using an expansion.",
     );
     expect(findBuildRefusal("cargo publish")).toBe(
-      "Blocked publishing with cargo: Magpie handles Git and publishing " +
-        "during a build.",
+      "Blocked publishing with cargo: Magpie handles Git and publishing during a build.",
     );
   });
 

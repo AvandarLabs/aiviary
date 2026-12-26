@@ -53,7 +53,9 @@ function _buildWorkflowHomeArg(
   return resolve(cwd, rawHome);
 }
 
-/** Runs a workflow with a signal that aborts when a person or system stops it. */
+/**
+ * Runs a workflow with a signal that aborts when a person or system stops it.
+ */
 async function _runWithSignals(
   run: (signal: AbortSignal) => Promise<number>,
 ): Promise<number> {

@@ -287,7 +287,9 @@ function _extractBuildPolicyActions(
   ].filter(_isBuildRefusal);
 }
 
-/** Refuses what a command runs through `$@` or `$1`, for all known arguments. */
+/**
+ * Refuses what a command runs through `$@` or `$1`, for all known arguments.
+ */
 function _extractArgumentRefusals(
   options: Readonly<{ words: readonly ShellWord[]; ctx: CommandContext }>,
 ): ShellAction[] {

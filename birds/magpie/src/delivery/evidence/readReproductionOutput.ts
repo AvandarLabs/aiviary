@@ -1,7 +1,7 @@
 import type { FindingRecord } from "../records/delivery.types.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
-import { createCheckFromFinding } from "../schedule/scheduleHelpers.ts";
+import { createCheckFromFinding } from "../schedule/scheduleHelpers/scheduleHelpers.ts";
 import { readStepResults } from "./readStepEvidence.ts";
 
 /**

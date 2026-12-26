@@ -7,10 +7,10 @@ import {
 } from "./buildCommandPolicy.constants.ts";
 
 /** A tool and the words after its name. */
-export type ToolArguments = Readonly<{
+export type ToolArguments = {
   name: string;
   args: readonly ShellWord[];
-}>;
+};
 
 /** Checks whether a word is an option or cargo's `+toolchain`. */
 export function isOption(word: Readonly<ShellWord>): boolean {
@@ -25,7 +25,7 @@ function _mayBeValue(
     previousWord?: ShellWord;
   }>,
 ): boolean {
-  const { name, word, previousWord: previousWord } = options;
+  const { name, word, previousWord } = options;
   if (previousWord === undefined || !/^-./.test(previousWord.value)) {
     return false;
   }
@@ -41,19 +41,19 @@ function _mayBeValue(
 }
 
 /**
- * Lists where the first operand after any of the `starts` may be. The word after
- * an unknown option may be its value or the operand, so for each start the search
- * ends at the first word that can only be the operand.
+ * Lists where the first operand after any of the `starts` may be. The word
+ * after an unknown option may be its value or the operand, so for each start
+ * the search ends at the first word that can only be the operand.
  *
  * Called by `listStartsAfterPath` and `startedCommandHelpers`.
  */
 export function listOperandsFrom(
-  options: ToolArguments & Readonly<{ starts: ReadonlySet<number> }>,
+  options: Readonly<ToolArguments & { starts: ReadonlySet<number> }>,
 ): Array<{ index: number; isCertain: boolean }> {
   const { name, args, starts } = options;
   const operands: Array<{ index: number; isCertain: boolean }> = [];
   let isSearching = false;
-  for (const [index, word] of args.entries()) {
+  args.forEach((word, index) => {
     const previousWord = args[index - 1];
     const isStart = starts.has(index);
     // In `docker --context --context push`, the second one is only a value.
@@ -63,27 +63,27 @@ export function listOperandsFrom(
       !_mayBeValue({ name, word: previousWord, previousWord: args[index - 2] });
     const canBeOperand: boolean = isSearching && !isOption(word) && !isValue;
     const endsSearch: boolean =
-      canBeOperand && !_mayBeValue({ name, word, previousWord: previousWord });
+      canBeOperand && !_mayBeValue({ name, word, previousWord });
     const isCertain = endsSearch || (isStart && !isOption(word));
     if (canBeOperand || isCertain) {
       operands.push({ index, isCertain });
     }
     isSearching = (isSearching && !endsSearch) || (isStart && isOption(word));
-  }
+  });
   return operands;
 }
 
 /**
- * Lists where the arguments after an operand path may start, in order. A dynamic
- * word matches where it can only be the operand.
+ * Lists where the arguments after an operand path may start, in order. A
+ * dynamic word matches where it can only be the operand.
  *
  * Called by `buildRefusalRuleHelpers` and `startedCommandHelpers`.
  */
 export function listStartsAfterPath(
-  options: ToolArguments & Readonly<{ path: readonly string[] }>,
-): ReadonlySet<number> {
+  options: Readonly<ToolArguments & { path: readonly string[] }>,
+): Set<number> {
   const { name, args, path } = options;
-  return path.reduce<ReadonlySet<number>>(
+  return path.reduce<Set<number>>(
     (starts, operand) => {
       const operandNames = operand.split("|");
       const laterStarts = listOperandsFrom({ name, args, starts }).flatMap(

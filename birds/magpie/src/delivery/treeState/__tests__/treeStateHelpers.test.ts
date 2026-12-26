@@ -269,7 +269,7 @@ describe("captureTreeState", () => {
     ).rejects.toThrow("Git repository inspection failed.");
   });
 
-  it("uses the given Git environment", async () => {
+  it("refuses to capture when the given Git environment has no git", async () => {
     const { root, scope } = await createPlanHarness({ git: true });
     await expect(
       captureTreeState({ scope, gitEnv: { PATH: join(root, "no-git") } }),

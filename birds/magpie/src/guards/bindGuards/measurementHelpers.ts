@@ -1,9 +1,9 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { BuildGuardRuntime } from "../../delivery/buildChild/buildChild.types.ts";
-import { MAGPIE_BUILD_MEASURE_COMMAND } from "../../delivery/buildChild/buildStatusHelpers.ts";
+import { MAGPIE_BUILD_MEASURE_COMMAND } from "../../delivery/buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import type { Run } from "./bindGuards.types.ts";
 import { isRunOwnedActive } from "./evidenceEligibilityHelpers.ts";
-import { abortRunForBaselineFailure } from "./evidenceHooksHelpers/checksLoadingHelpers.ts";
+import { abortRunForBaselineFailure } from "./evidenceHooksHelpers/baselineAbortHelpers.ts";
 import { startChecks } from "./evidenceHooksHelpers/evidenceHooksHelpers.ts";
 import {
   isSessionActiveAndUnblocked,

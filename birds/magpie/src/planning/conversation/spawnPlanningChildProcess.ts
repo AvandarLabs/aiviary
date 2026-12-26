@@ -1,5 +1,5 @@
 import type { ConversationChildProcess } from "../../rpcChild/rpcChild.types.ts";
-import { spawnMagpieRpcChild } from "../../rpcChild/spawnMagpieRpcChild.ts";
+import { spawnMagpieRpcChild } from "../../rpcChild/spawnMagpieRpcChild/spawnMagpieRpcChild.ts";
 import { buildPlanningChildArgvSuffixFromIdentity } from "../readPolicy/readPolicyArgvHelpers.ts";
 import type { OpenConversationOptions } from "./conversation.types.ts";
 

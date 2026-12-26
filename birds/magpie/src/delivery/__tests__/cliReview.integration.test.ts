@@ -23,12 +23,12 @@ import { buildConversationPreloadHref } from "../../planning/__tests__/planningC
 import { createPlanningScope } from "../../planning/workspace/workspaceHelpers.ts";
 import { MAGPIE_MAIN_PATH } from "../../runtime/__tests__/cliFixture/cliFixture.constants.ts";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
-import { reproduceFindings } from "../review/reproduceFindings.ts";
+import { reproduceFindings } from "../review/reproduceFindings/reproduceFindings.ts";
 import {
   buildReviewResponse,
   createRawFinding,
 } from "../review/__tests__/reviewTestHelpers.ts";
-import { runReview } from "../review/runReview.ts";
+import { runReview } from "../review/runReview/runReview.ts";
 import { saveRound } from "../review/saveRound.ts";
 import { closeConversation } from "../runDelivery/buildStopHelpers.ts";
 import { openStageConversation } from "../runDelivery/openStageConversation.ts";
@@ -44,13 +44,6 @@ import {
   diffTreeStates,
 } from "../treeState/treeStateHelpers.ts";
 import { createFinding, createRound } from "./buildRecordTestHelpers.ts";
-
-type ReviewHarness = {
-  fixture: CliFixture;
-  chat: ReturnType<typeof vi.fn>;
-  context: DeliveryContext;
-  lines: string[];
-};
 
 const _fixtures: CliFixture[] = [];
 
@@ -125,7 +118,12 @@ async function _buildChange(context: DeliveryContext): Promise<void> {
 /** Creates a build with one change that waits for its review. */
 async function _createHarness(
   chatSteps: Parameters<typeof createScriptedChatHandler>[0],
-): Promise<ReviewHarness> {
+): Promise<{
+  fixture: CliFixture;
+  chat: ReturnType<typeof vi.fn>;
+  context: DeliveryContext;
+  lines: string[];
+}> {
   const chat = vi.fn(createScriptedChatHandler(chatSteps));
   const fixture = await createTrackedFixture({
     tracked: _fixtures,
@@ -288,7 +286,7 @@ describe("a review with real children", () => {
     ],
     ["kills the child", "kill -9 $PPID\nsleep 5\n", /./],
   ])(
-    "runs a command that %s only once",
+    "stops and leaves unverified a command that %s",
     async (_name, script, reason) => {
       const { context, fixture } = await _createHarness([]);
       const scriptPath = join(fixture.root, "finding.sh");

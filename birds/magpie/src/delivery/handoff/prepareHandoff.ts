@@ -1,16 +1,16 @@
 import { createHash } from "node:crypto";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { FrozenDraftRecord } from "../../planning/store/store.types.ts";
-import { findGitMove } from "../gitState/gitMoveHelpers.ts";
-import { readGitPins } from "../gitState/gitStateHelpers.ts";
+import { findGitMove } from "../gitState/gitMoveHelpers/gitMoveHelpers.ts";
+import { readGitPins } from "../gitState/gitStateHelpers/gitStateHelpers.ts";
 import type {
   BuildRecord,
   GitPins,
   TreeState,
 } from "../records/delivery.types.ts";
 import {
-  captureTreeState,
-  diffTreeStates,
+  compareWithSavedFiles,
+  listPaths,
 } from "../treeState/treeStateHelpers.ts";
 import type {
   GitHubContext,
@@ -22,11 +22,11 @@ import {
   buildBranchName,
   buildHandoffBody,
   buildHandoffTitle,
-} from "./handoffTextHelpers.ts";
-import { listHandoffFiles } from "./listHandoffFiles.ts";
-import { deriveOffer } from "./offerHelpers.ts";
-import { createTextRedactor } from "./quoteTextHelpers.ts";
-import { readGitHubContext } from "./readGitHubContext.ts";
+} from "./handoffTextHelpers/handoffTextHelpers.ts";
+import { listHandoffFiles } from "./listHandoffFiles/listHandoffFiles.ts";
+import { deriveOffer } from "./offerHelpers/offerHelpers.ts";
+import { createTextRedactor } from "./quoteTextHelpers/quoteTextHelpers.ts";
+import { readGitHubContext } from "./readGitHubContext/readGitHubContext.ts";
 
 type PrepareHandoffOptions = {
   scope: WorkspaceScope;
@@ -35,29 +35,26 @@ type PrepareHandoffOptions = {
   build: Readonly<BuildRecord>;
 };
 
+type CreateHandoffOptions = PrepareHandoffOptions & {
+  git: GitHubContext;
+  pins: GitPins;
+  currentFiles: TreeState;
+  handoffFiles: HandoffFiles;
+  draftReasons: readonly string[];
+};
+
 const _MAX_LISTED_PATHS = 20;
-const _NO_FILES: HandoffFiles = { files: [], leftOutPaths: [], mixedPaths: [] };
 
 /** Reads the files, and refuses any that the final run has not seen. */
 async function _readCheckedFiles(
   options: Readonly<PrepareHandoffOptions>,
 ): Promise<TreeState> {
-  const { scope, build } = options;
-  const { buildId, savedTree } = build;
-  if (savedTree === undefined) {
-    throw new Error(`Build ${buildId} has not saved its files.`);
-  }
-  const files = await captureTreeState({ scope, retained: savedTree });
-  const changedPaths = diffTreeStates({ before: savedTree, after: files }).map(
-    (change) => {
-      return change.path;
-    },
-  );
+  const { files, changedPaths } = await compareWithSavedFiles(options);
   if (changedPaths.length > 0) {
     // Whoever prints or saves this error escapes it.
     const listedPaths = changedPaths.slice(0, _MAX_LISTED_PATHS).join(", ");
     throw new Error(
-      `${changedPaths.length} files changed since the final run of build ${buildId}: ${listedPaths}`,
+      `${changedPaths.length} files changed since the final run of build ${options.build.buildId}: ${listedPaths}`,
     );
   }
   return files;
@@ -99,7 +96,7 @@ function _createText(
   options: Readonly<
     PrepareHandoffOptions & {
       handoffFiles: HandoffFiles;
-      draftReasons: string[];
+      draftReasons: readonly string[];
     }
   >,
 ): Pick<Handoff, "title" | "body"> {
@@ -120,26 +117,14 @@ function _createText(
       build,
       draft,
       draftReasons,
-      commitPaths: handoffFiles.files.map((file) => {
-        return file.path;
-      }),
+      commitPaths: listPaths(handoffFiles.files),
       redact,
     }),
   };
 }
 
 /** Puts everything together that the person is going to confirm. */
-function _createHandoff(
-  options: Readonly<
-    PrepareHandoffOptions & {
-      git: GitHubContext;
-      pins: GitPins;
-      currentFiles: TreeState;
-      handoffFiles: HandoffFiles;
-      draftReasons: string[];
-    }
-  >,
-): Handoff {
+function _createHandoff(options: Readonly<CreateHandoffOptions>): Handoff {
   const { build, draft, git, pins, handoffFiles, draftReasons } = options;
   const { branch, head, remote, repository, pushAddress, base } = git;
   if (
@@ -156,7 +141,7 @@ function _createHandoff(
     buildId: build.buildId,
     ..._createText(options),
     isDraft: draftReasons.length > 0,
-    draftReasons,
+    draftReasons: [...draftReasons],
     remote,
     repository,
     ...(pushAddress === undefined ? {} : { pushAddress }),
@@ -188,9 +173,9 @@ export async function prepareHandoff(
   const currentFiles = await _readCheckedFiles(options);
   const pins = await _readUnmovedGit(options);
   const git = await readGitHubContext({ scope, env, build, pins });
-  const handoffFiles =
+  const handoffFiles: HandoffFiles =
     pins === undefined
-      ? _NO_FILES
+      ? { files: [], leftOutPaths: [], mixedPaths: [] }
       : await listHandoffFiles({
           scope,
           env,

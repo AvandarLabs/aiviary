@@ -104,7 +104,7 @@ describe("magpie --magpie-build", () => {
     expect(readDeliveryFailure(closedAgain)).toContain("already closed");
   }, 180_000);
 
-  it("reports files outside the plan, idle tasks, and old failures", async () => {
+  it("reports files outside the plan, uncommitted files, and old failures", async () => {
     const project = await createDeliveryProject({
       tracked: _fixtures,
       checks: [DATE_TEST, { id: "old", command: "node -e 'process.exit(3)'" }],

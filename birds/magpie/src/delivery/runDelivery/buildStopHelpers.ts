@@ -2,7 +2,7 @@ import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
 import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
 import type { BuildConversation } from "../conversation/buildConversation.types.ts";
 import type { StepRecord, StopRecord } from "../records/delivery.types.ts";
-import { buildStepFix } from "../runStep/buildStepFix.ts";
+import { buildStepFix } from "../runStep/buildStepFix/buildStepFix.ts";
 import { BuildStopError } from "../runStep/buildStopError.ts";
 import type { DeliveryContext, StepResult } from "../runStep/runStep.types.ts";
 import {
@@ -11,6 +11,16 @@ import {
 } from "../treeState/treeStateHelpers.ts";
 import type { SavedStop } from "./runDelivery.types.ts";
 import { createTasksWithPaths } from "./taskPathHelpers.ts";
+
+type StopAfterStepOptions = {
+  context: DeliveryContext;
+  conversation: BuildConversation;
+  result: StepResult;
+  /** Replaces the step's own reason. It must be safe to print. */
+  reason?: string;
+  /** Replaces the checks that the step's own rows blame. */
+  failingIds?: readonly string[];
+};
 
 /**
  * Names the checks that kept a step from being good enough.
@@ -94,18 +104,11 @@ async function _saveFilesAfterExit(
  * Closes the child first, so that the saved files are the last ones.
  */
 export async function stopAfterStep(
-  options: Readonly<{
-    context: DeliveryContext;
-    conversation: BuildConversation;
-    result: StepResult;
-    /** Replaces the step's own reason. It must be safe to print. */
-    reason?: string;
-    /** Replaces the checks that the step's own rows blame. */
-    failingIds?: string[];
-  }>,
+  options: Readonly<StopAfterStepOptions>,
 ): Promise<never> {
   const { context, conversation, result } = options;
   const { step } = result;
+  const { failingIds = _findProblemIds(step) } = options;
   await closeConversation(conversation);
   await _saveFilesAfterExit({ context, step });
   throw new BuildStopError({
@@ -117,7 +120,7 @@ export async function stopAfterStep(
         record: context.getBuild().record,
         evidence: result.evidence,
       }),
-      failingIds: options.failingIds ?? _findProblemIds(step),
+      failingIds: [...failingIds],
     },
     guardRunId: step.guardRunId,
   });

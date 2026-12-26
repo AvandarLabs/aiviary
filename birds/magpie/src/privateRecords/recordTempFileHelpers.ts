@@ -1,4 +1,3 @@
-import { constants as fsConstants } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
@@ -13,6 +12,7 @@ import type {
   RecordCollection,
 } from "./privateRecords.types.ts";
 import {
+  EXCLUSIVE_WRITE_FLAGS,
   PRIVATE_FILE_MODE,
   RECORD_WORDING,
 } from "./privateRecords.constants.ts";
@@ -22,12 +22,6 @@ import {
   buildRecordFileLabel,
   capitalizeLabel,
 } from "./recordPrimitivesHelpers.ts";
-
-const TEMP_OPEN_FLAGS =
-  fsConstants.O_WRONLY |
-  fsConstants.O_CREAT |
-  fsConstants.O_EXCL |
-  fsConstants.O_NOFOLLOW;
 
 /** Options for staging one bounded payload beside its target file. */
 export type TempFileWriteOptions = HeldRecordContext & {
@@ -204,7 +198,7 @@ async function _writeAndCloseTempFile(
     await assertHeldLockIntact(options);
     handle = await options.io.open(
       options.tempPath,
-      TEMP_OPEN_FLAGS,
+      EXCLUSIVE_WRITE_FLAGS,
       PRIVATE_FILE_MODE,
     );
     wasCreated = true;

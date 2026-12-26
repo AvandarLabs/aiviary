@@ -25,7 +25,7 @@ import { createPlanHarness } from "../../../planning/store/__tests__/storeTestHe
 import type { RecordIo } from "../../../privateRecords/privateRecords.types.ts";
 import { createWorkspaceBuild } from "../../__tests__/deliveryTestHelpers.ts";
 import type { PendingUndo, TreeState } from "../../records/delivery.types.ts";
-import { createBuild } from "../../store/storeHelpers.ts";
+import { createBuild } from "../../store/storeHelpers/storeHelpers.ts";
 import { captureTreeState } from "../../treeState/treeStateHelpers.ts";
 import type { UndoResult } from "../undo.types.ts";
 import { undoFix } from "../undoFix.ts";
@@ -36,7 +36,7 @@ export type RejectedFix = {
   cwd: string;
   scope: WorkspaceScope;
   pending: PendingUndo;
-  /** The real M4 snapshot from before the fix. */
+  /** The real checkpoint snapshot from before the fix. */
   snapshotDirectory: string;
   /** Where the undo must keep the versions that the fix left. */
   copiesDirectory: string;
@@ -118,6 +118,42 @@ async function _ignoreAfterScan(
   return scannedFiles;
 }
 
+/** Writes the files from before the build, and commits them with `git`. */
+async function _writeFirstFiles(
+  options: Readonly<
+    Pick<RejectedFixOptions, "prepare" | "git"> & {
+      cwd: string;
+      files: Readonly<Record<string, string>>;
+    }
+  >,
+): Promise<void> {
+  const { cwd, files, prepare, git } = options;
+  await writeFiles({ cwd, files });
+  await prepare?.(cwd);
+  if (git === true) {
+    await runCheckpointGit({ repositoryDirectory: cwd, args: ["add", "."] });
+    await runCheckpointGit({
+      repositoryDirectory: cwd,
+      args: ["commit", "-m", "files"],
+    });
+  }
+}
+
+/** Takes a real snapshot of a project, and returns its folder. */
+async function _captureSnapshot(
+  options: Readonly<{ cwd: string; home: string }>,
+): Promise<string> {
+  const { cwd, home } = options;
+  const launchRoot = join(home, "launch-0123456789abcdef");
+  for (const name of ["package", "home", "tmp"]) {
+    await mkdir(join(launchRoot, name), { recursive: true });
+  }
+  const { directory } = await capture(
+    await createWorkspace({ cwd, packageDir: join(launchRoot, "package") }),
+  );
+  return directory;
+}
+
 /** Creates a project, a real snapshot of it, and a fix that must be undone. */
 export async function createRejectedFix(
   options: Readonly<RejectedFixOptions> = {},
@@ -132,34 +168,18 @@ export async function createRejectedFix(
     applyFix = _applyDefaultFix,
   } = options;
   const { root, cwd, home, scope } = await createPlanHarness({ git });
-  await writeFiles({ cwd, files });
-  await prepare?.(cwd);
-  if (git === true) {
-    const commit = [
-      ["add", "."],
-      ["commit", "-m", "files"],
-    ] as const;
-    for (const args of commit) {
-      await runCheckpointGit({ repositoryDirectory: cwd, args });
-    }
-  }
+  await _writeFirstFiles({ cwd, files, prepare, git });
   await writeFiles({ cwd, files: uncommittedFiles });
   const scannedFiles = await _ignoreAfterScan({
     scope,
     files: ignoredFiles,
     rules: ignoreRules,
   });
-  const launchRoot = join(home, "launch-0123456789abcdef");
-  for (const name of ["package", "home", "tmp"]) {
-    await mkdir(join(launchRoot, name), { recursive: true });
-  }
   const { record } = await createBuild({
     scope,
     build: createWorkspaceBuild({ scope }),
   });
-  const { directory } = await capture(
-    await createWorkspace({ cwd, packageDir: join(launchRoot, "package") }),
-  );
+  const directory = await _captureSnapshot({ cwd, home });
   const before = await captureTreeState({ scope, retained: scannedFiles });
   await applyFix(cwd);
   const pending: PendingUndo = {

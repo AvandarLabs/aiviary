@@ -7,11 +7,11 @@ import type {
 } from "../shellWrapperRuleHelpers/wrapperContextHelpers.ts";
 
 /** One simple command of a script and the operator that ends it. */
-export type ScriptSegment = Readonly<{
+export type ScriptSegment = {
   words: readonly ShellWord[];
   redirects: readonly ParsedRedirect[];
   trailingOperator: string | undefined;
-}>;
+};
 
 /** What `$@` and the input are when nothing is known about them. */
 export const NO_SCRIPT_INPUTS: ScriptInputs = {
@@ -35,7 +35,9 @@ const _GROUP_END_WORDS = new Set(["fi", "done", "esac", "exec"]);
 /** What following any text costs, however short it is. */
 const _MIN_FOLLOW_COST = 10;
 
-/** Takes the cost of some text off the budget, and checks that it was enough. */
+/**
+ * Takes the cost of some text off the budget, and checks that it was enough.
+ */
 function _spendBudget(
   options: Readonly<{ budget: FollowBudget; textLength: number }>,
 ): boolean {
@@ -45,9 +47,7 @@ function _spendBudget(
 }
 
 /** Lists the names of the functions that a script defines. */
-function _listFunctionNames(
-  segments: readonly ScriptSegment[],
-): ReadonlySet<string> {
+function _listFunctionNames(segments: readonly ScriptSegment[]): Set<string> {
   const names = segments.map(({ words, trailingOperator }) => {
     if (words[0]?.value === "function") {
       return words[1]?.value;
@@ -68,7 +68,7 @@ function _listArgumentLists(
     segments: readonly ScriptSegment[];
     functionNames: ReadonlySet<string>;
   }>,
-): Array<readonly ShellWord[]> {
+): ShellWord[][] {
   const { segments, functionNames } = options;
   return segments.flatMap(({ words }) => {
     const callIndex = words.findIndex((word) => {
@@ -165,16 +165,18 @@ export function redirectScriptInputs(
     : inputs;
 }
 
-/** A list that starts with `$0`, after a `shift` that dropped some arguments. */
-type ShiftedArguments = Readonly<{
+/**
+ * A list that starts with `$0`, after a `shift` that dropped some arguments.
+ */
+type ShiftedArguments = {
   argumentList: readonly ShellWord[];
   offset: number;
-}>;
+};
 
 /** Replaces a word such as `$@` or `$1` by the arguments that it stands for. */
 function _expandArgumentWord(
-  options: ShiftedArguments & Readonly<{ word: ShellWord }>,
-): readonly ShellWord[] {
+  options: Readonly<ShiftedArguments & { word: ShellWord }>,
+): ShellWord[] {
   const { word, argumentList, offset } = options;
   if (!word.hasExpansion) {
     return [word];
@@ -196,10 +198,13 @@ function _expandArgumentWord(
   return argument === undefined ? [] : [argument];
 }
 
-/** Lists the words of a command with the arguments put in, within the budget. */
+/**
+ * Lists the words of a command with the arguments put in, within the budget.
+ */
 function _expandCommand(
-  options: ShiftedArguments &
-    Readonly<{ words: readonly ShellWord[]; budget: FollowBudget }>,
+  options: Readonly<
+    ShiftedArguments & { words: readonly ShellWord[]; budget: FollowBudget }
+  >,
 ): ShellWord[] | undefined {
   const { words, argumentList, offset, budget } = options;
   const parts: Array<readonly ShellWord[]> = [];

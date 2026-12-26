@@ -142,14 +142,14 @@ describe("authorize guarded Git commands and subshell context", () => {
   });
 
   it("classifies git push --mirror as destructive and denies in headless mode", async () => {
-    expect(parseShellActions("git push --mirror origin")).toEqual([
+    expect(parseShellActions({ command: "git push --mirror origin" })).toEqual([
       expect.objectContaining({
         kind: "git-force-push",
         destructive: true,
         alwaysConfirm: true,
       }),
     ]);
-    expect(parseShellActions("git push --mirror")).toEqual([
+    expect(parseShellActions({ command: "git push --mirror" })).toEqual([
       expect.objectContaining({
         kind: "git-force-push",
         destructive: true,

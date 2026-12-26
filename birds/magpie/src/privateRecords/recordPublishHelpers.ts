@@ -100,15 +100,10 @@ export async function replaceRecordFile(
   return _syncAndVerifyPublishedFile(publication);
 }
 
-/**
- * Runs pre-link validations, samples `signal` synchronously inside temp-file
- * cleanup protection, and submits the exclusive `link()` commit point.
- */
+/** Submits the publication commit point, or cleans up the temp file. */
 async function _validateAndSubmitExclusiveLink(
   publication: Readonly<StagedPublication>,
 ): Promise<void> {
-  let linkPromise: Promise<void>;
-  let submitted = false;
   try {
     await publication.beforeLink?.();
     await assertStagedRecordTempFile(publication);
@@ -123,24 +118,16 @@ async function _validateAndSubmitExclusiveLink(
         { cause: publication.signal.reason },
       );
     }
-    publication.lock.markAmbiguous(`${publication.filePrefix}-publish`);
-    submitted = true;
-    linkPromise = publication.io.link(
-      publication.tempPath,
-      publication.targetPath,
-    );
   } catch (error: unknown) {
-    if (!submitted) {
-      await cleanupFailedRecordTempFile({ ...publication, wasCreated: true });
-    }
+    await cleanupFailedRecordTempFile({ ...publication, wasCreated: true });
     throw error;
   }
-  await linkPromise;
+  publication.lock.markAmbiguous(`${publication.filePrefix}-publish`);
+  await publication.io.link(publication.tempPath, publication.targetPath);
 }
 
 /**
- * Publishes one immutable record file exclusively under the held lock via
- * synced temp file, `link`, `unlink`, and directory sync without ever
+ * Publishes one immutable record file under the held lock without ever
  * overwriting an existing target.
  *
  * The synchronous `link()` submission after final lock validation is the

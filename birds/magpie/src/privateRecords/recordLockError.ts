@@ -8,7 +8,7 @@ export class RecordLockedError extends Error {
   readonly fix: string;
 
   /** Identifies the locked record, keeping a failed open as the cause. */
-  constructor(ref: RecordDescriptor, options?: ErrorOptions) {
+  constructor(ref: Readonly<RecordDescriptor>, options?: ErrorOptions) {
     const { workflow } = RECORD_WORDING[ref.collection];
     super(
       `${buildRecordTitle(ref)} is locked by another writer or a leftover lock.`,

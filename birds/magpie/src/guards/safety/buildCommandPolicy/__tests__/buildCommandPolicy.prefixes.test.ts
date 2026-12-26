@@ -6,7 +6,7 @@ const REFUSAL_PATTERN = /Magpie handles Git and publishing/;
 
 /** Checks whether an ordinary launch reports a build refusal. */
 function _hasOrdinaryBuildRefusal(command: string): boolean {
-  return parseShellActions(command).some((action) => {
+  return parseShellActions({ command }).some((action) => {
     return action.kind === "build-refused";
   });
 }

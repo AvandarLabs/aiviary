@@ -49,38 +49,33 @@ export function findWorkspaceBoundaryProblem(
   options: Readonly<{ workspace: Workspace; title: string }>,
 ): string | undefined {
   const { workspace, title } = options;
+  const { cwd, isCaseInsensitive } = workspace;
   if (workspace.git.status === "error") {
     return workspace.git.reason;
   }
-  const isCaseInsensitive = workspace.isCaseInsensitive;
-  const protectedRoots = [workspace.cwd, workspace.lexicalCwd];
   if (workspace.git.status === "repo") {
     const { topLevel, gitDir, gitCommonDir } = workspace.git;
     if (
-      isPathWithin({
-        parent: gitDir,
-        child: workspace.cwd,
-        isCaseInsensitive,
-      }) ||
-      isPathWithin({
-        parent: gitCommonDir,
-        child: workspace.cwd,
-        isCaseInsensitive,
-      })
+      isPathWithin({ parent: gitDir, child: cwd, isCaseInsensitive }) ||
+      isPathWithin({ parent: gitCommonDir, child: cwd, isCaseInsensitive })
     ) {
       return `${title} workspace cwd must not reside inside a Git admin directory.`;
     }
-    if (
-      !isPathWithin({
-        parent: topLevel,
-        child: workspace.cwd,
-        isCaseInsensitive,
-      })
-    ) {
+    if (!isPathWithin({ parent: topLevel, child: cwd, isCaseInsensitive })) {
       return `${title} workspace cwd lies outside its Git top-level.`;
     }
-    protectedRoots.push(topLevel, gitDir, gitCommonDir);
   }
+  const protectedRoots = [
+    workspace.cwd,
+    workspace.lexicalCwd,
+    ...(workspace.git.status === "repo"
+      ? [
+          workspace.git.topLevel,
+          workspace.git.gitDir,
+          workspace.git.gitCommonDir,
+        ]
+      : []),
+  ];
   return _hasHomeBoundaryOverlap({ workspace, protectedRoots })
     ? "Bird home must not overlap workspace cwd, repository, or Git admin roots."
     : undefined;

@@ -6,7 +6,7 @@ import type { BuildGuardRuntime } from "../../delivery/buildChild/buildChild.typ
 import {
   MAGPIE_BUILD_STATUS_KEY,
   formatBuildStatusText,
-} from "../../delivery/buildChild/buildStatusHelpers.ts";
+} from "../../delivery/buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import { saveSeenPaths } from "../../delivery/evidence/seenPathsHelpers.ts";
 import type { StepOutcome } from "../../delivery/records/delivery.types.ts";
 import { sanitizeReasonText } from "../evidence/completion/completionHelpers.ts";
@@ -119,6 +119,13 @@ export async function didTimeoutChangeFiles(
 }
 
 /**
+ * Checks for an ordinary failure, not a signal or a command that cannot run.
+ */
+export function isReproducingExitCode(exitCode: number | undefined): boolean {
+  return exitCode !== undefined && exitCode >= 1 && exitCode <= 125;
+}
+
+/**
  * Finds why a fix must not start: the check that shows the finding did not
  * fail.
  *
@@ -147,7 +154,7 @@ export function findNotReproducedReason(
       ? undefined
       : `Check ${requiredId} did not finish before the fix, so the finding was not reproduced. ${pass.reason}`;
   }
-  return exitCode !== undefined && exitCode >= 1 && exitCode <= 125
+  return isReproducingExitCode(exitCode)
     ? undefined
     : `Check ${requiredId} did not fail before the fix (exit ${exitCode ?? "unknown"}), so the finding was not reproduced.`;
 }

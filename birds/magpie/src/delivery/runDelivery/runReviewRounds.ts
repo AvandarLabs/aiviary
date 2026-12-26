@@ -1,23 +1,17 @@
 import type { RoundRecord } from "../records/delivery.types.ts";
-import { reproduceFindings } from "../review/reproduceFindings.ts";
-import { runReview } from "../review/runReview.ts";
+import { reproduceFindings } from "../review/reproduceFindings/reproduceFindings.ts";
+import { runReview } from "../review/runReview/runReview.ts";
 import { saveRound } from "../review/saveRound.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
-import { findNextStage } from "../schedule/findNextStage.ts";
-import { decideAfterRound } from "../schedule/reviewLoopHelpers.ts";
+import { findNextStage } from "../schedule/findNextStage/findNextStage.ts";
+import { decideAfterRound } from "../schedule/reviewLoopHelpers/reviewLoopHelpers.ts";
 import type { Stage } from "../schedule/schedule.types.ts";
-import { planFinalChecks } from "../schedule/scheduleHelpers.ts";
+import { planFinalChecks } from "../schedule/scheduleHelpers/scheduleHelpers.ts";
 import { assertNotInterrupted, closeConversation } from "./buildStopHelpers.ts";
 import { openStageConversation } from "./openStageConversation.ts";
-import { runFixStage } from "./runFixStage.ts";
-import { runTaskStage } from "./runTaskStage.ts";
+import { runFixStage } from "./runFixStage/runFixStage.ts";
+import { runTaskStage } from "./runTaskStage/runTaskStage.ts";
 import { finishPendingUndo } from "./undoRejectedFix.ts";
-
-/** A stage between the post-task run and the final run. */
-type ReviewStage = Extract<
-  Stage,
-  { kind: "undo" | "review" | "reproduce" | "fix" }
->;
 
 /** Returns the round that a build is in. */
 function _getLatestRound(context: DeliveryContext): RoundRecord {
@@ -43,9 +37,13 @@ async function _runFix(
   await runFixStage({ context, round, finding });
 }
 
-/** Runs one stage. Each one opens and closes a child of its own. */
+/** Runs one stage. A child that it opens is closed before this returns. */
 async function _runReviewStage(
-  options: Readonly<{ context: DeliveryContext; stage: Readonly<ReviewStage> }>,
+  options: Readonly<{
+    context: DeliveryContext;
+    /** A stage between the post-task run and the final run. */
+    stage: Extract<Stage, { kind: "undo" | "review" | "reproduce" | "fix" }>;
+  }>,
 ): Promise<void> {
   const { context, stage } = options;
   switch (stage.kind) {
@@ -62,7 +60,9 @@ async function _runReviewStage(
   }
 }
 
-/** Saves and prints why no other round follows. A repeated call does nothing. */
+/**
+ * Saves and prints why no other round follows. A repeated call does nothing.
+ */
 async function _endReviewLoop(context: DeliveryContext): Promise<void> {
   const round = _getLatestRound(context);
   const decision = decideAfterRound(context.getBuild().record);

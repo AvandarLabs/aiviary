@@ -180,7 +180,7 @@ describe("build command policy inside other commands", () => {
       /too many wrappers: Magpie handles Git and publishing/,
     );
     expect(
-      parseShellActions(command).some((action) => {
+      parseShellActions({ command }).some((action) => {
         return action.kind === "build-refused";
       }),
     ).toBe(false);
@@ -190,7 +190,7 @@ describe("build command policy inside other commands", () => {
     `${"command ".repeat(15)}npm test`,
     `${"env A=1 ".repeat(15)}git status`,
     `npx ${"env ".repeat(15)}git log`,
-  ])("follows the wrappers in %s", (command) => {
+  ])("allows a harmless command behind many wrappers in %s", (command) => {
     expect(findBuildRefusal(command)).toBeUndefined();
   });
 
@@ -206,14 +206,14 @@ describe("build command policy inside other commands", () => {
     (command, reason) => {
       expect(findBuildRefusal(command)).toMatch(reason);
       expect(
-        parseShellActions(command).some((action) => {
+        parseShellActions({ command }).some((action) => {
           return action.kind === "build-refused";
         }),
       ).toBe(false);
     },
   );
 
-  it("checks a long list of files", () => {
+  it("refuses git add but allows prettier on 5000 files", () => {
     const files = "src/file.ts ".repeat(5000);
     expect(findBuildRefusal(`npx prettier ${files}`)).toBeUndefined();
     expect(findBuildRefusal(`git add ${files}`)).toMatch(REFUSAL_PATTERN);

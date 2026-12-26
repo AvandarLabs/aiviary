@@ -160,11 +160,32 @@ function _formatResultOffer(result: Readonly<DeliveryResult>): string[] {
   });
 }
 
+/** Formats the address of the pull request, if there is one. */
+function _formatPullRequest(pullRequestUrl: string | undefined): string[] {
+  return pullRequestUrl === undefined
+    ? []
+    : [`Pull request: ${escapeForDisplay(pullRequestUrl)}`];
+}
+
+/** Formats where and why a build stopped, if it did. */
+function _formatStop(
+  options: Readonly<{ stop: StopRecord | undefined; buildId: string }>,
+): string[] {
+  const { stop, buildId } = options;
+  return stop === undefined
+    ? []
+    : [
+        `Stopped at ${stop.stage}: ${stop.reason}`,
+        ..._formatFailingIds(stop),
+        ..._formatFix({ stop, buildId }),
+      ];
+}
+
 /**
  * Formats a build's report for a terminal.
  *
- * All saved text is escaped here, except the stop, which was escaped before it
- * was saved.
+ * Saved text is escaped here, except the stop, the finding reasons and the
+ * reasons that a review ended, which are printed as saved.
  */
 export function formatReportForTerminal(
   result: Readonly<DeliveryResult>,
@@ -174,9 +195,7 @@ export function formatReportForTerminal(
   const { reviewRounds, stop, directories, pullRequestUrl } = report;
   const lines = [
     `Build ${buildId} is ${state}.`,
-    ...(pullRequestUrl === undefined
-      ? []
-      : [`Pull request: ${escapeForDisplay(pullRequestUrl)}`]),
+    ..._formatPullRequest(pullRequestUrl),
     `Goal: ${escapeForDisplay(goal)}`,
     ..._formatSection({ title: "Tasks:", lines: tasks.flatMap(_formatTask) }),
     ..._formatSection({
@@ -196,13 +215,7 @@ export function formatReportForTerminal(
       title: "Accepted changes:",
       lines: handEdits.map(_formatHandEdit),
     }),
-    ...(stop === undefined
-      ? []
-      : [
-          `Stopped at ${stop.stage}: ${stop.reason}`,
-          ..._formatFailingIds(stop),
-          ..._formatFix({ stop, buildId }),
-        ]),
+    ..._formatStop({ stop, buildId }),
     ..._formatSection({
       title: "Private records:",
       lines: directories.map((directory) => {

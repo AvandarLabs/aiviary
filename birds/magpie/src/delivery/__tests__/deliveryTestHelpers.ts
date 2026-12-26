@@ -26,7 +26,7 @@ type SeedPlanOptions = {
   tasks?: readonly PlanTask[];
 };
 
-/** Saves a plan through M6's real store and leaves it undecided. */
+/** Saves a plan through the real planning store and leaves it undecided. */
 export async function seedPendingPlan(
   options: Readonly<SeedPlanOptions>,
 ): Promise<SavedPlan> {
@@ -58,7 +58,7 @@ export async function seedPendingPlan(
   });
 }
 
-/** Saves a plan and decides it through M6's real `decidePlan`. */
+/** Saves a plan and decides it through the real `decidePlan`. */
 export async function seedDecidedPlan(
   options: Readonly<SeedPlanOptions & { decision: "approved" | "declined" }>,
 ): Promise<SavedPlan> {

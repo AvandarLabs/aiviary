@@ -122,7 +122,7 @@ describe("bindGuards build steps", () => {
     { name: "an older step", next: 3 },
     { name: "a skipped step", next: 6 },
   ])(
-    "refuses $name, whatever number came first",
+    "refuses $name after a first step numbered 4",
     async ({ next: nextStepNumber }) => {
       const { harness, runChecksFn } = await createBuildHarness({
         steps: [
@@ -208,7 +208,7 @@ describe("bindGuards build steps", () => {
     expect(ledgerCheckIds).toEqual([["dates"], ["types"]]);
   });
 
-  it("names the build in the step it reads and the checkpoint in its status", async () => {
+  it("reads the step in the bird home and names the build and checkpoint in its status", async () => {
     const { harness, fixture, readStep, openLedgerFn } =
       await createBuildHarness({
         steps: [createBuildStep({ checks: [_TYPES] })],
@@ -217,7 +217,7 @@ describe("bindGuards build steps", () => {
 
     await runBuildPrompt({ harness });
 
-    expect(readStep.mock.calls[0]?.[0].scope.birdHome).toBe(fixture.birdHome);
+    expect(readStep.mock.calls[0]?.[0].birdHome).toBe(fixture.birdHome);
     const checkpoint = openLedgerFn.mock.calls[0]?.[0].checkpoint;
     const ledger = await readFile(
       join(checkpoint?.directory ?? "", "ledger.jsonl"),

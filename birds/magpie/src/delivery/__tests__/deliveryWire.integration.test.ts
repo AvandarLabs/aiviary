@@ -30,9 +30,6 @@ import {
 
 const _fixtures: CliFixture[] = [];
 
-/** One stage of a build that asks the model, with its scripted turns. */
-type ModelStage = { name: string; chatSteps: ScriptedChatStep[] };
-
 /** What one stage adds to an ordinary launch, and how much work it was. */
 type StageCost = {
   name: string;
@@ -46,7 +43,8 @@ type StageCost = {
   elapsedMs: number;
 };
 
-const _MODEL_STAGES: ModelStage[] = [
+/** The stages of a build that ask the model, with their scripted turns. */
+const _MODEL_STAGES: Array<{ name: string; chatSteps: ScriptedChatStep[] }> = [
   { name: "T1", chatSteps: createTestTurns() },
   { name: "T2", chatSteps: createSourceTurns("fixed\nbug one\n") },
   {
@@ -161,7 +159,6 @@ describe("the requests of a build", () => {
       expect(cost.messageBytes).toBeGreaterThan(0);
       expect(cost.messageBytes).toBeLessThan(_MAX_MESSAGE_BYTES);
       expect(cost.addedTokens).toBeGreaterThan(0);
-      expect(cost.elapsedMs).toBeGreaterThanOrEqual(0);
     });
   }, 180_000);
 });

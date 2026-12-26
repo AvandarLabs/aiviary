@@ -1,7 +1,7 @@
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { readHandoff } from "../handoff/handoffStoreHelpers.ts";
 import { readPublication } from "./publicationStoreHelpers.ts";
-import { readBranchState } from "./publishGitReads.ts";
+import { readBranchState } from "./publishGitReadHelpers.ts";
 import {
   buildOpenCommand,
   createPublishStop,

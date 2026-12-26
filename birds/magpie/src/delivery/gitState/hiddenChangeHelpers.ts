@@ -33,9 +33,6 @@ export type StoredFile = {
   isOptional: boolean;
 };
 
-/** `unknown` means that only the content is left to compare. */
-type StoredFileState = "same" | "changed" | "unknown";
-
 /** The bytes to hash: those of the file, or what `git add` makes of them. */
 type HashedContent = "raw" | "converted";
 
@@ -95,14 +92,17 @@ async function _hasSameTarget(
   return targetId === objectId;
 }
 
-/** Compares everything about a stored file except the content. */
+/**
+ * Compares everything about a stored file except the content. `unknown` means
+ * that only the content is left to compare.
+ */
 async function _compareStoredFile(
   options: Readonly<{
     topLevel: string;
     file: StoredFile;
     areModesTracked: boolean;
   }>,
-): Promise<StoredFileState> {
+): Promise<"same" | "changed" | "unknown"> {
   const { topLevel, file, areModesTracked } = options;
   const absolutePath = join(topLevel, file.path);
   const stats = await _lookUp({ topLevel, path: file.path });
@@ -253,7 +253,8 @@ export async function listEditedFiles(
 }
 
 /**
- * Lists changed files that Git is told to hide, relative to the repository root.
+ * Lists changed files that Git is told to hide, relative to the repository
+ * root.
  *
  * `git status` says nothing about a file marked `--assume-unchanged` or
  * `--skip-worktree`, yet a commit can still include it. A hidden submodule is

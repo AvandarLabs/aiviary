@@ -30,12 +30,12 @@ import {
   writeStepFixture,
 } from "../buildChild/__tests__/buildChildTestHelpers.ts";
 import type { BuildStatus } from "../buildChild/buildChild.types.ts";
-import { buildBuildChildArgvSuffix } from "../buildChild/buildChildArgvHelpers.ts";
+import { buildBuildChildArgvSuffix } from "../buildChild/buildChildArgvHelpers/buildChildArgvHelpers.ts";
 import {
   MAGPIE_BUILD_MEASURE_COMMAND,
   MAGPIE_BUILD_STATUS_KEY,
   parseBuildStatusText,
-} from "../buildChild/buildStatusHelpers.ts";
+} from "../buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import {
   readStepEvidence,
   type StepEvidence,

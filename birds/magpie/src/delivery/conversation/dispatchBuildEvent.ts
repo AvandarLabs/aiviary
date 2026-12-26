@@ -12,7 +12,7 @@ import { MAGPIE_RUNTIME_STATUS_KEY } from "../../runtime/session/buildStatus.ts"
 import {
   MAGPIE_BUILD_STATUS_KEY,
   parseBuildStatusText,
-} from "../buildChild/buildStatusHelpers.ts";
+} from "../buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import type { BuildStatus } from "../buildChild/buildChild.types.ts";
 import type { StepOutcome } from "../records/delivery.types.ts";
 import type {
@@ -23,7 +23,7 @@ import type {
 import { createProgressFromEvent } from "./buildProgressHelpers.ts";
 import { getConsentAnswer } from "./consentHelpers.ts";
 
-type RpcEvent = Readonly<Record<string, unknown>>;
+type RpcEvent = Record<string, unknown>;
 
 const _UNSUPPORTED_DIALOG_METHODS = new Set(["select", "input", "editor"]);
 
@@ -144,7 +144,10 @@ function _onBuildStatus(
 
 /** Shows a consent question of the running step and sends the answer back. */
 function _onConfirmRequest(
-  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+  options: Readonly<{
+    state: BuildConversationState;
+    event: Readonly<RpcEvent>;
+  }>,
 ): void {
   const { state, event } = options;
   const { activeStep } = state;
@@ -180,7 +183,10 @@ function _onConfirmRequest(
 
 /** Handles one `extension_ui_request` event from the RPC stream. */
 function _onUiRequest(
-  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+  options: Readonly<{
+    state: BuildConversationState;
+    event: Readonly<RpcEvent>;
+  }>,
 ): void {
   const { state, event } = options;
   const { method, statusKey, statusText } = event;
@@ -209,7 +215,10 @@ function _onUiRequest(
 
 /** Accepts one response. It also ends a measurement, which has no agent run. */
 function _onResponse(
-  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+  options: Readonly<{
+    state: BuildConversationState;
+    event: Readonly<RpcEvent>;
+  }>,
 ): void {
   const { state, event } = options;
   const { activeStep } = state;
@@ -243,7 +252,10 @@ function _onResponse(
 
 /** Ends a model step whose status has arrived and fits how its run ended. */
 function _onAgentSettled(
-  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+  options: Readonly<{
+    state: BuildConversationState;
+    event: Readonly<RpcEvent>;
+  }>,
 ): void {
   const { state, event } = options;
   const { activeStep } = state;
@@ -272,7 +284,10 @@ function _onAgentSettled(
 
 /** Reports what the model does and refuses work after a settled status. */
 function _onWorkEvent(
-  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+  options: Readonly<{
+    state: BuildConversationState;
+    event: Readonly<RpcEvent>;
+  }>,
 ): void {
   const { state, event } = options;
   const { activeStep } = state;
@@ -296,7 +311,10 @@ function _onWorkEvent(
  * model that claims success cannot finish a step.
  */
 export function dispatchBuildEvent(
-  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+  options: Readonly<{
+    state: BuildConversationState;
+    event: Readonly<RpcEvent>;
+  }>,
 ): void {
   const { state, event } = options;
   const { type, error } = event;

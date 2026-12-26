@@ -7,11 +7,11 @@ import type { Readable, Writable } from "node:stream";
  * `onFailure` runs once, after the child has exited, when the child failed or
  * was cancelled. An ordinary shutdown does not call it.
  */
-export type RpcChildHooks = Readonly<{
+export type RpcChildHooks = {
   label: "planning" | "build";
   onEvent: (event: Readonly<Record<string, unknown>>) => void;
   onFailure: (error: Error) => void;
-}>;
+};
 
 /** Words one workflow uses in child errors and RPC command IDs. */
 export type RpcChildWording = {

@@ -51,7 +51,7 @@ function _listPythonModuleWords(args: readonly ShellWord[]): ShellWord[] {
  * Called by `shellCommandRuleHelpers` under the `build` policy.
  */
 export function* iterateStartedCommands(
-  options: ToolArguments,
+  options: Readonly<ToolArguments>,
 ): Generator<ShellWord[]> {
   const { name, args } = options;
   if (_PYTHON_NAME_PATTERN.test(name)) {

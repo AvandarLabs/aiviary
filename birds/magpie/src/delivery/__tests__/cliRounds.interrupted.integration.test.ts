@@ -17,7 +17,7 @@ import type {
   CliPtyStep,
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
-import { LOOP_END_REASONS } from "../schedule/reviewLoopHelpers.ts";
+import { LOOP_END_REASONS } from "../schedule/reviewLoopHelpers/reviewLoopHelpers.ts";
 import {
   findResumeId,
   readBuildStatus,

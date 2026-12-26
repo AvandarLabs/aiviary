@@ -17,9 +17,11 @@ import {
   createGuardSuiteTracker,
   createGuardTestHarness,
   createStubWorkspace,
+} from "./bindGuardsTestHelpers.ts";
+import {
   makeReadToolCallFromPath,
   makeReadToolResultFromPath,
-} from "./bindGuardsTestHelpers.ts";
+} from "./bindGuardsTurnTestHelpers.ts";
 
 const suite = createGuardSuiteTracker();
 

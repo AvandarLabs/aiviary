@@ -4,6 +4,11 @@ import { consumeStdoutChunk, onStdoutEnd } from "./rpcFramingHelpers.ts";
 import { failRpcChild, failStartupWithStderr } from "./rpcProcessHelpers.ts";
 import { recordStartupStderrChunk } from "./rpcStderrHelpers.ts";
 
+/** Wraps anything that is not an error in one. */
+function _toError(rawError: unknown): Error {
+  return rawError instanceof Error ? rawError : new Error(String(rawError));
+}
+
 /** Records terminal child exit or spawn error and fails active operations. */
 function _onChildExitOutcome(
   options: Readonly<{ state: RpcChildState; outcome: ProcessExitOutcome }>,
@@ -50,8 +55,7 @@ function _onChildStreamError(
     return;
   }
   const { title } = RPC_CHILD_WORDING[state.hooks.label];
-  const streamError =
-    rawError instanceof Error ? rawError : new Error(String(rawError));
+  const streamError = _toError(rawError);
   failRpcChild({
     state,
     error: new Error(
@@ -115,14 +119,12 @@ function _attachAbortSignal(state: RpcChildState): void {
 export function attachRpcChildListeners(state: RpcChildState): void {
   _attachStreamListeners(state);
   state.child.once("error", (rawError) => {
-    const spawnError =
-      rawError instanceof Error ? rawError : new Error(String(rawError));
     _onChildExitOutcome({
       state,
       outcome: {
         code: undefined,
         signal: undefined,
-        spawnError,
+        spawnError: _toError(rawError),
       },
     });
   });

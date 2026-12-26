@@ -8,8 +8,8 @@ import { closeTrackedFixtures } from "../../guards/__tests__/cliGuardsHelpers.ts
 import { MAGPIE_MAIN_PATH } from "../../runtime/__tests__/cliFixture/cliFixture.constants.ts";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
-import { createBuild, readBuild } from "../store/storeHelpers.ts";
-import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
+import { createBuild, readBuild } from "../store/storeHelpers/storeHelpers.ts";
+import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers/workspaceLockHelpers.ts";
 import {
   DATE_TEST,
   TEST_FIRST_TASKS,
@@ -27,8 +27,6 @@ import {
 } from "./deliveryTestHelpers.ts";
 
 const _fixtures: CliFixture[] = [];
-
-const _PLAN_CONTENT = { checks: [DATE_TEST], tasks: TEST_FIRST_TASKS };
 
 afterEach(async () => {
   await closeTrackedFixtures(_fixtures);
@@ -89,7 +87,11 @@ describe("refusals before any model request", () => {
   it("refuses plans that are missing, undecided, declined, or stale", async () => {
     const project = await createDeliveryProject({ tracked: _fixtures });
     const { scope } = project;
-    const options = { fixture: { scope }, ..._PLAN_CONTENT };
+    const options = {
+      fixture: { scope },
+      checks: [DATE_TEST],
+      tasks: TEST_FIRST_TASKS,
+    };
     const pending = await seedPendingPlan(options);
     const declined = await seedDecidedPlan({
       ...options,

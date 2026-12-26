@@ -20,20 +20,6 @@ function _getTitle(mode: Readonly<PinnedMode>): string {
   return RPC_CHILD_WORDING[mode.label].title;
 }
 
-type EmitReadyStatusOptions = {
-  controller: GuardController;
-  mode: PinnedMode;
-  workspace: Awaited<ReturnType<typeof createWorkspace>>;
-  ctx: ExtensionContext;
-};
-
-type SessionStartOptions = {
-  controller: GuardController;
-  mode: PinnedMode;
-  event: unknown;
-  ctx: ExtensionContext;
-};
-
 /** Fails the mode closed and latches failure on the active session. */
 function _failPinnedMode(
   options: Readonly<{
@@ -157,7 +143,14 @@ async function _getStartupWorkspace(
 }
 
 /** Activates the mode and emits its single `ready` RPC status. */
-function _emitReadyStatus(options: Readonly<EmitReadyStatusOptions>): void {
+function _emitReadyStatus(
+  options: Readonly<{
+    controller: GuardController;
+    mode: PinnedMode;
+    workspace: Awaited<ReturnType<typeof createWorkspace>>;
+    ctx: ExtensionContext;
+  }>,
+): void {
   const { controller, mode, workspace, ctx: context } = options;
   const isStillHealthy =
     isSessionActiveAndUnblocked(controller) &&
@@ -188,13 +181,6 @@ function _emitReadyStatus(options: Readonly<EmitReadyStatusOptions>): void {
   }
 }
 
-/** Reads `event.reason` safely from a `session_start` payload. */
-function _readSessionStartReason(event: unknown): unknown {
-  return typeof event === "object" && event !== null && "reason" in event
-    ? event.reason
-    : undefined;
-}
-
 /** Verifies initial `session_start` eligibility before workspace lookup. */
 function _checkStartPreconditions(
   options: Readonly<{
@@ -207,7 +193,10 @@ function _checkStartPreconditions(
   if (controller.isDisposed || !controller.options.session.isCurrent()) {
     return false;
   }
-  const reason = _readSessionStartReason(event);
+  const reason =
+    typeof event === "object" && event !== null && "reason" in event
+      ? event.reason
+      : undefined;
   const isReplacement =
     !mode.readiness.markSessionStartAttempted() ||
     (reason !== undefined && reason !== "startup");
@@ -231,7 +220,12 @@ function _checkStartPreconditions(
 
 /** Emits the ready status once after runtime and workspace checks pass. */
 async function _onPinnedSessionStart(
-  options: Readonly<SessionStartOptions>,
+  options: Readonly<{
+    controller: GuardController;
+    mode: PinnedMode;
+    event: unknown;
+    ctx: ExtensionContext;
+  }>,
 ): Promise<void> {
   const { controller, mode, event, ctx: context } = options;
   rememberControllerSessionManager({ controller, ctx: context });

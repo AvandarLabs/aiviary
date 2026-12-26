@@ -4,7 +4,7 @@ import { runCheckpointGit } from "../../../guards/checkpoint/__tests__/checkpoin
 import type { WorkspaceScope } from "../../../guards/safety/safety.types.ts";
 import { createPlanHarness } from "../../../planning/store/__tests__/storeTestHelpers.ts";
 import { createPlanningScope } from "../../../planning/workspace/workspaceHelpers.ts";
-import { readGitPins } from "../../gitState/gitStateHelpers.ts";
+import { readGitPins } from "../../gitState/gitStateHelpers/gitStateHelpers.ts";
 import type { GitPins } from "../../records/delivery.types.ts";
 
 /** A real repository and a person whose Git ignores logs everywhere. */

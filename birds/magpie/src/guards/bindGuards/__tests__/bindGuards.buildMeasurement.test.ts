@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
 import { SEEN_PATHS_FILE_NAME } from "../../../delivery/evidence/seenPathsHelpers.ts";
-import { MAGPIE_BUILD_MEASURE_COMMAND } from "../../../delivery/buildChild/buildStatusHelpers.ts";
+import { MAGPIE_BUILD_MEASURE_COMMAND } from "../../../delivery/buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import { createDeferred } from "../../../runtime/bindSession/__tests__/bindSessionHarnessHelpers.ts";
 import { readEvidence } from "../../evidence/ledger/ledgerHelpers.ts";
 import { makeBashToolResult } from "../../evidence/runChecks/__tests__/runChecksTestHelpers.ts";

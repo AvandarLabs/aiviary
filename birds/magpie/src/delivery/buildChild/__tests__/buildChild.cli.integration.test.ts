@@ -16,11 +16,11 @@ import {
   withRpcDriver,
 } from "../../../runtime/__tests__/cliIntegrityRpcHelpers.ts";
 import type { BuildStatus } from "../buildChild.types.ts";
-import { buildBuildChildArgvSuffix } from "../buildChildArgvHelpers.ts";
+import { buildBuildChildArgvSuffix } from "../buildChildArgvHelpers/buildChildArgvHelpers.ts";
 import {
   MAGPIE_BUILD_STATUS_KEY,
   parseBuildStatusText,
-} from "../buildStatusHelpers.ts";
+} from "../buildStatusHelpers/buildStatusHelpers.ts";
 import {
   BUILD_TEST_ID,
   BUILD_TEST_NONCE,
@@ -35,8 +35,6 @@ afterEach(async () => {
   await closeTrackedFixtures(_fixtures);
 });
 
-const _DONE = { id: "done", command: "test -f src/done.txt" };
-
 /** Reads the build status inside one RPC event, if it has one. */
 function _findBuildStatus(
   event: Readonly<Record<string, unknown>>,
@@ -46,7 +44,7 @@ function _findBuildStatus(
     : undefined;
 }
 
-it("runs one step at a time in the real child", async () => {
+it("ignores a repeated step number and runs the next one in the real child", async () => {
   const answerChat = createScriptedChatHandler([
     createToolCallStep(
       makeWriteToolCallFromOptions({
@@ -80,7 +78,10 @@ it("runs one step at a time in the real child", async () => {
     }).slice(2),
     run: async (rpc) => {
       const runStep = async (stepNumber: number): Promise<BuildStatus[]> => {
-        const checks = stepNumber === 1 ? [_DONE] : [];
+        const checks =
+          stepNumber === 1
+            ? [{ id: "done", command: "test -f src/done.txt" }]
+            : [];
         await writeStepFixture({
           buildFolder,
           step: createBuildStep({ stepNumber, checks }),

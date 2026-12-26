@@ -18,7 +18,7 @@ import {
   MAGPIE_BUILD_MEASURE_COMMAND,
   MAGPIE_BUILD_STATUS_KEY,
   parseBuildStatusText,
-} from "../../../delivery/buildChild/buildStatusHelpers.ts";
+} from "../../../delivery/buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import {
   openLedger,
   type EvidenceRun,
@@ -36,9 +36,9 @@ import {
 import {
   createGuardSuiteTracker,
   createGuardTestHarness,
-  emitTurnWithTools,
   type GuardTestHarness,
 } from "./bindGuardsTestHelpers.ts";
+import { emitTurnWithTools } from "./bindGuardsTurnTestHelpers.ts";
 
 /** Tracks build guard fixtures for cleanup between tests. */
 export const buildGuardSuite = createGuardSuiteTracker();
@@ -136,6 +136,18 @@ function _createStepReader(
   });
 }
 
+/** Emits pi's `session_start` for a fresh or reloaded session. */
+export async function emitSessionStart(
+  options: Readonly<{ harness: Readonly<GuardTestHarness>; reason?: string }>,
+): Promise<void> {
+  const { harness, reason = "startup" } = options;
+  await harness.ext.emit(
+    "session_start",
+    { type: "session_start", reason },
+    harness.ctxHandle.ctx,
+  );
+}
+
 /** Creates a disposable project with a build child bound to it. */
 export async function createBuildHarness(
   options: Readonly<CreateBuildHarnessOptions> = {},
@@ -180,18 +192,6 @@ export async function createBuildHarness(
     await emitSessionStart({ harness });
   }
   return { fixture, harness, readStep, openLedgerFn, runChecksFn };
-}
-
-/** Emits pi's `session_start` for a fresh or reloaded session. */
-export async function emitSessionStart(
-  options: Readonly<{ harness: Readonly<GuardTestHarness>; reason?: string }>,
-): Promise<void> {
-  const { harness, reason = "startup" } = options;
-  await harness.ext.emit(
-    "session_start",
-    { type: "session_start", reason },
-    harness.ctxHandle.ctx,
-  );
 }
 
 /** Emits pi's `agent_settled`. */
@@ -310,7 +310,8 @@ export async function runMeasurement(
   if (handler === undefined) {
     throw new Error("The child registered no measurement command.");
   }
-  // The fake context has only the parts of pi's command context that guards use.
+  // The fake context has only the parts of pi's command context that guards
+  // use.
   await handler(
     commandArgs,
     ctxHandle.ctx as unknown as ExtensionCommandContext,

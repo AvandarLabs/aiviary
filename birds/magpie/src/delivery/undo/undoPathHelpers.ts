@@ -7,7 +7,9 @@ import { areIdentitiesEqual } from "../../guards/safety/pathsWalkHelpers/pathLex
 import type { FileIdentity } from "../../guards/safety/safety.types.ts";
 import type { PinnedStats, UndoChange, UndoRun } from "./undo.types.ts";
 
-/** Reads a path without following a link, or `undefined` if nothing is there. */
+/**
+ * Reads a path without following a link, or `undefined` if nothing is there.
+ */
 export async function lstatIfPresent(
   options: Readonly<{ run: Pick<UndoRun, "io">; filePath: string }>,
 ): Promise<BigIntStats | undefined> {

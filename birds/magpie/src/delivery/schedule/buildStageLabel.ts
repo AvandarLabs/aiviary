@@ -1,5 +1,5 @@
 import type { Stage } from "./schedule.types.ts";
-import { POST_TASK_RUN_LABEL } from "./scheduleHelpers.ts";
+import { POST_TASK_RUN_LABEL } from "./scheduleHelpers/scheduleHelpers.ts";
 
 /** Label of the run that measures every check before the first task. */
 export const STARTING_RUN_LABEL = "starting run";

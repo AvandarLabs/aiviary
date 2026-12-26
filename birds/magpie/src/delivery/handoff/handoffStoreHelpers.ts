@@ -5,7 +5,10 @@ import { withRecordLock } from "../../privateRecords/recordLockHelpers.ts";
 import { createEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { replaceRecordFile } from "../../privateRecords/recordPublishHelpers.ts";
 import { readRecordFile } from "../../privateRecords/recordReadHelpers.ts";
-import { MAX_BUILD_BYTES, createBuildRef } from "../store/storeHelpers.ts";
+import {
+  MAX_BUILD_BYTES,
+  createBuildRef,
+} from "../store/storeHelpers/storeHelpers.ts";
 import type { Handoff, SavedHandoff } from "./handoff.types.ts";
 import { HANDOFF_SCHEMA } from "./handoffSchemas.ts";
 
@@ -56,7 +59,8 @@ export async function readHandoff(
 }
 
 /**
- * Saves the pull request of a build, instead of an older one, and reads it back.
+ * Saves the pull request of a build, instead of an older one, and reads it
+ * back.
  *
  * The digest covers what a later read will find, not what should be there.
  */

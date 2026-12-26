@@ -11,7 +11,7 @@ import {
 } from "../../guards/checkpoint/enumerateWorkspaceHelpers/gitSubprocessHelpers.ts";
 import { getErrnoCodeFromError } from "../../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
-import { createPersonGitEnvironment } from "./createPersonGitEnvironment.ts";
+import { createPersonGitEnvironment } from "./createPersonGitEnvironment/createPersonGitEnvironment.ts";
 
 const _execFileAsync = promisify(execFile);
 
@@ -21,7 +21,9 @@ const _TEXT_MAX_BUFFER_BYTES = 64 * 1024;
 const _ACCESS_WARNING_PATTERN =
   /^warning: (?:could not open directory|unable to access) '/;
 
-/** A line `<path>: <message>`. The path can hold a colon, the message cannot. */
+/**
+ * A line `<path>: <message>`. The path can hold a colon, the message cannot.
+ */
 const _PATH_MESSAGE_PATTERN = /^(?<path>.+): (?<message>.+)$/;
 
 /**
@@ -97,7 +99,8 @@ export async function readGitText(
     }
   >,
 ): Promise<string | undefined> {
-  const { topLevel, gitEnv, personEnv, gitArguments, timeoutMs } = options;
+  const { topLevel, gitEnv, personEnv, gitArguments } = options;
+  const { timeoutMs = _TEXT_TIMEOUT_MS } = options;
   try {
     const { stdout } = await _execFileAsync(
       "git",
@@ -108,7 +111,7 @@ export async function readGitText(
           personEnv === undefined
             ? makeSanitizedGitEnvironment(gitEnv)
             : createPersonGitEnvironment(personEnv),
-        timeout: timeoutMs ?? _TEXT_TIMEOUT_MS,
+        timeout: timeoutMs,
         maxBuffer: _TEXT_MAX_BUFFER_BYTES,
         encoding: "buffer",
       },
@@ -127,7 +130,7 @@ export function isMissingPathError(error: unknown): boolean {
   return _MISSING_PATH_CODES.has(getErrnoCodeFromError(error));
 }
 
-/** Refuses a repository that cannot be read completely, and quotes why. */
+/** Creates the error for a repository that Git cannot read completely. */
 export function createIncompleteListingError(
   options: Readonly<{ topLevel: string; warningLine: string; cause: unknown }>,
 ): Error & { fix: string } {
@@ -147,9 +150,9 @@ export function createIncompleteListingError(
 /**
  * Tells whether a line means that Git could not read a folder or file.
  *
- * `git status` leaves out a tracked file that it cannot look up, unless the file
- * is just missing, and prints `<path>: <system message>`. A clean filter can
- * print lines of that form too. A line therefore counts if the message is a
+ * `git status` leaves out a tracked file that it cannot look up, unless the
+ * file is just missing, and prints `<path>: <system message>`. A clean filter
+ * can print lines of that form too. A line therefore counts if the message is a
  * known one, or if the same path cannot be looked up here either.
  */
 async function _isFailedRead(

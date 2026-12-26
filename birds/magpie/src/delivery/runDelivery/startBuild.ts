@@ -2,31 +2,29 @@ import { Output } from "@avandar/aiviary-core";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { createDecimalIdentityFromFileIdentity } from "../../planning/sharedHelpers/fileIdentityHelpers.ts";
 import type { DeliveryRequest } from "../args/args.types.ts";
-import { readGitPins } from "../gitState/gitStateHelpers.ts";
-import { listIgnoredPaths } from "../gitState/ignoredPathHelpers.ts";
-import { assertPlanFitsFirstMessage } from "../messages/taskMessageHelpers.ts";
+import { readGitPins } from "../gitState/gitStateHelpers/gitStateHelpers.ts";
+import { listIgnoredPaths } from "../gitState/ignoredPathHelpers/ignoredPathHelpers.ts";
+import { assertPlanFitsFirstMessage } from "../messages/taskMessageHelpers/taskMessageHelpers.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
 import { DELIVERY_RECORD_VERSION } from "../records/deliverySchemas.ts";
 import { formatPaths } from "../report/reportFormatHelpers.ts";
 import {
   openApprovedPlan,
   type ApprovedPlan,
-} from "../store/planPinHelpers.ts";
+} from "../store/planPinHelpers/planPinHelpers.ts";
 import {
   NEW_BUILD_REMEDY,
   allocateBuildId,
   createBuild,
-} from "../store/storeHelpers.ts";
-import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
+} from "../store/storeHelpers/storeHelpers.ts";
+import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers/workspaceLockHelpers.ts";
 import { captureTreeState } from "../treeState/treeStateHelpers.ts";
 import { createDeliveryContext } from "./createDeliveryContext.ts";
 import { runBuildStages } from "./runBuildStages.ts";
 import type { FinishedBuild, RunDeliveryOptions } from "./runDelivery.types.ts";
 
-type NewBuildRequest = Extract<DeliveryRequest, { kind: "new" }>;
-
 type StartBuildOptions = {
-  request: Readonly<NewBuildRequest>;
+  request: Readonly<Extract<DeliveryRequest, { kind: "new" }>>;
   runOptions: Readonly<RunDeliveryOptions>;
   scope: WorkspaceScope;
   isInteractive: boolean;
@@ -60,7 +58,7 @@ async function _createFirstRecord(
   const now = new Date().toISOString();
   const personEnv = runOptions.env ?? process.env;
   const startGit = await readGitPins({ scope, personEnv });
-  const startIgnoredPaths = await listIgnoredPaths({ scope });
+  const startIgnoredPaths = await listIgnoredPaths(scope);
   const startTree = await captureTreeState({ scope });
   return {
     version: DELIVERY_RECORD_VERSION,

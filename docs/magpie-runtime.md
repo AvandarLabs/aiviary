@@ -1849,8 +1849,9 @@ magpie --magpie-checks='[{"id":"unit","command":"pnpm test"},{"id":"types","comm
   `--` remain literal prompt text; `--help`, `--pi-help`, `--version`, and
   locked `--model`/`--models`/`--provider` precedence remain unchanged and
   network-free).
-- **Child-process launch pinning:** On the first session start, Magpie pins
-  both the parsed `Selection` and canonical `realpath(process.cwd())` in a
+- **Child-process launch pinning
+  (`birds/magpie/src/guards/evidence/launchChecksPinHelpers.ts`):** On the first
+  session start, Magpie pins both the parsed `Selection` and canonical `realpath(process.cwd())` in a
   `WeakMap` keyed to the child process's single `SessionOwner`
   (`Symbol.for("avandar.magpie.checksLaunchPin.v1")`). Replacements
   (`/reload`, `/new`, `/resume`, `/fork`, `switch_session`) inherit that pinned
@@ -3351,13 +3352,14 @@ messages. `ConversationState` is `RpcConversationState` plus planning's own fiel
 process: the shape of `build.json` and the rules that read it. The next section
 covers how it is saved, and "M7 Build Command" how it runs.
 
-| File                                              | Holds                                               |
-| ------------------------------------------------- | --------------------------------------------------- |
-| `records/deliverySchemas.ts`, `delivery.types.ts` | Strict version-1 schemas and the types they infer   |
-| `schedule/scheduleHelpers.ts`                     | Which checks a step runs, and which criteria passed |
-| `schedule/reviewLoopHelpers.ts`                   | Repeated findings, and when the review loop ends    |
-| `schedule/findNextStage.ts`, `schedule.types.ts`  | The first unfinished piece of work                  |
-| `schedule/buildStageLabel.ts`                     | The name of a stage, which is also its step's label |
+| File                                                           | Holds                                               |
+| -------------------------------------------------------------- | --------------------------------------------------- |
+| `records/deliverySchemas.ts`, `delivery.types.ts`              | Strict version-1 schemas and the types they infer   |
+| `records/roundRecordSchemas.ts`                                | The schemas of review rounds and findings           |
+| `schedule/scheduleHelpers/scheduleHelpers.ts`                  | Which checks a step runs, and which criteria passed |
+| `schedule/reviewLoopHelpers/reviewLoopHelpers.ts`              | Repeated findings, and when the review loop ends    |
+| `schedule/findNextStage/findNextStage.ts`, `schedule.types.ts` | The first unfinished piece of work                  |
+| `schedule/buildStageLabel.ts`                                  | The name of a stage, which is also its step's label |
 
 The rules are pure functions. They read no file and no clock, so a resumed build
 decides exactly what an uninterrupted one would.
@@ -3462,16 +3464,16 @@ A build can stop at any point and continue later in another process. Three
 folders under `birds/magpie/src/delivery/` save it and notice what changed
 meanwhile. They start no child and run no check.
 
-| File                              | Holds                                                     |
-| --------------------------------- | --------------------------------------------------------- |
-| `store/storeHelpers.ts`           | Create, read, and update `build.json`                     |
-| `store/workspaceLockHelpers.ts`   | The one build that may work in a folder                   |
-| `store/planPinHelpers.ts`         | The approved plan at the start, and its pins on a resume  |
-| `gitState/gitStateHelpers.ts`     | Branch, commit, index, and uncommitted files              |
-| `gitState/gitMoveHelpers.ts`      | What moved in Git since the start, and how to undo it     |
-| `gitState/gitCommandHelpers.ts`   | Runs the Git commands and refuses an incomplete list      |
-| `gitState/hiddenChangeHelpers.ts` | Changed files that `git status` is told to hide           |
-| `treeState/treeStateHelpers.ts`   | Mode, size, and hash of the working files, and their diff |
+| File                                                 | Holds                                                     |
+| ---------------------------------------------------- | --------------------------------------------------------- |
+| `store/storeHelpers/storeHelpers.ts`                 | Create, read, and update `build.json`                     |
+| `store/workspaceLockHelpers/workspaceLockHelpers.ts` | The one build that may work in a folder                   |
+| `store/planPinHelpers/planPinHelpers.ts`             | The approved plan at the start, and its pins on a resume  |
+| `gitState/gitStateHelpers/gitStateHelpers.ts`        | Branch, commit, index, and uncommitted files              |
+| `gitState/gitMoveHelpers/gitMoveHelpers.ts`          | What moved in Git since the start, and how to undo it     |
+| `gitState/gitCommandHelpers.ts`                      | Runs the Git commands and refuses an incomplete list      |
+| `gitState/hiddenChangeHelpers.ts`                    | Changed files that `git status` is told to hide           |
+| `treeState/treeStateHelpers.ts`                      | Mode, size, and hash of the working files, and their diff |
 
 ### Build records
 
@@ -3638,7 +3640,7 @@ it also sees a command after a continued line.
 
 ### Where the rule reaches
 
-`parseShellActions(command, { policy: "build" })` carries the policy in its
+`parseShellActions({ command, policy: "build" })` carries the policy in its
 `CommandContext` and reports what it finds as `build-refused` actions. Every place
 that already passes the context on inherits it: `env`, `sudo`, and similar
 wrappers, `sh -c`, `eval`, `xargs`, `find -exec`, substitutions, and heredocs.
@@ -3752,17 +3754,17 @@ Build mode binds M4's guards and M5's evidence gate to such a child and takes th
 checks from a file that the parent writes before each prompt. The parent's side is in
 [Running a Build Step](#m7-running-a-build-step).
 
-| File under `birds/magpie/src/`                   | Holds                                                     |
-| ------------------------------------------------ | --------------------------------------------------------- |
-| `delivery/buildChild/buildChildArgvHelpers.ts`   | The fixed launch arguments                                |
-| `delivery/buildChild/stepFileHelpers.ts`         | Writes, reads, and validates `step.json`                  |
-| `delivery/buildChild/buildStatusHelpers.ts`      | The `magpie-build` status that the child sends            |
-| `delivery/buildChild/createBuildGuardRuntime.ts` | Which step a run has, and whether it settled              |
-| `guards/bindGuards/buildHooksHelpers.ts`         | Turns a verdict into a step outcome                       |
-| `guards/bindGuards/measurementHelpers.ts`        | Runs a step's checks without the model                    |
-| `delivery/evidence/readStepEvidence.ts`          | Reads a step's ledger in the parent                       |
-| `guards/bindGuards/pinnedMode/`                  | Startup checks and refusals that planning and build share |
-| `rpcChild/childLaunchArgvHelpers.ts`             | The argument parser that planning and build share         |
+| File under `birds/magpie/src/`                                       | Holds                                                     |
+| -------------------------------------------------------------------- | --------------------------------------------------------- |
+| `delivery/buildChild/buildChildArgvHelpers/buildChildArgvHelpers.ts` | The fixed launch arguments                                |
+| `delivery/buildChild/stepFileHelpers/stepFileHelpers.ts`             | Writes, reads, and validates `step.json`                  |
+| `delivery/buildChild/buildStatusHelpers/buildStatusHelpers.ts`       | The `magpie-build` status that the child sends            |
+| `delivery/buildChild/createBuildGuardRuntime.ts`                     | Which step a run has, and whether it settled              |
+| `guards/bindGuards/buildHooksHelpers.ts`                             | Turns a verdict into a step outcome                       |
+| `guards/bindGuards/measurementHelpers.ts`                            | Runs a step's checks without the model                    |
+| `delivery/evidence/readStepEvidence.ts`                              | Reads a step's ledger in the parent                       |
+| `guards/bindGuards/pinnedMode/`                                      | Startup checks and refusals that planning and build share |
+| `rpcChild/childLaunchArgvHelpers.ts`                                 | The argument parser that planning and build share         |
 
 ### Launch
 
@@ -3986,17 +3988,18 @@ After the post-task run a second model reads the changes and reports problems.
 `reproduceFindings()` runs their commands. "M7 Review Rounds and Fixes" explains when they
 run.
 
-| File                                            | Holds                                                    |
-| ----------------------------------------------- | -------------------------------------------------------- |
-| `buildReviewDiff.ts`, `reviewDiffGitHelpers.ts` | The diff between the start of the build and now          |
-| `reviewMessageHelpers.ts`                       | What the reviewer is told                                |
-| `reviewSchemas.ts`                              | The strict form of its answer                            |
-| `runReview.ts`                                  | One round: diff, message, answer, citations, saved round |
-| `reproduceFindings.ts`                          | One measurement per finding, and what it proves          |
-| `saveRound.ts`                                  | Saves a round, and ends the one before it                |
-| `settleFinding.ts`                              | Saves and prints what became of one finding              |
-| `../evidence/readSnapshotBlob.ts`               | A verified stored file, also used by the undo            |
-| `../runDelivery/openStageConversation.ts`       | A build child that prints its progress                   |
+| File                                                              | Holds                                                    |
+| ----------------------------------------------------------------- | -------------------------------------------------------- |
+| `createReviewDiff/createReviewDiff.ts`, `reviewDiffGitHelpers.ts` | The diff between the start of the build and now          |
+| `reviewMessageHelpers/reviewMessageHelpers.ts`                    | What the reviewer is told                                |
+| `reviewSchemas/reviewSchemas.ts`                                  | The strict form of its answer                            |
+| `runReview/runReview.ts`                                          | One round: diff, message, answer, citations, saved round |
+| `reproduceFindings/reproduceFindings.ts`                          | One measurement per finding, and what it proves          |
+| `saveRound.ts`                                                    | Saves a round, and ends the one before it                |
+| `settleFinding.ts`                                                | Saves and prints what became of one finding              |
+| `../evidence/snapshotHelpers.ts`                                  | Opens the snapshot that a run took, also for the undo    |
+| `../evidence/readSnapshotBlob.ts`                                 | A verified stored file, also used by the undo            |
+| `../runDelivery/openStageConversation.ts`                         | A build child that prints its progress                   |
 
 ### The diff
 
@@ -4143,13 +4146,13 @@ what the review proves. It asks `findNextStage()` for one stage after another. E
 opens and closes its own child and is saved, so a resume goes on with the first unfinished
 one.
 
-| File                                 | Holds                                         |
-| ------------------------------------ | --------------------------------------------- |
-| `runDelivery/runReviewRounds.ts`     | The loop, and the final run after it          |
-| `runDelivery/runFixStage.ts`         | One fix, and whether it is kept               |
-| `runDelivery/undoRejectedFix.ts`     | The saved undo of a rejected fix              |
-| `messages/fixMessageHelpers.ts`      | What the model is told about one finding      |
-| `evidence/readReproductionOutput.ts` | The end of what the finding's command printed |
+| File                                              | Holds                                         |
+| ------------------------------------------------- | --------------------------------------------- |
+| `runDelivery/runReviewRounds.ts`                  | The loop, and the final run after it          |
+| `runDelivery/runFixStage/runFixStage.ts`          | One fix, and whether it is kept               |
+| `runDelivery/undoRejectedFix.ts`                  | The saved undo of a rejected fix              |
+| `messages/fixMessageHelpers/fixMessageHelpers.ts` | What the model is told about one finding      |
+| `evidence/readReproductionOutput.ts`              | The end of what the finding's command printed |
 
 1. **Review** the changes and save the findings.
 2. **Reproduce** each finding with its own command.
@@ -4226,15 +4229,15 @@ ended.
 | `args/argsHelpers.ts`                               | The grammar and the help text                               |
 | `runDelivery/startBuild.ts`                         | A new build, from the approved plan to the first record     |
 | `runDelivery/resumeBuild.ts`                        | A saved build, from its checks to the next unfinished stage |
-| `runDelivery/acceptChanges.ts`                      | Lists changed files and has a person accept them            |
+| `runDelivery/acceptChanges/acceptChanges.ts`        | Lists changed files and has a person accept them            |
 | `runDelivery/createDeliveryTerminal.ts`             | The menu on a real terminal                                 |
 | `runDelivery/runBuildStages.ts`                     | Runs the tasks, the review, the final run, and the hand-off |
-| `runDelivery/runTaskStage.ts`                       | One stage: a full run, a task, or its measurement           |
+| `runDelivery/runTaskStage/runTaskStage.ts`          | One stage: a full run, a task, or its measurement           |
 | `runDelivery/buildStopHelpers.ts`                   | Saves the last files and why the build stopped              |
 | `runDelivery/savedBuildHelpers.ts`                  | `--status` and `--close`                                    |
-| `runDelivery/createAskConsent.ts`                   | The question about a risky command                          |
-| `messages/taskMessageHelpers.ts`                    | What the model is told                                      |
-| `messages/earlierWorkHelpers.ts`                    | What a resumed build tells it about earlier work            |
+| `runDelivery/createAskConsent/createAskConsent.ts`  | The question about a risky command                          |
+| `messages/taskMessageHelpers/taskMessageHelpers.ts` | What the model is told                                      |
+| `messages/earlierWorkHelpers/earlierWorkHelpers.ts` | What a resumed build tells it about earlier work            |
 | `report/reportHelpers.ts`, `reportFormatHelpers.ts` | One report for the terminal, JSON, and `--status`           |
 
 ### States and limits
@@ -4372,16 +4375,16 @@ this step changes Git, uses the network, asks a model, or runs `gh`. Only a conf
 `--open-pr` does, as "M7 Publishing a Build" describes.
 `birds/magpie/src/delivery/handoff/` holds it.
 
-| File                                           | Holds                                                  |
-| ---------------------------------------------- | ------------------------------------------------------ |
-| `prepareHandoff.ts`                            | Checks files and Git, and puts everything together     |
-| `readGitHubContext.ts`, `findCommandPath.ts`   | Remote, base, commits ahead, and whether `gh` is there |
-| `listHandoffFiles.ts`                          | Which files a commit would hold, and which stay out    |
-| `offerHelpers.ts`                              | Whether to offer a pull request, a draft, or nothing   |
-| `handoffTextHelpers.ts`, `quoteTextHelpers.ts` | Title, branch name, and description, with quoted text  |
-| `createHandoff.ts`, `handoffStoreHelpers.ts`   | Saves `handoff.json` and its digest                    |
-| `confirmHandoff.ts`                            | The question on a terminal                             |
-| `openPullRequest.ts`                           | Checks a confirmation, then publishes under the lock   |
+| File                                                                               | Holds                                                  |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `prepareHandoff.ts`                                                                | Checks files and Git, and puts everything together     |
+| `readGitHubContext/readGitHubContext.ts`, `findCommandPath.ts`                     | Remote, base, commits ahead, and whether `gh` is there |
+| `listHandoffFiles/listHandoffFiles.ts`                                             | Which files a commit would hold, and which stay out    |
+| `offerHelpers/offerHelpers.ts`                                                     | Whether to offer a pull request, a draft, or nothing   |
+| `handoffTextHelpers/handoffTextHelpers.ts`, `quoteTextHelpers/quoteTextHelpers.ts` | Title, branch name, and description, with quoted text  |
+| `createHandoff.ts`, `handoffStoreHelpers.ts`                                       | Saves `handoff.json` and its digest                    |
+| `confirmHandoff/confirmHandoff.ts`                                                 | The question on a terminal                             |
+| `openPullRequest.ts`                                                               | Checks a confirmation, then publishes under the lock   |
 
 ### What is offered
 
@@ -4465,15 +4468,15 @@ back, and it is saved in `build.json`. The report and JSON show the same data in
 A confirmed `--open-pr` makes one branch, one commit, one push, and one pull request, in that
 order. Code runs every command, never a model. `birds/magpie/src/delivery/publish/` holds it.
 
-| File                                                  | Holds                                                    |
-| ----------------------------------------------------- | -------------------------------------------------------- |
-| `publishBuild.ts`                                     | The four actions, their order, and how they continue     |
-| `publishGitHelpers.ts`, `publishGitReads.ts`          | Branch, commit, and push, with the checks around them    |
-| `publishGhHelpers.ts`                                 | Finds or opens the pull request with `gh`                |
-| `runPublishCommand.ts`                                | Runs `git` and `gh` without a shell                      |
-| `publicationSchemas.ts`, `publicationStoreHelpers.ts` | `publication.json` and the files for Git and `gh`        |
-| `publishStopHelpers.ts`                               | What a stop says: the problem, what exists, how to go on |
-| `assertNotPartlyPublished.ts`                         | Refuses a plain resume once the commit exists            |
+| File                                                                     | Holds                                                    |
+| ------------------------------------------------------------------------ | -------------------------------------------------------- |
+| `publishBuild.ts`                                                        | The four actions, their order, and how they continue     |
+| `publishGitHelpers.ts`, `publishGitReadHelpers.ts`                       | Branch, commit, and push, with the checks around them    |
+| `publishGhHelpers.ts`                                                    | Finds or opens the pull request with `gh`                |
+| `runPublishCommand/runPublishCommand.ts`                                 | Runs `git` and `gh` without a shell                      |
+| `publicationSchemas/publicationSchemas.ts`, `publicationStoreHelpers.ts` | `publication.json` and the files for Git and `gh`        |
+| `publishStopHelpers.ts`                                                  | What a stop says: the problem, what exists, how to go on |
+| `assertNotPartlyPublished.ts`                                            | Refuses a plain resume once the commit exists            |
 
 ### The four actions
 

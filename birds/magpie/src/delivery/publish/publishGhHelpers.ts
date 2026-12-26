@@ -1,13 +1,13 @@
 import { z } from "zod";
 import type { PublishContext } from "./publish.types.ts";
-import { PULL_REQUEST_URL_SCHEMA } from "./publicationSchemas.ts";
+import { PULL_REQUEST_URL_SCHEMA } from "./publicationSchemas/publicationSchemas.ts";
 import { writePublishFile } from "./publicationStoreHelpers.ts";
 import {
   buildManualFix,
   createCommandStop,
   createPublishStop,
 } from "./publishStopHelpers.ts";
-import { runPublishCommand } from "./runPublishCommand.ts";
+import { runPublishCommand } from "./runPublishCommand/runPublishCommand.ts";
 
 /** What `gh pr list --json` prints. */
 const _OPEN_PULL_REQUESTS_SCHEMA = z.array(
@@ -18,15 +18,13 @@ const _OPEN_PULL_REQUESTS_SCHEMA = z.array(
   }),
 );
 
-type OpenPullRequest = z.infer<typeof _OPEN_PULL_REQUESTS_SCHEMA>[number];
-
 const _GH_ADVICE =
   "Repair what gh reported above. `gh auth status` shows whether you are logged in.";
 
 /** Asks GitHub for the open pull requests from the new branch. */
 async function _listOpenPullRequests(
   context: Readonly<PublishContext>,
-): Promise<OpenPullRequest[]> {
+): Promise<z.infer<typeof _OPEN_PULL_REQUESTS_SCHEMA>> {
   const { repository, branch } = context.handoff;
   const result = await runPublishCommand({
     context,
@@ -96,13 +94,6 @@ export async function findOwnPullRequest(
   });
 }
 
-/** Finds the address of the new pull request in what `gh` printed. */
-function _findUrl(stdout: string): string | undefined {
-  return stdout.split(/\s+/).findLast((word) => {
-    return PULL_REQUEST_URL_SCHEMA.safeParse(word).success;
-  });
-}
-
 /** Builds the arguments that open exactly the confirmed pull request. */
 function _buildCreateArguments(
   options: Readonly<{
@@ -155,7 +146,10 @@ export async function createPullRequest(
       advice: `${_GH_ADVICE} The next run first looks for a pull request that was opened anyway.`,
     });
   }
-  const url = _findUrl(result.stdout) ?? (await findOwnPullRequest(options));
+  const printedUrl = result.stdout.split(/\s+/).findLast((word) => {
+    return PULL_REQUEST_URL_SCHEMA.safeParse(word).success;
+  });
+  const url = printedUrl ?? (await findOwnPullRequest(options));
   if (url === undefined) {
     throw createCommandStop({
       context,

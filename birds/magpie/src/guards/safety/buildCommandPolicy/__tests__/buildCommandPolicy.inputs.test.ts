@@ -20,7 +20,7 @@ function _buildNestedInput(shells: string): string {
 /** Checks that a build refuses a command and an ordinary launch does not. */
 function _expectOnlyBuildRefusal(command: string): void {
   expect(findBuildRefusal(command)).toMatch(REFUSAL_PATTERN);
-  const hasOrdinaryRefusal = parseShellActions(command).some((action) => {
+  const hasOrdinaryRefusal = parseShellActions({ command }).some((action) => {
     return action.kind === "build-refused";
   });
   expect(hasOrdinaryRefusal).toBe(false);
@@ -153,7 +153,7 @@ describe("build command policy for text that a script runs again and again", () 
     expect(findBuildRefusal(command)).toMatch(
       /too many times: Magpie handles Git and publishing/,
     );
-    expect(parseShellActions(command)).toEqual([]);
+    expect(parseShellActions({ command })).toEqual([]);
   });
 
   it.each([

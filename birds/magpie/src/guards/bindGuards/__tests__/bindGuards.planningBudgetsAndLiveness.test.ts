@@ -18,7 +18,7 @@ import {
 import {
   emitTurnWithTools,
   makeReadToolCallFromPath,
-} from "./bindGuardsTestHelpers.ts";
+} from "./bindGuardsTurnTestHelpers.ts";
 
 afterEach(async () => {
   await planningGuardSuite.cleanupAll();

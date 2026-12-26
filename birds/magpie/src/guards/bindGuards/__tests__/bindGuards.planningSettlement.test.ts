@@ -21,8 +21,8 @@ import {
   createGuardTestExtension,
   createGuardTestHarness,
   createReadyGuardSession,
-  makeReadToolCallFromPath,
 } from "./bindGuardsTestHelpers.ts";
+import { makeReadToolCallFromPath } from "./bindGuardsTurnTestHelpers.ts";
 
 afterEach(async () => {
   await planningGuardSuite.cleanupAll();

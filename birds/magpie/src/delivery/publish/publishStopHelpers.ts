@@ -1,10 +1,18 @@
+import { buildShortCommit } from "../gitState/gitMoveHelpers/gitMoveHelpers.ts";
 import type { Handoff } from "../handoff/handoff.types.ts";
 import { formatPaths } from "../report/reportFormatHelpers.ts";
 import { buildResumeCommand } from "../report/reportHelpers.ts";
 import type { Publication, PublishContext } from "./publish.types.ts";
-import type { PublishCommandResult } from "./runPublishCommand.ts";
+import type { PublishCommandResult } from "./runPublishCommand/runPublishCommand.ts";
 
-const _SHORT_COMMIT_LENGTH = 12;
+type CreateCommandStopOptions = {
+  context: PublishContext;
+  name: string;
+  result: PublishCommandResult;
+  advice: string;
+  /** Another way on, for a person who does not want to repeat the command. */
+  alternative?: string;
+};
 
 /** Builds the command that publishes, and that continues after a stop. */
 export function buildOpenCommand(
@@ -65,14 +73,7 @@ export function buildOtherFilesFix(
 
 /** Creates the stop for a command that failed. Its output was shown before. */
 export function createCommandStop(
-  options: Readonly<{
-    context: PublishContext;
-    name: string;
-    result: PublishCommandResult;
-    advice: string;
-    /** Another way on, for a person who does not want to repeat the command. */
-    alternative?: string;
-  }>,
+  options: Readonly<CreateCommandStopOptions>,
 ): Error & { fix: string } {
   const { context, name, result, advice, alternative } = options;
   const { exitCode, signal } = result;
@@ -126,14 +127,14 @@ export function describePublication(
 ): string {
   const { publication, handoff, branchHead } = options;
   const { branch, head, remote } = handoff;
-  const commit =
-    branchHead === head
-      ? "without a new commit"
-      : `with commit ${branchHead?.slice(0, _SHORT_COMMIT_LENGTH)}`;
   const parts = [
     branchHead === undefined
       ? `there is no local branch ${branch}`
-      : `there is the local branch ${branch} ${commit}`,
+      : `there is the local branch ${branch} ${
+          branchHead === head
+            ? "without a new commit"
+            : `with commit ${buildShortCommit(branchHead)}`
+        }`,
     _describePush({ publication, remote }),
     _describePullRequest(publication),
   ];

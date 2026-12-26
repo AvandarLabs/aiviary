@@ -252,7 +252,9 @@ async function _createBareRepository(bareDirectory: string): Promise<void> {
   });
 }
 
-/** Creates the bare repository, and sends every push for GitHub to its folder. */
+/**
+ * Creates the bare repository, and sends every push for GitHub to its folder.
+ */
 async function _redirectPushes(
   options: Readonly<{ root: string; project: string; isGitRepo: boolean }>,
 ): Promise<string> {

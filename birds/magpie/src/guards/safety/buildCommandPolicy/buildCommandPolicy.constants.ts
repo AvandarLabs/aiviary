@@ -125,17 +125,18 @@ export const STARTER_PATHS: ReadonlyMap<string, readonly OperandPath[]> =
   ]);
 
 /**
- * How many other commands one command may start, directly or through each other.
- * Real commands stay far below. The limit keeps the check of an endless chain of
- * runners from using up the memory.
+ * How many other commands one command may start, directly or through each
+ * other. Real commands stay far below. The limit keeps the check of an endless
+ * chain of runners from using up the memory.
  */
 export const MAX_STARTED_COMMANDS = 50;
 
 /**
  * How many characters of script arguments and shell input the policy may check
  * in one command, counted again each time a script uses them. Without a limit
- * the work would multiply at every nesting level. This many take about a second,
- * and of the scripts on a Mac only very large ones, such as libtool, need more.
+ * the work would multiply at every nesting level. This many take about a
+ * second, and of the scripts on a Mac only very large ones, such as libtool,
+ * need more.
  */
 export const MAX_FOLLOWED_CHARACTERS = 2_000_000;
 
@@ -146,7 +147,9 @@ export const BUILD_GUARDED_COMMANDS: ReadonlySet<string> = new Set([
   ...PUBLISH_PATHS.keys(),
 ]);
 
-/** Options that take the next word as their value in each tool that has them. */
+/**
+ * Options that take the next word as their value in each tool that has them.
+ */
 export const SHARED_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "-C",
   "--context",

@@ -58,13 +58,17 @@ export const MAX_RUN_TURNS = 100;
 /** Maximum consecutive unchanged tool-bearing turns before stopping. */
 export const MAX_UNCHANGED_TURNS = 20;
 
+/** Every reason for which the guards end a run. */
+export const STOP_REASONS = [
+  "wall-time",
+  "turn-limit",
+  "unchanged-turns",
+  "tool-repetition",
+  "assistant-repetition",
+] as const;
+
 /** Terminal guard stop reason recorded once per run. */
-export type StopReason =
-  | "wall-time"
-  | "turn-limit"
-  | "unchanged-turns"
-  | "tool-repetition"
-  | "assistant-repetition";
+export type StopReason = (typeof STOP_REASONS)[number];
 
 /** Lifecycle state of a run's lazily captured workspace checkpoint. */
 export type CheckpointStatus = "absent" | "captured" | "failed";

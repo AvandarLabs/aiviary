@@ -4,11 +4,11 @@ import type { BuildStatus } from "../delivery/buildChild/buildChild.types.ts";
 import {
   MAGPIE_BUILD_RPC_FLAG,
   buildBuildChildArgvSuffix,
-} from "../delivery/buildChild/buildChildArgvHelpers.ts";
+} from "../delivery/buildChild/buildChildArgvHelpers/buildChildArgvHelpers.ts";
 import {
   MAGPIE_BUILD_STATUS_KEY,
   parseBuildStatusText,
-} from "../delivery/buildChild/buildStatusHelpers.ts";
+} from "../delivery/buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import {
   BUILD_TEST_ID,
   BUILD_TEST_NONCE,
@@ -29,12 +29,13 @@ import {
   type PlanningLockFixture,
 } from "./mainLockPlanningTestHelpers.ts";
 
-const _BUILD_TOKEN = `${BUILD_TEST_ID}.${BUILD_TEST_NONCE}`;
 const _BUILD_SUFFIX = buildBuildChildArgvSuffix({
   buildId: BUILD_TEST_ID,
   nonce: BUILD_TEST_NONCE,
 });
-const _BUILD_FLAGS = { [MAGPIE_BUILD_RPC_FLAG]: _BUILD_TOKEN };
+const _BUILD_FLAGS = {
+  [MAGPIE_BUILD_RPC_FLAG]: `${BUILD_TEST_ID}.${BUILD_TEST_NONCE}`,
+};
 
 const _fixtures: PlanningLockFixture[] = [];
 
@@ -101,6 +102,32 @@ async function _expectRefused(
   await session.emit("session_shutdown", { reason: "quit" });
 }
 
+/** Runs one model turn that asks for a commit and for an edit. */
+async function _runModelTurn(
+  session: Readonly<LockSession>,
+): Promise<{ gitOutcome: unknown; editOutcome: unknown }> {
+  await session.emit("before_agent_start");
+  await session.emit("agent_start");
+  await session.emit("turn_start", { turnIndex: 0, timestamp: 0 });
+  const gitOutcome = await session.emit("tool_call", {
+    toolCallId: "bash-1",
+    toolName: "bash",
+    input: { command: "git commit -m x" },
+  });
+  const editOutcome = await session.emit("tool_call", {
+    toolCallId: "write-1",
+    toolName: "write",
+    input: { path: "src/date.ts", content: "x" },
+  });
+  await session.emit("turn_end", {
+    turnIndex: 0,
+    message: { role: "assistant", content: [], stopReason: "stop" },
+    toolResults: [],
+  });
+  await session.emit("agent_settled", { aborted: false });
+  return { gitOutcome, editOutcome };
+}
+
 describe("magpieModelLock build child", () => {
   it("runs the step from step.json with the build command policy", async () => {
     const fixture = _seedFixture();
@@ -122,25 +149,7 @@ describe("magpieModelLock build child", () => {
         expect(session.registerTool).not.toHaveBeenCalled();
         await session.emit("session_start", { reason: "startup" });
 
-        await session.emit("before_agent_start");
-        await session.emit("agent_start");
-        await session.emit("turn_start", { turnIndex: 0, timestamp: 0 });
-        const gitOutcome = await session.emit("tool_call", {
-          toolCallId: "bash-1",
-          toolName: "bash",
-          input: { command: "git commit -m x" },
-        });
-        const editOutcome = await session.emit("tool_call", {
-          toolCallId: "write-1",
-          toolName: "write",
-          input: { path: "src/date.ts", content: "x" },
-        });
-        await session.emit("turn_end", {
-          turnIndex: 0,
-          message: { role: "assistant", content: [], stopReason: "stop" },
-          toolResults: [],
-        });
-        await session.emit("agent_settled", { aborted: false });
+        const { gitOutcome, editOutcome } = await _runModelTurn(session);
 
         expect(gitOutcome).toMatchObject({
           block: true,

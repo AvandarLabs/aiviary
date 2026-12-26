@@ -90,10 +90,7 @@ describe("build command policy", () => {
 
   it("names the Git commands that still work", () => {
     expect(findBuildRefusal("git branch")).toBe(
-      "Blocked git: Magpie handles Git and publishing during a build. " +
-        "Allowed Git commands: status, diff, log, show, blame, grep, " +
-        "ls-files, ls-tree, rev-parse, rev-list, merge-base, cat-file, " +
-        "describe, shortlog.",
+      "Blocked git: Magpie handles Git and publishing during a build. Allowed Git commands: status, diff, log, show, blame, grep, ls-files, ls-tree, rev-parse, rev-list, merge-base, cat-file, describe, shortlog.",
     );
   });
 
@@ -167,7 +164,7 @@ describe("build command policy", () => {
   );
 
   it.each(["echo x > .env", "true && \\\n  rm -rf .git"])(
-    "keeps the M4 refusal of the protected target in %j",
+    "keeps the file safety refusal of the protected target in %j",
     async (command) => {
       const { admission, confirm } =
         await _authorizeWithApprovingDialog(command);
@@ -191,7 +188,7 @@ describe("build command policy", () => {
     });
   });
 
-  it("leaves file tools and malformed commands to M4", async () => {
+  it("leaves file tools and malformed commands to the ordinary safety checks", async () => {
     const fixture = await suite.makeFixture();
     const { ctx } = createFakeSafetyContext({ cwd: fixture.cwd });
     const shared = {

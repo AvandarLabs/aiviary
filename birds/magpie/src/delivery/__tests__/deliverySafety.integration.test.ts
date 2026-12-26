@@ -25,7 +25,7 @@ import type {
   CliFixture,
   RunCliResult,
 } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
-import { readBuild } from "../store/storeHelpers.ts";
+import { readBuild } from "../store/storeHelpers/storeHelpers.ts";
 import {
   EMPTY_REVIEW,
   LEAVE_BUILD_STEP,

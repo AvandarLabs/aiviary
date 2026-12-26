@@ -3,13 +3,10 @@ import type {
   BUILD_RECORD_SCHEMA,
   BUILD_STATE_SCHEMA,
   CHECK_ROW_SCHEMA,
-  FINDING_RECORD_SCHEMA,
-  FINDING_STATUS_SCHEMA,
   GIT_PINS_SCHEMA,
   HAND_EDIT_SCHEMA,
   OFFER_SCHEMA,
   PENDING_UNDO_SCHEMA,
-  ROUND_RECORD_SCHEMA,
   STEP_KIND_SCHEMA,
   STEP_OUTCOME_SCHEMA,
   STEP_RECORD_SCHEMA,
@@ -19,6 +16,11 @@ import type {
   TREE_FILE_SCHEMA,
   TREE_STATE_SCHEMA,
 } from "./deliverySchemas.ts";
+import type {
+  FINDING_RECORD_SCHEMA,
+  FINDING_STATUS_SCHEMA,
+  ROUND_RECORD_SCHEMA,
+} from "./roundRecordSchemas.ts";
 
 /** One check's result: an exit code, or why there is none. */
 export type CheckRow = z.infer<typeof CHECK_ROW_SCHEMA>;

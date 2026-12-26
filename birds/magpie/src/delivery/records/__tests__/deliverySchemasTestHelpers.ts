@@ -6,8 +6,32 @@ import {
   createRows,
   createTreeState,
 } from "../../__tests__/buildRecordTestHelpers.ts";
-import type { BuildRecord } from "../delivery.types.ts";
+import type { BuildRecord, RoundRecord } from "../delivery.types.ts";
 import { BUILD_RECORD_SCHEMA } from "../deliverySchemas.ts";
+
+/** Creates two ended rounds that fill every optional field. */
+function _createEndedRounds(): RoundRecord[] {
+  return [
+    createRound({
+      status: "ended",
+      findings: [
+        createFinding({ id: "R1F1", status: "fixed" }),
+        createFinding({
+          id: "R1F2",
+          status: "unverified",
+          criterionId: undefined,
+          reason: "The command passed.",
+        }),
+      ],
+      leftOutOfDiff: ["assets/logo.png"],
+    }),
+    createRound({
+      round: 2,
+      status: "ended",
+      endReason: "No finding could be reproduced.",
+    }),
+  ];
+}
 
 /** Creates a record that fills every optional field. */
 export function createFullBuild(): BuildRecord {
@@ -21,26 +45,7 @@ export function createFullBuild(): BuildRecord {
     },
     base: "main",
     remote: "origin",
-    rounds: [
-      createRound({
-        status: "ended",
-        findings: [
-          createFinding({ id: "R1F1", status: "fixed" }),
-          createFinding({
-            id: "R1F2",
-            status: "unverified",
-            criterionId: undefined,
-            reason: "The command passed.",
-          }),
-        ],
-        leftOutOfDiff: ["assets/logo.png"],
-      }),
-      createRound({
-        round: 2,
-        status: "ended",
-        endReason: "No finding could be reproduced.",
-      }),
-    ],
+    rounds: _createEndedRounds(),
     handEdits: [
       {
         acceptedAt: "2026-12-24T09:00:00.000Z",

@@ -6,9 +6,11 @@ import {
   createGuardTestExtension,
   createGuardTestHarness,
   createReadyGuardSession,
+} from "./bindGuardsTestHelpers.ts";
+import {
   emitTurnWithTools,
   makeReadToolCallFromPath,
-} from "./bindGuardsTestHelpers.ts";
+} from "./bindGuardsTurnTestHelpers.ts";
 
 const suite = createGuardSuiteTracker();
 

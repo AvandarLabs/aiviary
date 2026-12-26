@@ -4,7 +4,10 @@ import { join } from "node:path";
 import { getErrnoCodeFromError } from "../../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
 import { areIdentitiesEqual } from "../../guards/safety/pathsWalkHelpers/pathLexicalHelpers.ts";
 import type { FileIdentity } from "../../guards/safety/safety.types.ts";
-import { PRIVATE_FILE_MODE } from "../../privateRecords/privateRecords.constants.ts";
+import {
+  EXCLUSIVE_WRITE_FLAGS,
+  PRIVATE_FILE_MODE,
+} from "../../privateRecords/privateRecords.constants.ts";
 import { writeAllFileBytes } from "../../privateRecords/recordDirectoryHelpers.ts";
 import type { TreeFile } from "../records/delivery.types.ts";
 import { captureTreeState } from "../treeState/treeStateHelpers.ts";
@@ -133,10 +136,7 @@ async function _putBack(
   const targetPath = join(scope.cwd, path);
   const handle = await io.open(
     tempPath,
-    fsConstants.O_WRONLY |
-      fsConstants.O_CREAT |
-      fsConstants.O_EXCL |
-      fsConstants.O_NOFOLLOW,
+    EXCLUSIVE_WRITE_FLAGS,
     PRIVATE_FILE_MODE,
   );
   const identity = await handle.stat({ bigint: true });
@@ -163,7 +163,9 @@ async function _putBack(
   }
 }
 
-/** Removes a file that the fix added. Its copy is already in private storage. */
+/**
+ * Removes a file that the fix added. Its copy is already in private storage.
+ */
 async function _removeAdded(options: Readonly<ChangeContext>): Promise<void> {
   const { run, change, pinnedByPath } = options;
   const { path } = change;
@@ -252,7 +254,9 @@ async function _removeNewFolders(run: UndoRun): Promise<void> {
   }
 }
 
-/** Syncs every folder that the undo may have changed, the deepest ones first. */
+/**
+ * Syncs every folder that the undo may have changed, the deepest ones first.
+ */
 async function _syncFolders(run: UndoRun): Promise<void> {
   const folders = new Set(
     run.changes.flatMap(({ path }) => {

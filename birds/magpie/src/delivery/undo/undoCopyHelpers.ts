@@ -1,4 +1,3 @@
-import { constants as fsConstants } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -9,6 +8,7 @@ import { readBoundedPrivateFile } from "../../guards/evidence/ledgerIoHelpers/le
 import { getErrnoCodeFromError } from "../../guards/safety/pathsGitHelpers/fsProbeHelpers.ts";
 import type { FileIdentity } from "../../guards/safety/safety.types.ts";
 import {
+  EXCLUSIVE_WRITE_FLAGS,
   PRIVATE_DIR_MODE,
   PRIVATE_FILE_MODE,
 } from "../../privateRecords/privateRecords.constants.ts";
@@ -19,7 +19,7 @@ import {
   writeAllFileBytes,
 } from "../../privateRecords/recordDirectoryHelpers.ts";
 import type { TreeFile } from "../records/delivery.types.ts";
-import { createBuildRef } from "../store/storeHelpers.ts";
+import { createBuildRef } from "../store/storeHelpers/storeHelpers.ts";
 import type { PinnedStats, UndoRun } from "./undo.types.ts";
 import {
   listParentFolders,
@@ -110,10 +110,7 @@ async function _writePrivateFile(
   }
   const handle = await io.open(
     tempPath,
-    fsConstants.O_WRONLY |
-      fsConstants.O_CREAT |
-      fsConstants.O_EXCL |
-      fsConstants.O_NOFOLLOW,
+    EXCLUSIVE_WRITE_FLAGS,
     PRIVATE_FILE_MODE,
   );
   try {

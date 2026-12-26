@@ -1,8 +1,8 @@
 import { dirname, join, posix } from "node:path";
-import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import { createEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import type { PendingUndo, TreeFile } from "../records/delivery.types.ts";
+import { errorToReason } from "../runDelivery/buildStopHelpers.ts";
 import {
   diffTreeStates,
   listComparedFiles,
@@ -28,8 +28,8 @@ import { restoreFiles } from "./undoRestoreHelpers.ts";
 /**
  * Adds the files that the fix ignored to those that it left.
  *
- * An undo compares the files with `after` too. It must then see an edit of a file
- * that the fix changed and had Git ignore.
+ * An undo compares the files with `after` too. It must then see an edit of a
+ * file that the fix changed and had Git ignore.
  */
 function _createComparedUndo(pending: Readonly<PendingUndo>): PendingUndo {
   const { before, after } = pending;
@@ -203,7 +203,9 @@ async function _findIntactFiles(run: UndoRun): Promise<void> {
   }
 }
 
-/** Checks everything, copies the fix's versions, and restores the older ones. */
+/**
+ * Checks everything, copies the fix's versions, and restores the older ones.
+ */
 async function _undo(run: UndoRun): Promise<void> {
   await checkProjectFiles(run);
   // A person who put every file back needs no intact snapshot any more.
@@ -220,15 +222,11 @@ async function _undo(run: UndoRun): Promise<void> {
 /**
  * Puts back the files that a rejected fix changed.
  *
- * It starts only if nobody touched a file since the fix ended and the fix's own
- * snapshot is intact. The versions that the fix left are copied to private
- * storage before the first file changes. Every file is checked again directly
- * before it is replaced, so an edit by someone else ends the undo.
- *
- * It never throws. After an interruption or a failure the same call can be
- * repeated: files that are already as before the fix are left alone. After it
- * succeeds, `pending.before` describes the project, and the caller must save it
- * as `savedTree` when it clears `pendingUndo`.
+ * It copies the fix's versions to private storage first, and ends if someone
+ * else edited a file or the snapshot is damaged. It never throws, and the same
+ * call can be repeated after a failure. After it succeeds, `pending.before`
+ * describes the project, and the caller must save it as `savedTree` when it
+ * clears `pendingUndo`.
  */
 export async function undoFix(
   options: Readonly<UndoFixOptions>,
@@ -242,10 +240,7 @@ export async function undoFix(
     await findCopiedVersions(run);
     return {
       ok: false,
-      reason: sanitizeReasonText({
-        rawReason: error instanceof Error ? error.message : String(error),
-        fallback: "Unknown error.",
-      }),
+      reason: errorToReason(error),
       manualSteps: _buildManualSteps(run),
     };
   }

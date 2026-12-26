@@ -8,8 +8,11 @@ import type {
   BuildGuardRuntime,
   BuildStep,
 } from "./buildChild.types.ts";
-import { BUILD_NONCE_PATTERN } from "./buildChildArgvHelpers.ts";
-import { assertExpectedStep, parseBuildStep } from "./stepFileHelpers.ts";
+import { BUILD_NONCE_PATTERN } from "./buildChildArgvHelpers/buildChildArgvHelpers.ts";
+import {
+  assertExpectedStep,
+  parseBuildStep,
+} from "./stepFileHelpers/stepFileHelpers.ts";
 
 type BuildRuntimeState = {
   latestRun: Run | undefined;
@@ -19,6 +22,18 @@ type BuildRuntimeState = {
   readonly notReproducedRuns: WeakSet<Run>;
   readonly settledRuns: WeakSet<Run>;
 };
+
+/** Creates the state of a session without any run. */
+function _createBuildRuntimeState(): BuildRuntimeState {
+  return {
+    latestRun: undefined,
+    previousStepNumber: undefined,
+    begunSteps: new WeakMap(),
+    measurementRuns: new WeakSet(),
+    notReproducedRuns: new WeakSet(),
+    settledRuns: new WeakSet(),
+  };
+}
 
 /**
  * Reads and accepts the step of a new run.
@@ -40,7 +55,7 @@ async function _beginStep(
     throw new Error("The build child is not ready to run a step.");
   }
   state.latestRun = run;
-  const step = parseBuildStep(await binding.readStep({ scope: workspace }));
+  const step = parseBuildStep(await binding.readStep(workspace));
   if (state.latestRun !== run || !readiness.isReady()) {
     throw new Error("The run ended before its build step was read.");
   }
@@ -58,21 +73,14 @@ async function _beginStep(
 
 /** Creates the per-session build state that `bindGuards` uses. */
 export function createBuildGuardRuntime(
-  binding: BuildGuardBinding,
+  binding: Readonly<BuildGuardBinding>,
 ): BuildGuardRuntime {
   const { buildId, nonce, launchCwd, verifyLaunchFlags } = binding;
   if (!RECORD_ID_PATTERN.test(buildId) || !BUILD_NONCE_PATTERN.test(nonce)) {
     throw new Error("Build guard binding requires a valid build ID and nonce.");
   }
   const readiness = createPinnedReadiness();
-  const state: BuildRuntimeState = {
-    latestRun: undefined,
-    previousStepNumber: undefined,
-    begunSteps: new WeakMap(),
-    measurementRuns: new WeakSet(),
-    notReproducedRuns: new WeakSet(),
-    settledRuns: new WeakSet(),
-  };
+  const state = _createBuildRuntimeState();
   return {
     buildId,
     nonce,

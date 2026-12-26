@@ -43,7 +43,7 @@ describe("authorize shell expansions, ANSI-C escapes, and wrapper bypasses", () 
     ];
     for (const command of nestedSubCommands) {
       expect(
-        parseShellActions(command).length,
+        parseShellActions({ command }).length,
         `expected extracted action for ${command}`,
       ).toBeGreaterThan(0);
       const decision = await authorize({
@@ -92,7 +92,7 @@ describe("authorize shell expansions, ANSI-C escapes, and wrapper bypasses", () 
       `echo "$((0 + '$(rm -rf /)'))"`,
     ];
     for (const command of refusedExpansions) {
-      expect(parseShellActions(command).length).toBeGreaterThan(0);
+      expect(parseShellActions({ command }).length).toBeGreaterThan(0);
       expect(
         (
           await authorize({
@@ -111,7 +111,7 @@ describe("authorize shell expansions, ANSI-C escapes, and wrapper bypasses", () 
       "echo ${X:-'$(rm -rf /)'}",
       "cat <<'EOF'\n${X:-'$(rm -rf /)'}\nEOF\n",
     ]) {
-      expect(parseShellActions(command)).toEqual([]);
+      expect(parseShellActions({ command })).toEqual([]);
       expect(
         (
           await authorize({
@@ -149,7 +149,7 @@ describe("authorize shell expansions, ANSI-C escapes, and wrapper bypasses", () 
       'echo "$(case a in a) rm -rf /)"',
     ];
     for (const command of refusedParenSubs) {
-      expect(parseShellActions(command).length).toBeGreaterThan(0);
+      expect(parseShellActions({ command }).length).toBeGreaterThan(0);
       expect(
         (
           await authorize({
@@ -169,7 +169,7 @@ describe("authorize shell expansions, ANSI-C escapes, and wrapper bypasses", () 
       'echo "$(echo case)"',
       'echo "$(case a in a) echo ok ;; esac)"',
     ]) {
-      expect(parseShellActions(command)).toEqual([]);
+      expect(parseShellActions({ command })).toEqual([]);
       expect(
         (
           await authorize({

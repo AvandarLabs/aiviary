@@ -1,8 +1,6 @@
 import { RPC_CHILD_WORDING } from "./rpcChild.constants.ts";
 import type { RpcChildHooks } from "./rpcChild.types.ts";
 
-const _MAGPIE_CHECKS_CLI_FLAG = "--magpie-checks";
-
 const _UNCONDITIONAL_VALUE_FLAGS = new Set([
   "--provider",
   "--model",
@@ -146,30 +144,32 @@ function _consumeConditionalPiFlag(
   options: Readonly<{ flagArgument: string; nextArgument: string | undefined }>,
 ): { token: ScannedArgvToken; consumed: number } {
   const { flagArgument, nextArgument } = options;
-  let takesValue = false;
-  if (_CONDITIONAL_VALUE_FLAGS.has(flagArgument)) {
-    takesValue = nextArgument !== undefined && !nextArgument.startsWith("-");
-  } else if (flagArgument === "--print" || flagArgument === "-p") {
-    takesValue =
-      nextArgument !== undefined &&
-      !nextArgument.startsWith("@") &&
-      (!nextArgument.startsWith("-") || nextArgument.startsWith("---"));
-  } else if (flagArgument.startsWith("--")) {
-    takesValue =
-      nextArgument !== undefined &&
+  const takesValue = (() => {
+    if (nextArgument === undefined) {
+      return false;
+    }
+    if (_CONDITIONAL_VALUE_FLAGS.has(flagArgument)) {
+      return !nextArgument.startsWith("-");
+    }
+    if (flagArgument === "--print" || flagArgument === "-p") {
+      return (
+        !nextArgument.startsWith("@") &&
+        (!nextArgument.startsWith("-") || nextArgument.startsWith("---"))
+      );
+    }
+    return (
+      flagArgument.startsWith("--") &&
       !nextArgument.startsWith("-") &&
-      !nextArgument.startsWith("@");
-  }
-  return {
-    token: {
-      kind: "flag",
-      flag: flagArgument,
-      rawArg: flagArgument,
-      value: takesValue ? nextArgument : undefined,
-      hasEquals: false,
-    },
+      !nextArgument.startsWith("@")
+    );
+  })();
+  return _createFlagToken({
+    flag: flagArgument,
+    rawArg: flagArgument,
+    value: takesValue ? nextArgument : undefined,
+    hasEquals: false,
     consumed: takesValue ? 2 : 1,
-  };
+  });
 }
 
 /** Parses one flag option at `index` using pi 1.8.0's option-value grammar. */
@@ -309,7 +309,7 @@ function _findLaunchRefusal(
     return `Duplicate --${launch.flag} flags are not permitted.`;
   }
   const hasChecksFlag = scan.tokens.some((token) => {
-    return token.kind === "flag" && token.flag === _MAGPIE_CHECKS_CLI_FLAG;
+    return token.kind === "flag" && token.flag === "--magpie-checks";
   });
   return hasChecksFlag
     ? `${title} RPC mode cannot be combined with --magpie-checks.`

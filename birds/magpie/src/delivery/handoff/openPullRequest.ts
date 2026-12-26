@@ -6,13 +6,13 @@ import type { BuildRecord } from "../records/delivery.types.ts";
 import { buildResumeCommand } from "../report/reportHelpers.ts";
 import type { FinishedBuild } from "../runDelivery/runDelivery.types.ts";
 import { assertBuildIsOpen } from "../runDelivery/savedBuildHelpers.ts";
-import { assertPlanPins } from "../store/planPinHelpers.ts";
+import { assertPlanPins } from "../store/planPinHelpers/planPinHelpers.ts";
 import {
   readBuild,
   updateBuild,
   type SavedBuild,
-} from "../store/storeHelpers.ts";
-import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
+} from "../store/storeHelpers/storeHelpers.ts";
+import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers/workspaceLockHelpers.ts";
 import { findCommandPath } from "./findCommandPath.ts";
 import type { Handoff, PreparedHandoff } from "./handoff.types.ts";
 import { buildSha256FromHandoff, readHandoff } from "./handoffStoreHelpers.ts";
@@ -143,11 +143,11 @@ async function _readConfirmedBuild(
 
 /** Refuses if the files, Git, the remote, or the text are not as confirmed. */
 async function _assertStillConfirmed(
-  options: Readonly<OpenPullRequestOptions>,
-  confirmed: Readonly<ConfirmedBuild>,
+  options: Readonly<
+    Pick<OpenPullRequestOptions, "scope" | "env" | "buildId"> & ConfirmedBuild
+  >,
 ): Promise<void> {
-  const { scope, env, buildId } = options;
-  const { build, draft, handoff } = confirmed;
+  const { scope, env, buildId, build, draft, handoff } = options;
   const prepared = await prepareHandoff({
     scope,
     env,
@@ -204,7 +204,7 @@ async function _publish(
       report: Output.progress,
     },
     assertStillConfirmed: () => {
-      return _assertStillConfirmed(options, confirmed);
+      return _assertStillConfirmed({ ...options, ...confirmed });
     },
   });
   const { record } = await updateBuild({

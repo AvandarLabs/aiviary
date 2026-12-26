@@ -18,14 +18,14 @@ import type {
 export type RecordCollection = "plans" | "builds";
 
 /** Names one record, plus the recovery advice its errors end with. */
-export type RecordDescriptor = Readonly<{
+export type RecordDescriptor = {
   collection: RecordCollection;
   id: string;
   remedy: string;
-}>;
+};
 
 /** Points at one record inside a validated workspace scope. */
-export type RecordRef = RecordDescriptor & Readonly<{ scope: WorkspaceScope }>;
+export type RecordRef = RecordDescriptor & { scope: WorkspaceScope };
 
 /** Words that name one collection's records in labels and errors. */
 export type RecordWording = {

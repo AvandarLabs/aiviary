@@ -27,10 +27,10 @@ import {
 } from "./baselineRunHelpers.ts";
 import {
   INVALID_CHECK_LOAD_FIX,
-  abortRunForBaselineFailure,
   ensureChecksLoaded,
   makeCheckSignalFromRun,
 } from "./checksLoadingHelpers.ts";
+import { abortRunForBaselineFailure } from "./baselineAbortHelpers.ts";
 import { runCompletionCheckPass } from "./completionPassHelpers.ts";
 
 export { ensureChecksLoaded } from "./checksLoadingHelpers.ts";
@@ -165,7 +165,8 @@ export async function onSessionStartChecks(
  * Validates launch checks and runs the memoized baseline once before work
  * on the active run's awaited `agent_start`.
  *
- * Called by `bindGuards` when `readChecks` or `build` is supplied.
+ * Called by `bindGuards` when `readChecks` or `build` is supplied, and by
+ * `_measureStep` to measure a build step.
  */
 export async function startChecks(controller: GuardController): Promise<void> {
   try {

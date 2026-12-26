@@ -1,13 +1,13 @@
 import { z } from "zod";
-import { isWellFormedUtf16 } from "../../planning/sharedHelpers/jsonObjectHelpers.ts";
 import { SHA256_HEX_SCHEMA } from "../../planning/store/storeSchemaHelpers.ts";
 import { RECORD_ID_PATTERN } from "../../privateRecords/privateRecords.constants.ts";
 import { TREE_CHANGE_SCHEMA } from "../records/deliverySchemas.ts";
+import {
+  GIT_OBJECT_ID_SCHEMA,
+  UNICODE_SCHEMA,
+} from "../records/deliverySchemaHelpers.ts";
 
-const _TEXT_SCHEMA = z.string().refine(isWellFormedUtf16, {
-  message: "Text must be well-formed Unicode.",
-});
-const _NONBLANK_SCHEMA = _TEXT_SCHEMA.refine((text) => {
+const _NONBLANK_SCHEMA = UNICODE_SCHEMA.refine((text) => {
   return text.trim() !== "";
 });
 
@@ -29,8 +29,8 @@ export const HANDOFF_SCHEMA = z.strictObject({
   pushAddress: _NONBLANK_SCHEMA.optional(),
   base: _NONBLANK_SCHEMA,
   branch: _NONBLANK_SCHEMA,
-  head: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
-  aheadSubjects: z.array(_TEXT_SCHEMA),
+  head: GIT_OBJECT_ID_SCHEMA,
+  aheadSubjects: z.array(UNICODE_SCHEMA),
   files: z
     .array(
       TREE_CHANGE_SCHEMA.extend({

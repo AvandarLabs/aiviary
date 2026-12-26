@@ -66,15 +66,13 @@ export type BuildArgvParseResult =
   | { kind: "invalid"; reason: string };
 
 /** Launch-scoped build configuration, bound once per child. */
-export type BuildGuardBinding = Readonly<{
+export type BuildGuardBinding = {
   buildId: string;
   nonce: string;
   launchCwd: string;
   verifyLaunchFlags: VerifyLaunchFlags;
-  readStep: (
-    options: Readonly<{ scope: WorkspaceScope }>,
-  ) => Promise<BuildStep>;
-}>;
+  readStep: (scope: Readonly<WorkspaceScope>) => Promise<BuildStep>;
+};
 
 /** A step that began, and the folder it began in. */
 export type BegunStep = { step: BuildStep; cwd: string };

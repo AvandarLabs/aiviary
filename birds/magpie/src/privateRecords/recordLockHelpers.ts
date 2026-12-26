@@ -1,4 +1,3 @@
-import { constants as fsConstants } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { assertPrivateRegularFileStats } from "../guards/checkpoint/storageHelpers/storageHelpers.ts";
@@ -15,6 +14,7 @@ import type {
 } from "./privateRecords.types.ts";
 import {
   LOCK_FILENAME,
+  EXCLUSIVE_WRITE_FLAGS,
   PRIVATE_FILE_MODE,
   RECORD_WORDING,
 } from "./privateRecords.constants.ts";
@@ -67,15 +67,10 @@ async function _openExclusiveLockFile(
   }>,
 ): Promise<FileHandle> {
   const { ref } = options;
-  const openFlags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    fsConstants.O_EXCL |
-    fsConstants.O_NOFOLLOW;
   try {
     return await options.io.open(
       options.lockPath,
-      openFlags,
+      EXCLUSIVE_WRITE_FLAGS,
       PRIVATE_FILE_MODE,
     );
   } catch (error: unknown) {
@@ -220,7 +215,7 @@ export async function withRecordLock<TResult>(
     recordDirectory: directories.recordDirectory,
     io,
   });
-  const ambiguous: AmbiguousPublicationState = {
+  const ambiguous = {
     isAmbiguous: false,
     stage: "publication",
   };

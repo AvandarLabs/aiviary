@@ -124,7 +124,8 @@ describe("undoFix", () => {
   );
 
   it("leaves an older file alone that Git ignores by now", async () => {
-    // The scan before the fix still knows the report, but the snapshot does not.
+    // The scan before the fix still knows the report, but the snapshot does
+    // not.
     const fix = await createRejectedFix({
       git: true,
       ignoredFiles: { "reports/junit.xml": "one\n" },

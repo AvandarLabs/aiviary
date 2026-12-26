@@ -1,65 +1,34 @@
 import { makeDeclarationDigestFromChecks } from "../../guards/evidence/declarations/declarationsHelpers.ts";
-import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
-import { writeStepFile } from "../buildChild/stepFileHelpers.ts";
+import { writeStepFile } from "../buildChild/stepFileHelpers/stepFileHelpers.ts";
 import type { SettledBuildStatus } from "../conversation/buildConversation.types.ts";
-import {
-  readStepEvidence,
-  type StepEvidence,
-} from "../evidence/readStepEvidence.ts";
-import { readStepSnapshotFiles } from "../evidence/readStepSnapshotFiles.ts";
-import { findGitDrift, readGitPins } from "../gitState/gitStateHelpers.ts";
+import type { StepEvidence } from "../evidence/readStepEvidence.ts";
 import type {
   BuildRecord,
   StepOutcome,
   StepRecord,
-  TreeChange,
   TreeState,
 } from "../records/delivery.types.ts";
+import {
+  closeConversation,
+  errorToReason,
+} from "../runDelivery/buildStopHelpers.ts";
 import {
   captureTreeState,
   diffTreeStates,
 } from "../treeState/treeStateHelpers.ts";
-import { buildStepFix } from "./buildStepFix.ts";
+import { buildStepFix } from "./buildStepFix/buildStepFix.ts";
 import { BuildStopError } from "./buildStopError.ts";
+import { findStepProblem } from "./findStepProblem.ts";
 import type { RunStepOptions, StepResult } from "./runStep.types.ts";
 import {
   describeUnfinishedCheck,
-  findEvidenceProblem,
-  findSnapshotProblem,
-  findStatusProblem,
   formatChanges,
-} from "./stepProblemHelpers.ts";
-
-/** One step while it runs. Its last six fields fill up on the way. */
-type StepRun = {
-  readonly request: Readonly<RunStepOptions>;
-  readonly stepNumber: number;
-  readonly startedAt: string;
-  /** The files as the build last left them, if it knows them. */
-  readonly lastFiles: TreeState | undefined;
-  /**
-   * Files to save after a stop instead of the current ones.
-   *
-   * Set when files changed outside of a step. A resume then still finds those
-   * changes and shows them, because a person may have made them.
-   */
-  keptFiles: TreeState | undefined;
-  /** Run whose snapshot the child has named, even if it is lost later. */
-  snapshotRunId: string | undefined;
-  before: TreeState | undefined;
-  status: SettledBuildStatus | undefined;
-  after: TreeState | undefined;
-  evidence: StepEvidence | undefined;
-};
-
-/**
- * Says who can have changed files outside of a step.
- *
- * A command that the model left running outlives its step, so such a change is
- * not proof of a hand edit.
- */
-const _UNKNOWN_WRITER =
-  "A person, or a process that this build left running, may have written them.";
+} from "./stepProblemHelpers/stepProblemHelpers.ts";
+import {
+  type StepRun,
+  UNKNOWN_WRITER,
+  getStepChanges,
+} from "./stepRunHelpers.ts";
 
 /**
  * Returns the files that the build left behind, or `undefined` if unknown.
@@ -96,50 +65,6 @@ async function _startStep(request: Readonly<RunStepOptions>): Promise<StepRun> {
   };
 }
 
-/** Closes the child and waits for its exit, however it ends. */
-async function _closeChild(run: StepRun): Promise<void> {
-  await run.request.conversation.close().catch(() => {
-    return undefined;
-  });
-}
-
-/** Reads the ledger of a step with checks. */
-async function _readEvidence(
-  run: Readonly<StepRun>,
-): Promise<StepEvidence | undefined> {
-  const { request, status } = run;
-  const { guardRunId, ledgerSha256 } = status ?? {};
-  if (
-    request.checks.length === 0 ||
-    guardRunId === undefined ||
-    ledgerSha256 === undefined
-  ) {
-    return undefined;
-  }
-  const evidence = readStepEvidence({
-    scope: request.context.scope,
-    checks: request.checks,
-    guardRunId,
-    ledgerSha256,
-  });
-  // A stopped step proves nothing, so its ledger is only shown if it is intact.
-  return status?.outcome === "stopped"
-    ? evidence.catch(() => {
-        return undefined;
-      })
-    : evidence;
-}
-
-/** Lists the files that changed during the step, as far as it is known. */
-function _getChanges(
-  run: Readonly<Pick<StepRun, "before" | "after">>,
-): TreeChange[] {
-  const { before, after } = run;
-  return before === undefined || after === undefined
-    ? []
-    : diffTreeStates({ before, after });
-}
-
 /** Reads the files before the step, which must be as the build left them. */
 async function _captureBeforeStep(run: StepRun): Promise<TreeState> {
   const { request, lastFiles } = run;
@@ -156,7 +81,7 @@ async function _captureBeforeStep(run: StepRun): Promise<TreeState> {
   if (edits.length > 0) {
     run.keptFiles = lastFiles;
     throw new Error(
-      `Files changed before ${label} started${formatChanges(edits)} ${_UNKNOWN_WRITER}`,
+      `Files changed before ${label} started${formatChanges(edits)} ${UNKNOWN_WRITER}`,
     );
   }
   return before;
@@ -192,105 +117,10 @@ async function _executeStep(run: StepRun): Promise<SettledBuildStatus> {
   });
   run.status = status;
   if (status.outcome === "stopped" || request.completeRecord !== undefined) {
-    await _closeChild(run);
+    await closeConversation(conversation);
   }
   run.after = await captureTreeState({ scope, retained: before });
   return status;
-}
-
-/** Compares a step without checks with its snapshot and the parent's scans. */
-async function _findUncheckedProblem(
-  options: Readonly<{ run: Readonly<StepRun>; status: SettledBuildStatus }>,
-): Promise<string | undefined> {
-  const { run, status } = options;
-  const { request, before } = run;
-  const { scope, signal } = request.context;
-  if (signal.aborted || before === undefined) {
-    return `The run was aborted during ${request.label}.`;
-  }
-  const { guardRunId } = status;
-  return findSnapshotProblem({
-    request,
-    before,
-    changes: _getChanges(run),
-    snapshotFiles:
-      guardRunId === undefined
-        ? undefined
-        : await readStepSnapshotFiles({ scope, guardRunId }),
-  });
-}
-
-/**
- * Finds an edit between the parent's scan and the checks of a measurement.
- *
- * The checks changed nothing if their record is in order, and a measurement
- * without checks runs nothing. A change then came from somewhere else.
- */
-function _findLateEditProblem(
-  options: Readonly<{ run: StepRun; recordProblem: string | undefined }>,
-): string | undefined {
-  const { run, recordProblem } = options;
-  const { label, kind, checks } = run.request;
-  const changes = _getChanges(run);
-  const isLateEdit =
-    kind === "measurement" &&
-    changes.length > 0 &&
-    (checks.length === 0 || recordProblem === undefined);
-  if (!isLateEdit) {
-    return recordProblem;
-  }
-  run.keptFiles = run.before;
-  const problem =
-    recordProblem ??
-    `Files changed before the checks of ${label} ran${formatChanges(changes)}`;
-  return `${problem} ${_UNKNOWN_WRITER}`;
-}
-
-/** Finds a branch, commit, or index that moved since the build started. */
-async function _findGitProblem(
-  run: Readonly<StepRun>,
-): Promise<string | undefined> {
-  const { context, label } = run.request;
-  const { startGit } = context.getBuild().record;
-  if (startGit === undefined) {
-    return undefined;
-  }
-  const currentGit = await readGitPins({ scope: context.scope });
-  const drift =
-    currentGit && findGitDrift({ before: startGit, after: currentGit });
-  return drift === undefined
-    ? undefined
-    : `Git ${drift} changed during ${label}.`;
-}
-
-/** Finds the first reason not to accept what the child said. */
-async function _findStepProblem(
-  options: Readonly<{ run: StepRun; status: SettledBuildStatus }>,
-): Promise<string | undefined> {
-  const { run, status } = options;
-  const { request } = run;
-  const { outcome } = status;
-  const statusProblem = findStatusProblem({ request, status });
-  if (statusProblem !== undefined) {
-    return statusProblem;
-  }
-  const evidence = await _readEvidence(run);
-  run.evidence = evidence;
-  if (outcome === "stopped") {
-    return _findGitProblem(run);
-  }
-  const recordProblem =
-    evidence === undefined
-      ? await _findUncheckedProblem({ run, status })
-      : findEvidenceProblem({
-          request,
-          outcome,
-          evidence,
-          changes: _getChanges(run),
-        });
-  return (
-    _findLateEditProblem({ run, recordProblem }) ?? (await _findGitProblem(run))
-  );
 }
 
 /** Returns the run of the step, whose snapshot has the files from before it. */
@@ -313,7 +143,7 @@ function _createStepRecord(
     startRows: evidence?.startRows ?? [],
     rows: evidence?.rows ?? [],
     repairs: evidence?.repairs ?? 0,
-    changes: _getChanges(run),
+    changes: getStepChanges(run),
     startedAt: run.startedAt,
     endedAt: new Date().toISOString(),
   };
@@ -373,7 +203,7 @@ async function _captureAfterStop(
  * its checks ran. A resume then still finds them and shows them.
  */
 function _keepFilesOfMeasurement(run: StepRun): void {
-  if (run.request.kind === "measurement" && _getChanges(run).length > 0) {
+  if (run.request.kind === "measurement" && getStepChanges(run).length > 0) {
     run.keptFiles = run.before;
     run.after = run.before;
   }
@@ -423,8 +253,8 @@ async function _createStop(
   options: Readonly<{ run: StepRun; cause: unknown }>,
 ): Promise<BuildStopError> {
   const { run, cause } = options;
-  const { context, label } = run.request;
-  await _closeChild(run);
+  const { context, conversation, label } = run.request;
+  await closeConversation(conversation);
   _keepFilesOfUnreadFix(run);
   run.after = run.keptFiles ?? (await _captureAfterStop(run));
   _keepFilesOfMeasurement(run);
@@ -437,11 +267,10 @@ async function _createStop(
       return " Magpie could not save the result of this step.";
     },
   );
-  const rawReason = cause instanceof Error ? cause.message : String(cause);
   return new BuildStopError({
     stop: {
       stage: label,
-      reason: `${sanitizeReasonText({ rawReason, fallback: "Unknown error." })}${saveProblem}`,
+      reason: `${errorToReason(cause)}${saveProblem}`,
       fix: buildStepFix({
         record: context.getBuild().record,
         evidence: run.evidence,
@@ -470,7 +299,7 @@ export async function runStep(
   const status = await (async () => {
     try {
       const settledStatus = await _executeStep(run);
-      const problem = await _findStepProblem({ run, status: settledStatus });
+      const problem = await findStepProblem({ run, status: settledStatus });
       if (problem !== undefined) {
         throw new Error(problem);
       }

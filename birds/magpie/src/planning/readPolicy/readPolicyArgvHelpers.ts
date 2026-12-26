@@ -1,7 +1,6 @@
 import {
   buildChildLaunchArgvSuffix,
   parseChildLaunchFromArgv,
-  type ChildLaunchKind,
 } from "../../rpcChild/childLaunchArgvHelpers.ts";
 import { PLAN_RUN_ID_PATTERN } from "../records/recordsPathHelpers.ts";
 import type {
@@ -16,12 +15,6 @@ export const MAGPIE_PLAN_RPC_FLAG = "magpie-plan-rpc" as const;
 export const PLAN_CORRELATION_PATTERN = /^[0-9a-f]{16,64}$/;
 
 const _PLAN_TOKEN_PATTERN = /^([0-9a-f]{32})\.([0-9a-f]{16,64})$/;
-
-const _PLANNING_LAUNCH: ChildLaunchKind = {
-  label: "planning",
-  flag: MAGPIE_PLAN_RPC_FLAG,
-  tokenFormat: "<runId>.<nonce>",
-};
 
 /** Formats and validates `<runId>.<nonce>` for `--magpie-plan-rpc`. */
 export function buildPlanningRpcFlagFromIdentity(
@@ -75,7 +68,14 @@ export function parsePlanningRpcFlagValue(
 export function parsePlanningLaunchFromArgv(
   argv: readonly string[],
 ): PlanningArgvParseResult {
-  const parsed = parseChildLaunchFromArgv({ argv, launch: _PLANNING_LAUNCH });
+  const parsed = parseChildLaunchFromArgv({
+    argv,
+    launch: {
+      label: "planning",
+      flag: MAGPIE_PLAN_RPC_FLAG,
+      tokenFormat: "<runId>.<nonce>",
+    },
+  });
   if (parsed.kind !== "launch") {
     return parsed;
   }

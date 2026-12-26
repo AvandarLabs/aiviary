@@ -10,7 +10,7 @@ import type { Admission, AuthorizeOptions } from "../safety.types.ts";
  * `authorize`.
  */
 export function findBuildRefusal(command: string): string | undefined {
-  const refusal = parseShellActions(command, { policy: "build" }).find(
+  const refusal = parseShellActions({ command, policy: "build" }).find(
     (action) => {
       return action.kind === "build-refused";
     },

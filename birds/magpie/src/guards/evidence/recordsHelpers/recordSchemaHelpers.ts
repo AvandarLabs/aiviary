@@ -184,7 +184,7 @@ function _createRefinedRunSchema(
 
 /**
  * Creates the strict Zod schema for version-1 `run` ledger rows with 1 to
- * `maxChecks` checks. The default is the limit that M6 history was written with.
+ * `maxChecks` checks. The default is the most checks a caller may declare.
  */
 export function createRunRecordSchema(
   maxChecks = MAX_DECLARED_CHECKS,

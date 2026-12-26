@@ -3,11 +3,10 @@ import {
   createScriptInputs,
   NO_SCRIPT_INPUTS,
 } from "../buildCommandPolicy/scriptInputHelpers.ts";
-import type { Action, ShellAction, ShellWord } from "../safety.types.ts";
+import type { Action, ShellAction } from "../safety.types.ts";
 import {
   extractRedirectActions,
   extractSimpleCommandActions,
-  type ParsedRedirect,
 } from "../shellCommandRuleHelpers/shellCommandRuleHelpers.ts";
 import {
   createBuildRefusalFromLabel,
@@ -26,35 +25,16 @@ import {
   type ParseWalkState,
 } from "./caseFrameHelpers.ts";
 import { applyDirectoryChange } from "./directoryContextHelpers.ts";
+import {
+  type SegmentResult,
+  type TokenizedScript,
+  readSimpleSegment,
+  isSkippedKeyword,
+  findIndexAfterKeyword,
+  readPostGroupRedirects,
+} from "./scriptTokenHelpers.ts";
 
 const _MAX_NESTED_DEPTH = 8;
-
-const _REDIRECT_OPS = new Set([
-  ">",
-  ">|",
-  ">>",
-  "&>",
-  "&>>",
-  "<>",
-  ">&",
-  "<&",
-  "<",
-  "<<",
-  "<<-",
-  "<<<",
-]);
-
-const _COMMAND_SKIP_KEYWORDS = new Set([
-  "then",
-  "elif",
-  "else",
-  "do",
-  "!",
-  "time",
-  "coproc",
-  "{",
-  "}",
-]);
 
 const _SEPARATOR_OPS = new Set([
   ";",
@@ -68,57 +48,6 @@ const _SEPARATOR_OPS = new Set([
   ";&",
   ";;&",
 ]);
-
-type TokenizedScript = Extract<ReturnType<typeof tokenizeShell>, { ok: true }>;
-
-type SegmentResult = {
-  words: ShellWord[];
-  redirects: ParsedRedirect[];
-  trailingOperator: string | undefined;
-  nextIndex: number;
-};
-
-/** Consumes tokens belonging to one simple command up to the next separator. */
-function _readSimpleSegment(
-  options: Readonly<{ tokens: readonly ShellToken[]; startIndex: number }>,
-): SegmentResult {
-  const { tokens, startIndex } = options;
-  const words: ShellWord[] = [];
-  const redirects: ParsedRedirect[] = [];
-  let index = startIndex;
-  while (index < tokens.length) {
-    const token = tokens[index];
-    if (token === undefined) {
-      break;
-    }
-    if (token.kind === "operator") {
-      if (_REDIRECT_OPS.has(token.value)) {
-        const nextToken = tokens[index + 1];
-        const target = nextToken?.kind === "word" ? nextToken.word : undefined;
-        redirects.push({ operator: token.value, fd: token.fd, target });
-        index += target !== undefined ? 2 : 1;
-        continue;
-      }
-      return {
-        words,
-        redirects,
-        trailingOperator: token.value,
-        nextIndex: index + 1,
-      };
-    }
-    if (
-      words.length === 0 &&
-      !token.word.hasQuote &&
-      _COMMAND_SKIP_KEYWORDS.has(token.word.value)
-    ) {
-      index += 1;
-      continue;
-    }
-    words.push(token.word);
-    index += 1;
-  }
-  return { words, redirects, trailingOperator: undefined, nextIndex: index };
-}
 
 /**
  * Tokenizes a script. Under the build policy it drops the empty words that the
@@ -165,7 +94,7 @@ function _listScriptSegments(
   const segments: SegmentResult[] = [];
   let index = 0;
   while (index < tokens.length) {
-    const segment = _readSimpleSegment({ tokens, startIndex: index });
+    const segment = readSimpleSegment({ tokens, startIndex: index });
     segments.push(segment);
     index = segment.nextIndex;
   }
@@ -195,28 +124,6 @@ function _addScriptInputs(
     inputs: ctx.inputs ?? NO_SCRIPT_INPUTS,
   });
   return { ...ctx, inputs };
-}
-
-/** Consumes consecutive redirects immediately following `)` in a subshell. */
-function _readPostGroupRedirects(
-  options: Readonly<{ tokens: readonly ShellToken[]; startIndex: number }>,
-): { redirects: ParsedRedirect[]; nextIndex: number } {
-  const { tokens, startIndex } = options;
-  const redirects: ParsedRedirect[] = [];
-  let index = startIndex;
-  while (index < tokens.length) {
-    const token = tokens[index];
-    if (token?.kind === "operator" && _REDIRECT_OPS.has(token.value)) {
-      const targetToken = tokens[index + 1];
-      const target =
-        targetToken?.kind === "word" ? targetToken.word : undefined;
-      redirects.push({ operator: token.value, fd: token.fd, target });
-      index += target !== undefined ? 2 : 1;
-      continue;
-    }
-    break;
-  }
-  return { redirects, nextIndex: index };
 }
 
 /** Handles one simple command segment and updates walk state. */
@@ -252,52 +159,6 @@ function _consumeSimpleSegment(
   return segment.nextIndex;
 }
 
-/**
- * Checks for a keyword that can come before a command. Ordinary launches take
- * `function` for a command, because their results must not change.
- */
-function _isSkippedKeyword(
-  options: Readonly<{ word: string; ctx: CommandContext }>,
-): boolean {
-  const { word, ctx } = options;
-  return (
-    _COMMAND_SKIP_KEYWORDS.has(word) ||
-    (ctx.policy === "build" && word === "function")
-  );
-}
-
-/**
- * Finds where the text after a keyword goes on. The build policy also skips the
- * name in `function NAME`, `coproc NAME {`, and `for NAME do`, which has no
- * separator before the `do`. Ordinary launches do not, because their results
- * must not change.
- */
-function _findIndexAfterKeyword(
-  options: Readonly<{
-    tokens: readonly ShellToken[];
-    index: number;
-    ctx: CommandContext;
-  }>,
-): number {
-  const { tokens, index, ctx } = options;
-  if (ctx.policy !== "build") {
-    return index + 1;
-  }
-  const [keyword, name, nextWord] = tokens
-    .slice(index, index + 3)
-    .map((token) => {
-      return token.kind === "word" ? token.word.raw : undefined;
-    });
-  const isNamedCommand =
-    keyword === "function" || (keyword === "coproc" && nextWord === "{");
-  const isLoopWithoutList =
-    (keyword === "for" || keyword === "select") && nextWord === "do";
-  if (name === undefined || !(isNamedCommand || isLoopWithoutList)) {
-    return index + 1;
-  }
-  return isNamedCommand ? index + 2 : index + 3;
-}
-
 /** Processes one token-stream step inside `_parseScript`. */
 function _stepScriptToken(
   options: Readonly<{
@@ -317,10 +178,10 @@ function _stepScriptToken(
   }
   if (token.kind === "word" && !token.word.hasQuote) {
     if (
-      _isSkippedKeyword({ word: token.word.value, ctx: state.ctx }) ||
+      isSkippedKeyword({ word: token.word.value, ctx: state.ctx }) ||
       stepControlKeyword({ word: token.word.value, state })
     ) {
-      return _findIndexAfterKeyword({ tokens, index, ctx: state.ctx });
+      return findIndexAfterKeyword({ tokens, index, ctx: state.ctx });
     }
   }
   if (token.kind === "operator" && token.value === "(") {
@@ -329,7 +190,7 @@ function _stepScriptToken(
   }
   if (token.kind === "operator" && token.value === ")") {
     applySubshellParen({ operator: ")", state });
-    const postRedirects = _readPostGroupRedirects({
+    const postRedirects = readPostGroupRedirects({
       tokens,
       startIndex: index + 1,
     });
@@ -346,7 +207,7 @@ function _stepScriptToken(
     return index + 1;
   }
   return _consumeSimpleSegment({
-    segment: _readSimpleSegment({ tokens, startIndex: index }),
+    segment: readSimpleSegment({ tokens, startIndex: index }),
     state,
   });
 }
@@ -433,16 +294,16 @@ function _parseScript(
  * `buildCommandPolicy` with the `build` policy.
  */
 export function parseShellActions(
-  command: string,
-  options: Readonly<{ policy?: "build" }> = {},
+  options: Readonly<{ command: string; policy?: "build" }>,
 ): Action[] {
+  const { command, policy } = options;
   const followBudget =
-    options.policy === "build"
+    policy === "build"
       ? { remainingCharacters: MAX_FOLLOWED_CHARACTERS }
       : undefined;
   const rootCtx: CommandContext = {
     hasUnresolvedCwd: false,
-    policy: options.policy,
+    policy,
     followBudget,
     parseNested: () => {
       return [];

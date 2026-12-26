@@ -1,9 +1,12 @@
 import { Output } from "@avandar/aiviary-core";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
-import type { ApprovedPlan } from "../store/planPinHelpers.ts";
-import { updateBuild, type SavedBuild } from "../store/storeHelpers.ts";
-import { createAskConsent } from "./createAskConsent.ts";
+import type { ApprovedPlan } from "../store/planPinHelpers/planPinHelpers.ts";
+import {
+  updateBuild,
+  type SavedBuild,
+} from "../store/storeHelpers/storeHelpers.ts";
+import { createAskConsent } from "./createAskConsent/createAskConsent.ts";
 import type { RunDeliveryOptions } from "./runDelivery.types.ts";
 
 type CreateDeliveryContextOptions = {
@@ -48,7 +51,7 @@ export function createDeliveryContext(
         },
       });
     },
-    askConsent: createAskConsent({ isInteractive }),
+    askConsent: createAskConsent(isInteractive),
     report: _report,
   };
 }

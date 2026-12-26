@@ -54,7 +54,9 @@ export type WorkspaceSnapshot = {
 /** Working-tree rescan snapshot carrying enumeration omission counts. */
 export type WorkspaceRescanSnapshot = WorkspaceSnapshot & {
   omissions: Record<string, number>;
-  /** Present files that live enumeration no longer lists, only a retained path. */
+  /**
+   * Present files that live enumeration no longer lists, only a retained path.
+   */
   retainedOnlyPaths: Set<string>;
 };
 

@@ -6,14 +6,14 @@ import {
 import type { ShellAction, ShellWord } from "../safety.types.ts";
 
 /** What a script may get from the command around it, for the build policy. */
-export type ScriptInputs = Readonly<{
+export type ScriptInputs = {
   /** Each holds `$0` and the arguments that `$@` and `$1` may stand for. */
   argumentLists: ReadonlyArray<readonly ShellWord[]>;
   /** Whether the script may drop some of its first arguments. */
   hasShift: boolean;
   /** Text that a shell may read from stdin and run. */
   stdinTexts: readonly string[];
-}>;
+};
 
 /** How much more text the `build` policy may follow. It is spent as it goes. */
 export type FollowBudget = { remainingCharacters: number };
@@ -127,6 +127,11 @@ export function createLiteralWord(value: string): ShellWord {
   };
 }
 
+/** Checks whether a word contains any unresolvable expansion or glob. */
+export function isDynamicWord(word: Readonly<ShellWord>): boolean {
+  return word.hasExpansion || word.hasGlob || word.hasUnresolvedTilde;
+}
+
 /** Extracts the executable basename from a command word. */
 export function commandBasename(word: Readonly<ShellWord>): string {
   return posix.basename(word.value);
@@ -157,11 +162,6 @@ export function commandNameInContext(
  */
 export function basenameToListedName(basename: string): string {
   return basename.toLowerCase().replace(/(?<=.)[[@=<>~!].*$/s, "");
-}
-
-/** Checks whether a word contains any unresolvable expansion or glob. */
-export function isDynamicWord(word: Readonly<ShellWord>): boolean {
-  return word.hasExpansion || word.hasGlob || word.hasUnresolvedTilde;
 }
 
 /** Checks whether a command word names a recognized risky executable. */

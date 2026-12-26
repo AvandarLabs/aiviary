@@ -4,9 +4,9 @@ import { makeDeclarationDigestFromChecks } from "../../../guards/evidence/declar
 import type { WorkspaceScope } from "../../../guards/safety/safety.types.ts";
 import { createRecordDirectory } from "../../../privateRecords/recordDirectoryHelpers.ts";
 import { createEffectiveRecordIo } from "../../../privateRecords/recordPrimitivesHelpers.ts";
-import { createBuildRef } from "../../store/storeHelpers.ts";
+import { createBuildRef } from "../../store/storeHelpers/storeHelpers.ts";
 import type { BuildStep } from "../buildChild.types.ts";
-import { STEP_FILE_NAME } from "../stepFileHelpers.ts";
+import { STEP_FILE_NAME } from "../stepFileHelpers/stepFileHelpers.ts";
 
 /** Build ID used by every build child fixture. */
 export const BUILD_TEST_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";

@@ -14,6 +14,7 @@ import {
   RUN_STARTED_AT,
   makeOrdinaryResult,
 } from "../../ledger/__tests__/ledgerTestHelpers.ts";
+import type { WorkspaceScope } from "../../../safety/safety.types.ts";
 import { openLedger, readEvidence } from "../../ledger/ledgerHelpers.ts";
 import {
   LEDGER_RECORD_VERSION,
@@ -57,7 +58,12 @@ function _createRunRecord(count: number): RunRecord {
 }
 
 /** Writes the ledger of a run that only measured `count` checks. */
-async function _writeMeasuredLedger(count: number) {
+async function _writeMeasuredLedger(count: number): Promise<{
+  scope: WorkspaceScope;
+  selection: DeclaredSelection;
+  ledger: Awaited<ReturnType<typeof openLedger>>;
+  sourceId: string;
+}> {
   const { workspace, checkpoint, scope } = await createBaselineHarness();
   const selection = _createSelection(count);
   const digest = await checkpoint.tree.scan(selection.declarationDigest);
@@ -98,7 +104,7 @@ describe("check limits", () => {
     { count: 16, isCallerLimitMet: false, isLedgerLimitMet: true },
     { count: 17, isCallerLimitMet: false, isLedgerLimitMet: false },
   ])(
-    "limits declarations and records with $count checks",
+    "accepts $count checks under the caller limit: $isCallerLimitMet, under the ledger limit: $isLedgerLimitMet",
     ({ count, isCallerLimitMet, isLedgerLimitMet }) => {
       const checks = createNumberedChecks(count);
       const bytes = Buffer.from(`${JSON.stringify(_createRunRecord(count))}\n`);
@@ -132,7 +138,7 @@ describe("check limits", () => {
     },
   );
 
-  it("still reads eight checks at most as an M6 baseline", async () => {
+  it("still reads eight checks at most as a planning baseline", async () => {
     const { ledger, ...eight } = await _writeMeasuredLedger(8);
     const nine = await _writeMeasuredLedger(9);
 

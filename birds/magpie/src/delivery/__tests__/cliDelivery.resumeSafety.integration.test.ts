@@ -10,8 +10,8 @@ import {
 import { runCheckpointGit } from "../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import { findLiveProcessesByArgMarker } from "../../planning/__tests__/cliPlanningPtyFixtureHelpers.ts";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
-import { readBuild, updateBuild } from "../store/storeHelpers.ts";
-import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
+import { readBuild, updateBuild } from "../store/storeHelpers/storeHelpers.ts";
+import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers/workspaceLockHelpers.ts";
 import {
   DATE_TEST_SOURCE,
   EMPTY_REVIEW,
@@ -28,7 +28,9 @@ import {
 
 const _fixtures: CliFixture[] = [];
 
-/** Test that writes another file content on every run, once the bug is fixed. */
+/**
+ * Test that writes another file content on every run, once the bug is fixed.
+ */
 const _WRITING_TEST_SOURCE = `import { writeFileSync } from "node:fs";
 ${DATE_TEST_SOURCE.replace(
   "process.exit(",

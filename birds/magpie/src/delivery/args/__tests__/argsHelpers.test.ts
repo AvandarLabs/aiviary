@@ -74,7 +74,7 @@ describe("parseDeliveryArgs", () => {
         isNonInteractive: true,
       },
     ],
-  ])("parses %j", (argv, request) => {
+  ])("reads %j as %j", (argv, request) => {
     expect(parseDeliveryArgs(argv)).toEqual(request);
   });
 

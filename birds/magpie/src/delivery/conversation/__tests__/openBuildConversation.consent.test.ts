@@ -79,24 +79,27 @@ describe("consent in a build conversation", () => {
       }) as unknown as AskConsent,
       false,
     ],
-  ])("answers after a(n) %s", async (_label, answer, confirmed) => {
-    const askConsent = vi.fn(answer);
-    const { harness } = await _startStep({ askConsent });
-    harness.emitJson(_CONFIRM);
-    await harness.waitForSentCommands(2);
+  ])(
+    "confirms only on approval, after a(n) %s",
+    async (_label, answer, confirmed) => {
+      const askConsent = vi.fn(answer);
+      const { harness } = await _startStep({ askConsent });
+      harness.emitJson(_CONFIRM);
+      await harness.waitForSentCommands(2);
 
-    expect(askConsent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        title: "Allow this command?",
-        message: "rm -r build",
-      }),
-    );
-    expect(harness.sentCommands[1]).toEqual({
-      type: "extension_ui_response",
-      id: "ui-7",
-      confirmed,
-    });
-  });
+      expect(askConsent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Allow this command?",
+          message: "rm -r build",
+        }),
+      );
+      expect(harness.sentCommands[1]).toEqual({
+        type: "extension_ui_response",
+        id: "ui-7",
+        confirmed,
+      });
+    },
+  );
 
   it("refuses after 60 seconds without an answer", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

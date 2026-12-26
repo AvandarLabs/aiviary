@@ -2,7 +2,7 @@ import {
   listGitEntries,
   type GitReadOptions,
 } from "../gitState/gitCommandHelpers.ts";
-import { createWorkspacePathMapper } from "../gitState/gitStateHelpers.ts";
+import { createWorkspacePathMapper } from "../gitState/gitStateHelpers/gitStateHelpers.ts";
 import type { StoredFile } from "../gitState/hiddenChangeHelpers.ts";
 
 /** One entry of `git ls-tree -r`. */

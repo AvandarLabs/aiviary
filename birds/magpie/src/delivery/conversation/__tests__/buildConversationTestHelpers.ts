@@ -4,13 +4,14 @@ import {
   createScope,
 } from "../../../planning/conversation/__tests__/conversationTestHelpers.ts";
 import type { FakeChildHarness } from "../../../planning/conversation/__tests__/createFakeChild.ts";
+import { createFakeChild } from "../../../planning/conversation/__tests__/createFakeChild.ts";
 import type { ConversationTimeouts } from "../../../rpcChild/rpcChild.types.ts";
 import {
   BUILD_TEST_ID,
   BUILD_TEST_NONCE,
 } from "../../buildChild/__tests__/buildChildTestHelpers.ts";
 import type { BuildStatus } from "../../buildChild/buildChild.types.ts";
-import { MAGPIE_BUILD_STATUS_KEY } from "../../buildChild/buildStatusHelpers.ts";
+import { MAGPIE_BUILD_STATUS_KEY } from "../../buildChild/buildStatusHelpers/buildStatusHelpers.ts";
 import type {
   AskConsent,
   BuildConversation,
@@ -144,4 +145,38 @@ export function emitPromptResponse(
     success: true,
     data: { disposition },
   });
+}
+
+/** Message of the first model step. */
+export const BUILD_TEST_MESSAGE = "Build task T1.";
+
+/** Event with which a child's agent says that its run has ended. */
+export const AGENT_SETTLED_EVENT = { type: "agent_settled", aborted: false };
+
+/** Sends step 1 to a ready fake child. */
+export async function sendFirstStep(
+  options: Readonly<
+    { message?: string; onSnapshot?: (guardRunId: string) => void } & Omit<
+      Parameters<typeof openReadyFakeBuild>[0],
+      "harness"
+    >
+  > = {},
+): Promise<{
+  harness: FakeChildHarness;
+  conversation: BuildConversation;
+  step: ReturnType<BuildConversation["sendStep"]>;
+}> {
+  const harness = createFakeChild();
+  const conversation = await openReadyFakeBuild({ ...options, harness });
+  const step = conversation.sendStep({
+    stepNumber: 1,
+    message: options.message,
+    onSnapshot: options.onSnapshot,
+  });
+  // A failing step rejects before some tests look at it.
+  step.catch(() => {
+    return undefined;
+  });
+  await harness.waitForSentCommands(1);
+  return { harness, conversation, step };
 }

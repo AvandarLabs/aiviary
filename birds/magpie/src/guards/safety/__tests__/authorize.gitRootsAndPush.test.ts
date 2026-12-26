@@ -202,17 +202,21 @@ describe("authorize Git worktree root display and push --repo prompts", () => {
   );
 
   it("carries explicit --repo remote and refspec into confirmation prompts and denies ambiguous forms", async () => {
-    expect(parseShellActions("git push --repo=upstream +main")).toEqual([]);
-    expect(parseShellActions("git push --force --repo=upstream +main")).toEqual(
-      [
-        expect.objectContaining({
-          kind: "git-force-push",
-          label: "git force push",
-          target: "+main",
-        }),
-      ],
-    );
-    expect(parseShellActions("git push --repo=upstream origin +main")).toEqual([
+    expect(
+      parseShellActions({ command: "git push --repo=upstream +main" }),
+    ).toEqual([]);
+    expect(
+      parseShellActions({ command: "git push --force --repo=upstream +main" }),
+    ).toEqual([
+      expect.objectContaining({
+        kind: "git-force-push",
+        label: "git force push",
+        target: "+main",
+      }),
+    ]);
+    expect(
+      parseShellActions({ command: "git push --repo=upstream origin +main" }),
+    ).toEqual([
       expect.objectContaining({
         kind: "git-force-push",
         label: "git force push",

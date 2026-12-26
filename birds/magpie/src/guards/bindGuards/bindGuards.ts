@@ -31,7 +31,6 @@ import {
   onMessageStartHook,
   onMessageUpdateHook,
 } from "./messageHookHelpers.ts";
-import type { PinnedMode } from "./pinnedMode/pinnedMode.types.ts";
 import { registerPinnedModeHooks } from "./pinnedMode/registerPinnedModeHooks.ts";
 import {
   createPlanningPinnedMode,
@@ -106,7 +105,7 @@ function _registerLaunchChecksHooks(controller: GuardController): void {
 /** Registers the hooks of a planning or build child, if this is one. */
 function _registerPinnedModeHooks(controller: GuardController): void {
   const { planning, build } = controller.toolContext;
-  const mode: PinnedMode | undefined =
+  const mode =
     planning !== undefined
       ? createPlanningPinnedMode(planning)
       : build !== undefined

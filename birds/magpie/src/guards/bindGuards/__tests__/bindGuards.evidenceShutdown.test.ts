@@ -12,10 +12,8 @@ import {
   setupDeclaredRunFixture,
   waitBriefTick,
 } from "./bindGuardsEvidenceTestHelpers.ts";
-import {
-  createGuardSuiteTracker,
-  emitTurnWithTools,
-} from "./bindGuardsTestHelpers.ts";
+import { createGuardSuiteTracker } from "./bindGuardsTestHelpers.ts";
+import { emitTurnWithTools } from "./bindGuardsTurnTestHelpers.ts";
 
 const suite = createGuardSuiteTracker();
 afterEach(async () => {

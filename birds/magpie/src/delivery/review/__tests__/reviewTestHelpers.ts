@@ -8,7 +8,7 @@ import {
 import type { BuildRecord } from "../../records/delivery.types.ts";
 import { createDeliveryContext } from "../../runStep/__tests__/runStepTestHelpers.ts";
 import type { DeliveryContext } from "../../runStep/runStep.types.ts";
-import type { RawFinding } from "../reviewSchemas.ts";
+import type { RawFinding } from "../reviewSchemas/reviewSchemas.ts";
 
 /** Run of the starting run in builds from `createReviewContext`. */
 export const START_GUARD_RUN_ID = "e".repeat(32);
@@ -20,6 +20,26 @@ export type ReviewHarness = {
   /** Everything that the build has printed. */
   lines: string[];
 };
+
+/** Creates what a record holds once every task is done. */
+function _createFinishedTasks(): Partial<BuildRecord> {
+  const { steps, tasks, startRows, postTaskRows, startTree, savedTree } =
+    createBuildBeforeReview();
+  const startingRun = createStep({
+    stepNumber: 1,
+    label: "starting run",
+    guardRunId: START_GUARD_RUN_ID,
+  });
+  return {
+    steps: [startingRun, ...steps.slice(1)],
+    tasks,
+    startRows,
+    postTaskRows,
+    startTree,
+    savedTree,
+    isTreeSaved: true,
+  };
+}
 
 /** Creates a build whose tasks are done, and a context that records output. */
 export async function createReviewContext(
@@ -37,27 +57,8 @@ export async function createReviewContext(
     entry: "/not/started.ts",
     signal,
   });
-  const { steps, tasks, startRows, postTaskRows, startTree, savedTree } =
-    createBuildBeforeReview();
   await context.save((record) => {
-    return {
-      ...record,
-      steps: [
-        createStep({
-          stepNumber: 1,
-          label: "starting run",
-          guardRunId: START_GUARD_RUN_ID,
-        }),
-        ...steps.slice(1),
-      ],
-      tasks,
-      startRows,
-      postTaskRows,
-      startTree,
-      savedTree,
-      isTreeSaved: true,
-      ...overrides,
-    };
+    return { ...record, ..._createFinishedTasks(), ...overrides };
   });
   const lines: string[] = [];
   return {

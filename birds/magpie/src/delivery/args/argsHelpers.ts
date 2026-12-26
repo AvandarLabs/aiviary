@@ -20,14 +20,20 @@ const _PARSE_OPTIONS = {
   "non-interactive": { type: "boolean" },
 } as const;
 
-const _STANDALONE_NAMES = ["help", "version"] as const;
-
 const _RESUME_ACTION_NAMES = [
   "accept-changes",
   "status",
   "open-pr",
   "close",
 ] as const;
+
+type ParseConfig = {
+  args: string[];
+  options: typeof _PARSE_OPTIONS;
+  strict: true;
+  allowPositionals: true;
+  tokens: true;
+};
 
 type ResumeActionName = (typeof _RESUME_ACTION_NAMES)[number];
 
@@ -92,8 +98,10 @@ function _createUsageError(
 }
 
 /** Tokenizes the arguments with the strict rules of `node:util`. */
-function _parseTokens(argv: readonly string[]) {
-  return parseArgs({
+function _parseTokens(
+  argv: readonly string[],
+): ReturnType<typeof parseArgs<ParseConfig>> {
+  return parseArgs<ParseConfig>({
     args: [...argv],
     options: _PARSE_OPTIONS,
     strict: true,
@@ -104,16 +112,16 @@ function _parseTokens(argv: readonly string[]) {
 
 /** Parses the options and refuses duplicates and a `--` terminator. */
 function _parseOptions(argv: readonly string[]): ParsedOptions {
-  let parsed: ReturnType<typeof _parseTokens>;
-  try {
-    parsed = _parseTokens(argv);
-  } catch (error: unknown) {
-    throw _createUsageError({
-      message: error instanceof Error ? error.message : String(error),
-      cause: error,
-    });
-  }
-  const { values, positionals, tokens } = parsed;
+  const { values, positionals, tokens } = (() => {
+    try {
+      return _parseTokens(argv);
+    } catch (error: unknown) {
+      throw _createUsageError({
+        message: error instanceof Error ? error.message : String(error),
+        cause: error,
+      });
+    }
+  })();
   const names = tokens.flatMap((token) => {
     return token.kind === "option" ? [token.name] : [];
   });
@@ -289,7 +297,7 @@ export function parseDeliveryArgs(argv: readonly string[]): DeliveryRequest {
   }
   const parsed = _parseOptions(argv);
   const { names, positionals } = parsed;
-  const standaloneName = _STANDALONE_NAMES.find((name) => {
+  const standaloneName = (["help", "version"] as const).find((name) => {
     return names.has(name);
   });
   if (standaloneName !== undefined) {

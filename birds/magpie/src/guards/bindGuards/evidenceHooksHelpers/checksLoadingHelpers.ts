@@ -11,19 +11,13 @@ import type {
   EvidenceRun,
   Ledger,
 } from "../../evidence/ledger/ledgerHelpers.ts";
-import type {
-  CheckPhase,
-  CheckResult,
-} from "../../evidence/recordsHelpers/recordsHelpers.ts";
+import type { CheckPhase } from "../../evidence/recordsHelpers/recordsHelpers.ts";
 import type { PassOptions } from "../../evidence/runChecks/runChecks.ts";
 import { isPlainRecord } from "../../shell/footerHelpers.ts";
 import type { LoadedChecksBinding, Run } from "../bindGuards.types.ts";
 import { buildResumeFix } from "../buildHooksHelpers.ts";
-import { abortContextSafely } from "../createRun/runTimerHelpers.ts";
 import {
-  isRunAborted,
   isRunOwnedActive,
-  stopIfWallExpired,
   verifyLiveRunCwd,
 } from "../evidenceEligibilityHelpers.ts";
 import {
@@ -47,23 +41,6 @@ export type BuildPassOptionsInput = {
   phase: CheckPhase;
   attempt: number;
   ctx: ExtensionContext;
-};
-
-/** Options for recording a startup failure and aborting before model work. */
-export type AbortStartupFailureOptions = {
-  controller: GuardController;
-  run: Run;
-  reason: string;
-  fix?: string;
-  isInvalidDeclaration: boolean;
-};
-
-/** Options for recording a baseline failure and aborting before model work. */
-export type AbortBaselineFailureOptions = {
-  controller: GuardController;
-  run: Run;
-  reason: string;
-  results: readonly CheckResult[];
 };
 
 /** Builds a frozen invalid `LoadedChecksBinding` without echoing input. */
@@ -193,7 +170,7 @@ async function _readRawChecksPayload(
   }
 }
 
-/** Creates a binding for a selection that needs no launch cwd. */
+/** Creates a binding for a selection that needs no canonical launch cwd. */
 function _createUndeclaredBinding(
   options: Readonly<{ selection: Selection; launchCwd: string }>,
 ): LoadedChecksBinding {
@@ -374,43 +351,4 @@ export function makePassOptionsFromContext(
     now: controller.options.now,
     wallClock: controller.wallClock,
   };
-}
-
-/**
- * Records a startup failure on `run` and aborts before model work.
- *
- * Called when launch checks are invalid or cwd drifts before baseline capture.
- */
-export function abortRunForStartupFailure(
-  options: Readonly<AbortStartupFailureOptions>,
-): void {
-  const { controller, run, reason, fix, isInvalidDeclaration } = options;
-  if (!isRunOwnedActive({ controller, run })) {
-    return;
-  }
-  run.evidence.startupFailure = { reason, fix, isInvalidDeclaration };
-  abortContextSafely(run.getContext());
-}
-
-/**
- * Records a baseline failure on `run` and aborts before model work.
- *
- * Called when workspace setup, checkpointing, ledger open, or baseline fails.
- */
-export function abortRunForBaselineFailure(
-  options: Readonly<AbortBaselineFailureOptions>,
-): void {
-  const { controller, run, reason, results } = options;
-  if (!isRunOwnedActive({ controller, run })) {
-    return;
-  }
-  run.evidence.baselineFailure = {
-    reason,
-    results: [...results],
-    wasAlreadyAborted: isRunAborted(run),
-  };
-  if (stopIfWallExpired({ controller, run })) {
-    return;
-  }
-  abortContextSafely(run.getContext());
 }
