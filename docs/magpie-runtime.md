@@ -4618,9 +4618,10 @@ the script tests last, so it ends with exit code 1 because of them.
 
 ### Supervised live runs
 
-Two runs, each in its own disposable Git project and home. **Both ended while planning, so no
-stage of an M7 build has run on the prescribed model yet.** The goal was the same: exactly two
-tasks that write a failing test for `parseDate`, then make it pass.
+Three runs, each in its own disposable Git project and home. The first two ended while planning.
+**The third one went from the plan to the published pull request, but its review made the code
+worse.** The goal was the same: exactly two tasks that write a failing test for `parseDate`,
+then make it pass.
 
 **First run,** on 2026-12-25 at `febfbf3`:
 
@@ -4669,6 +4670,36 @@ server, and isolation were those of the first run:
   `--magpie-plan --resume <id>` can ask for a new draft. That was not done, for the reason above.
 - **Not measured:** The same as in the first run.
 
+**Third run,** on 2026-12-26 at `51c3dc7`, after the prompt named `spec.exclusions`. Model,
+server, and isolation were those of the first run, and no command was repeated:
+
+| Stage                   | Result                                                                               | Requests |    Time |
+| ----------------------- | ------------------------------------------------------------------------------------ | -------: | ------: |
+| Admission               | Cold and without a pre-warm: 78,803,140,608 bytes available, no other resident model |          |         |
+| Exploration             | 14 findings and 3 clarifying questions, all 3 recommended options chosen             |        2 |   131 s |
+| Draft                   | 3 criteria, 2 tasks, 3 exclusions in `spec`, then approved                           |        1 |   117 s |
+| Task T1                 | `test/date.test.ts` written, and `dates` still failed as planned                     |        4 |    25 s |
+| Task T2                 | `src/date.ts` written, both checks passed without a repair                           |        3 |    18 s |
+| Review 1                | 1 finding, reproduced                                                                |        4 |   222 s |
+| Fix                     | Kept after 1 repair                                                                  |       26 | 1,209 s |
+| Review 2                | No findings                                                                          |        6 |   360 s |
+| `ready` and `--open-pr` | One commit, one push to the bare repository, one pull request of the stub `gh`       |        0 |     2 s |
+
+- **Inspected separately:** Up to `ready`, Git was unchanged, with no push and no `gh` call. The
+  commit holds exactly the two confirmed files. Title and description equal `handoff.json`, and
+  name no private path or ID. Every ledger agrees with `build.json`. No process was left behind.
+- **The kept fix is wrong:** `Date.UTC()` reads the years 0 to 99 as 1900 to 1999. After T2,
+  `parseDate("0099-01-01")` therefore returned `null`, and the review was right to report it.
+  But its command expected `Date.UTC(99, 0, 1)`, which is a day in 1999. To pass, the fix had to
+  return 1999-01-01, a wrong date instead of no date. Criterion C1 of the plan holds the same
+  mistake. Other dates, also invalid ones, gave the right result in a separate check.
+- **Nothing noticed it:** The second review reported no findings, no test covers these years, and
+  the pull request is no draft and calls C1 verified. The description does not mention a finding
+  that was fixed, so its reader does not learn that a review changed the code.
+- **One finding took most of the time:** The fix needed 26 of the 46 requests and 20 of the 31
+  minutes of the build.
+- **Not shown by one run:** How many findings reproduce, or how often a fix is wrong.
+
 ### Known gaps
 
 - **Checks and findings are only as good as they are written.** Magpie proves that a command
@@ -4679,5 +4710,8 @@ server, and isolation were those of the first run:
   protected paths. Neither do snapshots, so an undo cannot bring those back.
 - **A killed process** loses the record of its running step, as "Resuming a build" explains.
 - **A missing plan ID** is an error, even on a terminal, where the project's rules ask for it.
-- **No build has run on the prescribed model.** Both supervised runs ended while planning, so all
+- **Only one build has run on the prescribed model.** It was small and kept a wrong fix. Other
   results of build stages come from a scripted model.
+- **A wrong command makes a wrong fix.** A fix has to pass the command of its finding, even if
+  that command expects the wrong thing. The description lists only findings that stay open or
+  unverified, not those that were fixed.
