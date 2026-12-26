@@ -2992,8 +2992,9 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   for `full` and `clarification` for `standard`) and an explicit rule requiring
   every question (both `approach` and `clarification`) to carry 2 or 3 distinct
   options (`{id, label, consequences}` for `A`, `B`, optional `C`),
-  `recommendedOptionId`, `recommendationReason`, and `changeCondition`, plus
-  structured data containing goal, depth, safe check IDs only (never raw
+  `recommendedOptionId`, `recommendationReason`, and `changeCondition`, and
+  that every option label be nonblank and at most `120` Unicode characters,
+  plus structured data containing goal, depth, safe check IDs only (never raw
   command bytes), bounded lexically readable path listing, omission/exclusion
   counts, and optional safe baseline exit summaries. Cited
   findings are verified (`verifyFindings()`), revalidated, persisted, and shown
@@ -3134,7 +3135,7 @@ vcc_recall`, SHA-256
 | Launch / stage (same `cwd`, `src/date.ts` fixture) | User-message UTF-8 bytes | Added user bytes vs ordinary | `estimateChatPayloadTokens` (delta vs ordinary) | Turns | Reads |
 | -------------------------------------------------- | -----------------------: | ---------------------------: | ----------------------------------------------: | ----: | ----: |
 | Ordinary (`"Reply with OK."`)                      |                     `14` |                         `+0` |                                            `+0` |   `1` |   `0` |
-| Planning Stage 1 (`full`, 1 declared check ID)     |                  `1,644` |                     `+1,630` |                                  `+435 .. +437` |   `2` |   `1` |
+| Planning Stage 1 (`full`, 1 declared check ID)     |                  `1,716` |                     `+1,702` |                                  `+453 .. +455` |   `2` |   `1` |
 | Planning Stage 2 (`--resume --assume-defaults`)    |                  `1,945` |                     `+1,931` |                                  `+536 .. +538` |   `1` |   `0` |
 
 - **Serial verification suite totals:** Focused Magpie planning/guard/evidence
@@ -4631,8 +4632,9 @@ for exactly two tasks: write a failing test for `parseDate`, then make it pass.
 
 - **Not repeated:** The answer of the model caused the stop, not the setup. A second run to get
   a nicer answer would hide that.
-- **The prompt does not name the limit:** `buildExplorationPromptFromInputs()` shows short labels
-  in its example, but never says that 120 characters are the most. This is code from M6.
+- **The prompt did not name the limit (fixed in M7):** `buildExplorationPromptFromInputs()` shows
+  short labels in its example, but never said that 120 characters are the most. This is code from
+  M6.
 - **One bad label costs the whole exploration:** Nothing is saved, no second answer is asked for,
   and a person has to start again. The message does not say whether the label was blank or too
   long, and the rejected answer is not kept, so this run cannot tell either.

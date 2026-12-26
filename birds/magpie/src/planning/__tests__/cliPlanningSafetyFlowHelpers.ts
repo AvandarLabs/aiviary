@@ -141,10 +141,10 @@ export function assertMeasuredStageWireMetrics(
   }>,
 ): void {
   const { stage1, stage2 } = options;
-  expect(stage1.userMessageBytes).toBe(1_644);
-  expect(stage1.addedUserBytesVsOrdinary).toBe(1_630);
-  expect(stage1.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(435);
-  expect(stage1.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(437);
+  expect(stage1.userMessageBytes).toBe(1_716);
+  expect(stage1.addedUserBytesVsOrdinary).toBe(1_702);
+  expect(stage1.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(453);
+  expect(stage1.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(455);
   expect(stage1.observedInputTokens).toBeGreaterThan(stage1.estimatedTokens);
   expect(stage1.turns).toBe(2);
   expect(stage1.reads).toBe(1);

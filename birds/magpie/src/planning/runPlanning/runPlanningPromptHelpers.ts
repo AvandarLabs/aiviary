@@ -1,5 +1,6 @@
 import type { Baseline } from "../baseline/baseline.types.ts";
 import type { PlanningDepth, Question } from "../records/records.types.ts";
+import { MAX_OPTION_LABEL_CHARS } from "../records/recordsPathHelpers.ts";
 import type {
   PlanDeclarations,
   PlanProgressRecord,
@@ -93,8 +94,7 @@ function _buildExplorationExampleJson(depth: PlanningDepth): string {
 export function buildExplorationPromptFromInputs(
   options: Readonly<ExplorationPromptInputs>,
 ): string {
-  const questionFieldsRule =
-    "Every question (both approach and clarification) MUST include 2 or 3 distinct options ({id, label, consequences} for A, B, optional C), recommendedOptionId, recommendationReason, and changeCondition.";
+  const questionFieldsRule = `Every question (both approach and clarification) MUST include 2 or 3 distinct options ({id, label, consequences} for A, B, optional C), recommendedOptionId, recommendationReason, and changeCondition. Every option label MUST be nonblank and at most ${MAX_OPTION_LABEL_CHARS} Unicode characters.`;
   const depthRule =
     options.depth === "full"
       ? `Depth is "full": questions MUST start with Q1 having kind "approach", followed by 0 to 2 "clarification" questions. ${questionFieldsRule}`

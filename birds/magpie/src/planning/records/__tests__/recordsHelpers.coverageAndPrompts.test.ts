@@ -11,7 +11,10 @@ import {
   parseDraft,
   parseExploration,
 } from "../recordsHelpers.ts";
-import { MAX_PLANNING_RESPONSE_BYTES } from "../recordsPathHelpers.ts";
+import {
+  MAX_OPTION_LABEL_CHARS,
+  MAX_PLANNING_RESPONSE_BYTES,
+} from "../recordsPathHelpers.ts";
 import {
   createDraftPayload,
   createExplorationPayload,
@@ -182,6 +185,9 @@ describe("parseDraft coverage ordering, bounds, and prompt examples", () => {
     expect(fullPrompt).toContain(
       "Every question (both approach and clarification) MUST include 2 or 3 distinct options ({id, label, consequences} for A, B, optional C), recommendedOptionId, recommendationReason, and changeCondition.",
     );
+    expect(fullPrompt).toContain(
+      `Every option label MUST be nonblank and at most ${MAX_OPTION_LABEL_CHARS} Unicode characters.`,
+    );
 
     // Stage 1: standard depth example has no approach question.
     const standardPrompt = buildExplorationPromptFromInputs({
@@ -206,6 +212,9 @@ describe("parseDraft coverage ordering, bounds, and prompt examples", () => {
     ).toBe(true);
     expect(standardPrompt).toContain("recommendedOptionId");
     expect(standardPrompt).toContain("changeCondition");
+    expect(standardPrompt).toContain(
+      `Every option label MUST be nonblank and at most ${MAX_OPTION_LABEL_CHARS} Unicode characters.`,
+    );
 
     // Stage 2: empty declared checks produces a valid manual link example.
     const baseProgress: PlanProgressRecord = {
