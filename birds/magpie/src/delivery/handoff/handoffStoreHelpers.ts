@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { decodeStrictJsonObject } from "../../planning/sharedHelpers/jsonObjectHelpers.ts";
 import { withRecordLock } from "../../privateRecords/recordLockHelpers.ts";
-import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
+import { createEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { replaceRecordFile } from "../../privateRecords/recordPublishHelpers.ts";
 import { readRecordFile } from "../../privateRecords/recordReadHelpers.ts";
 import { MAX_BUILD_BYTES, createBuildRef } from "../store/storeHelpers.ts";
@@ -22,7 +22,7 @@ function _hashBytes(bytes: Buffer): string {
 }
 
 /** Computes the digest that a pull request would have if it was saved. */
-export function computeHandoffSha256(handoff: Readonly<Handoff>): string {
+export function buildSha256FromHandoff(handoff: Readonly<Handoff>): string {
   return _hashBytes(_encodeHandoff(handoff));
 }
 
@@ -35,7 +35,7 @@ export async function readHandoff(
     ref: createBuildRef(options),
     fileName: _HANDOFF_FILE_NAME,
     maxBytes: MAX_BUILD_BYTES,
-    io: makeEffectiveRecordIo(),
+    io: createEffectiveRecordIo(),
   });
   const parsed = HANDOFF_SCHEMA.safeParse(
     decodeStrictJsonObject({
@@ -66,7 +66,7 @@ export async function writeHandoff(
   const { scope, handoff } = options;
   const { buildId } = handoff;
   const ref = createBuildRef({ scope, buildId });
-  const io = makeEffectiveRecordIo();
+  const io = createEffectiveRecordIo();
   await withRecordLock({
     ref,
     io,
@@ -80,11 +80,11 @@ export async function writeHandoff(
       });
     },
   });
-  const saved = await readHandoff({ scope, buildId });
-  if (saved.sha256 !== computeHandoffSha256(handoff)) {
+  const savedHandoff = await readHandoff({ scope, buildId });
+  if (savedHandoff.sha256 !== buildSha256FromHandoff(handoff)) {
     throw new Error(
       `The pull request of build ${buildId} was not saved intact.`,
     );
   }
-  return saved;
+  return savedHandoff;
 }

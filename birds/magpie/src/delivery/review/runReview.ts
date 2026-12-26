@@ -23,7 +23,7 @@ import { closeConversation } from "../runDelivery/buildStopHelpers.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
 import { STARTING_RUN_LABEL } from "../schedule/buildStageLabel.ts";
 import { createCheckFromFinding } from "../schedule/scheduleHelpers.ts";
-import { buildReviewDiff, type ReviewDiff } from "./buildReviewDiff.ts";
+import { createReviewDiff, type ReviewDiff } from "./buildReviewDiff.ts";
 import {
   buildReviewMessage,
   findBuildChanges,
@@ -61,7 +61,7 @@ async function _buildDiff(context: DeliveryContext): Promise<ReviewDiff> {
     }),
   );
   const changes = findBuildChanges(record);
-  const diff = await buildReviewDiff({
+  const diff = await createReviewDiff({
     scope: context.scope,
     buildId: record.buildId,
     startGuardRunId: _getStartGuardRunId(record),
@@ -221,9 +221,9 @@ async function _createFindings(
 
 /** Prints what a review ended with, except findings that still have to run. */
 function _reportRound(
-  context: DeliveryContext,
-  round: Readonly<RoundRecord>,
+  options: Readonly<{ context: DeliveryContext; round: Readonly<RoundRecord> }>,
 ): void {
+  const { context, round } = options;
   if (round.status !== "incomplete" && round.findings.length === 0) {
     context.report(
       "The review reported no findings. That does not prove that there are no problems.",
@@ -282,6 +282,6 @@ export async function runReview(
       leftOutOfDiff,
     },
   });
-  _reportRound(context, savedRound);
+  _reportRound({ context, round: savedRound });
   return savedRound;
 }

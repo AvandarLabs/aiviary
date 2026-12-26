@@ -37,9 +37,12 @@ const rawArgv = process.argv.slice(2);
 
 /** Passes `MAGPIE_HOME` through safely so workflows reject `..` and NUL. */
 function _buildWorkflowHomeArg(
-  env: Readonly<Record<string, string | undefined>>,
-  cwd: string,
+  options: Readonly<{
+    env: Readonly<Record<string, string | undefined>>;
+    cwd: string;
+  }>,
 ): string | undefined {
+  const { env, cwd } = options;
   const rawHome = env["MAGPIE_HOME"];
   if (rawHome === undefined || rawHome === "") {
     return undefined;
@@ -79,7 +82,7 @@ function _createWorkflowOptions(
     argv: rawArgv[0] === options.flag ? rawArgv.slice(1) : rawArgv,
     entry: entryPath,
     cwd,
-    home: _buildWorkflowHomeArg(process.env, cwd),
+    home: _buildWorkflowHomeArg({ env: process.env, cwd }),
     env: process.env,
     version,
     signal: options.signal,

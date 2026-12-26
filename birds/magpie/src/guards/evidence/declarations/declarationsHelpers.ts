@@ -53,9 +53,9 @@ export type Selection =
 
 /** Builds a frozen invalid selection without echoing untrusted raw input. */
 function _createInvalidSelection(
-  reason: string,
-  maxChecks = MAX_DECLARED_CHECKS,
+  options: Readonly<{ reason: string; maxChecks?: number }>,
 ): Selection {
+  const { reason, maxChecks = MAX_DECLARED_CHECKS } = options;
   return Object.freeze({
     kind: "invalid" as const,
     reason,
@@ -180,14 +180,14 @@ export function createSelectionFromChecks(
   const { checks, maxChecks = MAX_DECLARED_CHECKS } = options;
   const zodResult = _DECLARATION_LIST_SCHEMA.max(maxChecks).safeParse(checks);
   if (!zodResult.success) {
-    return _createInvalidSelection(
-      `Declared checks must be a JSON array of 1 to ${maxChecks} {id, command} objects.`,
+    return _createInvalidSelection({
+      reason: `Declared checks must be a JSON array of 1 to ${maxChecks} {id, command} objects.`,
       maxChecks,
-    );
+    });
   }
   const validationError = _validateParsedList(zodResult.data);
   if (validationError !== undefined) {
-    return _createInvalidSelection(validationError, maxChecks);
+    return _createInvalidSelection({ reason: validationError, maxChecks });
   }
   const frozenChecks = Object.freeze(
     zodResult.data.map((entry) => {
@@ -219,13 +219,15 @@ export function parseChecks(raw: unknown): Selection {
     Buffer.byteLength(raw, "utf8") > _MAX_RAW_DECLARATION_BYTES ||
     !_isWellFormedUtf16(raw)
   ) {
-    return _createInvalidSelection(
-      "Declared checks must be a bounded UTF-8 JSON array string.",
-    );
+    return _createInvalidSelection({
+      reason: "Declared checks must be a bounded UTF-8 JSON array string.",
+    });
   }
   const parsedJson = _tryParseJson(raw);
   if (!parsedJson.ok) {
-    return _createInvalidSelection("Declared checks must be valid JSON.");
+    return _createInvalidSelection({
+      reason: "Declared checks must be valid JSON.",
+    });
   }
   return createSelectionFromChecks({ checks: parsedJson.value });
 }

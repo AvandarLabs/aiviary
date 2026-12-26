@@ -8,9 +8,9 @@ const _NONE: Offer = { kind: "none", reasons: [{ reason: "No.", fix: "Do." }] };
 
 /** Answers the menu with one index and returns its labels and the choice. */
 async function _answer(
-  offer: Offer,
-  answerIndex: number | undefined,
+  options: Readonly<{ offer: Offer; answerIndex: number | undefined }>,
 ): Promise<{ labels: readonly string[]; choice: string }> {
+  const { offer, answerIndex } = options;
   const select = vi.fn(async (_menu: { options: readonly string[] }) => {
     return answerIndex;
   });
@@ -35,7 +35,7 @@ describe("confirmHandoff", () => {
     ],
     [_NONE, ["Leave as is", "Close without a pull request"]],
   ])("offers what fits %j", async (offer, labels) => {
-    expect((await _answer(offer, 0)).labels).toEqual(labels);
+    expect((await _answer({ offer, answerIndex: 0 })).labels).toEqual(labels);
   });
 
   it.each<[Offer, number | undefined, string]>([
@@ -48,6 +48,6 @@ describe("confirmHandoff", () => {
     [_NONE, undefined, "leave"],
     [_READY, 9, "leave"],
   ])("understands %j with answer %s", async (offer, answerIndex, choice) => {
-    expect((await _answer(offer, answerIndex)).choice).toBe(choice);
+    expect((await _answer({ offer, answerIndex })).choice).toBe(choice);
   });
 });

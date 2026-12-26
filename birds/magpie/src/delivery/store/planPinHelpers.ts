@@ -84,9 +84,9 @@ async function _readApprovedPlan(
 export async function openApprovedPlan(
   options: Readonly<{ scope: WorkspaceScope; planId: string }>,
 ): Promise<ApprovedPlan> {
-  const approved = await _readApprovedPlan(options);
-  await revalidatePlan({ scope: options.scope, plan: approved.plan });
-  return approved;
+  const approvedPlan = await _readApprovedPlan(options);
+  await revalidatePlan({ scope: options.scope, plan: approvedPlan.plan });
+  return approvedPlan;
 }
 
 /**
@@ -99,8 +99,8 @@ export async function assertPlanPins(
 ): Promise<ApprovedPlan> {
   const { scope, build } = options;
   const { draft, decision, draftSha256 } = build.planPins;
-  const approved = await _readApprovedPlan({ scope, planId: build.planId });
-  const { files, draftSha256: liveDraftSha256 } = approved.plan;
+  const approvedPlan = await _readApprovedPlan({ scope, planId: build.planId });
+  const { files, draftSha256: liveDraftSha256 } = approvedPlan.plan;
   if (
     !arePinnedFileRefsEqual({ left: files.draft, right: draft }) ||
     !arePinnedFileRefsEqual({ left: files.decision, right: decision }) ||
@@ -110,5 +110,5 @@ export async function assertPlanPins(
       `Plan ${build.planId} was replaced since build ${build.buildId} started. ${NEW_BUILD_REMEDY}`,
     );
   }
-  return approved;
+  return approvedPlan;
 }

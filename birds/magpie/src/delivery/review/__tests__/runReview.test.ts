@@ -11,7 +11,7 @@ import {
   createFinding,
   createRound,
 } from "../../__tests__/buildRecordTestHelpers.ts";
-import { buildReviewDiff } from "../buildReviewDiff.ts";
+import { createReviewDiff } from "../buildReviewDiff.ts";
 import { findBuildChanges } from "../reviewMessageHelpers.ts";
 import type { RawFinding } from "../reviewSchemas.ts";
 import { runReview } from "../runReview.ts";
@@ -51,7 +51,7 @@ beforeEach(() => {
     prompt: _prompt,
     close: _close,
   });
-  vi.mocked(buildReviewDiff).mockResolvedValue({
+  vi.mocked(createReviewDiff).mockResolvedValue({
     text: "diff --git a/src/date.ts b/src/date.ts\n",
     includedPaths: ["src/date.ts"],
     leftOut: [{ path: "logo.png", reason: "It is binary." }],
@@ -95,7 +95,7 @@ describe("runReview", () => {
       ],
     });
     expect(context.getBuild().record.rounds).toEqual([round]);
-    expect(buildReviewDiff).toHaveBeenCalledWith(
+    expect(createReviewDiff).toHaveBeenCalledWith(
       expect.objectContaining({ startGuardRunId: START_GUARD_RUN_ID }),
     );
   });
@@ -118,7 +118,7 @@ describe("runReview", () => {
     const round = await runReview({ context, round: 1 });
 
     expect(round.leftOutOfDiff).toEqual(["logo.png", "reports/junit.xml"]);
-    const [options] = vi.mocked(buildReviewDiff).mock.calls[0] ?? [];
+    const [options] = vi.mocked(createReviewDiff).mock.calls[0] ?? [];
     expect(options?.changes).toEqual(
       findBuildChanges({ ...context.getBuild().record, savedTree }),
     );

@@ -169,7 +169,7 @@ export function buildReviewMessage(
   const rows = _findLatestRows(build);
   const criteria = deriveCriterionStatuses({ draft, finalRows: rows });
   const isSecondRound = round > 1;
-  const data = {
+  const reviewData = {
     criteriaWithoutPassingEvidence: _listCriteria({
       criteria,
       isVerified: false,
@@ -191,5 +191,5 @@ export function buildReviewMessage(
       ? { earlierFindings: _listEarlierFindings({ build, round }) }
       : {}),
   };
-  return `${_REVIEW_RULES}${isSecondRound ? _SECOND_ROUND_RULE : ""}\n\nREVIEW_DATA=${JSON.stringify(data)}`;
+  return `${_REVIEW_RULES}${isSecondRound ? _SECOND_ROUND_RULE : ""}\n\nREVIEW_DATA=${JSON.stringify(reviewData)}`;
 }

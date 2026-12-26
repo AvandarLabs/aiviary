@@ -49,7 +49,7 @@ describe("BUILD_RECORD_SCHEMA structure", () => {
   ])("rejects an unknown key in %j", (path) => {
     const issuePaths = findIssuePaths((build) => {
       const keys = path.split(".").filter(Boolean);
-      Object.assign(readPart(build, keys), { extra: true });
+      Object.assign(readPart({ build, keys }), { extra: true });
     });
     expect(issuePaths).toEqual([path]);
   });

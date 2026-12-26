@@ -81,9 +81,12 @@ export async function createRoundsProject(
 
 /** Creates a finding about one line, whose command fails while it is there. */
 export function createBugFinding(
-  bug: "bug one" | "bug two",
-  overrides: Readonly<Partial<RawFinding>> = {},
+  options: Readonly<{
+    bug: "bug one" | "bug two";
+    overrides?: Readonly<Partial<RawFinding>>;
+  }>,
 ): RawFinding {
+  const { bug, overrides = {} } = options;
   return createRawFinding({
     title: `The code still has ${bug}`,
     path: "src/date.ts",
@@ -124,9 +127,12 @@ function _readPrompt(body: unknown): string {
 
 /** Lists the prompts that hold a marker such as `FIX_DATA=`. */
 export function findPrompts(
-  run: Readonly<RunCliResult>,
-  marker: "REVIEW_DATA=" | "FIX_DATA=",
+  options: Readonly<{
+    run: Readonly<RunCliResult>;
+    marker: "REVIEW_DATA=" | "FIX_DATA=";
+  }>,
 ): string[] {
+  const { run, marker } = options;
   return run.chatRequests
     .map((request) => {
       return _readPrompt(request.body);
@@ -138,9 +144,9 @@ export function findPrompts(
 
 /** Reads the saved record of a build. */
 export async function readRecord(
-  project: Readonly<DeliveryProject>,
-  buildId: string,
+  options: Readonly<{ project: Readonly<DeliveryProject>; buildId: string }>,
 ): Promise<BuildRecord> {
+  const { project, buildId } = options;
   const { record } = await readBuild({ scope: project.scope, buildId });
   return record;
 }

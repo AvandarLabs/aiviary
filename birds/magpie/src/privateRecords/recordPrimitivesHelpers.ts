@@ -36,7 +36,7 @@ export function assertValidRecordId(
 }
 
 /** Fills omitted `RecordIo` overrides with `node:fs/promises` defaults. */
-export function makeEffectiveRecordIo(
+export function createEffectiveRecordIo(
   io: Readonly<RecordIo> = {},
 ): EffectiveRecordIo {
   return {

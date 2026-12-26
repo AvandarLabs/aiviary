@@ -296,7 +296,7 @@ export async function readAndValidateEvidenceWithArtifacts(
     guardsDirectoryIdentity,
     manifestByteLength,
   } = await _loadVerifiedLedgerBytes({ expected, tracker, io });
-  const records = decodeLedgerLines(rawBytes, MAX_LEDGER_CHECKS);
+  const records = decodeLedgerLines({ rawBytes, maxChecks: MAX_LEDGER_CHECKS });
   const validated = validateLedgerRecordSequence({ records, expectedRun });
   const spillsDirectoryIdentity = await verifySpillsAndDirectoryChain({
     expected,

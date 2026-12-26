@@ -53,7 +53,10 @@ function _spawnBuildChild(
 }
 
 /** Rejects the startup or step that a lost child leaves behind. */
-function _rejectPending(state: BuildConversationState, error: Error): void {
+function _rejectPending(
+  options: Readonly<{ state: BuildConversationState; error: Error }>,
+): void {
+  const { state, error } = options;
   const { startup, activeStep } = state;
   state.startup = undefined;
   state.activeStep = undefined;
@@ -80,7 +83,7 @@ function _createState(
         dispatchBuildEvent({ state, event });
       },
       onFailure: (error) => {
-        _rejectPending(state, error);
+        _rejectPending({ state, error });
       },
     },
     child,

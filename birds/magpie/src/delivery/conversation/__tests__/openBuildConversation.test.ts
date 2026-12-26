@@ -13,9 +13,9 @@ import type { BuildConversation } from "../buildConversation.types.ts";
 import {
   emitBuildStatus,
   emitPromptResponse,
-  makeReadyStatus,
-  makeSettledStatus,
-  makeSnapshotStatus,
+  createReadyStatus,
+  createSettledStatus,
+  createSnapshotStatus,
   openFakeBuild,
   openReadyFakeBuild,
 } from "./buildConversationTestHelpers.ts";
@@ -73,15 +73,15 @@ describe("openBuildConversation startup", () => {
   });
 
   it.each([
-    ["another build", makeReadyStatus({ buildId: "0".repeat(32) })],
-    ["another launch", makeReadyStatus({ nonce: "0".repeat(32) })],
-    ["another folder", makeReadyStatus({ cwd: "/elsewhere" })],
-    ["an early settlement", makeSettledStatus()],
+    ["another build", createReadyStatus({ buildId: "0".repeat(32) })],
+    ["another launch", createReadyStatus({ nonce: "0".repeat(32) })],
+    ["another folder", createReadyStatus({ cwd: "/elsewhere" })],
+    ["an early settlement", createSettledStatus()],
     ["a broken status", "{"],
   ])("refuses %s", async (_label, status) => {
     const harness = createFakeChild();
     const opening = openFakeBuild({ harness });
-    emitBuildStatus(harness, status);
+    emitBuildStatus({ harness, status });
 
     await expect(opening).rejects.toThrow(/status/);
     expect(harness.isExited()).toBe(true);
@@ -90,7 +90,7 @@ describe("openBuildConversation startup", () => {
   it("refuses a second ready status", async () => {
     const harness = createFakeChild();
     const conversation = await openReadyFakeBuild({ harness });
-    emitBuildStatus(harness, makeReadyStatus());
+    emitBuildStatus({ harness, status: createReadyStatus() });
 
     await vi.waitFor(() => {
       expect(harness.isExited()).toBe(true);
@@ -104,14 +104,14 @@ describe("openBuildConversation startup", () => {
 describe("a model step", () => {
   it("returns the status once the agent has settled", async () => {
     const { harness, step } = await _sendFirstStep({ message: _MESSAGE });
-    const status = makeSettledStatus({ outcome: "failed", reason: "dates" });
+    const status = createSettledStatus({ outcome: "failed", reason: "dates" });
 
     expect(harness.sentPrompts[0]).toMatchObject({
       type: "prompt",
       message: _MESSAGE,
     });
-    emitPromptResponse(harness, "started");
-    emitBuildStatus(harness, status);
+    emitPromptResponse({ harness, disposition: "started" });
+    emitBuildStatus({ harness, status });
     harness.emitJson(_AGENT_SETTLED);
 
     await expect(step).resolves.toEqual(status);
@@ -119,10 +119,10 @@ describe("a model step", () => {
 
   it("does not believe streamed text without a status", async () => {
     const { harness, step } = await _sendFirstStep({ message: _MESSAGE });
-    emitPromptResponse(harness, "started");
+    emitPromptResponse({ harness, disposition: "started" });
     harness.emitJson(
       createAssistantMessageEnd({
-        text: `all checks pass ${JSON.stringify(makeSettledStatus())}`,
+        text: `all checks pass ${JSON.stringify(createSettledStatus())}`,
         stopReason: "stop",
       }),
     );
@@ -136,8 +136,8 @@ describe("a model step", () => {
     const { harness, step } = await _sendFirstStep({ message: _MESSAGE });
     const onSettled = vi.fn();
     void step.then(onSettled);
-    emitPromptResponse(harness, "started");
-    emitBuildStatus(harness, makeSettledStatus());
+    emitPromptResponse({ harness, disposition: "started" });
+    emitBuildStatus({ harness, status: createSettledStatus() });
     await new Promise((resolve) => {
       setTimeout(resolve, 20);
     });
@@ -151,8 +151,8 @@ describe("a model step", () => {
     "accepts an aborted run that ended as %s",
     async (outcome) => {
       const { harness, step } = await _sendFirstStep({ message: _MESSAGE });
-      emitPromptResponse(harness, "started");
-      emitBuildStatus(harness, makeSettledStatus({ outcome }));
+      emitPromptResponse({ harness, disposition: "started" });
+      emitBuildStatus({ harness, status: createSettledStatus({ outcome }) });
       harness.emitJson({ type: "agent_settled", aborted: true });
 
       await expect(step).resolves.toMatchObject({ outcome });
@@ -163,8 +163,8 @@ describe("a model step", () => {
     "refuses an aborted run that claims %s",
     async (outcome) => {
       const { harness, step } = await _sendFirstStep({ message: _MESSAGE });
-      emitPromptResponse(harness, "started");
-      emitBuildStatus(harness, makeSettledStatus({ outcome }));
+      emitPromptResponse({ harness, disposition: "started" });
+      emitBuildStatus({ harness, status: createSettledStatus({ outcome }) });
       harness.emitJson({ type: "agent_settled", aborted: true });
 
       await expect(step).rejects.toThrow(/aborted/);
@@ -175,13 +175,13 @@ describe("a model step", () => {
 describe("a measurement", () => {
   it("sends the command and returns the status after the response", async () => {
     const { harness, step } = await _sendFirstStep();
-    const status = makeSettledStatus({ outcome: "measured" });
+    const status = createSettledStatus({ outcome: "measured" });
 
     expect(harness.sentPrompts[0]).toMatchObject({
       message: "/magpie-build-measure",
     });
-    emitBuildStatus(harness, status);
-    emitPromptResponse(harness, "handled");
+    emitBuildStatus({ harness, status });
+    emitPromptResponse({ harness, disposition: "handled" });
 
     await expect(step).resolves.toEqual(status);
   });
@@ -192,14 +192,14 @@ describe("a measurement", () => {
       type: "extension_error",
       error: "The build step belongs to another build.",
     });
-    emitPromptResponse(harness, "handled");
+    emitPromptResponse({ harness, disposition: "handled" });
 
     await expect(step).rejects.toThrow("belongs to another build");
   });
 
   it("refuses a response without a status", async () => {
     const { harness, step } = await _sendFirstStep();
-    emitPromptResponse(harness, "handled");
+    emitPromptResponse({ harness, disposition: "handled" });
 
     await expect(step).rejects.toThrow("ended without a status");
   });
@@ -212,7 +212,7 @@ describe("the snapshot of a step", () => {
       message: _MESSAGE,
       onSnapshot,
     });
-    emitBuildStatus(harness, makeSnapshotStatus());
+    emitBuildStatus({ harness, status: createSnapshotStatus() });
     harness.finishProcess(1);
 
     await expect(step).rejects.toThrow();
@@ -222,10 +222,10 @@ describe("the snapshot of a step", () => {
   it("belongs to the run that settles", async () => {
     const { harness, step } = await _sendFirstStep();
     const guardRunId = "a".repeat(32);
-    const status = makeSettledStatus({ outcome: "measured", guardRunId });
-    emitBuildStatus(harness, makeSnapshotStatus());
-    emitBuildStatus(harness, status);
-    emitPromptResponse(harness, "handled");
+    const status = createSettledStatus({ outcome: "measured", guardRunId });
+    emitBuildStatus({ harness, status: createSnapshotStatus() });
+    emitBuildStatus({ harness, status });
+    emitPromptResponse({ harness, disposition: "handled" });
 
     await expect(step).resolves.toEqual(status);
   });
@@ -236,53 +236,62 @@ describe("anything unexpected during a step", () => {
     [
       "a status of another step",
       (harness) => {
-        emitBuildStatus(harness, makeSettledStatus({ stepNumber: 2 }));
+        emitBuildStatus({
+          harness,
+          status: createSettledStatus({ stepNumber: 2 }),
+        });
       },
     ],
     [
       "a status of another launch",
       (harness) => {
-        emitBuildStatus(harness, makeSettledStatus({ nonce: "0".repeat(32) }));
+        emitBuildStatus({
+          harness,
+          status: createSettledStatus({ nonce: "0".repeat(32) }),
+        });
       },
     ],
     [
       "a second status",
       (harness) => {
-        emitBuildStatus(harness, makeSettledStatus());
-        emitBuildStatus(harness, makeSettledStatus());
+        emitBuildStatus({ harness, status: createSettledStatus() });
+        emitBuildStatus({ harness, status: createSettledStatus() });
       },
     ],
     [
       "a snapshot of another step",
       (harness) => {
-        emitBuildStatus(harness, makeSnapshotStatus({ stepNumber: 2 }));
+        emitBuildStatus({
+          harness,
+          status: createSnapshotStatus({ stepNumber: 2 }),
+        });
       },
     ],
     [
       "a second snapshot",
       (harness) => {
-        emitBuildStatus(harness, makeSnapshotStatus());
-        emitBuildStatus(harness, makeSnapshotStatus());
-        emitBuildStatus(
+        emitBuildStatus({ harness, status: createSnapshotStatus() });
+        emitBuildStatus({ harness, status: createSnapshotStatus() });
+        emitBuildStatus({
           harness,
-          makeSettledStatus({ guardRunId: "a".repeat(32) }),
-        );
+          status: createSettledStatus({ guardRunId: "a".repeat(32) }),
+        });
       },
     ],
     [
       "a status of another run than its snapshot",
       (harness) => {
-        emitBuildStatus(harness, makeSnapshotStatus());
-        emitBuildStatus(
+        emitBuildStatus({ harness, status: createSnapshotStatus() });
+        emitBuildStatus({
           harness,
-          makeSettledStatus({ guardRunId: "b".repeat(32) }),
-        );
+          status: createSettledStatus({ guardRunId: "b".repeat(32) }),
+        });
       },
     ],
     [
       "work after the status",
       (harness) => {
-        emitBuildStatus(harness, makeSettledStatus());
+        emitBuildStatus({ harness, status: createSettledStatus() });
         harness.emitJson({
           type: "tool_execution_start",
           toolName: "write",
@@ -323,7 +332,7 @@ describe("anything unexpected during a step", () => {
     [
       "a second response",
       (harness) => {
-        emitPromptResponse(harness, "started");
+        emitPromptResponse({ harness, disposition: "started" });
       },
     ],
     [
@@ -358,7 +367,7 @@ describe("anything unexpected during a step", () => {
     const { harness, conversation, step } = await _sendFirstStep({
       message: _MESSAGE,
     });
-    emitPromptResponse(harness, "started");
+    emitPromptResponse({ harness, disposition: "started" });
     emit(harness);
     harness.emitJson(_AGENT_SETTLED);
 
@@ -375,7 +384,7 @@ describe("anything unexpected during a step", () => {
     ["a started measurement", "started", undefined],
   ])("refuses %s", async (_label, disposition, message) => {
     const { harness, step } = await _sendFirstStep({ message });
-    emitPromptResponse(harness, disposition);
+    emitPromptResponse({ harness, disposition });
 
     await expect(step).rejects.toThrow(disposition);
   });

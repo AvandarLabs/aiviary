@@ -68,10 +68,10 @@ export type FrameBufferState = {
 
 /** Bounded pre-readiness child stderr capture state. */
 export type StartupStderrState = {
-  active: boolean;
+  isActive: boolean;
   chunks: Buffer[];
   capturedBytes: number;
-  truncated: boolean;
+  isTruncated: boolean;
 };
 
 /** Lifecycle phase of one guarded RPC child. */

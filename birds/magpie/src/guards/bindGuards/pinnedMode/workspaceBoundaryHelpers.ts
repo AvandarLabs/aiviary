@@ -13,7 +13,7 @@ function _hasHomeBoundaryOverlap(
 ): boolean {
   const { workspace, protectedRoots } = options;
   const isCaseInsensitive = workspace.isCaseInsensitive;
-  const overlapsPath = protectedRoots.some((rootPath) => {
+  const hasPathOverlap = protectedRoots.some((rootPath) => {
     return (
       isPathWithin({
         parent: rootPath,
@@ -27,7 +27,7 @@ function _hasHomeBoundaryOverlap(
       })
     );
   });
-  const collidesIdentity =
+  const hasIdentityCollision =
     areIdentitiesEqual({
       left: workspace.birdHomeIdentity,
       right: workspace.cwdIdentity,
@@ -38,7 +38,7 @@ function _hasHomeBoundaryOverlap(
         right: gitIdentity,
       });
     });
-  return overlapsPath || collidesIdentity;
+  return hasPathOverlap || hasIdentityCollision;
 }
 
 /**

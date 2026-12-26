@@ -305,21 +305,21 @@ export async function authorizeBashTool(
     gitEnv: auth.gitEnv,
     policy: auth.policy,
   };
-  const first = await _classifyBashCommand(request);
-  if (first.decision === "refuse") {
-    return { block: true, reason: first.reason };
+  const firstClassification = await _classifyBashCommand(request);
+  if (firstClassification.decision === "refuse") {
+    return { block: true, reason: firstClassification.reason };
   }
-  if (first.decision === "allow") {
+  if (firstClassification.decision === "allow") {
     return {
       block: false,
       revalidate: _createBashRevalidator({
         ...request,
-        expected: first,
+        expected: firstClassification,
       }),
     };
   }
   const approval = await _confirmOperationsSequentially({
-    operations: first.operations,
+    operations: firstClassification.operations,
     auth,
   });
   if (!approval.ok) {
@@ -327,7 +327,7 @@ export async function authorizeBashTool(
   }
   const postConfirm = await _revalidateBashCommand({
     ...request,
-    expected: first,
+    expected: firstClassification,
     changedReason:
       "Blocked: shell target changed while waiting for confirmation.",
   });
@@ -338,7 +338,7 @@ export async function authorizeBashTool(
     block: false,
     revalidate: _createBashRevalidator({
       ...request,
-      expected: first,
+      expected: firstClassification,
     }),
   };
 }

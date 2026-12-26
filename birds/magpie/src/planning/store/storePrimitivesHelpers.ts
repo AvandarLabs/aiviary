@@ -2,7 +2,7 @@ import { isValidIsoTimestamp } from "../../guards/evidence/recordsHelpers/record
 import type { FileIdentity } from "../../guards/safety/safety.types.ts";
 import {
   assertValidRecordId,
-  makeEffectiveRecordIo,
+  createEffectiveRecordIo,
 } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { createDecimalIdentityFromFileIdentity } from "../sharedHelpers/fileIdentityHelpers.ts";
 import type {
@@ -20,7 +20,7 @@ export function assertValidPlanRunId(id: string): string {
 export function makeEffectivePlanStoreIo(
   io: Readonly<PlanStoreIo> = {},
 ): EffectivePlanStoreIo {
-  return makeEffectiveRecordIo(io);
+  return createEffectiveRecordIo(io);
 }
 
 /** Returns a validated ISO-8601 timestamp from an optional clock. */

@@ -63,9 +63,12 @@ export function openFakeBuild(
 
 /** Sends one status as the build child does, or the given raw text. */
 export function emitBuildStatus(
-  harness: FakeChildHarness,
-  status: Readonly<Record<string, unknown>> | string,
+  options: Readonly<{
+    harness: FakeChildHarness;
+    status: Readonly<Record<string, unknown>> | string;
+  }>,
 ): void {
+  const { harness, status } = options;
   harness.emitJson({
     type: "extension_ui_request",
     id: "status",
@@ -76,7 +79,7 @@ export function emitBuildStatus(
 }
 
 /** Builds the ready status of the fake child. */
-export function makeReadyStatus(
+export function createReadyStatus(
   overrides: Readonly<Record<string, unknown>> = {},
 ): Record<string, unknown> {
   return {
@@ -89,7 +92,7 @@ export function makeReadyStatus(
 }
 
 /** Builds the settled status of step 1. */
-export function makeSettledStatus(
+export function createSettledStatus(
   overrides: Readonly<Partial<Extract<BuildStatus, { phase: "settled" }>>> = {},
 ): Extract<BuildStatus, { phase: "settled" }> {
   return {
@@ -104,7 +107,7 @@ export function makeSettledStatus(
 }
 
 /** Builds the status that names the snapshot of step 1. */
-export function makeSnapshotStatus(
+export function createSnapshotStatus(
   overrides: Readonly<
     Partial<Extract<BuildStatus, { phase: "snapshot" }>>
   > = {},
@@ -125,15 +128,15 @@ export async function openReadyFakeBuild(
   options: Readonly<OpenFakeBuildOptions>,
 ): Promise<BuildConversation> {
   const opening = openFakeBuild(options);
-  emitBuildStatus(options.harness, makeReadyStatus());
+  emitBuildStatus({ harness: options.harness, status: createReadyStatus() });
   return opening;
 }
 
 /** Answers the newest prompt of the fake child. */
 export function emitPromptResponse(
-  harness: FakeChildHarness,
-  disposition: string,
+  options: Readonly<{ harness: FakeChildHarness; disposition: string }>,
 ): void {
+  const { harness, disposition } = options;
   harness.emitJson({
     id: harness.sentPrompts.at(-1)?.["id"],
     type: "response",

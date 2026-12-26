@@ -68,9 +68,9 @@ function _listDirectories(
 function _createReportedChecks(record: Readonly<BuildRecord>): ReportedCheck[] {
   const { checks, startRows = [], finalRows = [] } = record;
   const findRow = (
-    rows: readonly CheckRow[],
-    checkId: string,
+    options: Readonly<{ rows: readonly CheckRow[]; checkId: string }>,
   ): CheckRow | undefined => {
+    const { rows, checkId } = options;
     return rows.find((row) => {
       return row.id === checkId;
     });
@@ -79,8 +79,8 @@ function _createReportedChecks(record: Readonly<BuildRecord>): ReportedCheck[] {
     return {
       id,
       command,
-      start: findRow(startRows, id),
-      final: findRow(finalRows, id),
+      start: findRow({ rows: startRows, checkId: id }),
+      final: findRow({ rows: finalRows, checkId: id }),
     };
   });
 }

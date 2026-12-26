@@ -51,7 +51,7 @@ const _MODEL_STAGES: ModelStage[] = [
   { name: "T2", chatSteps: createSourceTurns("fixed\nbug one\n") },
   {
     name: "review 1",
-    chatSteps: createReviewTurns([createBugFinding("bug one")]),
+    chatSteps: createReviewTurns([createBugFinding({ bug: "bug one" })]),
   },
   { name: "fix R1F1", chatSteps: createSourceTurns("fixed\n") },
   { name: "review 2", chatSteps: EMPTY_REVIEW },

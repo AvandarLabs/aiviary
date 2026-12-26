@@ -19,10 +19,10 @@ export async function createHandoff(
     draft: plan.draft,
     build: context.getBuild().record,
   });
-  const saved =
+  const savedHandoff =
     handoff === undefined ? undefined : await writeHandoff({ scope, handoff });
   await context.save((record) => {
-    return { ...record, offer, handoffSha256: saved?.sha256 };
+    return { ...record, offer, handoffSha256: savedHandoff?.sha256 };
   });
-  return saved;
+  return savedHandoff;
 }

@@ -67,9 +67,9 @@ const _DEFAULT_FILES = {
 
 /** Writes files by their path in a folder. */
 export async function writeFiles(
-  cwd: string,
-  files: Readonly<Record<string, string>>,
+  options: Readonly<{ cwd: string; files: Readonly<Record<string, string>> }>,
 ): Promise<void> {
+  const { cwd, files } = options;
   for (const [path, content] of Object.entries(files)) {
     await mkdir(dirname(join(cwd, path)), { recursive: true });
     await writeFile(join(cwd, path), content);
@@ -78,10 +78,13 @@ export async function writeFiles(
 
 /** Changes, deletes, and adds files, and makes one executable. */
 async function _applyDefaultFix(cwd: string): Promise<void> {
-  await writeFiles(cwd, {
-    "src/date.ts": "return undefined\n",
-    "src/new.ts": "new\n",
-    "lib/deep/added.ts": "added\n",
+  await writeFiles({
+    cwd,
+    files: {
+      "src/date.ts": "return undefined\n",
+      "src/new.ts": "new\n",
+      "lib/deep/added.ts": "added\n",
+    },
   });
   await chmod(join(cwd, "src/run.sh"), 0o755);
   await rm(join(cwd, "src/old.ts"));
@@ -100,14 +103,17 @@ async function _ignoreAfterScan(
   }>,
 ): Promise<TreeState> {
   const { scope, files, rules } = options;
-  await writeFiles(scope.cwd, files);
+  await writeFiles({ cwd: scope.cwd, files });
   const scannedFiles = await captureTreeState({ scope });
   const paths = Object.keys(files);
   if (paths.length > 0) {
     const lines = paths.map((path) => {
       return `/${path}\n`;
     });
-    await writeFiles(scope.cwd, rules ?? { ".gitignore": lines.join("") });
+    await writeFiles({
+      cwd: scope.cwd,
+      files: rules ?? { ".gitignore": lines.join("") },
+    });
   }
   return scannedFiles;
 }
@@ -126,7 +132,7 @@ export async function createRejectedFix(
     applyFix = _applyDefaultFix,
   } = options;
   const { root, cwd, home, scope } = await createPlanHarness({ git });
-  await writeFiles(cwd, files);
+  await writeFiles({ cwd, files });
   await prepare?.(cwd);
   if (git === true) {
     const commit = [
@@ -137,7 +143,7 @@ export async function createRejectedFix(
       await runCheckpointGit({ repositoryDirectory: cwd, args });
     }
   }
-  await writeFiles(cwd, uncommittedFiles);
+  await writeFiles({ cwd, files: uncommittedFiles });
   const scannedFiles = await _ignoreAfterScan({
     scope,
     files: ignoredFiles,
@@ -300,9 +306,9 @@ export async function expectNothingLost(
 
 /** Requires that the undo succeeded and that only the older files are left. */
 export async function expectUndone(
-  fix: Readonly<RejectedFix>,
-  result: UndoResult,
+  options: Readonly<{ fix: Readonly<RejectedFix>; result: UndoResult }>,
 ): Promise<void> {
+  const { fix, result } = options;
   const { scope, pending, copiesDirectory } = fix;
   expect(result).toEqual({ ok: true, copiesDirectory });
   expect(await captureTreeState({ scope, retained: pending.before })).toEqual(
@@ -313,9 +319,9 @@ export async function expectUndone(
 
 /** Requires that the undo stopped, and returns what it said. */
 export async function expectStopped(
-  fix: Readonly<RejectedFix>,
-  result: UndoResult,
+  options: Readonly<{ fix: Readonly<RejectedFix>; result: UndoResult }>,
 ): Promise<{ reason: string; steps: string }> {
+  const { fix, result } = options;
   if (result.ok) {
     throw new Error("The undo did not stop.");
   }

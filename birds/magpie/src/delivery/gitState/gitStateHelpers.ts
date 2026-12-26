@@ -175,7 +175,7 @@ export async function createWorkspacePathMapper(
 }
 
 /** Makes repository paths relative to the workspace, sorted and once each. */
-export async function toWorkspacePaths(
+export async function repositoryPathsToWorkspacePaths(
   options: Readonly<GitReadOptions & { repositoryPaths: readonly string[] }>,
 ): Promise<string[]> {
   const toWorkspacePath = await createWorkspacePathMapper(options);
@@ -228,7 +228,7 @@ export async function readGitPins(
     ...(branch === undefined ? {} : { branch }),
     ...(head === undefined ? {} : { head }),
     indexSha256: hashIndexEntries(indexEntries),
-    dirtyPaths: await toWorkspacePaths({
+    dirtyPaths: await repositoryPathsToWorkspacePaths({
       ...readOptions,
       repositoryPaths: [...reportedPaths, ...hiddenPaths],
     }),

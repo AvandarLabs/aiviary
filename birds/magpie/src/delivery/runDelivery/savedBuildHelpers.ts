@@ -101,8 +101,8 @@ export async function closeBuild(
       const { draft } = await _createReportedBuild({ scope, record });
       const closedBuild = await updateBuild({
         scope,
-        expected: build,
-        next: {
+        expectedBuild: build,
+        nextRecord: {
           ...(record.state === "running"
             ? createInterruptedRecord(record)
             : record),

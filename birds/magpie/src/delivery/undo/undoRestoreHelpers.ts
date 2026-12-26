@@ -64,9 +64,9 @@ async function _ensureParentFolders(
   options: Readonly<{ run: UndoRun; path: string }>,
 ): Promise<FileIdentity[]> {
   const { run, path } = options;
-  const existing = await readParentIdentities(options);
-  if (existing !== undefined) {
-    return existing;
+  const existingParents = await readParentIdentities(options);
+  if (existingParents !== undefined) {
+    return existingParents;
   }
   for (const folder of listParentFolders(path)) {
     try {

@@ -177,9 +177,12 @@ async function _getStop(
 
 /** Wraps a conversation so that something happens right after each step. */
 function _withInterference(
-  conversation: BuildConversation,
-  interfere: (guardRunId: string) => Promise<void>,
+  options: Readonly<{
+    conversation: BuildConversation;
+    interfere: (guardRunId: string) => Promise<void>;
+  }>,
 ): BuildConversation {
+  const { conversation, interfere } = options;
   return {
     ...conversation,
     sendStep: async (step) => {
@@ -261,9 +264,9 @@ describe("runStep with a real build child", () => {
         const stop = await _getStop(
           run({
             kind: "measurement",
-            conversation: _withInterference(
+            conversation: _withInterference({
               conversation,
-              async (guardRunId) => {
+              interfere: async (guardRunId) => {
                 const ledgerPath = join(
                   fixture.birdHome,
                   "guards",
@@ -277,7 +280,7 @@ describe("runStep with a real build child", () => {
                   ledger.replace('"exitCode":1', '"exitCode":0'),
                 );
               },
-            ),
+            }),
           }),
         );
 
@@ -359,8 +362,11 @@ describe("runStep with a real build child", () => {
           run({
             kind: "measurement",
             checks: [scratchCheck],
-            conversation: _withInterference(conversation, async () => {
-              await writeFile(join(fixture.project, "late.txt"), "late\n");
+            conversation: _withInterference({
+              conversation,
+              interfere: async () => {
+                await writeFile(join(fixture.project, "late.txt"), "late\n");
+              },
             }),
           }),
         );

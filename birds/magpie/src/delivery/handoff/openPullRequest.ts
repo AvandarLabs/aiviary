@@ -15,7 +15,7 @@ import {
 import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
 import { findCommandPath } from "./findCommandPath.ts";
 import type { Handoff, PreparedHandoff } from "./handoff.types.ts";
-import { computeHandoffSha256, readHandoff } from "./handoffStoreHelpers.ts";
+import { buildSha256FromHandoff, readHandoff } from "./handoffStoreHelpers.ts";
 import { prepareHandoff } from "./prepareHandoff.ts";
 
 type OpenPullRequestOptions = {
@@ -61,9 +61,9 @@ function _createRefusal(
 
 /** Refuses a build that is not ready, and any digest but the current one. */
 function _assertConfirmed(
-  record: Readonly<BuildRecord>,
-  handoffSha256: string,
+  options: Readonly<{ record: Readonly<BuildRecord>; handoffSha256: string }>,
 ): void {
+  const { record, handoffSha256 } = options;
   const { buildId, state } = record;
   assertBuildIsOpen(record);
   if (state !== "ready") {
@@ -108,7 +108,7 @@ function _assertUnchanged(
       problem: `Build ${buildId} cannot become a pull request any more. ${reasons.join(" ")}`,
     });
   }
-  if (computeHandoffSha256(handoff) === computeHandoffSha256(confirmed)) {
+  if (buildSha256FromHandoff(handoff) === buildSha256FromHandoff(confirmed)) {
     return;
   }
   const names = Object.entries(_PART_NAMES).flatMap(([part, name]) => {
@@ -129,16 +129,16 @@ async function _readConfirmedBuild(
 ): Promise<ConfirmedBuild> {
   const { scope, buildId, handoffSha256 } = options;
   const build = await readBuild({ scope, buildId });
-  _assertConfirmed(build.record, handoffSha256);
+  _assertConfirmed({ record: build.record, handoffSha256 });
   const { draft } = await assertPlanPins({ scope, build: build.record });
-  const saved = await readHandoff({ scope, buildId });
-  if (saved.sha256 !== handoffSha256) {
+  const savedHandoff = await readHandoff({ scope, buildId });
+  if (savedHandoff.sha256 !== handoffSha256) {
     throw _createRefusal({
       buildId,
       problem: `The saved pull request of build ${buildId} was changed.`,
     });
   }
-  return { build, draft, handoff: saved.handoff };
+  return { build, draft, handoff: savedHandoff.handoff };
 }
 
 /** Refuses if the files, Git, the remote, or the text are not as confirmed. */
@@ -209,8 +209,8 @@ async function _publish(
   });
   const { record } = await updateBuild({
     scope,
-    expected: build,
-    next: {
+    expectedBuild: build,
+    nextRecord: {
       ...build.record,
       state: "published",
       pullRequestUrl,

@@ -99,9 +99,9 @@ function _parseOneLedgerLine(
  * checks, and any other schema violation.
  */
 export function decodeLedgerLines(
-  rawBytes: Readonly<Uint8Array>,
-  maxChecks = MAX_DECLARED_CHECKS,
+  options: Readonly<{ rawBytes: Readonly<Uint8Array>; maxChecks?: number }>,
 ): LedgerRecord[] {
+  const { rawBytes, maxChecks = MAX_DECLARED_CHECKS } = options;
   const schema = createLedgerRecordSchema(maxChecks);
   if (rawBytes.byteLength === 0) {
     throw new Error("Ledger file is empty.");

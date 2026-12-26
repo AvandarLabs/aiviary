@@ -4,7 +4,7 @@ import {
   listGitEntries,
   type GitReadOptions,
 } from "../gitState/gitCommandHelpers.ts";
-import { toWorkspacePaths } from "../gitState/gitStateHelpers.ts";
+import { repositoryPathsToWorkspacePaths } from "../gitState/gitStateHelpers.ts";
 import { listEditedFiles } from "../gitState/hiddenChangeHelpers.ts";
 import { createIgnoredPathChecker } from "../gitState/ignoredPathHelpers.ts";
 import type {
@@ -55,7 +55,7 @@ async function _listStagedPaths(
       "--",
     ],
   });
-  return toWorkspacePaths({ ...options, repositoryPaths });
+  return repositoryPathsToWorkspacePaths({ ...options, repositoryPaths });
 }
 
 /**

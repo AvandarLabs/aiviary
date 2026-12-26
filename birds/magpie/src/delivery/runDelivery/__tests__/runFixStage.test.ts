@@ -107,7 +107,10 @@ async function _createHarness(
 }
 
 /** Makes the next step end like a scripted fix, and saves it like a real one. */
-function _mockFix(harness: Readonly<FixHarness>, fix: Readonly<FakeFix>): void {
+function _mockFix(
+  options: Readonly<{ harness: Readonly<FixHarness>; fix: Readonly<FakeFix> }>,
+): void {
+  const { harness, fix } = options;
   const { cwd } = harness;
   vi.mocked(runStep).mockImplementationOnce(async (request) => {
     const { context, label, completeRecord } = request;
@@ -153,7 +156,10 @@ afterEach(async () => {
 describe("runFixStage", () => {
   it("keeps a verified fix", async () => {
     const harness = await _createHarness();
-    _mockFix(harness, { outcome: "verified", content: "return date\n" });
+    _mockFix({
+      harness,
+      fix: { outcome: "verified", content: "return date\n" },
+    });
     await harness.run();
 
     expect(_getFindings(harness.context)).toMatchObject([
@@ -191,7 +197,10 @@ describe("runFixStage", () => {
   it("changes nothing if the command passes before the fix", async () => {
     const harness = await _createHarness();
     const reason = "Check fix-R1F1 did not fail before the fix (exit 0).";
-    _mockFix(harness, { outcome: "not-reproduced", result: { reason } });
+    _mockFix({
+      harness,
+      fix: { outcome: "not-reproduced", result: { reason } },
+    });
     await harness.run();
     expect(_getFindings(harness.context)[0]).toMatchObject({
       status: "unverified",
@@ -208,7 +217,7 @@ describe("runFixStage", () => {
       outcome: "stopped",
     });
     const harness = await _createHarness({ overrides: { steps: [step] } });
-    _mockFix(harness, { outcome: "not-reproduced" });
+    _mockFix({ harness, fix: { outcome: "not-reproduced" } });
     await harness.run();
     expect(_getFindings(harness.context)[0]).toMatchObject({
       status: "unverified",
@@ -219,14 +228,17 @@ describe("runFixStage", () => {
   it("saves an undo before it starts and clears it afterwards", async () => {
     const harness = await _createHarness();
     const { context, before } = harness;
-    _mockFix(harness, {
-      outcome: "failed",
-      content: "broken\n",
-      exitCode: 2,
-      result: {
-        evidence: {
-          results: [_createCheckResult({ exitCode: 2 })],
-        } as StepResult["evidence"],
+    _mockFix({
+      harness,
+      fix: {
+        outcome: "failed",
+        content: "broken\n",
+        exitCode: 2,
+        result: {
+          evidence: {
+            results: [_createCheckResult({ exitCode: 2 })],
+          } as StepResult["evidence"],
+        },
       },
     });
     vi.mocked(undoFix).mockImplementationOnce(async ({ pending }) => {
@@ -255,17 +267,20 @@ describe("runFixStage", () => {
 
   it("does not call a check failed whose output was lost", async () => {
     const harness = await _createHarness();
-    _mockFix(harness, {
-      outcome: "unverified",
-      content: "return date\n",
-      result: {
-        evidence: {
-          results: [
-            _createCheckResult({
-              spill: { status: "lost" } as CheckResult["spill"],
-            }),
-          ],
-        } as StepResult["evidence"],
+    _mockFix({
+      harness,
+      fix: {
+        outcome: "unverified",
+        content: "return date\n",
+        result: {
+          evidence: {
+            results: [
+              _createCheckResult({
+                spill: { status: "lost" } as CheckResult["spill"],
+              }),
+            ],
+          } as StepResult["evidence"],
+        },
       },
     });
     await harness.run();
@@ -277,10 +292,13 @@ describe("runFixStage", () => {
 
   it("does not blame checks that ran only before the fix", async () => {
     const harness = await _createHarness();
-    _mockFix(harness, {
-      outcome: "unverified",
-      exitCode: 1,
-      result: { reason: "The model's answer ended early." },
+    _mockFix({
+      harness,
+      fix: {
+        outcome: "unverified",
+        exitCode: 1,
+        result: { reason: "The model's answer ended early." },
+      },
     });
     await harness.run();
     expect(_getFindings(harness.context)[0]).toMatchObject({
@@ -296,10 +314,13 @@ describe("runFixStage", () => {
     async (guardStop) => {
       const harness = await _createHarness();
       const { context } = harness;
-      _mockFix(harness, {
-        outcome: "stopped",
-        content: "half\n",
-        result: { guardStop, reason: "budget exhausted" },
+      _mockFix({
+        harness,
+        fix: {
+          outcome: "stopped",
+          content: "half\n",
+          result: { guardStop, reason: "budget exhausted" },
+        },
       });
       vi.mocked(undoFix).mockImplementationOnce(async () => {
         // A crash during the undo must not start the second fix later.
@@ -321,10 +342,13 @@ describe("runFixStage", () => {
     "goes on with the next finding after a %s stop",
     async (guardStop) => {
       const harness = await _createHarness();
-      _mockFix(harness, {
-        outcome: "stopped",
-        content: "half\n",
-        result: { guardStop, reason: "loop" },
+      _mockFix({
+        harness,
+        fix: {
+          outcome: "stopped",
+          content: "half\n",
+          result: { guardStop, reason: "loop" },
+        },
       });
       await harness.run();
       expect(undoFix).toHaveBeenCalledTimes(1);
@@ -338,10 +362,13 @@ describe("runFixStage", () => {
 
   it("stops without an undo if nobody judged the fix", async () => {
     const harness = await _createHarness();
-    _mockFix(harness, {
-      outcome: "stopped",
-      content: "half\n",
-      result: { reason: "The run was aborted." },
+    _mockFix({
+      harness,
+      fix: {
+        outcome: "stopped",
+        content: "half\n",
+        result: { reason: "The run was aborted." },
+      },
     });
     await expect(harness.run()).rejects.toMatchObject({
       name: "BuildStopError",
@@ -355,10 +382,13 @@ describe("runFixStage", () => {
   it("shows the files of a rejected fix that has no snapshot", async () => {
     const harness = await _createHarness();
     const { context, before } = harness;
-    _mockFix(harness, {
-      outcome: "failed",
-      content: "broken\n",
-      guardRunId: undefined,
+    _mockFix({
+      harness,
+      fix: {
+        outcome: "failed",
+        content: "broken\n",
+        guardRunId: undefined,
+      },
     });
     await expect(harness.run()).rejects.toMatchObject({
       stop: {
@@ -376,14 +406,17 @@ describe("runFixStage", () => {
 
   it("says that the checks of a rejected fix changed files", async () => {
     const harness = await _createHarness();
-    _mockFix(harness, {
-      outcome: "unverified",
-      content: "return date\n",
-      result: {
-        evidence: {
-          results: [_createCheckResult({})],
-          isTreeStable: false,
-        } as StepResult["evidence"],
+    _mockFix({
+      harness,
+      fix: {
+        outcome: "unverified",
+        content: "return date\n",
+        result: {
+          evidence: {
+            results: [_createCheckResult({})],
+            isTreeStable: false,
+          } as StepResult["evidence"],
+        },
       },
     });
     await harness.run();
@@ -403,7 +436,7 @@ describe("runFixStage", () => {
       changes: [{ path: "src/date.ts", change: "changed" }],
     });
     const harness = await _createHarness({ overrides: { steps: [step] } });
-    _mockFix(harness, { outcome: "failed", content: "broken\n" });
+    _mockFix({ harness, fix: { outcome: "failed", content: "broken\n" } });
     await harness.run();
     expect(_getFindings(harness.context)[0]).toMatchObject({
       status: "open",
@@ -416,7 +449,7 @@ describe("runFixStage", () => {
   it("finishes an undo that a signal interrupts", async () => {
     const controller = new AbortController();
     const harness = await _createHarness({ signal: controller.signal });
-    _mockFix(harness, { outcome: "failed", content: "broken\n" });
+    _mockFix({ harness, fix: { outcome: "failed", content: "broken\n" } });
     vi.mocked(undoFix).mockImplementationOnce(async () => {
       controller.abort();
       return { ok: true, copiesDirectory: "/copy" };
@@ -434,7 +467,7 @@ describe("finishPendingUndo", () => {
   it("keeps a failed undo pending, and finishes it when asked again", async () => {
     const harness = await _createHarness();
     const { context, before } = harness;
-    _mockFix(harness, { outcome: "failed", content: "broken\n" });
+    _mockFix({ harness, fix: { outcome: "failed", content: "broken\n" } });
     vi.mocked(undoFix).mockResolvedValueOnce({
       ok: false,
       reason: "The snapshot is damaged.",

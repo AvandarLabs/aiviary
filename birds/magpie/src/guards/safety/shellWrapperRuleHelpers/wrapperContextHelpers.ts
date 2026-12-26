@@ -83,7 +83,7 @@ export function makeUnresolvedActionFromReason(
 }
 
 /** Builds an action that a build refuses whatever the person would answer. */
-export function makeBuildRefusalFromLabel(
+export function createBuildRefusalFromLabel(
   options: Readonly<{ label: string; hint?: string }>,
 ): ShellAction {
   const { label, hint } = options;
@@ -301,7 +301,7 @@ export function recordUnrecognizedWrapperOption(
   });
   if (ctx.policy === "build" && hasBuildGuardedWord) {
     extra.push(
-      makeBuildRefusalFromLabel({
+      createBuildRefusalFromLabel({
         label: `unrecognized ${wrapper} option before a guarded command`,
       }),
     );

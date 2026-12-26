@@ -69,7 +69,7 @@ if (readFileSync("src/date.ts", "utf8").includes("snapshot")) {
       args: [project.plan.runId, "--non-interactive"],
       chatSteps: [
         ...BUILD_TURNS,
-        ...createReviewTurns([createBugFinding("bug one")]),
+        ...createReviewTurns([createBugFinding({ bug: "bug one" })]),
         ...createSourceTurns("fixed\nsnapshot\nbug two\n"),
         _CLAIM,
         _CLAIM,
@@ -89,7 +89,7 @@ if (readFileSync("src/date.ts", "utf8").includes("snapshot")) {
     await expect(readFile(join(folder, "test/date.snap"))).rejects.toThrow(
       /ENOENT/,
     );
-    expectSettled(await readRecord(project, buildId));
+    expectSettled(await readRecord({ project, buildId }));
   }, 180_000);
 });
 
@@ -101,8 +101,8 @@ describe("review rounds", () => {
       chatSteps: [
         ...BUILD_TURNS,
         ...createReviewTurns([
-          createBugFinding("bug one"),
-          createBugFinding("bug two"),
+          createBugFinding({ bug: "bug one" }),
+          createBugFinding({ bug: "bug two" }),
         ]),
         ...createSourceTurns("fixed\nbug two\n"),
         createToolBatchStep([
@@ -130,8 +130,8 @@ describe("review rounds", () => {
     });
     const { buildId, report } = readDeliveryResult(run);
     const { project: folder } = project.fixture;
-    const reviewRequests = findPrompts(run, "REVIEW_DATA=").length;
-    const fixPrompts = findPrompts(run, "FIX_DATA=");
+    const reviewRequests = findPrompts({ run, marker: "REVIEW_DATA=" }).length;
+    const fixPrompts = findPrompts({ run, marker: "FIX_DATA=" });
 
     expect(_listStatuses(report.findings)).toEqual(["fixed", "open"]);
     expect(report.findings[1]?.reason).toMatch(/types \(exit 1\)/);
@@ -153,7 +153,7 @@ describe("review rounds", () => {
     expect(fixPrompts[0]).toContain("Found bug one.");
     expect(fixPrompts[1]).toContain("Found bug two.");
 
-    const record = await readRecord(project, buildId);
+    const record = await readRecord({ project, buildId });
     expectSettled(record);
     expect(
       record.steps.map((step) => {
@@ -207,8 +207,14 @@ const _LOOP_ENDS: LoopEnd[] = [
   {
     name: "findings that nothing reproduces",
     chatSteps: createReviewTurns([
-      createBugFinding("bug one", { command: "node -e 'process.exit(0)'" }),
-      createBugFinding("bug two", { path: "../outside.ts" }),
+      createBugFinding({
+        bug: "bug one",
+        overrides: { command: "node -e 'process.exit(0)'" },
+      }),
+      createBugFinding({
+        bug: "bug two",
+        overrides: { path: "../outside.ts" },
+      }),
     ]),
     statuses: ["unverified", "unverified"],
     numFixPrompts: 0,
@@ -217,7 +223,7 @@ const _LOOP_ENDS: LoopEnd[] = [
   {
     name: "a round without a kept fix",
     chatSteps: [
-      ...createReviewTurns([createBugFinding("bug one")]),
+      ...createReviewTurns([createBugFinding({ bug: "bug one" })]),
       _CLAIM,
       _CLAIM,
       _CLAIM,
@@ -229,10 +235,13 @@ const _LOOP_ENDS: LoopEnd[] = [
   {
     name: "a finding that repeats a fixed one",
     chatSteps: [
-      ...createReviewTurns([createBugFinding("bug one")]),
+      ...createReviewTurns([createBugFinding({ bug: "bug one" })]),
       ...createSourceTurns("fixed\n\nbug two\n"),
       ...createReviewTurns([
-        createBugFinding("bug one", { line: 3, excerpt: "bug two" }),
+        createBugFinding({
+          bug: "bug one",
+          overrides: { line: 3, excerpt: "bug two" },
+        }),
       ]),
     ],
     statuses: ["fixed", "unverified"],
@@ -243,9 +252,9 @@ const _LOOP_ENDS: LoopEnd[] = [
   {
     name: "two rounds",
     chatSteps: [
-      ...createReviewTurns([createBugFinding("bug one")]),
+      ...createReviewTurns([createBugFinding({ bug: "bug one" })]),
       ...createSourceTurns("fixed\n\nbug two\n"),
-      ...createReviewTurns([createBugFinding("bug two")]),
+      ...createReviewTurns([createBugFinding({ bug: "bug two" })]),
       ...createSourceTurns("fixed\n"),
     ],
     statuses: ["fixed", "fixed"],
@@ -257,8 +266,8 @@ const _LOOP_ENDS: LoopEnd[] = [
     name: "a fix without guard budget",
     chatSteps: [
       ...createReviewTurns([
-        createBugFinding("bug one"),
-        createBugFinding("bug two"),
+        createBugFinding({ bug: "bug one" }),
+        createBugFinding({ bug: "bug two" }),
       ]),
       ...createSourceTurns("fixed\nhalf done\n").slice(0, 1),
       ...Array.from({ length: _MAX_UNCHANGED_TURNS }, (_unused, index) => {
@@ -294,7 +303,9 @@ describe("how a review ends", () => {
       expect(state).toBe("ready");
       expect(_listStatuses(report.findings)).toEqual(statuses);
       expect(report.reviewRounds.at(-1)?.endReason).toBe(endReason);
-      expect(findPrompts(run, "FIX_DATA=")).toHaveLength(numFixPrompts);
+      expect(findPrompts({ run, marker: "FIX_DATA=" })).toHaveLength(
+        numFixPrompts,
+      );
       expect(run.chatRequests).toHaveLength(
         BUILD_TURNS.length + chatSteps.length,
       );
@@ -302,7 +313,7 @@ describe("how a review ends", () => {
       expect(
         await readFile(join(project.fixture.project, "src/date.ts"), "utf8"),
       ).toBe(source);
-      const record = await readRecord(project, buildId);
+      const record = await readRecord({ project, buildId });
       expectSettled(record);
       expect(record.steps.at(-1)?.label).toBe("final run");
       expect(await readBuildStatus({ project, buildId })).toEqual(result);

@@ -284,7 +284,7 @@ describe("evidence ledger inode pinning and tampering defense", () => {
     }
     const mutatedBytes = await readFile(swapLedger.path);
     expect(mutatedBytes.byteLength).toBe(backupBytes.byteLength);
-    expect(decodeLedgerLines(mutatedBytes)).toHaveLength(4);
+    expect(decodeLedgerLines({ rawBytes: mutatedBytes })).toHaveLength(4);
     const clonedIdentityRef: EvidenceRef = Object.freeze({
       ...swapLedger.ref,
       ledgerIdentity: Object.freeze({

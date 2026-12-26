@@ -131,7 +131,10 @@ async function _sendPlanningPrompt(
 }
 
 /** Rejects whichever startup or prompt is pending once the child is gone. */
-function _rejectPendingOperation(state: ConversationState, error: Error): void {
+function _rejectPendingOperation(
+  options: Readonly<{ state: ConversationState; error: Error }>,
+): void {
+  const { state, error } = options;
   const pendingOperation = state.startup ?? state.activePrompt;
   state.startup = undefined;
   state.activePrompt = undefined;
@@ -150,7 +153,7 @@ function _createConversationState(
         dispatchRpcEvent({ state, event });
       },
       onFailure: (error) => {
-        _rejectPendingOperation(state, error);
+        _rejectPendingOperation({ state, error });
       },
     },
     child: options.child,

@@ -27,7 +27,10 @@ function _failFraming(
 }
 
 /** Decodes one byte-bounded frame buffer as strict UTF-8 JSON object. */
-function _processFrameBuffer(state: RpcChildState, rawFrame: Buffer): boolean {
+function _processFrameBuffer(
+  options: Readonly<{ state: RpcChildState; rawFrame: Buffer }>,
+): boolean {
+  const { state, rawFrame } = options;
   const trimmedFrame =
     rawFrame.byteLength > 0 && rawFrame[rawFrame.byteLength - 1] === 0x0d
       ? rawFrame.subarray(0, rawFrame.byteLength - 1)
@@ -60,10 +63,13 @@ function _processFrameBuffer(state: RpcChildState, rawFrame: Buffer): boolean {
 
 /** Appends or flushes one bounded piece against the 4 MiB pre-parse cap. */
 function _takeBoundedFrameOrFail(
-  state: RpcChildState,
-  piece: Buffer,
-  isCompleteLine: boolean,
+  options: Readonly<{
+    state: RpcChildState;
+    piece: Buffer;
+    isCompleteLine: boolean;
+  }>,
 ): Buffer | undefined {
+  const { state, piece, isCompleteLine } = options;
   const nextBytes = state.frameBuffer.pendingBytes + piece.byteLength;
   if (nextBytes > MAX_RPC_FRAME_BYTES + 1) {
     state.frameBuffer.chunks = [];
@@ -94,15 +100,22 @@ export function consumeStdoutChunk(
   while (state.phase !== "closed" && offset < chunk.byteLength) {
     const newlineIndex = chunk.indexOf(0x0a, offset);
     if (newlineIndex === -1) {
-      _takeBoundedFrameOrFail(state, chunk.subarray(offset), false);
+      _takeBoundedFrameOrFail({
+        state,
+        piece: chunk.subarray(offset),
+        isCompleteLine: false,
+      });
       return;
     }
-    const frame = _takeBoundedFrameOrFail(
+    const frame = _takeBoundedFrameOrFail({
       state,
-      chunk.subarray(offset, newlineIndex),
-      true,
-    );
-    if (frame === undefined || !_processFrameBuffer(state, frame)) {
+      piece: chunk.subarray(offset, newlineIndex),
+      isCompleteLine: true,
+    });
+    if (
+      frame === undefined ||
+      !_processFrameBuffer({ state, rawFrame: frame })
+    ) {
       return;
     }
     offset = newlineIndex + 1;
@@ -121,7 +134,7 @@ export function onStdoutEnd(state: RpcChildState): void {
     );
     state.frameBuffer.chunks = [];
     state.frameBuffer.pendingBytes = 0;
-    if (!_processFrameBuffer(state, trailing)) {
+    if (!_processFrameBuffer({ state, rawFrame: trailing })) {
       return;
     }
   }

@@ -23,17 +23,17 @@ export function createPublishStop(
 
 /** Advises to repair a cause and to run the same command again. */
 export function buildRetryFix(
-  context: Readonly<PublishContext>,
-  advice: string,
+  options: Readonly<{ context: Readonly<PublishContext>; advice: string }>,
 ): string {
+  const { context, advice } = options;
   return `${advice} Then run the same command again: \`${buildOpenCommand(context)}\`.`;
 }
 
 /** Advises to finish by hand what this command must not touch. */
 export function buildManualFix(
-  context: Readonly<PublishContext>,
-  advice: string,
+  options: Readonly<{ context: Readonly<PublishContext>; advice: string }>,
 ): string {
+  const { context, advice } = options;
   return `${advice} Then end the build with \`${buildResumeCommand(context.handoff.buildId)} --close\`.`;
 }
 
@@ -78,7 +78,7 @@ export function createCommandStop(
   const { exitCode, signal } = result;
   return createPublishStop({
     problem: `\`${name}\` failed (${exitCode === undefined ? (signal ?? "no exit code") : `exit ${exitCode}`}).`,
-    fix: [buildRetryFix(context, advice), alternative]
+    fix: [buildRetryFix({ context, advice }), alternative]
       .filter(Boolean)
       .join(" "),
   });
@@ -86,9 +86,9 @@ export function createCommandStop(
 
 /** Describes the push, which only its own record knows about. */
 function _describePush(
-  publication: Readonly<Publication>,
-  remote: string,
+  options: Readonly<{ publication: Readonly<Publication>; remote: string }>,
 ): string {
+  const { publication, remote } = options;
   switch (publication.push) {
     case undefined:
       return "nothing was pushed";
@@ -134,7 +134,7 @@ export function describePublication(
     branchHead === undefined
       ? `there is no local branch ${branch}`
       : `there is the local branch ${branch} ${commit}`,
-    _describePush(publication, remote),
+    _describePush({ publication, remote }),
     _describePullRequest(publication),
   ];
   return `So far, ${parts.join(", ")}.`;

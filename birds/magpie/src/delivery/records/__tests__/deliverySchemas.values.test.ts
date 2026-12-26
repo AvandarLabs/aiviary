@@ -227,7 +227,7 @@ describe("BUILD_RECORD_SCHEMA values", () => {
   ])("rejects a malformed %s", (path, value) => {
     const keys = path.split(".");
     const issuePaths = findIssuePaths((build) => {
-      Object.assign(readPart(build, keys.slice(0, -1)), {
+      Object.assign(readPart({ build, keys: keys.slice(0, -1) }), {
         [keys.at(-1) ?? ""]: value,
       });
     });

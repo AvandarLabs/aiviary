@@ -34,9 +34,12 @@ function _getSavedFiles(context: DeliveryContext): TreeState {
 
 /** Lists every changed path, because a person is about to accept them all. */
 function _reportChanges(
-  context: DeliveryContext,
-  edit: Readonly<Pick<HandEdit, "source" | "changes">>,
+  options: Readonly<{
+    context: DeliveryContext;
+    edit: Readonly<Pick<HandEdit, "source" | "changes">>;
+  }>,
 ): void {
+  const { context, edit } = options;
   const { buildId } = context.getBuild().record;
   context.report(
     edit.source === "hand"
@@ -121,7 +124,7 @@ export async function acceptChanges(
     return "unchanged";
   }
   const source = isTreeSaved ? "hand" : "unknown";
-  _reportChanges(context, { source, changes });
+  _reportChanges({ context, edit: { source, changes } });
   if (!isAcceptingChanges && !(await _askToAccept(options))) {
     return "refused";
   }

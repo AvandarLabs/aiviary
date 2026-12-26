@@ -7,7 +7,7 @@ import type { AskConsent, BuildProgress } from "../buildConversation.types.ts";
 import {
   emitBuildStatus,
   emitPromptResponse,
-  makeSettledStatus,
+  createSettledStatus,
   openReadyFakeBuild,
 } from "./buildConversationTestHelpers.ts";
 
@@ -38,7 +38,7 @@ async function _startStep(
     return undefined;
   });
   await harness.waitForSentCommands(1);
-  emitPromptResponse(harness, "started");
+  emitPromptResponse({ harness, disposition: "started" });
   return { harness, step };
 }
 
@@ -137,7 +137,10 @@ describe("consent in a build conversation", () => {
     await vi.waitFor(() => {
       expect(questionSignal).toBeDefined();
     });
-    emitBuildStatus(harness, makeSettledStatus({ outcome: "stopped" }));
+    emitBuildStatus({
+      harness,
+      status: createSettledStatus({ outcome: "stopped" }),
+    });
     harness.emitJson({ type: "agent_settled", aborted: true });
 
     await expect(step).resolves.toMatchObject({ outcome: "stopped" });
@@ -184,7 +187,7 @@ describe("progress of a build step", () => {
       type: "message_update",
       assistantMessageEvent: { type: "thinking_delta", delta: "SECRET" },
     });
-    emitBuildStatus(harness, makeSettledStatus());
+    emitBuildStatus({ harness, status: createSettledStatus() });
     harness.emitJson({ type: "agent_settled", aborted: false });
     await step;
 

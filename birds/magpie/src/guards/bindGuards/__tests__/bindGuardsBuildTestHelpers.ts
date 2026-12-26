@@ -177,16 +177,16 @@ export async function createBuildHarness(
   });
   buildGuardSuite.trackSession(harness.session);
   if (options.emitSessionStart !== false) {
-    await emitSessionStart(harness);
+    await emitSessionStart({ harness });
   }
   return { fixture, harness, readStep, openLedgerFn, runChecksFn };
 }
 
 /** Emits pi's `session_start` for a fresh or reloaded session. */
 export async function emitSessionStart(
-  harness: Readonly<GuardTestHarness>,
-  reason = "startup",
+  options: Readonly<{ harness: Readonly<GuardTestHarness>; reason?: string }>,
 ): Promise<void> {
+  const { harness, reason = "startup" } = options;
   await harness.ext.emit(
     "session_start",
     { type: "session_start", reason },
@@ -196,9 +196,9 @@ export async function emitSessionStart(
 
 /** Emits pi's `agent_settled`. */
 export async function emitSettled(
-  harness: Readonly<GuardTestHarness>,
-  aborted = false,
+  options: Readonly<{ harness: Readonly<GuardTestHarness>; aborted?: boolean }>,
 ): Promise<void> {
+  const { harness, aborted = false } = options;
   await harness.ext.emit(
     "agent_settled",
     { type: "agent_settled", aborted },
@@ -293,15 +293,18 @@ export async function runBuildPrompt(
   const turns = wasAborted
     ? { modelRequests: 0, toolOutcomes: [] }
     : await _runModelTurns({ harness, toolCalls, stopReason });
-  await emitSettled(harness, wasAborted);
+  await emitSettled({ harness, aborted: wasAborted });
   return { isHandled: false, ...turns };
 }
 
 /** Runs the measurement command the way pi does, with its text arguments. */
 export async function runMeasurement(
-  harness: Readonly<GuardTestHarness>,
-  commandArgs = "",
+  options: Readonly<{
+    harness: Readonly<GuardTestHarness>;
+    commandArgs?: string;
+  }>,
 ): Promise<void> {
+  const { harness, commandArgs = "" } = options;
   const { ext, ctxHandle } = harness;
   const handler = ext.registeredCommands.get(MAGPIE_BUILD_MEASURE_COMMAND);
   if (handler === undefined) {

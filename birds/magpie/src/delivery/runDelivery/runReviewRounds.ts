@@ -30,9 +30,9 @@ function _getLatestRound(context: DeliveryContext): RoundRecord {
 
 /** Fixes the finding that a stage names. */
 async function _runFix(
-  context: DeliveryContext,
-  findingId: string,
+  options: Readonly<{ context: DeliveryContext; findingId: string }>,
 ): Promise<void> {
+  const { context, findingId } = options;
   const round = _getLatestRound(context);
   const finding = round.findings.find((candidate) => {
     return candidate.id === findingId;
@@ -45,9 +45,9 @@ async function _runFix(
 
 /** Runs one stage. Each one opens and closes a child of its own. */
 async function _runReviewStage(
-  context: DeliveryContext,
-  stage: Readonly<ReviewStage>,
+  options: Readonly<{ context: DeliveryContext; stage: Readonly<ReviewStage> }>,
 ): Promise<void> {
+  const { context, stage } = options;
   switch (stage.kind) {
     case "undo":
       return finishPendingUndo(context);
@@ -58,7 +58,7 @@ async function _runReviewStage(
       await reproduceFindings({ context, round: _getLatestRound(context) });
       return;
     case "fix":
-      return _runFix(context, stage.findingId);
+      return _runFix({ context, findingId: stage.findingId });
   }
 }
 
@@ -95,7 +95,7 @@ export async function runReviewRounds(context: DeliveryContext): Promise<void> {
     case "reproduce":
     case "fix":
       assertNotInterrupted(context);
-      await _runReviewStage(context, stage);
+      await _runReviewStage({ context, stage });
       return runReviewRounds(context);
     case "final-run":
     case "handoff":
@@ -118,8 +118,8 @@ export async function runFinalChecks(context: DeliveryContext): Promise<void> {
   }
   assertNotInterrupted(context);
   if (planFinalChecks(record).checks.length === 0) {
-    await context.save((current) => {
-      return { ...current, finalRows: [], isRerunDue: false };
+    await context.save((currentRecord) => {
+      return { ...currentRecord, finalRows: [], isRerunDue: false };
     });
     return;
   }

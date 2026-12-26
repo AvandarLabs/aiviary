@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { makeNumberedChecks } from "../../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
+import { createNumberedChecks } from "../../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
 import { cleanupCheckpointTestFixtures } from "../../../checkpoint/__tests__/checkpointTestHelpers.ts";
 import {
   MAX_LEDGER_CHECKS,
@@ -27,8 +27,8 @@ import {
 afterEach(cleanupCheckpointTestFixtures);
 
 /** Builds a declared selection, even one above every limit. */
-function _makeSelection(count: number): DeclaredSelection {
-  const checks = makeNumberedChecks(count);
+function _createSelection(count: number): DeclaredSelection {
+  const checks = createNumberedChecks(count);
   return {
     kind: "declared",
     checks,
@@ -37,8 +37,8 @@ function _makeSelection(count: number): DeclaredSelection {
 }
 
 /** Builds the first ledger record of a run with `count` checks. */
-function _makeRunRecord(count: number): RunRecord {
-  const { checks, declarationDigest } = _makeSelection(count);
+function _createRunRecord(count: number): RunRecord {
+  const { checks, declarationDigest } = _createSelection(count);
   return {
     version: LEDGER_RECORD_VERSION,
     type: "run",
@@ -59,7 +59,7 @@ function _makeRunRecord(count: number): RunRecord {
 /** Writes the ledger of a run that only measured `count` checks. */
 async function _writeMeasuredLedger(count: number) {
   const { workspace, checkpoint, scope } = await createBaselineHarness();
-  const selection = _makeSelection(count);
+  const selection = _createSelection(count);
   const digest = await checkpoint.tree.scan(selection.declarationDigest);
   const ledger = await openLedger({
     selection,
@@ -100,11 +100,11 @@ describe("check limits", () => {
   ])(
     "limits declarations and records with $count checks",
     ({ count, isCallerLimitMet, isLedgerLimitMet }) => {
-      const checks = makeNumberedChecks(count);
-      const bytes = Buffer.from(`${JSON.stringify(_makeRunRecord(count))}\n`);
+      const checks = createNumberedChecks(count);
+      const bytes = Buffer.from(`${JSON.stringify(_createRunRecord(count))}\n`);
       const decode = (maxChecks?: number) => {
         return () => {
-          return decodeLedgerLines(bytes, maxChecks);
+          return decodeLedgerLines({ rawBytes: bytes, maxChecks });
         };
       };
 
@@ -122,11 +122,11 @@ describe("check limits", () => {
       }
       if (isLedgerLimitMet) {
         expect(decode(MAX_LEDGER_CHECKS)).not.toThrow();
-        expect(encodeLedgerRecordLine(_makeRunRecord(count))).toEqual(bytes);
+        expect(encodeLedgerRecordLine(_createRunRecord(count))).toEqual(bytes);
       } else {
         expect(decode(MAX_LEDGER_CHECKS)).toThrow();
         expect(() => {
-          return encodeLedgerRecordLine(_makeRunRecord(count));
+          return encodeLedgerRecordLine(_createRunRecord(count));
         }).toThrow();
       }
     },
@@ -166,7 +166,7 @@ describe("check limits", () => {
 
   it("never opens or loads a ledger with 17 checks", async () => {
     const { workspace, checkpoint, scope } = await createBaselineHarness();
-    const selection = _makeSelection(17);
+    const selection = _createSelection(17);
 
     await expect(
       openLedger({

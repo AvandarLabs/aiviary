@@ -113,7 +113,7 @@ async function _interrupt(
   assertCleanPtyTelemetry(run);
   const stderr = readDeliveryFailure(run);
   const buildId = findResumeId(stderr);
-  const record = await readRecord(project, buildId);
+  const record = await readRecord({ project, buildId });
   expect(record).toMatchObject({
     state: "stopped",
     isTreeSaved: true,
@@ -153,7 +153,10 @@ describe("Ctrl-C during the review", () => {
       project,
       args,
       chatSteps: createReviewTurns([
-        createBugFinding("bug one", { command: "node ../finding.cjs" }),
+        createBugFinding({
+          bug: "bug one",
+          overrides: { command: "node ../finding.cjs" },
+        }),
       ]),
       waitFor: { waitForFile: inRoot("started-reproduce") },
       stage: "reproduce R1F1",
@@ -193,7 +196,7 @@ describe("Ctrl-C during the review", () => {
     expect(readDeliveryResult(finished).state).toBe("ready");
     expect(finished.chatRequests).toEqual([]);
     expect(await _readSource(project)).toBe(partialSource);
-    expectSettled(await readRecord(project, buildId));
+    expectSettled(await readRecord({ project, buildId }));
   }, 300_000);
 
   it("finishes an undo before it stops", async () => {
@@ -203,7 +206,7 @@ describe("Ctrl-C during the review", () => {
       args: [project.plan.runId],
       chatSteps: [
         ...BUILD_TURNS,
-        ...createReviewTurns([createBugFinding("bug one")]),
+        ...createReviewTurns([createBugFinding({ bug: "bug one" })]),
         ...createSourceTurns("fixed\nstill bug one\n"),
         _CLAIM,
         _CLAIM,
@@ -222,7 +225,7 @@ describe("Ctrl-C during the review", () => {
     expect(state).toBe("ready");
     expect(report.reviewRounds[0]?.endReason).toBe(LOOP_END_REASONS.noKeptFix);
     expect(finished.chatRequests).toEqual([]);
-    expectSettled(await readRecord(project, buildId));
+    expectSettled(await readRecord({ project, buildId }));
   }, 180_000);
 });
 
@@ -256,7 +259,10 @@ process.exit(1);
       chatSteps: [
         ...BUILD_TURNS,
         ...createReviewTurns([
-          createBugFinding("bug one", { command: "node ../damage.cjs" }),
+          createBugFinding({
+            bug: "bug one",
+            overrides: { command: "node ../damage.cjs" },
+          }),
         ]),
         ...createSourceTurns("fixed\nbroken\n"),
         _CLAIM,
@@ -268,7 +274,7 @@ process.exit(1);
     expect(stderr).toMatch(/stopped at undo R1F1/);
     expect(stderr).toMatch(/Put back src\/date\.ts with mode 0644/);
     expect(await _readSource(project)).toBe("fixed\nbroken\n");
-    expect(findPrompts(stopped, "FIX_DATA=")).toHaveLength(1);
+    expect(findPrompts({ run: stopped, marker: "FIX_DATA=" })).toHaveLength(1);
 
     const { report } = await readBuildStatus({ project, buildId });
     expect(report.stop?.fix).toMatch(/Put back src\/date\.ts/);
@@ -283,6 +289,6 @@ process.exit(1);
       state: "ready",
       report: { findings: [{ status: "open" }], handEdits: [] },
     });
-    expectSettled(await readRecord(project, buildId));
+    expectSettled(await readRecord({ project, buildId }));
   }, 240_000);
 });

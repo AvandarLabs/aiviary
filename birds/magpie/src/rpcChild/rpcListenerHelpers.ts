@@ -6,9 +6,9 @@ import { recordStartupStderrChunk } from "./rpcStderrHelpers.ts";
 
 /** Records terminal child exit or spawn error and fails active operations. */
 function _onChildExitOutcome(
-  state: RpcChildState,
-  outcome: ProcessExitOutcome,
+  options: Readonly<{ state: RpcChildState; outcome: ProcessExitOutcome }>,
 ): void {
+  const { state, outcome } = options;
   if (state.exitOutcome !== undefined) {
     return;
   }
@@ -117,16 +117,22 @@ export function attachRpcChildListeners(state: RpcChildState): void {
   state.child.once("error", (rawError) => {
     const spawnError =
       rawError instanceof Error ? rawError : new Error(String(rawError));
-    _onChildExitOutcome(state, {
-      code: undefined,
-      signal: undefined,
-      spawnError,
+    _onChildExitOutcome({
+      state,
+      outcome: {
+        code: undefined,
+        signal: undefined,
+        spawnError,
+      },
     });
   });
   state.child.once("close", (rawCode, rawSignal) => {
     const code = typeof rawCode === "number" ? rawCode : undefined;
     const signal = typeof rawSignal === "string" ? rawSignal : undefined;
-    _onChildExitOutcome(state, { code, signal, spawnError: undefined });
+    _onChildExitOutcome({
+      state,
+      outcome: { code, signal, spawnError: undefined },
+    });
   });
   _attachAbortSignal(state);
 }

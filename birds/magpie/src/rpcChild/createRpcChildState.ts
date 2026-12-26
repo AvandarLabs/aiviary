@@ -24,7 +24,10 @@ type CreateRpcChildStateOptions = {
 };
 
 /** Validates a positive safe millisecond timeout parameter. */
-function _assertPositiveTimeout(value: number, label: string): number {
+function _assertPositiveTimeout(
+  options: Readonly<{ value: number; label: string }>,
+): number {
+  const { value, label } = options;
   if (!Number.isSafeInteger(value) || value < 1) {
     throw new Error(`${label} must be a positive integer.`);
   }
@@ -36,22 +39,22 @@ export function createRpcChildTimeouts(
   overrides: Readonly<Partial<ConversationTimeouts>> = {},
 ): ConversationTimeouts {
   return {
-    startupTimeoutMs: _assertPositiveTimeout(
-      overrides.startupTimeoutMs ?? RPC_STARTUP_TIMEOUT_MS,
-      "startupTimeoutMs",
-    ),
-    promptTimeoutMs: _assertPositiveTimeout(
-      overrides.promptTimeoutMs ?? RPC_PROMPT_TIMEOUT_MS,
-      "promptTimeoutMs",
-    ),
-    shutdownGraceMs: _assertPositiveTimeout(
-      overrides.shutdownGraceMs ?? RPC_SHUTDOWN_GRACE_MS,
-      "shutdownGraceMs",
-    ),
-    killGraceMs: _assertPositiveTimeout(
-      overrides.killGraceMs ?? RPC_KILL_GRACE_MS,
-      "killGraceMs",
-    ),
+    startupTimeoutMs: _assertPositiveTimeout({
+      value: overrides.startupTimeoutMs ?? RPC_STARTUP_TIMEOUT_MS,
+      label: "startupTimeoutMs",
+    }),
+    promptTimeoutMs: _assertPositiveTimeout({
+      value: overrides.promptTimeoutMs ?? RPC_PROMPT_TIMEOUT_MS,
+      label: "promptTimeoutMs",
+    }),
+    shutdownGraceMs: _assertPositiveTimeout({
+      value: overrides.shutdownGraceMs ?? RPC_SHUTDOWN_GRACE_MS,
+      label: "shutdownGraceMs",
+    }),
+    killGraceMs: _assertPositiveTimeout({
+      value: overrides.killGraceMs ?? RPC_KILL_GRACE_MS,
+      label: "killGraceMs",
+    }),
   };
 }
 

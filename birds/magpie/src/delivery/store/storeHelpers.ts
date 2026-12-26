@@ -22,7 +22,7 @@ import {
   createRecordDirectory,
 } from "../../privateRecords/recordDirectoryHelpers.ts";
 import { withRecordLock } from "../../privateRecords/recordLockHelpers.ts";
-import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
+import { createEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { replaceRecordFile } from "../../privateRecords/recordPublishHelpers.ts";
 import { readRecordFile } from "../../privateRecords/recordReadHelpers.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
@@ -183,7 +183,7 @@ export async function createBuild(
   }>,
 ): Promise<SavedBuild> {
   const { scope, build } = options;
-  const io = makeEffectiveRecordIo(options.io);
+  const io = createEffectiveRecordIo(options.io);
   const ref = createBuildRef({ scope, buildId: build.buildId });
   const encoded = _encodeBuild({ ref, record: build });
   const directories = await createRecordDirectory({ ref, io });
@@ -220,7 +220,7 @@ export async function readBuild(
     io?: Readonly<RecordIo>;
   }>,
 ): Promise<SavedBuild> {
-  const io = makeEffectiveRecordIo(options.io);
+  const io = createEffectiveRecordIo(options.io);
   const ref = createBuildRef(options);
   try {
     const { recordDirectory } = await assertRecordDirectoryChain({ ref, io });
@@ -251,28 +251,30 @@ export async function readBuild(
 export async function updateBuild(
   options: Readonly<{
     scope: WorkspaceScope;
-    expected: SavedBuild;
-    next: BuildRecord;
+    expectedBuild: SavedBuild;
+    nextRecord: BuildRecord;
     io?: Readonly<RecordIo>;
   }>,
 ): Promise<SavedBuild> {
-  const { scope, expected } = options;
-  const io = makeEffectiveRecordIo(options.io);
+  const { scope, expectedBuild: expected } = options;
+  const io = createEffectiveRecordIo(options.io);
   const ref = createBuildRef({ scope, buildId: expected.record.buildId });
-  const encoded = _encodeBuild({ ref, record: options.next });
+  const encoded = _encodeBuild({ ref, record: options.nextRecord });
   return withRecordLock({
     ref,
     io,
     run: async (lock) => {
-      const current = await _readBuildFile({ ref, io });
-      if (!arePinnedFileRefsEqual({ left: current.pin, right: expected.pin })) {
+      const currentBuild = await _readBuildFile({ ref, io });
+      if (
+        !arePinnedFileRefsEqual({ left: currentBuild.pin, right: expected.pin })
+      ) {
         throw new Error(
           `Build ${ref.id} was changed by another command since it was read. Read it again before saving.`,
         );
       }
       if (
         !isDeepStrictEqual(
-          _pickPinnedFields(current.record),
+          _pickPinnedFields(currentBuild.record),
           _pickPinnedFields(encoded.record),
         )
       ) {

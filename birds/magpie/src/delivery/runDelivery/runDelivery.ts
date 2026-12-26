@@ -34,9 +34,12 @@ const _COMMAND = "magpie --magpie-build";
 
 /** Reports an error that happened outside a saved build's own stages. */
 function _printError(
-  error: unknown,
-  request: Readonly<DeliveryRequest> | undefined,
+  options: Readonly<{
+    error: unknown;
+    request: Readonly<DeliveryRequest> | undefined;
+  }>,
 ): void {
+  const { error, request } = options;
   const defaultFix =
     request !== undefined && "buildId" in request
       ? `See the build with \`${buildResumeCommand(request.buildId)} --status\`.`
@@ -110,9 +113,12 @@ async function _runRequest(
 
 /** Prints why a build stopped. Nothing goes to stdout. */
 function _printStop(
-  finishedBuild: Readonly<FinishedBuild>,
-  savedStop: Readonly<SavedStop>,
+  options: Readonly<{
+    finishedBuild: Readonly<FinishedBuild>;
+    savedStop: Readonly<SavedStop>;
+  }>,
 ): void {
+  const { finishedBuild, savedStop } = options;
   const { scope, record } = finishedBuild;
   const { stop, stopGuardRunId: guardRunId } = savedStop;
   Output.error({
@@ -150,9 +156,12 @@ async function _readSavedHandoff(
 
 /** Reads how far the saved pull request was published, if that started. */
 async function _readStartedPublication(
-  finishedBuild: Readonly<FinishedBuild>,
-  savedHandoff: Readonly<SavedHandoff> | undefined,
+  options: Readonly<{
+    finishedBuild: Readonly<FinishedBuild>;
+    savedHandoff: Readonly<SavedHandoff> | undefined;
+  }>,
 ): Promise<Publication | undefined> {
+  const { finishedBuild, savedHandoff } = options;
   const { scope, record } = finishedBuild;
   if (savedHandoff === undefined) {
     return undefined;
@@ -222,7 +231,7 @@ async function _finishCommand(
   const { request, runOptions, finishedBuild } = options;
   const { scope, savedStop } = finishedBuild;
   if (savedStop !== undefined) {
-    _printStop(finishedBuild, savedStop);
+    _printStop({ finishedBuild, savedStop });
     return 1;
   }
   const { birdHome } = scope;
@@ -231,7 +240,7 @@ async function _finishCommand(
     ...finishedBuild,
     birdHome,
     savedHandoff,
-    publication: await _readStartedPublication(finishedBuild, savedHandoff),
+    publication: await _readStartedPublication({ finishedBuild, savedHandoff }),
   });
   process.stderr.write(formatReportForTerminal(result));
   const isAsking = result.state === "ready" && _isInteractive(request);
@@ -282,7 +291,7 @@ export async function runDelivery(
       finishedBuild,
     });
   } catch (error: unknown) {
-    _printError(error, request);
+    _printError({ error, request });
     return 1;
   }
 }

@@ -200,8 +200,8 @@ describe("resuming when something else moved", () => {
     const build = await readBuild({ scope, buildId });
     const published = await updateBuild({
       scope,
-      expected: build,
-      next: {
+      expectedBuild: build,
+      nextRecord: {
         ...build.record,
         state: "published",
         pullRequestUrl: "https://github.com/acme/demo/pull/1",
@@ -210,8 +210,8 @@ describe("resuming when something else moved", () => {
     await _expectRefusal({ project, buildId, problem: /already published/ });
     await updateBuild({
       scope,
-      expected: published,
-      next: { ...published.record, state: "closed" },
+      expectedBuild: published,
+      nextRecord: { ...published.record, state: "closed" },
     });
     await _expectRefusal({ project, buildId, problem: /already closed/ });
   }, 120_000);

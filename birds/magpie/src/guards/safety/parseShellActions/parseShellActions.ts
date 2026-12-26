@@ -10,7 +10,7 @@ import {
   type ParsedRedirect,
 } from "../shellCommandRuleHelpers/shellCommandRuleHelpers.ts";
 import {
-  makeBuildRefusalFromLabel,
+  createBuildRefusalFromLabel,
   makeUnresolvedActionFromReason,
   unresolvedActionsToBuildRefusals,
   type CommandContext,
@@ -453,5 +453,5 @@ export function parseShellActions(
     return actions;
   }
   const label = "a command that runs the same text too many times";
-  return [...actions, makeBuildRefusalFromLabel({ label })];
+  return [...actions, createBuildRefusalFromLabel({ label })];
 }

@@ -72,9 +72,12 @@ async function _createSavedBuild(): Promise<SavedBuildFixture> {
 
 /** Swaps `build.json` for another private file with the given content. */
 async function _replaceBuildFile(
-  fixture: Readonly<Pick<SavedBuildFixture, "root" | "buildPath">>,
-  content: Buffer | string,
+  options: Readonly<{
+    fixture: Readonly<Pick<SavedBuildFixture, "root" | "buildPath">>;
+    content: Buffer | string;
+  }>,
 ): Promise<void> {
+  const { fixture, content } = options;
   const clonePath = join(fixture.root, "clone.json");
   await writeFile(clonePath, content, { mode: 0o600 });
   await rename(clonePath, fixture.buildPath);
@@ -93,7 +96,7 @@ async function _expectRefused(
     readBuild({ scope, buildId: saved.record.buildId }),
   ).rejects.toThrow(message);
   await expect(
-    updateBuild({ scope, expected: saved, next: saved.record }),
+    updateBuild({ scope, expectedBuild: saved, nextRecord: saved.record }),
   ).rejects.toThrow(message);
 }
 
@@ -135,11 +138,11 @@ describe("saved build integrity", () => {
   it("refuses an update once the file was replaced, even by equal bytes", async () => {
     const fixture = await _createSavedBuild();
     const { scope, saved, buildId, buildPath } = fixture;
-    await _replaceBuildFile(fixture, await readFile(buildPath));
+    await _replaceBuildFile({ fixture, content: await readFile(buildPath) });
     expect(await hashFileBytes(buildPath)).toBe(saved.pin.sha256);
 
     await expect(
-      updateBuild({ scope, expected: saved, next: saved.record }),
+      updateBuild({ scope, expectedBuild: saved, nextRecord: saved.record }),
     ).rejects.toThrow(`Build ${buildId} was changed by another command`);
   });
 
@@ -149,7 +152,7 @@ describe("saved build integrity", () => {
     await writeFile(buildPath, `${JSON.stringify(edited)}\n`);
 
     await expect(
-      updateBuild({ scope, expected: saved, next: saved.record }),
+      updateBuild({ scope, expectedBuild: saved, nextRecord: saved.record }),
     ).rejects.toThrow(`Build ${buildId} was changed by another command`);
   });
 
@@ -207,14 +210,20 @@ describe("saved build integrity", () => {
     await chmod(buildPath, 0o644);
     await _expectRefused({ scope, saved, message: "must be 0600" });
 
-    await _replaceBuildFile(fixture, Buffer.alloc(MAX_BUILD_BYTES + 1, " "));
+    await _replaceBuildFile({
+      fixture,
+      content: Buffer.alloc(MAX_BUILD_BYTES + 1, " "),
+    });
     await _expectRefused({ scope, saved, message: "exceeds maximum byte cap" });
 
-    await _replaceBuildFile(fixture, '{"version":1');
+    await _replaceBuildFile({ fixture, content: '{"version":1' });
     await _expectRefused({ scope, saved, message: "malformed JSON" });
 
     const withUnknownKey = { ...saved.record, note: "added by hand" };
-    await _replaceBuildFile(fixture, JSON.stringify(withUnknownKey));
+    await _replaceBuildFile({
+      fixture,
+      content: JSON.stringify(withUnknownKey),
+    });
     await _expectRefused({
       scope,
       saved,
@@ -256,7 +265,7 @@ describe("invalid build updates", () => {
 
     const saved = await createBuild({ scope, build });
     await expect(
-      updateBuild({ scope, expected: saved, next: invalid }),
+      updateBuild({ scope, expectedBuild: saved, nextRecord: invalid }),
     ).rejects.toThrow(message);
     expect(await readBuild({ scope, buildId: build.buildId })).toStrictEqual(
       saved,
@@ -297,8 +306,8 @@ describe("invalid build updates", () => {
     await expect(
       updateBuild({
         scope,
-        expected: saved,
-        next: { ...saved.record, ...change },
+        expectedBuild: saved,
+        nextRecord: { ...saved.record, ...change },
       }),
     ).rejects.toThrow(
       `Build ${buildId} cannot change its plan, checks, creation time or first Git state.`,

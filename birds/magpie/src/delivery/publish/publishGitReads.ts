@@ -2,7 +2,7 @@ import { listGitEntries, readGitText } from "../gitState/gitCommandHelpers.ts";
 import {
   createWorkspacePathMapper,
   hashIndexEntries,
-  toWorkspacePaths,
+  repositoryPathsToWorkspacePaths,
 } from "../gitState/gitStateHelpers.ts";
 import { listEditedFiles } from "../gitState/hiddenChangeHelpers.ts";
 import { readCommittedFiles } from "../handoff/readCommittedFiles.ts";
@@ -147,17 +147,21 @@ export async function compareCommit(
       "--",
     ],
   });
-  const paths = await toWorkspacePaths({ scope, topLevel, repositoryPaths });
-  const committed = new Set(paths);
+  const paths = await repositoryPathsToWorkspacePaths({
+    scope,
+    topLevel,
+    repositoryPaths,
+  });
+  const committedPathSet = new Set(paths);
   const confirmedPaths = listConfirmedPaths(context);
-  const confirmed = new Set(confirmedPaths);
+  const confirmedPathSet = new Set(confirmedPaths);
   return {
     hasRightParent: parents === `${sha} ${handoff.head}`,
     extra: paths.filter((path) => {
-      return !confirmed.has(path);
+      return !confirmedPathSet.has(path);
     }),
     missing: confirmedPaths.filter((path) => {
-      return !committed.has(path);
+      return !committedPathSet.has(path);
     }),
   };
 }
@@ -176,7 +180,7 @@ export async function listAnnouncedPaths(
     gitArguments: ["diff-files", "--name-only", "--diff-filter=A", "-z"],
   });
   const announcedPaths = new Set(
-    await toWorkspacePaths({ scope, topLevel, repositoryPaths }),
+    await repositoryPathsToWorkspacePaths({ scope, topLevel, repositoryPaths }),
   );
   return listConfirmedPaths(context).filter((path) => {
     return announcedPaths.has(path);

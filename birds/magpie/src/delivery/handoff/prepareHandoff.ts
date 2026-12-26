@@ -95,7 +95,7 @@ function _hashTree(files: Readonly<TreeState>): string {
 }
 
 /** Builds the title and description from the records alone. */
-function _buildText(
+function _createText(
   options: Readonly<
     PrepareHandoffOptions & {
       handoffFiles: HandoffFiles;
@@ -154,7 +154,7 @@ function _createHandoff(
   return {
     version: 1,
     buildId: build.buildId,
-    ..._buildText(options),
+    ..._createText(options),
     isDraft: draftReasons.length > 0,
     draftReasons,
     remote,

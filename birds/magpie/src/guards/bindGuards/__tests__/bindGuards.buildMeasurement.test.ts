@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
+import { createBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
 import { SEEN_PATHS_FILE_NAME } from "../../../delivery/evidence/seenPathsHelpers.ts";
 import { MAGPIE_BUILD_MEASURE_COMMAND } from "../../../delivery/buildChild/buildStatusHelpers.ts";
 import { createDeferred } from "../../../runtime/bindSession/__tests__/bindSessionHarnessHelpers.ts";
@@ -33,20 +33,20 @@ const _TYPES = { id: "types", command: "pnpm type-check" };
 const _HEX_ID = expect.stringMatching(/^[0-9a-f]{32}$/);
 
 /** Builds a step that only runs checks. */
-function _makeMeasurementStep(
-  overrides: Parameters<typeof makeBuildStep>[0] = {},
-): ReturnType<typeof makeBuildStep> {
-  return makeBuildStep({ kind: "measurement", ...overrides });
+function _createMeasurementStep(
+  overrides: Parameters<typeof createBuildStep>[0] = {},
+): ReturnType<typeof createBuildStep> {
+  return createBuildStep({ kind: "measurement", ...overrides });
 }
 
 describe("bindGuards build measurement", () => {
   it("records every check once and settles as measured", async () => {
     const { harness, openLedgerFn, runChecksFn } = await createBuildHarness({
-      steps: [_makeMeasurementStep({ checks: [_DATES, _TYPES] })],
+      steps: [_createMeasurementStep({ checks: [_DATES, _TYPES] })],
       exits: { baseline: [1, 0] },
     });
 
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
     expect(runChecksFn).toHaveBeenCalledTimes(1);
     const ledger = await openLedgerFn.mock.results[0]?.value;
@@ -77,11 +77,11 @@ describe("bindGuards build measurement", () => {
 
   it("saves the paths that its scans saw", async () => {
     const { harness, openLedgerFn } = await createBuildHarness({
-      steps: [_makeMeasurementStep({ checks: [_DATES] })],
+      steps: [_createMeasurementStep({ checks: [_DATES] })],
       exits: { baseline: [1] },
     });
 
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
     const ledger = await openLedgerFn.mock.results[0]?.value;
     const listPath = join(
@@ -96,10 +96,10 @@ describe("bindGuards build measurement", () => {
 
   it("only takes a snapshot when the step has no checks", async () => {
     const { harness, openLedgerFn, runChecksFn } = await createBuildHarness({
-      steps: [_makeMeasurementStep()],
+      steps: [_createMeasurementStep()],
     });
 
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
     expect(openLedgerFn).not.toHaveBeenCalled();
     expect(runChecksFn).not.toHaveBeenCalled();
@@ -112,7 +112,7 @@ describe("bindGuards build measurement", () => {
 
   it("reports a snapshot that could not be taken as stopped", async () => {
     const { harness } = await createBuildHarness({
-      steps: [_makeMeasurementStep()],
+      steps: [_createMeasurementStep()],
       bindOverrides: {
         captureFn: async () => {
           throw new Error("over 100 MiB");
@@ -120,7 +120,7 @@ describe("bindGuards build measurement", () => {
       },
     });
 
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "stopped",
@@ -135,7 +135,7 @@ describe("bindGuards build measurement", () => {
     });
     const { harness } = await createBuildHarness({
       steps: [
-        _makeMeasurementStep({
+        _createMeasurementStep({
           checks: [{ id: "push", command: "git push" }, _DATES],
         }),
       ],
@@ -147,7 +147,7 @@ describe("bindGuards build measurement", () => {
       },
     });
 
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
     expect(executeBash).not.toHaveBeenCalled();
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
@@ -159,16 +159,16 @@ describe("bindGuards build measurement", () => {
   it("takes turns with model steps in one child", async () => {
     const { harness } = await createBuildHarness({
       steps: [
-        _makeMeasurementStep({ stepNumber: 1, checks: [_DATES] }),
-        makeBuildStep({ stepNumber: 2, checks: [_TYPES] }),
-        _makeMeasurementStep({ stepNumber: 3, checks: [_DATES] }),
+        _createMeasurementStep({ stepNumber: 1, checks: [_DATES] }),
+        createBuildStep({ stepNumber: 2, checks: [_TYPES] }),
+        _createMeasurementStep({ stepNumber: 3, checks: [_DATES] }),
       ],
       exits: { baseline: [1], completion: [0] },
     });
 
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
     const { modelRequests } = await runBuildPrompt({ harness });
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
     expect(modelRequests).toBe(1);
     expect(getBuildStatuses(harness).slice(1)).toMatchObject([
@@ -193,15 +193,15 @@ describe("bindGuards build measurement", () => {
 describe("bindGuards build measurement refusals", () => {
   it("refuses arguments without using up the step", async () => {
     const { harness, readStep } = await createBuildHarness({
-      steps: [_makeMeasurementStep()],
+      steps: [_createMeasurementStep()],
     });
 
-    await expect(runMeasurement(harness, "dates")).rejects.toThrow(
-      /no arguments/,
-    );
+    await expect(
+      runMeasurement({ harness, commandArgs: "dates" }),
+    ).rejects.toThrow(/no arguments/);
 
     expect(readStep).not.toHaveBeenCalled();
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "measured",
     });
@@ -209,18 +209,18 @@ describe("bindGuards build measurement refusals", () => {
 
   it("refuses a child that is not ready", async () => {
     const { harness, readStep } = await createBuildHarness({
-      steps: [_makeMeasurementStep()],
+      steps: [_createMeasurementStep()],
       emitSessionStart: false,
     });
 
-    await expect(runMeasurement(harness)).rejects.toThrow(/not ready/);
+    await expect(runMeasurement({ harness })).rejects.toThrow(/not ready/);
 
     expect(readStep).not.toHaveBeenCalled();
   });
 
   it("refuses a child whose session failed", async () => {
     const { harness, readStep } = await createBuildHarness({
-      steps: [_makeMeasurementStep()],
+      steps: [_createMeasurementStep()],
     });
     harness.session.fail({
       available: false,
@@ -229,25 +229,25 @@ describe("bindGuards build measurement refusals", () => {
       fix: "Relaunch.",
     });
 
-    await expect(runMeasurement(harness)).rejects.toThrow(/not ready/);
+    await expect(runMeasurement({ harness })).rejects.toThrow(/not ready/);
 
     expect(readStep).not.toHaveBeenCalled();
   });
 
   it("refuses to start while pi or another step is busy", async () => {
     const { harness, readStep } = await createBuildHarness({
-      steps: [makeBuildStep(), _makeMeasurementStep({ stepNumber: 2 })],
+      steps: [createBuildStep(), _createMeasurementStep({ stepNumber: 2 })],
     });
     harness.ctxHandle.setIdle(false);
-    await expect(runMeasurement(harness)).rejects.toThrow(/busy/);
+    await expect(runMeasurement({ harness })).rejects.toThrow(/busy/);
     harness.ctxHandle.setIdle(true);
     await emitRunStart(harness);
 
-    await expect(runMeasurement(harness)).rejects.toThrow(/busy/);
+    await expect(runMeasurement({ harness })).rejects.toThrow(/busy/);
 
     expect(readStep).toHaveBeenCalledTimes(1);
-    await emitSettled(harness, true);
-    await runMeasurement(harness);
+    await emitSettled({ harness, aborted: true });
+    await runMeasurement({ harness });
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       stepNumber: 2,
       outcome: "measured",
@@ -256,10 +256,10 @@ describe("bindGuards build measurement refusals", () => {
 
   it("refuses to measure a model step", async () => {
     const { harness, runChecksFn, openLedgerFn } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
     });
 
-    await expect(runMeasurement(harness)).rejects.toThrow(
+    await expect(runMeasurement({ harness })).rejects.toThrow(
       /model step.*measurement/,
     );
 
@@ -270,7 +270,7 @@ describe("bindGuards build measurement refusals", () => {
 
   it("refuses a model prompt for a measurement step", async () => {
     const { harness, runChecksFn } = await createBuildHarness({
-      steps: [_makeMeasurementStep({ checks: [_DATES] })],
+      steps: [_createMeasurementStep({ checks: [_DATES] })],
     });
 
     const { modelRequests } = await runBuildPrompt({ harness });
@@ -288,13 +288,15 @@ describe("bindGuards build measurement refusals", () => {
   it("refuses a stale step", async () => {
     const { harness, runChecksFn } = await createBuildHarness({
       steps: [
-        _makeMeasurementStep({ stepNumber: 4 }),
-        _makeMeasurementStep({ stepNumber: 4, checks: [_DATES] }),
+        _createMeasurementStep({ stepNumber: 4 }),
+        _createMeasurementStep({ stepNumber: 4, checks: [_DATES] }),
       ],
     });
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
-    await expect(runMeasurement(harness)).rejects.toThrow(/expected step 5/);
+    await expect(runMeasurement({ harness })).rejects.toThrow(
+      /expected step 5/,
+    );
 
     expect(runChecksFn).not.toHaveBeenCalled();
     expect(getBuildStatuses(harness)).toHaveLength(2);
@@ -304,7 +306,7 @@ describe("bindGuards build measurement refusals", () => {
 describe("bindGuards build measurement interruptions", () => {
   it("reports an abort as stopped", async () => {
     const { harness } = await createBuildHarness({
-      steps: [_makeMeasurementStep({ checks: [_DATES] })],
+      steps: [_createMeasurementStep({ checks: [_DATES] })],
       bindOverrides: {
         runChecksFn: runChecks,
         createBashToolFn: () => {
@@ -320,7 +322,7 @@ describe("bindGuards build measurement interruptions", () => {
       },
     });
 
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "stopped",
@@ -332,7 +334,7 @@ describe("bindGuards build measurement interruptions", () => {
     const deadlines: Array<() => void> = [];
     let elapsedMs = 0;
     const { harness } = await createBuildHarness({
-      steps: [_makeMeasurementStep({ checks: [_DATES] })],
+      steps: [_createMeasurementStep({ checks: [_DATES] })],
       bindOverrides: {
         now: () => {
           return elapsedMs;
@@ -359,7 +361,7 @@ describe("bindGuards build measurement interruptions", () => {
       },
     });
 
-    await runMeasurement(harness);
+    await runMeasurement({ harness });
 
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "stopped",
@@ -371,7 +373,7 @@ describe("bindGuards build measurement interruptions", () => {
     const passStarted = createDeferred<void>();
     const passHeld = createDeferred<void>();
     const { harness, readStep } = await createBuildHarness({
-      steps: [_makeMeasurementStep({ checks: [_DATES] })],
+      steps: [_createMeasurementStep({ checks: [_DATES] })],
       bindOverrides: {
         runChecksFn: async (passOptions) => {
           passStarted.resolve();
@@ -380,7 +382,7 @@ describe("bindGuards build measurement interruptions", () => {
         },
       },
     });
-    const measurement = runMeasurement(harness);
+    const measurement = runMeasurement({ harness });
     await passStarted.promise;
 
     const promptStart = emitRunStart(harness);

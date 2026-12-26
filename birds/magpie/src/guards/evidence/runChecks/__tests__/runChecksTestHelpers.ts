@@ -96,7 +96,7 @@ export async function readLedgerResults(
   ledgerPath: string,
 ): Promise<ResultRecord[]> {
   const rawBytes = await readFile(ledgerPath);
-  const records = decodeLedgerLines(rawBytes);
+  const records = decodeLedgerLines({ rawBytes });
   return records.filter((record): record is ResultRecord => {
     return record.type === "result";
   });

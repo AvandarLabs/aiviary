@@ -23,19 +23,19 @@ const _MAX_STARTUP_REMEDY_CHARS = 512;
 /** Creates initial bounded pre-readiness stderr capture state. */
 export function createInitialStartupStderrState(): StartupStderrState {
   return {
-    active: true,
+    isActive: true,
     chunks: [],
     capturedBytes: 0,
-    truncated: false,
+    isTruncated: false,
   };
 }
 
 /** Releases any retained pre-readiness stderr buffer bytes immediately. */
 export function clearStartupStderr(state: RpcChildState): void {
-  state.startupStderr.active = false;
+  state.startupStderr.isActive = false;
   state.startupStderr.chunks = [];
   state.startupStderr.capturedBytes = 0;
-  state.startupStderr.truncated = false;
+  state.startupStderr.isTruncated = false;
 }
 
 /** Buffers child stderr before readiness up to `MAX_STARTUP_STDERR_BYTES`. */
@@ -43,19 +43,19 @@ export function recordStartupStderrChunk(
   options: Readonly<{ state: RpcChildState; chunk: Buffer }>,
 ): void {
   const { state, chunk } = options;
-  if (!state.startupStderr.active || chunk.byteLength === 0) {
+  if (!state.startupStderr.isActive || chunk.byteLength === 0) {
     return;
   }
   const remaining =
     MAX_STARTUP_STDERR_BYTES - state.startupStderr.capturedBytes;
   if (remaining <= 0) {
-    state.startupStderr.truncated = true;
+    state.startupStderr.isTruncated = true;
     return;
   }
   const slice =
     chunk.byteLength <= remaining ? chunk : chunk.subarray(0, remaining);
   if (chunk.byteLength > remaining) {
-    state.startupStderr.truncated = true;
+    state.startupStderr.isTruncated = true;
   }
   state.startupStderr.chunks.push(slice);
   state.startupStderr.capturedBytes += slice.byteLength;

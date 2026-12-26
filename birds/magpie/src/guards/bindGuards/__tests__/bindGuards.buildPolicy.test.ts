@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
+import { createBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
 import { makeBashToolResult } from "../../evidence/runChecks/__tests__/runChecksTestHelpers.ts";
 import { runChecks } from "../../evidence/runChecks/runChecks.ts";
 import { makeBashEventFromCommand } from "../../safety/__tests__/safetyTestHelpers.ts";
@@ -17,7 +17,9 @@ const _GIT_WRITES = ["git commit --allow-empty -m done", "git push"];
 
 describe("bindGuards build command policy", () => {
   it.each(_GIT_WRITES)("refuses %s from the model", async (command) => {
-    const { harness } = await createBuildHarness({ steps: [makeBuildStep()] });
+    const { harness } = await createBuildHarness({
+      steps: [createBuildStep()],
+    });
 
     const { toolOutcomes } = await runBuildPrompt({
       harness,
@@ -43,7 +45,7 @@ describe("bindGuards build command policy", () => {
     });
     const { harness, openLedgerFn } = await createBuildHarness({
       steps: [
-        makeBuildStep({
+        createBuildStep({
           checks: [
             { id: "clean", command: "git status" },
             { id: "write", command },

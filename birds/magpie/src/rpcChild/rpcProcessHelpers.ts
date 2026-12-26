@@ -28,9 +28,9 @@ export function defaultKillProcessGroup(
 
 /** Sends `signal` to the owned POSIX process group or falls back to `kill`. */
 function _signalOwnedChild(
-  state: Readonly<RpcChildState>,
-  signal: NodeJS.Signals,
+  options: Readonly<{ state: Readonly<RpcChildState>; signal: NodeJS.Signals }>,
 ): void {
+  const { state, signal } = options;
   const pid = state.child.pid;
   if (state.isDetached && pid !== undefined && pid > 0) {
     try {
@@ -121,12 +121,12 @@ async function _awaitReapWithEscalation(
       return;
     }
     state.escalatedToSignal = true;
-    _signalOwnedChild(state, "SIGTERM");
+    _signalOwnedChild({ state, signal: "SIGTERM" });
     killTimer = setTimeout(() => {
       if (state.exitOutcome !== undefined) {
         return;
       }
-      _signalOwnedChild(state, "SIGKILL");
+      _signalOwnedChild({ state, signal: "SIGKILL" });
       state.child.stdin?.destroy();
       state.child.stdout?.destroy();
       state.child.stderr?.destroy();
@@ -153,12 +153,12 @@ async function _awaitReapWithEscalation(
  * use `failRpcChild` instead, so that the workflow can reject it.
  */
 export function teardownAndReap(
-  params: Readonly<{
+  options: Readonly<{
     state: RpcChildState;
     sendAbort: boolean;
   }>,
 ): Promise<ProcessExitOutcome> {
-  const { state, sendAbort } = params;
+  const { state, sendAbort } = options;
   state.phase = "closed";
   if (sendAbort && state.teardownPromise === undefined) {
     _sendAbortCommand(state);

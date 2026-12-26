@@ -16,7 +16,7 @@ import {
   PRIVATE_FILE_MODE,
 } from "../../privateRecords/privateRecords.constants.ts";
 import { assertRecordDirectoryChain } from "../../privateRecords/recordDirectoryHelpers.ts";
-import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
+import { createEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { readSnapshotBlob } from "../evidence/readSnapshotBlob.ts";
 import type { TreeChange } from "../records/delivery.types.ts";
 import { createBuildRef } from "../store/storeHelpers.ts";
@@ -39,7 +39,7 @@ export type ReviewDiff = {
   leftOut: Array<{ path: string; reason: string }>;
 };
 
-type BuildReviewDiffOptions = {
+type CreateReviewDiffOptions = {
   scope: WorkspaceScope;
   buildId: string;
   /** Run of the starting run, whose snapshot holds the older files. */
@@ -101,7 +101,7 @@ async function _withDiffFolder<TResult>(
 ): Promise<TResult> {
   const { recordDirectory } = await assertRecordDirectoryChain({
     ref: createBuildRef(options),
-    io: makeEffectiveRecordIo(),
+    io: createEffectiveRecordIo(),
   });
   const folder = join(recordDirectory, _FOLDER_NAME);
   // A crash can have left one behind.
@@ -279,8 +279,8 @@ async function _joinFileDiffs(
  * are in `leftOut` with a reason. A damaged snapshot or a file that is no longer
  * a plain file throws, because a review of other files would prove nothing.
  */
-export async function buildReviewDiff(
-  options: Readonly<BuildReviewDiffOptions>,
+export async function createReviewDiff(
+  options: Readonly<CreateReviewDiffOptions>,
 ): Promise<ReviewDiff> {
   const { scope, buildId, maxBytes = MAX_REVIEW_DIFF_BYTES } = options;
   const snapshot = await _openStartSnapshot(options);

@@ -100,14 +100,14 @@ export function createTextRedactor(
     }),
   ];
   return (text) => {
-    return replacements.reduce((current, replacement) => {
-      return current.replaceAll(replacement.pattern, replacement.text);
+    return replacements.reduce((redactedText, replacement) => {
+      return redactedText.replaceAll(replacement.pattern, replacement.text);
     }, text);
   };
 }
 
 /** Puts a text on one line and spells out its invisible characters. */
-export function toVisibleLine(text: string): string {
+export function textToVisibleLine(text: string): string {
   return text
     .replaceAll(/\r\n?|[\n\t]/g, " ")
     .replaceAll(_INVISIBLE_CHARACTERS, (character) => {
@@ -125,7 +125,7 @@ export function toVisibleLine(text: string): string {
 export function quoteAsCode(
   options: Readonly<{ text: string; isInTable?: boolean }>,
 ): string {
-  const line = toVisibleLine(options.text);
+  const line = textToVisibleLine(options.text);
   if (line.trim() === "") {
     return "(blank)";
   }

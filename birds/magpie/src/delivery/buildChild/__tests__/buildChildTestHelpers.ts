@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { makeDeclarationDigestFromChecks } from "../../../guards/evidence/declarations/declarationsHelpers.ts";
 import type { WorkspaceScope } from "../../../guards/safety/safety.types.ts";
 import { createRecordDirectory } from "../../../privateRecords/recordDirectoryHelpers.ts";
-import { makeEffectiveRecordIo } from "../../../privateRecords/recordPrimitivesHelpers.ts";
+import { createEffectiveRecordIo } from "../../../privateRecords/recordPrimitivesHelpers.ts";
 import { createBuildRef } from "../../store/storeHelpers.ts";
 import type { BuildStep } from "../buildChild.types.ts";
 import { STEP_FILE_NAME } from "../stepFileHelpers.ts";
@@ -15,7 +15,7 @@ export const BUILD_TEST_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 export const BUILD_TEST_NONCE = "fedcba9876543210fedcba9876543210";
 
 /** Builds a valid step, with a digest that matches its checks. */
-export function makeBuildStep(
+export function createBuildStep(
   overrides: Readonly<Partial<BuildStep>> = {},
 ): BuildStep {
   const checks = overrides.checks ?? [];
@@ -32,7 +32,7 @@ export function makeBuildStep(
 }
 
 /** Builds `count` distinct checks. */
-export function makeNumberedChecks(count: number): BuildStep["checks"] {
+export function createNumberedChecks(count: number): BuildStep["checks"] {
   return Array.from({ length: count }, (_unused, index) => {
     return { id: `check-${index + 1}`, command: `pnpm test part-${index + 1}` };
   });
@@ -42,7 +42,7 @@ export function makeNumberedChecks(count: number): BuildStep["checks"] {
 export async function seedBuildFolder(scope: WorkspaceScope): Promise<string> {
   const directories = await createRecordDirectory({
     ref: createBuildRef({ scope, buildId: BUILD_TEST_ID }),
-    io: makeEffectiveRecordIo(),
+    io: createEffectiveRecordIo(),
   });
   return directories.recordDirectory;
 }

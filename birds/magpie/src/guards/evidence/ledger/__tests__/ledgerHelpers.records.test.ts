@@ -304,12 +304,12 @@ describe("evidence ledger record validation", () => {
 
     // Invalid UTF-8 and oversized line rejected by decodeLedgerLines.
     expect(() => {
-      decodeLedgerLines(Buffer.from([0xff, 0xfe, 0x0a]));
+      decodeLedgerLines({ rawBytes: Buffer.from([0xff, 0xfe, 0x0a]) });
     }).toThrow();
     expect(() => {
-      decodeLedgerLines(
-        Buffer.from(`${"a".repeat(MAX_LEDGER_LINE_BYTES)}\n`, "utf8"),
-      );
+      decodeLedgerLines({
+        rawBytes: Buffer.from(`${"a".repeat(MAX_LEDGER_LINE_BYTES)}\n`, "utf8"),
+      });
     }).toThrow();
     expect(() => {
       encodeLedgerRecordLine({

@@ -4,7 +4,7 @@ import { decodeStrictJsonObject } from "../../planning/sharedHelpers/jsonObjectH
 import { withRecordLock } from "../../privateRecords/recordLockHelpers.ts";
 import {
   buildRecordFilePath,
-  makeEffectiveRecordIo,
+  createEffectiveRecordIo,
 } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { replaceRecordFile } from "../../privateRecords/recordPublishHelpers.ts";
 import { readRecordFile } from "../../privateRecords/recordReadHelpers.ts";
@@ -30,7 +30,7 @@ async function _replaceFile(
 ): Promise<string> {
   const { fileName, payload } = options;
   const ref = createBuildRef(options);
-  const io = makeEffectiveRecordIo();
+  const io = createEffectiveRecordIo();
   return withRecordLock({
     ref,
     io,
@@ -56,7 +56,7 @@ export async function readPublication(
       ref: createBuildRef(options),
       fileName: _PUBLICATION_FILE_NAME,
       maxBytes: _MAX_PUBLICATION_BYTES,
-      io: makeEffectiveRecordIo(),
+      io: createEffectiveRecordIo(),
     }));
   } catch (error: unknown) {
     if (getErrnoCodeFromError(error) === "ENOENT") {

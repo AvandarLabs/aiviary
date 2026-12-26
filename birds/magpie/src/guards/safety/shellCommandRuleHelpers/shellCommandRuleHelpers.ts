@@ -16,7 +16,7 @@ import {
   commandNameInContext,
   isDynamicWord,
   isWrapperCommandName,
-  makeBuildRefusalFromLabel,
+  createBuildRefusalFromLabel,
   makeUnresolvedActionFromReason,
   unresolvedActionsToBuildRefusals,
   type CommandContext,
@@ -162,7 +162,7 @@ function _unwrapCommand(
     return {
       ...unwrapped,
       words: [],
-      extra: [...extra, makeBuildRefusalFromLabel({ label })],
+      extra: [...extra, createBuildRefusalFromLabel({ label })],
     };
   }
   return { ...unwrapped, extra };
@@ -210,7 +210,7 @@ function _extractStartedActions(
     }
     if (checkedHeads.size >= MAX_STARTED_COMMANDS) {
       const label = `a command that starts more than ${MAX_STARTED_COMMANDS} other commands`;
-      return [...actions, makeBuildRefusalFromLabel({ label })];
+      return [...actions, createBuildRefusalFromLabel({ label })];
     }
     checkedHeads.add(head);
     const started = _PINNED_PACKAGE_PATTERN.test(head.value)

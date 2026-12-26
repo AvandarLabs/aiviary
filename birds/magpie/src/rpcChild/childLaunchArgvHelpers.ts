@@ -174,10 +174,13 @@ function _consumeConditionalPiFlag(
 
 /** Parses one flag option at `index` using pi 1.8.0's option-value grammar. */
 function _consumePiFlag(
-  argv: readonly string[],
-  index: number,
-  flagArgument: string,
+  options: Readonly<{
+    argv: readonly string[];
+    index: number;
+    flagArgument: string;
+  }>,
 ): { token: ScannedArgvToken; consumed: number } {
+  const { argv, index, flagArgument } = options;
   const nextArgument = argv[index + 1];
   const equalsIndex = flagArgument.startsWith("--")
     ? flagArgument.indexOf("=")
@@ -226,7 +229,11 @@ function _scanArgvBeforeDelimiter(argv: readonly string[]): ArgvScanSummary {
       return;
     }
     if (argument.startsWith("-") && argument !== "-") {
-      const { token, consumed } = _consumePiFlag(argv, index, argument);
+      const { token, consumed } = _consumePiFlag({
+        argv,
+        index,
+        flagArgument: argument,
+      });
       tokens.push(token);
       skipUntil = index + consumed;
       return;

@@ -28,9 +28,9 @@ afterEach(cleanupCheckpointTestFixtures);
 
 /** Finds the stored file of a path in the snapshot. */
 async function _findStoredFile(
-  fix: RejectedFix,
-  path: string,
+  options: Readonly<{ fix: RejectedFix; path: string }>,
 ): Promise<string> {
+  const { fix, path } = options;
   const manifest = JSON.parse(
     await readFile(join(fix.snapshotDirectory, "manifest.json"), "utf8"),
   ) as { entries: Array<{ path: string; id: string }> };
@@ -42,9 +42,9 @@ async function _findStoredFile(
 
 /** Changes the text of the snapshot's manifest. */
 async function _editManifest(
-  fix: RejectedFix,
-  edit: (text: string) => string,
+  options: Readonly<{ fix: RejectedFix; edit: (text: string) => string }>,
 ): Promise<void> {
+  const { fix, edit } = options;
   const manifestPath = join(fix.snapshotDirectory, "manifest.json");
   await writeFile(manifestPath, edit(await readFile(manifestPath, "utf8")));
 }
@@ -131,26 +131,29 @@ describe("undoFix refuses before it changes a file", () => {
     [
       "a damaged file",
       async (fix) => {
-        await writeFile(await _findStoredFile(fix, "src/date.ts"), "RETURN\n");
+        await writeFile(
+          await _findStoredFile({ fix, path: "src/date.ts" }),
+          "RETURN\n",
+        );
       },
     ],
     [
       "a changed file of the same size",
       async (fix) => {
-        const storedPath = await _findStoredFile(fix, "src/date.ts");
+        const storedPath = await _findStoredFile({ fix, path: "src/date.ts" });
         await writeFile(storedPath, "return NULL\n");
       },
     ],
     [
       "a missing file",
       async (fix) => {
-        await rm(await _findStoredFile(fix, "src/date.ts"));
+        await rm(await _findStoredFile({ fix, path: "src/date.ts" }));
       },
     ],
     [
       "a link to an equal file",
       async (fix) => {
-        const storedPath = await _findStoredFile(fix, "src/date.ts");
+        const storedPath = await _findStoredFile({ fix, path: "src/date.ts" });
         await rename(storedPath, join(fix.root, "moved"));
         await symlink(join(fix.root, "moved"), storedPath);
       },
@@ -158,47 +161,62 @@ describe("undoFix refuses before it changes a file", () => {
     [
       "a second name for a file",
       async (fix) => {
-        const storedPath = await _findStoredFile(fix, "src/date.ts");
+        const storedPath = await _findStoredFile({ fix, path: "src/date.ts" });
         await link(storedPath, join(fix.root, "second"));
       },
     ],
     [
       "a manifest that lost an entry",
       async (fix) => {
-        await _editManifest(fix, (text) => {
-          return text.replace('"src/date.ts"', '"src/other.ts"');
+        await _editManifest({
+          fix,
+          edit: (text) => {
+            return text.replace('"src/date.ts"', '"src/other.ts"');
+          },
         });
       },
     ],
     [
       "a manifest with another mode",
       async (fix) => {
-        await _editManifest(fix, (text) => {
-          return text.replaceAll('"0644"', '"0755"');
+        await _editManifest({
+          fix,
+          edit: (text) => {
+            return text.replaceAll('"0644"', '"0755"');
+          },
         });
       },
     ],
     [
       "a manifest that knows an added file",
       async (fix) => {
-        await _editManifest(fix, (text) => {
-          return text.replace('"src/keep.ts"', '"src/new.ts"');
+        await _editManifest({
+          fix,
+          edit: (text) => {
+            return text.replace('"src/keep.ts"', '"src/new.ts"');
+          },
         });
       },
     ],
     [
       "a manifest of another folder",
       async (fix) => {
-        await _editManifest(fix, (text) => {
-          return text.replace(`"cwd": "${fix.cwd}"`, '"cwd": "/elsewhere"');
+        await _editManifest({
+          fix,
+          edit: (text) => {
+            return text.replace(`"cwd": "${fix.cwd}"`, '"cwd": "/elsewhere"');
+          },
         });
       },
     ],
     [
       "a manifest that is no JSON",
       async (fix) => {
-        await _editManifest(fix, () => {
-          return "{";
+        await _editManifest({
+          fix,
+          edit: () => {
+            return "{";
+          },
         });
       },
     ],
@@ -214,7 +232,7 @@ describe("undoFix refuses before it changes a file", () => {
 
   it("does not offer a damaged file for the manual restore", async () => {
     const fix = await createRejectedFix();
-    const storedPath = await _findStoredFile(fix, "src/date.ts");
+    const storedPath = await _findStoredFile({ fix, path: "src/date.ts" });
     await writeFile(storedPath, "damaged\n");
     const { steps } = await _expectUntouched(fix);
 
@@ -224,8 +242,11 @@ describe("undoFix refuses before it changes a file", () => {
 
   it("checks the stored files even if an edit already stopped it", async () => {
     const fix = await createRejectedFix();
-    await writeFile(await _findStoredFile(fix, "src/keep.ts"), "damaged\n");
-    await writeFiles(fix.cwd, { "src/keep.ts": "by hand\n" });
+    await writeFile(
+      await _findStoredFile({ fix, path: "src/keep.ts" }),
+      "damaged\n",
+    );
+    await writeFiles({ cwd: fix.cwd, files: { "src/keep.ts": "by hand\n" } });
     const { reason, steps } = await _expectUntouched(fix);
 
     expect(reason).toMatch(/changed after the fix ended.*src\/keep\.ts/);
@@ -238,10 +259,10 @@ describe("undoFix refuses before it changes a file", () => {
       git: true,
       files: { ".gitignore": "*.log\n", "run.log": "mine\n" },
       applyFix: (cwd) => {
-        return writeFiles(cwd, { ".gitignore": "\n" });
+        return writeFiles({ cwd, files: { ".gitignore": "\n" } });
       },
     });
-    await writeFiles(fix.cwd, { "src/date.ts": "by hand\n" });
+    await writeFiles({ cwd: fix.cwd, files: { "src/date.ts": "by hand\n" } });
     const { steps } = await _expectUntouched(fix);
 
     expect(steps).toMatch(/Move run\.log .* if the fix added it\./);
@@ -250,11 +271,17 @@ describe("undoFix refuses before it changes a file", () => {
 
   it("goes on once a person has put the files back", async () => {
     const fix = await createRejectedFix();
-    await writeFile(await _findStoredFile(fix, "src/date.ts"), "damaged\n");
+    await writeFile(
+      await _findStoredFile({ fix, path: "src/date.ts" }),
+      "damaged\n",
+    );
     await _expectUntouched(fix);
-    await writeFiles(fix.cwd, {
-      "src/date.ts": "return null\n",
-      "src/old.ts": "old\n",
+    await writeFiles({
+      cwd: fix.cwd,
+      files: {
+        "src/date.ts": "return null\n",
+        "src/old.ts": "old\n",
+      },
     });
     await chmod(join(fix.cwd, "src/run.sh"), 0o644);
     await rm(join(fix.cwd, "src/new.ts"));
@@ -295,7 +322,10 @@ describe("undoFix and files that snapshots leave out", () => {
   /** Turns a link into a file with the same content, as `cp` does. */
   const _replaceLink = async (cwd: string): Promise<void> => {
     await rm(join(cwd, "AGENTS.md"));
-    await writeFiles(cwd, { "AGENTS.md": "rules\n", "src/new.ts": "new\n" });
+    await writeFiles({
+      cwd,
+      files: { "AGENTS.md": "rules\n", "src/new.ts": "new\n" },
+    });
   };
 
   /** Creates a project with a link that the fix turns into a file. */
@@ -323,7 +353,7 @@ describe("undoFix and files that snapshots leave out", () => {
     // The person follows the steps, and the same undo then succeeds.
     await rm(join(fix.cwd, "AGENTS.md"));
     await symlink("CLAUDE.md", join(fix.cwd, "AGENTS.md"));
-    await expectUndone(fix, await fix.undo());
+    await expectUndone({ fix, result: await fix.undo() });
     expect(await readlink(join(fix.cwd, "AGENTS.md"))).toBe("CLAUDE.md");
   });
 
@@ -334,7 +364,7 @@ describe("undoFix and files that snapshots leave out", () => {
         return link(join(cwd, "a.txt"), join(cwd, "b.txt"));
       },
       applyFix: async (cwd) => {
-        await writeFiles(cwd, { "a.tmp": "rewritten\n" });
+        await writeFiles({ cwd, files: { "a.tmp": "rewritten\n" } });
         await rename(join(cwd, "a.tmp"), join(cwd, "a.txt"));
       },
     });
@@ -404,7 +434,7 @@ describe("undoFix stops for a change between two files", () => {
     });
 
     expect(await readFile(editedPath, "utf8")).toBe("by hand\n");
-    const { reason, steps } = await expectStopped(fix, result);
+    const { reason, steps } = await expectStopped({ fix, result });
     expect(reason).toContain(path);
     expect(steps).toContain(`Put back ${path}`);
     expect(steps).not.toContain("Put back src/date.ts");
@@ -434,7 +464,7 @@ describe("undoFix stops for a change between two files", () => {
     const fix = await createRejectedFix();
     const outside = join(fix.root, "outside");
     await mkdir(outside);
-    await writeFiles(outside, { "date.ts": "outside\n" });
+    await writeFiles({ cwd: outside, files: { "date.ts": "outside\n" } });
     const result = await _undoWithChange({
       fix,
       isMoment: ({ kind, path }) => {
@@ -479,7 +509,7 @@ describe("undoFix stops for a change between two files", () => {
   it("does not delete through a folder that a link replaced", async () => {
     const fix = await createRejectedFix();
     const outside = join(fix.root, "outside");
-    await writeFiles(outside, { "deep/added.ts": "outside\n" });
+    await writeFiles({ cwd: outside, files: { "deep/added.ts": "outside\n" } });
     const result = await _undoWithChange({
       fix,
       isMoment: ({ kind, path }) => {
@@ -503,21 +533,24 @@ describe("undoFix stops for a change between two files", () => {
         return kind === "rename" && path === join(fix.cwd, "src/date.ts");
       },
       change: () => {
-        return writeFiles(fix.cwd, {
-          "src/keep.ts": "by hand\n",
-          "mine.ts": "by hand\n",
+        return writeFiles({
+          cwd: fix.cwd,
+          files: {
+            "src/keep.ts": "by hand\n",
+            "mine.ts": "by hand\n",
+          },
         });
       },
     });
 
-    const { reason, steps } = await expectStopped(fix, result);
+    const { reason, steps } = await expectStopped({ fix, result });
     expect(reason).toMatch(/mine\.ts, src\/keep\.ts/);
     expect(steps).toContain("Move mine.ts out of the project");
     expect(steps).toContain("Put back src/keep.ts");
     // Both edits were left alone, and nothing else is left to do.
     expect((await readFolder(fix.cwd))["src/keep.ts"]).toBe("by hand\n");
     await rm(join(fix.cwd, "mine.ts"));
-    await writeFiles(fix.cwd, { "src/keep.ts": "keep\n" });
-    await expectUndone(fix, await fix.undo());
+    await writeFiles({ cwd: fix.cwd, files: { "src/keep.ts": "keep\n" } });
+    await expectUndone({ fix, result: await fix.undo() });
   });
 });

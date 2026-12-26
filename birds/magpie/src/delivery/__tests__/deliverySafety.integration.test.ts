@@ -211,8 +211,8 @@ describe("files that a build must not touch", () => {
         createToolBatchStep(writes),
         ...BUILD_TURNS,
         ...createReviewTurns([
-          createBugFinding("bug one"),
-          createBugFinding("bug two"),
+          createBugFinding({ bug: "bug one" }),
+          createBugFinding({ bug: "bug two" }),
         ]),
         ...createSourceTurns("fixed\nbug two\n"),
         ...createSourceTurns("broken\n"),

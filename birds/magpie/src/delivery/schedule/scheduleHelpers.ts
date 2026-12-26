@@ -60,9 +60,12 @@ export function planChecksForTask(
 }
 
 /** Appends `-x` to an ID until no declared check has it. */
-function _buildFreeCheckId(id: string, declaredIds: readonly string[]): string {
+function _buildFreeCheckId(
+  options: Readonly<{ id: string; declaredIds: readonly string[] }>,
+): string {
+  const { id, declaredIds } = options;
   return declaredIds.includes(id)
-    ? _buildFreeCheckId(`${id}-x`, declaredIds)
+    ? _buildFreeCheckId({ id: `${id}-x`, declaredIds })
     : id;
 }
 
@@ -87,7 +90,7 @@ export function createCheckFromFinding(
   });
   return (
     declaredCheck ?? {
-      id: _buildFreeCheckId(`fix-${finding.id}`, declaredIds),
+      id: _buildFreeCheckId({ id: `fix-${finding.id}`, declaredIds }),
       command: finding.command,
     }
   );

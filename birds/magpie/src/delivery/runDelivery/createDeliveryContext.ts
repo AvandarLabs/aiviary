@@ -41,8 +41,11 @@ export function createDeliveryContext(
     save: async (update) => {
       build = await updateBuild({
         scope,
-        expected: build,
-        next: { ...update(build.record), updatedAt: new Date().toISOString() },
+        expectedBuild: build,
+        nextRecord: {
+          ...update(build.record),
+          updatedAt: new Date().toISOString(),
+        },
       });
     },
     askConsent: createAskConsent({ isInteractive }),

@@ -18,7 +18,7 @@ describe("undoFix", () => {
     ["a Git repository", true],
   ])("puts every kind of change back in %s", async (_name, git) => {
     const fix = await createRejectedFix({ git });
-    await expectUndone(fix, await fix.undo());
+    await expectUndone({ fix, result: await fix.undo() });
 
     // The fix created this folder, so nothing of it stays.
     await expect(lstat(join(fix.cwd, "lib"))).rejects.toThrow("ENOENT");
@@ -46,7 +46,7 @@ describe("undoFix", () => {
   it("can be repeated", async () => {
     const fix = await createRejectedFix();
     await fix.undo();
-    await expectUndone(fix, await fix.undo());
+    await expectUndone({ fix, result: await fix.undo() });
   });
 
   it("puts back a folder that a file replaced", async () => {
@@ -54,11 +54,11 @@ describe("undoFix", () => {
       files: { "data/deep/a.txt": "a\n" },
       applyFix: async (cwd) => {
         await rm(join(cwd, "data"), { recursive: true });
-        await writeFiles(cwd, { data: "a file\n" });
+        await writeFiles({ cwd, files: { data: "a file\n" } });
       },
     });
-    await expectUndone(fix, await fix.undo());
-    await expectUndone(fix, await fix.undo());
+    await expectUndone({ fix, result: await fix.undo() });
+    await expectUndone({ fix, result: await fix.undo() });
   });
 
   it("puts back a file whose name changed only in case", async () => {
@@ -68,8 +68,8 @@ describe("undoFix", () => {
         await rename(join(cwd, "Name.ts"), join(cwd, "name.ts"));
       },
     });
-    await expectUndone(fix, await fix.undo());
-    await expectUndone(fix, await fix.undo());
+    await expectUndone({ fix, result: await fix.undo() });
+    await expectUndone({ fix, result: await fix.undo() });
     expect(await readFolder(fix.cwd)).toHaveProperty(["Name.ts"], "one\n");
   });
 
@@ -77,11 +77,11 @@ describe("undoFix", () => {
     const fix = await createRejectedFix({
       files: { empty: "" },
       applyFix: async (cwd) => {
-        await writeFiles(cwd, { empty: "filled\n" });
+        await writeFiles({ cwd, files: { empty: "filled\n" } });
         await chmod(join(cwd, "empty"), 0o400);
       },
     });
-    await expectUndone(fix, await fix.undo());
+    await expectUndone({ fix, result: await fix.undo() });
   });
 
   it.each<[string, Record<string, string>, Record<string, string>]>([
@@ -103,7 +103,10 @@ describe("undoFix", () => {
         git: true,
         files,
         applyFix: async (cwd) => {
-          await writeFiles(cwd, { ...fixFiles, "src/new.ts": "new\n" });
+          await writeFiles({
+            cwd,
+            files: { ...fixFiles, "src/new.ts": "new\n" },
+          });
         },
       });
       const logPath = Object.keys(files).find((path) => {
@@ -112,8 +115,8 @@ describe("undoFix", () => {
       expect(JSON.stringify(fix.pending.before)).not.toContain(".log");
       expect(JSON.stringify(fix.pending.after)).toContain(logPath);
 
-      await expectUndone(fix, await fix.undo());
-      await expectUndone(fix, await fix.undo());
+      await expectUndone({ fix, result: await fix.undo() });
+      await expectUndone({ fix, result: await fix.undo() });
       expect(await readFile(join(fix.cwd, logPath ?? ""), "utf8")).toBe(
         "mine\n",
       );
@@ -126,9 +129,12 @@ describe("undoFix", () => {
       git: true,
       ignoredFiles: { "reports/junit.xml": "one\n" },
       applyFix: async (cwd) => {
-        await writeFiles(cwd, {
-          "src/date.ts": "return undefined\n",
-          "reports/junit.xml": "two\n",
+        await writeFiles({
+          cwd,
+          files: {
+            "src/date.ts": "return undefined\n",
+            "reports/junit.xml": "two\n",
+          },
         });
       },
     });
@@ -150,10 +156,10 @@ describe("undoFix", () => {
         git: true,
         ignoredFiles: { [path]: "mine\n" },
         applyFix: async (cwd) => {
-          await writeFiles(cwd, { ".gitignore": "\n" });
+          await writeFiles({ cwd, files: { ".gitignore": "\n" } });
         },
       });
-      await expectUndone(fix, await fix.undo());
+      await expectUndone({ fix, result: await fix.undo() });
       expect(await readFolder(fix.cwd)).toMatchObject({
         ".gitignore": `/${path}\n`,
         [path]: "mine\n",
@@ -170,14 +176,20 @@ describe("undoFix", () => {
       ignoreRules,
       applyFix: async (cwd) => {
         await rm(join(cwd, "reports/.gitignore"));
-        await writeFiles(cwd, { "src/date.ts": "return undefined\n" });
+        await writeFiles({
+          cwd,
+          files: { "src/date.ts": "return undefined\n" },
+        });
       },
     });
     expect(fix.pending.before.ignored).toMatchObject([
       { path: "reports/summary.txt" },
     ]);
 
-    const { reason, steps } = await expectStopped(fix, await fix.undo());
+    const { reason, steps } = await expectStopped({
+      fix,
+      result: await fix.undo(),
+    });
     expect(reason).toMatch(/not as they were.*: reports\/summary\.txt\.$/);
     expect(steps).toMatch(/Leave reports\/summary\.txt in the project/);
     expect(steps).not.toContain("Move reports/summary.txt");
@@ -187,26 +199,29 @@ describe("undoFix", () => {
     });
 
     // The person follows the step, and the same undo then succeeds.
-    await writeFiles(fix.cwd, ignoreRules);
-    await expectUndone(fix, await fix.undo());
+    await writeFiles({ cwd: fix.cwd, files: ignoreRules });
+    await expectUndone({ fix, result: await fix.undo() });
   });
 
   it("puts back a person's file that the fix changed and then ignored", async () => {
     const fix = await createRejectedFix({
       git: true,
       prepare: async (cwd) => {
-        await writeFiles(cwd, { ".gitignore": "\n" });
+        await writeFiles({ cwd, files: { ".gitignore": "\n" } });
       },
       uncommittedFiles: { "notes.txt": "mine\n" },
       applyFix: async (cwd) => {
-        await writeFiles(cwd, {
-          ".gitignore": "notes.txt\n",
-          "notes.txt": "lost\n",
+        await writeFiles({
+          cwd,
+          files: {
+            ".gitignore": "notes.txt\n",
+            "notes.txt": "lost\n",
+          },
         });
       },
     });
     expect(fix.pending.after.ignored).toMatchObject([{ path: "notes.txt" }]);
-    await expectUndone(fix, await fix.undo());
+    await expectUndone({ fix, result: await fix.undo() });
     expect(await readFolder(fix.cwd)).toMatchObject({
       ".gitignore": "\n",
       "notes.txt": "mine\n",
@@ -218,14 +233,20 @@ describe("undoFix", () => {
       git: true,
       uncommittedFiles: { "notes.txt": "mine\n" },
       applyFix: async (cwd) => {
-        await writeFiles(cwd, {
-          ".gitignore": "notes.txt\n",
-          "notes.txt": "lost\n",
+        await writeFiles({
+          cwd,
+          files: {
+            ".gitignore": "notes.txt\n",
+            "notes.txt": "lost\n",
+          },
         });
       },
     });
-    await writeFiles(fix.cwd, { "notes.txt": "edited after the fix\n" });
-    const { reason } = await expectStopped(fix, await fix.undo());
+    await writeFiles({
+      cwd: fix.cwd,
+      files: { "notes.txt": "edited after the fix\n" },
+    });
+    const { reason } = await expectStopped({ fix, result: await fix.undo() });
     expect(reason).toMatch(/Files changed after the fix ended: notes\.txt/);
     expect(await readFolder(fix.cwd)).toMatchObject({
       "notes.txt": "edited after the fix\n",
@@ -237,11 +258,14 @@ describe("undoFix", () => {
       git: true,
       files: { ".gitignore": "*.log\n" },
       applyFix: async (cwd) => {
-        await writeFiles(cwd, { "out/a.ts": "a\n", "out/run.log": "log\n" });
+        await writeFiles({
+          cwd,
+          files: { "out/a.ts": "a\n", "out/run.log": "log\n" },
+        });
         await mkdir(join(cwd, "out/empty"));
       },
     });
-    await expectUndone(fix, await fix.undo());
+    await expectUndone({ fix, result: await fix.undo() });
     expect(await readFolder(join(fix.cwd, "out"))).toEqual({
       "run.log": "log\n",
     });

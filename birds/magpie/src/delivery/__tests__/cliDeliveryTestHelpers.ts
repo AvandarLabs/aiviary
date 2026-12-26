@@ -96,9 +96,12 @@ async function _commitProject(project: string): Promise<void> {
 
 /** Writes files by their path relative to the project. */
 async function _writeProjectFiles(
-  project: string,
-  files: Readonly<Record<string, string>>,
+  options: Readonly<{
+    project: string;
+    files: Readonly<Record<string, string>>;
+  }>,
 ): Promise<void> {
+  const { project, files } = options;
   await Promise.all(
     Object.entries(files).map(async ([path, content]) => {
       const filePath = join(project, path);
@@ -122,14 +125,17 @@ export async function createDeliveryProject(
   } = options;
   const fixture = await createTrackedFixture({ tracked });
   const { project } = fixture;
-  await _writeProjectFiles(project, {
-    "src/date.ts": "return null\n",
-    ...files,
+  await _writeProjectFiles({
+    project,
+    files: {
+      "src/date.ts": "return null\n",
+      ...files,
+    },
   });
   if (isGitRepo) {
     await _commitProject(project);
   }
-  await _writeProjectFiles(project, uncommittedFiles);
+  await _writeProjectFiles({ project, files: uncommittedFiles });
   const scope = await createPlanningScope({
     cwd: project,
     home: fixture.birdHome,

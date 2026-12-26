@@ -47,10 +47,10 @@ export async function assertBranchCheckedOut(
     const { branch } = context.handoff;
     throw createPublishStop({
       problem: `The new branch ${branch} is not checked out any more.`,
-      fix: buildRetryFix(
+      fix: buildRetryFix({
         context,
-        `Go back to it with \`git switch ${branch}\`.`,
-      ),
+        advice: `Go back to it with \`git switch ${branch}\`.`,
+      }),
     });
   }
 }
@@ -105,10 +105,11 @@ async function _assertFilesConfirmed(
   throw createPublishStop({
     problem: `These files are not the confirmed ones any more. A hook or a person changed them: ${formatPaths(changedPaths)}.`,
     fix: isCommitted
-      ? buildRetryFix(
+      ? buildRetryFix({
           context,
-          "Look at them with `git diff`, and put them back, for example with `git restore -- <file>` if the new commit is right.",
-        )
+          advice:
+            "Look at them with `git diff`, and put them back, for example with `git restore -- <file>` if the new commit is right.",
+        })
       : `Do not use \`git restore\`: nothing is committed yet, so it would also remove what the build made. ${await _buildOtherFilesAdvice(context)}`,
   });
 }
@@ -123,10 +124,11 @@ async function _assertOtherEntries(
     throw createPublishStop({
       problem:
         "The staged version of a file outside of this pull request changed.",
-      fix: buildRetryFix(
+      fix: buildRetryFix({
         context,
-        "Stage exactly what was staged before. `git status` shows what is staged now.",
-      ),
+        advice:
+          "Stage exactly what was staged before. `git status` shows what is staged now.",
+      }),
     });
   }
   return index.paths;
@@ -241,7 +243,10 @@ export async function readOwnCommit(
   if (branchHead === undefined || branchHead === head) {
     throw createPublishStop({
       problem: `The branch ${branch} has no new commit.`,
-      fix: buildRetryFix(context, "See what happened with `git reflog`."),
+      fix: buildRetryFix({
+        context,
+        advice: "See what happened with `git reflog`.",
+      }),
     });
   }
   const comparison = await compareCommit({ context, sha: branchHead });
@@ -256,10 +261,11 @@ export async function readOwnCommit(
   ];
   throw createPublishStop({
     problem: `The commit on ${branch} is not the confirmed one: ${details.join("; ")}.`,
-    fix: buildManualFix(
+    fix: buildManualFix({
       context,
-      "Look at it with `git show --stat`. If it is right, push it and open the pull request yourself.",
-    ),
+      advice:
+        "Look at it with `git show --stat`. If it is right, push it and open the pull request yourself.",
+    }),
   });
 }
 
@@ -272,10 +278,11 @@ async function _assertCommitConfirmed(
   if (paths.length > 0) {
     throw createPublishStop({
       problem: `The commit does not hold these files as you confirmed them, probably because of a hook: ${formatPaths(paths)}.`,
-      fix: buildManualFix(
+      fix: buildManualFix({
         context,
-        "Look at it with `git show`. If it is right, push it and open the pull request yourself.",
-      ),
+        advice:
+          "Look at it with `git show`. If it is right, push it and open the pull request yourself.",
+      }),
     });
   }
 }
@@ -295,10 +302,10 @@ async function _assertSameRemote(
   if (facts.repository !== repository || facts.pushAddress !== pushAddress) {
     throw createPublishStop({
       problem: `The remote ${remote} does not lead to the confirmed place any more.`,
-      fix: buildRetryFix(
+      fix: buildRetryFix({
         context,
-        `Set it back to ${pushAddress ?? repository} with \`git remote set-url\`.`,
-      ),
+        advice: `Set it back to ${pushAddress ?? repository} with \`git remote set-url\`.`,
+      }),
     });
   }
 }
@@ -321,7 +328,7 @@ export async function assertReadyToPush(
   if (currentSha !== sha) {
     throw createPublishStop({
       problem: `The branch ${context.handoff.branch} moved to another commit.`,
-      fix: buildRetryFix(context, `Go back to the commit ${sha}.`),
+      fix: buildRetryFix({ context, advice: `Go back to the commit ${sha}.` }),
     });
   }
   await _assertFilesConfirmed({ context, isCommitted: true });

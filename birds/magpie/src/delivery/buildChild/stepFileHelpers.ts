@@ -10,7 +10,7 @@ import { SHA256_HEX_SCHEMA } from "../../planning/store/storeSchemaHelpers.ts";
 import { RECORD_ID_PATTERN } from "../../privateRecords/privateRecords.constants.ts";
 import type { RecordIo } from "../../privateRecords/privateRecords.types.ts";
 import { withRecordLock } from "../../privateRecords/recordLockHelpers.ts";
-import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
+import { createEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { replaceRecordFile } from "../../privateRecords/recordPublishHelpers.ts";
 import { readRecordFile } from "../../privateRecords/recordReadHelpers.ts";
 import type { StepKind } from "../records/delivery.types.ts";
@@ -133,7 +133,7 @@ export async function writeStepFile(
   }>,
 ): Promise<void> {
   const step = parseBuildStep(options.step);
-  const io = makeEffectiveRecordIo(options.io);
+  const io = createEffectiveRecordIo(options.io);
   const ref = createBuildRef({ scope: options.scope, buildId: step.buildId });
   await withRecordLock({
     ref,
@@ -163,7 +163,7 @@ export async function readStepFile(
     ref: createBuildRef({ scope, buildId }),
     fileName: STEP_FILE_NAME,
     maxBytes: MAX_STEP_BYTES,
-    io: makeEffectiveRecordIo(options.io),
+    io: createEffectiveRecordIo(options.io),
   });
   return parseBuildStep(
     decodeStrictJsonObject({

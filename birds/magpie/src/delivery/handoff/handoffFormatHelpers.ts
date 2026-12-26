@@ -1,10 +1,13 @@
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import type { Offer } from "../records/delivery.types.ts";
 import type { Handoff, SavedHandoff } from "./handoff.types.ts";
-import { toVisibleLine } from "./quoteTextHelpers.ts";
+import { textToVisibleLine } from "./quoteTextHelpers.ts";
 
 /** Formats a titled list of names, or nothing for an empty one. */
-function _formatList(title: string, names: readonly string[]): string[] {
+function _formatList(
+  options: Readonly<{ title: string; names: readonly string[] }>,
+): string[] {
+  const { title, names } = options;
   return names.length === 0
     ? []
     : [
@@ -24,21 +27,25 @@ function _formatHandoffFiles(handoff: Readonly<Handoff>): string[] {
     }),
   );
   return [
-    ..._formatList(
-      "Files:",
-      files.map(({ change, path }) => {
+    ..._formatList({
+      title: "Files:",
+      names: files.map(({ change, path }) => {
         return `${change} ${path}`;
       }),
-    ),
-    ..._formatList(
-      "Files with uncommitted edits from before the build, which it changed:",
-      mixedPaths.map((path) => {
+    }),
+    ..._formatList({
+      title:
+        "Files with uncommitted edits from before the build, which it changed:",
+      names: mixedPaths.map((path) => {
         return committedPaths.has(path)
           ? path
           : `${path} (undone or deleted, so not in this pull request)`;
       }),
-    ),
-    ..._formatList("Uncommitted files that stay out:", leftOutPaths),
+    }),
+    ..._formatList({
+      title: "Uncommitted files that stay out:",
+      names: leftOutPaths,
+    }),
   ];
 }
 
@@ -60,18 +67,18 @@ function _formatHandoff(savedHandoff: Readonly<SavedHandoff>): string[] {
       ? []
       : [`  Pushed to: ${escapeForDisplay(pushAddress)}`]),
     `  New branch: ${escapeForDisplay(branch)}`,
-    ..._formatList("A draft, because:", draftReasons),
-    ..._formatList(
-      "Commits that are not in the base yet and come along:",
-      handoff.aheadSubjects,
-    ),
+    ..._formatList({ title: "A draft, because:", names: draftReasons }),
+    ..._formatList({
+      title: "Commits that are not in the base yet and come along:",
+      names: handoff.aheadSubjects,
+    }),
     ..._formatHandoffFiles(handoff),
     "  Description:",
     ...body
       .trimEnd()
       .split("\n")
       .map((line) => {
-        return `    ${toVisibleLine(line)}`.trimEnd();
+        return `    ${textToVisibleLine(line)}`.trimEnd();
       }),
     `  Digest: ${sha256}`,
   ];

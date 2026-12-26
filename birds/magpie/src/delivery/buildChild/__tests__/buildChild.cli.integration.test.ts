@@ -24,7 +24,7 @@ import {
 import {
   BUILD_TEST_ID,
   BUILD_TEST_NONCE,
-  makeBuildStep,
+  createBuildStep,
   seedBuildFolder,
   writeStepFixture,
 } from "./buildChildTestHelpers.ts";
@@ -83,7 +83,7 @@ it("runs one step at a time in the real child", async () => {
         const checks = stepNumber === 1 ? [_DONE] : [];
         await writeStepFixture({
           buildFolder,
-          step: makeBuildStep({ stepNumber, checks }),
+          step: createBuildStep({ stepNumber, checks }),
         });
         const fromIndex = rpc.getEvents().length;
         await rpc.sendCommand({

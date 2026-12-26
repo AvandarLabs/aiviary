@@ -89,7 +89,10 @@ export async function findOwnPullRequest(
   });
   throw createPublishStop({
     problem: `Another pull request from ${branch} is already open: ${urls.join(", ")}. It holds another commit or leads into another base.`,
-    fix: buildManualFix(context, "Look at it, and use or close it yourself."),
+    fix: buildManualFix({
+      context,
+      advice: "Look at it, and use or close it yourself.",
+    }),
   });
 }
 
@@ -102,9 +105,12 @@ function _findUrl(stdout: string): string | undefined {
 
 /** Builds the arguments that open exactly the confirmed pull request. */
 function _buildCreateArguments(
-  handoff: Readonly<PublishContext["handoff"]>,
-  bodyPath: string,
+  options: Readonly<{
+    handoff: Readonly<PublishContext["handoff"]>;
+    bodyPath: string;
+  }>,
 ): string[] {
+  const { handoff, bodyPath } = options;
   const { repository, branch, base, title, isDraft } = handoff;
   return [
     "pr",
@@ -138,7 +144,7 @@ export async function createPullRequest(
   const result = await runPublishCommand({
     context,
     tool: "gh",
-    args: _buildCreateArguments(handoff, bodyPath),
+    args: _buildCreateArguments({ handoff, bodyPath }),
     isCapturing: true,
   });
   if (result.exitCode !== 0) {

@@ -5,7 +5,7 @@ import type { BuildProgress } from "./buildConversation.types.ts";
 const _MAX_PROGRESS_CHARACTERS = 120;
 
 /** Makes model-written text safe to print as one short line. */
-function _toProgressText(rawText: string): string {
+function _rawTextToProgressText(rawText: string): string {
   const characters = [...escapeForDisplay(rawText)];
   return characters.length > _MAX_PROGRESS_CHARACTERS
     ? `${characters.slice(0, _MAX_PROGRESS_CHARACTERS).join("")}...`
@@ -37,7 +37,9 @@ export function createProgressFromEvent(
   });
   return {
     kind: "tool",
-    name: _toProgressText(toolName),
-    ...(typeof target === "string" ? { target: _toProgressText(target) } : {}),
+    name: _rawTextToProgressText(toolName),
+    ...(typeof target === "string"
+      ? { target: _rawTextToProgressText(target) }
+      : {}),
   };
 }

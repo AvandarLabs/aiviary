@@ -36,7 +36,7 @@ import {
   toResultRecord,
 } from "../../../planning/__tests__/planningBaselineTestHelpers.ts";
 import { createPlanningScope } from "../../../planning/workspace/workspaceHelpers.ts";
-import { makeNumberedChecks } from "../../buildChild/__tests__/buildChildTestHelpers.ts";
+import { createNumberedChecks } from "../../buildChild/__tests__/buildChildTestHelpers.ts";
 import { readStepEvidence, type StepEvidence } from "../readStepEvidence.ts";
 import { SEEN_PATHS_FILE_NAME, saveSeenPaths } from "../seenPathsHelpers.ts";
 
@@ -124,7 +124,7 @@ async function _createStepHarness(
 }
 
 /** Builds one row with an exit code. Attempt zero is the baseline. */
-function _makeRow(
+function _createRow(
   options: Readonly<{
     id: string;
     digest: string;
@@ -146,7 +146,7 @@ function _makeRow(
 }
 
 /** Builds one row of a check that did not finish. */
-function _makeUnfinishedRow(
+function _createUnfinishedRow(
   options: Readonly<{
     id: string;
     failureKind: CheckFailureKind;
@@ -155,7 +155,7 @@ function _makeUnfinishedRow(
   }>,
 ): ResultRecord {
   const { id, failureKind, beforeDigest = "unknown", attempt } = options;
-  const { exitCode: _unused, ...row } = _makeRow({
+  const { exitCode: _unused, ...row } = _createRow({
     id,
     attempt,
     digest: beforeDigest,
@@ -166,7 +166,7 @@ function _makeUnfinishedRow(
 }
 
 /** Builds an End that follows completion passes. */
-function _makeEnd(overrides: Readonly<Partial<EndRecord>>): EndRecord {
+function _createEnd(overrides: Readonly<Partial<EndRecord>>): EndRecord {
   return {
     ...makeUnverifiedBaselineEnd(),
     endedAt: RUN_ENDED_AT,
@@ -181,8 +181,8 @@ async function _writeMeasurement(
   const digest = await harness.scanDigest();
   const records = [
     harness.run,
-    _makeRow({ id: "dates", digest, exitCode: 1, tail: "1 failed" }),
-    _makeRow({ id: "types", digest, exitCode: 0 }),
+    _createRow({ id: "dates", digest, exitCode: 1, tail: "1 failed" }),
+    _createRow({ id: "types", digest, exitCode: 0 }),
     makeUnverifiedBaselineEnd(),
   ];
   return { ledgerPath: await harness.writeLedger(records), records };
@@ -229,10 +229,10 @@ describe("readStepEvidence", () => {
     const id = "dates";
     await harness.writeLedger([
       harness.run,
-      _makeRow({ id, digest: startDigest, exitCode: 1 }),
-      _makeRow({ id, digest: firstDigest, exitCode: 2, attempt: 1 }),
-      _makeRow({ id, digest: lastDigest, exitCode: 0, attempt: 2 }),
-      _makeEnd({
+      _createRow({ id, digest: startDigest, exitCode: 1 }),
+      _createRow({ id, digest: firstDigest, exitCode: 2, attempt: 1 }),
+      _createRow({ id, digest: lastDigest, exitCode: 0, attempt: 2 }),
+      _createEnd({
         verdict: "verified",
         finalAttempt: 2,
         repairs: 1,
@@ -253,13 +253,13 @@ describe("readStepEvidence", () => {
   });
 
   it("reads as many checks as a build may have", async () => {
-    const checks = makeNumberedChecks(MAX_LEDGER_CHECKS);
+    const checks = createNumberedChecks(MAX_LEDGER_CHECKS);
     const harness = await _createStepHarness({ checks });
     const digest = await harness.scanDigest();
     await harness.writeLedger([
       harness.run,
       ...checks.map(({ id }) => {
-        return _makeRow({ id, digest, exitCode: 0 });
+        return _createRow({ id, digest, exitCode: 0 });
       }),
       makeUnverifiedBaselineEnd(),
     ]);
@@ -275,7 +275,7 @@ describe("readStepEvidence", () => {
     const digest = await harness.scanDigest();
     await harness.writeLedger([
       harness.run,
-      _makeRow({ id: "dates", digest, exitCode: 127 }),
+      _createRow({ id: "dates", digest, exitCode: 127 }),
       makeUnverifiedBaselineEnd(),
     ]);
 
@@ -292,8 +292,8 @@ describe("readStepEvidence of an incomplete pass", () => {
     const digest = await harness.scanDigest();
     await harness.writeLedger([
       harness.run,
-      _makeRow({ id: "dates", digest, exitCode: 1 }),
-      _makeUnfinishedRow({
+      _createRow({ id: "dates", digest, exitCode: 1 }),
+      _createUnfinishedRow({
         id: "types",
         failureKind: "timeout",
         beforeDigest: digest,
@@ -318,7 +318,7 @@ describe("readStepEvidence of an incomplete pass", () => {
       const harness = await _createStepHarness({ useGit });
       await harness.writeLedger([
         harness.run,
-        _makeUnfinishedRow({ id: "dates", failureKind: "denied" }),
+        _createUnfinishedRow({ id: "dates", failureKind: "denied" }),
         makeUnverifiedBaselineEnd(),
       ]);
 
@@ -338,7 +338,7 @@ describe("readStepEvidence of an incomplete pass", () => {
     const digest = await harness.scanDigest();
     await harness.writeLedger([
       harness.run,
-      _makeRow({
+      _createRow({
         id: "dates",
         digest,
         exitCode: 0,
@@ -373,9 +373,9 @@ describe("readStepEvidence of an incomplete pass", () => {
     const digest = await harness.scanDigest();
     await harness.writeLedger([
       harness.run,
-      _makeRow({ id: "dates", digest, exitCode: 1 }),
-      _makeUnfinishedRow({ id: "dates", failureKind: "denied", attempt: 1 }),
-      _makeEnd({ finalAttempt: 1 }),
+      _createRow({ id: "dates", digest, exitCode: 1 }),
+      _createUnfinishedRow({ id: "dates", failureKind: "denied", attempt: 1 }),
+      _createEnd({ finalAttempt: 1 }),
     ]);
 
     const evidence = await harness.read();
@@ -397,7 +397,7 @@ describe("readStepEvidence and the working files", () => {
     const afterDigest = await harness.scanDigest();
     await harness.writeLedger([
       harness.run,
-      _makeRow({ id: "dates", digest, afterDigest, exitCode: 0 }),
+      _createRow({ id: "dates", digest, afterDigest, exitCode: 0 }),
       makeUnverifiedBaselineEnd(),
     ]);
 
@@ -415,8 +415,8 @@ describe("readStepEvidence and the working files", () => {
     await appendFile(harness.datePath, "// late\n");
     await harness.writeLedger([
       harness.run,
-      _makeRow({ id: "dates", digest, exitCode: 0 }),
-      _makeEnd({ finalDigest: await harness.scanDigest() }),
+      _createRow({ id: "dates", digest, exitCode: 0 }),
+      _createEnd({ finalDigest: await harness.scanDigest() }),
     ]);
 
     expect(await harness.read()).toMatchObject({
@@ -463,7 +463,7 @@ describe("readStepEvidence and paths that only the child saw", () => {
     const digest = await harness.scanDigest();
     await harness.writeLedger([
       harness.run,
-      _makeRow({ id: "dates", digest, exitCode: 1 }),
+      _createRow({ id: "dates", digest, exitCode: 1 }),
       makeUnverifiedBaselineEnd(),
     ]);
     await harness.saveSeenPaths();
@@ -608,9 +608,9 @@ describe("readStepEvidence of an untrusted ledger", () => {
     const digest = await harness.scanDigest();
     const ledgerPath = await harness.writeLedger([
       harness.run,
-      _makeRow({ id: "dates", digest, exitCode: 0 }),
-      _makeRow({ id: "dates", digest, exitCode: 0, attempt: 1 }),
-      _makeEnd({ verdict: "verified", finalAttempt: 1, finalDigest: digest }),
+      _createRow({ id: "dates", digest, exitCode: 0 }),
+      _createRow({ id: "dates", digest, exitCode: 0, attempt: 1 }),
+      _createEnd({ verdict: "verified", finalAttempt: 1, finalDigest: digest }),
     ]);
     expect((await harness.read()).verdict).toBe("verified");
     const lines = (await readFile(ledgerPath, "utf8")).split("\n");
@@ -655,7 +655,7 @@ describe("readStepEvidence of an untrusted ledger", () => {
     });
     await harness.writeLedger([
       harness.run,
-      _makeRow({
+      _createRow({
         id: "dates",
         digest: await harness.scanDigest(),
         exitCode: 1,

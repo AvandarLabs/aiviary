@@ -47,7 +47,7 @@ export function buildFixMessage(
 ): string {
   const { finding, criterion, output, acceptedChanges = [] } = options;
   const { title, path, line, excerpt, expected, observed, command } = finding;
-  const data = {
+  const fixData = {
     problem: { title, path, line, excerpt, expected, observed },
     criterion,
     command,
@@ -56,5 +56,5 @@ export function buildFixMessage(
   };
   const acceptedRule =
     acceptedChanges.length === 0 ? "" : _ACCEPTED_CHANGES_RULE;
-  return `${_FIX_RULES}${acceptedRule}\n\nFIX_DATA=${JSON.stringify(data)}`;
+  return `${_FIX_RULES}${acceptedRule}\n\nFIX_DATA=${JSON.stringify(fixData)}`;
 }

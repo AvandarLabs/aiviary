@@ -83,9 +83,9 @@ Examples:
 
 /** Creates a grammar error with advice on where to find the rules. */
 function _createUsageError(
-  message: string,
-  cause?: unknown,
+  options: Readonly<{ message: string; cause?: unknown }>,
 ): Error & { fix: string } {
+  const { message, cause } = options;
   return Object.assign(new Error(message, { cause }), {
     fix: "Run `magpie --magpie-build --help` to see every option.",
   });
@@ -108,10 +108,10 @@ function _parseOptions(argv: readonly string[]): ParsedOptions {
   try {
     parsed = _parseTokens(argv);
   } catch (error: unknown) {
-    throw _createUsageError(
-      error instanceof Error ? error.message : String(error),
-      error,
-    );
+    throw _createUsageError({
+      message: error instanceof Error ? error.message : String(error),
+      cause: error,
+    });
   }
   const { values, positionals, tokens } = parsed;
   const names = tokens.flatMap((token) => {
@@ -121,25 +121,30 @@ function _parseOptions(argv: readonly string[]): ParsedOptions {
     return names.indexOf(name) !== index;
   });
   if (duplicateName !== undefined) {
-    throw _createUsageError(
-      `Duplicate option --${duplicateName} is not allowed.`,
-    );
+    throw _createUsageError({
+      message: `Duplicate option --${duplicateName} is not allowed.`,
+    });
   }
   const hasTerminator = tokens.some((token) => {
     return token.kind === "option-terminator";
   });
   if (hasTerminator) {
-    throw _createUsageError("A build takes no free text after --.");
+    throw _createUsageError({
+      message: "A build takes no free text after --.",
+    });
   }
   return { values, positionals, names: new Set(names) };
 }
 
 /** Requires a 32-hex plan or build ID. */
-function _assertRecordId(id: string, label: string): void {
+function _assertRecordId(
+  options: Readonly<{ id: string; label: string }>,
+): void {
+  const { id, label } = options;
   if (!PLAN_RUN_ID_PATTERN.test(id)) {
-    throw _createUsageError(
-      `Invalid ${label}: expected 32 lowercase hexadecimal characters.`,
-    );
+    throw _createUsageError({
+      message: `Invalid ${label}: expected 32 lowercase hexadecimal characters.`,
+    });
   }
 }
 
@@ -155,9 +160,9 @@ function _assertGitNames(values: ParsedOptions["values"]): void {
         !gitName.includes("://") &&
         !gitName.startsWith("-"));
     if (!isUsable) {
-      throw _createUsageError(
-        `--${name} needs one name, not an address, without spaces and without "-" at the start.`,
-      );
+      throw _createUsageError({
+        message: `--${name} needs one name, not an address, without spaces and without "-" at the start.`,
+      });
     }
   });
 }
@@ -173,23 +178,28 @@ function _findResumeAction(
     const flags = actions.map((name) => {
       return `--${name}`;
     });
-    throw _createUsageError(`Pass at most one of ${flags.join(", ")}.`);
+    throw _createUsageError({
+      message: `Pass at most one of ${flags.join(", ")}.`,
+    });
   }
   return actions[0];
 }
 
 /** Refuses pull request options for an action that would ignore them. */
 function _assertNoGitNames(
-  parsed: Readonly<ParsedOptions>,
-  action: ResumeActionName,
+  options: Readonly<{
+    parsed: Readonly<ParsedOptions>;
+    action: ResumeActionName;
+  }>,
 ): void {
+  const { parsed, action } = options;
   const ignoredName = ["base", "remote"].find((name) => {
     return parsed.names.has(name);
   });
   if (ignoredName !== undefined) {
-    throw _createUsageError(
-      `--${ignoredName} cannot be combined with --${action}.`,
-    );
+    throw _createUsageError({
+      message: `--${ignoredName} cannot be combined with --${action}.`,
+    });
   }
 }
 
@@ -200,9 +210,11 @@ function _createResumeRequest(
   const { values, positionals, names } = parsed;
   const { resume: buildId = "", base, remote } = values;
   if (positionals.length > 0) {
-    throw _createUsageError("--resume cannot be combined with a plan ID.");
+    throw _createUsageError({
+      message: "--resume cannot be combined with a plan ID.",
+    });
   }
-  _assertRecordId(buildId, "--resume build ID");
+  _assertRecordId({ id: buildId, label: "--resume build ID" });
   const action = _findResumeAction(parsed);
   if (action === undefined || action === "accept-changes") {
     return {
@@ -214,15 +226,16 @@ function _createResumeRequest(
       isNonInteractive: names.has("non-interactive"),
     };
   }
-  _assertNoGitNames(parsed, action);
+  _assertNoGitNames({ parsed, action });
   if (action !== "open-pr") {
     return { kind: action, buildId };
   }
   const handoffSha256 = values["open-pr"] ?? "";
   if (!SHA256_HEX_PATTERN.test(handoffSha256)) {
-    throw _createUsageError(
-      "Invalid --open-pr digest: expected 64 lowercase hexadecimal characters.",
-    );
+    throw _createUsageError({
+      message:
+        "Invalid --open-pr digest: expected 64 lowercase hexadecimal characters.",
+    });
   }
   return {
     kind: "open-pr",
@@ -239,18 +252,20 @@ function _createNewRequest(parsed: Readonly<ParsedOptions>): DeliveryRequest {
     return names.has(name);
   });
   if (orphanAction !== undefined) {
-    throw _createUsageError(`--${orphanAction} requires --resume <build-id>.`);
+    throw _createUsageError({
+      message: `--${orphanAction} requires --resume <build-id>.`,
+    });
   }
   const [planId, ...extraPositionals] = positionals;
   if (planId === undefined) {
-    throw _createUsageError(
-      "A build needs a plan ID: magpie --magpie-build <plan-id>.",
-    );
+    throw _createUsageError({
+      message: "A build needs a plan ID: magpie --magpie-build <plan-id>.",
+    });
   }
   if (extraPositionals.length > 0) {
-    throw _createUsageError("A build takes exactly one plan ID.");
+    throw _createUsageError({ message: "A build takes exactly one plan ID." });
   }
-  _assertRecordId(planId, "plan ID");
+  _assertRecordId({ id: planId, label: "plan ID" });
   return {
     kind: "new",
     planId,
@@ -268,9 +283,9 @@ function _createNewRequest(parsed: Readonly<ParsedOptions>): DeliveryRequest {
  */
 export function parseDeliveryArgs(argv: readonly string[]): DeliveryRequest {
   if (argv[0]?.startsWith(`${MAGPIE_BUILD_FLAG}=`)) {
-    throw _createUsageError(
-      `${MAGPIE_BUILD_FLAG} does not accept an inline value.`,
-    );
+    throw _createUsageError({
+      message: `${MAGPIE_BUILD_FLAG} does not accept an inline value.`,
+    });
   }
   const parsed = _parseOptions(argv);
   const { names, positionals } = parsed;
@@ -279,7 +294,9 @@ export function parseDeliveryArgs(argv: readonly string[]): DeliveryRequest {
   });
   if (standaloneName !== undefined) {
     if (names.size + positionals.length > 1) {
-      throw _createUsageError(`--${standaloneName} must be used alone.`);
+      throw _createUsageError({
+        message: `--${standaloneName} must be used alone.`,
+      });
     }
     return { kind: standaloneName };
   }

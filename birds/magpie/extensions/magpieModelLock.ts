@@ -138,9 +138,9 @@ function _getModePinStore(): WeakMap<SessionOwner, ProcessModePin> {
     // Runtime instanceof cannot prove WeakMap type params for this symbol.
     return existing;
   }
-  const created = new WeakMap<SessionOwner, ProcessModePin>();
-  Reflect.set(globalThis, MAGPIE_PLAN_PIN_SYMBOL, created);
-  return created;
+  const createdPinStore = new WeakMap<SessionOwner, ProcessModePin>();
+  Reflect.set(globalThis, MAGPIE_PLAN_PIN_SYMBOL, createdPinStore);
+  return createdPinStore;
 }
 
 /** Confirms parsed pi flags at `session_start` match the pinned token. */

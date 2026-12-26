@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { listGitEntries } from "./gitCommandHelpers.ts";
-import { toWorkspacePaths } from "./gitStateHelpers.ts";
+import { repositoryPathsToWorkspacePaths } from "./gitStateHelpers.ts";
 
 /** Most ignored paths that a build saves one by one. */
 const _MAX_IGNORED_PATHS = 10_000;
@@ -58,7 +58,7 @@ export async function listIgnoredPaths(
       "--ignore-submodules=all",
     ],
   });
-  const paths = await toWorkspacePaths({
+  const paths = await repositoryPathsToWorkspacePaths({
     ...readOptions,
     repositoryPaths: entries.flatMap((entry) => {
       return entry.startsWith(_IGNORED_ENTRY_PREFIX)
@@ -78,7 +78,7 @@ export async function listIgnoredPaths(
 export function createIgnoredPathChecker(
   ignoredPaths: readonly string[],
 ): (path: string) => boolean {
-  const names = new Set(ignoredPaths);
+  const ignoredPathSet = new Set(ignoredPaths);
   const isAllIgnored = ignoredPaths.some((path) => {
     return _ENCLOSING_PATH_PATTERN.test(path);
   });
@@ -86,7 +86,7 @@ export function createIgnoredPathChecker(
     return (
       isAllIgnored ||
       path.split("/").some((_segment, index, segments) => {
-        return names.has(segments.slice(0, index + 1).join("/"));
+        return ignoredPathSet.has(segments.slice(0, index + 1).join("/"));
       })
     );
   };

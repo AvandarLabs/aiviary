@@ -7,7 +7,7 @@ import type {
 import { deriveCriterionStatuses } from "../schedule/scheduleHelpers.ts";
 import {
   quoteAsCode,
-  toVisibleLine,
+  textToVisibleLine,
   type TextRedactor,
 } from "./quoteTextHelpers.ts";
 
@@ -39,15 +39,15 @@ export function buildHandoffTitle(
   options: Readonly<{ goal: string; redact: TextRedactor }>,
 ): string {
   const { goal, redact } = options;
-  const line = toVisibleLine(redact(goal)).replaceAll(/ +/g, " ").trim();
+  const line = textToVisibleLine(redact(goal)).replaceAll(/ +/g, " ").trim();
   const characters = Array.from(line);
   if (characters.length <= _MAX_TITLE_LENGTH) {
     return line;
   }
   // One character more shows whether a word ends exactly at the limit.
-  const start = characters.slice(0, _MAX_TITLE_LENGTH + 1);
-  const lastSpaceIndex = start.lastIndexOf(" ");
-  return start
+  const titleStart = characters.slice(0, _MAX_TITLE_LENGTH + 1);
+  const lastSpaceIndex = titleStart.lastIndexOf(" ");
+  return titleStart
     .slice(0, lastSpaceIndex > 0 ? lastSpaceIndex : _MAX_TITLE_LENGTH)
     .join("");
 }
@@ -68,7 +68,10 @@ export function buildBranchName(
 }
 
 /** Creates a titled section, or nothing for an empty one. */
-function _createSection(title: string, lines: readonly string[]): string[] {
+function _createSection(
+  options: Readonly<{ title: string; lines: readonly string[] }>,
+): string[] {
+  const { title, lines } = options;
   return lines.length === 0 ? [] : [`## ${title}`, "", ...lines, ""];
 }
 
@@ -89,9 +92,9 @@ function _listPaths(
 
 /** Names a finding with its title and its place in the code. */
 function _formatFindingTitle(
-  finding: Readonly<FindingRecord>,
-  quote: Quote,
+  options: Readonly<{ finding: Readonly<FindingRecord>; quote: Quote }>,
 ): string {
+  const { finding, quote } = options;
   const { id, title, path, line } = finding;
   return `- ${id}: ${quote(title)} at ${quote(`${path}:${line}`)}`;
 }
@@ -110,7 +113,7 @@ function _formatOpenFinding(
     return check.id === checkId;
   });
   return [
-    _formatFindingTitle(finding, quote),
+    _formatFindingTitle({ finding, quote }),
     // The commands of declared checks are the person's own.
     isDeclared
       ? `  - Check: ${quote(checkId)}`
@@ -139,9 +142,9 @@ function _dropRepeatedChecks(
 
 /** Formats the rows of one criterion, one per check or manual step. */
 function _formatCriterionRows(
-  criterion: Readonly<CriterionStatus>,
-  quote: Quote,
+  options: Readonly<{ criterion: Readonly<CriterionStatus>; quote: Quote }>,
 ): string[] {
+  const { criterion, quote } = options;
   const { criterionId, statement } = criterion;
   const rows = _dropRepeatedChecks(criterion.links).map((link) => {
     return "checkId" in link
@@ -177,16 +180,16 @@ function _createCriteriaTable(options: Readonly<BodyOptions>): string[] {
     "| Criterion | Evidence | Result |",
     "| --- | --- | --- |",
     ...criteria.flatMap((criterion) => {
-      return _formatCriterionRows(criterion, quote);
+      return _formatCriterionRows({ criterion, quote });
     }),
   ];
 }
 
 /** Lists what the plan assumed because nobody answered. */
 function _listAssumptions(
-  draft: Readonly<BodyOptions["draft"]>,
-  quote: Quote,
+  options: Readonly<{ draft: Readonly<BodyOptions["draft"]>; quote: Quote }>,
 ): string[] {
+  const { draft, quote } = options;
   return draft.assumptions.flatMap((assumption) => {
     const { prompt, label, reason, changeCondition } = assumption;
     return [
@@ -199,12 +202,15 @@ function _listAssumptions(
 
 /** Lists each path once, without those that the commit does not hold. */
 function _keepCommitted(
-  paths: readonly string[],
-  commitPaths: readonly string[],
+  options: Readonly<{
+    paths: readonly string[];
+    commitPaths: readonly string[];
+  }>,
 ): string[] {
-  const committed = new Set(commitPaths);
+  const { paths, commitPaths } = options;
+  const commitPathSet = new Set(commitPaths);
   return Array.from(new Set(paths)).filter((path) => {
-    return committed.has(path);
+    return commitPathSet.has(path);
   });
 }
 
@@ -222,7 +228,7 @@ function _listHandEdits(
           })
         : [];
     });
-    return _keepCommitted(paths, commitPaths);
+    return _keepCommitted({ paths, commitPaths });
   };
   const handPaths = listPaths("hand");
   const unknownPaths = listPaths("unknown").filter((path) => {
@@ -257,7 +263,10 @@ function _listOutsidePaths(
       return plannedPaths.has(path) ? [] : [path];
     });
   });
-  return _keepCommitted([...taskPaths, ...unplannedPaths], commitPaths);
+  return _keepCommitted({
+    paths: [...taskPaths, ...unplannedPaths],
+    commitPaths,
+  });
 }
 
 /** Cuts a description at a line, and says so. */
@@ -267,8 +276,8 @@ function _cutBody(lines: readonly string[]): string {
     return body;
   }
   const ending = `\n\n${_CUT_NOTICE}\n`;
-  const start = body.slice(0, MAX_BODY_LENGTH - ending.length);
-  return `${start.slice(0, start.lastIndexOf("\n")).trimEnd()}${ending}`;
+  const bodyStart = body.slice(0, MAX_BODY_LENGTH - ending.length);
+  return `${bodyStart.slice(0, bodyStart.lastIndexOf("\n")).trimEnd()}${ending}`;
 }
 
 /**
@@ -294,7 +303,7 @@ export function buildHandoffBody(options: Readonly<BodyOptions>): string {
     const { status, reason } = finding;
     return status === "unverified"
       ? [
-          _formatFindingTitle(finding, quote),
+          _formatFindingTitle({ finding, quote }),
           ...(reason === undefined ? [] : [`  - Why: ${quote(reason)}`]),
         ]
       : [];
@@ -302,20 +311,32 @@ export function buildHandoffBody(options: Readonly<BodyOptions>): string {
   return _cutBody([
     `Goal: ${quote(draft.spec.goal)}`,
     "",
-    ..._createSection("Open problems", openLines),
-    ..._createSection(
-      "Why this is a draft",
-      draftReasons.map((reason) => {
+    ..._createSection({ title: "Open problems", lines: openLines }),
+    ..._createSection({
+      title: "Why this is a draft",
+      lines: draftReasons.map((reason) => {
         return `- ${reason}`;
       }),
-    ),
-    ..._createSection("Criteria", _createCriteriaTable(options)),
-    ..._createSection("Assumptions", _listAssumptions(draft, quote)),
-    ..._createSection("Findings that could not be shown", unverifiedLines),
-    ..._createSection("Files edited by hand", _listHandEdits(options, quote)),
-    ..._createSection(
-      "Files outside the plan",
-      _listPaths({ paths: _listOutsidePaths(options), quote }),
-    ),
+    }),
+    ..._createSection({
+      title: "Criteria",
+      lines: _createCriteriaTable(options),
+    }),
+    ..._createSection({
+      title: "Assumptions",
+      lines: _listAssumptions({ draft, quote }),
+    }),
+    ..._createSection({
+      title: "Findings that could not be shown",
+      lines: unverifiedLines,
+    }),
+    ..._createSection({
+      title: "Files edited by hand",
+      lines: _listHandEdits(options, quote),
+    }),
+    ..._createSection({
+      title: "Files outside the plan",
+      lines: _listPaths({ paths: _listOutsidePaths(options), quote }),
+    }),
   ]);
 }

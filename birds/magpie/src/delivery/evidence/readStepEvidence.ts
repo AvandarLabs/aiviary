@@ -104,7 +104,9 @@ function _resultToCheckRow(result: Readonly<ResultRecord>): CheckRow {
 }
 
 /** Drops the ledger's own fields from a result. */
-function _toCheckResult(record: Readonly<ResultRecord>): CheckResult {
+function _resultRecordToCheckResult(
+  record: Readonly<ResultRecord>,
+): CheckResult {
   const { version: _version, type: _type, ...result } = record;
   return result;
 }
@@ -191,7 +193,7 @@ function _createEvidenceFromRecords(
     verdict: end.verdict,
     startRows: baseline.map(_resultToCheckRow),
     rows: pass.map(_resultToCheckRow),
-    results: pass.map(_toCheckResult),
+    results: pass.map(_resultRecordToCheckResult),
     repairs: end.repairs,
     isComplete:
       pass.length === run.checks.length &&
@@ -249,7 +251,7 @@ export async function readStepResults(
   options: Readonly<StepLedgerOptions>,
 ): Promise<CheckResult[]> {
   const { records } = await _readStepRecords(options);
-  return records.baseline.map(_toCheckResult);
+  return records.baseline.map(_resultRecordToCheckResult);
 }
 
 /**

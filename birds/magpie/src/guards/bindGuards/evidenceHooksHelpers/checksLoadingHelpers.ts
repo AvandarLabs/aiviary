@@ -68,9 +68,9 @@ export type AbortBaselineFailureOptions = {
 
 /** Builds a frozen invalid `LoadedChecksBinding` without echoing input. */
 function _createInvalidLoadedBinding(
-  reason: string,
-  fix = INVALID_CHECK_LOAD_FIX,
+  options: Readonly<{ reason: string; fix?: string }>,
 ): LoadedChecksBinding {
+  const { reason, fix = INVALID_CHECK_LOAD_FIX } = options;
   return {
     selection: Object.freeze({
       kind: "invalid" as const,
@@ -172,7 +172,9 @@ async function _readRawChecksPayload(
     if (!isPlainRecord(loaded)) {
       return {
         ok: false,
-        binding: _createInvalidLoadedBinding("Declared checks reader failed."),
+        binding: _createInvalidLoadedBinding({
+          reason: "Declared checks reader failed.",
+        }),
       };
     }
     const rawLaunchCwd = loaded["launchCwd"];
@@ -184,7 +186,9 @@ async function _readRawChecksPayload(
   } catch {
     return {
       ok: false,
-      binding: _createInvalidLoadedBinding("Failed to read declared checks."),
+      binding: _createInvalidLoadedBinding({
+        reason: "Failed to read declared checks.",
+      }),
     };
   }
 }
@@ -223,12 +227,13 @@ async function _loadBuildStepChecks(
       ? await _canonicalizeDeclaredBinding({ controller, selection, launchCwd })
       : _createUndeclaredBinding({ selection, launchCwd });
   } catch (error: unknown) {
-    return _createInvalidLoadedBinding(
-      error instanceof Error
-        ? error.message
-        : "The build step could not be read.",
-      buildResumeFix(build),
-    );
+    return _createInvalidLoadedBinding({
+      reason:
+        error instanceof Error
+          ? error.message
+          : "The build step could not be read.",
+      fix: buildResumeFix(build),
+    });
   }
 }
 
@@ -252,7 +257,9 @@ async function _readAndValidateChecks(
     return loadedResult.binding;
   }
   if (loadedResult.selection === undefined) {
-    return _createInvalidLoadedBinding("Declared checks selection is invalid.");
+    return _createInvalidLoadedBinding({
+      reason: "Declared checks selection is invalid.",
+    });
   }
   if (loadedResult.selection.kind !== "declared") {
     return _createUndeclaredBinding({

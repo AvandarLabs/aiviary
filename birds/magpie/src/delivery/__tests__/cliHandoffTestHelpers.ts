@@ -72,9 +72,12 @@ async function _readGitState(git: HandoffProject["git"]): Promise<string> {
 
 /** Creates the function that runs a build command inside the sandbox. */
 function _createSandboxedRun(
-  project: Readonly<DeliveryProject>,
-  sandbox: Readonly<PublishSandbox>,
+  options: Readonly<{
+    project: Readonly<DeliveryProject>;
+    sandbox: Readonly<PublishSandbox>;
+  }>,
 ): HandoffProject["run"] {
+  const { project, sandbox } = options;
   return async (runOptions) => {
     const env = { ...sandbox.env, ...runOptions.env };
     await sandbox.assertIsolated(env);
@@ -116,7 +119,7 @@ export async function createHandoffProject(
     project: folder,
     isGitRepo,
   });
-  const run = _createSandboxedRun(project, sandbox);
+  const run = _createSandboxedRun({ project, sandbox });
   return {
     project,
     sandbox,

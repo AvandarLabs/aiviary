@@ -73,8 +73,8 @@ export function spawnMagpieRpcChild(
   };
   const spawnFn: ConversationSpawnFn =
     options.spawnProcess ??
-    ((command, spawnArgs, spawnOpts) => {
-      return spawn(command, [...spawnArgs], spawnOpts);
+    ((command, spawnArgs, childOptions) => {
+      return spawn(command, [...spawnArgs], childOptions);
     });
   return spawnFn(
     process.execPath,

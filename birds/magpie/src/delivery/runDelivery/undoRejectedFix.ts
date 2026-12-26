@@ -91,9 +91,9 @@ export async function finishPendingUndo(
       guardRunId,
     });
   }
-  await context.save((current) => {
+  await context.save((currentRecord) => {
     return {
-      ...current,
+      ...currentRecord,
       pendingUndo: undefined,
       savedTree: before,
       isTreeSaved: true,
@@ -165,6 +165,6 @@ export async function undoRejectedFix(
       return candidate.status !== round.findings[index]?.status;
     })
     .forEach((candidate) => {
-      reportFinding(context, candidate);
+      reportFinding({ context, finding: candidate });
     });
 }

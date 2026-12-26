@@ -14,9 +14,12 @@ const _FINDING: RawFinding = {
 
 /** Builds the text of a review response. */
 function _buildResponse(
-  findings: readonly unknown[],
-  extra: Readonly<Record<string, unknown>> = {},
+  options: Readonly<{
+    findings: readonly unknown[];
+    extra?: Readonly<Record<string, unknown>>;
+  }>,
 ): string {
+  const { findings, extra = {} } = options;
   return JSON.stringify({ version: 1, findings, ...extra });
 }
 
@@ -25,12 +28,16 @@ describe("parseReviewResponse", () => {
     const findings = Array.from({ length: count }, () => {
       return _FINDING;
     });
-    expect(parseReviewResponse(_buildResponse(findings))).toEqual({ findings });
+    expect(parseReviewResponse(_buildResponse({ findings }))).toEqual({
+      findings,
+    });
   });
 
   it("accepts a finding without a criterion", () => {
     const { criterionId: _criterionId, ...finding } = _FINDING;
-    expect(parseReviewResponse(_buildResponse([finding]))).toEqual({
+    expect(
+      parseReviewResponse(_buildResponse({ findings: [finding] })),
+    ).toEqual({
       findings: [finding],
     });
   });
@@ -48,32 +55,48 @@ describe("parseReviewResponse", () => {
     ["a command above 2 KiB", { command: "x".repeat(2_049) }],
   ])("leaves %s to the check of that finding", (_name, overrides) => {
     const findings = [{ ..._FINDING, ...overrides }, _FINDING];
-    expect(parseReviewResponse(_buildResponse(findings))).toEqual({ findings });
+    expect(parseReviewResponse(_buildResponse({ findings }))).toEqual({
+      findings,
+    });
   });
 
   it.each<[string, string]>([
-    ["five findings", _buildResponse(new Array(5).fill(_FINDING))],
-    ["an extra key", _buildResponse([], { summary: "Looks good." })],
+    [
+      "five findings",
+      _buildResponse({ findings: new Array(5).fill(_FINDING) }),
+    ],
+    [
+      "an extra key",
+      _buildResponse({ findings: [], extra: { summary: "Looks good." } }),
+    ],
     [
       "an extra key in a finding",
-      _buildResponse([{ ..._FINDING, status: "reproduced" }]),
+      _buildResponse({ findings: [{ ..._FINDING, status: "reproduced" }] }),
     ],
     [
       "an unknown criterion",
-      _buildResponse([{ ..._FINDING, criterionId: "C99" }]),
+      _buildResponse({ findings: [{ ..._FINDING, criterionId: "C99" }] }),
     ],
-    ["a blank title", _buildResponse([{ ..._FINDING, title: " " }])],
+    [
+      "a blank title",
+      _buildResponse({ findings: [{ ..._FINDING, title: " " }] }),
+    ],
     [
       "a finding without a line",
-      _buildResponse([{ ..._FINDING, line: undefined }]),
+      _buildResponse({ findings: [{ ..._FINDING, line: undefined }] }),
     ],
     [
       "a text above 2 KiB",
-      _buildResponse([{ ..._FINDING, observed: "x".repeat(2_049) }]),
+      _buildResponse({
+        findings: [{ ..._FINDING, observed: "x".repeat(2_049) }],
+      }),
     ],
     ["another version", JSON.stringify({ version: 2, findings: [] })],
-    ["trailing prose", `${_buildResponse([])}\nThat is all.`],
-    ["a Markdown fence", `\`\`\`json\n${_buildResponse([])}\n\`\`\``],
+    ["trailing prose", `${_buildResponse({ findings: [] })}\nThat is all.`],
+    [
+      "a Markdown fence",
+      `\`\`\`json\n${_buildResponse({ findings: [] })}\n\`\`\``,
+    ],
     ["prose only", "The change looks good to me."],
     ["a repeated key", '{"version":1,"findings":[],"findings":[]}'],
   ])("refuses %s", (_name, text) => {

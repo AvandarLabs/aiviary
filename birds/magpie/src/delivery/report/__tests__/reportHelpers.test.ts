@@ -33,9 +33,9 @@ function _expectNoControls(text: string): void {
 
 /** Creates the result of a build of the shared example. */
 function _createResult(
-  record: BuildRecord,
-  goal = "Refuse impossible dates.",
+  options: Readonly<{ record: BuildRecord; goal?: string }>,
 ): DeliveryResult {
+  const { record, goal = "Refuse impossible dates." } = options;
   const draft = {
     spec: {
       goal,
@@ -54,7 +54,7 @@ describe("createDeliveryResult", () => {
   it("reports tasks, criteria, checks, and directories", () => {
     const finalRows = createRows({ dates: 0, types: 0, lint: 0, slow: 1 });
     const record = createBuildBeforeReview({ state: "ready", finalRows });
-    const { report, ...result } = _createResult(record);
+    const { report, ...result } = _createResult({ record });
 
     expect(result).toEqual({
       version: 1,
@@ -91,13 +91,13 @@ describe("createDeliveryResult", () => {
     ["ready", true],
     ["closed", false],
   ] as const)("knows if a %s build can go on", (state, canGoOn) => {
-    const { nextCommand } = _createResult(createBuild({ state }));
+    const { nextCommand } = _createResult({ record: createBuild({ state }) });
     expect(nextCommand !== undefined).toBe(canGoOn);
   });
 
   it("keeps terminal controls out of the JSON without changing it", () => {
     const goal = "Red \u001b[31m, \u009b31m, \u202ereversed, and é.";
-    const result = _createResult(createBuild(), goal);
+    const result = _createResult({ record: createBuild(), goal });
     const json = formatResultAsJson(result);
 
     _expectNoControls(json);
@@ -124,8 +124,8 @@ describe("createInterruptedRecord", () => {
 
 describe("formatReportForTerminal", () => {
   it("says how each review round went", () => {
-    const result = _createResult(
-      createBuildBeforeReview({
+    const result = _createResult({
+      record: createBuildBeforeReview({
         rounds: [
           createRound({ status: "ended" }),
           createRound({
@@ -135,7 +135,7 @@ describe("formatReportForTerminal", () => {
           }),
         ],
       }),
-    );
+    });
     expect(result.report.reviewRounds).toEqual([
       { round: 1, status: "ended", endReason: undefined },
       {
@@ -155,7 +155,7 @@ describe("formatReportForTerminal", () => {
     const resumeFix = buildResumeFix(record);
     const format = (fix: string): string => {
       return formatReportForTerminal(
-        _createResult({ ...record, stop: { ...stop, fix } }),
+        _createResult({ record: { ...record, stop: { ...stop, fix } } }),
       );
     };
     expect(format(`Put back src/date.ts.\n${resumeFix}`)).toContain(
@@ -179,9 +179,11 @@ describe("formatReportForTerminal", () => {
       }),
     ];
     const text = formatReportForTerminal(
-      _createResult(
-        createBuildBeforeReview({ rounds: [createRound({ findings })] }),
-      ),
+      _createResult({
+        record: createBuildBeforeReview({
+          rounds: [createRound({ findings })],
+        }),
+      }),
     );
     _expectNoControls(text);
     expect(text).toMatch(/^Findings:\n {2}R1F1: open: .*Leap \*\*years\*\*/m);
@@ -214,7 +216,7 @@ describe("formatReportForTerminal", () => {
     firstTask.outsidePlan = ["notes\u202e.md"];
     secondTask.changedPaths = [];
     const text = formatReportForTerminal(
-      _createResult(record, "Goal \u001b[31m"),
+      _createResult({ record, goal: "Goal \u001b[31m" }),
     );
 
     expect(text).toContain("Goal: Goal \\x1b[31m");

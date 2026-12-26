@@ -41,15 +41,19 @@ export async function writeAllFileBytes(
   }>,
 ): Promise<void> {
   const { collection, fileHandle, payload, offset = 0 } = options;
-  const remaining = payload.byteLength - offset;
-  if (remaining <= 0) {
+  const remainingByteCount = payload.byteLength - offset;
+  if (remainingByteCount <= 0) {
     return;
   }
-  const { bytesWritten } = await fileHandle.write(payload, offset, remaining);
+  const { bytesWritten } = await fileHandle.write(
+    payload,
+    offset,
+    remainingByteCount,
+  );
   if (
     !Number.isInteger(bytesWritten) ||
     bytesWritten <= 0 ||
-    bytesWritten > remaining
+    bytesWritten > remainingByteCount
   ) {
     throw new Error(
       `Short or invalid write while writing ${RECORD_WORDING[collection].workflow} file.`,
@@ -225,12 +229,12 @@ export async function assertCleanRecordEntries(
     ...RECORD_FILE_NAMES[ref.collection],
     ...RECORD_SUBDIRECTORY_NAMES[ref.collection],
   ]);
-  const unexpected = entries.find((entry) => {
+  const unexpectedEntry = entries.find((entry) => {
     return !allowedEntries.has(entry);
   });
-  if (unexpected !== undefined) {
+  if (unexpectedEntry !== undefined) {
     throw new Error(
-      `${buildRecordTitle(ref)} contains blocking, lock, or interrupted artifact ${unexpected}. ${ref.remedy}`,
+      `${buildRecordTitle(ref)} contains blocking, lock, or interrupted artifact ${unexpectedEntry}. ${ref.remedy}`,
     );
   }
 }

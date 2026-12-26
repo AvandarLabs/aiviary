@@ -42,9 +42,9 @@ type PublishRun = PublishOptions & {
 
 /** Saves progress, so that a crash right after it loses nothing. */
 async function _save(
-  run: PublishRun,
-  publication: Publication,
+  options: Readonly<{ run: PublishRun; publication: Publication }>,
 ): Promise<Publication> {
+  const { run, publication } = options;
   const { scope, handoff } = run.context;
   run.publication = await writePublication({
     scope,
@@ -59,7 +59,7 @@ function _assertNotInterrupted(context: Readonly<PublishContext>): void {
   if (context.signal.aborted) {
     throw createPublishStop({
       problem: "Publishing was interrupted.",
-      fix: buildRetryFix(context, "Nothing has to be repaired."),
+      fix: buildRetryFix({ context, advice: "Nothing has to be repaired." }),
     });
   }
 }
@@ -73,33 +73,34 @@ function _assertBranchUsable(
   options: Readonly<{
     context: PublishContext;
     branchHead: string | undefined;
-    saved: Publication | undefined;
+    savedPublication: Publication | undefined;
   }>,
 ): void {
-  const { context, branchHead, saved } = options;
+  const { context, branchHead, savedPublication: savedPublication } = options;
   const { branch, head } = context.handoff;
   if (
     branchHead === undefined ||
-    (branchHead === head && saved !== undefined)
+    (branchHead === head && savedPublication !== undefined)
   ) {
     return;
   }
-  const hasSameDigest = saved?.handoffSha256 === context.handoffSha256;
-  if (hasSameDigest && saved?.commit !== undefined) {
+  const hasSameDigest =
+    savedPublication?.handoffSha256 === context.handoffSha256;
+  if (hasSameDigest && savedPublication?.commit !== undefined) {
     throw createPublishStop({
       problem: `The new branch ${branch} is not checked out any more.`,
-      fix: buildRetryFix(
+      fix: buildRetryFix({
         context,
-        `Go back to it with \`git switch ${branch}\`.`,
-      ),
+        advice: `Go back to it with \`git switch ${branch}\`.`,
+      }),
     });
   }
   throw createPublishStop({
     problem: `A branch named ${branch} already exists, and it is not the one that this pull request needs.`,
-    fix: buildRetryFix(
+    fix: buildRetryFix({
       context,
-      `Look at it with \`git log ${branch}\`, and rename or remove it.`,
-    ),
+      advice: `Look at it with \`git log ${branch}\`, and rename or remove it.`,
+    }),
   });
 }
 
@@ -110,38 +111,48 @@ function _assertBranchUsable(
  * failed. Its branch is then used again.
  */
 async function _ensureBranch(
-  run: PublishRun,
-  saved: Publication | undefined,
+  options: Readonly<{
+    run: PublishRun;
+    savedPublication: Publication | undefined;
+  }>,
 ): Promise<Publication> {
+  const { run, savedPublication } = options;
   const { context, publication, assertStillConfirmed } = run;
   const { handoff, handoffSha256 } = context;
   const { checkedOutRef, branchHead } = await readBranchState(context);
   if (publication !== undefined && checkedOutRef === buildBranchRef(context)) {
     return publication.branch === "done"
       ? publication
-      : _save(run, { ...publication, branch: "done" });
+      : _save({ run, publication: { ...publication, branch: "done" } });
   }
-  _assertBranchUsable({ context, branchHead, saved });
+  _assertBranchUsable({
+    context,
+    branchHead,
+    savedPublication: savedPublication,
+  });
   await assertStillConfirmed();
   _assertNotInterrupted(context);
   const { otherEntriesSha256 } = await readIndexState(context);
-  const started = await _save(run, {
-    version: 1,
-    handoffSha256,
-    otherEntriesSha256,
-    branch: "started",
+  const started = await _save({
+    run,
+    publication: {
+      version: 1,
+      handoffSha256,
+      otherEntriesSha256,
+      branch: "started",
+    },
   });
   context.report(`Creating the branch ${handoff.branch}.`);
   await switchToBranch({ context, doesExist: branchHead !== undefined });
   await assertBranchCheckedOut(context);
-  return _save(run, { ...started, branch: "done" });
+  return _save({ run, publication: { ...started, branch: "done" } });
 }
 
 /** Commits the confirmed files, unless that is done, and returns the commit. */
 async function _ensureCommit(
-  run: PublishRun,
-  publication: Publication,
+  options: Readonly<{ run: PublishRun; publication: Publication }>,
 ): Promise<{ publication: Publication; sha: string }> {
+  const { run, publication } = options;
   const { context } = run;
   const { commit, otherEntriesSha256 } = publication;
   if (commit?.status === "done") {
@@ -154,56 +165,77 @@ async function _ensureCommit(
       context,
       otherEntriesSha256,
     });
-    await _save(run, { ...publication, commit: { status: "started" } });
+    await _save({
+      run,
+      publication: { ...publication, commit: { status: "started" } },
+    });
     context.report("Committing the confirmed files.");
     await commitFiles({ context, stagedPaths });
   }
   const sha = await readOwnCommit(context);
   return {
     sha,
-    publication: await _save(run, {
-      ...publication,
-      commit: { status: "done", sha },
+    publication: await _save({
+      run,
+      publication: {
+        ...publication,
+        commit: { status: "done", sha },
+      },
     }),
   };
 }
 
 /** Pushes the new branch, after checking that a hook changed nothing. */
 async function _ensurePush(
-  run: PublishRun,
-  committed: Readonly<{ publication: Publication; sha: string }>,
+  options: Readonly<{
+    run: PublishRun;
+    committedState: Readonly<{ publication: Publication; sha: string }>;
+  }>,
 ): Promise<Publication> {
+  const { run, committedState } = options;
   const { context } = run;
-  const { publication, sha } = committed;
+  const { publication, sha } = committedState;
   const { otherEntriesSha256 } = publication;
   await assertReadyToPush({ context, sha, otherEntriesSha256 });
   _assertNotInterrupted(context);
   const { branch, remote } = context.handoff;
-  const started = await _save(run, { ...publication, push: "started" });
+  const started = await _save({
+    run,
+    publication: { ...publication, push: "started" },
+  });
   context.report(`Pushing ${branch} to ${remote}.`);
   await pushBranch(context);
-  return _save(run, { ...started, push: "done" });
+  return _save({ run, publication: { ...started, push: "done" } });
 }
 
 /** Runs the Git actions that are missing until the branch is pushed. */
 async function _ensurePushedBranch(run: PublishRun): Promise<Publication> {
   const { context } = run;
   const { scope, handoff, handoffSha256 } = context;
-  const saved = await readPublication({ scope, buildId: handoff.buildId });
-  run.publication = saved?.handoffSha256 === handoffSha256 ? saved : undefined;
+  const savedPublication = await readPublication({
+    scope,
+    buildId: handoff.buildId,
+  });
+  run.publication =
+    savedPublication?.handoffSha256 === handoffSha256
+      ? savedPublication
+      : undefined;
   if (run.publication?.push === "done") {
     // What is on GitHub counts now, not what happened here since.
     return run.publication;
   }
-  const publication = await _ensureBranch(run, saved);
-  return _ensurePush(run, await _ensureCommit(run, publication));
+  const publication = await _ensureBranch({ run, savedPublication });
+  return _ensurePush({
+    run,
+    committedState: await _ensureCommit({ run, publication }),
+  });
 }
 
 /** Opens the pull request, unless there already is one with our commit. */
 async function _ensurePullRequest(
-  run: PublishRun,
-  publication: Publication,
+  options: Readonly<{ run: PublishRun; publication: Publication }>,
 ): Promise<string> {
+  const { run, publication } = options;
   const { context } = run;
   const { commit, pullRequest } = publication;
   if (pullRequest?.status === "done") {
@@ -217,19 +249,25 @@ async function _ensurePullRequest(
   const existingUrl = await findOwnPullRequest({ context, sha });
   if (existingUrl === undefined) {
     _assertNotInterrupted(context);
-    await _save(run, { ...publication, pullRequest: { status: "started" } });
+    await _save({
+      run,
+      publication: { ...publication, pullRequest: { status: "started" } },
+    });
     context.report("Opening the pull request.");
   }
   const url = existingUrl ?? (await createPullRequest({ context, sha }));
-  await _save(run, { ...publication, pullRequest: { status: "done", url } });
+  await _save({
+    run,
+    publication: { ...publication, pullRequest: { status: "done", url } },
+  });
   return url;
 }
 
 /** Adds what exists by now to an error, once anything was started. */
 async function _createStopWithProgress(
-  run: Readonly<PublishRun>,
-  error: unknown,
+  options: Readonly<{ run: Readonly<PublishRun>; error: unknown }>,
 ): Promise<unknown> {
+  const { run, error } = options;
   const { context, publication } = run;
   if (publication === undefined) {
     return error;
@@ -242,7 +280,7 @@ async function _createStopWithProgress(
     fix:
       error instanceof Error && "fix" in error
         ? error.fix
-        : buildRetryFix(context, "Repair the cause."),
+        : buildRetryFix({ context, advice: "Repair the cause." }),
   });
 }
 
@@ -261,8 +299,8 @@ export async function publishBuild(
   const run: PublishRun = { ...options, publication: undefined };
   try {
     const publication = await _ensurePushedBranch(run);
-    return { pullRequestUrl: await _ensurePullRequest(run, publication) };
+    return { pullRequestUrl: await _ensurePullRequest({ run, publication }) };
   } catch (error: unknown) {
-    throw await _createStopWithProgress(run, error);
+    throw await _createStopWithProgress({ run, error });
   }
 }

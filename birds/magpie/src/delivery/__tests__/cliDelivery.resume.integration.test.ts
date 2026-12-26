@@ -43,17 +43,17 @@ afterEach(async () => {
 
 /** Replaces a file of the project, as a person would between two runs. */
 async function _editByHand(
-  project: DeliveryProject,
-  content: string,
+  options: Readonly<{ project: DeliveryProject; content: string }>,
 ): Promise<void> {
+  const { project, content } = options;
   await writeFile(join(project.fixture.project, "src/date.ts"), content);
 }
 
 /** Reads the exact bytes of a saved build. */
 async function _readBuildBytes(
-  project: DeliveryProject,
-  buildId: string,
+  options: Readonly<{ project: DeliveryProject; buildId: string }>,
 ): Promise<string> {
+  const { project, buildId } = options;
   const { birdHome } = project.fixture;
   return readFile(join(birdHome, "builds", buildId, "build.json"), "utf8");
 }
@@ -74,8 +74,8 @@ describe("resuming a build whose files were edited by hand", () => {
     });
     const countPath = join(project.fixture.root, "check-runs");
     const runsBefore = await readFile(countPath, "utf8");
-    const bytesBefore = await _readBuildBytes(project, buildId);
-    await _editByHand(project, "fixed by hand\n");
+    const bytesBefore = await _readBuildBytes({ project, buildId });
+    await _editByHand({ project, content: "fixed by hand\n" });
 
     const refused = await project.runBuild({ args: ["--resume", buildId] });
     const stderr = readDeliveryFailure(refused);
@@ -84,7 +84,7 @@ describe("resuming a build whose files were edited by hand", () => {
     expect(stderr).toContain(`--resume ${buildId} --status`);
     expect(refused.chatRequests).toHaveLength(0);
     expect(await readFile(countPath, "utf8")).toBe(runsBefore);
-    expect(await _readBuildBytes(project, buildId)).toBe(bytesBefore);
+    expect(await _readBuildBytes({ project, buildId })).toBe(bytesBefore);
 
     const resumed = await project.runBuild({
       args: ["--resume", buildId, "--accept-changes"],
@@ -114,8 +114,8 @@ describe("resuming a build whose files were edited by hand", () => {
   it("asks on a terminal, with stopping as the first answer", async () => {
     const project = await createDeliveryProject({ tracked: _fixtures });
     const buildId = await stopBuildAtFix({ project });
-    const bytesBefore = await _readBuildBytes(project, buildId);
-    await _editByHand(project, "fixed by hand\n");
+    const bytesBefore = await _readBuildBytes({ project, buildId });
+    await _editByHand({ project, content: "fixed by hand\n" });
     const waitForMenu: CliPtyStep = { waitFor: "❯ Stop here", delayMs: 200 };
     const answers = { enter: "\r", escape: "\u001b", ctrlC: "\u0003" };
     for (const key of Object.values(answers)) {
@@ -126,7 +126,7 @@ describe("resuming a build whose files were edited by hand", () => {
       assertCleanPtyTelemetry(refused);
       expect(readDeliveryFailure(refused)).toMatch(/not accepted/);
       expect(refused.requests).toEqual([]);
-      expect(await _readBuildBytes(project, buildId)).toBe(bytesBefore);
+      expect(await _readBuildBytes({ project, buildId })).toBe(bytesBefore);
     }
 
     const accepted = await project.runBuild({
@@ -170,13 +170,13 @@ describe("resuming a ready build", () => {
     const { record } = await readBuild({ scope: project.scope, buildId });
     expect(record).toMatchObject({ base: "develop", remote: "fork" });
 
-    await _editByHand(project, "fixed twice\n");
+    await _editByHand({ project, content: "fixed twice\n" });
     const accepted = await project.runBuild({
       args: ["--resume", buildId, "--accept-changes"],
     });
     expect(accepted.chatRequests).toEqual([]);
     expect(readDeliveryResult(accepted).state).toBe("ready");
-    await _editByHand(project, "broken\n");
+    await _editByHand({ project, content: "broken\n" });
     const broken = await project.runBuild({
       args: ["--resume", buildId, "--accept-changes"],
     });

@@ -300,9 +300,9 @@ function _getGuardRunId(run: Readonly<StepRun>): string | undefined {
 
 /** Creates the record of a step from what it has proved so far. */
 function _createStepRecord(
-  run: Readonly<StepRun>,
-  outcome: StepOutcome,
+  options: Readonly<{ run: Readonly<StepRun>; outcome: StepOutcome }>,
 ): StepRecord {
+  const { run, outcome } = options;
   const { request, evidence } = run;
   return {
     stepNumber: run.stepNumber,
@@ -331,10 +331,10 @@ async function _saveStep(
   const { run, step, result } = options;
   const { request, before, after, keptFiles } = run;
   const { context, completeRecord } = request;
-  await context.save((current) => {
+  await context.save((currentRecord) => {
     const record: BuildRecord = {
-      ...current,
-      steps: [...current.steps, step],
+      ...currentRecord,
+      steps: [...currentRecord.steps, step],
       ...(after === undefined
         ? {}
         : { savedTree: after, isTreeSaved: keptFiles === undefined }),
@@ -420,15 +420,15 @@ function _createReason(
  * model step is never taken for a hand edit later.
  */
 async function _createStop(
-  run: StepRun,
-  cause: unknown,
+  options: Readonly<{ run: StepRun; cause: unknown }>,
 ): Promise<BuildStopError> {
+  const { run, cause } = options;
   const { context, label } = run.request;
   await _closeChild(run);
   _keepFilesOfUnreadFix(run);
   run.after = run.keptFiles ?? (await _captureAfterStop(run));
   _keepFilesOfMeasurement(run);
-  const step = _createStepRecord(run, "stopped");
+  const step = _createStepRecord({ run, outcome: "stopped" });
   const saveProblem = await _saveStep({ run, step }).then(
     () => {
       return "";
@@ -476,7 +476,7 @@ export async function runStep(
       }
       return settledStatus;
     } catch (error: unknown) {
-      throw await _createStop(run, error);
+      throw await _createStop({ run, cause: error });
     }
   })();
   const { evidence } = run;
@@ -484,7 +484,7 @@ export async function runStep(
     _keepFilesOfMeasurement(run);
   }
   const result: StepResult = {
-    step: _createStepRecord(run, status.outcome),
+    step: _createStepRecord({ run, outcome: status.outcome }),
     evidence,
     reason: _createReason({ status, evidence }),
     guardStop: status.guardStop,

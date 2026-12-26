@@ -24,7 +24,7 @@ import {
   ensurePrivateCollectionRoot,
   writeAllFileBytes,
 } from "../../privateRecords/recordDirectoryHelpers.ts";
-import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
+import { createEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import { createBuildRef } from "./storeHelpers.ts";
 
 const _MAX_LOCK_BYTES = 1024;
@@ -255,8 +255,10 @@ async function _isLockStillHeld(
 ): Promise<boolean> {
   const identity = await _readHandleIdentity(options.handle);
   try {
-    const current = await options.io.lstat(options.lockPath, { bigint: true });
-    return areIdentitiesEqual({ left: current, right: identity });
+    const currentStats = await options.io.lstat(options.lockPath, {
+      bigint: true,
+    });
+    return areIdentitiesEqual({ left: currentStats, right: identity });
   } catch (error: unknown) {
     if (getErrnoCodeFromError(error) === "ENOENT") {
       return false;
@@ -299,7 +301,7 @@ export async function isBuildRunning(
   }>,
 ): Promise<boolean> {
   const { scope, buildId, isProcessAlive = _isProcessAlive } = options;
-  const io = makeEffectiveRecordIo(options.io);
+  const io = createEffectiveRecordIo(options.io);
   const lockPath = join(
     scope.birdHome,
     createBuildRef({ scope, buildId }).collection,
@@ -326,7 +328,7 @@ export async function withWorkspaceBuildLock<TResult>(
   options: Readonly<WithWorkspaceBuildLockOptions<TResult>>,
 ): Promise<TResult> {
   const { scope, buildId, isProcessAlive = _isProcessAlive, run } = options;
-  const io = makeEffectiveRecordIo(options.io);
+  const io = createEffectiveRecordIo(options.io);
   const owner = _LOCK_OWNER_SCHEMA.parse({
     version: 1,
     buildId,

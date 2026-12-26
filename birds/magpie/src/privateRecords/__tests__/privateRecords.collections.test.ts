@@ -36,7 +36,7 @@ import {
   createRecordDirectory,
 } from "../recordDirectoryHelpers.ts";
 import { withRecordLock } from "../recordLockHelpers.ts";
-import { makeEffectiveRecordIo } from "../recordPrimitivesHelpers.ts";
+import { createEffectiveRecordIo } from "../recordPrimitivesHelpers.ts";
 import {
   publishExclusiveRecordFile,
   replaceRecordFile,
@@ -44,7 +44,7 @@ import {
 import { readRecordFile } from "../recordReadHelpers.ts";
 
 const BUILD_REMEDY = "Start a new build with --magpie-build <plan-id>.";
-const io = makeEffectiveRecordIo();
+const io = createEffectiveRecordIo();
 
 afterEach(cleanupCheckpointTestFixtures);
 
@@ -75,7 +75,7 @@ function _replaceBuildFile(
   options: Readonly<{ ref: RecordRef; json: string; recordIo?: RecordIo }>,
 ): ReturnType<typeof replaceRecordFile> {
   const { ref, json } = options;
-  const effectiveIo = makeEffectiveRecordIo(options.recordIo);
+  const effectiveIo = createEffectiveRecordIo(options.recordIo);
   return withRecordLock({
     ref,
     io: effectiveIo,

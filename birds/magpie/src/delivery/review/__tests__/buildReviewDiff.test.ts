@@ -17,7 +17,7 @@ import {
   writeFiles,
   type RejectedFix,
 } from "../../undo/__tests__/undoTestHelpers.ts";
-import { MAX_REVIEW_DIFF_BYTES, buildReviewDiff } from "../buildReviewDiff.ts";
+import { MAX_REVIEW_DIFF_BYTES, createReviewDiff } from "../buildReviewDiff.ts";
 
 const _BUILD_ID = "b".repeat(32);
 
@@ -28,11 +28,11 @@ afterEach(async () => {
 
 /** Builds the diff between a project's snapshot and its current files. */
 async function _buildDiff(
-  project: Readonly<RejectedFix>,
-  maxBytes?: number,
-): ReturnType<typeof buildReviewDiff> {
+  options: Readonly<{ project: Readonly<RejectedFix>; maxBytes?: number }>,
+): ReturnType<typeof createReviewDiff> {
+  const { project, maxBytes } = options;
   const { scope, pending } = project;
-  return buildReviewDiff({
+  return createReviewDiff({
     scope,
     buildId: _BUILD_ID,
     startGuardRunId: pending.guardRunId,
@@ -52,7 +52,7 @@ async function _expectNoCopies(project: Readonly<RejectedFix>): Promise<void> {
 describe("buildReviewDiff", () => {
   it("shows every kind of change under the project's own paths", async () => {
     const project = await createRejectedFix();
-    const diff = await _buildDiff(project);
+    const diff = await _buildDiff({ project });
 
     expect(diff.leftOut).toEqual([]);
     expect(diff.includedPaths).toEqual([
@@ -95,11 +95,14 @@ deleted file mode 100644
       git: true,
       files: { ".gitattributes": "* binary\n" },
       applyFix: async (cwd) => {
-        await writeFiles(cwd, { "src/date.ts": "\u001b[31mreturn 1\n" });
+        await writeFiles({
+          cwd,
+          files: { "src/date.ts": "\u001b[31mreturn 1\n" },
+        });
         await writeFile(join(cwd, ".git/config"), "[diff]\nnoprefix = true\n");
       },
     });
-    const diff = await _buildDiff(project);
+    const diff = await _buildDiff({ project });
     expect(diff.includedPaths).toEqual(["src/date.ts"]);
     expect(diff.text).toContain("+++ b/src/date.ts\n@@ -1 +1 @@\n");
   });
@@ -109,14 +112,17 @@ deleted file mode 100644
       git: true,
       files: { ".gitignore": "*.key\n", ".env": "TOKEN=before\n" },
       applyFix: (cwd) => {
-        return writeFiles(cwd, {
-          "src/date.ts": "fixed\n",
-          ".env": "TOKEN=after\n",
-          "my.key": "TOKEN=key\n",
+        return writeFiles({
+          cwd,
+          files: {
+            "src/date.ts": "fixed\n",
+            ".env": "TOKEN=after\n",
+            "my.key": "TOKEN=key\n",
+          },
         });
       },
     });
-    const diff = await _buildDiff(project);
+    const diff = await _buildDiff({ project });
     expect(diff.includedPaths).toEqual(["src/date.ts"]);
     expect(diff.text).not.toMatch(/TOKEN|\.env|my\.key/);
   });
@@ -125,23 +131,26 @@ deleted file mode 100644
     const project = await createRejectedFix({
       files: { "a.ts": "a\n", "b.ts": "b\n", "c.ts": "c\n" },
       applyFix: (cwd) => {
-        return writeFiles(cwd, {
-          "a.ts": "ä\n",
-          "b.ts": `${"é".repeat(400)}\n`,
-          "c.ts": "ç\n",
+        return writeFiles({
+          cwd,
+          files: {
+            "a.ts": "ä\n",
+            "b.ts": `${"é".repeat(400)}\n`,
+            "c.ts": "ç\n",
+          },
         });
       },
     });
-    const all = await _buildDiff(project);
+    const all = await _buildDiff({ project });
     expect(all.includedPaths).toEqual(["a.ts", "b.ts", "c.ts"]);
     const numBytes = Buffer.byteLength(all.text);
-    expect(await _buildDiff(project, numBytes)).toEqual(all);
+    expect(await _buildDiff({ project, maxBytes: numBytes })).toEqual(all);
 
-    const cut = await _buildDiff(project, numBytes - 1);
+    const cut = await _buildDiff({ project, maxBytes: numBytes - 1 });
     expect(cut.includedPaths).toEqual(["a.ts", "b.ts"]);
     expect(all.text.startsWith(cut.text)).toBe(true);
 
-    const small = await _buildDiff(project, 300);
+    const small = await _buildDiff({ project, maxBytes: 300 });
     expect(small.includedPaths).toEqual(["a.ts"]);
     expect(small.leftOut).toEqual([
       { path: "b.ts", reason: expect.stringMatching(/no room/) },
@@ -153,13 +162,16 @@ deleted file mode 100644
   it("limits the diff to 64 KiB", async () => {
     const project = await createRejectedFix({
       applyFix: (cwd) => {
-        return writeFiles(cwd, {
-          "src/date.ts": "fixed\n",
-          "src/huge.ts": "x\n".repeat(200_000),
+        return writeFiles({
+          cwd,
+          files: {
+            "src/date.ts": "fixed\n",
+            "src/huge.ts": "x\n".repeat(200_000),
+          },
         });
       },
     });
-    const diff = await _buildDiff(project);
+    const diff = await _buildDiff({ project });
     expect(MAX_REVIEW_DIFF_BYTES).toBe(65_536);
     expect(diff.includedPaths).toEqual(["src/date.ts"]);
     expect(diff.leftOut).toMatchObject([{ path: "src/huge.ts" }]);
@@ -170,10 +182,10 @@ deleted file mode 100644
       applyFix: async (cwd) => {
         await writeFile(join(cwd, "a.bin"), Buffer.from([0, 1, 2, 0]));
         await writeFile(join(cwd, "latin.txt"), Buffer.from([0x63, 0xe9, 10]));
-        await writeFiles(cwd, { "z.ts": "z\n", empty: "" });
+        await writeFiles({ cwd, files: { "z.ts": "z\n", empty: "" } });
       },
     });
-    const diff = await _buildDiff(project);
+    const diff = await _buildDiff({ project });
     expect(diff.includedPaths).toEqual(["empty", "z.ts"]);
     expect(diff.leftOut).toEqual([
       { path: "a.bin", reason: expect.stringMatching(/binary/) },
@@ -189,10 +201,13 @@ deleted file mode 100644
     const project = await createRejectedFix({
       files: { "a.ts": `${name}\n${lines}\nold\n` },
       applyFix: (cwd) => {
-        return writeFiles(cwd, { "a.ts": `${name}\n${lines}\nnew\n` });
+        return writeFiles({
+          cwd,
+          files: { "a.ts": `${name}\n${lines}\nnew\n` },
+        });
       },
     });
-    const diff = await _buildDiff(project);
+    const diff = await _buildDiff({ project });
     expect(diff.leftOut).toEqual([]);
     expect(diff.text).toMatch(/^@@ .* @@ function é+$/m);
   });
@@ -200,7 +215,7 @@ deleted file mode 100644
   it("lists every file if Git is not there", async () => {
     const project = await createRejectedFix();
     vi.stubEnv("PATH", join(project.root, "nothing"));
-    const diff = await _buildDiff(project);
+    const diff = await _buildDiff({ project });
 
     expect(diff).toMatchObject({ text: "", includedPaths: [] });
     expect(diff.leftOut).toHaveLength(5);
@@ -211,10 +226,10 @@ deleted file mode 100644
   it("shows a name with a line break on one line", async () => {
     const project = await createRejectedFix({
       applyFix: (cwd) => {
-        return writeFiles(cwd, { "a\n+++ b/evil.ts": "text\n" });
+        return writeFiles({ cwd, files: { "a\n+++ b/evil.ts": "text\n" } });
       },
     });
-    const { text } = await _buildDiff(project);
+    const { text } = await _buildDiff({ project });
     expect(text).toContain("+++ b/a\\n+++ b/evil.ts\n");
     expect(text).not.toMatch(/^\+\+\+ b\/evil/m);
   });
@@ -226,7 +241,9 @@ deleted file mode 100644
       const content = await readFile(join(filesDirectory, name), "utf8");
       await writeFile(join(filesDirectory, name), content.toUpperCase());
     }
-    await expect(_buildDiff(project)).rejects.toThrow(/src\/date\.ts.*damaged/);
+    await expect(_buildDiff({ project })).rejects.toThrow(
+      /src\/date\.ts.*damaged/,
+    );
     await _expectNoCopies(project);
   });
 
@@ -237,7 +254,7 @@ deleted file mode 100644
     await writeFile(secretPath, "SECRET\n");
     await rm(datePath);
     await symlink(secretPath, datePath);
-    await expect(_buildDiff(project)).rejects.toThrow(/src\/date\.ts/);
+    await expect(_buildDiff({ project })).rejects.toThrow(/src\/date\.ts/);
     await _expectNoCopies(project);
   });
 
@@ -251,7 +268,7 @@ deleted file mode 100644
 
     // The leftover folder does not close the build's record.
     await readBuild({ scope, buildId: _BUILD_ID });
-    expect((await _buildDiff(project)).includedPaths).toHaveLength(5);
+    expect((await _buildDiff({ project })).includedPaths).toHaveLength(5);
     await _expectNoCopies(project);
   });
 });

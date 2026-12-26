@@ -138,7 +138,10 @@ function _formatFix(
 }
 
 /** Formats a titled list, or nothing for an empty one. */
-function _formatSection(title: string, lines: readonly string[]): string[] {
+function _formatSection(
+  options: Readonly<{ title: string; lines: readonly string[] }>,
+): string[] {
+  const { title, lines } = options;
   return lines.length === 0 ? [] : [title, ...lines];
 }
 
@@ -175,12 +178,24 @@ export function formatReportForTerminal(
       ? []
       : [`Pull request: ${escapeForDisplay(pullRequestUrl)}`]),
     `Goal: ${escapeForDisplay(goal)}`,
-    ..._formatSection("Tasks:", tasks.flatMap(_formatTask)),
-    ..._formatSection("Criteria:", criteria.flatMap(_formatCriterion)),
-    ..._formatSection("Checks:", checks.map(_formatCheck)),
-    ..._formatSection("Review:", reviewRounds.map(_formatRound)),
-    ..._formatSection("Findings:", findings.flatMap(formatFinding)),
-    ..._formatSection("Accepted changes:", handEdits.map(_formatHandEdit)),
+    ..._formatSection({ title: "Tasks:", lines: tasks.flatMap(_formatTask) }),
+    ..._formatSection({
+      title: "Criteria:",
+      lines: criteria.flatMap(_formatCriterion),
+    }),
+    ..._formatSection({ title: "Checks:", lines: checks.map(_formatCheck) }),
+    ..._formatSection({
+      title: "Review:",
+      lines: reviewRounds.map(_formatRound),
+    }),
+    ..._formatSection({
+      title: "Findings:",
+      lines: findings.flatMap(formatFinding),
+    }),
+    ..._formatSection({
+      title: "Accepted changes:",
+      lines: handEdits.map(_formatHandEdit),
+    }),
     ...(stop === undefined
       ? []
       : [
@@ -188,12 +203,12 @@ export function formatReportForTerminal(
           ..._formatFailingIds(stop),
           ..._formatFix({ stop, buildId }),
         ]),
-    ..._formatSection(
-      "Private records:",
-      directories.map((directory) => {
+    ..._formatSection({
+      title: "Private records:",
+      lines: directories.map((directory) => {
         return `  ${escapeForDisplay(directory)}`;
       }),
-    ),
+    }),
     ..._formatResultOffer(result),
     ...(result.publication === undefined
       ? []

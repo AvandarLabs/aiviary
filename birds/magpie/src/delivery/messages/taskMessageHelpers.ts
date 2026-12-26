@@ -57,7 +57,7 @@ function _buildWithCounts(
   options: Readonly<FirstTaskMessageOptions & MessageCounts>,
 ): string {
   const { draft, earlierWork, findingCount, changeCount } = options;
-  const data = {
+  const taskData = {
     goal: draft.spec.goal,
     chosenApproach: draft.selectedApproach,
     assumptions: draft.assumptions,
@@ -69,11 +69,11 @@ function _buildWithCounts(
     currentTask: _getTask(options).id,
   };
   if (earlierWork === undefined) {
-    return `${_FIRST_MESSAGE_RULES}\n\nBUILD_DATA=${JSON.stringify(data)}`;
+    return `${_FIRST_MESSAGE_RULES}\n\nBUILD_DATA=${JSON.stringify(taskData)}`;
   }
   const { finishedTasks, acceptedChanges } = earlierWork;
   const resumedData = {
-    ...data,
+    ...taskData,
     finishedTasks,
     acceptedChanges: acceptedChanges.slice(0, changeCount),
     omittedAcceptedChanges: acceptedChanges.length - changeCount,
@@ -116,24 +116,31 @@ export function buildFirstTaskMessage(
 ): string {
   const { draft, earlierWork } = options;
   const numChanges = earlierWork?.acceptedChanges.length ?? 0;
-  const build = (counts: Readonly<MessageCounts>): string => {
+  const buildMessageWithCounts = (counts: Readonly<MessageCounts>): string => {
     return _buildWithCounts({ ...options, ...counts });
   };
   const findingCount = _findLargestCount({
     lowest: 0,
     highest: draft.findings.length,
     fits: (count) => {
-      return _doesFit(build({ findingCount: count, changeCount: numChanges }));
+      return _doesFit(
+        buildMessageWithCounts({
+          findingCount: count,
+          changeCount: numChanges,
+        }),
+      );
     },
   });
   const changeCount = _findLargestCount({
     lowest: 0,
     highest: numChanges,
     fits: (count) => {
-      return _doesFit(build({ findingCount, changeCount: count }));
+      return _doesFit(
+        buildMessageWithCounts({ findingCount, changeCount: count }),
+      );
     },
   });
-  const message = build({ findingCount, changeCount });
+  const message = buildMessageWithCounts({ findingCount, changeCount });
   if (!_doesFit(message)) {
     throw Object.assign(
       new Error("This plan is too long for one message to the model."),
@@ -176,11 +183,11 @@ export function buildNextTaskMessage(
       return link.criterionId;
     }),
   );
-  const data = {
+  const taskData = {
     task,
     criteria: options.draft.spec.criteria.filter((criterion) => {
       return criterionIds.has(criterion.id);
     }),
   };
-  return `${_NEXT_MESSAGE_PREFIX}${JSON.stringify(data)}`;
+  return `${_NEXT_MESSAGE_PREFIX}${JSON.stringify(taskData)}`;
 }

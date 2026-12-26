@@ -65,7 +65,7 @@ async function _captureCurrentFiles(run: UndoRun): Promise<TreeState> {
       fixFiles.push(file);
     }
   }
-  const current = await captureTreeState({
+  const currentTree = await captureTreeState({
     scope: run.scope,
     retained: {
       files: [...before.files, ...fixFiles],
@@ -79,10 +79,10 @@ async function _captureCurrentFiles(run: UndoRun): Promise<TreeState> {
     }),
   );
   return {
-    files: listComparedFiles({ before, after: current }).filter((file) => {
+    files: listComparedFiles({ before, after: currentTree }).filter((file) => {
       return !tempPaths.has(file.path);
     }),
-    absent: current.absent,
+    absent: currentTree.absent,
   };
 }
 
@@ -94,9 +94,9 @@ async function _captureCurrentFiles(run: UndoRun): Promise<TreeState> {
  */
 export async function checkProjectFiles(run: UndoRun): Promise<void> {
   const { before, after } = run.pending;
-  const current = await _captureCurrentFiles(run);
+  const currentTree = await _captureCurrentFiles(run);
   const unsettledPaths = new Set(
-    _listPaths(diffTreeStates({ before, after: current })),
+    _listPaths(diffTreeStates({ before, after: currentTree })),
   );
   run.unsettledPaths = unsettledPaths;
   const fixPaths = new Set(
@@ -106,7 +106,7 @@ export async function checkProjectFiles(run: UndoRun): Promise<void> {
   );
   const outsideChanges = diffTreeStates({
     before: after,
-    after: current,
+    after: currentTree,
   }).filter(({ path }) => {
     return !fixPaths.has(path) || unsettledPaths.has(path);
   });
@@ -126,16 +126,16 @@ export async function checkProjectFiles(run: UndoRun): Promise<void> {
 export async function checkRestoredFiles(run: UndoRun): Promise<void> {
   const { before } = run.pending;
   const { files, absent } = before;
-  const current = await captureTreeState({
+  const currentTree = await captureTreeState({
     scope: run.scope,
     retained: { files, absent },
   });
   const absentBefore = new Set(before.absent);
-  const missingPaths = current.absent.filter((path) => {
+  const missingPaths = currentTree.absent.filter((path) => {
     return !absentBefore.has(path);
   });
   const paths = new Set([
-    ..._listPaths(diffTreeStates({ before, after: current })),
+    ..._listPaths(diffTreeStates({ before, after: currentTree })),
     ...missingPaths,
   ]);
   if (paths.size > 0) {

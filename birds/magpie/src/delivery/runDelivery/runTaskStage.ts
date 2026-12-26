@@ -44,9 +44,9 @@ const _FULL_RUN_NOTICES: Readonly<Record<FullRunKind, string>> = {
 
 /** Prints one line per check result. */
 export function reportRows(
-  context: DeliveryContext,
-  rows: readonly CheckRow[],
+  options: Readonly<{ context: DeliveryContext; rows: readonly CheckRow[] }>,
 ): void {
+  const { context, rows } = options;
   rows.forEach((row) => {
     context.report(`  ${row.id}: ${formatCheckRow(row)}`);
   });
@@ -69,7 +69,7 @@ async function _measure(
     kind: "measurement",
     checks,
   });
-  reportRows(context, result.step.rows);
+  reportRows({ context, rows: result.step.rows });
   return result.step.outcome === "measured"
     ? result
     : stopAfterStep({ context, conversation, result });
@@ -181,7 +181,10 @@ async function _saveTask(
 }
 
 /** Says what a task proved and which of its changes were not planned. */
-function _reportTask(context: DeliveryContext, task: Readonly<TaskRecord>) {
+function _reportTask(
+  options: Readonly<{ context: DeliveryContext; task: Readonly<TaskRecord> }>,
+) {
+  const { context, task } = options;
   const { taskId, isVerified, changedPaths, outsidePlan } = task;
   context.report(
     isVerified
@@ -228,7 +231,7 @@ async function _runTask(options: Readonly<TaskPosition>): Promise<void> {
   });
   session.hasPlan = true;
   const { outcome, rows } = result.step;
-  reportRows(context, rows);
+  reportRows({ context, rows });
   if (outcome !== "verified" && outcome !== "omitted") {
     await stopAfterStep({ context, conversation, result });
   }
@@ -240,7 +243,7 @@ async function _runTask(options: Readonly<TaskPosition>): Promise<void> {
       isVerified: outcome === "verified",
     },
   });
-  _reportTask(context, savedTask);
+  _reportTask({ context, task: savedTask });
 }
 
 /** Records the checks that a later task still has to make pass. */
@@ -328,13 +331,13 @@ async function _runFullRun(
       reason: "The output of a check was lost, so this run does not count.",
     });
   }
-  await context.save((current) => {
+  await context.save((currentRecord) => {
     return {
-      ...current,
+      ...currentRecord,
       [rowsField]: result.step.rows,
       isRerunDue: _hasEveryResult({ checks, result })
         ? false
-        : current.isRerunDue,
+        : currentRecord.isRerunDue,
     };
   });
   await _assertRequiredChecksPassed({ session, result, mustPassIds });

@@ -1,7 +1,7 @@
 import { readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
+import { createBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
 import {
   openLedger,
   readEvidence,
@@ -75,7 +75,7 @@ async function _runInterruptedFix(
   const { onAuthorize, onExecute, isTimeout = false } = interruption;
   const setup = await createBuildHarness({
     steps: [
-      makeBuildStep({
+      createBuildStep({
         checks: [_DATES, _FINDING],
         requiresFailing: _FINDING.id,
       }),
@@ -115,7 +115,7 @@ async function _runInterruptedFix(
 describe("bindGuards build outcomes", () => {
   it("reports a check that stays red as failed", async () => {
     const { harness } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
       exits: { baseline: [1], completion: [1] },
     });
 
@@ -134,7 +134,7 @@ describe("bindGuards build outcomes", () => {
 
   it("reports an answer that was cut short as unverified", async () => {
     const { harness } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
     });
 
     await runBuildPrompt({ harness, stopReason: "length" });
@@ -148,8 +148,8 @@ describe("bindGuards build outcomes", () => {
   it("reports a step without checks as omitted, unless its answer broke off", async () => {
     const { harness } = await createBuildHarness({
       steps: [
-        makeBuildStep({ stepNumber: 1 }),
-        makeBuildStep({ stepNumber: 2 }),
+        createBuildStep({ stepNumber: 1 }),
+        createBuildStep({ stepNumber: 2 }),
       ],
     });
 
@@ -170,7 +170,7 @@ describe("bindGuards build outcomes", () => {
     const deadlines: Array<() => void> = [];
     let elapsedMs = 0;
     const { harness } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
       bindOverrides: {
         now: () => {
           return elapsedMs;
@@ -188,7 +188,7 @@ describe("bindGuards build outcomes", () => {
 
     elapsedMs = WALL_BUDGET_MS;
     deadlines[0]?.();
-    await emitSettled(harness, true);
+    await emitSettled({ harness, aborted: true });
 
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "stopped",
@@ -201,12 +201,12 @@ describe("bindGuards build outcomes", () => {
     "reports an abort as stopped, with checks $checks",
     async ({ checks }) => {
       const { harness } = await createBuildHarness({
-        steps: [makeBuildStep({ checks })],
+        steps: [createBuildStep({ checks })],
       });
       await emitRunStart(harness);
 
       await abortFakeAgentSession(harness.ctxHandle.ctx["sessionManager"]);
-      await emitSettled(harness, true);
+      await emitSettled({ harness, aborted: true });
 
       expect(getBuildStatuses(harness).at(-1)).toMatchObject({
         outcome: "stopped",
@@ -217,7 +217,7 @@ describe("bindGuards build outcomes", () => {
 
   it("reports an abort while the first checks run as stopped", async () => {
     const { harness } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
       bindOverrides: {
         openLedgerFn: async (run) => {
           await abortFakeAgentSession(harness.ctxHandle.ctx["sessionManager"]);
@@ -227,7 +227,7 @@ describe("bindGuards build outcomes", () => {
     });
 
     await emitRunStart(harness);
-    await emitSettled(harness, true);
+    await emitSettled({ harness, aborted: true });
 
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "stopped",
@@ -239,7 +239,7 @@ describe("bindGuards build outcomes", () => {
     "reports an abort inside a first check as stopped, with $requiresFailing",
     async (stepOverrides) => {
       const { harness, openLedgerFn } = await createBuildHarness({
-        steps: [makeBuildStep({ checks: [_DATES], ...stepOverrides })],
+        steps: [createBuildStep({ checks: [_DATES], ...stepOverrides })],
         bindOverrides: {
           runChecksFn: runChecks,
           createBashToolFn: () => {
@@ -256,7 +256,7 @@ describe("bindGuards build outcomes", () => {
       });
 
       await emitRunStart(harness);
-      await emitSettled(harness, true);
+      await emitSettled({ harness, aborted: true });
 
       expect(getBuildStatuses(harness).at(-1)).toMatchObject({
         outcome: "stopped",
@@ -273,7 +273,7 @@ describe("bindGuards build outcomes", () => {
 
   it("reports an aborted first pass as stopped", async () => {
     const { harness } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
       bindOverrides: {
         runChecksFn: async ({ phase, attempt }) => {
           await abortFakeAgentSession(harness.ctxHandle.ctx["sessionManager"]);
@@ -290,7 +290,7 @@ describe("bindGuards build outcomes", () => {
     });
 
     await emitRunStart(harness);
-    await emitSettled(harness, true);
+    await emitSettled({ harness, aborted: true });
 
     expect(getBuildStatuses(harness).at(-1)).toMatchObject({
       outcome: "stopped",
@@ -300,7 +300,7 @@ describe("bindGuards build outcomes", () => {
 
   it("reports nothing after a runtime failure", async () => {
     const { harness } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
     });
     await emitRunStart(harness);
 
@@ -310,7 +310,7 @@ describe("bindGuards build outcomes", () => {
       message: "The model lease was lost.",
       fix: "Relaunch.",
     });
-    await emitSettled(harness);
+    await emitSettled({ harness });
 
     expect(getBuildStatuses(harness)).toMatchObject([{ phase: "ready" }]);
   });
@@ -336,7 +336,7 @@ describe("bindGuards build outcomes", () => {
     },
   ])("reports a ledger that $name as stopped", async ({ openLedgerFn }) => {
     const { harness } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
       bindOverrides: { openLedgerFn },
     });
 
@@ -350,7 +350,7 @@ describe("bindGuards build outcomes", () => {
   it("settles once, after the ledger is closed", async () => {
     const close = vi.fn<Ledger["close"]>();
     const { harness } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_DATES] })],
+      steps: [createBuildStep({ checks: [_DATES] })],
       bindOverrides: {
         openLedgerFn: async (run) => {
           const ledger = await openLedger(run);
@@ -361,7 +361,7 @@ describe("bindGuards build outcomes", () => {
     });
 
     await runBuildPrompt({ harness });
-    await emitSettled(harness);
+    await emitSettled({ harness });
 
     const { setStatus } = harness.ctxHandle;
     const settledOrders = setStatus.mock.calls.flatMap((call, index) => {
@@ -383,7 +383,7 @@ describe("bindGuards build fixes", () => {
     async (exitCode) => {
       const { harness, openLedgerFn } = await createBuildHarness({
         steps: [
-          makeBuildStep({
+          createBuildStep({
             checks: [_DATES, _FINDING],
             requiresFailing: _FINDING.id,
           }),
@@ -409,7 +409,7 @@ describe("bindGuards build fixes", () => {
   it.each([1, 125])("starts a fix whose check exits %i", async (exitCode) => {
     const { harness } = await createBuildHarness({
       steps: [
-        makeBuildStep({
+        createBuildStep({
           checks: [_DATES, _FINDING],
           requiresFailing: _FINDING.id,
         }),
@@ -439,7 +439,7 @@ describe("bindGuards build fixes", () => {
   ])("does not start a fix whose check $name", async ({ finding, detail }) => {
     const { harness } = await createBuildHarness({
       steps: [
-        makeBuildStep({
+        createBuildStep({
           checks: [_DATES, finding],
           requiresFailing: finding.id,
         }),
@@ -509,7 +509,7 @@ describe("bindGuards build fixes", () => {
   it("reports a fix as unverified when an earlier check did not finish", async () => {
     const { harness } = await createBuildHarness({
       steps: [
-        makeBuildStep({
+        createBuildStep({
           checks: [_DATES, _FINDING],
           requiresFailing: _FINDING.id,
         }),
@@ -532,7 +532,7 @@ describe("bindGuards build fixes", () => {
   it("reports a fix as unverified when its check changed files", async () => {
     const { fixture, harness } = await createBuildHarness({
       steps: [
-        makeBuildStep({
+        createBuildStep({
           checks: [_FINDING],
           requiresFailing: _FINDING.id,
         }),

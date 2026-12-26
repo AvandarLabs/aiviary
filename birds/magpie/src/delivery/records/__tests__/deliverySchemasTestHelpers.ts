@@ -92,7 +92,10 @@ export function findIssuePaths(change: (build: BuildRecord) => void): string[] {
 }
 
 /** Reads the object at a dotted path of a record. */
-export function readPart(build: BuildRecord, keys: readonly string[]): object {
+export function readPart(
+  options: Readonly<{ build: BuildRecord; keys: readonly string[] }>,
+): object {
+  const { build, keys } = options;
   return keys.reduce<object>((parent, key) => {
     return Reflect.get(parent, key);
   }, build);

@@ -146,15 +146,21 @@ function _findRepositoryObstacles(
 }
 
 /** Counts files in words. */
-function _formatCount(count: number, noun: string): string {
+function _formatCount(
+  options: Readonly<{ count: number; noun: string }>,
+): string {
+  const { count, noun } = options;
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
 /** Lists the IDs of the findings with one status. */
 function _listFindingIds(
-  build: Readonly<BuildRecord>,
-  status: "open" | "unverified",
+  options: Readonly<{
+    build: Readonly<BuildRecord>;
+    status: "open" | "unverified";
+  }>,
 ): string {
+  const { build, status } = options;
   return build.rounds
     .flatMap((round) => {
       return round.findings;
@@ -181,8 +187,8 @@ function _listDraftReasons(options: Readonly<DeriveOfferOptions>): string[] {
       return criterion.isVerified ? [] : [criterion.criterionId];
     })
     .join(", ");
-  const openIds = _listFindingIds(build, "open");
-  const unverifiedIds = _listFindingIds(build, "unverified");
+  const openIds = _listFindingIds({ build, status: "open" });
+  const unverifiedIds = _listFindingIds({ build, status: "unverified" });
   const isReviewIncomplete = build.rounds.some((round) => {
     return round.status === "incomplete";
   });
@@ -202,12 +208,12 @@ function _listDraftReasons(options: Readonly<DeriveOfferOptions>): string[] {
     ...(mixedPaths.length === 0
       ? []
       : [
-          `${_formatCount(mixedPaths.length, "file")} that the build changed already had uncommitted edits before the build. This change holds what is left of them.`,
+          `${_formatCount({ count: mixedPaths.length, noun: "file" })} that the build changed already had uncommitted edits before the build. This change holds what is left of them.`,
         ]),
     ...(leftOutPaths.length === 0
       ? []
       : [
-          `${_formatCount(leftOutPaths.length, "uncommitted file")} of the working folder stayed out, so the checks may have used more than this change.`,
+          `${_formatCount({ count: leftOutPaths.length, noun: "uncommitted file" })} of the working folder stayed out, so the checks may have used more than this change.`,
         ]),
   ];
 }

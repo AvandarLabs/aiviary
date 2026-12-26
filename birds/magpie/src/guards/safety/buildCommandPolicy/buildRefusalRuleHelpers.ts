@@ -3,7 +3,7 @@ import type { ShellAction, ShellWord } from "../safety.types.ts";
 import {
   createLiteralWord,
   isDynamicWord,
-  makeBuildRefusalFromLabel,
+  createBuildRefusalFromLabel,
   type CommandContext,
 } from "../shellWrapperRuleHelpers/wrapperContextHelpers.ts";
 import {
@@ -70,7 +70,7 @@ function _extractGitOptionRefusals(
   if (subcommand === "grep") {
     return _isGrepStartingProgram(args)
       ? [
-          makeBuildRefusalFromLabel({
+          createBuildRefusalFromLabel({
             label: "git grep -O",
             hint: "It starts a program. Leave it out to print the matches.",
           }),
@@ -84,7 +84,7 @@ function _extractGitOptionRefusals(
   });
   return hasOutputOption
     ? [
-        makeBuildRefusalFromLabel({
+        createBuildRefusalFromLabel({
           label: `git ${subcommand} --output`,
           hint: "To save the result, redirect it to a file.",
         }),
@@ -107,7 +107,7 @@ function _extractGitRefusals(
         args: subcommandArgs,
       })
     : [
-        makeBuildRefusalFromLabel({
+        createBuildRefusalFromLabel({
           label: "git",
           hint: `Allowed Git commands: ${[...READ_ONLY_GIT_SUBCOMMANDS].join(", ")}.`,
         }),
@@ -179,7 +179,7 @@ export function extractBuildRefusals(
     return _extractGitRefusals({ args, ctx });
   }
   if (CODE_HOST_COMMANDS.has(name)) {
-    return [makeBuildRefusalFromLabel({ label: name })];
+    return [createBuildRefusalFromLabel({ label: name })];
   }
   if (!_isPublishing({ name, args })) {
     return [];
@@ -188,7 +188,7 @@ export function extractBuildRefusals(
     return !isDynamicWord(word);
   });
   return [
-    makeBuildRefusalFromLabel({
+    createBuildRefusalFromLabel({
       label: `publishing with ${name}`,
       hint: _isPublishing({ name, args: literalArgs })
         ? undefined

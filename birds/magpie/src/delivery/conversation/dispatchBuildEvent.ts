@@ -43,7 +43,10 @@ const _ABORTED_OUTCOMES: ReadonlySet<StepOutcome> = new Set([
 ]);
 
 /** Fails the running step, or the idle child, and closes it. */
-function _fail(state: BuildConversationState, reason: string): void {
+function _fail(
+  options: Readonly<{ state: BuildConversationState; reason: string }>,
+): void {
+  const { state, reason } = options;
   failRpcChild({ state, error: new Error(reason) });
 }
 
@@ -69,25 +72,34 @@ function _completeStep(
  * A step has one run, so both must name the same one.
  */
 function _onStepStatus(
-  state: BuildConversationState,
-  status: Exclude<BuildStatus, { phase: "ready" }>,
+  options: Readonly<{
+    state: BuildConversationState;
+    status: Exclude<BuildStatus, { phase: "ready" }>;
+  }>,
 ): void {
+  const { state, status } = options;
   const { activeStep } = state;
   if (activeStep === undefined || activeStep.settledStatus !== undefined) {
-    _fail(state, "The build child sent a status that no step expects.");
+    _fail({
+      state,
+      reason: "The build child sent a status that no step expects.",
+    });
     return;
   }
   if (status.stepNumber !== activeStep.stepNumber) {
-    _fail(
+    _fail({
       state,
-      `The build child sent the status of step ${status.stepNumber} during step ${activeStep.stepNumber}.`,
-    );
+      reason: `The build child sent the status of step ${status.stepNumber} during step ${activeStep.stepNumber}.`,
+    });
     return;
   }
   const { snapshotRunId } = activeStep;
   if (status.phase === "snapshot") {
     if (snapshotRunId !== undefined) {
-      _fail(state, "The build child sent a second snapshot of one step.");
+      _fail({
+        state,
+        reason: "The build child sent a second snapshot of one step.",
+      });
       return;
     }
     activeStep.snapshotRunId = status.guardRunId;
@@ -95,7 +107,7 @@ function _onStepStatus(
     return;
   }
   if (snapshotRunId !== undefined && status.guardRunId !== snapshotRunId) {
-    _fail(state, "The build child sent the status of another run.");
+    _fail({ state, reason: "The build child sent the status of another run." });
     return;
   }
   activeStep.settledStatus = status;
@@ -103,9 +115,9 @@ function _onStepStatus(
 
 /** Accepts this launch's ready status and those of the active step. */
 function _onBuildStatus(
-  state: BuildConversationState,
-  statusText: unknown,
+  options: Readonly<{ state: BuildConversationState; statusText: unknown }>,
 ): void {
+  const { state, statusText } = options;
   const status = parseBuildStatusText(statusText);
   const isOfThisChild =
     status !== undefined &&
@@ -113,7 +125,10 @@ function _onBuildStatus(
     status.nonce === state.nonce &&
     status.cwd === state.scope.cwd;
   if (!isOfThisChild) {
-    _fail(state, "The build child sent a status that is not its own.");
+    _fail({
+      state,
+      reason: "The build child sent a status that is not its own.",
+    });
     return;
   }
   if (status.phase === "ready") {
@@ -121,17 +136,17 @@ function _onBuildStatus(
       completeRpcStartup(state);
       return;
     }
-    _fail(state, "The build child sent a second ready status.");
+    _fail({ state, reason: "The build child sent a second ready status." });
     return;
   }
-  _onStepStatus(state, status);
+  _onStepStatus({ state, status });
 }
 
 /** Shows a consent question of the running step and sends the answer back. */
 function _onConfirmRequest(
-  state: BuildConversationState,
-  event: RpcEvent,
+  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
 ): void {
+  const { state, event } = options;
   const { activeStep } = state;
   const { id, title, message } = event;
   if (
@@ -142,7 +157,10 @@ function _onConfirmRequest(
     typeof title !== "string" ||
     typeof message !== "string"
   ) {
-    _fail(state, "The build child sent an unexpected confirm request.");
+    _fail({
+      state,
+      reason: "The build child sent an unexpected confirm request.",
+    });
     return;
   }
   activeStep.consentIds.add(id);
@@ -161,14 +179,20 @@ function _onConfirmRequest(
 }
 
 /** Handles one `extension_ui_request` event from the RPC stream. */
-function _onUiRequest(state: BuildConversationState, event: RpcEvent): void {
+function _onUiRequest(
+  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+): void {
+  const { state, event } = options;
   const { method, statusKey, statusText } = event;
   if (method === "confirm") {
-    _onConfirmRequest(state, event);
+    _onConfirmRequest({ state, event });
     return;
   }
   if (typeof method === "string" && _UNSUPPORTED_DIALOG_METHODS.has(method)) {
-    _fail(state, `The build child sent an unexpected ${method} request.`);
+    _fail({
+      state,
+      reason: `The build child sent an unexpected ${method} request.`,
+    });
     return;
   }
   if (method !== "setStatus") {
@@ -179,12 +203,15 @@ function _onUiRequest(state: BuildConversationState, event: RpcEvent): void {
     return;
   }
   if (statusKey === MAGPIE_BUILD_STATUS_KEY) {
-    _onBuildStatus(state, statusText);
+    _onBuildStatus({ state, statusText });
   }
 }
 
 /** Accepts one response. It also ends a measurement, which has no agent run. */
-function _onResponse(state: BuildConversationState, event: RpcEvent): void {
+function _onResponse(
+  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+): void {
+  const { state, event } = options;
   const { activeStep } = state;
   const result = checkPromptResponse({
     state,
@@ -193,7 +220,7 @@ function _onResponse(state: BuildConversationState, event: RpcEvent): void {
     expectedDisposition: activeStep?.isMeasurement ? "handled" : "started",
   });
   if (result.kind === "failed") {
-    _fail(state, result.reason);
+    _fail({ state, reason: result.reason });
     return;
   }
   if (result.kind === "ignored" || activeStep === undefined) {
@@ -205,37 +232,55 @@ function _onResponse(state: BuildConversationState, event: RpcEvent): void {
   }
   const { settledStatus } = activeStep;
   if (settledStatus === undefined) {
-    _fail(state, `Step ${activeStep.stepNumber} ended without a status.`);
+    _fail({
+      state,
+      reason: `Step ${activeStep.stepNumber} ended without a status.`,
+    });
     return;
   }
   _completeStep({ state, step: activeStep, status: settledStatus });
 }
 
 /** Ends a model step whose status has arrived and fits how its run ended. */
-function _onAgentSettled(state: BuildConversationState, event: RpcEvent): void {
+function _onAgentSettled(
+  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+): void {
+  const { state, event } = options;
   const { activeStep } = state;
   if (activeStep === undefined || activeStep.isMeasurement) {
-    _fail(state, "The build child settled a model run that nobody started.");
+    _fail({
+      state,
+      reason: "The build child settled a model run that nobody started.",
+    });
     return;
   }
   const { stepNumber, settledStatus, responseReceived } = activeStep;
   if (!responseReceived || settledStatus === undefined) {
-    _fail(state, `Step ${stepNumber} ended without a status.`);
+    _fail({ state, reason: `Step ${stepNumber} ended without a status.` });
     return;
   }
   const { outcome } = settledStatus;
   if (event["aborted"] !== false && !_ABORTED_OUTCOMES.has(outcome)) {
-    _fail(state, `Step ${stepNumber} was aborted but claims to be ${outcome}.`);
+    _fail({
+      state,
+      reason: `Step ${stepNumber} was aborted but claims to be ${outcome}.`,
+    });
     return;
   }
   _completeStep({ state, step: activeStep, status: settledStatus });
 }
 
 /** Reports what the model does and refuses work after a settled status. */
-function _onWorkEvent(state: BuildConversationState, event: RpcEvent): void {
+function _onWorkEvent(
+  options: Readonly<{ state: BuildConversationState; event: RpcEvent }>,
+): void {
+  const { state, event } = options;
   const { activeStep } = state;
   if (activeStep?.settledStatus !== undefined) {
-    _fail(state, `Step ${activeStep.stepNumber} went on after its status.`);
+    _fail({
+      state,
+      reason: `Step ${activeStep.stepNumber} went on after its status.`,
+    });
     return;
   }
   const progress = createProgressFromEvent(event);
@@ -260,22 +305,22 @@ export function dispatchBuildEvent(
   }
   if (type === "extension_error") {
     const message = typeof error === "string" ? error : "Unknown error.";
-    _fail(state, `The build child reported an error: ${message}`);
+    _fail({ state, reason: `The build child reported an error: ${message}` });
     return;
   }
   if (type === "extension_ui_request") {
-    _onUiRequest(state, event);
+    _onUiRequest({ state, event });
     return;
   }
   if (type === "response") {
-    _onResponse(state, event);
+    _onResponse({ state, event });
     return;
   }
   if (type === "agent_settled") {
-    _onAgentSettled(state, event);
+    _onAgentSettled({ state, event });
     return;
   }
   if (_WORK_EVENTS.has(type)) {
-    _onWorkEvent(state, event);
+    _onWorkEvent({ state, event });
   }
 }

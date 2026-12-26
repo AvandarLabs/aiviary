@@ -25,7 +25,7 @@ import {
 import {
   BUILD_TEST_ID,
   BUILD_TEST_NONCE,
-  makeBuildStep,
+  createBuildStep,
   seedBuildFolder,
   writeStepFixture,
 } from "../buildChild/__tests__/buildChildTestHelpers.ts";
@@ -84,7 +84,7 @@ async function _sendStep(
   const { rpc, buildFolder, stepNumber, kind, checks, message } = options;
   await writeStepFixture({
     buildFolder,
-    step: makeBuildStep({ stepNumber, kind, checks: [...checks] }),
+    step: createBuildStep({ stepNumber, kind, checks: [...checks] }),
   });
   const fromIndex = rpc.getEvents().length;
   const response = await rpc.sendCommand({

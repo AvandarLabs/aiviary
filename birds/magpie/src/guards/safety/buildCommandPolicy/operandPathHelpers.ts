@@ -19,19 +19,23 @@ export function isOption(word: Readonly<ShellWord>): boolean {
 
 /** Checks whether `word` may be the value of the option before it. */
 function _mayBeValue(
-  options: Readonly<{ name: string; word: ShellWord; previous?: ShellWord }>,
+  options: Readonly<{
+    name: string;
+    word: ShellWord;
+    previousWord?: ShellWord;
+  }>,
 ): boolean {
-  const { name, word, previous } = options;
-  if (previous === undefined || !/^-./.test(previous.value)) {
+  const { name, word, previousWord: previousWord } = options;
+  if (previousWord === undefined || !/^-./.test(previousWord.value)) {
     return false;
   }
   // npm and pnpm let `true` or `false` follow an option without a value.
   return (
     /^(?:true|false)$/.test(word.value) ||
     !(
-      previous.value.includes("=") ||
-      SHARED_BOOLEAN_OPTIONS.has(previous.value) ||
-      TOOL_BOOLEAN_OPTIONS.get(name)?.has(previous.value)
+      previousWord.value.includes("=") ||
+      SHARED_BOOLEAN_OPTIONS.has(previousWord.value) ||
+      TOOL_BOOLEAN_OPTIONS.get(name)?.has(previousWord.value)
     )
   );
 }
@@ -50,16 +54,16 @@ export function listOperandsFrom(
   const operands: Array<{ index: number; isCertain: boolean }> = [];
   let isSearching = false;
   for (const [index, word] of args.entries()) {
-    const previous = args[index - 1];
+    const previousWord = args[index - 1];
     const isStart = starts.has(index);
     // In `docker --context --context push`, the second one is only a value.
     const isValue =
-      previous !== undefined &&
-      SHARED_VALUE_OPTIONS.has(previous.value) &&
-      !_mayBeValue({ name, word: previous, previous: args[index - 2] });
+      previousWord !== undefined &&
+      SHARED_VALUE_OPTIONS.has(previousWord.value) &&
+      !_mayBeValue({ name, word: previousWord, previousWord: args[index - 2] });
     const canBeOperand: boolean = isSearching && !isOption(word) && !isValue;
     const endsSearch: boolean =
-      canBeOperand && !_mayBeValue({ name, word, previous });
+      canBeOperand && !_mayBeValue({ name, word, previousWord: previousWord });
     const isCertain = endsSearch || (isStart && !isOption(word));
     if (canBeOperand || isCertain) {
       operands.push({ index, isCertain });

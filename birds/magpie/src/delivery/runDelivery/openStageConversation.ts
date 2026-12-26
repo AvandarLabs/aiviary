@@ -7,9 +7,12 @@ import type { DeliveryContext } from "../runStep/runStep.types.ts";
 
 /** Prints what the child does as one line. Its text is already escaped. */
 function _reportProgress(
-  context: DeliveryContext,
-  progress: Readonly<BuildProgress>,
+  options: Readonly<{
+    context: DeliveryContext;
+    progress: Readonly<BuildProgress>;
+  }>,
 ): void {
+  const { context, progress } = options;
   if (progress.kind === "compaction") {
     context.report("  Shortening the conversation...");
     return;
@@ -29,7 +32,7 @@ export async function openStageConversation(
     buildId: getBuild().record.buildId,
     askConsent,
     onProgress: (progress) => {
-      _reportProgress(context, progress);
+      _reportProgress({ context, progress });
     },
     signal,
     env,

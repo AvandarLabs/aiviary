@@ -10,7 +10,7 @@ const _GREEN: CheckRow = { id: "dates", exitCode: 0 };
 const _TIMED_OUT: CheckRow = { id: "dates", failureKind: "timeout" };
 
 /** Creates evidence of a fix that turned `dates` green. */
-function _makeEvidence(
+function _createEvidence(
   overrides: Readonly<
     Partial<StepEvidence> & {
       lastPhase?: CheckResult["phase"];
@@ -62,18 +62,18 @@ function _findProblem(
 describe("findEvidenceProblem", () => {
   it("accepts evidence that fits the outcome", () => {
     expect(
-      _findProblem({ outcome: "verified", evidence: _makeEvidence() }),
+      _findProblem({ outcome: "verified", evidence: _createEvidence() }),
     ).toBeUndefined();
     expect(
       _findProblem({
         outcome: "failed",
-        evidence: _makeEvidence({ verdict: "failed", rows: [_RED] }),
+        evidence: _createEvidence({ verdict: "failed", rows: [_RED] }),
       }),
     ).toBeUndefined();
     expect(
       _findProblem({
         outcome: "measured",
-        evidence: _makeEvidence({
+        evidence: _createEvidence({
           verdict: "unverified",
           rows: [_TIMED_OUT],
           isComplete: false,
@@ -87,7 +87,7 @@ describe("findEvidenceProblem", () => {
     expect(
       _findProblem({
         outcome: "unverified",
-        evidence: _makeEvidence({
+        evidence: _createEvidence({
           verdict: "unverified",
           isCurrent: false,
           lastPhase: "baseline",
@@ -101,19 +101,19 @@ describe("findEvidenceProblem", () => {
     expect(
       _findProblem({
         outcome: "unverified",
-        evidence: _makeEvidence({ ...brokenOff, rows: [_RED], repairs: 1 }),
+        evidence: _createEvidence({ ...brokenOff, rows: [_RED], repairs: 1 }),
       }),
     ).toBeUndefined();
     expect(
       _findProblem({
         outcome: "unverified",
-        evidence: _makeEvidence({ ...brokenOff, repairs: 1, lastAttempt: 2 }),
+        evidence: _createEvidence({ ...brokenOff, repairs: 1, lastAttempt: 2 }),
       }),
     ).toMatch(/changed after/);
   });
 
   it("accepts a rejected fix whose own checks changed files", () => {
-    const evidence = _makeEvidence({
+    const evidence = _createEvidence({
       verdict: "unverified",
       startRows: [{ id: "dates", exitCode: 1 }],
       isTreeStable: false,
@@ -131,7 +131,7 @@ describe("findEvidenceProblem", () => {
   });
 
   it("accepts a failed fix whose files changed after its checks", () => {
-    const evidence = _makeEvidence({
+    const evidence = _createEvidence({
       verdict: "failed",
       startRows: [{ id: "dates", exitCode: 1 }],
       isCurrent: false,
@@ -166,7 +166,7 @@ describe("findEvidenceProblem", () => {
     ],
   ])("refuses %s", (_label, outcome, overrides, problem) => {
     expect(
-      _findProblem({ outcome, evidence: _makeEvidence(overrides) }),
+      _findProblem({ outcome, evidence: _createEvidence(overrides) }),
     ).toMatch(problem);
   });
 
@@ -174,7 +174,7 @@ describe("findEvidenceProblem", () => {
     expect(
       _findProblem({
         outcome: "verified",
-        evidence: _makeEvidence({ lastPhase: "baseline" }),
+        evidence: _createEvidence({ lastPhase: "baseline" }),
       }),
     ).toMatch(/no checks after/);
   });
@@ -186,7 +186,7 @@ describe("findEvidenceProblem", () => {
         _findProblem({
           outcome: "verified",
           requiresFailing: "dates",
-          evidence: _makeEvidence({ startRows: [{ id: "dates", exitCode }] }),
+          evidence: _createEvidence({ startRows: [{ id: "dates", exitCode }] }),
         }),
       ).toMatch(/did not fail before/);
     },
@@ -197,7 +197,7 @@ describe("findEvidenceProblem", () => {
       _findProblem({
         outcome: "not-reproduced",
         requiresFailing: "dates",
-        evidence: _makeEvidence({
+        evidence: _createEvidence({
           verdict: "unverified",
           lastPhase: "baseline",
         }),

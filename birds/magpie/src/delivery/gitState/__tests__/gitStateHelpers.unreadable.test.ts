@@ -47,7 +47,10 @@ async function _writeFolder(folderPath: string): Promise<void> {
 }
 
 /** Restricts a folder to `mode`, by default to nothing, until the test ends. */
-async function _closeFolder(folderPath: string, mode = 0o000): Promise<void> {
+async function _closeFolder(
+  options: Readonly<{ folderPath: string; mode?: number }>,
+): Promise<void> {
+  const { folderPath, mode = 0o000 } = options;
   trackChmodRestore({ targetPath: folderPath, mode: 0o755 });
   await chmod(folderPath, mode);
 }
@@ -85,7 +88,7 @@ describe("readGitPins with unreadable paths", () => {
     async () => {
       const { repositoryDirectory, scope } = await _createSubfolderProject();
       await _writeFolder(join(repositoryDirectory, "data"));
-      await _closeFolder(join(repositoryDirectory, "data"));
+      await _closeFolder({ folderPath: join(repositoryDirectory, "data") });
 
       await expect(captureTreeState({ scope })).resolves.toBeDefined();
       await expect(readGitPins({ scope })).rejects.toEqual(
@@ -107,7 +110,7 @@ describe("readGitPins with unreadable paths", () => {
     async () => {
       const { repositoryDirectory, scope } = await _createSubfolderProject();
       await _writeFolder(join(scope.cwd, "closed"));
-      await _closeFolder(join(scope.cwd, "closed"));
+      await _closeFolder({ folderPath: join(scope.cwd, "closed") });
 
       await expect(readGitPins({ scope })).rejects.toEqual(
         _createRefusalMatcher({
@@ -125,7 +128,7 @@ describe("readGitPins with unreadable paths", () => {
     const { repositoryDirectory, scope } = await _createSubfolderProject();
     await _writeFolder(join(repositoryDirectory, "data"));
     await runCheckpointGit({ repositoryDirectory, args: ["add", "data"] });
-    await _closeFolder(join(repositoryDirectory, "data"), mode);
+    await _closeFolder({ folderPath: join(repositoryDirectory, "data"), mode });
 
     await expect(readGitPins({ scope })).rejects.toEqual(
       _createRefusalMatcher({

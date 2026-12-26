@@ -5,8 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BUILD_TEST_ID,
   BUILD_TEST_NONCE,
-  makeBuildStep,
-  makeNumberedChecks,
+  createBuildStep,
+  createNumberedChecks,
 } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
 import type { BuildStep } from "../../../delivery/buildChild/buildChild.types.ts";
 import { createDeferred } from "../../../runtime/bindSession/__tests__/bindSessionHarnessHelpers.ts";
@@ -28,8 +28,8 @@ describe("bindGuards build steps", () => {
   it("runs each step with its own checks and reads the step once", async () => {
     const { harness, readStep, openLedgerFn } = await createBuildHarness({
       steps: [
-        makeBuildStep({ stepNumber: 1, checks: [_TYPES] }),
-        makeBuildStep({ stepNumber: 2, checks: [_DATES] }),
+        createBuildStep({ stepNumber: 1, checks: [_TYPES] }),
+        createBuildStep({ stepNumber: 2, checks: [_DATES] }),
       ],
       exits: { baseline: [1], completion: [0] },
     });
@@ -54,7 +54,7 @@ describe("bindGuards build steps", () => {
 
   it("keeps the step for every repair turn of its run", async () => {
     const { harness, readStep, runChecksFn } = await createBuildHarness({
-      steps: [makeBuildStep({ checks: [_TYPES, _DATES] })],
+      steps: [createBuildStep({ checks: [_TYPES, _DATES] })],
       exits: { baseline: [0, 1], completion: [0, 1] },
     });
 
@@ -76,18 +76,18 @@ describe("bindGuards build steps", () => {
   it.each<{ name: string; steps: BuildStep[]; reason: RegExp }>([
     {
       name: "a wrong nonce",
-      steps: [makeBuildStep({ nonce: "0".repeat(32), checks: [_TYPES] })],
+      steps: [createBuildStep({ nonce: "0".repeat(32), checks: [_TYPES] })],
       reason: /another launch/,
     },
     {
       name: "another build",
-      steps: [makeBuildStep({ buildId: "0".repeat(32), checks: [_TYPES] })],
+      steps: [createBuildStep({ buildId: "0".repeat(32), checks: [_TYPES] })],
       reason: /another build/,
     },
     {
       name: "a digest of other checks",
       steps: [
-        makeBuildStep({
+        createBuildStep({
           checks: [_TYPES],
           declarationDigest: "0".repeat(64),
         }),
@@ -96,7 +96,7 @@ describe("bindGuards build steps", () => {
     },
     {
       name: "17 checks",
-      steps: [makeBuildStep({ checks: makeNumberedChecks(17) })],
+      steps: [createBuildStep({ checks: createNumberedChecks(17) })],
       reason: /1 to 16/,
     },
   ])(
@@ -126,8 +126,8 @@ describe("bindGuards build steps", () => {
     async ({ next: nextStepNumber }) => {
       const { harness, runChecksFn } = await createBuildHarness({
         steps: [
-          makeBuildStep({ stepNumber: 4 }),
-          makeBuildStep({ stepNumber: nextStepNumber, checks: [_TYPES] }),
+          createBuildStep({ stepNumber: 4 }),
+          createBuildStep({ stepNumber: nextStepNumber, checks: [_TYPES] }),
         ],
       });
       await runBuildPrompt({ harness });
@@ -149,9 +149,9 @@ describe("bindGuards build steps", () => {
   );
 
   it("runs up to 16 checks in one step", async () => {
-    const checks = makeNumberedChecks(16);
+    const checks = createNumberedChecks(16);
     const { harness, openLedgerFn } = await createBuildHarness({
-      steps: [makeBuildStep({ checks })],
+      steps: [createBuildStep({ checks })],
       exits: { baseline: [1], completion: [] },
     });
 
@@ -168,9 +168,11 @@ describe("bindGuards build steps", () => {
     const readStep = vi
       .fn<() => Promise<BuildStep>>()
       .mockReturnValueOnce(lateStep.promise)
-      .mockResolvedValueOnce(makeBuildStep({ stepNumber: 1, checks: [_DATES] }))
       .mockResolvedValueOnce(
-        makeBuildStep({ stepNumber: 2, checks: [_TYPES] }),
+        createBuildStep({ stepNumber: 1, checks: [_DATES] }),
+      )
+      .mockResolvedValueOnce(
+        createBuildStep({ stepNumber: 2, checks: [_TYPES] }),
       );
     const { harness, openLedgerFn } = await createBuildHarness({
       buildOverrides: { readStep },
@@ -180,14 +182,14 @@ describe("bindGuards build steps", () => {
     await vi.waitFor(() => {
       expect(readStep).toHaveBeenCalledTimes(1);
     });
-    const firstSettled = emitSettled(harness, true);
+    const firstSettled = emitSettled({ harness, aborted: true });
 
     const secondStart = emitRunStart(harness);
     await vi.waitFor(() => {
       expect(readStep).toHaveBeenCalledTimes(2);
     });
     await secondStart;
-    lateStep.resolve(makeBuildStep({ stepNumber: 2, checks: [_TYPES] }));
+    lateStep.resolve(createBuildStep({ stepNumber: 2, checks: [_TYPES] }));
     await firstStart;
     await firstSettled;
     await harness.ext.emit(
@@ -195,7 +197,7 @@ describe("bindGuards build steps", () => {
       { type: "agent_start" },
       harness.ctxHandle.ctx,
     );
-    await emitSettled(harness);
+    await emitSettled({ harness });
     await runBuildPrompt({ harness });
 
     const ledgerCheckIds = openLedgerFn.mock.calls.map(([run]) => {
@@ -209,7 +211,7 @@ describe("bindGuards build steps", () => {
   it("names the build in the step it reads and the checkpoint in its status", async () => {
     const { harness, fixture, readStep, openLedgerFn } =
       await createBuildHarness({
-        steps: [makeBuildStep({ checks: [_TYPES] })],
+        steps: [createBuildStep({ checks: [_TYPES] })],
         exits: { baseline: [1], completion: [0] },
       });
 

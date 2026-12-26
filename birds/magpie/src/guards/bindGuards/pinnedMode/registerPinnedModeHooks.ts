@@ -159,13 +159,13 @@ async function _getStartupWorkspace(
 /** Activates the mode and emits its single `ready` RPC status. */
 function _emitReadyStatus(options: Readonly<EmitReadyStatusOptions>): void {
   const { controller, mode, workspace, ctx: context } = options;
-  const stillHealthy =
+  const isStillHealthy =
     isSessionActiveAndUnblocked(controller) &&
     controller.options.session.isReady() &&
     !isContextAborted(context) &&
     readContextMode(context) === "rpc" &&
     mode.readiness.getFailureReason() === undefined;
-  if (!stillHealthy) {
+  if (!isStillHealthy) {
     return;
   }
   if (typeof context.ui?.setStatus !== "function") {
@@ -238,7 +238,7 @@ async function _onPinnedSessionStart(
   if (!_checkStartPreconditions({ controller, mode, event })) {
     return;
   }
-  const resolved = await _getStartupWorkspace({
+  const startupWorkspace = await _getStartupWorkspace({
     controller,
     mode,
     ctx: context,
@@ -246,14 +246,14 @@ async function _onPinnedSessionStart(
   if (controller.isDisposed || !controller.options.session.isCurrent()) {
     return;
   }
-  if (!resolved.ok) {
-    _failPinnedMode({ controller, mode, reason: resolved.reason });
+  if (!startupWorkspace.ok) {
+    _failPinnedMode({ controller, mode, reason: startupWorkspace.reason });
     return;
   }
   _emitReadyStatus({
     controller,
     mode,
-    workspace: resolved.workspace,
+    workspace: startupWorkspace.workspace,
     ctx: context,
   });
 }

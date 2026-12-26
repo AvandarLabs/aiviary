@@ -29,7 +29,7 @@ function _findProblemIds(step: Readonly<StepRecord>): string[] {
 }
 
 /** Turns any thrown value into text that is safe to print and save. */
-export function toReason(error: unknown): string {
+export function errorToReason(error: unknown): string {
   return sanitizeReasonText({
     rawReason: error instanceof Error ? error.message : String(error),
     fallback: "Unknown error.",
@@ -145,7 +145,7 @@ export async function saveStop(
       ? error.stop
       : {
           stage,
-          reason: toReason(error),
+          reason: errorToReason(error),
           fix: buildResumeFix(context.getBuild().record),
           failingIds: [],
         };
@@ -161,7 +161,7 @@ export async function saveStop(
     });
     return { stop, stopGuardRunId };
   } catch (saveError: unknown) {
-    const reason = `${stop.reason} Magpie could not save this stop: ${toReason(saveError)}`;
+    const reason = `${stop.reason} Magpie could not save this stop: ${errorToReason(saveError)}`;
     return { stop: { ...stop, reason }, stopGuardRunId };
   }
 }

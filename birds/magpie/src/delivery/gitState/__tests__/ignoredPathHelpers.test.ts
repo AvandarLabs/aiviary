@@ -16,9 +16,12 @@ afterEach(cleanupCheckpointTestFixtures);
 
 /** Writes files by their path in the repository. */
 async function _writeAll(
-  harness: GitHarness,
-  files: Readonly<Record<string, string>>,
+  options: Readonly<{
+    harness: GitHarness;
+    files: Readonly<Record<string, string>>;
+  }>,
 ): Promise<void> {
+  const { harness, files } = options;
   for (const [path, content] of Object.entries(files)) {
     const absolutePath = join(harness.cwd, path);
     await mkdir(dirname(absolutePath), { recursive: true });
@@ -29,14 +32,17 @@ async function _writeAll(
 describe("listIgnoredPaths", () => {
   it("names ignored folders once, and single files on their own", async () => {
     const harness = await createGitHarness();
-    await _writeAll(harness, {
-      ".gitignore": "node_modules/\n*.key\n",
-      "node_modules/a/index.js": "a\n",
-      "app/my own.key": "secret\n",
-      "app/main.ts": "main\n",
-      "root.key": "secret\n",
-      // Only the person's own rules hide it, so a scan sees it.
-      "seen.log": "noise\n",
+    await _writeAll({
+      harness,
+      files: {
+        ".gitignore": "node_modules/\n*.key\n",
+        "node_modules/a/index.js": "a\n",
+        "app/my own.key": "secret\n",
+        "app/main.ts": "main\n",
+        "root.key": "secret\n",
+        // Only the person's own rules hide it, so a scan sees it.
+        "seen.log": "noise\n",
+      },
     });
     expect(await listIgnoredPaths({ scope: harness.scope })).toEqual([
       "app/my own.key",
@@ -50,9 +56,12 @@ describe("listIgnoredPaths", () => {
 
   it("knows a workspace inside an ignored folder", async () => {
     const harness = await createGitHarness();
-    await _writeAll(harness, {
-      ".gitignore": "sandbox/\n",
-      "sandbox/app/main.ts": "main\n",
+    await _writeAll({
+      harness,
+      files: {
+        ".gitignore": "sandbox/\n",
+        "sandbox/app/main.ts": "main\n",
+      },
     });
     const scope = await harness.createScope("sandbox/app");
     const paths = await listIgnoredPaths({ scope });

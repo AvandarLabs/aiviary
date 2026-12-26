@@ -90,9 +90,9 @@ async function _listScratchFolders(harness: HandoffProject): Promise<string[]> {
 
 /** Requires that no Git command and no `gh` ran, and that no ref moved. */
 async function _expectUntouched(
-  harness: HandoffProject,
-  gitStateBefore: string,
+  options: Readonly<{ harness: HandoffProject; gitStateBefore: string }>,
 ): Promise<void> {
+  const { harness, gitStateBefore } = options;
   expect(await harness.readGitState()).toBe(gitStateBefore);
   expect(await harness.sandbox.readGitCommands()).toEqual([]);
   expect(await harness.sandbox.readGhLog()).toEqual([]);
@@ -100,9 +100,12 @@ async function _expectUntouched(
 
 /** Replaces IDs, times, and folders, which differ in every build. */
 function _hideRunDetails(
-  harness: HandoffProject,
-  result: Readonly<DeliveryResult>,
+  options: Readonly<{
+    harness: HandoffProject;
+    result: Readonly<DeliveryResult>;
+  }>,
 ): unknown {
+  const { harness, result } = options;
   const { buildId, planId, handoff, handoffSha256 } = result;
   const { root } = harness.project.fixture;
   const names: ReadonlyArray<[string | undefined, string]> = [
@@ -125,12 +128,15 @@ function _hideRunDetails(
 
 /** Requires that a terminal and flags led to the same JSON. */
 function _expectSameResult(
-  onTerminal: Readonly<{ harness: HandoffProject; run: RunCliResult }>,
-  withFlags: Readonly<{ harness: HandoffProject; run: RunCliResult }>,
+  options: Readonly<{
+    onTerminal: Readonly<{ harness: HandoffProject; run: RunCliResult }>;
+    withFlags: Readonly<{ harness: HandoffProject; run: RunCliResult }>;
+  }>,
 ): void {
+  const { onTerminal, withFlags } = options;
   const [terminalResult, flagResult] = [onTerminal, withFlags].map(
     ({ harness, run }) => {
-      return _hideRunDetails(harness, readDeliveryResult(run));
+      return _hideRunDetails({ harness, result: readDeliveryResult(run) });
     },
   );
   expect(terminalResult).toEqual(flagResult);
@@ -187,7 +193,10 @@ describe("a whole build on a terminal", () => {
       chatSteps: _createDeletingTurns(),
     });
     expect(await _listScratchFolders(flagHarness)).toEqual(_SCRATCH_FOLDERS);
-    _expectSameResult({ harness, run }, { harness: flagHarness, run: flagRun });
+    _expectSameResult({
+      onTerminal: { harness, run },
+      withFlags: { harness: flagHarness, run: flagRun },
+    });
 
     const closed = await harness.run({
       args: ["--resume", buildId],
@@ -205,11 +214,11 @@ describe("a whole build on a terminal", () => {
       ollamaUnavailable: true,
     });
     expect(readDeliveryResult(closed).state).toBe("closed");
-    _expectSameResult(
-      { harness, run: closed },
-      { harness: flagHarness, run: flagClosed },
-    );
-    await _expectUntouched(harness, gitState);
+    _expectSameResult({
+      onTerminal: { harness, run: closed },
+      withFlags: { harness: flagHarness, run: flagClosed },
+    });
+    await _expectUntouched({ harness, gitStateBefore: gitState });
   }, 300_000);
 
   it("opens a draft of accepted hand edits, like the flags do", async () => {
@@ -238,7 +247,7 @@ describe("a whole build on a terminal", () => {
     assertCleanPtyTelemetry(refused);
     const refusal = readDeliveryFailure(refused);
     expect(refusal).toMatch(/changed\s+src\/date\.ts/);
-    await _expectUntouched(harness, gitState);
+    await _expectUntouched({ harness, gitStateBefore: gitState });
 
     const opened = await runOnTerminal([
       { ...waitForEdits, send: _DOWN },
@@ -257,14 +266,17 @@ describe("a whole build on a terminal", () => {
       /changed\s+src\/date\.ts/,
     );
     const accepted = readDeliveryResult(await runWithFlags("--accept-changes"));
-    await _expectUntouched(flags.harness, flags.gitState);
+    await _expectUntouched({
+      harness: flags.harness,
+      gitStateBefore: flags.gitState,
+    });
     const { digest } = getConfirmation(accepted);
     const flagOpened = await runWithFlags("--open-pr", digest);
 
-    _expectSameResult(
-      { harness, run: opened },
-      { harness: flags.harness, run: flagOpened },
-    );
+    _expectSameResult({
+      onTerminal: { harness, run: opened },
+      withFlags: { harness: flags.harness, run: flagOpened },
+    });
     const [pullRequest, ...others] = await harness.sandbox.readPullRequests();
     const [flagPullRequest] = await flags.harness.sandbox.readPullRequests();
     expect(others).toEqual([]);

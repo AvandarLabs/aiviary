@@ -201,7 +201,7 @@ async function _runFixStep(options: Readonly<FixOptions>): Promise<StepResult> {
         return _judgeFix({ ...options, finishedStep });
       },
     });
-    reportRows(context, result.step.rows);
+    reportRows({ context, rows: result.step.rows });
     const { outcome } = result.step;
     if (
       outcome === "verified" ||

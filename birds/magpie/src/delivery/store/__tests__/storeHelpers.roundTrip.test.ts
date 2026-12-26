@@ -59,8 +59,8 @@ describe("saved builds", () => {
 
     const updated = await updateBuild({
       scope,
-      expected: saved,
-      next: { ...saved.record, state: "closed", isTreeSaved: true },
+      expectedBuild: saved,
+      nextRecord: { ...saved.record, state: "closed", isTreeSaved: true },
     });
 
     expect(updated.record).toStrictEqual({
@@ -97,8 +97,8 @@ describe("saved builds", () => {
       (["stopped", "closed"] as const).map((state) => {
         return updateBuild({
           scope,
-          expected: saved,
-          next: { ...saved.record, state },
+          expectedBuild: saved,
+          nextRecord: { ...saved.record, state },
         });
       }),
     );
@@ -120,15 +120,15 @@ describe("saved builds", () => {
     });
     const second = await updateBuild({
       scope,
-      expected: first,
-      next: { ...first.record, state: "stopped" },
+      expectedBuild: first,
+      nextRecord: { ...first.record, state: "stopped" },
     });
 
     await expect(
       updateBuild({
         scope,
-        expected: first,
-        next: { ...first.record, state: "closed" },
+        expectedBuild: first,
+        nextRecord: { ...first.record, state: "closed" },
       }),
     ).rejects.toThrow(
       `Build ${first.record.buildId} was changed by another command since it was read.`,
@@ -189,7 +189,7 @@ describe("saved builds", () => {
       MAX_BUILD_BYTES,
     );
     await expect(
-      updateBuild({ scope, expected: largest, next: tooLarge }),
+      updateBuild({ scope, expectedBuild: largest, nextRecord: tooLarge }),
     ).rejects.toThrow(capError);
     expect(
       (await readBuild({ scope, buildId: build.buildId })).pin,

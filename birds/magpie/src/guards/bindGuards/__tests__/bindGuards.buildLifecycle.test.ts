@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { makeBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
+import { createBuildStep } from "../../../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
 import {
   buildGuardSuite,
   createBuildHarness,
@@ -15,13 +15,13 @@ afterEach(buildGuardSuite.cleanupAll);
 describe("bindGuards build lifecycle", () => {
   it("reads no step before the child is ready", async () => {
     const { harness, readStep } = await createBuildHarness({
-      steps: [makeBuildStep()],
+      steps: [createBuildStep()],
       emitSessionStart: false,
     });
 
     const { isHandled } = await runBuildPrompt({ harness });
     const { wasAborted } = await emitRunStart(harness);
-    await emitSettled(harness, true);
+    await emitSettled({ harness, aborted: true });
 
     expect(isHandled).toBe(true);
     expect(wasAborted).toBe(true);
@@ -66,7 +66,7 @@ describe("bindGuards build lifecycle", () => {
     const switched = await createBuildHarness();
     const shelled = await createBuildHarness();
 
-    await emitSessionStart(reloaded.harness, "reload");
+    await emitSessionStart({ harness: reloaded.harness, reason: "reload" });
     const switchResult = await switched.harness.ext.emit(
       "session_before_switch",
       { type: "session_before_switch", reason: "new" },

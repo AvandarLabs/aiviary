@@ -194,7 +194,7 @@ async function _readValidatedLedgerFile(
   ) {
     throw new Error("Evidence ledger SHA-256 does not match pinned baseline.");
   }
-  const records = decodeLedgerLines(rawBytes, options.maxChecks);
+  const records = decodeLedgerLines({ rawBytes, maxChecks: options.maxChecks });
   return {
     records,
     ledgerPath,

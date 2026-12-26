@@ -145,13 +145,13 @@ async function _rethrowLockedOperationError(
 ): Promise<never> {
   const { ref, lock, ambiguous, io, error } = options;
   if (ambiguous.isAmbiguous) {
-    const markerRecorded = await recordBlockingMarker({
+    const wasMarkerRecorded = await recordBlockingMarker({
       ref,
       directories: lock.directories,
       stage: ambiguous.stage,
       io,
     });
-    if (markerRecorded) {
+    if (wasMarkerRecorded) {
       await _releaseRecordLock({ ref, lock, io }).catch(() => {
         return undefined;
       });

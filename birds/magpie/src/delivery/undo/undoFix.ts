@@ -1,7 +1,7 @@
 import { dirname, join, posix } from "node:path";
 import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
-import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
+import { createEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
 import type { PendingUndo, TreeFile } from "../records/delivery.types.ts";
 import {
   diffTreeStates,
@@ -75,7 +75,7 @@ function _createUndoRun(options: Readonly<UndoFixOptions>): UndoRun {
     scope,
     buildId,
     pending,
-    io: makeEffectiveRecordIo(io),
+    io: createEffectiveRecordIo(io),
     changes,
     snapshotDirectory: join(birdHome, "guards", `run-${pending.guardRunId}`),
     copiesDirectory: join(
@@ -100,7 +100,10 @@ function _createUndoRun(options: Readonly<UndoFixOptions>): UndoRun {
 }
 
 /** Says what to do with a path that the snapshot does not hold. */
-function _describeUnknownPath(run: Readonly<UndoRun>, path: string): string {
+function _describeUnknownPath(
+  options: Readonly<{ run: Readonly<UndoRun>; path: string }>,
+): string {
+  const { run, path } = options;
   const name = escapeForDisplay(path);
   if (run.missingPaths.has(path)) {
     return `Put back ${name}. It was a link or something else that snapshots leave out.`;
@@ -120,13 +123,16 @@ function _describeUnknownPath(run: Readonly<UndoRun>, path: string): string {
 }
 
 /** Says how a person gives one path the state from before the fix. */
-function _describeManualRestore(run: Readonly<UndoRun>, path: string): string {
+function _describeManualRestore(
+  options: Readonly<{ run: Readonly<UndoRun>; path: string }>,
+): string {
+  const { run, path } = options;
   const name = escapeForDisplay(path);
   const file = run.pending.before.files.find((candidate) => {
     return candidate.path === path;
   });
   if (file === undefined) {
-    return _describeUnknownPath(run, path);
+    return _describeUnknownPath({ run, path });
   }
   const entry = run.entryByPath.get(path);
   return entry === undefined || entry.sha256 !== file.sha256
@@ -173,7 +179,7 @@ function _buildManualSteps(run: Readonly<UndoRun>): string[] {
     `The snapshot from before the fix is in ${escapeForDisplay(snapshotDirectory)}.`,
     ..._describeCopies(run),
     ...Array.from(run.unsettledPaths, (path) => {
-      return _describeManualRestore(run, path);
+      return _describeManualRestore({ run, path });
     }),
   ];
 }

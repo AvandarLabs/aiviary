@@ -47,9 +47,12 @@ export function createRoundWithFinding(
 
 /** Prints what became of a finding. */
 export function reportFinding(
-  context: Readonly<DeliveryContext>,
-  finding: Readonly<FindingRecord>,
+  options: Readonly<{
+    context: Readonly<DeliveryContext>;
+    finding: Readonly<FindingRecord>;
+  }>,
 ): void {
+  const { context, finding } = options;
   formatFinding(finding).forEach((line) => {
     context.report(line);
   });
@@ -67,6 +70,6 @@ export async function settleFinding(
     context,
     round: createRoundWithFinding({ round, finding }),
   });
-  reportFinding(context, finding);
+  reportFinding({ context, finding });
   return savedRound;
 }

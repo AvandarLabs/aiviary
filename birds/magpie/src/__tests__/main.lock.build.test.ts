@@ -12,7 +12,7 @@ import {
 import {
   BUILD_TEST_ID,
   BUILD_TEST_NONCE,
-  makeBuildStep,
+  createBuildStep,
   seedBuildFolder,
   writeStepFixture,
 } from "../delivery/buildChild/__tests__/buildChildTestHelpers.ts";
@@ -59,9 +59,12 @@ function _seedFixture(): PlanningLockFixture {
 
 /** Loads the extension into a fake pi, as one session of the child does. */
 function _loadLock(
-  fixture: Readonly<PlanningLockFixture>,
-  flags: Readonly<Record<string, unknown>> = _BUILD_FLAGS,
+  options: Readonly<{
+    fixture: Readonly<PlanningLockFixture>;
+    flags?: Readonly<Record<string, unknown>>;
+  }>,
 ): LockSession {
+  const { fixture, flags = _BUILD_FLAGS } = options;
   const mock = createPlanningLockMockPi(flags);
   magpieModelLock(mock.pi);
   const context = createPlanningLockContext(fixture);
@@ -105,13 +108,13 @@ describe("magpieModelLock build child", () => {
     const buildFolder = await seedBuildFolder(scope);
     await writeStepFixture({
       buildFolder,
-      step: makeBuildStep({ stepNumber: 3 }),
+      step: createBuildStep({ stepNumber: 3 }),
     });
     await withLockEnvironment({
       ...fixture,
       argv: ["node", "pi", "--offline", ..._BUILD_SUFFIX],
       runTest: async () => {
-        const session = _loadLock(fixture);
+        const session = _loadLock({ fixture });
         expect(session.registerFlag).toHaveBeenCalledWith(
           MAGPIE_BUILD_RPC_FLAG,
           expect.objectContaining({ type: "string" }),
@@ -172,7 +175,7 @@ describe("magpieModelLock build child", () => {
       ...fixture,
       argv: ["node", "pi", ..._BUILD_SUFFIX],
       runTest: async (wireRequests) => {
-        const first = _loadLock(fixture);
+        const first = _loadLock({ fixture });
         await first.emit("session_start", { reason: "startup" });
         expect(first.getStatuses()).toHaveLength(1);
         expect(
@@ -180,7 +183,7 @@ describe("magpieModelLock build child", () => {
         ).toEqual({ cancel: true });
         await first.emit("session_shutdown", { reason: "reload" });
 
-        const second = _loadLock(fixture);
+        const second = _loadLock({ fixture });
         await second.emit("session_start", { reason: "reload" });
 
         await _expectRefused({ session: second, wireRequests });
@@ -194,12 +197,12 @@ describe("magpieModelLock build child", () => {
       ...fixture,
       argv: ["node", "pi", ..._BUILD_SUFFIX],
       runTest: async (wireRequests) => {
-        const first = _loadLock(fixture);
+        const first = _loadLock({ fixture });
         await first.emit("session_start", { reason: "startup" });
         await first.emit("session_shutdown", { reason: "reload" });
         process.argv = ["node", "pi", "--mode", "rpc", "--no-session"];
 
-        const second = _loadLock(fixture, {});
+        const second = _loadLock({ fixture, flags: {} });
         await second.emit("session_start", { reason: "reload" });
 
         await _expectRefused({ session: second, wireRequests });
@@ -226,7 +229,7 @@ describe("magpieModelLock build child", () => {
       ...fixture,
       argv: ["node", "pi", ..._BUILD_SUFFIX],
       runTest: async (wireRequests) => {
-        const session = _loadLock(fixture, flags);
+        const session = _loadLock({ fixture, flags });
         await session.emit("session_start", { reason: "startup" });
         await _expectRefused({ session, wireRequests });
       },
@@ -248,7 +251,7 @@ describe("magpieModelLock build child", () => {
       ...fixture,
       argv: ["node", "pi", ...argv],
       runTest: async (wireRequests) => {
-        const session = _loadLock(fixture);
+        const session = _loadLock({ fixture });
         await session.emit("session_start", { reason: "startup" });
         await _expectRefused({ session, wireRequests });
       },
