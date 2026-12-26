@@ -3972,6 +3972,7 @@ the step:
   edits. The step is `unverified` with the reason, not a stop because of changed files.
 - **Checks that did not finish:** The reason names the check, for example
   `Check dates did not finish (denied).` A refusal is never reported as changed files.
+  "How a build stops" explains the advice if it was one of the first checks.
 - **Steps without checks:** They have no ledger. The child's snapshot must list the files
   that the parent saw before the step. Without a snapshot no file may have changed, and
   a measurement may never change one.
@@ -4334,6 +4335,13 @@ from before the stopped step, and the commands for resuming and for `--status`.
   says that none is known. `--status` lists the folders of all recorded steps.
 - **Changes between steps or during a measurement stay visible:** The saved files are then
   left alone, as "M7 Running a Build Step" explains.
+- **First checks that cannot finish need a person:** The checks at the start of a step run
+  before any model request. If one times out or files change while it runs, the model gets no
+  turn, and a resume would run the same check on the same files. This happens when an
+  unfinished task left a command that never ends. `buildStepFix()` then names the check, says
+  that resuming alone will repeat the problem, and asks for a repair by hand followed by
+  `--resume <id> --accept-changes`. The same goes for a run of every check. After a refusal,
+  an interruption, or any other stop, the advice is still only to resume.
 - **An interruption** by Ctrl-C, or by closing the terminal, is saved like any other stop.
   A failed write to a lost terminal does not end the process.
 - **A process that was killed** leaves its record `running`. `--status` shows it as stopped
@@ -4589,7 +4597,7 @@ committed with:
 | Check                   | Result                                              |
 | ----------------------- | --------------------------------------------------- |
 | Format, lint, and types | Pass                                                |
-| Package tests           | 2,814 Magpie, 100 core, 4 crow, 17 legacy, all pass |
+| Package tests           | 2,839 Magpie, 100 core, 4 crow, 17 legacy, all pass |
 | `pnpm test:scripts`     | 351 of 353 pass                                     |
 | M2 wire test, unchanged | 3 pass                                              |
 | Offline Harbor 0.30.0   | 11 pass                                             |

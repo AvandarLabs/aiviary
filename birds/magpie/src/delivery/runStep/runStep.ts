@@ -1,4 +1,3 @@
-import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
 import { makeDeclarationDigestFromChecks } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
 import { writeStepFile } from "../buildChild/stepFileHelpers.ts";
@@ -20,6 +19,7 @@ import {
   captureTreeState,
   diffTreeStates,
 } from "../treeState/treeStateHelpers.ts";
+import { buildStepFix } from "./buildStepFix.ts";
 import { BuildStopError } from "./buildStopError.ts";
 import type { RunStepOptions, StepResult } from "./runStep.types.ts";
 import {
@@ -442,7 +442,10 @@ async function _createStop(
     stop: {
       stage: label,
       reason: `${sanitizeReasonText({ rawReason, fallback: "Unknown error." })}${saveProblem}`,
-      fix: buildResumeFix(context.getBuild().record),
+      fix: buildStepFix({
+        record: context.getBuild().record,
+        evidence: run.evidence,
+      }),
       failingIds: (run.evidence?.rows ?? []).flatMap((row) => {
         return row.exitCode === 0 ? [] : [row.id];
       }),

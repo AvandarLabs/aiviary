@@ -2,6 +2,7 @@ import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
 import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
 import type { BuildConversation } from "../conversation/buildConversation.types.ts";
 import type { StepRecord, StopRecord } from "../records/delivery.types.ts";
+import { buildStepFix } from "../runStep/buildStepFix.ts";
 import { BuildStopError } from "../runStep/buildStopError.ts";
 import type { DeliveryContext, StepResult } from "../runStep/runStep.types.ts";
 import {
@@ -112,7 +113,10 @@ export async function stopAfterStep(
       stage: step.label,
       reason:
         options.reason ?? result.reason ?? `The step ended as ${step.outcome}.`,
-      fix: buildResumeFix(context.getBuild().record),
+      fix: buildStepFix({
+        record: context.getBuild().record,
+        evidence: result.evidence,
+      }),
       failingIds: options.failingIds ?? _findProblemIds(step),
     },
     guardRunId: step.guardRunId,

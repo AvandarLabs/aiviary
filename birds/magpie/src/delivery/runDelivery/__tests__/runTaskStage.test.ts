@@ -52,15 +52,18 @@ async function _createSession(
   return { context, conversation, hasPlan: false };
 }
 
-/** Makes the next step end with these results. */
+/** Makes the next step end with these results of its first checks. */
 function _mockStep(
   options: Readonly<{ step: Partial<StepRecord>; isComplete: boolean }>,
 ): void {
   const { step, isComplete } = options;
+  const results = step.rows?.map((row) => {
+    return { ...row, phase: "baseline", beforeDigest: "", afterDigest: "" };
+  });
   vi.mocked(runStep).mockImplementationOnce(async ({ label, kind }) => {
     return {
       step: createStep({ stepNumber: 1, label, kind, ...step }),
-      evidence: { isComplete } as StepResult["evidence"],
+      evidence: { isComplete, results } as StepResult["evidence"],
     };
   });
 }
@@ -104,6 +107,34 @@ describe("runTaskStage", () => {
     expect(stop).toMatchObject({ stage: "starting run", failingIds: ["slow"] });
     expect(_getRecord(session.context).startRows).toBeUndefined();
     expect(session.conversation.close).toHaveBeenCalled();
+  });
+
+  it("says how to go on if a retried task cannot run its first checks", async () => {
+    const session = await _createSession();
+    const { context } = session;
+    await context.save((record) => {
+      return {
+        ...record,
+        startRows: createRows({ dates: 1, types: 0, lint: 0, slow: 1 }),
+      };
+    });
+    const stopTask = async (
+      rows: StepRecord["rows"],
+    ): Promise<BuildStopError["stop"]> => {
+      _mockStep({ step: { outcome: "unverified", rows }, isComplete: false });
+      return _getStop({ session, stage: { kind: "task", taskIndex: 0 } });
+    };
+    const resumeCommand = `magpie --magpie-build --resume ${_getRecord(context).buildId}`;
+
+    const unfinished = await stopTask([
+      { id: "types", failureKind: "timeout" },
+    ]);
+    expect(unfinished.fix).toMatch(/^Check types could not finish \(timeout\)/);
+    expect(unfinished.fix).toMatch(/resuming alone will repeat that/);
+    expect(unfinished.fix).toContain(`\`${resumeCommand} --accept-changes\``);
+
+    const refused = await stopTask([{ id: "types", failureKind: "denied" }]);
+    expect(refused.fix).toBe(`Resume the build with \`${resumeCommand}\`.`);
   });
 
   it("saves the files that a leftover command wrote before it ended", async () => {

@@ -13,10 +13,12 @@ import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.t
 import { readBuild, updateBuild } from "../store/storeHelpers.ts";
 import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
 import {
+  DATE_TEST_SOURCE,
   EMPTY_REVIEW,
   createDeliveryProject,
   createTestTurns,
   createWriteTurns,
+  findResumeId,
   readBuildStatus,
   readDeliveryFailure,
   readDeliveryResult,
@@ -25,6 +27,16 @@ import {
 } from "./cliDeliveryTestHelpers.ts";
 
 const _fixtures: CliFixture[] = [];
+
+/** Test that writes another file content on every run, once the bug is fixed. */
+const _WRITING_TEST_SOURCE = `import { writeFileSync } from "node:fs";
+${DATE_TEST_SOURCE.replace(
+  "process.exit(",
+  `if (readFileSync("src/date.ts", "utf8").includes("fixed")) {
+  writeFileSync("out.txt", String(process.hrtime.bigint()));
+}
+process.exit(`,
+)}`;
 
 const _WRITE_FIX = createWriteTurns({
   path: "src/date.ts",
@@ -203,4 +215,56 @@ describe("resuming when something else moved", () => {
     });
     await _expectRefusal({ project, buildId, problem: /already closed/ });
   }, 120_000);
+});
+
+describe("resuming a task whose first checks change files", () => {
+  it("asks for a repair by hand and goes on after it", async () => {
+    const testPath = "test/date.test.mjs";
+    const project = await createDeliveryProject({
+      tracked: _fixtures,
+      tasks: [
+        {
+          id: "T1",
+          action: "Fix the date.",
+          files: ["src/date.ts"],
+          links: [
+            { criterionId: "C1", checkId: "dates" },
+            { criterionId: "C2", checkId: "dates" },
+          ],
+        },
+      ],
+      files: { [testPath]: _WRITING_TEST_SOURCE },
+    });
+    const first = await project.runBuild({
+      args: [project.plan.runId, "--non-interactive"],
+      chatSteps: _WRITE_FIX,
+    });
+    const buildId = findResumeId(readDeliveryFailure(first));
+    const advice = `\`magpie --magpie-build --resume ${buildId} --accept-changes\``;
+    // The model wrote this problem, so a new try could still repair it.
+    expect(first.stderr).not.toContain(advice);
+
+    const retried = await project.runBuild({ args: ["--resume", buildId] });
+    const stderr = readDeliveryFailure(retried);
+    expect(retried.chatRequests).toEqual([]);
+    expect(stderr).toMatch(/stopped at T1/);
+    expect(stderr).toMatch(/Files changed while check dates ran/);
+    expect(stderr).toMatch(/resuming alone will repeat that/);
+    expect(stderr).toContain(advice);
+
+    // An acceptance without a repair must not lead back to only resuming.
+    await writeFile(join(project.fixture.project, "notes.txt"), "mine\n");
+    const accepted = await project.runBuild({
+      args: ["--resume", buildId, "--accept-changes"],
+    });
+    expect(readDeliveryFailure(accepted)).toMatch(/stopped at rerun after/);
+    expect(accepted.stderr).toContain(advice);
+
+    await writeFile(join(project.fixture.project, testPath), DATE_TEST_SOURCE);
+    const repaired = await project.runBuild({
+      args: ["--resume", buildId, "--accept-changes"],
+      chatSteps: [..._WRITE_FIX, ...EMPTY_REVIEW],
+    });
+    expect(readDeliveryResult(repaired).state).toBe("ready");
+  }, 240_000);
 });
