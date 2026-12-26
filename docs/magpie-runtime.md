@@ -4611,6 +4611,34 @@ The two failures are the isolation tests in `barePi.runtime.test.ts` and
 `launchProbe.test.ts`, which already failed on this computer before M7. `pnpm check` runs
 the script tests last, so it ends with exit code 1 because of them.
 
+### Supervised live run
+
+One run on 2026-12-25 at `febfbf3`, in a disposable Git project and home. **It ended while
+planning, so no stage of an M7 build has run on the prescribed model yet.** The goal asked
+for exactly two tasks: write a failing test for `parseDate`, then make it pass.
+
+| What                      | Result                                                                               |
+| ------------------------- | ------------------------------------------------------------------------------------ |
+| Model                     | `inkling-2-mini-128k`, digest `fdc42efcde0f...`, Ollama server 0.40.21               |
+| Admission                 | Cold and without a pre-warm: 70,499,401,728 bytes available, no other resident model |
+| Planning, standard depth  | Exit 1 after 61 seconds and 2 chat requests, empty stdout                            |
+| Reason                    | `questions[2].options[0].label` was not "nonblank Unicode within 120 characters"     |
+| Build, review, publishing | Not reached                                                                          |
+| Left behind               | Unchanged project, no plan or build record, no process, no `gh` call, and no push    |
+
+- **Not repeated:** The answer of the model caused the stop, not the setup. A second run to get
+  a nicer answer would hide that.
+- **The prompt does not name the limit:** `buildExplorationPromptFromInputs()` shows short labels
+  in its example, but never says that 120 characters are the most. This is code from M6.
+- **One bad label costs the whole exploration:** Nothing is saved, no second answer is asked for,
+  and a person has to start again. The message does not say whether the label was blank or too
+  long, and the rejected answer is not kept, so this run cannot tell either.
+- **Not measured:** Turns and times of the build stages, the quality of findings, how many of
+  them reproduce, and the wording of a description.
+- **Isolation:** The private `PATH`, redirected pushes, and `GIT_ALLOW_PROTOCOL=file` of
+  `createPublishSandbox()`, checked before each command. A macOS sandbox also limited outgoing
+  connections to this computer.
+
 ### Known gaps
 
 - **Checks and findings are only as good as they are written.** Magpie proves that a command
@@ -4621,5 +4649,5 @@ the script tests last, so it ends with exit code 1 because of them.
   protected paths. Neither do snapshots, so an undo cannot bring those back.
 - **A killed process** loses the record of its running step, as "Resuming a build" explains.
 - **A missing plan ID** is an error, even on a terminal, where the project's rules ask for it.
-- **No supervised run on the prescribed model is recorded yet.** All results above come from
-  a scripted model.
+- **No build has run on the prescribed model.** The only supervised run ended while planning, so
+  all results of build stages come from a scripted model.
