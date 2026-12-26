@@ -4615,11 +4615,13 @@ The two failures are the isolation tests in `barePi.runtime.test.ts` and
 `launchProbe.test.ts`, which already failed on this computer before M7. `pnpm check` runs
 the script tests last, so it ends with exit code 1 because of them.
 
-### Supervised live run
+### Supervised live runs
 
-One run on 2026-12-25 at `febfbf3`, in a disposable Git project and home. **It ended while
-planning, so no stage of an M7 build has run on the prescribed model yet.** The goal asked
-for exactly two tasks: write a failing test for `parseDate`, then make it pass.
+Two runs, each in its own disposable Git project and home. **Both ended while planning, so no
+stage of an M7 build has run on the prescribed model yet.** The goal was the same: exactly two
+tasks that write a failing test for `parseDate`, then make it pass.
+
+**First run,** on 2026-12-25 at `febfbf3`:
 
 | What                      | Result                                                                               |
 | ------------------------- | ------------------------------------------------------------------------------------ |
@@ -4644,6 +4646,28 @@ for exactly two tasks: write a failing test for `parseDate`, then make it pass.
   `createPublishSandbox()`, checked before each command. A macOS sandbox also limited outgoing
   connections to this computer.
 
+**Second run,** on 2026-12-26 at `2df3523`, after the prompt named the label limit. Model,
+server, and isolation were those of the first run:
+
+| What                      | Result                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------------- |
+| Admission                 | Cold and without a pre-warm: 77,124,763,648 bytes available, no other resident model  |
+| Exploration               | Exit 0 after 59 seconds and 2 chat requests: 10 findings and 3 clarifying questions   |
+| Draft                     | All 3 recommended options chosen, then exit 1 after 41 seconds and 1 chat request     |
+| Reason                    | `plan.tasks[0]` had the unrecognized key `exclusions`                                 |
+| Build, review, publishing | Not reached                                                                           |
+| Left behind               | `progress.json` with the 3 answers. Unchanged project, no process, `gh` call, or push |
+
+- **The label limit held:** Every label was accepted, the longest with 110 characters.
+- **The draft prompt can be misread (open):** `buildDraftPromptFromProgress()` asks for "at least
+  one explicit exclusion and safe workspace-relative file targets on every task". That can mean
+  exclusions on every task, but `PLAN_TASK_SCHEMA` allows them only in `spec`, as the example in
+  the prompt shows. This is code from M6. The rejected answer is not kept, so this is the likely
+  cause, not a proven one.
+- **Not repeated:** The answer of the model caused the stop again. Here the answers are saved, so
+  `--magpie-plan --resume <id>` can ask for a new draft. That was not done, for the reason above.
+- **Not measured:** The same as in the first run.
+
 ### Known gaps
 
 - **Checks and findings are only as good as they are written.** Magpie proves that a command
@@ -4654,5 +4678,5 @@ for exactly two tasks: write a failing test for `parseDate`, then make it pass.
   protected paths. Neither do snapshots, so an undo cannot bring those back.
 - **A killed process** loses the record of its running step, as "Resuming a build" explains.
 - **A missing plan ID** is an error, even on a terminal, where the project's rules ask for it.
-- **No build has run on the prescribed model.** The only supervised run ended while planning, so
-  all results of build stages come from a scripted model.
+- **No build has run on the prescribed model.** Both supervised runs ended while planning, so all
+  results of build stages come from a scripted model.
