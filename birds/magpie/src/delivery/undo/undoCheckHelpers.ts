@@ -14,6 +14,7 @@ import { formatChanges } from "../runStep/stepProblemHelpers.ts";
 import {
   captureTreeState,
   diffTreeStates,
+  listComparedFiles,
 } from "../treeState/treeStateHelpers.ts";
 import type { UndoRun } from "./undo.types.ts";
 import { lstatIfPresent } from "./undoPathHelpers.ts";
@@ -78,10 +79,10 @@ async function _captureCurrentFiles(run: UndoRun): Promise<TreeState> {
     }),
   );
   return {
-    ...current,
-    files: current.files.filter((file) => {
+    files: listComparedFiles({ before, after: current }).filter((file) => {
       return !tempPaths.has(file.path);
     }),
+    absent: current.absent,
   };
 }
 
@@ -124,9 +125,10 @@ export async function checkProjectFiles(run: UndoRun): Promise<void> {
  */
 export async function checkRestoredFiles(run: UndoRun): Promise<void> {
   const { before } = run.pending;
+  const { files, absent } = before;
   const current = await captureTreeState({
     scope: run.scope,
-    retained: before,
+    retained: { files, absent },
   });
   const absentBefore = new Set(before.absent);
   const missingPaths = current.absent.filter((path) => {

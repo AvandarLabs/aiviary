@@ -7,10 +7,12 @@ import type { ConversationPromptResult } from "../../../planning/conversation/co
 import { openConversation } from "../../../planning/conversation/openConversation.ts";
 import {
   DELIVERY_CHECKS,
+  createBuildBeforeReview,
   createFinding,
   createRound,
 } from "../../__tests__/buildRecordTestHelpers.ts";
 import { buildReviewDiff } from "../buildReviewDiff.ts";
+import { findBuildChanges } from "../reviewMessageHelpers.ts";
 import type { RawFinding } from "../reviewSchemas.ts";
 import { runReview } from "../runReview.ts";
 import {
@@ -96,6 +98,31 @@ describe("runReview", () => {
     expect(buildReviewDiff).toHaveBeenCalledWith(
       expect.objectContaining({ startGuardRunId: START_GUARD_RUN_ID }),
     );
+  });
+
+  it("names a changed file that Git ignores, but does not read it", async () => {
+    const { startTree, savedTree } = createBuildBeforeReview();
+    const report = {
+      path: "reports/junit.xml",
+      mode: "0644",
+      size: 1,
+      sha256: "f".repeat(64),
+    };
+    const { context } = await createReviewContext({
+      overrides: {
+        startTree,
+        savedTree: { files: [], absent: [], ...savedTree, ignored: [report] },
+      },
+    });
+    _answer(buildReviewResponse([]));
+    const round = await runReview({ context, round: 1 });
+
+    expect(round.leftOutOfDiff).toEqual(["logo.png", "reports/junit.xml"]);
+    const [options] = vi.mocked(buildReviewDiff).mock.calls[0] ?? [];
+    expect(options?.changes).toEqual(
+      findBuildChanges({ ...context.getBuild().record, savedTree }),
+    );
+    expect(_prompt.mock.calls[0]?.[0]).toContain("reports/junit.xml");
   });
 
   it("asks one new child once and closes it", async () => {

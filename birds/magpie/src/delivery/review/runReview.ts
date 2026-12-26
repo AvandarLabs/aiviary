@@ -47,15 +47,34 @@ function _getStartGuardRunId(build: Readonly<BuildRecord>): string {
   return guardRunId;
 }
 
-/** Compares the project with the files from before the build. */
+/**
+ * Compares the project with the files from before the build.
+ *
+ * A changed file that Git ignores by now is only named. No scan covers it any
+ * more, so it may have changed again or be gone.
+ */
 async function _buildDiff(context: DeliveryContext): Promise<ReviewDiff> {
   const { record } = context.getBuild();
-  return buildReviewDiff({
+  const ignoredPaths = new Set(
+    record.savedTree?.ignored?.map((file) => {
+      return file.path;
+    }),
+  );
+  const changes = findBuildChanges(record);
+  const diff = await buildReviewDiff({
     scope: context.scope,
     buildId: record.buildId,
     startGuardRunId: _getStartGuardRunId(record),
-    changes: findBuildChanges(record),
+    changes: changes.filter(({ path }) => {
+      return !ignoredPaths.has(path);
+    }),
   });
+  const ignoredChanges = changes.flatMap(({ path }) => {
+    return ignoredPaths.has(path)
+      ? [{ path, reason: "Git ignores it by now." }]
+      : [];
+  });
+  return { ...diff, leftOut: [...diff.leftOut, ...ignoredChanges] };
 }
 
 /** Asks one fresh read-only child once. It is gone when this returns. */

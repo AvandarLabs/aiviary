@@ -123,6 +123,87 @@ describe("captureTreeState", () => {
     ]);
   });
 
+  it("lists a known file that Git ignores by now apart from the others", async () => {
+    const { cwd, scope } = await createPlanHarness({ git: true });
+    const notesPath = join(cwd, "notes.txt");
+    await writeFile(notesPath, "one\n");
+    const start = await captureTreeState({ scope });
+    await writeFile(join(cwd, ".gitignore"), "*.txt\n");
+
+    const ignored = await captureTreeState({ scope, retained: start });
+    // A new process sees only what Git lists, so the files must be the same.
+    expect(ignored).toEqual({
+      ...(await captureTreeState({ scope })),
+      ignored: [_createTreeFile({ path: "notes.txt", content: "one\n" })],
+    });
+    expect(TREE_STATE_SCHEMA.parse(ignored)).toEqual(ignored);
+
+    await writeFile(notesPath, "two\n");
+    const rewritten = await captureTreeState({ scope, retained: ignored });
+    expect(diffTreeStates({ before: ignored, after: rewritten })).toEqual([]);
+
+    await writeFile(join(cwd, ".gitignore"), "\n");
+    const shown = await captureTreeState({ scope, retained: rewritten });
+    expect(shown.ignored).toBeUndefined();
+    expect(diffTreeStates({ before: rewritten, after: shown })).toEqual([
+      { path: ".gitignore", change: "changed" },
+      { path: "notes.txt", change: "added" },
+    ]);
+  });
+
+  it.each<[string, (path: string) => Promise<void>]>([
+    ["is gone", rm],
+    [
+      "became a symlink",
+      async (path) => {
+        await rm(path);
+        await symlink("src/date.ts", path);
+      },
+    ],
+  ])("forgets an ignored file that %s", async (_name, change) => {
+    const { cwd, scope } = await createPlanHarness({ git: true });
+    await writeFile(join(cwd, "notes.txt"), "one\n");
+    const start = await captureTreeState({ scope });
+    await writeFile(join(cwd, ".gitignore"), "*.txt\n");
+    const before = await captureTreeState({ scope, retained: start });
+    await change(join(cwd, "notes.txt"));
+
+    const after = await captureTreeState({ scope, retained: before });
+    expect(after).toEqual(await captureTreeState({ scope }));
+    expect(diffTreeStates({ before, after })).toEqual([]);
+  });
+
+  it("ignores a deleted file that comes back only for Git to ignore", async () => {
+    const { cwd, scope } = await createPlanHarness({ git: true });
+    await writeFile(join(cwd, "notes.txt"), "one\n");
+    const start = await captureTreeState({ scope });
+    await rm(join(cwd, "notes.txt"));
+    await writeFile(join(cwd, ".gitignore"), "*.txt\n");
+    const before = await captureTreeState({ scope, retained: start });
+    await writeFile(join(cwd, "notes.txt"), "two\n");
+
+    const after = await captureTreeState({ scope, retained: before });
+    expect(diffTreeStates({ before: start, after: before })).toEqual([
+      { path: ".gitignore", change: "added" },
+      { path: "notes.txt", change: "deleted" },
+    ]);
+    expect(diffTreeStates({ before, after })).toEqual([]);
+  });
+
+  it("keeps listing a tracked file that matches an ignore rule", async () => {
+    const { cwd, scope } = await createPlanHarness({ git: true });
+    const start = await captureTreeState({ scope });
+    await writeFile(join(cwd, ".gitignore"), "src/\n");
+    const before = await captureTreeState({ scope, retained: start });
+    await writeFile(join(cwd, "src", "date.ts"), "changed\n");
+
+    const after = await captureTreeState({ scope, retained: before });
+    expect(after.ignored).toBeUndefined();
+    expect(diffTreeStates({ before, after })).toEqual([
+      { path: "src/date.ts", change: "changed" },
+    ]);
+  });
+
   it.each<[string, (cwd: string) => Promise<void>]>([
     [
       "a symlink",
@@ -257,6 +338,16 @@ describe("diffTreeStates", () => {
     expect(
       diffTreeStates({ before: createState("a"), after: createState("b") }),
     ).toEqual([{ path: "__proto__", change: "changed" }]);
+  });
+
+  it("reports an ignored file that the older state did not know", () => {
+    const made = _createTreeFile({ path: "made.txt", content: "a" });
+    expect(
+      diffTreeStates({
+        before: { files: [], absent: [] },
+        after: { files: [], absent: [], ignored: [made] },
+      }),
+    ).toEqual([{ path: "made.txt", change: "added" }]);
   });
 
   it("does not report a path that is missing on both sides", () => {

@@ -342,6 +342,7 @@ export async function rescanWorkspace(
     enumeration,
   });
   const seenKeys = new Set<string>(enumeratedKeys);
+  const retainedOnlyPaths = new Set<string>();
   let countedFileTotal = enumeration.paths.length;
   const nestedRepoChecker = createNestedRepoChecker(gitEnv);
   for (const retainedPath of retainedPaths) {
@@ -368,11 +369,13 @@ export async function rescanWorkspace(
       countedFileTotal += 1;
       snapshot.totalBytes += outcome.record.size;
       snapshot.presentFiles.set(outcome.relativePath, outcome.record);
+      retainedOnlyPaths.add(outcome.relativePath);
     }
   }
   await assertWorkspaceCwdIntact(workspace);
   return {
     ...snapshot,
     omissions: { ...enumeration.omissions },
+    retainedOnlyPaths,
   };
 }

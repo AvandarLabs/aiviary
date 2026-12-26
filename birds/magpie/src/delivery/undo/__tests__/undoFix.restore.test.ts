@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { cleanupCheckpointTestFixtures } from "../../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import {
   createRejectedFix,
+  expectStopped,
   expectUndone,
   readFolder,
   writeFiles,
@@ -118,6 +119,85 @@ describe("undoFix", () => {
       );
     },
   );
+
+  it("leaves an older file alone that Git ignores by now", async () => {
+    // The scan before the fix still knows the report, but the snapshot does not.
+    const fix = await createRejectedFix({
+      git: true,
+      ignoredFiles: { "reports/junit.xml": "one\n" },
+      applyFix: async (cwd) => {
+        await writeFiles(cwd, {
+          "src/date.ts": "return undefined\n",
+          "reports/junit.xml": "two\n",
+        });
+      },
+    });
+    expect(fix.pending.before.ignored).toMatchObject([
+      { path: "reports/junit.xml" },
+    ]);
+    expect(await fix.undo()).toMatchObject({ ok: true });
+    expect(await fix.undo()).toMatchObject({ ok: true });
+    expect(await readFolder(fix.cwd)).toMatchObject({
+      "src/date.ts": "return null\n",
+      "reports/junit.xml": "two\n",
+    });
+  });
+
+  it("keeps an older ignored file that the fix made visible", async () => {
+    const fix = await createRejectedFix({
+      git: true,
+      ignoredFiles: { "reports/junit.xml": "mine\n" },
+      applyFix: async (cwd) => {
+        await writeFiles(cwd, { ".gitignore": "\n" });
+      },
+    });
+    expect(await fix.undo()).toMatchObject({ ok: true });
+    expect(await readFolder(fix.cwd)).toMatchObject({
+      ".gitignore": "/reports/junit.xml\n",
+      "reports/junit.xml": "mine\n",
+    });
+  });
+
+  it("puts back a person's file that the fix changed and then ignored", async () => {
+    const fix = await createRejectedFix({
+      git: true,
+      prepare: async (cwd) => {
+        await writeFiles(cwd, { ".gitignore": "\n" });
+      },
+      uncommittedFiles: { "notes.txt": "mine\n" },
+      applyFix: async (cwd) => {
+        await writeFiles(cwd, {
+          ".gitignore": "notes.txt\n",
+          "notes.txt": "lost\n",
+        });
+      },
+    });
+    expect(fix.pending.after.ignored).toMatchObject([{ path: "notes.txt" }]);
+    await expectUndone(fix, await fix.undo());
+    expect(await readFolder(fix.cwd)).toMatchObject({
+      ".gitignore": "\n",
+      "notes.txt": "mine\n",
+    });
+  });
+
+  it("does not replace an edit of a file that the fix ignored", async () => {
+    const fix = await createRejectedFix({
+      git: true,
+      uncommittedFiles: { "notes.txt": "mine\n" },
+      applyFix: async (cwd) => {
+        await writeFiles(cwd, {
+          ".gitignore": "notes.txt\n",
+          "notes.txt": "lost\n",
+        });
+      },
+    });
+    await writeFiles(fix.cwd, { "notes.txt": "edited after the fix\n" });
+    const { reason } = await expectStopped(fix, await fix.undo());
+    expect(reason).toMatch(/Files changed after the fix ended: notes\.txt/);
+    expect(await readFolder(fix.cwd)).toMatchObject({
+      "notes.txt": "edited after the fix\n",
+    });
+  });
 
   it("leaves a folder that holds something else", async () => {
     const fix = await createRejectedFix({

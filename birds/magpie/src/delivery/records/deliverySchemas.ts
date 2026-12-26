@@ -114,10 +114,17 @@ export const TREE_FILE_SCHEMA = z.strictObject({
   sha256: SHA256_HEX_SCHEMA,
 });
 
-/** Strict Zod schema for the working files at one point. */
+/**
+ * Strict Zod schema for the working files at one point.
+ *
+ * `files` holds exactly the files that Git lists, so a new process sees the same
+ * ones. `ignored` holds files that an earlier scan listed and that Git ignores
+ * by now, as they were when Magpie last read them.
+ */
 export const TREE_STATE_SCHEMA = z.strictObject({
   files: z.array(TREE_FILE_SCHEMA).max(MAX_CHECKPOINT_FILES),
   absent: z.array(RELATIVE_PATH_SCHEMA),
+  ignored: z.array(TREE_FILE_SCHEMA).max(MAX_CHECKPOINT_FILES).optional(),
 });
 
 /** Strict Zod schema for one path that differs between two tree states. */

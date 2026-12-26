@@ -3564,11 +3564,18 @@ ID and process ID.
   complete. Examples are a warning about a pattern in `.gitattributes` and the
   output of a clean filter.
 - **Working files:** `captureTreeState()` uses M4's scan and leaves out the same
-  protected paths. Given an earlier state, it looks up every path of it again, so
-  a file that Git ignores by now is still compared and a deleted one is listed as
-  absent. It fails if a known file became something it cannot compare, such as a
-  symlink. `diffTreeStates()` lists added, changed (bytes or mode), and deleted
-  files.
+  protected paths. Its `files` are exactly those that Git lists, so the parent and a
+  new child always start from the same ones. Given an earlier state, it looks up
+  every path of it again. A deleted file is listed as absent. It fails if a known
+  file became something it cannot compare, such as a symlink. `diffTreeStates()`
+  lists added, changed (bytes or mode), and deleted files.
+- **Files that Git comes to ignore:** A file that an earlier scan listed can be ignored
+  later, for example a test report. The scan then moves it from `files` to `ignored`.
+  The first comparison with the older state still covers it, so nobody can hide a
+  change by ignoring the file in the same step. After that no scan reads it, and a
+  check may rewrite or delete it. A tracked file is never in `ignored`, because Git
+  lists it whatever the rules say. If the file becomes visible again, it counts as
+  added.
 
 ### Retention
 
@@ -4001,7 +4008,8 @@ run.
   `a/<path>` and `b/<path>`, where control characters are escaped.
 - **Limit:** 64 KiB, in whole files and in path order. The first file that does not fit ends
   the diff, even if a later one would fit. `leftOut` names every other file with a reason:
-  no room, binary or not UTF-8, or Git could not compare it.
+  no room, binary or not UTF-8, or Git could not compare it. `runReview()` adds changed files
+  that Git came to ignore during the build. They are not read, because they may be gone.
 - **What it never holds:** Files that M4 snapshots skip, such as an ignored `.env`.
 - **What stops the build:** A damaged snapshot, or a changed file that cannot be read.
 
@@ -4106,7 +4114,8 @@ ones left.
 An undo does not cover:
 
 - **What M4 snapshots leave out:** ignored files, installed dependencies, protected paths,
-  links, and special files.
+  links, and special files. A file that Git came to ignore before the fix is one of them, so
+  the undo leaves it alone. One that the fix itself ignored is put back.
 - **Links that only moved:** If the fix turns one link into a file and adds another link, the
   counts agree. Git still shows that a tracked link is missing. A folder without Git does
   not.
@@ -4398,7 +4407,8 @@ description, so they name IDs and counts, but no file that stays behind.
   change is relative to that commit, not to the start of the build.
 - **Left out:** Every other uncommitted file, also outside the workspace, and a link that the
   build made. So is a file from the build that the person's Git ignores, because the checks
-  may have needed it.
+  may have needed it. It is also named if the project's rules came to ignore it only during
+  the build.
 - **Ignored before the build:** `build.json` lists in `startIgnoredPaths` what the project's
   rules hid at the start. If the build changes those rules, such a file becomes visible. It
   can be a person's private file, so it stays out. The list names an ignored folder once. Above

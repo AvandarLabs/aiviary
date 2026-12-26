@@ -24,7 +24,7 @@ import { createWorkspace } from "../../../guards/safety/workspacePathHelpers/lau
 import { createPlanHarness } from "../../../planning/store/__tests__/storeTestHelpers.ts";
 import type { RecordIo } from "../../../privateRecords/privateRecords.types.ts";
 import { createWorkspaceBuild } from "../../__tests__/deliveryTestHelpers.ts";
-import type { PendingUndo } from "../../records/delivery.types.ts";
+import type { PendingUndo, TreeState } from "../../records/delivery.types.ts";
 import { createBuild } from "../../store/storeHelpers.ts";
 import { captureTreeState } from "../../treeState/treeStateHelpers.ts";
 import type { UndoResult } from "../undo.types.ts";
@@ -49,6 +49,10 @@ type RejectedFixOptions = {
   files?: Readonly<Record<string, string>>;
   /** Adds what is not a plain file, such as a link, before the snapshot. */
   prepare?: (cwd: string) => Promise<void>;
+  /** Files that a person has not committed, by path. */
+  uncommittedFiles?: Readonly<Record<string, string>>;
+  /** Files that an earlier scan listed, and that Git ignored after it. */
+  ignoredFiles?: Readonly<Record<string, string>>;
   /** What the fix does. Defaults to one change of every kind. */
   applyFix?: (cwd: string) => Promise<void>;
 };
@@ -81,6 +85,30 @@ async function _applyDefaultFix(cwd: string): Promise<void> {
   await rm(join(cwd, "src/old.ts"));
 }
 
+/**
+ * Writes files, scans them, and only then has Git ignore them.
+ *
+ * Returns that scan, which the later ones start from.
+ */
+async function _ignoreAfterScan(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    files: Readonly<Record<string, string>>;
+  }>,
+): Promise<TreeState> {
+  const { scope, files } = options;
+  await writeFiles(scope.cwd, files);
+  const scannedFiles = await captureTreeState({ scope });
+  const paths = Object.keys(files);
+  if (paths.length > 0) {
+    const rules = paths.map((path) => {
+      return `/${path}\n`;
+    });
+    await writeFiles(scope.cwd, { ".gitignore": rules.join("") });
+  }
+  return scannedFiles;
+}
+
 /** Creates a project, a real snapshot of it, and a fix that must be undone. */
 export async function createRejectedFix(
   options: Readonly<RejectedFixOptions> = {},
@@ -89,6 +117,8 @@ export async function createRejectedFix(
     git,
     files = _DEFAULT_FILES,
     prepare,
+    uncommittedFiles = {},
+    ignoredFiles = {},
     applyFix = _applyDefaultFix,
   } = options;
   const { root, cwd, home, scope } = await createPlanHarness({ git });
@@ -103,6 +133,8 @@ export async function createRejectedFix(
       await runCheckpointGit({ repositoryDirectory: cwd, args });
     }
   }
+  await writeFiles(cwd, uncommittedFiles);
+  const scannedFiles = await _ignoreAfterScan({ scope, files: ignoredFiles });
   const launchRoot = join(home, "launch-0123456789abcdef");
   for (const name of ["package", "home", "tmp"]) {
     await mkdir(join(launchRoot, name), { recursive: true });
@@ -114,7 +146,7 @@ export async function createRejectedFix(
   const { directory } = await capture(
     await createWorkspace({ cwd, packageDir: join(launchRoot, "package") }),
   );
-  const before = await captureTreeState({ scope });
+  const before = await captureTreeState({ scope, retained: scannedFiles });
   await applyFix(cwd);
   const pending: PendingUndo = {
     findingId: "R1F2",

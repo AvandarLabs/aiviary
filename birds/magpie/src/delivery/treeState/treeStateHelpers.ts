@@ -1,3 +1,6 @@
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
+import type { WorkspaceRescanSnapshot } from "../../guards/checkpoint/checkpoint.types.ts";
 import { rescanWorkspace } from "../../guards/checkpoint/rescanHelpers.ts";
 import {
   assertCapturedScopeIntact,
@@ -35,21 +38,97 @@ async function _assertScopeIntact(
   await assertBirdHomeIntactIfPresent(scope);
 }
 
-/** Lists every path that an earlier state knows about. */
-function _createRetainedPaths(retained: TreeState | undefined): Set<string> {
-  const { files = [], absent = [] } = retained ?? {};
-  const filePaths = files.map((file) => {
+/** Orders files by path, like every list of a scan. */
+function _compareByPath(
+  left: Readonly<TreeFile>,
+  right: Readonly<TreeFile>,
+): number {
+  return compareCodeUnits(left.path, right.path);
+}
+
+/** Lists the paths of some files. */
+function _listPaths(files: readonly TreeFile[] = []): string[] {
+  return files.map((file) => {
     return file.path;
   });
-  return new Set([...filePaths, ...absent]);
+}
+
+/** Lists every path of an earlier state that a scan has to look up again. */
+function _createRetainedPaths(retained: TreeState | undefined): Set<string> {
+  return new Set([..._listPaths(retained?.files), ...(retained?.absent ?? [])]);
+}
+
+/** Checks whether a path still holds a plain file, without reading it. */
+async function _isPlainFile(path: string): Promise<boolean> {
+  return lstat(path).then(
+    (stats) => {
+      return stats.isFile();
+    },
+    () => {
+      return false;
+    },
+  );
+}
+
+/**
+ * Lists the files that Git ignored before and still ignores.
+ *
+ * They are only looked up, never read, so nothing in them can stop a build.
+ */
+async function _listStillIgnored(
+  options: Readonly<{
+    scope: WorkspaceScope;
+    retained: TreeState | undefined;
+    files: readonly TreeFile[];
+  }>,
+): Promise<TreeFile[]> {
+  const { scope, retained, files } = options;
+  const listedPaths = new Set(_listPaths(files));
+  const stillIgnored: TreeFile[] = [];
+  for (const file of retained?.ignored ?? []) {
+    if (
+      !listedPaths.has(file.path) &&
+      (await _isPlainFile(join(scope.cwd, file.path)))
+    ) {
+      stillIgnored.push(file);
+    }
+  }
+  return stillIgnored;
+}
+
+/** Sorts the result of a scan into what Git lists, ignores, and misses. */
+function _createTreeStateFromSnapshot(
+  snapshot: Readonly<WorkspaceRescanSnapshot>,
+): Required<TreeState> {
+  const { retainedOnlyPaths } = snapshot;
+  const rows = buildSortedTreeRowsFromSnapshot(snapshot);
+  const presentFiles = rows.flatMap((row) => {
+    if (row[1] === "absent") {
+      return [];
+    }
+    const [path, , mode, size, sha256] = row;
+    return [{ path, mode, size, sha256 }];
+  });
+  return {
+    files: presentFiles.filter((file) => {
+      return !retainedOnlyPaths.has(file.path);
+    }),
+    absent: rows.flatMap((row) => {
+      return row[1] === "absent" ? [row[0]] : [];
+    }),
+    ignored: presentFiles.filter((file) => {
+      return retainedOnlyPaths.has(file.path);
+    }),
+  };
 }
 
 /**
  * Reads the mode, size and hash of every working file that Magpie may touch.
  *
- * Every path in `retained` is looked up again, even one that Git ignores by
- * now, and is listed as absent once it is gone. Fails if such a path can no
- * longer be compared, for example because it became a symlink.
+ * `files` is the same with and without `retained`, so it always fits what a new
+ * process sees. Every other path that `retained` lists is looked up again. It is
+ * in `ignored` if Git ignores it by now, and absent once it is gone. Fails if
+ * such a path can no longer be compared, for example because it became a symlink.
  */
 export async function captureTreeState(
   options: Readonly<CaptureTreeStateOptions>,
@@ -68,25 +147,39 @@ export async function captureTreeState(
       `Cannot compare these files with their earlier versions: ${paths.join(", ")}.`,
     );
   }
-  const rows = buildSortedTreeRowsFromSnapshot(snapshot);
-  return {
-    files: rows.flatMap((row) => {
-      if (row[1] === "absent") {
-        return [];
-      }
-      const [path, , mode, size, sha256] = row;
-      return [{ path, mode, size, sha256 }];
-    }),
-    absent: rows.flatMap((row) => {
-      return row[1] === "absent" ? [row[0]] : [];
-    }),
-  };
+  const state = _createTreeStateFromSnapshot(snapshot);
+  const { files, absent } = state;
+  const stillIgnored = await _listStillIgnored({ scope, retained, files });
+  const ignored = [...state.ignored, ...stillIgnored].sort(_compareByPath);
+  return { files, absent, ...(ignored.length === 0 ? {} : { ignored }) };
+}
+
+/**
+ * Lists the later files that a comparison with an earlier state covers.
+ *
+ * Scans do not cover ignored files. One still counts if the earlier state listed
+ * it, because whoever ignored it may also have changed it, or if that state did
+ * not know it at all. It does not count if it was already ignored, or if it was
+ * deleted before and came back only for Git to ignore.
+ */
+export function listComparedFiles(
+  options: Readonly<{ before: TreeState; after: TreeState }>,
+): TreeFile[] {
+  const { before, after } = options;
+  const uncoveredPaths = new Set([
+    ..._listPaths(before.ignored),
+    ...before.absent,
+  ]);
+  const ignoredFiles = (after.ignored ?? []).filter((file) => {
+    return !uncoveredPaths.has(file.path);
+  });
+  return [...after.files, ...ignoredFiles].sort(_compareByPath);
 }
 
 /** Indexes files by path. A `Map` also holds a file named `__proto__`. */
-function _createFilesByPath(state: Readonly<TreeState>): Map<string, TreeFile> {
+function _createFilesByPath(files: readonly TreeFile[]): Map<string, TreeFile> {
   return new Map(
-    state.files.map((file) => {
+    files.map((file) => {
       return [file.path, file];
     }),
   );
@@ -111,12 +204,16 @@ function _findChange(
     : "changed";
 }
 
-/** Lists the files that differ in bytes, mode or existence, by path. */
+/**
+ * Lists the files that differ in bytes, mode or existence, by path.
+ *
+ * `listComparedFiles` decides which ignored files count.
+ */
 export function diffTreeStates(
   options: Readonly<{ before: TreeState; after: TreeState }>,
 ): TreeChange[] {
-  const beforeByPath = _createFilesByPath(options.before);
-  const afterByPath = _createFilesByPath(options.after);
+  const beforeByPath = _createFilesByPath(options.before.files);
+  const afterByPath = _createFilesByPath(listComparedFiles(options));
   const paths = new Set([...beforeByPath.keys(), ...afterByPath.keys()]);
   return Array.from(paths)
     .sort(compareCodeUnits)

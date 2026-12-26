@@ -2,8 +2,11 @@ import { dirname, join, posix } from "node:path";
 import { sanitizeReasonText } from "../../guards/evidence/completion/completionHelpers.ts";
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import { makeEffectiveRecordIo } from "../../privateRecords/recordPrimitivesHelpers.ts";
-import type { TreeFile } from "../records/delivery.types.ts";
-import { diffTreeStates } from "../treeState/treeStateHelpers.ts";
+import type { PendingUndo, TreeFile } from "../records/delivery.types.ts";
+import {
+  diffTreeStates,
+  listComparedFiles,
+} from "../treeState/treeStateHelpers.ts";
 import type {
   UndoChange,
   UndoFixOptions,
@@ -21,6 +24,23 @@ import {
 import { copyFixVersions, findCopiedVersions } from "./undoCopyHelpers.ts";
 import { isIgnoreFile } from "./undoPathHelpers.ts";
 import { restoreFiles } from "./undoRestoreHelpers.ts";
+
+/**
+ * Adds the files that the fix ignored to those that it left.
+ *
+ * An undo compares the files with `after` too. It must then see an edit of a file
+ * that the fix changed and had Git ignore.
+ */
+function _createComparedUndo(pending: Readonly<PendingUndo>): PendingUndo {
+  const { before, after } = pending;
+  return {
+    ...pending,
+    after: {
+      files: listComparedFiles({ before, after }),
+      absent: after.absent,
+    },
+  };
+}
 
 /** Lists what the fix changed, with both versions of each file. */
 function _createChanges(options: Readonly<UndoFixOptions>): UndoChange[] {
@@ -47,9 +67,10 @@ function _createChanges(options: Readonly<UndoFixOptions>): UndoChange[] {
 
 /** Creates an undo that has not checked or changed anything yet. */
 function _createUndoRun(options: Readonly<UndoFixOptions>): UndoRun {
-  const { scope, buildId, pending, io } = options;
+  const { scope, buildId, io } = options;
   const { birdHome } = scope;
-  const changes = _createChanges(options);
+  const pending = _createComparedUndo(options.pending);
+  const changes = _createChanges({ ...options, pending });
   return {
     scope,
     buildId,

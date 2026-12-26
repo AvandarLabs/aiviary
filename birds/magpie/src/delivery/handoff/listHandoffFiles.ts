@@ -13,7 +13,10 @@ import type {
   TreeFile,
   TreeState,
 } from "../records/delivery.types.ts";
-import { diffTreeStates } from "../treeState/treeStateHelpers.ts";
+import {
+  diffTreeStates,
+  listComparedFiles,
+} from "../treeState/treeStateHelpers.ts";
 import type { HandoffFiles } from "./handoff.types.ts";
 import { readCommittedFiles } from "./readCommittedFiles.ts";
 
@@ -190,7 +193,7 @@ export async function listHandoffFiles(
   }
   const comparison = await _compareWithCommit(options);
   const filesByPath = new Map(
-    after.files.map((file) => {
+    listComparedFiles({ before, after }).map((file) => {
       return [file.path, file];
     }),
   );

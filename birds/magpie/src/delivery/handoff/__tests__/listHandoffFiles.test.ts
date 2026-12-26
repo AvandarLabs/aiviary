@@ -28,19 +28,23 @@ async function _listAfter(
     harness: GitHarness;
     folder?: string;
     build: () => Promise<void>;
+    /** Happens after the build has saved its files. */
+    finish?: () => Promise<void>;
   }>,
 ): Promise<HandoffFiles> {
-  const { harness, folder = ".", build } = options;
+  const { harness, folder = ".", build, finish } = options;
   const scope = await harness.createScope(folder);
   const startGit = await harness.readPins(scope);
   const startTree = await captureTreeState({ scope });
   const startIgnoredPaths = await listIgnoredPaths({ scope });
   await build();
+  const savedTree = await captureTreeState({ scope, retained: startTree });
+  await finish?.();
   return listHandoffFiles({
     scope,
     env: harness.env,
     build: createBuild({ startGit, startTree, startIgnoredPaths }),
-    files: await captureTreeState({ scope, retained: startTree }),
+    files: await captureTreeState({ scope, retained: savedTree }),
     pins: await harness.readPins(scope),
   });
 }
@@ -114,6 +118,28 @@ describe("listHandoffFiles", () => {
     });
     expect(listed.files).toMatchObject([{ path: "made.txt" }]);
     expect(listed.leftOutPaths).toEqual(["made.log"]);
+  });
+
+  it("names every file of the build that Git came to ignore", async () => {
+    const harness = await createGitHarness();
+    await _write(harness, "draft.txt", "mine\n");
+    await _write(harness, "notes.txt", "mine\n");
+    const listed = await _listAfter({
+      harness,
+      build: async () => {
+        await _write(harness, "draft.txt", "mine and the build's\n");
+        await _write(harness, "reports/junit.xml", "from the build\n");
+      },
+      finish: async () => {
+        const rules = "draft.txt\nnotes.txt\nreports/\n";
+        await _write(harness, ".gitignore", rules);
+      },
+    });
+    expect(listed).toMatchObject({
+      files: [{ path: ".gitignore" }],
+      leftOutPaths: ["draft.txt", "reports/junit.xml"],
+      mixedPaths: ["draft.txt"],
+    });
   });
 
   it("does not take converted line endings for a change", async () => {

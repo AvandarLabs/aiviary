@@ -43,6 +43,7 @@ export type UndoChange = {
 export type UndoRun = {
   readonly scope: WorkspaceScope;
   readonly buildId: string;
+  /** The rejected fix. `after.files` also has the files that it ignored. */
   readonly pending: Readonly<PendingUndo>;
   readonly io: EffectiveRecordIo;
   readonly changes: readonly UndoChange[];
