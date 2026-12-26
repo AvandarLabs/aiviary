@@ -116,6 +116,30 @@ describe("readGitHubContext", () => {
     });
   });
 
+  it("knows a fork only if no push can reach the repository", async () => {
+    const harness = await createGitHarness();
+    await _addRemote(harness, "origin", _DEMO);
+    const setPushAddress = (
+      action: "--replace-all" | "--add",
+      address: string,
+    ): Promise<string> => {
+      return harness.git("config", action, "remote.origin.pushurl", address);
+    };
+    await setPushAddress("--add", _FORK);
+    expect(await _read(harness)).toMatchObject({
+      repository: "acme/demo",
+      pushAddress: _FORK,
+      isPushedToFork: true,
+    });
+    await setPushAddress("--add", _DEMO);
+    expect((await _read(harness)).isPushedToFork).toBeUndefined();
+    // Nobody can tell where an alias from the SSH settings leads.
+    await setPushAddress("--replace-all", "work:acme/demo.git");
+    const context = await _read(harness);
+    expect(context.pushAddress).toBe("work:acme/demo.git");
+    expect(context.isPushedToFork).toBeUndefined();
+  });
+
   it("has no branch while detached", async () => {
     const harness = await createGitHarness();
     await harness.git("checkout", "--quiet", "--detach");

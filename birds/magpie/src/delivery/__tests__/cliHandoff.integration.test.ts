@@ -96,10 +96,9 @@ describe("the hand-off of a finished build", () => {
       await readBuildStatus({ project: harness.project, buildId }),
     ).toEqual(result);
 
-    const stderr = await _refuseToOpen({ harness, buildId, digest });
-    expect(stderr).toMatch(/cannot be published by this version/);
     expect(await harness.readGitState()).toBe(before);
-    expect(await harness.readGhLog()).toEqual([]);
+    expect(await harness.sandbox.readGitCommands()).toEqual([]);
+    expect(await harness.sandbox.readGhLog()).toEqual([]);
   }, 120_000);
 
   it("refuses a wrong digest and every kind of drift", async () => {
@@ -141,9 +140,6 @@ describe("the hand-off of a finished build", () => {
     );
     expect(await refuse()).toMatch(/Changed:.*push address/);
     await harness.git("config", "--unset", "remote.origin.pushurl");
-    // Everything is back, so only the missing publisher is left.
-    expect(await refuse()).toMatch(/by this version/);
-
     await writeFile(sourcePath, "fixed by hand\n");
     const accepted = await harness.run({
       args: ["--resume", buildId, "--accept-changes", "--non-interactive"],
@@ -168,7 +164,7 @@ describe("the hand-off of a finished build", () => {
     const { handoff, nextCommand } = readDeliveryResult(status);
     expect(handoff).toBeUndefined();
     expect(nextCommand).not.toContain("--open-pr");
-    expect(await harness.readGhLog()).toEqual([]);
+    expect(await harness.sandbox.readGhLog()).toEqual([]);
   }, 180_000);
 
   it("offers a draft that names mixed and left-out files", async () => {
@@ -314,24 +310,32 @@ describe("the question on a terminal", () => {
     assertCleanPtyTelemetry(closed);
     expect(readDeliveryResult(closed).state).toBe("closed");
     expect(await harness.readGitState()).toBe(before);
-    expect(await harness.readGhLog()).toEqual([]);
+    expect(await harness.sandbox.readGhLog()).toEqual([]);
   }, 180_000);
 
   it("runs the same checks as the flag before it opens anything", async () => {
     const harness = await createHandoffProject({ tracked: _fixtures });
     const { buildId } = readDeliveryResult(await harness.build());
+    const before = await harness.readGitState();
+    const path = join(harness.project.fixture.project, "src/date.ts");
     const run = await harness.run({
       args: ["--resume", buildId],
       ollamaUnavailable: true,
       pty: {
         steps: [
-          { waitFor: _QUESTION, delayMs: 200, send: "\u001b[B" },
+          {
+            waitFor: _QUESTION,
+            delayMs: 200,
+            writeFile: { path, content: "fixed, then edited\n" },
+            send: "\u001b[B",
+          },
           { waitFor: "❯ Open pull request", send: "\r" },
         ],
       },
     });
     assertCleanPtyTelemetry(run);
-    expect(readDeliveryFailure(run)).toMatch(/by this version/);
-    expect(await harness.readGhLog()).toEqual([]);
+    expect(readDeliveryFailure(run)).toMatch(/files changed.*src\/date\.ts/);
+    expect(await harness.readGitState()).toBe(before);
+    expect(await harness.sandbox.readGhLog()).toEqual([]);
   }, 120_000);
 });

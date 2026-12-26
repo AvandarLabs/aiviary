@@ -1,4 +1,5 @@
 import type { Handoff } from "../handoff/handoff.types.ts";
+import type { Publication } from "../publish/publish.types.ts";
 import type {
   BuildRecord,
   CheckRow,
@@ -48,6 +49,8 @@ export type DeliveryResult = {
   /** The exact pull request that `handoffSha256` confirms. */
   handoff?: Handoff;
   handoffSha256?: string;
+  /** How far publishing got before it stopped. Missing if it never started. */
+  publication?: Publication;
   /** The command that goes on with this build, if there is one. */
   nextCommand?: string;
 };

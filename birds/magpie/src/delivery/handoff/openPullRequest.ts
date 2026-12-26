@@ -1,11 +1,19 @@
+import { Output } from "@avandar/aiviary-core";
 import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
+import type { PublishContext } from "../publish/publish.types.ts";
+import { publishBuild } from "../publish/publishBuild.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
 import { buildResumeCommand } from "../report/reportHelpers.ts";
 import type { FinishedBuild } from "../runDelivery/runDelivery.types.ts";
 import { assertBuildIsOpen } from "../runDelivery/savedBuildHelpers.ts";
 import { assertPlanPins } from "../store/planPinHelpers.ts";
-import { readBuild } from "../store/storeHelpers.ts";
+import {
+  readBuild,
+  updateBuild,
+  type SavedBuild,
+} from "../store/storeHelpers.ts";
 import { withWorkspaceBuildLock } from "../store/workspaceLockHelpers.ts";
+import { findCommandPath } from "./findCommandPath.ts";
 import type { Handoff, PreparedHandoff } from "./handoff.types.ts";
 import { computeHandoffSha256, readHandoff } from "./handoffStoreHelpers.ts";
 import { prepareHandoff } from "./prepareHandoff.ts";
@@ -16,6 +24,17 @@ type OpenPullRequestOptions = {
   buildId: string;
   /** Digest of the exact pull request that the person confirmed. */
   handoffSha256: string;
+  /** Aborts when the person interrupts the command. */
+  signal?: AbortSignal;
+  /** Whether Git, a hook, a signing tool, or `gh` can ask the person. */
+  isInteractive: boolean;
+};
+
+/** A ready build with the pull request that a person confirmed. */
+type ConfirmedBuild = {
+  build: SavedBuild;
+  draft: FinishedBuild["draft"] & Parameters<typeof prepareHandoff>[0]["draft"];
+  handoff: Handoff;
 };
 
 /** What a person calls each part of a pull request that can move on its own. */
@@ -104,14 +123,14 @@ function _assertUnchanged(
   });
 }
 
-/** Refuses anything but the saved, confirmed, and still current pull request. */
-async function _readConfirmedHandoff(
+/** Reads the build and the saved pull request, and checks the digest. */
+async function _readConfirmedBuild(
   options: Readonly<OpenPullRequestOptions>,
-): Promise<Handoff> {
-  const { scope, env, buildId, handoffSha256 } = options;
-  const { record } = await readBuild({ scope, buildId });
-  _assertConfirmed(record, handoffSha256);
-  const { draft } = await assertPlanPins({ scope, build: record });
+): Promise<ConfirmedBuild> {
+  const { scope, buildId, handoffSha256 } = options;
+  const build = await readBuild({ scope, buildId });
+  _assertConfirmed(build.record, handoffSha256);
+  const { draft } = await assertPlanPins({ scope, build: build.record });
   const saved = await readHandoff({ scope, buildId });
   if (saved.sha256 !== handoffSha256) {
     throw _createRefusal({
@@ -119,25 +138,96 @@ async function _readConfirmedHandoff(
       problem: `The saved pull request of build ${buildId} was changed.`,
     });
   }
+  return { build, draft, handoff: saved.handoff };
+}
+
+/** Refuses if the files, Git, the remote, or the text are not as confirmed. */
+async function _assertStillConfirmed(
+  options: Readonly<OpenPullRequestOptions>,
+  confirmed: Readonly<ConfirmedBuild>,
+): Promise<void> {
+  const { scope, env, buildId } = options;
+  const { build, draft, handoff } = confirmed;
   const prepared = await prepareHandoff({
     scope,
     env,
     draft,
-    build: record,
+    build: build.record,
   }).catch((error: unknown) => {
     const problem = error instanceof Error ? error.message : String(error);
     throw _createRefusal({ buildId, problem });
   });
-  _assertUnchanged({ confirmed: saved.handoff, prepared });
-  return saved.handoff;
+  _assertUnchanged({ confirmed: handoff, prepared });
+}
+
+/** Finds `git` and `gh`, before anything is changed. */
+async function _findTools(
+  options: Readonly<Pick<OpenPullRequestOptions, "env" | "buildId">>,
+): Promise<PublishContext["tools"]> {
+  const { env, buildId } = options;
+  const [git, gh] = await Promise.all(
+    ["git", "gh"].map((command) => {
+      return findCommandPath({ command, searchPath: env["PATH"] });
+    }),
+  );
+  if (git === undefined || gh === undefined) {
+    throw _createRefusal({
+      buildId,
+      problem: `The command \`${git === undefined ? "git" : "gh"}\` is not on PATH.`,
+      fix: "Install it, then run the same command again.",
+    });
+  }
+  return { git, gh };
+}
+
+/** Publishes a confirmed build. The caller holds the workspace lock. */
+async function _publish(
+  options: Readonly<OpenPullRequestOptions>,
+): Promise<FinishedBuild> {
+  const { scope, buildId, signal = new AbortController().signal } = options;
+  const confirmed = await _readConfirmedBuild(options);
+  const { build, draft, handoff } = confirmed;
+  if (scope.git.status !== "repo") {
+    throw _createRefusal({
+      buildId,
+      problem: "This folder is no longer a Git repository.",
+    });
+  }
+  const { pullRequestUrl } = await publishBuild({
+    context: {
+      ...options,
+      topLevel: scope.git.topLevel,
+      tools: await _findTools(options),
+      build: build.record,
+      handoff,
+      signal,
+      report: Output.progress,
+    },
+    assertStillConfirmed: () => {
+      return _assertStillConfirmed(options, confirmed);
+    },
+  });
+  const { record } = await updateBuild({
+    scope,
+    expected: build,
+    next: {
+      ...build.record,
+      state: "published",
+      pullRequestUrl,
+      updatedAt: new Date().toISOString(),
+    },
+  });
+  Output.success(`The pull request is open: ${pullRequestUrl}`);
+  return { scope, draft, record };
 }
 
 /**
  * Opens the pull request that a person confirmed by its digest.
  *
- * Under the workspace lock it first checks the digest, the saved file, the
- * working files, the branch, `HEAD`, and the index, and that preparing it again
- * gives the same bytes. This version does not publish yet, so it then refuses.
+ * Under the workspace lock it checks the digest and the saved file. Before the
+ * first action it also checks the working files, the branch, `HEAD`, and the
+ * index, and that preparing the pull request again gives the same bytes. A
+ * publication that stopped halfway goes on from there instead.
  */
 export async function openPullRequest(
   options: Readonly<OpenPullRequestOptions>,
@@ -147,13 +237,8 @@ export async function openPullRequest(
     scope,
     buildId,
     processId: process.pid,
-    run: async () => {
-      await _readConfirmedHandoff(options);
-      throw _createRefusal({
-        buildId,
-        problem: `Build ${buildId} cannot be published by this version of Magpie.`,
-        fix: `Show it with \`${buildResumeCommand(buildId)} --status\`, or end it with --close.`,
-      });
+    run: () => {
+      return _publish(options);
     },
   });
 }

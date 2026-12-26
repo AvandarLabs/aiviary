@@ -24,6 +24,21 @@ const _DROPPED_VARIABLES: ReadonlySet<string> = new Set([
 const _TRACE_PREFIX = "GIT_TRACE";
 
 /**
+ * Drops what points Git at another repository, and every missing value.
+ */
+export function dropGitOverrides(
+  env: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env).flatMap(([name, value]) => {
+      return value === undefined || _DROPPED_VARIABLES.has(name)
+        ? []
+        : [[name, value] as const];
+    }),
+  );
+}
+
+/**
  * Creates the environment of a read that must see Git as the person does.
  *
  * Their settings decide which files are ignored, how line endings and filters
@@ -33,13 +48,11 @@ const _TRACE_PREFIX = "GIT_TRACE";
 export function createPersonGitEnvironment(
   env: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  const inheritedEntries = Object.entries(env).flatMap(([name, value]) => {
-    return value === undefined ||
-      _DROPPED_VARIABLES.has(name) ||
-      name.startsWith(_TRACE_PREFIX)
-      ? []
-      : [[name, value] as const];
-  });
+  const inheritedEntries = Object.entries(dropGitOverrides(env)).filter(
+    ([name]) => {
+      return !name.startsWith(_TRACE_PREFIX);
+    },
+  );
   return {
     ...Object.fromEntries(inheritedEntries),
     LC_ALL: "C",

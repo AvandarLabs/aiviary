@@ -32,7 +32,17 @@ export const RECORD_FILE_NAMES: Readonly<
   Record<RecordCollection, readonly string[]>
 > = {
   plans: ["progress.json", "draft.json", "decision.json"],
-  builds: ["build.json", "step.json", "handoff.json", "publication.json"],
+  builds: [
+    "build.json",
+    "step.json",
+    "handoff.json",
+    "publication.json",
+    // Text that publishing hands to Git and `gh` in a file.
+    "commit-message.txt",
+    "commit-paths.txt",
+    "new-paths.txt",
+    "pull-request.md",
+  ],
 };
 
 /**

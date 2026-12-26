@@ -53,7 +53,7 @@ async function _readBranch(
  * It leaves out the tag that starts each entry, because hiding a file from
  * `git status` stages nothing.
  */
-function _hashIndexEntries(indexEntries: readonly string[]): string {
+export function hashIndexEntries(indexEntries: readonly string[]): string {
   const hash = createHash("sha256");
   indexEntries.forEach((entry) => {
     hash.update(entry.slice("H ".length)).update("\0");
@@ -227,7 +227,7 @@ export async function readGitPins(
   return {
     ...(branch === undefined ? {} : { branch }),
     ...(head === undefined ? {} : { head }),
-    indexSha256: _hashIndexEntries(indexEntries),
+    indexSha256: hashIndexEntries(indexEntries),
     dirtyPaths: await toWorkspacePaths({
       ...readOptions,
       repositoryPaths: [...reportedPaths, ...hiddenPaths],

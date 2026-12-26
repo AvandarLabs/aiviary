@@ -168,9 +168,12 @@ export function formatReportForTerminal(
 ): string {
   const { buildId, state, report, nextCommand } = result;
   const { goal, tasks, criteria, checks, findings, handEdits } = report;
-  const { reviewRounds, stop, directories } = report;
+  const { reviewRounds, stop, directories, pullRequestUrl } = report;
   const lines = [
     `Build ${buildId} is ${state}.`,
+    ...(pullRequestUrl === undefined
+      ? []
+      : [`Pull request: ${escapeForDisplay(pullRequestUrl)}`]),
     `Goal: ${escapeForDisplay(goal)}`,
     ..._formatSection("Tasks:", tasks.flatMap(_formatTask)),
     ..._formatSection("Criteria:", criteria.flatMap(_formatCriterion)),
@@ -192,6 +195,11 @@ export function formatReportForTerminal(
       }),
     ),
     ..._formatResultOffer(result),
+    ...(result.publication === undefined
+      ? []
+      : [
+          "Publishing it started before, but did not finish. The next command goes on from there.",
+        ]),
     ...(nextCommand === undefined ? [] : [`Continue with: ${nextCommand}`]),
   ];
   return `${lines.join("\n")}\n`;

@@ -14,7 +14,10 @@ const _DEFAULT_REMOTE = "origin";
 type ReadOptions = Omit<GitReadOptions, "gitEnv"> &
   Required<Pick<GitReadOptions, "personEnv">>;
 
-type RemoteFacts = Pick<GitHubContext, "remote" | "repository" | "pushAddress">;
+type RemoteFacts = Pick<
+  GitHubContext,
+  "remote" | "repository" | "pushAddress" | "isPushedToFork"
+>;
 
 /**
  * Chooses the remote: the asked one, else the one that the branch follows, else
@@ -52,7 +55,7 @@ async function _chooseRemote(
 }
 
 /** Reads the GitHub repository of a remote, and any other place it pushes to. */
-async function _readRemoteFacts(
+export async function readRemoteFacts(
   options: Readonly<ReadOptions & { remote: string }>,
 ): Promise<RemoteFacts> {
   const { remote } = options;
@@ -70,18 +73,24 @@ async function _readRemoteFacts(
     gitArguments: ["remote", "get-url", "--push", "--all", "--", remote],
   });
   const pushAddresses = (text ?? "").split("\n").filter(Boolean);
-  const isSameRepository = pushAddresses.every((pushAddress) => {
-    return (
-      parseGitHubRepository(pushAddress)?.toLowerCase() ===
-      repository.toLowerCase()
-    );
+  const pushedRepositories = pushAddresses.map((pushAddress) => {
+    return parseGitHubRepository(pushAddress)?.toLowerCase();
   });
+  const isSameRepository = (pushed: string | undefined): boolean => {
+    return pushed === repository.toLowerCase();
+  };
+  if (pushedRepositories.every(isSameRepository)) {
+    return { remote, repository };
+  }
+  // An address that is not on GitHub can still lead there, like an SSH alias.
+  const isPushedToFork =
+    !pushedRepositories.includes(undefined) &&
+    !pushedRepositories.some(isSameRepository);
   return {
     remote,
     repository,
-    ...(isSameRepository
-      ? {}
-      : { pushAddress: pushAddresses.map(removeCredentials).join(", ") }),
+    pushAddress: pushAddresses.map(removeCredentials).join(", "),
+    ...(isPushedToFork ? { isPushedToFork } : {}),
   };
 }
 
@@ -174,7 +183,7 @@ export async function readGitHubContext(
   const facts =
     remote === undefined
       ? {}
-      : await _readRemoteFacts({ ...readOptions, remote });
+      : await readRemoteFacts({ ...readOptions, remote });
   const base =
     remote === undefined || facts.repository === undefined
       ? undefined

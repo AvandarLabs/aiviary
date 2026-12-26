@@ -18,6 +18,8 @@ export type GitHubContext = {
   repository?: string;
   /** Where a push goes, if that is not simply `repository`. */
   pushAddress?: string;
+  /** Whether every push goes to other GitHub repositories, such as a fork. */
+  isPushedToFork?: boolean;
   /** Branch to merge into. It is missing unless the remote's copy is known. */
   base?: string;
   /** First lines of the commits that `HEAD` has and the base does not. */

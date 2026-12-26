@@ -3,6 +3,7 @@ import { buildResumeFix } from "../../guards/bindGuards/buildHooksHelpers.ts";
 import type { Draft } from "../../planning/records/records.types.ts";
 import type { SavedHandoff } from "../handoff/handoff.types.ts";
 import { MAGPIE_BUILD_FLAG } from "../invocationHelpers.ts";
+import type { Publication } from "../publish/publish.types.ts";
 import type {
   BuildRecord,
   CheckRow,
@@ -20,6 +21,8 @@ type CreateDeliveryResultOptions = {
   draft: Readonly<Draft>;
   /** The saved pull request of a ready build, if it has one. */
   savedHandoff?: Readonly<SavedHandoff>;
+  /** Progress of a publication that stopped. */
+  publication?: Publication;
 };
 
 /**
@@ -99,7 +102,7 @@ function _buildNextCommand(
 export function createDeliveryResult(
   options: Readonly<CreateDeliveryResultOptions>,
 ): DeliveryResult {
-  const { record, draft, savedHandoff } = options;
+  const { record, draft, savedHandoff, publication } = options;
   const { buildId, planId, state, tasks, rounds, handEdits, stop } = record;
   return {
     version: 1,
@@ -130,6 +133,7 @@ export function createDeliveryResult(
           offer: record.offer,
           handoff: savedHandoff?.handoff,
           handoffSha256: savedHandoff?.sha256,
+          publication,
         }
       : {}),
     nextCommand: _buildNextCommand(options),

@@ -47,7 +47,10 @@ Usage:
   magpie --magpie-build --resume <build-id> --open-pr <handoff-sha256>
   magpie --magpie-build --resume <build-id> --close
 
-A build changes files in this folder. It never commits, pushes, or changes Git.
+A build changes files in this folder. It never commits, pushes, or changes Git
+until you confirm the exact pull request that it shows. Then --open-pr commits
+the listed files on a new branch, pushes it, and opens the pull request with gh.
+If that stops halfway, the same command goes on from there.
 Magpie runs the plan's checks itself, before and after every task. One JSON
 result goes to stdout. A build that stops prints why on stderr and exits 1.
 

@@ -1,5 +1,3 @@
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { delimiter, join } from "node:path";
 import { runCheckpointGit } from "../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
 import type { Check } from "../../guards/evidence/declarations/declarationsHelpers.ts";
 import type { PlanTask } from "../../planning/records/records.types.ts";
@@ -15,6 +13,10 @@ import {
   createWriteTurns,
   type DeliveryProject,
 } from "./cliDeliveryTestHelpers.ts";
+import {
+  createPublishSandbox,
+  type PublishSandbox,
+} from "./publishSandboxTestHelpers.ts";
 
 /** A plan whose only task is proved by the only check. */
 const _PROVED_TASKS: PlanTask[] = [
@@ -29,33 +31,22 @@ const _PROVED_TASKS: PlanTask[] = [
   },
 ];
 
-/** A project with a GitHub remote and a `gh` that only writes a log. */
+/** A project with a GitHub remote that no command can really reach. */
 export type HandoffProject = {
   project: DeliveryProject;
+  /** Stands in for GitHub, and refuses a run that could reach the real one. */
+  sandbox: PublishSandbox;
   /** Runs one Git command in the project. */
   git: (...args: string[]) => Promise<string>;
-  /** Runs a build command with the stub `gh` on `PATH`. */
+  /** Runs a build command inside the sandbox. */
   run: (
     options: Readonly<Parameters<DeliveryProject["runBuild"]>[0]>,
   ) => Promise<RunCliResult>;
   /** Builds the plan without a person, and lets the review find nothing. */
   build: (...extraArgs: string[]) => Promise<RunCliResult>;
-  /** Returns the arguments of every call of `gh`. */
-  readGhLog: () => Promise<string[]>;
   /** Describes the refs, the index, and the checked-out branch. */
   readGitState: () => Promise<string>;
 };
-
-/** Writes a `gh` that logs its arguments and does nothing else. */
-async function _writeStubGh(root: string): Promise<string> {
-  const folder = join(root, "stub-bin");
-  await mkdir(folder);
-  const path = join(folder, "gh");
-  const logPath = join(root, "gh.log");
-  await writeFile(path, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${logPath}'\n`);
-  await chmod(path, 0o755);
-  return folder;
-}
 
 /** Gives the repository a GitHub remote that has the first commit. */
 async function _addGitHubRemote(git: HandoffProject["git"]): Promise<void> {
@@ -68,15 +59,42 @@ async function _addGitHubRemote(git: HandoffProject["git"]): Promise<void> {
   );
 }
 
+/** Describes the refs, the index, and the checked-out branch. */
+async function _readGitState(git: HandoffProject["git"]): Promise<string> {
+  const parts = [
+    await git("for-each-ref"),
+    await git("symbolic-ref", "HEAD"),
+    await git("rev-parse", "HEAD"),
+    await git("ls-files", "--stage"),
+  ];
+  return parts.join("\n--\n");
+}
+
+/** Creates the function that runs a build command inside the sandbox. */
+function _createSandboxedRun(
+  project: Readonly<DeliveryProject>,
+  sandbox: Readonly<PublishSandbox>,
+): HandoffProject["run"] {
+  return async (runOptions) => {
+    const env = { ...sandbox.env, ...runOptions.env };
+    await sandbox.assertIsolated(env);
+    return project.runBuild({ ...runOptions, env });
+  };
+}
+
+type HandoffProjectOptions = {
+  tracked: CliFixture[];
+  hasRemote?: boolean;
+  isGitRepo?: boolean;
+  checks?: readonly Check[];
+  /** Extra files of the first commit. */
+  files?: Readonly<Record<string, string>>;
+  uncommittedFiles?: Readonly<Record<string, string>>;
+};
+
 /** Creates a project whose finished build can become a pull request. */
 export async function createHandoffProject(
-  options: Readonly<{
-    tracked: CliFixture[];
-    hasRemote?: boolean;
-    isGitRepo?: boolean;
-    checks?: readonly Check[];
-    uncommittedFiles?: Readonly<Record<string, string>>;
-  }>,
+  options: Readonly<HandoffProjectOptions>,
 ): Promise<HandoffProject> {
   const { hasRemote = true, isGitRepo = true, ...projectOptions } = options;
   const project = await createDeliveryProject({
@@ -84,7 +102,7 @@ export async function createHandoffProject(
     ...projectOptions,
     isGitRepo,
     tasks: _PROVED_TASKS,
-    files: { "test/date.test.mjs": DATE_TEST_SOURCE },
+    files: { "test/date.test.mjs": DATE_TEST_SOURCE, ...options.files },
   });
   const { root, project: folder } = project.fixture;
   const git: HandoffProject["git"] = (...args) => {
@@ -93,15 +111,15 @@ export async function createHandoffProject(
   if (isGitRepo && hasRemote) {
     await _addGitHubRemote(git);
   }
-  const stubFolder = await _writeStubGh(root);
-  const env = {
-    PATH: [stubFolder, process.env["PATH"] ?? ""].join(delimiter),
-  };
-  const run: HandoffProject["run"] = (runOptions) => {
-    return project.runBuild({ env, ...runOptions });
-  };
+  const sandbox = await createPublishSandbox({
+    root,
+    project: folder,
+    isGitRepo,
+  });
+  const run = _createSandboxedRun(project, sandbox);
   return {
     project,
+    sandbox,
     git,
     run,
     build: (...extraArgs) => {
@@ -113,20 +131,8 @@ export async function createHandoffProject(
         ],
       });
     },
-    readGhLog: async () => {
-      const text = await readFile(join(root, "gh.log"), "utf8").catch(() => {
-        return "";
-      });
-      return text.split("\n").filter(Boolean);
-    },
-    readGitState: async () => {
-      const parts = [
-        await git("for-each-ref"),
-        await git("symbolic-ref", "HEAD"),
-        await git("rev-parse", "HEAD"),
-        await git("ls-files", "--stage"),
-      ];
-      return parts.join("\n--\n");
+    readGitState: () => {
+      return _readGitState(git);
     },
   };
 }

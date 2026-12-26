@@ -341,7 +341,7 @@ is refused and never becomes a coding session. The workflow lives in
 | `magpie --magpie-build --resume <id>`          | Goes on with a stopped build at its first open step     |
 | `magpie --magpie-build --resume <id> --status` | Shows a saved build without a model server              |
 | `magpie --magpie-build --resume <id> --close`  | Ends a build without a model server and keeps its files |
-| `magpie ... --resume <id> --open-pr <digest>`  | Checks the confirmed pull request, then refuses for now |
+| `magpie ... --resume <id> --open-pr <digest>`  | Opens the confirmed pull request, or goes on with that  |
 
 If files changed since the build stopped, a resume lists them and asks. Without a
 terminal it needs `--accept-changes`. `--base` and `--remote` are saved for the pull
@@ -350,7 +350,8 @@ request.
 A finished build prepares one exact pull request, or says why it cannot, without the
 network and without `gh`. A terminal then asks, with "Leave as is" first. A script confirms
 with the digest of the pull request that it was shown. `--open-pr <digest>` checks that
-nothing moved since then, but publishing itself is still refused.
+nothing moved since then, and makes one branch, commit, push, and pull request. After a
+failure or a crash the same command goes on where it stopped.
 
 - **The parent decides, the child works:** The parent owns the terminal, the
   records, and every decision. One guarded child holds one conversation for all

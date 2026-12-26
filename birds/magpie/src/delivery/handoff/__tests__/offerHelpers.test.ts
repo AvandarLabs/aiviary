@@ -115,6 +115,17 @@ describe("deriveOffer", () => {
       /develop/,
       /git fetch origin/,
     ],
+    [
+      "a remote that pushes to a fork",
+      {
+        git: {
+          pushAddress: "git@github.com:me/demo.git",
+          isPushedToFork: true,
+        },
+      },
+      /push to the remote origin goes to another GitHub repository than acme\/demo/,
+      /--unset-all remote\.origin\.pushurl.*--remote <name>/,
+    ],
     ["no gh", { git: { hasGh: false } }, /`gh`/, /cli\.github\.com/],
     ["no changed files", { files: { files: [] } }, /no files/, /--close/],
   ])("offers nothing with %s", (_name, options, reason, fix) => {

@@ -7,6 +7,8 @@ import { confirmHandoff } from "../handoff/confirmHandoff.ts";
 import type { SavedHandoff } from "../handoff/handoff.types.ts";
 import { readHandoff } from "../handoff/handoffStoreHelpers.ts";
 import { openPullRequest } from "../handoff/openPullRequest.ts";
+import type { Publication } from "../publish/publish.types.ts";
+import { readPublication } from "../publish/publicationStoreHelpers.ts";
 import {
   formatReportForTerminal,
   formatStopForTerminal,
@@ -51,13 +53,17 @@ function _printError(
   });
 }
 
+/** Checks whether a person can see and answer questions. */
+function _isOnTerminal(): boolean {
+  return process.stdin.isTTY === true && process.stderr.isTTY === true;
+}
+
 /** Checks whether a person can answer questions of this command. */
 function _isInteractive(request: Readonly<WorkRequest>): boolean {
   return (
     "isNonInteractive" in request &&
     !request.isNonInteractive &&
-    process.stdin.isTTY === true &&
-    process.stderr.isTTY === true
+    _isOnTerminal()
   );
 }
 
@@ -69,7 +75,7 @@ async function _runRequest(
   }>,
 ): Promise<FinishedBuild> {
   const { request, runOptions } = options;
-  const { cwd, home, env } = runOptions;
+  const { cwd, home, env, signal } = runOptions;
   const scope = await createPlanningScope({ cwd, home, env, create: false });
   switch (request.kind) {
     case "status":
@@ -82,6 +88,8 @@ async function _runRequest(
         env: env ?? process.env,
         buildId: request.buildId,
         handoffSha256: request.handoffSha256,
+        signal,
+        isInteractive: _isOnTerminal(),
       });
     case "new":
       return startBuild({
@@ -140,6 +148,24 @@ async function _readSavedHandoff(
   return undefined;
 }
 
+/** Reads how far the saved pull request was published, if that started. */
+async function _readStartedPublication(
+  finishedBuild: Readonly<FinishedBuild>,
+  savedHandoff: Readonly<SavedHandoff> | undefined,
+): Promise<Publication | undefined> {
+  const { scope, record } = finishedBuild;
+  if (savedHandoff === undefined) {
+    return undefined;
+  }
+  const publication = await readPublication({
+    scope,
+    buildId: record.buildId,
+  });
+  return publication?.handoffSha256 === savedHandoff.sha256
+    ? publication
+    : undefined;
+}
+
 /**
  * Asks what should happen with a ready build and does it.
  *
@@ -156,12 +182,13 @@ async function _askAboutBuild(
   const { finishedBuild, savedHandoff, runOptions } = options;
   const { scope, record } = finishedBuild;
   const { buildId, offer } = record;
+  const { signal = new AbortController().signal } = runOptions;
   if (offer === undefined) {
     return finishedBuild;
   }
   const choice = await confirmHandoff({
     offer,
-    signal: runOptions.signal ?? new AbortController().signal,
+    signal,
     terminal: createDeliveryTerminal(),
   });
   if (choice === "close") {
@@ -173,6 +200,8 @@ async function _askAboutBuild(
         env: runOptions.env ?? process.env,
         buildId,
         handoffSha256: savedHandoff.sha256,
+        signal,
+        isInteractive: true,
       })
     : finishedBuild;
 }
@@ -202,6 +231,7 @@ async function _finishCommand(
     ...finishedBuild,
     birdHome,
     savedHandoff,
+    publication: await _readStartedPublication(finishedBuild, savedHandoff),
   });
   process.stderr.write(formatReportForTerminal(result));
   const isAsking = result.state === "ready" && _isInteractive(request);

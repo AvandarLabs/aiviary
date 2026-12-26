@@ -4,14 +4,8 @@ import {
   listGitEntries,
   type GitReadOptions,
 } from "../gitState/gitCommandHelpers.ts";
-import {
-  createWorkspacePathMapper,
-  toWorkspacePaths,
-} from "../gitState/gitStateHelpers.ts";
-import {
-  listEditedFiles,
-  type StoredFile,
-} from "../gitState/hiddenChangeHelpers.ts";
+import { toWorkspacePaths } from "../gitState/gitStateHelpers.ts";
+import { listEditedFiles } from "../gitState/hiddenChangeHelpers.ts";
 import { createIgnoredPathChecker } from "../gitState/ignoredPathHelpers.ts";
 import type {
   BuildRecord,
@@ -21,6 +15,7 @@ import type {
 } from "../records/delivery.types.ts";
 import { diffTreeStates } from "../treeState/treeStateHelpers.ts";
 import type { HandoffFiles } from "./handoff.types.ts";
+import { readCommittedFiles } from "./readCommittedFiles.ts";
 
 type ListHandoffFilesOptions = {
   scope: WorkspaceScope;
@@ -41,20 +36,6 @@ type CommitComparison = {
   stagedPaths: ReadonlySet<string>;
 };
 
-/** One entry of `git ls-tree -r`. */
-const _TREE_ENTRY_PATTERN =
-  /^(?<mode>[0-7]{6}) [a-z]+ (?<objectId>[0-9a-f]+)\t(?<path>.+)$/s;
-
-/** Reads one file of a commit. */
-function _parseTreeEntry(entry: string): StoredFile {
-  const { mode, objectId, path } =
-    _TREE_ENTRY_PATTERN.exec(entry)?.groups ?? {};
-  if (mode === undefined || objectId === undefined || path === undefined) {
-    throw new Error("Git ls-tree printed an unknown line.");
-  }
-  return { path, mode, objectId, isOptional: false };
-}
-
 /** Lists the files that are staged with another content than committed. */
 async function _listStagedPaths(
   options: Readonly<GitReadOptions & { head: string }>,
@@ -72,30 +53,6 @@ async function _listStagedPaths(
     ],
   });
   return toWorkspacePaths({ ...options, repositoryPaths });
-}
-
-/** Lists the files of a commit, and how to name them in the workspace. */
-async function _readCommittedFiles(
-  options: Readonly<GitReadOptions & { head: string }>,
-): Promise<{
-  files: StoredFile[];
-  toWorkspacePath: (repositoryPath: string) => string;
-}> {
-  const entries = await listGitEntries({
-    ...options,
-    gitArguments: ["ls-tree", "-r", "-z", "--full-tree", options.head],
-  });
-  const files = entries.map(_parseTreeEntry);
-  const repositoryPaths = files.map((file) => {
-    return file.path;
-  });
-  return {
-    files,
-    toWorkspacePath: await createWorkspacePathMapper({
-      ...options,
-      repositoryPaths,
-    }),
-  };
 }
 
 /**
@@ -119,7 +76,7 @@ async function _compareWithCommit(
   }
   const { topLevel } = scope.git;
   const readOptions = { scope, topLevel, personEnv: env, head };
-  const { files, toWorkspacePath } = await _readCommittedFiles(readOptions);
+  const { files, toWorkspacePath } = await readCommittedFiles(readOptions);
   const committedPaths = new Set(
     files.map((file) => {
       return toWorkspacePath(file.path);
@@ -190,6 +147,27 @@ function _listLeftOutPaths(
   return [...uncommittedPaths, ...ignoredPaths].sort(compareCodeUnits);
 }
 
+/** Lists the changed files of which Git would commit a difference. */
+function _listCommittableFiles(
+  options: Readonly<{
+    changedPaths: readonly string[];
+    filesByPath: ReadonlyMap<string, TreeFile>;
+    comparison: Readonly<CommitComparison>;
+    startIgnoredPaths: readonly string[];
+  }>,
+): HandoffFiles["files"] {
+  const { changedPaths, filesByPath, comparison, startIgnoredPaths } = options;
+  const { committedPaths, editedPaths } = comparison;
+  const wasIgnored = createIgnoredPathChecker(startIgnoredPaths);
+  return changedPaths.flatMap((path) => {
+    const file = filesByPath.get(path);
+    const isCommitted = committedPaths.has(path);
+    return editedPaths.has(path) && (isCommitted || !wasIgnored(path))
+      ? _createHandoffFile({ path, file, isCommitted })
+      : [];
+  });
+}
+
 /**
  * Lists what a commit of the build's work would hold, and what stays behind.
  *
@@ -219,14 +197,11 @@ export async function listHandoffFiles(
   const changedPaths = diffTreeStates({ before, after }).map((change) => {
     return change.path;
   });
-  const wasIgnored = createIgnoredPathChecker(startIgnoredPaths);
-  const files = changedPaths.flatMap((path) => {
-    const file = filesByPath.get(path);
-    const isCommitted = comparison.committedPaths.has(path);
-    return comparison.editedPaths.has(path) &&
-      (isCommitted || !wasIgnored(path))
-      ? _createHandoffFile({ path, file, isCommitted })
-      : [];
+  const files = _listCommittableFiles({
+    changedPaths,
+    filesByPath,
+    comparison,
+    startIgnoredPaths,
   });
   const paths = files.map((file) => {
     return file.path;

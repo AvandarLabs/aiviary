@@ -46,7 +46,7 @@ function _findRemoteObstacles(
   options: Readonly<Pick<DeriveOfferOptions, "build" | "git">>,
 ): Obstacle[] {
   const { build, git } = options;
-  const { remote, repository, base } = git;
+  const { remote, repository, base, isPushedToFork } = git;
   const resumeCommand = buildResumeCommand(build.buildId);
   if (repository === undefined || remote === undefined) {
     return [
@@ -60,6 +60,14 @@ function _findRemoteObstacles(
             reason: `The remote ${removeCredentials(remote)} does not exist or is not on GitHub.`,
             fix: `Choose another one with \`${resumeCommand} --remote <name>\`.`,
           },
+    ];
+  }
+  if (isPushedToFork === true) {
+    return [
+      {
+        reason: `A push to the remote ${remote} goes to another GitHub repository than ${repository}. Magpie opens no pull requests from forks.`,
+        fix: `Let it push to ${repository} with \`git config --unset-all remote.${remote}.pushurl\`, or choose another remote with \`${resumeCommand} --remote <name>\`. Or publish the files yourself.`,
+      },
     ];
   }
   if (base !== undefined) {

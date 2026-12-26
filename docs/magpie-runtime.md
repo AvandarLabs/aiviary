@@ -4325,7 +4325,8 @@ terminal shows them escaped. JSON writes them as `\uXXXX`, which leaves the data
 ## M7 Pull Request Hand-off
 
 After the final run, a build prepares the one pull request that it could become. Nothing in
-this step changes Git, uses the network, asks a model, or runs `gh`.
+this step changes Git, uses the network, asks a model, or runs `gh`. Only a confirmed
+`--open-pr` does, as "M7 Publishing a Build" describes.
 `birds/magpie/src/delivery/handoff/` holds it.
 
 | File                                           | Holds                                                  |
@@ -4337,7 +4338,7 @@ this step changes Git, uses the network, asks a model, or runs `gh`.
 | `handoffTextHelpers.ts`, `quoteTextHelpers.ts` | Title, branch name, and description, with quoted text  |
 | `createHandoff.ts`, `handoffStoreHelpers.ts`   | Saves `handoff.json` and its digest                    |
 | `confirmHandoff.ts`                            | The question on a terminal                             |
-| `openPullRequest.ts`                           | What `--open-pr` checks before anything is published   |
+| `openPullRequest.ts`                           | Checks a confirmation, then publishes under the lock   |
 
 ### What is offered
 
@@ -4349,6 +4350,7 @@ too.
 | A declared check fails or has no result, also if it failed before the build             | None         |
 | No repository at the start, a detached `HEAD`, or no commit                             | None         |
 | No GitHub remote, no known base, no `gh`, or nothing to commit                          | None         |
+| Every push address leads to another GitHub repository, such as a fork                   | None         |
 | An unverified criterion, an open or unverified finding, or an incomplete review         | Draft        |
 | A file with uncommitted edits from before the build, or uncommitted files that stay out | Draft        |
 | A plan without checks                                                                   | Draft        |
@@ -4412,4 +4414,91 @@ back, and it is saved in `build.json`. The report and JSON show the same data in
   That also notices another remote, base, push address, or uncommitted file.
 - **If anything differs,** nothing happens. A resume prepares a new pull request with a new
   digest. If files changed, they have to be accepted first, and every check runs again.
-- **Publishing is still refused,** after all of these checks.
+
+## M7 Publishing a Build
+
+A confirmed `--open-pr` makes one branch, one commit, one push, and one pull request, in that
+order. Code runs every command, never a model. `birds/magpie/src/delivery/publish/` holds it.
+
+| File                                                  | Holds                                                    |
+| ----------------------------------------------------- | -------------------------------------------------------- |
+| `publishBuild.ts`                                     | The four actions, their order, and how they continue     |
+| `publishGitHelpers.ts`, `publishGitReads.ts`          | Branch, commit, and push, with the checks around them    |
+| `publishGhHelpers.ts`                                 | Finds or opens the pull request with `gh`                |
+| `runPublishCommand.ts`                                | Runs `git` and `gh` without a shell                      |
+| `publicationSchemas.ts`, `publicationStoreHelpers.ts` | `publication.json` and the files for Git and `gh`        |
+| `publishStopHelpers.ts`                               | What a stop says: the problem, what exists, how to go on |
+| `assertNotPartlyPublished.ts`                         | Refuses a plain resume once the commit exists            |
+
+### The four actions
+
+| Action       | Command                                                                                | Condition                                                                     |
+| ------------ | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Branch       | `git switch --no-track -c <branch>`                                                    | Everything is still as confirmed, and the name is free                        |
+| Commit       | `git commit --only` with a list of files, after `git add --intent-to-add` for new ones | The files are those of the final run, and nothing else was staged or unstaged |
+| Push         | `git push --set-upstream` of this one branch                                           | The commit is exactly the confirmed one, and the remote did not move          |
+| Pull request | `gh pr list`, then `gh pr create`                                                      | No open pull request from this branch exists                                  |
+
+- **Never:** force, amend, merge, reset, `--no-verify`, or a switch back. The new branch stays
+  checked out.
+- **Only the confirmed files are committed.** What a person staged besides them stays staged.
+  Their paths go through a file and are marked as literal one by one. `GIT_LITERAL_PATHSPECS`
+  would be simpler, but hooks inherit it, and their patterns such as `*.ts` would match
+  nothing.
+- **The commit message is the title.** The description goes only into the pull request.
+- **The commands get the person's environment,** so hooks, signing, and credentials work.
+  Dropped are only variables that point Git or `gh` at another repository or host. Without a
+  terminal, Git and `gh` may not ask. Their output goes to stderr.
+- **Nothing else is pushed:** no tags and no submodules, whatever the person's settings say.
+
+### What a hook may do
+
+A hook can reject the commit or the push. It can also change files, so the push waits for
+these checks:
+
+- The commit has the pinned commit as its only parent, and holds the confirmed files only.
+- It holds the confirmed content. Clean filters and converted line endings are no difference.
+- The working files are those of the final run, and the other staged versions did not change.
+
+Otherwise the publication stops with nothing pushed. Magpie never repairs a commit. If a
+person likes what the hook made, they push it themselves and end the build with `--close`.
+
+### Stopping and going on
+
+`publication.json` saves each action as `started` before it runs and as `done` after it. It
+belongs to one digest, and holds a hash of everything else that was staged before. A `started`
+action may have happened, so the same `--open-pr` command first looks at Git or GitHub:
+
+| Stopped at   | The next run                                                                  |
+| ------------ | ----------------------------------------------------------------------------- |
+| Branch       | Uses the branch if this build made it and it has no commit yet                |
+| Commit       | Takes over a commit with the right parent and files, or commits again         |
+| Push         | Checks the commit again and pushes again, which changes nothing if it arrived |
+| Pull request | Takes over an open pull request with this commit and base, or opens one       |
+
+- **Every stop says** what exists by now, and which command goes on. The build stays `ready`,
+  and `--status` shows `publication` and that command.
+- **Ctrl-C** lets a running action end if it did not receive the signal itself, and stops
+  before the next one. If the pull request opened meanwhile, it is saved.
+- **A rejected commit** can need other files. Then the person switches back to the branch from
+  before and resumes with `--accept-changes`. The checks run again, a new digest has to be
+  confirmed, and the same new branch is used.
+- **Once the commit exists,** a plain resume is refused. Going back would take the committed
+  files out of the folder.
+- **After the push** only GitHub counts. The local branch may move on.
+- **At the end** `build.json` gets the state `published` and `pullRequestUrl`.
+
+### Limits
+
+- Forks are not supported. An address that is not on GitHub, such as an SSH alias, is shown and
+  used, because nobody can tell where it leads.
+- A branch of that name on the remote stops the push, unless the new commit follows from it.
+  Git then moves it forward. The name holds part of the build ID, so this is unlikely.
+- A file that Git ignores and that the build deletes is not noticed.
+
+### Tests
+
+`cliPublish.integration.test.ts` and `cliPublish.recovery.integration.test.ts` publish to a
+bare repository in a temporary folder. `createPublishSandbox()` has three barriers: a private
+`PATH` whose only `gh` is a stub, redirected pushes, and `GIT_ALLOW_PROTOCOL=file`. Before
+every command it checks all three, and a test fails before anything runs if one is missing.

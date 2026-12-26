@@ -3,6 +3,7 @@ import type { DeliveryRequest } from "../args/args.types.ts";
 import { findGitMove } from "../gitState/gitMoveHelpers.ts";
 import { readGitPins } from "../gitState/gitStateHelpers.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
+import { assertNotPartlyPublished } from "../publish/assertNotPartlyPublished.ts";
 import { buildResumeCommand } from "../report/reportHelpers.ts";
 import type { DeliveryContext } from "../runStep/runStep.types.ts";
 import { buildStageLabel } from "../schedule/buildStageLabel.ts";
@@ -112,6 +113,7 @@ async function _continueBuild(
   const { buildId, base, remote } = request;
   const build = await readBuild({ scope, buildId });
   assertBuildIsOpen(build.record);
+  await assertNotPartlyPublished({ scope, buildId });
   const plan = await assertPlanPins({ scope, build: build.record });
   await _assertGitDidNotMove({ scope, record: build.record });
   const context = createDeliveryContext({
