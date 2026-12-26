@@ -2,6 +2,7 @@ import type { Draft } from "../../planning/records/records.types.ts";
 import type { BuildRecord, Offer } from "../records/delivery.types.ts";
 import { buildResumeCommand } from "../report/reportHelpers.ts";
 import { deriveCriterionStatuses } from "../schedule/scheduleHelpers.ts";
+import { removeCredentials } from "./gitHubAddressHelpers.ts";
 import type { GitHubContext, HandoffFiles } from "./handoff.types.ts";
 
 type DeriveOfferOptions = {
@@ -55,7 +56,8 @@ function _findRemoteObstacles(
             fix: `Add one with \`git remote add origin <address>\`, fetch it, then run \`${resumeCommand}\`. Choose between several with --remote <name>.`,
           }
         : {
-            reason: `The remote ${remote} does not exist or is not on GitHub.`,
+            // A branch can follow an address instead of a named remote.
+            reason: `The remote ${removeCredentials(remote)} does not exist or is not on GitHub.`,
             fix: `Choose another one with \`${resumeCommand} --remote <name>\`.`,
           },
     ];
@@ -192,7 +194,7 @@ function _listDraftReasons(options: Readonly<DeriveOfferOptions>): string[] {
     ...(mixedPaths.length === 0
       ? []
       : [
-          `${_formatCount(mixedPaths.length, "file")} of this change already had uncommitted edits before the build, which are part of it now.`,
+          `${_formatCount(mixedPaths.length, "file")} that the build changed already had uncommitted edits before the build. This change holds what is left of them.`,
         ]),
     ...(leftOutPaths.length === 0
       ? []

@@ -92,6 +92,18 @@ describe("deriveOffer", () => {
       /--remote/,
     ],
     [
+      "an address with a password instead of a remote",
+      {
+        git: {
+          remote: "https://me:secret@github.com/acme/demo.git",
+          repository: undefined,
+          base: undefined,
+        },
+      },
+      /remote https:\/\/github\.com\/acme\/demo\.git does not exist/,
+      /--remote/,
+    ],
+    [
       "an unknown base",
       { git: { base: undefined } },
       /base branch/,

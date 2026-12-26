@@ -4359,10 +4359,11 @@ description, so they name IDs and counts, but no file that stays behind.
 
 - **Remote:** `--remote`, else the one that the branch follows, else the only one, else
   `origin`. Its address must be on `github.com`. A push address that leads anywhere else is
-  shown, without a user name or password.
+  shown, without a user name or password. `--remote` takes a name, never an address, and a
+  branch that follows an address is reported without its password.
 - **Base:** `--base`, else the default branch that Git recorded for the remote. The
   repository must have a copy of it, because the commits that come along are counted from
-  there.
+  there. Only the exact name of a branch counts, so `main~1` is not a base.
 
 ### Which files go in
 
@@ -4374,6 +4375,12 @@ description, so they name IDs and counts, but no file that stays behind.
 - **Left out:** Every other uncommitted file, also outside the workspace, and a link that the
   build made. So is a file from the build that the person's Git ignores, because the checks
   may have needed it.
+- **Ignored before the build:** `build.json` lists in `startIgnoredPaths` what the project's
+  rules hid at the start. If the build changes those rules, such a file becomes visible. It
+  can be a person's private file, so it stays out. The list names an ignored folder once. Above
+  10,000 entries it names the folders of single files too, which keeps more out.
+- **Mixed:** Every file with uncommitted edits from before that the build changed, even if it
+  undid or deleted them and the commit shows nothing of the file. The terminal says so.
 
 ### The text
 
@@ -4383,6 +4390,10 @@ A backslash would not stop a mention. Invisible characters are spelled out. Fold
 workspace and the home become relative, and paths in Magpie's own home and IDs of builds,
 plans, and guard runs are replaced. The command of a declared check is never shown, only its
 ID. A description ends at 60,000 characters and says so.
+
+"Files outside the plan" lists what a task changed outside of its own plan, and what a fix
+changed outside of every plan. This list and the one of files edited by hand name only files
+of the commit, so nothing that stays behind becomes public.
 
 ### Confirming
 

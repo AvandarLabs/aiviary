@@ -3,6 +3,7 @@ import {
   GUARD_RUN_ID,
   createFinding,
   createRound,
+  createStep,
 } from "../../__tests__/buildRecordTestHelpers.ts";
 import type { BuildRecord } from "../../records/delivery.types.ts";
 import {
@@ -26,6 +27,8 @@ function _buildBody(
     build?: Partial<BuildRecord>;
     draft?: HandoffDraft;
     draftReasons?: string[];
+    /** Files of the commit. By default every file that a test names. */
+    commitPaths?: string[];
   }>,
 ): string {
   const build = createReviewedBuild(options.build);
@@ -33,6 +36,7 @@ function _buildBody(
     build,
     draft: options.draft ?? createHandoffDraft({ hasManualStep: true }),
     draftReasons: options.draftReasons ?? [],
+    commitPaths: options.commitPaths ?? ["src/hand.ts", "src/extra.ts"],
     redact: createTextRedactor({
       workspace: "/home/me/work/dates",
       birdHome: "/home/me/.magpie",
@@ -213,6 +217,56 @@ describe("buildHandoffBody", () => {
     expect(body).toMatch(/## Files outside the plan[^#]*src\/extra\.ts/);
     expect(body).not.toContain("## Open problems");
     expect(body).not.toContain("## Why this is a draft");
+  });
+
+  it("names files that a fix changed outside of every task's plan", () => {
+    const { steps } = createReviewedBuild();
+    const createFixStep = (stepNumber: number, path: string) => {
+      return createStep({
+        stepNumber,
+        label: `fix R1F${stepNumber}`,
+        kind: "model",
+        outcome: "verified",
+        changes: [
+          { path, change: "changed" },
+          { path: "src/date.ts", change: "changed" },
+        ],
+      });
+    };
+    const body = _buildBody({
+      build: {
+        steps: [
+          ...steps,
+          createFixStep(6, "package.json"),
+          // This fix was undone, so the commit does not hold its file.
+          createFixStep(7, "src/undone.ts"),
+        ],
+      },
+      commitPaths: ["package.json", "src/date.ts"],
+    });
+    const section = body.slice(body.indexOf("## Files outside the plan"));
+    expect(section).toBe("## Files outside the plan\n\n- `package.json`\n");
+  });
+
+  it("names no file that the commit does not hold", () => {
+    const [firstTask, ...otherTasks] = createReviewedBuild().tasks;
+    const body = _buildBody({
+      build: {
+        handEdits: [
+          {
+            acceptedAt: "2026-12-24T09:00:00.000Z",
+            source: "hand",
+            changes: [{ path: "private-notes.md", change: "added" }],
+          },
+        ],
+        tasks:
+          firstTask === undefined
+            ? []
+            : [{ ...firstTask, outsidePlan: ["scratch.js"] }, ...otherTasks],
+      },
+      commitPaths: ["src/date.ts"],
+    });
+    expect(body).not.toMatch(/private-notes|scratch|## Files/);
   });
 
   it("stays below GitHub's limit and says so", () => {

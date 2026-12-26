@@ -25,6 +25,11 @@ function _formatHandoff(savedHandoff: Readonly<SavedHandoff>): string[] {
   const { handoff, sha256 } = savedHandoff;
   const { title, body, isDraft, draftReasons, files } = handoff;
   const { repository, remote, pushAddress, base, branch } = handoff;
+  const committedPaths = new Set(
+    files.map((file) => {
+      return file.path;
+    }),
+  );
   return [
     isDraft ? "Draft pull request to confirm:" : "Pull request to confirm:",
     `  Title: ${escapeForDisplay(title)}`,
@@ -45,8 +50,12 @@ function _formatHandoff(savedHandoff: Readonly<SavedHandoff>): string[] {
       }),
     ),
     ..._formatList(
-      "Files that already had uncommitted edits before the build:",
-      handoff.mixedPaths,
+      "Files with uncommitted edits from before the build, which it changed:",
+      handoff.mixedPaths.map((path) => {
+        return committedPaths.has(path)
+          ? path
+          : `${path} (undone or deleted, so not in this pull request)`;
+      }),
     ),
     ..._formatList("Uncommitted files that stay out:", handoff.leftOutPaths),
     "  Description:",

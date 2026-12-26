@@ -446,6 +446,7 @@ const _ROUNDS_SCHEMA = z.array(ROUND_RECORD_SCHEMA).refine(
  * are saved, so a crash leaves `false`. It also stays `false` if files changed
  * outside of a step, because nobody knows who changed them. `isRerunDue` is
  * `true` from the acceptance of changed files until every check ran on them.
+ * `startIgnoredPaths` holds what the project's rules hid before the build.
  */
 export const BUILD_RECORD_SCHEMA = z
   .strictObject({
@@ -472,6 +473,7 @@ export const BUILD_RECORD_SCHEMA = z
     startRows: _CHECK_ROWS_SCHEMA.optional(),
     postTaskRows: _CHECK_ROWS_SCHEMA.optional(),
     finalRows: _CHECK_ROWS_SCHEMA.optional(),
+    startIgnoredPaths: z.array(_DIRTY_PATH_SCHEMA).optional(),
     startTree: TREE_STATE_SCHEMA.optional(),
     savedTree: TREE_STATE_SCHEMA.optional(),
     isTreeSaved: z.boolean(),

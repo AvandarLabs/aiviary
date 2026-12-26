@@ -12,6 +12,7 @@ import {
   listEditedFiles,
   type StoredFile,
 } from "../gitState/hiddenChangeHelpers.ts";
+import { createIgnoredPathChecker } from "../gitState/ignoredPathHelpers.ts";
 import type {
   BuildRecord,
   GitPins,
@@ -194,13 +195,18 @@ function _listLeftOutPaths(
  *
  * Only files that the build changed go in, and only if Git would commit a
  * difference for this person. Everything else that is uncommitted is left out,
- * also a file from the build that the person's Git ignores.
+ * also a file from the build that the person's Git ignores, and one that was
+ * ignored before the build and shows up only because its rule is gone.
+ *
+ * `mixedPaths` also names a file whose uncommitted edits the build undid or
+ * deleted, although the commit then shows nothing of it.
  */
 export async function listHandoffFiles(
   options: Readonly<ListHandoffFilesOptions>,
 ): Promise<HandoffFiles> {
   const { build, files: after, pins } = options;
   const { buildId, startTree: before, startGit } = build;
+  const { startIgnoredPaths = [] } = build;
   if (before === undefined) {
     throw new Error(`Build ${buildId} has not saved its first files.`);
   }
@@ -213,10 +219,12 @@ export async function listHandoffFiles(
   const changedPaths = diffTreeStates({ before, after }).map((change) => {
     return change.path;
   });
+  const wasIgnored = createIgnoredPathChecker(startIgnoredPaths);
   const files = changedPaths.flatMap((path) => {
     const file = filesByPath.get(path);
     const isCommitted = comparison.committedPaths.has(path);
-    return comparison.editedPaths.has(path)
+    return comparison.editedPaths.has(path) &&
+      (isCommitted || !wasIgnored(path))
       ? _createHandoffFile({ path, file, isCommitted })
       : [];
   });
@@ -236,7 +244,7 @@ export async function listHandoffFiles(
       includedPaths,
       presentPaths,
     }),
-    mixedPaths: paths.filter((path) => {
+    mixedPaths: changedPaths.filter((path) => {
       return dirtyAtStart.has(path);
     }),
   };

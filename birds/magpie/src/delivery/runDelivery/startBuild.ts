@@ -3,6 +3,7 @@ import type { WorkspaceScope } from "../../guards/safety/safety.types.ts";
 import { createDecimalIdentityFromFileIdentity } from "../../planning/sharedHelpers/fileIdentityHelpers.ts";
 import type { DeliveryRequest } from "../args/args.types.ts";
 import { readGitPins } from "../gitState/gitStateHelpers.ts";
+import { listIgnoredPaths } from "../gitState/ignoredPathHelpers.ts";
 import { assertPlanFitsFirstMessage } from "../messages/taskMessageHelpers.ts";
 import type { BuildRecord } from "../records/delivery.types.ts";
 import { DELIVERY_RECORD_VERSION } from "../records/deliverySchemas.ts";
@@ -59,6 +60,7 @@ async function _createFirstRecord(
   const now = new Date().toISOString();
   const personEnv = runOptions.env ?? process.env;
   const startGit = await readGitPins({ scope, personEnv });
+  const startIgnoredPaths = await listIgnoredPaths({ scope });
   const startTree = await captureTreeState({ scope });
   return {
     version: DELIVERY_RECORD_VERSION,
@@ -89,6 +91,7 @@ async function _createFirstRecord(
     }),
     rounds: [],
     handEdits: [],
+    startIgnoredPaths,
     startTree,
     savedTree: startTree,
     isTreeSaved: true,

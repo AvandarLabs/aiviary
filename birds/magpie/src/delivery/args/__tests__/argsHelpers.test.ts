@@ -78,6 +78,7 @@ describe("parseDeliveryArgs", () => {
     [[_ID, "--base", ""], /--base/],
     [[_ID, "--base", "two words"], /--base/],
     [[_ID, "--remote=-x"], /--remote/],
+    [[_ID, "--remote=https://me:secret@github.com/a/b"], /--remote needs/],
     [[_ID, "--help"], /--help must be used alone/],
     [["--version", "--status"], /--version must be used alone/],
     [["--resume"], /resume/],

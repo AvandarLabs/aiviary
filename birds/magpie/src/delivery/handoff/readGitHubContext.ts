@@ -85,7 +85,12 @@ async function _readRemoteFacts(
   };
 }
 
-/** Finds the base branch if this repository has a copy of it. */
+/**
+ * Finds the base branch if this repository has a copy of it.
+ *
+ * Only the exact name of a branch counts. `main~1` also leads to a commit, but
+ * GitHub would refuse it after the push.
+ */
 async function _readBase(
   options: Readonly<
     ReadOptions & { remote: string; requestedBase: string | undefined }
@@ -105,19 +110,14 @@ async function _readBase(
     (defaultRef?.startsWith(prefix) === true
       ? defaultRef.slice(prefix.length)
       : undefined);
-  if (base === undefined) {
+  if (base === undefined || base === "HEAD") {
     return undefined;
   }
-  const commit = await readGitText({
+  const answer = await readGitText({
     ...options,
-    gitArguments: [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${prefix}${base}^{commit}`,
-    ],
+    gitArguments: ["show-ref", "--verify", "--quiet", `${prefix}${base}`],
   });
-  return commit === undefined ? undefined : base;
+  return answer === undefined ? undefined : base;
 }
 
 /** Lists the first lines of commits that the pull request would also hold. */

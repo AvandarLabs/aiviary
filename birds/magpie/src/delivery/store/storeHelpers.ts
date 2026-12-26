@@ -165,7 +165,8 @@ function _pickPinnedFields(
   record: Readonly<BuildRecord>,
 ): Partial<BuildRecord> {
   const { planId, createdAt, planPins, checks, startGit } = record;
-  return { planId, createdAt, planPins, checks, startGit };
+  const { startIgnoredPaths } = record;
+  return { planId, createdAt, planPins, checks, startGit, startIgnoredPaths };
 }
 
 /**

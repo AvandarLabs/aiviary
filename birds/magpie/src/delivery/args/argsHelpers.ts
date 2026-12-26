@@ -147,10 +147,12 @@ function _assertGitNames(values: ParsedOptions["values"]): void {
       gitName === undefined ||
       (isValidExcerpt(gitName) &&
         !/\s/u.test(gitName) &&
+        // An address can hold a password, which must not be saved.
+        !gitName.includes("://") &&
         !gitName.startsWith("-"));
     if (!isUsable) {
       throw _createUsageError(
-        `--${name} needs one name without spaces that does not start with "-".`,
+        `--${name} needs one name, not an address, without spaces and without "-" at the start.`,
       );
     }
   });

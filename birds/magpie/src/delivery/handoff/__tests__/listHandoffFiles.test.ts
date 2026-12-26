@@ -5,6 +5,7 @@ import { cleanupCheckpointTestFixtures } from "../../../guards/checkpoint/__test
 import { createBuild } from "../../__tests__/buildRecordTestHelpers.ts";
 import { captureTreeState } from "../../treeState/treeStateHelpers.ts";
 import type { HandoffFiles } from "../handoff.types.ts";
+import { listIgnoredPaths } from "../../gitState/ignoredPathHelpers.ts";
 import { listHandoffFiles } from "../listHandoffFiles.ts";
 import { createGitHarness, type GitHarness } from "./handoffGitTestHelpers.ts";
 
@@ -33,11 +34,12 @@ async function _listAfter(
   const scope = await harness.createScope(folder);
   const startGit = await harness.readPins(scope);
   const startTree = await captureTreeState({ scope });
+  const startIgnoredPaths = await listIgnoredPaths({ scope });
   await build();
   return listHandoffFiles({
     scope,
     env: harness.env,
-    build: createBuild({ startGit, startTree }),
+    build: createBuild({ startGit, startTree, startIgnoredPaths }),
     files: await captureTreeState({ scope, retained: startTree }),
     pins: await harness.readPins(scope),
   });
@@ -62,7 +64,7 @@ describe("listHandoffFiles", () => {
         await _write(harness, "new file.txt", "new\n");
         await rm(join(harness.cwd, "old.txt"));
         await chmod(join(harness.cwd, "run.sh"), 0o755);
-        // Back to the commit, so there is nothing left to commit.
+        // Both edits are lost, although the commit shows nothing of them.
         await _write(harness, "same.txt", "same\n");
         await rm(join(harness.cwd, "draft.txt"));
         await _write(harness, "mixed.txt", "mine and the build's\n");
@@ -76,7 +78,27 @@ describe("listHandoffFiles", () => {
         { path: "run.sh", change: "changed", sha256: expect.any(String) },
       ],
       leftOutPaths: ["notes.txt"],
-      mixedPaths: ["mixed.txt"],
+      mixedPaths: ["draft.txt", "mixed.txt", "same.txt"],
+    });
+  });
+
+  it("keeps a file out that was ignored before the build", async () => {
+    const harness = await createGitHarness();
+    await _write(harness, ".gitignore", "local.json\nprivate/\n");
+    await harness.git("add", ".");
+    await harness.git("commit", "-m", "rules");
+    await _write(harness, "config/local.json", "password\n");
+    await _write(harness, "private/key.txt", "password\n");
+    const listed = await _listAfter({
+      harness,
+      build: async () => {
+        await _write(harness, ".gitignore", "# nothing\n");
+        await _write(harness, "config/shared.json", "from the build\n");
+      },
+    });
+    expect(listed).toMatchObject({
+      files: [{ path: ".gitignore" }, { path: "config/shared.json" }],
+      leftOutPaths: ["config/local.json", "private/key.txt"],
     });
   });
 
@@ -128,6 +150,7 @@ describe("listHandoffFiles", () => {
     });
     expect(listed.files).toMatchObject([{ path: "made.txt" }]);
     expect(listed.leftOutPaths).toEqual(["README.md"]);
+    expect(listed.mixedPaths).toEqual(["README.md"]);
   });
 
   it("names a link that the build made, which no scan covers", async () => {

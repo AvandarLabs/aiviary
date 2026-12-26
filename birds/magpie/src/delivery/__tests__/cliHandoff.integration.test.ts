@@ -7,6 +7,8 @@ import { assertCleanPtyTelemetry } from "../../planning/__tests__/cliPlanningPty
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import type { DeliveryResult } from "../report/report.types.ts";
 import {
+  EMPTY_REVIEW,
+  createWriteTurns,
   readBuildStatus,
   readDeliveryFailure,
   readDeliveryResult,
@@ -197,6 +199,32 @@ describe("the hand-off of a finished build", () => {
     expect(result.handoff?.body).not.toContain("notes.txt");
     expect(run.stderr).toContain("notes.txt");
     expect(run.stderr).not.toContain("debug.log");
+  }, 120_000);
+
+  it("keeps a private file out that the build stops ignoring", async () => {
+    const harness = await createHandoffProject({
+      tracked: _fixtures,
+      uncommittedFiles: {
+        ".gitignore": "local.json\n",
+        "local.json": "password\n",
+      },
+    });
+    const run = await harness.run({
+      args: [harness.project.plan.runId, "--non-interactive"],
+      chatSteps: [
+        ...createWriteTurns({ path: ".gitignore", content: "#\n" }).slice(0, 1),
+        ...createWriteTurns({ path: "src/date.ts", content: "fixed\n" }),
+        ...EMPTY_REVIEW,
+      ],
+    });
+    expect(readDeliveryResult(run)).toMatchObject({
+      offer: { kind: "draft" },
+      handoff: {
+        files: [{ path: ".gitignore" }, { path: "src/date.ts" }],
+        leftOutPaths: ["local.json"],
+        mixedPaths: [".gitignore"],
+      },
+    });
   }, 120_000);
 
   it("explains why it offers nothing, and offers once that is repaired", async () => {

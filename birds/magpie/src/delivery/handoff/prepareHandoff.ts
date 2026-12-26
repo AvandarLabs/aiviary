@@ -96,9 +96,14 @@ function _hashTree(files: Readonly<TreeState>): string {
 
 /** Builds the title and description from the records alone. */
 function _buildText(
-  options: Readonly<PrepareHandoffOptions & { draftReasons: string[] }>,
+  options: Readonly<
+    PrepareHandoffOptions & {
+      handoffFiles: HandoffFiles;
+      draftReasons: string[];
+    }
+  >,
 ): Pick<Handoff, "title" | "body"> {
-  const { scope, env, draft, build, draftReasons } = options;
+  const { scope, env, draft, build, handoffFiles, draftReasons } = options;
   const guardRunIds = build.steps.flatMap((step) => {
     return step.guardRunId ?? [];
   });
@@ -111,7 +116,15 @@ function _buildText(
   });
   return {
     title: buildHandoffTitle({ goal: draft.spec.goal, redact }),
-    body: buildHandoffBody({ build, draft, draftReasons, redact }),
+    body: buildHandoffBody({
+      build,
+      draft,
+      draftReasons,
+      commitPaths: handoffFiles.files.map((file) => {
+        return file.path;
+      }),
+      redact,
+    }),
   };
 }
 

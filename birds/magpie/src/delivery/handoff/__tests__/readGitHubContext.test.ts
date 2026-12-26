@@ -68,6 +68,17 @@ describe("readGitHubContext", () => {
     expect((await _read(harness, { base: "develop" })).base).toBeUndefined();
     await harness.git("update-ref", "refs/remotes/origin/develop", "HEAD");
     expect((await _read(harness, { base: "develop" })).base).toBe("develop");
+    // Each of these leads to a commit, but GitHub has no branch of that name.
+    await harness.git("commit", "--allow-empty", "-m", "Second");
+    await harness.git("update-ref", "refs/remotes/origin/main", "HEAD");
+    const reads = ["main~1", "main^{commit}", "HEAD"].map((base) => {
+      return _read(harness, { base });
+    });
+    expect(
+      (await Promise.all(reads)).map((context) => {
+        return context.base;
+      }),
+    ).toEqual([undefined, undefined, undefined]);
     await harness.git("symbolic-ref", "-d", "refs/remotes/origin/HEAD");
     expect((await _read(harness)).base).toBeUndefined();
   });

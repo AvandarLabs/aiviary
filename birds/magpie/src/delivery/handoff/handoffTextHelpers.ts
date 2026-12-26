@@ -26,6 +26,8 @@ type BodyOptions = {
   build: Readonly<BuildRecord>;
   draft: Readonly<Pick<FrozenDraftRecord, "spec" | "plan" | "assumptions">>;
   draftReasons: readonly string[];
+  /** Files of the commit. No list of the description names any other. */
+  commitPaths: readonly string[];
   redact: TextRedactor;
 };
 
@@ -195,8 +197,23 @@ function _listAssumptions(
   });
 }
 
+/** Lists each path once, without those that the commit does not hold. */
+function _keepCommitted(
+  paths: readonly string[],
+  commitPaths: readonly string[],
+): string[] {
+  const committed = new Set(commitPaths);
+  return Array.from(new Set(paths)).filter((path) => {
+    return committed.has(path);
+  });
+}
+
 /** Lists the files that a person changed and accepted during the build. */
-function _listHandEdits(build: Readonly<BuildRecord>, quote: Quote): string[] {
+function _listHandEdits(
+  options: Readonly<Pick<BodyOptions, "build" | "commitPaths">>,
+  quote: Quote,
+): string[] {
+  const { build, commitPaths } = options;
   const listPaths = (source: "hand" | "unknown"): string[] => {
     const paths = build.handEdits.flatMap((edit) => {
       return edit.source === source
@@ -205,7 +222,7 @@ function _listHandEdits(build: Readonly<BuildRecord>, quote: Quote): string[] {
           })
         : [];
     });
-    return Array.from(new Set(paths));
+    return _keepCommitted(paths, commitPaths);
   };
   const handPaths = listPaths("hand");
   const unknownPaths = listPaths("unknown").filter((path) => {
@@ -217,6 +234,30 @@ function _listHandEdits(build: Readonly<BuildRecord>, quote: Quote): string[] {
       return `${line} (accepted, but nobody knows who changed it)`;
     }),
   ];
+}
+
+/**
+ * Lists the files that a task changed outside of its own plan, and those that
+ * any other step, such as a fix, changed outside of every plan.
+ */
+function _listOutsidePaths(
+  options: Readonly<Pick<BodyOptions, "build" | "draft" | "commitPaths">>,
+): string[] {
+  const { build, draft, commitPaths } = options;
+  const plannedPaths = new Set(
+    draft.plan.tasks.flatMap((task) => {
+      return task.files;
+    }),
+  );
+  const taskPaths = build.tasks.flatMap((task) => {
+    return task.outsidePlan;
+  });
+  const unplannedPaths = build.steps.flatMap((step) => {
+    return step.changes.flatMap(({ path }) => {
+      return plannedPaths.has(path) ? [] : [path];
+    });
+  });
+  return _keepCommitted([...taskPaths, ...unplannedPaths], commitPaths);
 }
 
 /** Cuts a description at a line, and says so. */
@@ -258,9 +299,6 @@ export function buildHandoffBody(options: Readonly<BodyOptions>): string {
         ]
       : [];
   });
-  const outsidePaths = build.tasks.flatMap((task) => {
-    return task.outsidePlan;
-  });
   return _cutBody([
     `Goal: ${quote(draft.spec.goal)}`,
     "",
@@ -274,10 +312,10 @@ export function buildHandoffBody(options: Readonly<BodyOptions>): string {
     ..._createSection("Criteria", _createCriteriaTable(options)),
     ..._createSection("Assumptions", _listAssumptions(draft, quote)),
     ..._createSection("Findings that could not be shown", unverifiedLines),
-    ..._createSection("Files edited by hand", _listHandEdits(build, quote)),
+    ..._createSection("Files edited by hand", _listHandEdits(options, quote)),
     ..._createSection(
       "Files outside the plan",
-      _listPaths({ paths: Array.from(new Set(outsidePaths)), quote }),
+      _listPaths({ paths: _listOutsidePaths(options), quote }),
     ),
   ]);
 }
