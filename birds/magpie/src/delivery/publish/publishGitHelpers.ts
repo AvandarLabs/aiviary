@@ -5,14 +5,16 @@ import { writePublishFile } from "./publicationStoreHelpers.ts";
 import {
   buildBranchRef,
   compareCommit,
+  listAnnouncedPaths,
   listChangedPaths,
   listConfirmedPaths,
-  listRewrittenPaths,
+  listUnconfirmedPaths,
   readBranchState,
   readIndexState,
 } from "./publishGitReads.ts";
 import {
   buildManualFix,
+  buildOtherFilesFix,
   buildRetryFix,
   createCommandStop,
   createPublishStop,
@@ -78,20 +80,37 @@ export async function switchToBranch(
   }
 }
 
-/** Refuses working files that are not the ones of the final check run. */
-async function _assertFilesConfirmed(
+/** Builds the advice for a person who wants other files than confirmed. */
+async function _buildOtherFilesAdvice(
   context: Readonly<PublishContext>,
+): Promise<string> {
+  const announcedPaths = await listAnnouncedPaths(context);
+  return buildOtherFilesFix({ context, announcedPaths });
+}
+
+/**
+ * Refuses working files that are not the ones of the final check run.
+ *
+ * The advice depends on the commit. Before it exists, only the working files
+ * hold what the build made, so `git restore` would destroy that.
+ */
+async function _assertFilesConfirmed(
+  options: Readonly<{ context: PublishContext; isCommitted: boolean }>,
 ): Promise<void> {
+  const { context, isCommitted } = options;
   const changedPaths = await listChangedPaths(context);
-  if (changedPaths.length > 0) {
-    throw createPublishStop({
-      problem: `These files are not the confirmed ones any more. A hook or a person changed them: ${formatPaths(changedPaths)}.`,
-      fix: buildRetryFix(
-        context,
-        "Look at them with `git diff`, and put them back, for example with `git restore -- <file>` if the new commit is right.",
-      ),
-    });
+  if (changedPaths.length === 0) {
+    return;
   }
+  throw createPublishStop({
+    problem: `These files are not the confirmed ones any more. A hook or a person changed them: ${formatPaths(changedPaths)}.`,
+    fix: isCommitted
+      ? buildRetryFix(
+          context,
+          "Look at them with `git diff`, and put them back, for example with `git restore -- <file>` if the new commit is right.",
+        )
+      : `Do not use \`git restore\`: nothing is committed yet, so it would also remove what the build made. ${await _buildOtherFilesAdvice(context)}`,
+  });
 }
 
 /** Refuses if anything else is staged now than before the first action. */
@@ -117,7 +136,8 @@ async function _assertOtherEntries(
 export async function assertReadyToCommit(
   options: Readonly<{ context: PublishContext; otherEntriesSha256: string }>,
 ): Promise<ReadonlySet<string>> {
-  await _assertFilesConfirmed(options.context);
+  const { context } = options;
+  await _assertFilesConfirmed({ context, isCommitted: false });
   return _assertOtherEntries(options);
 }
 
@@ -170,7 +190,7 @@ export async function commitFiles(
 ): Promise<void> {
   const { context } = options;
   const { scope, handoff } = context;
-  const { buildId, title, startBranch } = handoff;
+  const { buildId, title } = handoff;
   await _addNewFiles(options);
   const messagePath = await writePublishFile({
     scope,
@@ -201,7 +221,8 @@ export async function commitFiles(
       context,
       name: "git commit",
       result,
-      advice: `Repair what Git or its hook reported above. If the files have to change, go back with \`git switch ${startBranch}\` and resume the build with --accept-changes instead.`,
+      advice: "Repair what Git or its hook reported above.",
+      alternative: await _buildOtherFilesAdvice(context),
     });
   }
 }
@@ -242,15 +263,15 @@ export async function readOwnCommit(
   });
 }
 
-/** Refuses a commit that holds another version of a file than confirmed. */
+/** Refuses a commit that does not hold the files as they were confirmed. */
 async function _assertCommitConfirmed(
   options: Readonly<{ context: PublishContext; sha: string }>,
 ): Promise<void> {
   const { context } = options;
-  const paths = await listRewrittenPaths(options);
+  const paths = await listUnconfirmedPaths(options);
   if (paths.length > 0) {
     throw createPublishStop({
-      problem: `The commit holds another version of these files than you confirmed, probably from a hook: ${formatPaths(paths)}.`,
+      problem: `The commit does not hold these files as you confirmed them, probably because of a hook: ${formatPaths(paths)}.`,
       fix: buildManualFix(
         context,
         "Look at it with `git show`. If it is right, push it and open the pull request yourself.",
@@ -303,7 +324,7 @@ export async function assertReadyToPush(
       fix: buildRetryFix(context, `Go back to the commit ${sha}.`),
     });
   }
-  await _assertFilesConfirmed(context);
+  await _assertFilesConfirmed({ context, isCommitted: true });
   await _assertCommitConfirmed(options);
   await _assertOtherEntries(options);
   await _assertSameRemote(context);

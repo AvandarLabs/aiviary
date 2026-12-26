@@ -1,6 +1,6 @@
 import { escapeForDisplay } from "../../guards/safety/safetyConfirmHelpers.ts";
 import type { Offer } from "../records/delivery.types.ts";
-import type { SavedHandoff } from "./handoff.types.ts";
+import type { Handoff, SavedHandoff } from "./handoff.types.ts";
 import { toVisibleLine } from "./quoteTextHelpers.ts";
 
 /** Formats a titled list of names, or nothing for an empty one. */
@@ -15,6 +15,33 @@ function _formatList(title: string, names: readonly string[]): string[] {
       ];
 }
 
+/** Lists the files that are committed, and those that need a closer look. */
+function _formatHandoffFiles(handoff: Readonly<Handoff>): string[] {
+  const { files, mixedPaths, leftOutPaths } = handoff;
+  const committedPaths = new Set(
+    files.map((file) => {
+      return file.path;
+    }),
+  );
+  return [
+    ..._formatList(
+      "Files:",
+      files.map(({ change, path }) => {
+        return `${change} ${path}`;
+      }),
+    ),
+    ..._formatList(
+      "Files with uncommitted edits from before the build, which it changed:",
+      mixedPaths.map((path) => {
+        return committedPaths.has(path)
+          ? path
+          : `${path} (undone or deleted, so not in this pull request)`;
+      }),
+    ),
+    ..._formatList("Uncommitted files that stay out:", leftOutPaths),
+  ];
+}
+
 /**
  * Formats everything that a person confirms with the digest.
  *
@@ -23,13 +50,8 @@ function _formatList(title: string, names: readonly string[]): string[] {
  */
 function _formatHandoff(savedHandoff: Readonly<SavedHandoff>): string[] {
   const { handoff, sha256 } = savedHandoff;
-  const { title, body, isDraft, draftReasons, files } = handoff;
+  const { title, body, isDraft, draftReasons } = handoff;
   const { repository, remote, pushAddress, base, branch } = handoff;
-  const committedPaths = new Set(
-    files.map((file) => {
-      return file.path;
-    }),
-  );
   return [
     isDraft ? "Draft pull request to confirm:" : "Pull request to confirm:",
     `  Title: ${escapeForDisplay(title)}`,
@@ -43,21 +65,7 @@ function _formatHandoff(savedHandoff: Readonly<SavedHandoff>): string[] {
       "Commits that are not in the base yet and come along:",
       handoff.aheadSubjects,
     ),
-    ..._formatList(
-      "Files:",
-      files.map(({ change, path }) => {
-        return `${change} ${path}`;
-      }),
-    ),
-    ..._formatList(
-      "Files with uncommitted edits from before the build, which it changed:",
-      handoff.mixedPaths.map((path) => {
-        return committedPaths.has(path)
-          ? path
-          : `${path} (undone or deleted, so not in this pull request)`;
-      }),
-    ),
-    ..._formatList("Uncommitted files that stay out:", handoff.leftOutPaths),
+    ..._formatHandoffFiles(handoff),
     "  Description:",
     ...body
       .trimEnd()

@@ -20,4 +20,9 @@ export type DeliveryRequest =
       isNonInteractive: boolean;
     }
   | { kind: "status" | "close"; buildId: string }
-  | { kind: "open-pr"; buildId: string; handoffSha256: string };
+  | {
+      kind: "open-pr";
+      buildId: string;
+      handoffSha256: string;
+      isNonInteractive: boolean;
+    };

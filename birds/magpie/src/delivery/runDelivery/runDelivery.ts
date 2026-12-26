@@ -89,7 +89,7 @@ async function _runRequest(
         buildId: request.buildId,
         handoffSha256: request.handoffSha256,
         signal,
-        isInteractive: _isOnTerminal(),
+        isInteractive: _isInteractive(request),
       });
     case "new":
       return startBuild({

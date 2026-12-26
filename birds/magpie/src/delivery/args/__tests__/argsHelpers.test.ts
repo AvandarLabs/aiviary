@@ -58,7 +58,21 @@ describe("parseDeliveryArgs", () => {
     ],
     [
       ["--resume", _ID, "--open-pr", _DIGEST],
-      { kind: "open-pr", buildId: _ID, handoffSha256: _DIGEST },
+      {
+        kind: "open-pr",
+        buildId: _ID,
+        handoffSha256: _DIGEST,
+        isNonInteractive: false,
+      },
+    ],
+    [
+      ["--resume", _ID, "--open-pr", _DIGEST, "--non-interactive"],
+      {
+        kind: "open-pr",
+        buildId: _ID,
+        handoffSha256: _DIGEST,
+        isNonInteractive: true,
+      },
     ],
   ])("parses %j", (argv, request) => {
     expect(parseDeliveryArgs(argv)).toEqual(request);

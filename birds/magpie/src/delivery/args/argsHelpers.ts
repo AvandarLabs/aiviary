@@ -44,7 +44,7 @@ Usage:
   magpie --magpie-build <plan-id> [--base <branch>] [--remote <name>] [--non-interactive]
   magpie --magpie-build --resume <build-id> [--accept-changes] [--base <branch>] [--remote <name>] [--non-interactive]
   magpie --magpie-build --resume <build-id> --status
-  magpie --magpie-build --resume <build-id> --open-pr <handoff-sha256>
+  magpie --magpie-build --resume <build-id> --open-pr <handoff-sha256> [--non-interactive]
   magpie --magpie-build --resume <build-id> --close
 
 A build changes files in this folder. It never commits, pushes, or changes Git
@@ -69,7 +69,8 @@ Pull request options:
   --remote <name>              Git remote that receives the new branch.
 
 General options:
-  --non-interactive            Ask nothing: refuse every command that needs consent.
+  --non-interactive            Ask nothing: refuse every command that needs consent,
+                               and let neither Git nor gh ask while publishing.
   -h, --help                   Show this build help (standalone).
   -v, --version                Show Magpie version (standalone).
 
@@ -223,7 +224,12 @@ function _createResumeRequest(
       "Invalid --open-pr digest: expected 64 lowercase hexadecimal characters.",
     );
   }
-  return { kind: "open-pr", buildId, handoffSha256 };
+  return {
+    kind: "open-pr",
+    buildId,
+    handoffSha256,
+    isNonInteractive: names.has("non-interactive"),
+  };
 }
 
 /** Creates the request for a new build. */

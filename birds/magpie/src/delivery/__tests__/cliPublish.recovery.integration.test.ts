@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { closeTrackedFixtures } from "../../guards/__tests__/cliGuardsHelpers.ts";
 import { runCheckpointGit } from "../../guards/checkpoint/__tests__/checkpointTestHelpers.ts";
+import { assertCleanPtyTelemetry } from "../../planning/__tests__/cliPlanningPtyFixtureHelpers.ts";
 import type { CliFixture } from "../../runtime/__tests__/cliFixture/cliFixture.types.ts";
 import type { Publication } from "../publish/publish.types.ts";
 import {
@@ -98,10 +99,26 @@ describe("hooks and signing", () => {
         'blob=$(echo hook | git hash-object -w --stdin)\ngit update-index --cacheinfo "100644,$blob,src/date.ts"',
       );
       expect(await _build.openAndStop()).toMatch(
-        /another version of these files.*src\/date\.ts/,
+        /does not hold these files as you confirmed.*src\/date\.ts/,
       );
       await _removeHook("pre-commit");
-      expect(await _build.openAndStop()).toMatch(/another version.*--close/s);
+      expect(await _build.openAndStop()).toMatch(/src\/date\.ts.*--close/s);
+      await _expectNothingPublished();
+    },
+    _TIMEOUT_MS,
+  );
+
+  it(
+    "stops before the push if a hook took a file out of the commit",
+    async () => {
+      // The commit then deletes the file, so its path is still in the changes.
+      const script = "git rm --quiet --cached src/date.ts";
+      await _build.writeHook("pre-commit", script);
+      expect(await _build.openAndStop()).toMatch(
+        /does not hold these files as you confirmed.*src\/date\.ts/,
+      );
+      await _removeHook("pre-commit");
+      expect(await _build.openAndStop()).toMatch(/src\/date\.ts.*--close/s);
       await _expectNothingPublished();
     },
     _TIMEOUT_MS,
@@ -387,6 +404,29 @@ describe("interruptions", () => {
   );
 });
 
+describe("a script on a terminal", () => {
+  it(
+    "is asked nothing by Git and gh with --non-interactive",
+    async () => {
+      await _build.writeHook(
+        "pre-commit",
+        'echo "prompts: $GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED" >&2',
+      );
+      const { harness, buildId, digest } = _build;
+      const run = await harness.run({
+        args: ["--resume", buildId, "--open-pr", digest, "--non-interactive"],
+        ollamaUnavailable: true,
+        pty: { steps: [] },
+      });
+      assertCleanPtyTelemetry(run);
+      expect(run.stderr).toContain("prompts: 0 1");
+      expect(readDeliveryResult(run).state).toBe("published");
+      await expectPublishedOnce(_build);
+    },
+    _TIMEOUT_MS,
+  );
+});
+
 describe("a build that is partly published", () => {
   it(
     "cannot be resumed once its commit exists",
@@ -412,13 +452,34 @@ describe("a build that is partly published", () => {
     _TIMEOUT_MS,
   );
 
-  it("can take other files if its commit was rejected", async () => {
+  it("keeps the files of a hook that rewrote them and rejected the commit", async () => {
     const { harness, buildId } = _build;
-    await _build.writeHook("pre-commit", "grep -q linted src/date.ts");
-    await _build.openAndStop();
+    const path = _toProjectPath("src/date.ts");
+    await _build.writeHook(
+      "pre-commit",
+      "grep -q linted src/date.ts && exit 0\necho 'fixed and linted' > src/date.ts\nexit 1",
+    );
+    const advice = [
+      "git switch main",
+      "src/new.ts",
+      "git reset -- <file>",
+      `--resume ${buildId} --accept-changes`,
+    ];
+    const rejection = await _build.openAndStop();
+    expect(rejection).toMatch(/`git commit` failed/);
+    const refusal = await _build.openAndStop();
+    expect(refusal).toMatch(/not the confirmed ones.*src\/date\.ts/);
+    // Nothing is committed yet, so `git restore` would destroy the build's work.
+    expect(refusal).toMatch(/do not use `git restore`/i);
+    [rejection, refusal].forEach((stderr) => {
+      advice.forEach((part) => {
+        expect(stderr).toContain(part);
+      });
+    });
+    expect(await readFile(path, "utf8")).toBe("fixed and linted\n");
+
     await harness.git("switch", "--quiet", "main");
     await harness.git("reset", "--quiet", "--", "src/new.ts");
-    await writeFile(_toProjectPath("src/date.ts"), "fixed and linted\n");
     const accepted = readDeliveryResult(
       await harness.run({
         args: ["--resume", buildId, "--accept-changes", "--non-interactive"],

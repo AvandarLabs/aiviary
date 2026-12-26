@@ -4447,8 +4447,10 @@ order. Code runs every command, never a model. `birds/magpie/src/delivery/publis
   nothing.
 - **The commit message is the title.** The description goes only into the pull request.
 - **The commands get the person's environment,** so hooks, signing, and credentials work.
-  Dropped are only variables that point Git or `gh` at another repository or host. Without a
-  terminal, Git and `gh` may not ask. Their output goes to stderr.
+  Dropped are only variables that point Git or `gh` at another repository or host. Their
+  output goes to stderr.
+- **Without a terminal, or with `--non-interactive`,** Git and `gh` may not ask: stdin is
+  closed, and `GIT_TERMINAL_PROMPT=0` and `GH_PROMPT_DISABLED=1` are set.
 - **Nothing else is pushed:** no tags and no submodules, whatever the person's settings say.
 
 ### What a hook may do
@@ -4458,6 +4460,8 @@ these checks:
 
 - The commit has the pinned commit as its only parent, and holds the confirmed files only.
 - It holds the confirmed content. Clean filters and converted line endings are no difference.
+  A hook that takes a file out of the commit would delete it, so every file must also be
+  there, except those whose deletion was confirmed.
 - The working files are those of the final run, and the other staged versions did not change.
 
 Otherwise the publication stops with nothing pushed. Magpie never repairs a commit. If a
@@ -4480,9 +4484,12 @@ action may have happened, so the same `--open-pr` command first looks at Git or 
   and `--status` shows `publication` and that command.
 - **Ctrl-C** lets a running action end if it did not receive the signal itself, and stops
   before the next one. If the pull request opened meanwhile, it is saved.
-- **A rejected commit** can need other files. Then the person switches back to the branch from
-  before and resumes with `--accept-changes`. The checks run again, a new digest has to be
-  confirmed, and the same new branch is used.
+- **A rejected commit** can need other files, for example those that its hook reformatted.
+  Then the person switches back to the branch from before, unstages the new files that the
+  stop names, and resumes with `--accept-changes`. The checks run again, a new digest has to
+  be confirmed, and the same new branch is used.
+- **`git restore` is advised only after the commit.** Before it, the working files are the only
+  copy of what the build made.
 - **Once the commit exists,** a plain resume is refused. Going back would take the committed
   files out of the folder.
 - **After the push** only GitHub counts. The local branch may move on.
@@ -4495,6 +4502,8 @@ action may have happened, so the same `--open-pr` command first looks at Git or 
 - A branch of that name on the remote stops the push, unless the new commit follows from it.
   Git then moves it forward. The name holds part of the build ID, so this is unlikely.
 - A file that Git ignores and that the build deletes is not noticed.
+- `ssh` and `gpg` can open the terminal themselves. `--non-interactive` cannot stop them from
+  asking for a passphrase there.
 
 ### Tests
 

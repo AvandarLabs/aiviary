@@ -163,11 +163,34 @@ export async function compareCommit(
 }
 
 /**
- * Lists the confirmed files of which a commit holds another version.
+ * Lists the confirmed files that Git was only told about, with
+ * `git add --intent-to-add`. A rejected commit leaves them behind.
+ */
+export async function listAnnouncedPaths(
+  context: Readonly<PublishContext>,
+): Promise<string[]> {
+  const { scope, topLevel } = context;
+  const repositoryPaths = await listGitEntries({
+    scope,
+    topLevel,
+    gitArguments: ["diff-files", "--name-only", "--diff-filter=A", "-z"],
+  });
+  const announcedPaths = new Set(
+    await toWorkspacePaths({ scope, topLevel, repositoryPaths }),
+  );
+  return listConfirmedPaths(context).filter((path) => {
+    return announcedPaths.has(path);
+  });
+}
+
+/**
+ * Lists the confirmed files that a commit does not hold as confirmed.
  *
  * A hook can change only what is committed, and leave the working file alone.
+ * It can also take a file out of the commit. That deletes the file, so its
+ * path is among the changes just like that of an edited one.
  */
-export async function listRewrittenPaths(
+export async function listUnconfirmedPaths(
   options: Readonly<{ context: PublishContext; sha: string }>,
 ): Promise<string[]> {
   const { context, sha } = options;
@@ -179,6 +202,15 @@ export async function listRewrittenPaths(
     head: sha,
   });
   const confirmedPaths = new Set(listConfirmedPaths(context));
+  const committedPaths = new Set(
+    files.map((file) => {
+      return toWorkspacePath(file.path);
+    }),
+  );
+  const misplacedPaths = context.handoff.files.flatMap(({ path, change }) => {
+    const isExpected = change !== "deleted";
+    return committedPaths.has(path) === isExpected ? [] : [path];
+  });
   const rewrittenFiles = await listEditedFiles({
     topLevel,
     personEnv: env,
@@ -186,7 +218,8 @@ export async function listRewrittenPaths(
       return confirmedPaths.has(toWorkspacePath(file.path));
     }),
   });
-  return rewrittenFiles.map((file) => {
+  const rewrittenPaths = rewrittenFiles.map((file) => {
     return toWorkspacePath(file.path);
   });
+  return [...new Set([...misplacedPaths, ...rewrittenPaths])];
 }
