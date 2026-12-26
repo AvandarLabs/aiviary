@@ -353,6 +353,16 @@ with the digest of the pull request that it was shown. `--open-pr <digest>` chec
 nothing moved since then, and makes one branch, commit, push, and pull request. After a
 failure or a crash the same command goes on where it stopped.
 
+```text
+magpie --magpie-build               parent: terminal, records, every decision
+|- magpie --magpie-build-rpc        build child: all tasks in one conversation
+|- magpie --magpie-build-rpc        another one for each fix, and for check runs
+|- magpie --magpie-plan-rpc         review child: read-only, a new one per round
+`- git, gh                          reads Git, and writes only a confirmed digest
+```
+
+The children run one after the other, never at the same time.
+
 - **The parent decides, the child works:** The parent owns the terminal, the
   records, and every decision. One guarded child holds one conversation for all
   tasks. It edits files under the M4 guards and runs the plan's checks through

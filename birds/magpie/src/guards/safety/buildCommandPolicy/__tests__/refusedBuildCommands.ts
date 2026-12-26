@@ -1,0 +1,35 @@
+/**
+ * One command for each form of Git write, `gh` call, and publication that a
+ * build refuses. The policy is tested with them, and so is a whole build.
+ */
+export const REFUSED_BUILD_COMMANDS = [
+  "git commit -m x",
+  "git -C . push",
+  "git add .",
+  "git stash",
+  "git switch x",
+  "git config a.b c",
+  "env A=1 git push",
+  "sudo git tag v1",
+  "bash -c 'git add .'",
+  'eval "git commit"',
+  "echo $(git gc)",
+  "echo a | xargs git rm",
+  "find . -exec git add {} \\;",
+  "git $SUB",
+  "git -c alias.s=commit s",
+  "gh pr view",
+  "glab mr list",
+  "npm publish",
+  "pnpm -r publish",
+  "yarn npm publish",
+  "bun publish",
+  "cargo publish",
+  "uv publish",
+  "poetry publish",
+  "twine upload dist/*",
+  "gem push a.gem",
+  "docker push a/b",
+  "podman push a/b",
+  "docker buildx build --push .",
+] as const;

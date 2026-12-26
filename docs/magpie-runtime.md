@@ -4223,6 +4223,28 @@ ended.
 | `messages/earlierWorkHelpers.ts`                    | What a resumed build tells it about earlier work            |
 | `report/reportHelpers.ts`, `reportFormatHelpers.ts` | One report for the terminal, JSON, and `--status`           |
 
+### States and limits
+
+| State       | Meaning                                           | What can follow                                |
+| ----------- | ------------------------------------------------- | ---------------------------------------------- |
+| `running`   | A process works on it. If that is gone, stopped.  | Waiting, or a resume once the process is gone  |
+| `stopped`   | A problem or an interruption ended the work       | `--resume`, `--status`, `--close`              |
+| `ready`     | Tasks, review, and the final run are done         | `--open-pr`, another base or remote, `--close` |
+| `published` | The pull request is open and its address is saved | `--status`                                     |
+| `closed`    | A person ended it without a pull request          | `--status`                                     |
+
+| What                             | Limit                                             |
+| -------------------------------- | ------------------------------------------------- |
+| One step                         | 60 minutes, 100 turns, or 20 turns without change |
+| Repairs of a failed check        | 2 per step                                        |
+| Question about a risky command   | 60 seconds, then it is refused                    |
+| Declared checks, checks in a fix | 8 and 16                                          |
+| First message of a build         | 96 KiB                                            |
+| Diff for the reviewer            | 64 KiB, in whole files                            |
+| Review                           | 2 rounds with at most 4 findings each             |
+| Snapshot before a step           | 100 MiB                                           |
+| Builds that work in one folder   | 1                                                 |
+
 ### From an approved plan to a running build
 
 1. Open the folder and the approved plan. Files that changed since the approval refuse it.
@@ -4511,3 +4533,70 @@ action may have happened, so the same `--open-pr` command first looks at Git or 
 bare repository in a temporary folder. `createPublishSandbox()` has three barriers: a private
 `PATH` whose only `gh` is a stub, redirected pushes, and `GIT_ALLOW_PROTOCOL=file`. Before
 every command it checks all three, and a test fails before anything runs if one is missing.
+
+## M7 Verification
+
+Three test files drive whole builds through the real command, with a scripted model. The
+sections above name the tests of single parts.
+
+| File in `delivery/__tests__/`        | Proves                                                                |
+| ------------------------------------ | --------------------------------------------------------------------- |
+| `deliveryPty.integration.test.ts`    | Every question on a real terminal leads to the same JSON as the flags |
+| `deliverySafety.integration.test.ts` | Refused commands, untouched files, and no process that is left behind |
+| `deliveryWire.integration.test.ts`   | Every request has the prompt and the tools of an ordinary launch      |
+
+- **Terminal:** Enter, Escape, Ctrl-C, and 60 seconds of silence each refuse a risky command,
+  and only "Allow" runs it. Leaving, closing, accepting hand edits, and opening a draft are
+  compared with the same build driven by flags. IDs, times, and folders are ignored.
+- **Safety:** The model tries every form in `refusedBuildCommands.ts` and two wrapped ones on a
+  terminal. Nobody is asked, and refs, index, and the log of `gh` stay the same. Protected and
+  ignored files, `.git` included, keep their bytes, modes, and times through tasks, a review, a
+  kept fix, and an undone one. No process of the build is left after success, a stop, SIGINT,
+  or SIGTERM.
+- **Nothing reaches GitHub:** Every test that could publish runs in `createPublishSandbox()`.
+
+### What each stage adds
+
+Measured with a small plan of two tasks and one check, and the same in every run. Tokens are
+estimates for the first request of the stage, compared with an ordinary first request. The
+time holds only Magpie's own work and the checks, because the scripted model answers at once.
+
+| Stage    | Message bytes | Added tokens | Turns | Tool calls | Time with a scripted model |
+| -------- | ------------: | -----------: | ----: | ---------: | -------------------------: |
+| Task T1  |         1,969 |          533 |     2 |          1 |                      0.5 s |
+| Task T2  |           435 |          791 |     2 |          1 |                      2.3 s |
+| Review 1 |         2,636 |          700 |     2 |          1 |                      4.1 s |
+| Fix      |         1,248 |          327 |     2 |          1 |                      2.1 s |
+| Review 2 |         3,252 |          871 |     1 |          0 |               2.3 to 3.3 s |
+
+T2 continues the conversation of T1, so its tokens include that one.
+
+### Test results
+
+Run on 2026-12-25 with Node 24.19.0 and pnpm 10.30.3, on the code that this section was
+committed with:
+
+| Check                   | Result                                              |
+| ----------------------- | --------------------------------------------------- |
+| Format, lint, and types | Pass                                                |
+| Package tests           | 2,814 Magpie, 100 core, 4 crow, 17 legacy, all pass |
+| `pnpm test:scripts`     | 351 of 353 pass                                     |
+| M2 wire test, unchanged | 3 pass                                              |
+| Offline Harbor 0.30.0   | 11 pass                                             |
+
+The two failures are the isolation tests in `barePi.runtime.test.ts` and
+`launchProbe.test.ts`, which already failed on this computer before M7. `pnpm check` runs
+the script tests last, so it ends with exit code 1 because of them.
+
+### Known gaps
+
+- **Checks and findings are only as good as they are written.** Magpie proves that a command
+  failed and then passed, not that it tests the right thing. A person still reads the result.
+- **The command refusals are no sandbox.** A script can still move Git. Magpie notices that
+  after the step and stops the build. It cannot notice what a script sends over the network.
+- **Scans see single points in time.** They do not cover ignored files, dependencies, or
+  protected paths. Neither do snapshots, so an undo cannot bring those back.
+- **A killed process** loses the record of its running step, as "Resuming a build" explains.
+- **A missing plan ID** is an error, even on a terminal, where the project's rules ask for it.
+- **No supervised run on the prescribed model is recorded yet.** All results above come from
+  a scripted model.

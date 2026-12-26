@@ -13,6 +13,7 @@ import {
   authorizeBuildCommand,
   findBuildRefusal,
 } from "../buildCommandPolicy.ts";
+import { REFUSED_BUILD_COMMANDS } from "./refusedBuildCommands.ts";
 
 const REFUSAL_PATTERN = /Magpie handles Git and publishing/;
 
@@ -48,46 +49,20 @@ async function _authorizeWithApprovingDialog(command: string): Promise<{
 }
 
 describe("build command policy", () => {
-  it.each([
-    "git commit -m x",
-    "git -C . push",
-    "git add .",
-    "git stash",
-    "git switch x",
-    "git config a.b c",
-    "env A=1 git push",
-    "sudo git tag v1",
-    "bash -c 'git add .'",
-    'eval "git commit"',
-    "echo $(git gc)",
-    "echo a | xargs git rm",
-    "find . -exec git add {} \\;",
-    "git $SUB",
-    "git -c alias.s=commit s",
-    "gh pr view",
-    "glab mr list",
-    "npm publish",
-    "pnpm -r publish",
-    "yarn npm publish",
-    "bun publish",
-    "cargo publish",
-    "uv publish",
-    "poetry publish",
-    "twine upload dist/*",
-    "gem push a.gem",
-    "docker push a/b",
-    "podman push a/b",
-    "docker buildx build --push .",
-  ])("refuses %s without asking the person", async (command) => {
-    expect(findBuildRefusal(command)).toMatch(REFUSAL_PATTERN);
+  it.each(REFUSED_BUILD_COMMANDS)(
+    "refuses %s without asking the person",
+    async (command) => {
+      expect(findBuildRefusal(command)).toMatch(REFUSAL_PATTERN);
 
-    const { admission, confirm } = await _authorizeWithApprovingDialog(command);
-    expect(admission).toEqual({
-      block: true,
-      reason: expect.stringMatching(REFUSAL_PATTERN),
-    });
-    expect(confirm).not.toHaveBeenCalled();
-  });
+      const { admission, confirm } =
+        await _authorizeWithApprovingDialog(command);
+      expect(admission).toEqual({
+        block: true,
+        reason: expect.stringMatching(REFUSAL_PATTERN),
+      });
+      expect(confirm).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     "git status --short",
