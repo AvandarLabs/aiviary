@@ -36,6 +36,20 @@ export function isIgnoreFile(path: string): boolean {
 }
 
 /**
+ * Returns whether Git ignored a file before the fix that an older scan listed.
+ *
+ * It was there before the fix, so the undo must never remove it.
+ */
+export function wasIgnoredBeforeFix(
+  options: Readonly<{ run: Readonly<UndoRun>; path: string }>,
+): boolean {
+  const { ignored = [] } = options.run.pending.before;
+  return ignored.some((file) => {
+    return file.path === options.path;
+  });
+}
+
+/**
  * Reads which folders lead to a path, starting with the project folder.
  *
  * Returns `undefined` if one is missing or is a file by now. Refuses a link and

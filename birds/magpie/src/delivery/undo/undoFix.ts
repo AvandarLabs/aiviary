@@ -22,7 +22,7 @@ import {
   readSnapshotFile,
 } from "./undoCheckHelpers.ts";
 import { copyFixVersions, findCopiedVersions } from "./undoCopyHelpers.ts";
-import { isIgnoreFile } from "./undoPathHelpers.ts";
+import { isIgnoreFile, wasIgnoredBeforeFix } from "./undoPathHelpers.ts";
 import { restoreFiles } from "./undoRestoreHelpers.ts";
 
 /**
@@ -104,6 +104,9 @@ function _describeUnknownPath(run: Readonly<UndoRun>, path: string): string {
   const name = escapeForDisplay(path);
   if (run.missingPaths.has(path)) {
     return `Put back ${name}. It was a link or something else that snapshots leave out.`;
+  }
+  if (wasIgnoredBeforeFix({ run, path })) {
+    return `Leave ${name} in the project, because it was there before the fix. Git ignored it then, so put back the ignore rule that hid it. That rule can be in a .gitignore that was ignored itself.`;
   }
   if (run.hasOmissionChanges) {
     return `Move ${name} out of the project if the fix added it. If it was a link before the fix, put that link back.`;

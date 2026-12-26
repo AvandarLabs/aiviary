@@ -17,6 +17,7 @@ import {
   listParentFolders,
   lstatIfPresent,
   readParentIdentities,
+  wasIgnoredBeforeFix,
 } from "./undoPathHelpers.ts";
 
 type RestoreContext = {
@@ -171,14 +172,19 @@ async function _removeAdded(options: Readonly<ChangeContext>): Promise<void> {
   await run.io.unlink(join(run.scope.cwd, path));
 }
 
-/** Puts some paths back, except those that are already as before the fix. */
+/**
+ * Puts some paths back, except those that are already as before the fix.
+ *
+ * It also leaves alone every file that Git ignored before the fix. If such a
+ * file is still visible in the end, the last check of the undo reports it.
+ */
 async function _settleChanges(
   options: Readonly<RestoreContext & { changes: readonly UndoChange[] }>,
 ): Promise<void> {
   const { run, changes } = options;
   for (const change of changes) {
     const { path, before } = change;
-    if (!run.unsettledPaths.has(path)) {
+    if (!run.unsettledPaths.has(path) || wasIgnoredBeforeFix({ run, path })) {
       continue;
     }
     await (before === undefined

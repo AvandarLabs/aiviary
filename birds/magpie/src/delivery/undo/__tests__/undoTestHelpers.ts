@@ -53,6 +53,8 @@ type RejectedFixOptions = {
   uncommittedFiles?: Readonly<Record<string, string>>;
   /** Files that an earlier scan listed, and that Git ignored after it. */
   ignoredFiles?: Readonly<Record<string, string>>;
+  /** Rule files that ignore them. Defaults to one line for each file. */
+  ignoreRules?: Readonly<Record<string, string>>;
   /** What the fix does. Defaults to one change of every kind. */
   applyFix?: (cwd: string) => Promise<void>;
 };
@@ -94,17 +96,18 @@ async function _ignoreAfterScan(
   options: Readonly<{
     scope: WorkspaceScope;
     files: Readonly<Record<string, string>>;
+    rules?: Readonly<Record<string, string>>;
   }>,
 ): Promise<TreeState> {
-  const { scope, files } = options;
+  const { scope, files, rules } = options;
   await writeFiles(scope.cwd, files);
   const scannedFiles = await captureTreeState({ scope });
   const paths = Object.keys(files);
   if (paths.length > 0) {
-    const rules = paths.map((path) => {
+    const lines = paths.map((path) => {
       return `/${path}\n`;
     });
-    await writeFiles(scope.cwd, { ".gitignore": rules.join("") });
+    await writeFiles(scope.cwd, rules ?? { ".gitignore": lines.join("") });
   }
   return scannedFiles;
 }
@@ -119,6 +122,7 @@ export async function createRejectedFix(
     prepare,
     uncommittedFiles = {},
     ignoredFiles = {},
+    ignoreRules,
     applyFix = _applyDefaultFix,
   } = options;
   const { root, cwd, home, scope } = await createPlanHarness({ git });
@@ -134,7 +138,11 @@ export async function createRejectedFix(
     }
   }
   await writeFiles(cwd, uncommittedFiles);
-  const scannedFiles = await _ignoreAfterScan({ scope, files: ignoredFiles });
+  const scannedFiles = await _ignoreAfterScan({
+    scope,
+    files: ignoredFiles,
+    rules: ignoreRules,
+  });
   const launchRoot = join(home, "launch-0123456789abcdef");
   for (const name of ["package", "home", "tmp"]) {
     await mkdir(join(launchRoot, name), { recursive: true });

@@ -125,18 +125,23 @@ function _createHandoffFile(
 /**
  * Lists the uncommitted files that the commit would not hold.
  *
- * A file from the build that Git says nothing about is one that it ignores.
+ * A file from the build that Git says nothing about is one that it ignores. A
+ * file that Git came to ignore during the build is always named. No scan reads
+ * it after that, so it may have changed although the build shows no change.
  */
 function _listLeftOutPaths(
   options: Readonly<{
     pins: Readonly<GitPins>;
     comparison: Readonly<CommitComparison>;
     includedPaths: ReadonlySet<string>;
-    /** Files that the build changed and that still exist. */
-    presentPaths: readonly string[];
+    changedPaths: readonly string[];
+    filesByPath: ReadonlyMap<string, TreeFile>;
+    /** Files that Git came to ignore and that still exist. */
+    ignoredFiles: readonly TreeFile[] | undefined;
   }>,
 ): string[] {
-  const { pins, comparison, includedPaths, presentPaths } = options;
+  const { pins, comparison, includedPaths, changedPaths } = options;
+  const { filesByPath, ignoredFiles = [] } = options;
   const { committedPaths, editedPaths, stagedPaths } = comparison;
   const uncommittedPaths = pins.dirtyPaths.filter((path) => {
     return (
@@ -144,10 +149,19 @@ function _listLeftOutPaths(
       (editedPaths.has(path) || stagedPaths.has(path))
     );
   });
-  const ignoredPaths = presentPaths.filter((path) => {
-    return !editedPaths.has(path) && !committedPaths.has(path);
+  const hiddenPaths = changedPaths.filter((path) => {
+    return (
+      filesByPath.has(path) &&
+      !editedPaths.has(path) &&
+      !committedPaths.has(path)
+    );
   });
-  return [...uncommittedPaths, ...ignoredPaths].sort(compareCodeUnits);
+  const ignoredPaths = ignoredFiles.flatMap(({ path }) => {
+    return includedPaths.has(path) ? [] : [path];
+  });
+  return Array.from(
+    new Set([...uncommittedPaths, ...hiddenPaths, ...ignoredPaths]),
+  ).sort(compareCodeUnits);
 }
 
 /** Lists the changed files of which Git would commit a difference. */
@@ -176,8 +190,9 @@ function _listCommittableFiles(
  *
  * Only files that the build changed go in, and only if Git would commit a
  * difference for this person. Everything else that is uncommitted is left out,
- * also a file from the build that the person's Git ignores, and one that was
- * ignored before the build and shows up only because its rule is gone.
+ * also a file from the build that the person's Git ignores, one that Git came to
+ * ignore during the build, and one that was ignored before the build and shows up
+ * only because its rule is gone.
  *
  * `mixedPaths` also names a file whose uncommitted edits the build undid or
  * deleted, although the commit then shows nothing of it.
@@ -209,9 +224,6 @@ export async function listHandoffFiles(
   const paths = files.map((file) => {
     return file.path;
   });
-  const presentPaths = changedPaths.filter((path) => {
-    return filesByPath.has(path);
-  });
   const includedPaths = new Set(paths);
   const dirtyAtStart = new Set(startGit?.dirtyPaths);
   return {
@@ -220,7 +232,9 @@ export async function listHandoffFiles(
       pins,
       comparison,
       includedPaths,
-      presentPaths,
+      changedPaths,
+      filesByPath,
+      ignoredFiles: after.ignored,
     }),
     mixedPaths: changedPaths.filter((path) => {
       return dirtyAtStart.has(path);

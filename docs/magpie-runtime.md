@@ -3575,7 +3575,7 @@ ID and process ID.
   change by ignoring the file in the same step. After that no scan reads it, and a
   check may rewrite or delete it. A tracked file is never in `ignored`, because Git
   lists it whatever the rules say. If the file becomes visible again, it counts as
-  added.
+  added, but an undo never removes it.
 
 ### Retention
 
@@ -4091,7 +4091,8 @@ A fix from the review can fail its command or break another check. `undoFix()` i
 4. **Restore.** Ignore rules go first, then added files are removed, then older versions
    return. Each is written to a temporary file in the same folder and renamed. Directly
    before a rename or a removal, the folders above the file and the file itself are
-   checked again. Folders that only the fix needed are removed if they are empty.
+   checked again. Folders that only the fix needed are removed if they are empty. A file in
+   `before.ignored` is never removed, even if the fix made it visible.
 5. **Check the result.** A new scan must match the state from before the fix exactly, and
    no path that Git tracks may be missing that was not missing before.
 
@@ -4117,6 +4118,9 @@ An undo does not cover:
 - **What M4 snapshots leave out:** ignored files, installed dependencies, protected paths,
   links, and special files. A file that Git came to ignore before the fix is one of them, so
   the undo leaves it alone. One that the fix itself ignored is put back.
+- **An ignore rule that no scan lists:** A `.gitignore` can ignore itself. If the fix deletes
+  it, the files that it hid become visible and the undo cannot bring the rule back. It keeps
+  those that an earlier scan listed, stops, and asks the person to put the rule back.
 - **Links that only moved:** If the fix turns one link into a file and adds another link, the
   counts agree. Git still shows that a tracked link is missing. A folder without Git does
   not.
@@ -4415,8 +4419,9 @@ description, so they name IDs and counts, but no file that stays behind.
   change is relative to that commit, not to the start of the build.
 - **Left out:** Every other uncommitted file, also outside the workspace, and a link that the
   build made. So is a file from the build that the person's Git ignores, because the checks
-  may have needed it. It is also named if the project's rules came to ignore it only during
-  the build.
+  may have needed it. A file that the project's rules came to ignore during the build is
+  always named while it exists, also a person's own one that looks unchanged. No scan reads
+  it after that, so a later step can have changed it unnoticed.
 - **Ignored before the build:** `build.json` lists in `startIgnoredPaths` what the project's
   rules hid at the start. If the build changes those rules, such a file becomes visible. It
   can be a person's private file, so it stays out. The list names an ignored folder once. Above

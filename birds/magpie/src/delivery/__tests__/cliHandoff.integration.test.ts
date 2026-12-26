@@ -223,6 +223,32 @@ describe("the hand-off of a finished build", () => {
     });
   }, 120_000);
 
+  it("offers a draft if the build ignores a person's file", async () => {
+    const harness = await createHandoffProject({
+      tracked: _fixtures,
+      uncommittedFiles: { "data/cases.json": "mine\n" },
+    });
+    const run = await harness.run({
+      args: [harness.project.plan.runId, "--non-interactive"],
+      chatSteps: [
+        ...createWriteTurns({
+          path: ".gitignore",
+          content: "data/\n",
+        }).slice(0, 1),
+        ...createWriteTurns({ path: "src/date.ts", content: "fixed\n" }),
+        ...EMPTY_REVIEW,
+      ],
+    });
+    expect(readDeliveryResult(run)).toMatchObject({
+      offer: { kind: "draft" },
+      handoff: {
+        isDraft: true,
+        files: [{ path: ".gitignore" }, { path: "src/date.ts" }],
+        leftOutPaths: ["data/cases.json"],
+      },
+    });
+  }, 120_000);
+
   it("explains why it offers nothing, and offers once that is repaired", async () => {
     const harness = await createHandoffProject({
       tracked: _fixtures,

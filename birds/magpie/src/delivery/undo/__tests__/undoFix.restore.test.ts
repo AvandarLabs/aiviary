@@ -143,19 +143,52 @@ describe("undoFix", () => {
     });
   });
 
-  it("keeps an older ignored file that the fix made visible", async () => {
+  it.each([["reports/junit.xml"], ["reports/.gitignore"]])(
+    "keeps the older ignored file %s that the fix made visible",
+    async (path) => {
+      const fix = await createRejectedFix({
+        git: true,
+        ignoredFiles: { [path]: "mine\n" },
+        applyFix: async (cwd) => {
+          await writeFiles(cwd, { ".gitignore": "\n" });
+        },
+      });
+      await expectUndone(fix, await fix.undo());
+      expect(await readFolder(fix.cwd)).toMatchObject({
+        ".gitignore": `/${path}\n`,
+        [path]: "mine\n",
+      });
+    },
+  );
+
+  it("keeps an older ignored file whose rule it cannot put back", async () => {
+    // The rule file ignores itself too, so no scan and no snapshot knows it.
+    const ignoreRules = { "reports/.gitignore": "*\n" };
     const fix = await createRejectedFix({
       git: true,
-      ignoredFiles: { "reports/junit.xml": "mine\n" },
+      ignoredFiles: { "reports/summary.txt": "mine\n" },
+      ignoreRules,
       applyFix: async (cwd) => {
-        await writeFiles(cwd, { ".gitignore": "\n" });
+        await rm(join(cwd, "reports/.gitignore"));
+        await writeFiles(cwd, { "src/date.ts": "return undefined\n" });
       },
     });
-    expect(await fix.undo()).toMatchObject({ ok: true });
+    expect(fix.pending.before.ignored).toMatchObject([
+      { path: "reports/summary.txt" },
+    ]);
+
+    const { reason, steps } = await expectStopped(fix, await fix.undo());
+    expect(reason).toMatch(/not as they were.*: reports\/summary\.txt\.$/);
+    expect(steps).toMatch(/Leave reports\/summary\.txt in the project/);
+    expect(steps).not.toContain("Move reports/summary.txt");
     expect(await readFolder(fix.cwd)).toMatchObject({
-      ".gitignore": "/reports/junit.xml\n",
-      "reports/junit.xml": "mine\n",
+      "src/date.ts": "return null\n",
+      "reports/summary.txt": "mine\n",
     });
+
+    // The person follows the step, and the same undo then succeeds.
+    await writeFiles(fix.cwd, ignoreRules);
+    await expectUndone(fix, await fix.undo());
   });
 
   it("puts back a person's file that the fix changed and then ignored", async () => {

@@ -137,9 +137,28 @@ describe("listHandoffFiles", () => {
     });
     expect(listed).toMatchObject({
       files: [{ path: ".gitignore" }],
-      leftOutPaths: ["draft.txt", "reports/junit.xml"],
+      leftOutPaths: ["draft.txt", "notes.txt", "reports/junit.xml"],
       mixedPaths: ["draft.txt"],
     });
+  });
+
+  it("names a person's file that changed after Git came to ignore it", async () => {
+    const harness = await createGitHarness();
+    await _write(harness, "data/cases.json", "mine\n");
+    await _write(harness, "data/gone.json", "mine\n");
+    const listed = await _listAfter({
+      harness,
+      build: () => {
+        return _write(harness, ".gitignore", "data/\n");
+      },
+      finish: async () => {
+        // No scan reads these files any more, so nothing else shows this.
+        await _write(harness, "data/cases.json", "from the build\n");
+        await rm(join(harness.cwd, "data/gone.json"));
+      },
+    });
+    expect(listed.files).toMatchObject([{ path: ".gitignore" }]);
+    expect(listed.leftOutPaths).toEqual(["data/cases.json"]);
   });
 
   it("does not take converted line endings for a change", async () => {
