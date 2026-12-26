@@ -3009,7 +3009,8 @@ such as `magpie -- --magpie-plan` and child RPC launches).
   conversation with a valid JSON example derived from `declaredCheckIds`
   (showing `{"criterionId":"C1","manual":{"steps":"Inspect the result","expected":"The criterion holds"}}`
   when empty and a real declared check ID plus the `manual` object alternative
-  when non-empty), closes and reaps the child before publishing `draft.json`,
+  when non-empty) and an explicit rule that exclusions belong in
+  `spec.exclusions` and never on a task, closes and reaps the child before publishing `draft.json`,
   and binds requested goal, depth, selected approach, and assumptions in the
   controller. Schema rejections in `parseExploration()` and `parseDraft()`
   surface bounded failing schema paths and expected verification-link
@@ -3136,7 +3137,7 @@ vcc_recall`, SHA-256
 | -------------------------------------------------- | -----------------------: | ---------------------------: | ----------------------------------------------: | ----: | ----: |
 | Ordinary (`"Reply with OK."`)                      |                     `14` |                         `+0` |                                            `+0` |   `1` |   `0` |
 | Planning Stage 1 (`full`, 1 declared check ID)     |                  `1,716` |                     `+1,702` |                                  `+453 .. +455` |   `2` |   `1` |
-| Planning Stage 2 (`--resume --assume-defaults`)    |                  `1,945` |                     `+1,931` |                                  `+536 .. +538` |   `1` |   `0` |
+| Planning Stage 2 (`--resume --assume-defaults`)    |                  `2,027` |                     `+2,013` |                                  `+557 .. +559` |   `1` |   `0` |
 
 - **Serial verification suite totals:** Focused Magpie planning/guard/evidence
   run (`src/planning bindGuards.planning cliGuardsSafety cliEvidence`) passed
@@ -4600,13 +4601,13 @@ T2 continues the conversation of T1, so its tokens include that one.
 
 ### Test results
 
-Run on 2026-12-25 with Node 24.19.0 and pnpm 10.30.3, on the code that this section was
-committed with:
+Run on 2026-12-25 with Node 24.19.0 and pnpm 10.30.3. The first two rows and the wire test were
+run again on 2026-12-26, after the last change of the planning prompt:
 
 | Check                   | Result                                              |
 | ----------------------- | --------------------------------------------------- |
 | Format, lint, and types | Pass                                                |
-| Package tests           | 2,839 Magpie, 100 core, 4 crow, 17 legacy, all pass |
+| Package tests           | 2,843 Magpie, 100 core, 4 crow, 17 legacy, all pass |
 | `pnpm test:scripts`     | 351 of 353 pass                                     |
 | M2 wire test, unchanged | 3 pass                                              |
 | Offline Harbor 0.30.0   | 11 pass                                             |
@@ -4659,8 +4660,8 @@ server, and isolation were those of the first run:
 | Left behind               | `progress.json` with the 3 answers. Unchanged project, no process, `gh` call, or push |
 
 - **The label limit held:** Every label was accepted, the longest with 110 characters.
-- **The draft prompt can be misread (open):** `buildDraftPromptFromProgress()` asks for "at least
-  one explicit exclusion and safe workspace-relative file targets on every task". That can mean
+- **The draft prompt could be misread (fixed in M7):** `buildDraftPromptFromProgress()` asked for "at least
+  one explicit exclusion and safe workspace-relative file targets on every task". That could mean
   exclusions on every task, but `PLAN_TASK_SCHEMA` allows them only in `spec`, as the example in
   the prompt shows. This is code from M6. The rejected answer is not kept, so this is the likely
   cause, not a proven one.

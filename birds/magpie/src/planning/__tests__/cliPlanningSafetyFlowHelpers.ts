@@ -150,10 +150,10 @@ export function assertMeasuredStageWireMetrics(
   expect(stage1.reads).toBe(1);
   expect(stage1.elapsedMs).toBeGreaterThanOrEqual(0);
 
-  expect(stage2.userMessageBytes).toBe(1_945);
-  expect(stage2.addedUserBytesVsOrdinary).toBe(1_931);
-  expect(stage2.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(536);
-  expect(stage2.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(538);
+  expect(stage2.userMessageBytes).toBe(2_027);
+  expect(stage2.addedUserBytesVsOrdinary).toBe(2_013);
+  expect(stage2.estimatedDeltaVsOrdinary).toBeGreaterThanOrEqual(557);
+  expect(stage2.estimatedDeltaVsOrdinary).toBeLessThanOrEqual(559);
   expect(stage2.observedInputTokens).toBe(stage2.estimatedTokens);
   expect(stage2.turns).toBe(1);
   expect(stage2.reads).toBe(0);

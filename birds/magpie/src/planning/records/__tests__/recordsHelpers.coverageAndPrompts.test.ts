@@ -240,6 +240,9 @@ describe("parseDraft coverage ordering, bounds, and prompt examples", () => {
       resolutions: [],
     };
     const emptyChecksPrompt = buildDraftPromptFromProgress(baseProgress);
+    expect(emptyChecksPrompt).toContain(
+      "List at least one explicit exclusion in spec.exclusions. Every entry of plan.tasks MUST list safe workspace-relative file targets in files and MUST NOT have an exclusions field.",
+    );
     const emptyChecksExample = extractJsonExample(emptyChecksPrompt);
     expect(emptyChecksExample).toContain(
       '{"criterionId":"C1","manual":{"steps":"Inspect the result","expected":"The criterion holds"}}',
