@@ -51,15 +51,15 @@ birds/magpie/
 
 <small>
 
-| Unit | What it is |
-| --- | --- |
-| `magpieModelLock.ts` | The extension (code loaded into the agent) that every Magpie session with the model starts with: it locks the local model and attaches the guards<sup>G11</sup>. It now also sets up the guards for a build child<sup> G3</sup>. |
-| `planning/` | The `magpie --magpie-plan` workflow, where a person approves a saved plan of tasks, acceptance criteria<sup> G1</sup> and checks<sup>G6</sup>. A build carries out that plan, and starts its review child<sup> G19</sup> with planning's read-only child code. |
-| `delivery/` | The new `magpie --magpie-build` workflow. It holds the parent's stages, records, review, undo and publishing. |
-| `bindGuards/` | Attaches the guards<sup>G11</sup> to a Magpie process and runs them around each prompt, including time and turn limits. It calls the three directories below. |
-| `safety/` | Reads each shell command and file edit before it runs, then decides whether to ask the person for consent. |
-| `checkpoint/` | Scans the project's files and keeps private copies of them. A build uses it to detect changed files and to undo a fix. |
-| `guards/evidence/` | Runs the declared checks<sup> G6</sup> and records each result in a private file. The build parent<sup> G4</sup> reads that file to verify a step<sup>G23</sup>. |
+| Unit                 | What it is                                                                                                                                                                                                                                                     |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `magpieModelLock.ts` | The extension (code loaded into the agent) that every Magpie session with the model starts with: it locks the local model and attaches the guards<sup>G11</sup>. It now also sets up the guards for a build child<sup> G3</sup>.                               |
+| `planning/`          | The `magpie --magpie-plan` workflow, where a person approves a saved plan of tasks, acceptance criteria<sup> G1</sup> and checks<sup>G6</sup>. A build carries out that plan, and starts its review child<sup> G19</sup> with planning's read-only child code. |
+| `delivery/`          | The new `magpie --magpie-build` workflow. It holds the parent's stages, records, review, undo and publishing.                                                                                                                                                  |
+| `bindGuards/`        | Attaches the guards<sup>G11</sup> to a Magpie process and runs them around each prompt, including time and turn limits. It calls the three directories below.                                                                                                  |
+| `safety/`            | Reads each shell command and file edit before it runs, then decides whether to ask the person for consent.                                                                                                                                                     |
+| `checkpoint/`        | Scans the project's files and keeps private copies of them. A build uses it to detect changed files and to undo a fix.                                                                                                                                         |
+| `guards/evidence/`   | Runs the declared checks<sup> G6</sup> and records each result in a private file. The build parent<sup> G4</sup> reads that file to verify a step<sup>G23</sup>.                                                                                               |
 
 </small>
 
@@ -85,8 +85,8 @@ flowchart TD
   P ---->|"publishes a confirmed<br/>pull request"| G
 ```
 
-> *The model runs only inside the two children. Git is written only from the
-> parent, on the lowest edge.*
+> _The model runs only inside the two children. Git is written only from the
+> parent, on the lowest edge._
 
 A **step<sup>G23</sup>** is the unit that everything else is built from. It is either one
 prompt to the model (a **model step**) or one run of checks<sup>G6</sup> with no model request
@@ -141,11 +141,11 @@ a task cannot silently break it.
 Take a plan with two tasks, where T1 writes a failing test and T2 makes it pass,
 and three declared checks<sup> G6</sup>:
 
-| Check | Linked by | Before the build | After T1 | After T2 |
-| --- | --- | --- | --- | --- |
-| `unit` | T1 and T2 | passes | measured<sup>G15</sup>, may fail | gates<sup>G10</sup> |
-| `types` | no task | passes | gates<sup>G10</sup> | gates<sup>G10</sup> |
-| `lint` | no task | fails | not run | not run |
+| Check   | Linked by | Before the build | After T1                         | After T2            |
+| ------- | --------- | ---------------- | -------------------------------- | ------------------- |
+| `unit`  | T1 and T2 | passes           | measured<sup>G15</sup>, may fail | gates<sup>G10</sup> |
+| `types` | no task   | passes           | gates<sup>G10</sup>              | gates<sup>G10</sup> |
+| `lint`  | no task   | fails            | not run                          | not run             |
 
 The run after the last task, and the final run, run all three. Only `lint` may
 still fail there, because no task linked it and it already failed. A failing `lint` still matters, because §8 refuses to offer a pull request while any declared check<sup> G6</sup>
@@ -189,8 +189,8 @@ flowchart TD
   A --> B --> C --> D --> E --> F
 ```
 
-> *Only action 4 runs in the child. Everything that decides whether to believe it
-> runs before or after, in the parent.*
+> _Only action 4 runs in the child. Everything that decides whether to believe it
+> runs before or after, in the parent._
 
 #### Step 1. `_startStep`
 
@@ -204,8 +204,15 @@ The parent writes `step.json` into the build's private folder. For example
 (values are illustrative):
 
 ```json
-{"version":1,"buildId":"1f1f...","nonce":"9a02...","stepNumber":3,"kind":"model",
- "checks":[{"id":"unit","command":"node --test"}],"declarationDigest":"4c7e..."}
+{
+  "version": 1,
+  "buildId": "1f1f...",
+  "nonce": "9a02...",
+  "stepNumber": 3,
+  "kind": "model",
+  "checks": [{ "id": "unit", "command": "node --test" }],
+  "declarationDigest": "4c7e..."
+}
 ```
 
 The checks<sup>G6</sup> travel in a file, not in the prompt, because one child serves every
@@ -232,13 +239,13 @@ ID of the run, and the hash of its ledger<sup>G13</sup>.
 
 The parent stops the build if any of these is true:
 
-| What the parent compares | A problem looks like |
-| --- | --- |
-| The outcome<sup>G17</sup> with the step<sup>G23</sup> it wrote | `omitted` for a step<sup>G23</sup> that had checks<sup>G6</sup> |
-| The ledger's<sup>G13</sup> hash with the hash in the status | The ledger<sup>G13</sup> changed after the step<sup>G23</sup> ended |
+| What the parent compares                                                  | A problem looks like                                                    |
+| ------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| The outcome<sup>G17</sup> with the step<sup>G23</sup> it wrote            | `omitted` for a step<sup>G23</sup> that had checks<sup>G6</sup>         |
+| The ledger's<sup>G13</sup> hash with the hash in the status               | The ledger<sup>G13</sup> changed after the step<sup>G23</sup> ended     |
 | The ledger<sup>G13</sup> with its own folder, run and checks<sup>G6</sup> | The ledger<sup>G13</sup> belongs to another list of checks<sup>G6</sup> |
-| The files now with the files the checks<sup>G6</sup> last saw | A check<sup>G6</sup>, or a process it left behind, wrote a file |
-| Git now with Git at the start of the build | `Git HEAD changed during T2.` |
+| The files now with the files the checks<sup>G6</sup> last saw             | A check<sup>G6</sup>, or a process it left behind, wrote a file         |
+| Git now with Git at the start of the build                                | `Git HEAD changed during T2.`                                           |
 
 The fourth row has one exception. When a fix from the review (§7) did not pass,
 its files may have changed after its checks<sup>G6</sup> ran, because all of them are put back
@@ -267,12 +274,12 @@ parser that the guards<sup>G11</sup> already use takes a new `build` policy. A m
 command is refused **before** any consent question<sup> G5</sup> (§10.3, menu B), so nobody
 can approve one by reflex.
 
-| Command | What a build does with it |
-| --- | --- |
+| Command                                                                    | What a build does with it                                                                                                     |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | `git status`, `git diff`, `git log` and eleven other read-only subcommands | Allows them, except with an option that writes a file or starts another program, such as `git diff --output` or `git grep -O` |
-| Every other `git` subcommand, including `git branch` and `git stash list` | Refuses |
-| `gh`, `glab`, `hub` | Refuses, even to read |
-| `npm publish`, `cargo publish`, `docker push` and similar | Refuses |
+| Every other `git` subcommand, including `git branch` and `git stash list`  | Refuses                                                                                                                       |
+| `gh`, `glab`, `hub`                                                        | Refuses, even to read                                                                                                         |
+| `npm publish`, `cargo publish`, `docker push` and similar                  | Refuses                                                                                                                       |
 
 The policy follows wrappers and package runners, so `env git push` and
 `npx npm@latest publish` are refused too. It reads command text and is not a
@@ -304,18 +311,18 @@ stateDiagram-v2
   ready --> closed: close
 ```
 
-> *Only a `ready` build can be published, and a resume clears the saved pull
-> request and its digest<sup>G7</sup> before it prepares them again.*
+> _Only a `ready` build can be published, and a resume clears the saved pull
+> request and its digest<sup>G7</sup> before it prepares them again._
 >
 > **Diagram key**
 >
-> | | |
-> | --- | --- |
-> | **running** | The build is new or resumed, and has not finished or stopped. |
-> | **stopped** | A problem or an interruption ended the run. |
-> | **ready** | Tasks, review and final run are finished. |
-> | **published** | The confirmed pull request has been opened. |
-> | **closed** | The person ended the build without a pull request. |
+> |               |                                                               |
+> | ------------- | ------------------------------------------------------------- |
+> | **running**   | The build is new or resumed, and has not finished or stopped. |
+> | **stopped**   | A problem or an interruption ended the run.                   |
+> | **ready**     | Tasks, review and final run are finished.                     |
+> | **published** | The confirmed pull request has been opened.                   |
+> | **closed**    | The person ended the build without a pull request.            |
 
 The next stage is computed from the record alone, by `findNextStage()`: a
 pending undo<sup> G18</sup> first, then the starting run<sup> G22</sup>, the tasks, the post-task run, the
@@ -364,18 +371,18 @@ stateDiagram-v2
   reproduced --> unverified: the command passes<br/>before the fix starts
 ```
 
-> *A finding<sup>G8</sup> reaches the model for a fix only through `reproduced`, so a claim
-> without a failing command changes no file.*
+> _A finding<sup>G8</sup> reaches the model for a fix only through `reproduced`, so a claim
+> without a failing command changes no file._
 >
 > **Diagram key**
 >
-> | | |
-> | --- | --- |
-> | **proposed** | The reviewer reported it, and its command has not been judged. |
-> | **reproduced** | Its command failed, so a fix may be tried. |
-> | **fixed** | The fix was verified<sup>G25</sup> and kept. |
-> | **open** | The command failed, and no fix for it was kept. |
-> | **unverified<sup>G24</sup>** | The problem could not be shown. |
+> |                              |                                                                |
+> | ---------------------------- | -------------------------------------------------------------- |
+> | **proposed**                 | The reviewer reported it, and its command has not been judged. |
+> | **reproduced**               | Its command failed, so a fix may be tried.                     |
+> | **fixed**                    | The fix was verified<sup>G25</sup> and kept.                   |
+> | **open**                     | The command failed, and no fix for it was kept.                |
+> | **unverified<sup>G24</sup>** | The problem could not be shown.                                |
 
 Each fix runs in a child of its own. Its checks<sup>G6</sup> are the finding's<sup>G8</sup> command, which
 must fail before the model starts, then every declared check that currently
@@ -446,11 +453,11 @@ Preparing it reads local files and Git only. It uses no network and runs no
 `gh`. The file holds no time, so preparing the same thing twice gives the same
 bytes, and their SHA-256 (the **digest<sup>G7</sup>**) is what the person confirms.
 
-| Situation | Offered |
-| --- | --- |
-| A declared check<sup> G6</sup> fails or has no result, or something is missing: a repository, a checked-out branch, a commit, a GitHub remote that does not push to another GitHub repository, a known base branch, `gh`, or a changed file | Nothing, with a reason and a fix for each |
+| Situation                                                                                                                                                                                                                                                                                          | Offered                                     |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| A declared check<sup> G6</sup> fails or has no result, or something is missing: a repository, a checked-out branch, a commit, a GitHub remote that does not push to another GitHub repository, a known base branch, `gh`, or a changed file                                                        | Nothing, with a reason and a fix for each   |
 | Something is unproven: an unverified<sup>G24</sup> criterion<sup>G1</sup>, an open or unverified finding<sup>G8</sup>, an incomplete review, a plan without checks<sup>G6</sup>, files the build changed that already had uncommitted edits, or uncommitted files that the pull request leaves out | A draft pull request that lists the reasons |
-| None of these | A pull request |
+| None of these                                                                                                                                                                                                                                                                                      | A pull request                              |
 
 Only files that changed since the build started go in, including hand edits that
 the person accepted. A file that was ignored before the
@@ -477,8 +484,8 @@ flowchart TD
   A --> B --> C --> D
 ```
 
-> *There is no force, amend, merge, reset, hook bypass or switch back anywhere
-> in the sequence.*
+> _There is no force, amend, merge, reset, hook bypass or switch back anywhere
+> in the sequence._
 
 #### Step 1. `_ensureBranch`
 
@@ -521,11 +528,11 @@ already holds the result.
 This section is a move of existing code, plus two prompt lines found by running
 planning on the real model. It does not depend on §4 to §8.
 
-| Shared code | What both workflows get | Where it was |
-| --- | --- | --- |
-| `birds/magpie/src/privateRecords/` | Private folders, update lock, atomic writes, the marker left after an uncertain write | `planning/store/` |
-| `birds/magpie/src/rpcChild/` | Starting a Magpie child with a minimal environment, message framing, deadlines, shutdown | `planning/conversation/` |
-| `birds/magpie/src/guards/bindGuards/pinnedMode/` | Hooks that keep a child in one mode: no session switch, no direct shell, same folder | The planning guard<sup>G11</sup> hooks |
+| Shared code                                      | What both workflows get                                                                  | Where it was                           |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------- | -------------------------------------- |
+| `birds/magpie/src/privateRecords/`               | Private folders, update lock, atomic writes, the marker left after an uncertain write    | `planning/store/`                      |
+| `birds/magpie/src/rpcChild/`                     | Starting a Magpie child with a minimal environment, message framing, deadlines, shutdown | `planning/conversation/`               |
+| `birds/magpie/src/guards/bindGuards/pinnedMode/` | Hooks that keep a child in one mode: no session switch, no direct shell, same folder     | The planning guard<sup>G11</sup> hooks |
 
 Each store now names which record collection it uses, `plans` or `builds`, and
 each collection lists the only file names it may hold. The existing planning
@@ -836,32 +843,32 @@ marked "No action required".
 
 <small>
 
-| Term | Meaning |
-| --- | --- |
+| Term                                                                   | Meaning                                                                                                                                                                         |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **G1** Acceptance criterion (acceptance criteria, criterion, criteria) | One statement in an approved plan<sup> G2</sup> of what must be true when the work is done. Tasks link it to a declared check<sup> G6</sup> or to a manual step<sup> G14</sup>. |
-| **G2** Approved plan | The saved list of tasks, acceptance criteria<sup> G1</sup> and checks<sup>G6</sup> that a person approved after `magpie --magpie-plan`. A build carries it out. |
-| **G3** Build child | A further Magpie process that the build parent<sup> G4</sup> starts to run the model or the checks<sup>G6</sup>. |
-| **G4** Build parent | The `magpie --magpie-build` process the person sees. It keeps the records, asks the questions and decides what counts. |
-| **G5** Consent question | The terminal prompt that asks whether Magpie may run a risky command or edit. |
-| **G6** Declared check (check, checks) | A command, such as `node --test`, that the person listed when planning. It passes when it exits 0. |
-| **G7** Digest | A fingerprint (SHA-256) of the prepared pull request. The person confirms this value, so only exactly what was shown gets published. |
-| **G8** Finding | A problem the review child<sup> G19</sup> reports, with the file, line, quoted text and a command that should fail because of it. |
-| **G9** Folder lock (lock file) | A file that stops two builds from working in the same folder at once. |
-| **G10** Gating (gates, gate) | Said of a declared check<sup> G6</sup> that must pass for a task to count. |
-| **G11** Guards (guard) | Magpie's built-in code around each prompt that asks consent for risky commands, keeps file copies and runs the checks<sup>G6</sup>. |
-| **G12** Hand-off (handoff) | The end of a build where the pull request is prepared and saved, without yet writing to Git or GitHub. |
-| **G13** Ledger | The private file in which the guards<sup>G11</sup> record every check<sup>G6</sup> result of one run. |
-| **G14** Manual step (manual steps) | Something a person does by hand to confirm an acceptance criterion<sup> G1</sup>. Magpie does not perform it. |
-| **G15** Measured | Said of a check<sup>G6</sup> that is run and recorded after a task but is allowed to fail, because a later task still links it. |
-| **G16** Measurement step | A step<sup>G23</sup> that only runs commands, with no request to the model. |
-| **G17** Outcome | The result a step<sup>G23</sup> ends with, such as verified<sup>G25</sup>, or omitted when it had no checks<sup>G6</sup> to run. |
-| **G18** Pending undo | A saved instruction to remove a rejected fix, which a resumed build carries out before anything else. |
-| **G19** Review child | A read-only Magpie process, new for each review round<sup> G20</sup>, that reads the changes and reports findings<sup>G8</sup>. |
-| **G20** Review round (round, rounds) | One pass of the review and the fixes for what it found. A build has at most two. |
-| **G21** Snapshot | A private copy of the project's files, taken before the model may change them. |
-| **G22** Starting run | The run of every declared check<sup> G6</sup> before the model is asked anything. |
-| **G23** Step | One prompt to the model, or one run of checks<sup>G6</sup>, with its own list of checks and a saved result. |
-| **G24** Unverified | Not proved: said of a criterion<sup>G1</sup> without passing commands for all its links, and of a finding<sup>G8</sup> whose problem could not be shown. |
-| **G25** Verified | Proved by commands that exited 0: said of a build step<sup>G23</sup> and of an acceptance criterion<sup> G1</sup>. It does not mean the commands test the right thing. |
+| **G2** Approved plan                                                   | The saved list of tasks, acceptance criteria<sup> G1</sup> and checks<sup>G6</sup> that a person approved after `magpie --magpie-plan`. A build carries it out.                 |
+| **G3** Build child                                                     | A further Magpie process that the build parent<sup> G4</sup> starts to run the model or the checks<sup>G6</sup>.                                                                |
+| **G4** Build parent                                                    | The `magpie --magpie-build` process the person sees. It keeps the records, asks the questions and decides what counts.                                                          |
+| **G5** Consent question                                                | The terminal prompt that asks whether Magpie may run a risky command or edit.                                                                                                   |
+| **G6** Declared check (check, checks)                                  | A command, such as `node --test`, that the person listed when planning. It passes when it exits 0.                                                                              |
+| **G7** Digest                                                          | A fingerprint (SHA-256) of the prepared pull request. The person confirms this value, so only exactly what was shown gets published.                                            |
+| **G8** Finding                                                         | A problem the review child<sup> G19</sup> reports, with the file, line, quoted text and a command that should fail because of it.                                               |
+| **G9** Folder lock (lock file)                                         | A file that stops two builds from working in the same folder at once.                                                                                                           |
+| **G10** Gating (gates, gate)                                           | Said of a declared check<sup> G6</sup> that must pass for a task to count.                                                                                                      |
+| **G11** Guards (guard)                                                 | Magpie's built-in code around each prompt that asks consent for risky commands, keeps file copies and runs the checks<sup>G6</sup>.                                             |
+| **G12** Hand-off (handoff)                                             | The end of a build where the pull request is prepared and saved, without yet writing to Git or GitHub.                                                                          |
+| **G13** Ledger                                                         | The private file in which the guards<sup>G11</sup> record every check<sup>G6</sup> result of one run.                                                                           |
+| **G14** Manual step (manual steps)                                     | Something a person does by hand to confirm an acceptance criterion<sup> G1</sup>. Magpie does not perform it.                                                                   |
+| **G15** Measured                                                       | Said of a check<sup>G6</sup> that is run and recorded after a task but is allowed to fail, because a later task still links it.                                                 |
+| **G16** Measurement step                                               | A step<sup>G23</sup> that only runs commands, with no request to the model.                                                                                                     |
+| **G17** Outcome                                                        | The result a step<sup>G23</sup> ends with, such as verified<sup>G25</sup>, or omitted when it had no checks<sup>G6</sup> to run.                                                |
+| **G18** Pending undo                                                   | A saved instruction to remove a rejected fix, which a resumed build carries out before anything else.                                                                           |
+| **G19** Review child                                                   | A read-only Magpie process, new for each review round<sup> G20</sup>, that reads the changes and reports findings<sup>G8</sup>.                                                 |
+| **G20** Review round (round, rounds)                                   | One pass of the review and the fixes for what it found. A build has at most two.                                                                                                |
+| **G21** Snapshot                                                       | A private copy of the project's files, taken before the model may change them.                                                                                                  |
+| **G22** Starting run                                                   | The run of every declared check<sup> G6</sup> before the model is asked anything.                                                                                               |
+| **G23** Step                                                           | One prompt to the model, or one run of checks<sup>G6</sup>, with its own list of checks and a saved result.                                                                     |
+| **G24** Unverified                                                     | Not proved: said of a criterion<sup>G1</sup> without passing commands for all its links, and of a finding<sup>G8</sup> whose problem could not be shown.                        |
+| **G25** Verified                                                       | Proved by commands that exited 0: said of a build step<sup>G23</sup> and of an acceptance criterion<sup> G1</sup>. It does not mean the commands test the right thing.          |
 
 </small>
