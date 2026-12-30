@@ -150,7 +150,7 @@ M9 -> M10 -> M11 -> M12
   - Fixes stop or roll back when they fail their reproduction or worsen the checkpointed suite.
   - Review and fix rounds stop at the defined limit and produce a hand-back.
   - Opening a pull request requires explicit confirmation, and its summary distinguishes verified from unverified work.
-- **Readiness & verification:** M6 produces approved plans and criteria; M5 supplies the completion ledger. See [M7 integration verification](../magpie-runtime.md#m7-integration-verification-at-125f1b9) for fresh checks and the live runs.
+- **Readiness & verification:** M6 produces approved plans and criteria; M5 supplies the completion ledger. See [M7 integration verification](../magpie-runtime.md#m7-integration-verification-at-ba9446b) for fresh checks and the live runs.
 - **Deferred to milestone spec:** Task execution boundaries, finding schema, fix-loop policy, and pull-request integration.
 
 ## M8: Serial Read-Only Scouts

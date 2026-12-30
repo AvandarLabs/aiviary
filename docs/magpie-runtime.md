@@ -4717,3 +4717,21 @@ Everything still open is on the [follow-up checklist](magpie-follow-ups.md). The
 - **A wrong command makes a wrong fix.** A fix has to pass the command of its finding, even if
   that command expects the wrong thing. The description lists only findings that stay open or
   unverified, not those that were fixed.
+
+## M7 integration verification at ba9446b
+
+The integrated milestone was checked at `ba9446b13f8dbf992cdbe1b74aed0fb2f277f884`
+with Node 24.19.0 and pnpm 10.30.3 on a MacBook under heavy unrelated load.
+Format, lint, and both type-check steps passed. The core, crow, Magpie, and
+magpie-legacy tests passed 98 of 100, 4 of 4, 2,841 of 2,843, and 17 of 17. The
+four failures were time limits and their cleanup, in `pinnedPi.test.ts` and
+`cliRounds.integration.test.ts`. Both files passed when rerun alone.
+
+`pnpm test:scripts` passed 351 of 353 tests. The two failures are the isolation
+matrix tests in `barePi.runtime.test.ts` and `launchProbe.test.ts`, recorded
+earlier as failing before M6 on this machine. So `pnpm check` does not pass
+there yet, and M11 owns that.
+
+The M2 wire test (3 passed) and the offline Harbor 0.30.0 suite (11 passed) were
+last run at `bb57eee`. Only documentation changed after it. No live run was
+repeated at integration; the last one is under "M7 Verification".
