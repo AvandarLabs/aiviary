@@ -1,6 +1,6 @@
 # Magpie Offline Harness Roadmap
 
-- **Repository:** `aiviary` (base branch: `docs/magpie-harness-roadmap`)
+- **Repository:** `aiviary` (base branch: `main`)
 - **Goal:** Build Magpie into a thorough, offline-only coding agent around pi, with a prescribed local model and measured workflow controls. Preserve a frozen thin-wrapper baseline so each later capability can be evaluated against bare pi and the original Magpie configuration.
 - **Non-Goals:** Hosted inference, user-selectable models, a fork of pi, model training, parallel inference on one machine without evidence, and implementation details for any milestone before its just-in-time spec.
 - **Planning Rule:** Milestones define outcomes, boundaries, dependencies, and acceptance criteria only. Write specs and implementation plans just-in-time against live `HEAD` when each milestone starts.
@@ -15,10 +15,12 @@
 | M4  | Guards and budgets                            | -             | M2         | M3                  | Complete |
 | M5  | Evidence gate and ledger                      | -             | M3, M4     | -                   | Complete |
 | M6  | Planning workflow                             | -             | M5         | -                   | Complete |
-| M7  | Delivery workflow                             | -             | M6         | -                   | Pending  |
+| M7  | Delivery workflow                             | -             | M6         | -                   | Complete |
 | M8  | Serial read-only scouts                       | -             | M3, M6     | -                   | Pending  |
 | M9  | Evidence-gated multi-model runtime            | -             | M3, M8     | -                   | Pending  |
 | M10 | Re-evaluate the adapted model                 | -             | M9         | -                   | Pending  |
+| M11 | Close out follow-ups                          | -             | M10        | -                   | Pending  |
+| M12 | Retroactive Software Factory review           | -             | M11        | -                   | Pending  |
 
 ## Dependency Flow
 
@@ -28,7 +30,7 @@ M2 -> M3 and M4 (parallel)
 M3 + M4 -> M5 -> M6 -> M7
 M3 + M6 -> M8
 M3 + M8 -> M9
-M9 -> M10
+M9 -> M10 -> M11 -> M12
 ```
 
 ## Cross-Cutting Constraints and External Contracts
@@ -42,6 +44,9 @@ M9 -> M10
 - One model generates at a time by default. Later model roles must pass their own evidence gate before becoming defaults, and Magpie must not unload models it does not manage.
 - A milestone may be implemented only in this repository. External systems are expressed as contracts, not as milestones owned elsewhere.
 - The local adapter benchmark kept the base model: on the development machine the adapted build runs only on Ollama's llama.cpp runner, at about 2 generated tokens per second. The base `inkling-2-mini-128k` remains prescribed through M9; M10 re-evaluates the adapter after the harness is built out.
+
+- M8 to M11 are delivered without Software Factory, to keep work moving. M12 reviews every milestone through it afterwards.
+- Follow-up work that a milestone leaves behind goes in the [follow-up checklist](../magpie-follow-ups.md), which M11 closes out.
 
 ## M1: Offline MVP
 
@@ -145,7 +150,7 @@ M9 -> M10
   - Fixes stop or roll back when they fail their reproduction or worsen the checkpointed suite.
   - Review and fix rounds stop at the defined limit and produce a hand-back.
   - Opening a pull request requires explicit confirmation, and its summary distinguishes verified from unverified work.
-- **Readiness & verification:** M6 produces approved plans and criteria; M5 supplies the completion ledger.
+- **Readiness & verification:** M6 produces approved plans and criteria; M5 supplies the completion ledger. See [M7 integration verification](../magpie-runtime.md#m7-integration-verification-at-125f1b9) for fresh checks and the live runs.
 - **Deferred to milestone spec:** Task execution boundaries, finding schema, fix-loop policy, and pull-request integration.
 
 ## M8: Serial Read-Only Scouts
@@ -190,3 +195,40 @@ M9 -> M10
   - Once the decision is recorded, the local research models outside the model install manifest are removed: `ollama rm bench-inkling-pi-adapted-q8-128k bench-inkling-base-nvfp4-128k hf.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF:Q8_0`. If M10 is dropped, remove them then.
 - **Readiness & verification:** M9 is complete, the evaluation from M2 is available, and both model builds can be run on the target MLX hardware.
 - **Deferred to milestone spec:** The exact model merge and import commands, evaluation task set, repeat policy, and result format.
+
+## M11: Close Out Follow-ups
+
+- **Outcome:** The loose ends of M1 to M10 are each fixed, or dropped with a recorded reason.
+- **Dependencies:** M10.
+- **In scope:** Every item on the [follow-up checklist](../magpie-follow-ups.md), including those that M8 to M10 add. It covers command refusals and safety, publishing, undo and resume, the review loop, planning, messages, evaluation, live verification, tests, code cleanup, and documentation.
+- **Out of scope:** New features, work assigned to M8 to M10, and the Software Factory review in M12.
+- **Acceptance criteria:**
+  - No item on the checklist is left open.
+  - Each fixed bug has a test that failed before the fix.
+  - `pnpm check` passes on the development machine.
+- **Readiness & verification:** The repository's tests, the prescribed local model for the live items, and the evaluation machine for the evaluation items.
+- **Deferred to milestone spec:** Order and grouping of the items, and which ones to drop. Publishing and safety items are the first candidates.
+
+## M12: Retroactive Software Factory Review
+
+- **Outcome:** Every milestone has gone through Software Factory review cycles, so work delivered without it has been reviewed after the fact.
+- **Dependencies:** M11.
+- **In scope:** Software Factory review cycles for each of M1 to M11, one milestone at a time, and a recorded answer to every finding.
+- **Out of scope:** New features and rewriting published history.
+- **Acceptance criteria:**
+  - Each of M1 to M11 has a recorded Software Factory review.
+  - Every finding is fixed, or accepted with a recorded reason.
+  - The repository's standard checks pass after the last fix.
+- **Readiness & verification:** Software Factory is available. The work landed without pull requests up to M7, so each review starts from commit ranges. These commits recorded each completion, and a range runs from the previous one:
+
+  | Milestone | Completion commit                                                      |
+  | --------- | ---------------------------------------------------------------------- |
+  | M1        | `74eaae0`, with the follow-up fix `a3c2e16`                            |
+  | M2        | `4f0e95b`                                                              |
+  | M3        | `ccb0abc` (M3 and M4 ran in parallel, so their commits may interleave) |
+  | M4        | `1f48173`                                                              |
+  | M5        | `4da56d1`                                                              |
+  | M6        | `19711c9`                                                              |
+  | M7        | The commit on `main` that added this milestone                         |
+
+- **Deferred to milestone spec:** How Software Factory is run on merged work, and how findings are recorded.

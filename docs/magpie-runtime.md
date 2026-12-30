@@ -4702,6 +4702,8 @@ server, and isolation were those of the first run, and no command was repeated:
 
 ### Known gaps
 
+Everything still open is on the [follow-up checklist](magpie-follow-ups.md). The main gaps:
+
 - **Checks and findings are only as good as they are written.** Magpie proves that a command
   failed and then passed, not that it tests the right thing. A person still reads the result.
 - **The command refusals are no sandbox.** A script can still move Git. Magpie notices that
